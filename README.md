@@ -1,0 +1,79 @@
+# notepadpp-rs
+
+Notepad++ の C++ コードを Rust へ段階移植する非公式プロジェクトです。
+GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL で動作することを目指します。
+
+> **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
+> Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
+
+## 現在の状態（M0 土台）
+
+- ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
+- GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
+  - メニューバー（ラベルは配置のみ、ドロップダウンは未実装）
+  - ツールバー（New / Open / Save / Save As）
+  - タブバー（複数タブ、切り替え、閉じる、新規タブ）
+  - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
+  - ステータスバー（Ln / Col / Sel / 文字数 / EOL / 文字コード / 言語）
+- 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI 暫定）
+- 改行コード検出・変換（LF / CRLF / CR）
+- Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
+- ファイル読み込み（CLI 引数 / Open ダイアログ）、保存（Save / Save As）
+
+未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
+
+## ビルドと実行（Ubuntu 24.04 / WSL2）
+
+### 必要なパッケージ
+
+```bash
+sudo apt install build-essential pkg-config libfontconfig-dev \
+  libwayland-dev libxkbcommon-dev libvulkan1 \
+  libgtk-3-dev
+```
+
+- GPUI の Linux バックエンドは現在 Wayland のみ有効化しています（`gpui_platform` の `wayland` feature）。
+- Open / Save As ダイアログに `rfd`（GTK3 バックエンド）を使用します。
+- Vulkan ドライバ（実 GPU または Mesa の lavapipe）が必要です。
+
+### ビルド
+
+```bash
+cargo build
+cargo test
+cargo run -- path/to/file.txt
+```
+
+バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
+
+## キーバインド（M0）
+
+```text
+Ctrl+N          新規タブ
+Ctrl+O          ファイルを開く
+Ctrl+S          保存
+Ctrl+Shift+S    名前を付けて保存
+Ctrl+W          タブを閉じる
+Ctrl+Tab        次のタブ
+Ctrl+Shift+Tab  前のタブ
+Ctrl+Q          終了
+
+Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z   Undo / Redo
+Ctrl+A                          全選択
+Ctrl+C / Ctrl+X / Ctrl+V        コピー / カット / ペースト
+矢印 / Shift+矢印               キャレット移動 / 選択拡張
+Ctrl+← / Ctrl+→                 単語単位移動
+Home / End / Ctrl+Home / Ctrl+End
+PageUp / PageDown
+Backspace / Delete / Enter / Tab
+```
+
+## 移植方針
+
+Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。
+対応関係とロードマップは [docs/porting-plan.md](docs/porting-plan.md) にまとめています。
+
+## ライセンス
+
+GPL-3.0-or-later。詳細は [LICENSE](LICENSE) を参照してください。
+Notepad++ のライセンス条項（COPYING）をそのまま含んでいます。

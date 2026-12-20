@@ -1,0 +1,7 @@
+//! GPUI user interface for the Notepad++ Rust port.
+
+pub mod app;
+pub mod editor_view;
+pub mod theme;
+
+pub use app::{NotepadApp, run};

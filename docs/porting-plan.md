@@ -1,0 +1,90 @@
+# Notepad++ → Rust 移植計画
+
+参照元: `~/src/notepad-plus-plus-upstream`（https://github.com/notepad-plus-plus/notepad-plus-plus 、GPL-3.0）
+
+## 全体規模（参照時点）
+
+```text
+コンポーネント            規模（行数）   備考
+------------------------  -------------  ----------------------------------------
+PowerEditor/src           約 160,000     Win32 アプリ本体（UI・設定・検索など）
+scintilla                 約 77,000      編集エンジン（Win32 非依存部分が多い）
+lexilla                   約 80,000      シンタックスハイライト用レクサー群
+```
+
+Notepad++ 本体は Win32 API に強く依存するため、Linux 向けには以下のように責務を分けて移植します。
+
+```text
+上流（C++）                          Rust 側（本プロジェクト）                 状態
+-----------------------------------  ----------------------------------------  --------
+PowerEditor/src/Utf8_16.{cpp,h}      npp-core::encoding                         M0 実装済み（ANSI は暫定）
+PowerEditor/src/EncodingMapper.*     npp-core::encoding                         M0 実装済み（一部）
+Scintilla EOL モード                 npp-core::eol                              M0 実装済み（行単位は未対応）
+PowerEditor/src/langs.model.xml      npp-core::language                         M0 一部（拡張子表）
+Scintilla Document/Selection/Undo    npp-editor::editor                         M0 実装済み（基本操作）
+PowerEditor/src/Parameters.*         npp-core::config（未作成）                 予定
+ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
+ScintillaComponent/FindReplaceDlg.*  npp-core::find（未作成） + UI             予定
+ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M0 一部
+WinControls/TabBar/TabBar.*          npp-ui::app（タブバー）                    M0 一部
+PowerEditor/src/stylers.model.xml    npp-core::style（未作成）                 予定
+PowerEditor/src/localization.*       npp-ui ロケール（未作成）                 予定
+PowerEditor/src/WinControls/*        各ダイアログ（未作成）                     予定
+lexilla/*                            レクサー移植 or tree-sitter 併用           予定
+```
+
+## マイルストーン
+
+### M0: 土台（完了）
+- Cargo ワークスペース、GPL-3.0 ライセンス、README、移植計画
+- `npp-core`: 文書モデル、文字コード検出・変換、EOL、言語判定
+- `npp-editor`: Rope ベースのバッファ、キャレット・選択、Undo/Redo、基本モーション
+- `npp-ui`: GPUI ウィンドウ、メニューバー（表示）、ツールバー、タブバー、エディタ、ステータスバー
+- ファイル開く・保存・名前を付けて保存（`rfd` GTK3 ダイアログ）
+- ユニットテスト（コア・編集モデル）
+
+### M1: 編集機能の充実
+- エディタの仮想化（`uniform_list` 等で可視行のみ描画）
+- キャレットの自動スクロール、スクロールバー同期
+- 行単位の EOL 保持（Scintilla の line-end モデル移植）
+- タブ幅・タブ⇔スペース変換、インデント/アンインデント、行操作（複製・削除・移動）
+- 折り返し（word wrap）、現在行/検索結果のハイライト
+- ダーティタブを閉じるときの確認ダイアログ
+- クリップボードのリッチ化、ドラッグ＆ドロップでファイルを開く
+
+### M2: 検索・置換・移動
+- `FindReplaceDlg.cpp` 相当の検索・置換ダイアログ（正規表現、大文字小文字、単語単位、ループ、全置換、カウント）
+- インクリメンタル検索、検索マーク、ブックマーク
+- Go To Line（`GoToLineDlg.cpp`）
+- 正規表現エンジンは `regex` クレートで開始し、Boost.Regex との差異を文書化
+
+### M3: 設定・文字コード・言語
+- `Parameters.cpp` 相当の設定（INI/XML 保存）、`config.xml` 互換の読み書き
+- 文字コード一覧（EncodingMapper の全コードページ、Shift_JIS 等）
+- 言語定義を `langs.model.xml` から読み込み、拡張子・レクサー・コメント構文を定義
+- ステータスバーから EOL・文字コード・言語を切り替えるメニュー
+
+### M4: シンタックスハイライト
+- `stylers.model.xml` 相当のスタイル設定
+- Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
+- User Defined Language（`UserDefineDialog.cpp`）
+
+### M5: エディタ UI の拡張
+- 分割ビュー（`ScintillaCtrls.cpp`）、ドキュメントマップ、関数リスト
+- マクロ記録・再生、カラムエディタ、文字列比較
+- 設定ダイアログ群（`preferenceDlg.cpp` 等）
+- ローカライズ（`localization.cpp`）
+
+### M6: プラグインと仕上げ
+- プラグイン API の設計（Notepad++ の C++ プラグイン ABI は Win32 依存のため、Rust 向け ABI を新設）
+- セッション保存・復元、最近使ったファイル、自動保存
+- Windows バックエンド（X11 対応、Win32 ビルド）、パッケージング
+
+## 設計上の判断メモ
+
+- **テキスト内部表現**: LF 正規化した UTF-8 を `ropey::Rope` に保持。文字コードと EOL は読み書き時に適用。
+  上流 Scintilla は行ごとに EOL を保持できるが、M0 では最初に検出した EOL に正規化する。
+- **文字インデックス**: 編集モデルは char 単位（`Rope` の char index）。GPUI 境界（IME・選択通知）は UTF-16。
+  書記素クラスタ単位の移動は M1 で `unicode-segmentation` を使い導入する。
+- **ANSI**: 現状は Latin-1 相当の 1:1 変換。全コードページ対応は M3。
+- **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。

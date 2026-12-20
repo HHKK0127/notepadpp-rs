@@ -1,0 +1,10 @@
+[package]
+name = "npp-core"
+description = "Document model, encodings, EOL and language detection ported from Notepad++ (Rust port)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "npp_core"
+path = "src/lib.rs"

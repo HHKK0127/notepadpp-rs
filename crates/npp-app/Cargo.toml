@@ -1,0 +1,13 @@
+[package]
+name = "npp-app"
+description = "Binary entry point for notepadpp-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "notepadpp-rs"
+path = "src/main.rs"
+
+[dependencies]
+npp-ui.workspace = true

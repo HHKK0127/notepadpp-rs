@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/npp-core",
+    "crates/npp-editor",
+    "crates/npp-ui",
+    "crates/npp-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+npp-core = { path = "crates/npp-core" }
+npp-editor = { path = "crates/npp-editor" }
+npp-ui = { path = "crates/npp-ui" }
+gpui = { version = "0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }
+ropey = "1.6"
+unicode-segmentation = "1.12"
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
