@@ -21,6 +21,7 @@ gpui_platform = { version = "0.3.0", default-features = false, features = ["wayl
 ropey = "1.6"
 unicode-segmentation = "1.12"
 rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
+regex = "1"
 
 [profile.dev]
 opt-level = 1

@@ -1,0 +1,538 @@
+//! Minimal single-line text input entity used by the find/replace and
+//! go-to-line dialogs.
+
+use std::ops::Range;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, PaintQuad, ParentElement, Pixels, Point, Render,
+    ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, Window, actions,
+    div, fill, font, point, prelude::*, px, relative, rgb, size,
+};
+
+use crate::theme;
+
+actions!(
+    text_input,
+    [
+        InputBackspace,
+        InputDelete,
+        InputLeft,
+        InputRight,
+        InputHome,
+        InputEnd,
+        InputSelectAll,
+        InputCopy,
+        InputCut,
+        InputPaste,
+    ]
+);
+
+pub const INPUT_FONT_SIZE: f32 = 13.0;
+pub const INPUT_HEIGHT: f32 = 22.0;
+
+pub struct TextInput {
+    focus_handle: FocusHandle,
+    value: String,
+    cursor: usize,
+    anchor: usize,
+    placeholder: SharedString,
+    last_bounds: Option<Bounds<Pixels>>,
+    last_char_width: Pixels,
+}
+
+impl TextInput {
+    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
+        Self {
+            focus_handle: cx.focus_handle(),
+            value: String::new(),
+            cursor: 0,
+            anchor: 0,
+            placeholder: placeholder.into(),
+            last_bounds: None,
+            last_char_width: px(8.0),
+        }
+    }
+
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+
+    pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        self.value = value.into();
+        self.cursor = self.value.chars().count();
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.set_value(String::new(), cx);
+    }
+
+    fn selection(&self) -> (usize, usize) {
+        if self.anchor <= self.cursor {
+            (self.anchor, self.cursor)
+        } else {
+            (self.cursor, self.anchor)
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.value.chars().count();
+        self.cursor = self.cursor.min(len);
+        self.anchor = self.anchor.min(len);
+    }
+
+    fn replace_chars(&mut self, start: usize, end: usize, text: &str) {
+        let len = self.value.chars().count();
+        let start = start.min(len);
+        let end = end.min(len).max(start);
+        let byte_start = char_to_byte(&self.value, start);
+        let byte_end = char_to_byte(&self.value, end);
+        let clean: String = text.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        self.value.replace_range(byte_start..byte_end, &clean);
+        self.cursor = start + clean.chars().count();
+        self.anchor = self.cursor;
+    }
+
+    fn on_backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.replace_chars(start, end, "");
+        } else if self.cursor > 0 {
+            self.replace_chars(self.cursor - 1, self.cursor, "");
+        }
+        self.changed(window, cx);
+    }
+
+    fn on_delete(&mut self, _: &InputDelete, window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.selection();
+        if start != end {
+            self.replace_chars(start, end, "");
+        } else if self.cursor < self.value.chars().count() {
+            self.replace_chars(self.cursor, self.cursor + 1, "");
+        }
+        self.changed(window, cx);
+    }
+
+    fn on_left(&mut self, _: &InputLeft, _window: &mut Window, cx: &mut Context<Self>) {
+        let (start, _) = self.selection();
+        self.cursor = if self.cursor > start {
+            start
+        } else {
+            self.cursor.saturating_sub(1)
+        };
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
+    fn on_right(&mut self, _: &InputRight, _window: &mut Window, cx: &mut Context<Self>) {
+        let (_, end) = self.selection();
+        let len = self.value.chars().count();
+        self.cursor = if self.cursor < end {
+            end
+        } else {
+            (self.cursor + 1).min(len)
+        };
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
+    fn on_home(&mut self, _: &InputHome, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = 0;
+        self.anchor = 0;
+        cx.notify();
+    }
+
+    fn on_end(&mut self, _: &InputEnd, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cursor = self.value.chars().count();
+        self.anchor = self.cursor;
+        cx.notify();
+    }
+
+    fn on_select_all(&mut self, _: &InputSelectAll, _window: &mut Window, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.cursor = self.value.chars().count();
+        cx.notify();
+    }
+
+    fn on_copy(&mut self, _: &InputCopy, _window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.selection();
+        if start != end {
+            let text = self
+                .value
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn on_cut(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
+        let (start, end) = self.selection();
+        if start != end {
+            let text = self
+                .value
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>();
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.replace_chars(start, end, "");
+            self.changed(window, cx);
+        }
+    }
+
+    fn on_paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let (start, end) = self.selection();
+            self.replace_chars(start, end, &text);
+            self.changed(window, cx);
+        }
+    }
+
+    fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.clamp_cursor();
+        window.notify_text_input_changed(&self.focus_handle);
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+}
+
+impl Focusable for TextInput {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for TextInput {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        actual_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let start = utf16_to_char(&self.value, range_utf16.start);
+        let end = utf16_to_char(&self.value, range_utf16.end);
+        let actual = char_to_utf16(&self.value, start)..char_to_utf16(&self.value, end);
+        actual_range.replace(actual);
+        Some(self.value.chars().skip(start).take(end - start).collect())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let (start, end) = self.selection();
+        Some(UTF16Selection {
+            range: char_to_utf16(&self.value, start)..char_to_utf16(&self.value, end),
+            reversed: self.anchor > self.cursor,
+        })
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let start = utf16_to_char(&self.value, range_utf16.start);
+        let end = utf16_to_char(&self.value, range_utf16.end);
+        self.anchor = start;
+        self.cursor = end;
+        cx.notify();
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.value.chars().map(char::len_utf16).sum())
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (start, end) = match range_utf16 {
+            Some(range) => (
+                utf16_to_char(&self.value, range.start),
+                utf16_to_char(&self.value, range.end),
+            ),
+            None => self.selection(),
+        };
+        self.replace_chars(start, end, new_text);
+        self.changed(window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range_utf16: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(range_utf16, new_text, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let last_bounds = self.last_bounds?;
+        let start = utf16_to_char(&self.value, range_utf16.start);
+        let x = last_bounds.left() + self.last_char_width * start as f32;
+        Some(Bounds::new(
+            point(x, last_bounds.top()),
+            size(self.last_char_width, last_bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _position: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for TextInput {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .key_context("TextInput")
+            .track_focus(&self.focus_handle(cx))
+            .cursor(CursorStyle::IBeam)
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(0xFFFFFF))
+            .text_color(rgb(theme::TEXT))
+            .on_action(cx.listener(Self::on_backspace))
+            .on_action(cx.listener(Self::on_delete))
+            .on_action(cx.listener(Self::on_left))
+            .on_action(cx.listener(Self::on_right))
+            .on_action(cx.listener(Self::on_home))
+            .on_action(cx.listener(Self::on_end))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut))
+            .on_action(cx.listener(Self::on_paste))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
+            .child(InputElement { view: cx.entity() })
+    }
+}
+
+struct InputElement {
+    view: Entity<TextInput>,
+}
+
+struct InputPrepaint {
+    text: Option<ShapedLine>,
+    selection: Option<PaintQuad>,
+    cursor: Option<PaintQuad>,
+    focus_handle: FocusHandle,
+    char_width: Pixels,
+}
+
+impl Element for InputElement {
+    type RequestLayoutState = ();
+    type PrepaintState = InputPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view = self.view.read(cx);
+        let editor_font: Font = font("monospace");
+        let measure = shape_input("MMMMMMMMMM", &editor_font, rgb(theme::TEXT).into(), window);
+        let char_width = measure.width() / 10.0;
+        let text_color: Hsla = rgb(theme::TEXT).into();
+        let placeholder_color: Hsla = rgb(theme::TEXT_MUTED).into();
+
+        let (start, end) = view.selection();
+        let value_len = view.value.chars().count();
+        let cursor = view.cursor.min(value_len);
+
+        let (shaped, text_x) = if view.value.is_empty() {
+            let shaped = shape_input(&view.placeholder, &editor_font, placeholder_color, window);
+            (shaped, bounds.left() + px(4.0))
+        } else {
+            let shaped = shape_input(&view.value, &editor_font, text_color, window);
+            (shaped, bounds.left() + px(4.0))
+        };
+
+        let mut selection = None;
+        if start != end && !view.value.is_empty() {
+            let b1 = char_to_byte(&view.value, start);
+            let b2 = char_to_byte(&view.value, end);
+            let x1 = text_x + shaped.x_for_index(b1);
+            let x2 = text_x + shaped.x_for_index(b2);
+            selection = Some(fill(
+                Bounds::new(
+                    point(x1, bounds.top() + px(2.0)),
+                    size(x2 - x1, bounds.size.height - px(4.0)),
+                ),
+                gpui::rgba(theme::SELECTION),
+            ));
+        }
+        let cursor_quad = if view.focus_handle.is_focused(window) {
+            let byte = char_to_byte(&view.value, cursor);
+            let x = text_x + shaped.x_for_index(byte);
+            Some(fill(
+                Bounds::new(
+                    point(x, bounds.top() + px(2.0)),
+                    size(px(1.5), bounds.size.height - px(4.0)),
+                ),
+                rgb(theme::CURSOR),
+            ))
+        } else {
+            None
+        };
+
+        InputPrepaint {
+            text: Some(shaped),
+            selection,
+            cursor: cursor_quad,
+            focus_handle: view.focus_handle.clone(),
+            char_width,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.handle_input(
+            &prepaint.focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+        if let Some(sel) = prepaint.selection.take() {
+            window.paint_quad(sel);
+        }
+        if let Some(line) = prepaint.text.take() {
+            let _ = line.paint(
+                point(bounds.left() + px(4.0), bounds.top()),
+                bounds.size.height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+        if let Some(cursor) = prepaint.cursor.take() {
+            window.paint_quad(cursor);
+        }
+        let char_width = prepaint.char_width;
+        self.view.update(cx, |view, _cx| {
+            view.last_bounds = Some(bounds);
+            view.last_char_width = char_width;
+        });
+    }
+}
+
+fn shape_input(text: &str, font: &Font, color: Hsla, window: &mut Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let runs: &[TextRun] = if text.is_empty() {
+        &[]
+    } else {
+        std::slice::from_ref(&run)
+    };
+    window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(INPUT_FONT_SIZE),
+        runs,
+        None,
+    )
+}
+
+fn char_to_byte(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+fn char_to_utf16(text: &str, char_idx: usize) -> usize {
+    text.chars().take(char_idx).map(char::len_utf16).sum()
+}
+
+fn utf16_to_char(text: &str, utf16_idx: usize) -> usize {
+    let mut utf16 = 0;
+    for (i, ch) in text.chars().enumerate() {
+        if utf16 >= utf16_idx {
+            return i;
+        }
+        utf16 += ch.len_utf16();
+    }
+    text.chars().count()
+}

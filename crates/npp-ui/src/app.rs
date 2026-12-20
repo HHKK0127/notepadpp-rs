@@ -8,15 +8,31 @@ use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
+use npp_core::{Direction, SearchOptions};
 use npp_editor::EditorState;
 
 use crate::editor_view::{self, EditorView};
+use crate::text_input::{self, TextInput};
 use crate::theme;
 
 actions!(
     notepad,
     [
-        NewTab, OpenFile, SaveFile, SaveFileAs, CloseTab, QuitApp, NextTab, PrevTab,
+        NewTab,
+        OpenFile,
+        SaveFile,
+        SaveFileAs,
+        CloseTab,
+        QuitApp,
+        NextTab,
+        PrevTab,
+        OpenFind,
+        OpenReplace,
+        OpenGoToLine,
+        FindNext,
+        FindPrev,
+        ConfirmGoToLine,
+        ClosePanel,
     ]
 );
 
@@ -34,6 +50,23 @@ pub struct NotepadApp {
     status_message: Option<String>,
     /// Tab index waiting for the "save changes?" confirmation.
     pending_close: Option<usize>,
+    // ---- search / replace / go-to-line state ----------------------------
+    find_input: gpui::Entity<TextInput>,
+    replace_input: gpui::Entity<TextInput>,
+    goto_input: gpui::Entity<TextInput>,
+    find_open: bool,
+    replace_mode: bool,
+    goto_open: bool,
+    match_case: bool,
+    whole_word: bool,
+    regex: bool,
+    wrap_around: bool,
+    in_selection: bool,
+    backward: bool,
+    /// Original selection captured when an "In selection" search starts.
+    search_scope: Option<(usize, usize)>,
+    /// Whether the "In selection" scope has been captured for this search.
+    search_scope_ready: bool,
 }
 
 impl NotepadApp {
@@ -46,6 +79,20 @@ impl NotepadApp {
             focus_handle: cx.focus_handle(),
             status_message: None,
             pending_close: None,
+            find_input: cx.new(|cx| TextInput::new("Find what", cx)),
+            replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
+            goto_input: cx.new(|cx| TextInput::new("Line number", cx)),
+            find_open: false,
+            replace_mode: false,
+            goto_open: false,
+            match_case: false,
+            whole_word: false,
+            regex: false,
+            wrap_around: true,
+            in_selection: false,
+            backward: false,
+            search_scope: None,
+            search_scope_ready: false,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -243,6 +290,361 @@ impl NotepadApp {
         }
     }
 
+    // ---- search / replace / go-to-line -----------------------------------
+
+    fn current_options(&self, direction: Direction) -> SearchOptions {
+        SearchOptions {
+            match_case: self.match_case,
+            whole_word: self.whole_word,
+            regex: self.regex,
+            wrap_around: self.wrap_around,
+            search_in_selection: self.in_selection,
+            direction,
+        }
+    }
+
+    fn pattern(&self, cx: &Context<Self>) -> String {
+        self.find_input.read(cx).value().to_string()
+    }
+
+    fn replacement(&self, cx: &Context<Self>) -> String {
+        self.replace_input.read(cx).value().to_string()
+    }
+
+    fn focus_find_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.find_input.focus_handle(cx), cx);
+    }
+
+    /// Capture the current selection as the search scope when "In selection"
+    /// is enabled and no scope has been established yet.
+    fn ensure_search_scope(
+        &mut self,
+        opts: &SearchOptions,
+        view: &gpui::Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) {
+        if opts.search_in_selection {
+            if !self.search_scope_ready {
+                let (start, end) = view.read(cx).state.selection();
+                self.search_scope = if start != end {
+                    Some((start, end))
+                } else {
+                    None
+                };
+                self.search_scope_ready = true;
+            }
+        } else {
+            self.search_scope = None;
+            self.search_scope_ready = false;
+        }
+    }
+
+    fn active_scope(&self, opts: &SearchOptions) -> Option<(usize, usize)> {
+        if opts.search_in_selection {
+            self.search_scope
+        } else {
+            None
+        }
+    }
+
+    fn do_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Find: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let opts = self.current_options(if forward {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        });
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let (result, (sel_start, sel_end)) = {
+            let v = view.read(cx);
+            (
+                v.state.find_all_in_range(&pattern, &opts, scope),
+                v.state.selection(),
+            )
+        };
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+                let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
+        };
+        if matches.is_empty() {
+            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            cx.notify();
+            return;
+        }
+        let index = if forward {
+            matches
+                .iter()
+                .position(|&(start, _)| start >= sel_end)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&(_, end)| end <= sel_start)
+                .unwrap_or(matches.len() - 1)
+        };
+        let (match_start, match_end) = matches[index];
+        let total = matches.len();
+        let _ = view.update(cx, |v, cx| {
+            v.state.set_selection(match_start, match_end);
+            v.set_search_highlights(matches, Some(index), cx);
+            v.reveal_cursor(cx);
+        });
+        self.status_message = Some(format!(
+            "Match {} of {} for \"{pattern}\"",
+            index + 1,
+            total
+        ));
+        cx.notify();
+    }
+
+    fn do_count(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Count: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope);
+        match result {
+            Ok(matches) => {
+                let count = matches.len();
+                let _ = view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
+                self.status_message = Some(format!("Count: {count} match(es) for \"{pattern}\""));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn do_replace(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Replace: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.replacement(cx);
+        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+
+        let (selection, selected_text) = {
+            let v = view.read(cx);
+            (v.state.selection(), v.state.selected_text())
+        };
+        let mut matched: Option<String> = None;
+        if selection.0 != selection.1 && !selected_text.is_empty() {
+            let mut o = opts.clone();
+            o.search_in_selection = false;
+            match npp_core::find::find_all(&selected_text, &pattern, &o, None) {
+                Ok(ms) if ms.len() == 1 && ms[0].start == 0 && ms[0].end == selected_text.len() => {
+                    if let Ok((text, 1)) = npp_core::find::replace_all(
+                        &selected_text,
+                        &pattern,
+                        &replacement,
+                        &o,
+                        None,
+                    ) {
+                        matched = Some(text);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.status_message = Some(format!("Replace failed: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(new_text) = matched {
+            let old_len = selection.1 - selection.0;
+            let new_len = new_text.chars().count();
+            let _ = view.update(cx, |v, cx| v.replace_selection(&new_text, cx));
+            if let Some((scope_start, scope_end)) = self.search_scope {
+                let adjusted = (scope_end as isize + new_len as isize - old_len as isize)
+                    .max(scope_start as isize) as usize;
+                self.search_scope = Some((scope_start, adjusted));
+            }
+            self.status_message = Some("Replaced 1 occurrence".to_string());
+            let forward = !self.backward;
+            self.do_find(forward, cx);
+        } else {
+            let forward = !self.backward;
+            self.do_find(forward, cx);
+        }
+    }
+
+    fn do_replace_all(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Replace: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.replacement(cx);
+        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view.update(cx, |v, cx| {
+            let result = v
+                .state
+                .replace_all_in_range(&pattern, &replacement, &opts, scope);
+            if matches!(result, Ok(n) if n > 0) {
+                v.clear_search_highlights(cx);
+                v.reveal_cursor(cx);
+            }
+            result
+        });
+        match result {
+            Ok(count) => {
+                self.search_scope = None;
+                self.search_scope_ready = false;
+                self.status_message = Some(format!("Replaced {count} occurrence(s)"));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Replace failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let raw = self.goto_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_message = Some("Go to line: enter a line number".to_string());
+            cx.notify();
+            return;
+        }
+        let line_count = view.read(cx).state.line_count();
+        let parsed = raw.parse::<usize>();
+        let line = match parsed {
+            Ok(n) if n >= 1 && n <= line_count => n,
+            _ => {
+                self.status_message =
+                    Some(format!("Line \"{raw}\" is out of range (1..={line_count})"));
+                cx.notify();
+                return;
+            }
+        };
+        let target = view
+            .read(cx)
+            .state
+            .line_char_range(line - 1)
+            .map(|(s, _)| s);
+        if let Some(char_idx) = target {
+            let _ = view.update(cx, |v, cx| {
+                v.state.set_cursor(char_idx, false);
+                v.reveal_cursor(cx);
+            });
+            self.status_message = Some(format!("Go to line {line}"));
+        }
+        self.goto_open = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn on_open_find(&mut self, _: &OpenFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.replace_mode = false;
+        self.goto_open = false;
+        self.search_scope = None;
+        self.search_scope_ready = false;
+        self.focus_find_input(window, cx);
+        cx.notify();
+    }
+
+    fn on_open_replace(&mut self, _: &OpenReplace, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = true;
+        self.replace_mode = true;
+        self.goto_open = false;
+        self.search_scope = None;
+        self.search_scope_ready = false;
+        self.focus_find_input(window, cx);
+        cx.notify();
+    }
+
+    fn on_open_goto_line(&mut self, _: &OpenGoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.goto_open = true;
+        let _ = self.goto_input.update(cx, |input, cx| input.clear(cx));
+        window.focus(&self.goto_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn on_find_next(&mut self, _: &FindNext, _window: &mut Window, cx: &mut Context<Self>) {
+        let forward = !self.backward;
+        self.do_find(forward, cx);
+    }
+
+    fn on_find_prev(&mut self, _: &FindPrev, _window: &mut Window, cx: &mut Context<Self>) {
+        let forward = self.backward;
+        self.do_find(forward, cx);
+    }
+
+    fn on_confirm_goto_line(
+        &mut self,
+        _: &ConfirmGoToLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_goto(window, cx);
+    }
+
+    fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_close.is_some() {
+            self.pending_close = None;
+            cx.notify();
+        } else if self.goto_open {
+            self.goto_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.find_open {
+            self.find_open = false;
+            if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+                let _ = view.update(cx, |v, cx| v.clear_search_highlights(cx));
+            }
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
     // ---- rendering -------------------------------------------------------
 
     fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -429,6 +831,235 @@ impl NotepadApp {
             .child(div().text_color(rgb(theme::TEXT_MUTED)).child(message))
     }
 
+    fn render_find_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let input_box = |input: gpui::Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::CHROME_BORDER))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child("Find:"),
+            )
+            .child(input_box(self.find_input.clone()))
+            .child(panel_button(
+                "Find Next",
+                "find-next",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    let forward = !this.backward;
+                    this.do_find(forward, cx);
+                }),
+            ))
+            .child(panel_button(
+                "Find Prev",
+                "find-prev",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    let forward = this.backward;
+                    this.do_find(forward, cx);
+                }),
+            ))
+            .child(panel_button(
+                "Count",
+                "find-count",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_count(cx);
+                }),
+            ))
+            .child(panel_button(
+                "Close",
+                "find-close",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_close_panel(&ClosePanel, window, cx);
+                }),
+            ));
+
+        let replace_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child("Replace:"),
+            )
+            .child(input_box(self.replace_input.clone()))
+            .child(panel_button(
+                "Replace",
+                "replace-one",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_replace(cx);
+                }),
+            ))
+            .child(panel_button(
+                "Replace All",
+                "replace-all",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_replace_all(cx);
+                }),
+            ));
+
+        let options_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().w(px(64.0)).flex_shrink_0())
+            .child(toggle_chip(
+                "Match case",
+                "opt-match-case",
+                self.match_case,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.match_case = !this.match_case;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                "Whole word",
+                "opt-whole-word",
+                self.whole_word,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.whole_word = !this.whole_word;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                "Regex",
+                "opt-regex",
+                self.regex,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.regex = !this.regex;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                "Wrap around",
+                "opt-wrap",
+                self.wrap_around,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.wrap_around = !this.wrap_around;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                "In selection",
+                "opt-in-selection",
+                self.in_selection,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.in_selection = !this.in_selection;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                "Backward",
+                "opt-backward",
+                self.backward,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.backward = !this.backward;
+                    cx.notify();
+                }),
+            ));
+
+        div()
+            .key_context("FindPanel")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(rgb(theme::PANEL_BG))
+            .border_t_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(find_row)
+            .children(self.replace_mode.then_some(replace_row))
+            .child(options_row)
+    }
+
+    fn render_goto_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .key_context("GoToPanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(340.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child("Go to line:")
+                    .child(
+                        div()
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.goto_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                "Go",
+                                "goto-go",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_goto(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Cancel",
+                                "goto-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.goto_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -526,6 +1157,8 @@ impl Render for NotepadApp {
         let dialog = self
             .pending_close
             .map(|index| self.render_confirm_dialog(index, cx));
+        let find_panel = self.find_open.then(|| self.render_find_panel(cx));
+        let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -537,6 +1170,13 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
+            .on_action(cx.listener(Self::on_open_find))
+            .on_action(cx.listener(Self::on_open_replace))
+            .on_action(cx.listener(Self::on_open_goto_line))
+            .on_action(cx.listener(Self::on_find_next))
+            .on_action(cx.listener(Self::on_find_prev))
+            .on_action(cx.listener(Self::on_confirm_goto_line))
+            .on_action(cx.listener(Self::on_close_panel))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -559,7 +1199,9 @@ impl Render for NotepadApp {
                     .overflow_hidden()
                     .children(active_view),
             )
+            .children(find_panel)
             .child(self.render_status_bar(cx))
+            .children(goto_dialog)
             .children(dialog)
     }
 }
@@ -579,6 +1221,57 @@ fn dialog_button(
         .bg(rgb(0xF7F7F7))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn panel_button(
+    label: &'static str,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(2.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .bg(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn toggle_chip(
+    label: &'static str,
+    id: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let border = if active {
+        rgb(theme::ACCENT)
+    } else {
+        rgb(theme::CHROME_BORDER)
+    };
+    let bg = if active { rgb(0xDCE8FF) } else { rgb(0xFFFFFF) };
+    let fg = if active {
+        rgb(theme::ACCENT)
+    } else {
+        rgb(theme::TEXT)
+    };
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_md()
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE8F0FF)))
         .on_click(on_click)
         .child(label)
 }
@@ -612,6 +1305,25 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-q", QuitApp, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("ctrl-f", OpenFind, None),
+        KeyBinding::new("ctrl-h", OpenReplace, None),
+        KeyBinding::new("ctrl-g", OpenGoToLine, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrev, None),
+        KeyBinding::new("escape", ClosePanel, None),
+        KeyBinding::new("enter", FindNext, Some("FindPanel")),
+        KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
+        // Text inputs in the find / replace / go-to-line panels
+        KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
+        KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),
+        KeyBinding::new("left", text_input::InputLeft, Some("TextInput")),
+        KeyBinding::new("right", text_input::InputRight, Some("TextInput")),
+        KeyBinding::new("home", text_input::InputHome, Some("TextInput")),
+        KeyBinding::new("end", text_input::InputEnd, Some("TextInput")),
+        KeyBinding::new("ctrl-a", text_input::InputSelectAll, Some("TextInput")),
+        KeyBinding::new("ctrl-c", text_input::InputCopy, Some("TextInput")),
+        KeyBinding::new("ctrl-x", text_input::InputCut, Some("TextInput")),
+        KeyBinding::new("ctrl-v", text_input::InputPaste, Some("TextInput")),
         // Editor
         KeyBinding::new("backspace", editor_view::Backspace, Some("Editor")),
         KeyBinding::new("delete", editor_view::Delete, Some("Editor")),

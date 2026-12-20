@@ -6,7 +6,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M1 編集機能）
+## 現在の状態（M2 検索・置換・移動）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -16,7 +16,13 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
   - 可視行のみを整形・描画する仮想化、縦横スクロール、スクロールバー、キャレット自動スクロール
   - 現在行ハイライト、行操作（複製・削除・上下移動）、インデント/アンインデント、自動インデント、タブ⇔スペース
+  - 検索結果ハイライト（全一致＋現在の一致を強調）
   - ステータスバー（Ln / Col / Sel / 文字数 / EOL（混在表示対応）/ 文字コード / 言語 / 行数）
+- 検索・置換（`npp-core::find` + 検索パネル）
+  - リテラル / 正規表現（`regex` クレート）
+  - 大文字小文字の区別、単語単位、ループ（折り返し）、選択範囲内、後方検索
+  - Find Next / Find Prev / Count / Replace / Replace All
+- Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI 暫定）
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
 - Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
@@ -49,7 +55,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M1）
+## キーバインド（M2）
 
 ```text
 Ctrl+N          新規タブ
@@ -60,6 +66,12 @@ Ctrl+W          タブを閉じる
 Ctrl+Tab        次のタブ
 Ctrl+Shift+Tab  前のタブ
 Ctrl+Q          終了
+
+Ctrl+F          検索パネル
+Ctrl+H          置換パネル
+Ctrl+G          Go To Line
+F3 / Shift+F3   次の一致 / 前の一致
+Esc             パネルを閉じる / ダイアログをキャンセル
 
 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z   Undo / Redo
 Ctrl+A                          全選択
@@ -75,6 +87,9 @@ Ctrl+L                          現在行を削除
 Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
 ホイール / Shift+ホイール        縦スクロール / 横スクロール
 ```
+
+検索パネルのオプション（Match case / Whole word / Regex / Wrap around / In selection /
+Backward）はパネル上のチップで切り替えます。
 
 ## 移植方針
 

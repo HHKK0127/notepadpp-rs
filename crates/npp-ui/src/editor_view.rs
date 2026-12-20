@@ -83,6 +83,10 @@ pub struct EditorView {
     scroll_x: Pixels,
     viewport_height: Pixels,
     viewport_width: Pixels,
+    /// Search matches as character ranges, sorted by start.
+    search_matches: Vec<(usize, usize)>,
+    /// Index into `search_matches` of the current match.
+    search_current: Option<usize>,
 }
 
 impl EditorView {
@@ -98,7 +102,46 @@ impl EditorView {
             scroll_x: px(0.0),
             viewport_height: px(0.0),
             viewport_width: px(0.0),
+            search_matches: Vec::new(),
+            search_current: None,
         }
+    }
+
+    pub fn set_search_highlights(
+        &mut self,
+        matches: Vec<(usize, usize)>,
+        current: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_matches = matches;
+        self.search_current = current;
+        cx.notify();
+    }
+
+    pub fn clear_search_highlights(&mut self, cx: &mut Context<Self>) {
+        if !self.search_matches.is_empty() || self.search_current.is_some() {
+            self.search_matches.clear();
+            self.search_current = None;
+            cx.notify();
+        }
+    }
+
+    /// Replace the current selection with `text` (used by the replace panel).
+    pub fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
+        let (start, end) = self.state.selection();
+        self.state.replace_chars(start, end, text);
+        self.marked_range = None;
+        self.search_matches.clear();
+        self.search_current = None;
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    /// Scroll so the caret is visible and repaint (used after programmatic
+    /// cursor moves such as find / go-to-line).
+    pub fn reveal_cursor(&mut self, cx: &mut Context<Self>) {
+        self.ensure_cursor_visible();
+        cx.notify();
     }
 
     fn after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -106,6 +149,13 @@ impl EditorView {
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Text changed: drop stale search highlights and notify IME/clipboard.
+    fn after_content_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.search_matches.clear();
+        self.search_current = None;
+        self.after_edit(window, cx);
     }
 
     fn clamp_scroll(&mut self) {
@@ -146,31 +196,31 @@ impl EditorView {
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         self.state.backspace();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         self.state.delete_forward();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         self.state.insert_newline_auto_indent();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.state.insert_tab();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_unindent(&mut self, _: &Unindent, window: &mut Window, cx: &mut Context<Self>) {
         self.state.unindent_lines();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_duplicate_line(
@@ -181,26 +231,26 @@ impl EditorView {
     ) {
         self.state.duplicate_line();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
         self.state.delete_line();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.move_lines(true) {
             self.marked_range = None;
-            self.after_edit(window, cx);
+            self.after_content_change(window, cx);
         }
     }
 
     fn on_move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.move_lines(false) {
             self.marked_range = None;
-            self.after_edit(window, cx);
+            self.after_content_change(window, cx);
         }
     }
 
@@ -316,13 +366,13 @@ impl EditorView {
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         self.state.undo();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
         self.state.redo();
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn on_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
@@ -337,7 +387,7 @@ impl EditorView {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.state.backspace();
-            self.after_edit(window, cx);
+            self.after_content_change(window, cx);
         }
     }
 
@@ -345,7 +395,7 @@ impl EditorView {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.state.insert_str(&text);
             self.marked_range = None;
-            self.after_edit(window, cx);
+            self.after_content_change(window, cx);
         }
     }
 
@@ -547,7 +597,7 @@ impl EntityInputHandler for EditorView {
             self.state.insert_str(new_text);
         }
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -580,7 +630,7 @@ impl EntityInputHandler for EditorView {
             let e = start + utf16_offset_to_char(new_text, sel.end);
             self.state.set_selection(s, e);
         }
-        self.after_edit(window, cx);
+        self.after_content_change(window, cx);
     }
 
     fn bounds_for_range(
@@ -696,6 +746,7 @@ struct PrepaintState {
     numbers: Vec<ShapedLine>,
     first_line: usize,
     selections: Vec<PaintQuad>,
+    search_highlights: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     active_line: Option<PaintQuad>,
     char_width: Pixels,
@@ -775,6 +826,7 @@ impl Element for EditorElement {
         let mut lines = Vec::with_capacity(last_line - first_line + 1);
         let mut numbers = Vec::with_capacity(last_line - first_line + 1);
         let mut selections = Vec::new();
+        let mut search_highlights = Vec::new();
         let mut cursor = None;
         let mut active_line = None;
 
@@ -813,6 +865,46 @@ impl Element for EditorElement {
                     ),
                     rgba(theme::ACTIVE_LINE),
                 ));
+            }
+
+            // Search match highlights (all matches; current one in orange).
+            if !view.search_matches.is_empty() {
+                let has_newline = line_end_char < state.char_len();
+                let first_match = view
+                    .search_matches
+                    .partition_point(|m| m.1 <= line_start_char);
+                for (mi, &(m_start, m_end)) in
+                    view.search_matches.iter().enumerate().skip(first_match)
+                {
+                    if m_start > line_end_char || m_start >= m_end {
+                        if m_start > line_end_char {
+                            break;
+                        }
+                        continue;
+                    }
+                    let content_start = m_start.max(line_start_char).min(line_end_char);
+                    let content_end = m_end.min(line_end_char).max(content_start);
+                    let b1 = byte_index_of_char(&line_text, content_start - line_start_char);
+                    let b2 = byte_index_of_char(&line_text, content_end - line_start_char);
+                    let x1 = shaped.x_for_index(b1);
+                    let mut x2 = shaped.x_for_index(b2);
+                    if m_end > line_end_char && has_newline {
+                        x2 = x2.max(x1 + px(4.0));
+                    }
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        let color = if view.search_current == Some(mi) {
+                            rgba(theme::SEARCH_CURRENT)
+                        } else {
+                            rgba(theme::SEARCH_MATCH)
+                        };
+                        search_highlights.push(fill(
+                            Bounds::new(point(left, line_top), size(right - left, line_height)),
+                            color,
+                        ));
+                    }
+                }
             }
 
             if has_selection && sel_end > line_start_char && sel_start <= line_end_char {
@@ -882,6 +974,7 @@ impl Element for EditorElement {
             numbers,
             first_line,
             selections,
+            search_highlights,
             cursor,
             active_line,
             char_width,
@@ -912,6 +1005,9 @@ impl Element for EditorElement {
 
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
+        }
+        for quad in prepaint.search_highlights.drain(..) {
+            window.paint_quad(quad);
         }
         for quad in prepaint.selections.drain(..) {
             window.paint_quad(quad);

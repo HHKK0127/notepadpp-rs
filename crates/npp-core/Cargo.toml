@@ -8,3 +8,6 @@ license.workspace = true
 [lib]
 name = "npp_core"
 path = "src/lib.rs"
+
+[dependencies]
+regex.workspace = true

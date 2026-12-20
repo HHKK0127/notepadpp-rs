@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod editor_view;
+pub mod text_input;
 pub mod theme;
 
 pub use app::{NotepadApp, run};

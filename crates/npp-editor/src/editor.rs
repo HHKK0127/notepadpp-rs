@@ -1,6 +1,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use npp_core::find::{self, FindError, SearchOptions};
 use npp_core::{Document, Encoding, Eol, Language, detect_language};
 use ropey::Rope;
 
@@ -747,6 +748,113 @@ impl EditorState {
         self.preferred_col = None;
     }
 
+    // ---- search / replace -------------------------------------------------
+
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        self.rope.char_to_byte(char_idx.min(self.char_len()))
+    }
+
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        self.rope.byte_to_char(byte_idx.min(self.rope.len_bytes()))
+    }
+
+    /// Find the next match from `from` (character index), optionally restricted
+    /// to `range_chars`.
+    pub fn find_next_from(
+        &self,
+        pattern: &str,
+        opts: &SearchOptions,
+        from: usize,
+        range_chars: Option<(usize, usize)>,
+    ) -> Result<Option<(usize, usize)>, FindError> {
+        let text = self.text();
+        let from = self.char_to_byte(from);
+        let range = range_chars.map(|(s, e)| (self.char_to_byte(s), self.char_to_byte(e)));
+        let m = find::find_next(&text, pattern, from, opts, range)?;
+        Ok(m.map(|m| (self.byte_to_char(m.start), self.byte_to_char(m.end))))
+    }
+
+    /// Find the next match starting at the caret (character indices).
+    pub fn find_next(
+        &self,
+        pattern: &str,
+        opts: &SearchOptions,
+    ) -> Result<Option<(usize, usize)>, FindError> {
+        let range = if opts.search_in_selection && self.has_selection() {
+            Some(self.selection())
+        } else {
+            None
+        };
+        self.find_next_from(pattern, opts, self.head, range)
+    }
+
+    /// All matches in the document (or selection), in character indices.
+    pub fn find_all(
+        &self,
+        pattern: &str,
+        opts: &SearchOptions,
+    ) -> Result<Vec<(usize, usize)>, FindError> {
+        let range = if opts.search_in_selection && self.has_selection() {
+            Some(self.selection())
+        } else {
+            None
+        };
+        self.find_all_in_range(pattern, opts, range)
+    }
+
+    /// All matches within an explicit character range (or the whole document).
+    pub fn find_all_in_range(
+        &self,
+        pattern: &str,
+        opts: &SearchOptions,
+        range_chars: Option<(usize, usize)>,
+    ) -> Result<Vec<(usize, usize)>, FindError> {
+        let text = self.text();
+        let range = range_chars.map(|(s, e)| (self.char_to_byte(s), self.char_to_byte(e)));
+        let matches = find::find_all(&text, pattern, opts, range)?;
+        Ok(matches
+            .into_iter()
+            .map(|m| (self.byte_to_char(m.start), self.byte_to_char(m.end)))
+            .collect())
+    }
+
+    /// Replace every match (one undo step). Returns the number of replacements.
+    pub fn replace_all(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        opts: &SearchOptions,
+    ) -> Result<usize, FindError> {
+        let range = if opts.search_in_selection && self.has_selection() {
+            Some(self.selection())
+        } else {
+            None
+        };
+        self.replace_all_in_range(pattern, replacement, opts, range)
+    }
+
+    /// Replace every match inside an explicit character range (or the whole
+    /// document) as a single undo step.
+    pub fn replace_all_in_range(
+        &mut self,
+        pattern: &str,
+        replacement: &str,
+        opts: &SearchOptions,
+        range_chars: Option<(usize, usize)>,
+    ) -> Result<usize, FindError> {
+        let text = self.text();
+        let range = range_chars.map(|(s, e)| (self.char_to_byte(s), self.char_to_byte(e)));
+        let (new_text, count) = find::replace_all(&text, pattern, replacement, opts, range)?;
+        if count > 0 {
+            let head = self.head;
+            let len = self.char_len();
+            self.replace_chars(0, len, &new_text);
+            let new_len = self.char_len();
+            self.set_cursor(head.min(new_len), false);
+        }
+        Ok(count)
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(edit) = self.undo_stack.pop() else {
             return false;
@@ -1100,6 +1208,66 @@ mod tests {
         assert_eq!(ed.text(), "ab      ");
         ed.insert_newline_auto_indent();
         assert_eq!(ed.text(), "ab      \n");
+    }
+
+    #[test]
+    fn search_and_replace_in_editor() {
+        let mut ed = editor_with("foo bar foo\nbaz foo");
+        let mut opts = SearchOptions::default();
+        ed.set_cursor(0, false);
+        let m = ed.find_next("foo", &opts).unwrap().unwrap();
+        assert_eq!(m, (0, 3));
+        ed.set_selection(m.0, m.1);
+        ed.set_cursor(3, false);
+        let m = ed.find_next("foo", &opts).unwrap().unwrap();
+        assert_eq!(m, (8, 11));
+        // Backward from the end of the document.
+        opts.direction = npp_core::Direction::Backward;
+        ed.set_cursor(ed.char_len(), false);
+        let m = ed.find_next("foo", &opts).unwrap().unwrap();
+        assert_eq!(m, (16, 19));
+        // In selection only.
+        opts.search_in_selection = true;
+        opts.wrap_around = false;
+        ed.set_selection(0, 7);
+        let all = ed.find_all("foo", &opts).unwrap();
+        assert_eq!(all, vec![(0, 3)]);
+        // Replace all is a single undo step.
+        opts.search_in_selection = false;
+        let count = ed.replace_all("foo", "qux", &opts).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(ed.text(), "qux bar qux\nbaz qux");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "foo bar foo\nbaz foo");
+        // Regex + unicode (char index vs byte offset).
+        let mut re = SearchOptions::default();
+        re.regex = true;
+        let ed2 = editor_with("日本語123テスト");
+        let m = ed2.find_next(r"\d+", &re).unwrap().unwrap();
+        assert_eq!(m, (3, 6));
+        assert_eq!(ed2.text_in_char_range(m.0, m.1), "123");
+    }
+
+    #[test]
+    fn search_and_replace_in_explicit_range() {
+        let mut ed = editor_with("foo foo foo");
+        let opts = SearchOptions::default();
+        let all = ed.find_all_in_range("foo", &opts, Some((4, 11))).unwrap();
+        assert_eq!(all, vec![(4, 7), (8, 11)]);
+        let count = ed
+            .replace_all_in_range("foo", "x", &opts, Some((4, 11)))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(ed.text(), "foo x x");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "foo foo foo");
+        let mut backward = SearchOptions::default();
+        backward.direction = npp_core::Direction::Backward;
+        let m = ed
+            .find_next_from("foo", &backward, 8, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m, (4, 7));
     }
 
     #[test]

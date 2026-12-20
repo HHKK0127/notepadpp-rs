@@ -16,3 +16,7 @@ pub const STATUS_BG: u32 = 0xECECEC;
 pub const TEXT: u32 = 0x1E1E1E;
 pub const TEXT_MUTED: u32 = 0x606060;
 pub const ACCENT: u32 = 0x2F6FDE;
+/// Search match background and the currently selected match (RGBA).
+pub const SEARCH_MATCH: u32 = 0xFFE97A99;
+pub const SEARCH_CURRENT: u32 = 0xFFB347CC;
+pub const PANEL_BG: u32 = 0xF3F3F3;
