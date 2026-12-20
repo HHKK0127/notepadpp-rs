@@ -2,27 +2,21 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 92d6d6737c578982535572b4f44d969388f3c76e -->
+<!-- hash: f662414d47923bb890aa078e8d0ad7217d58d9d8 -->
 
 ## todo
 
-- [ ] ` #5.01` npp-core::style: stylers.model.xml の解析（スタイル名・色・フォント）と既定テーマ
-- [ ] ` #5.02` npp-core::lexer: トークナイザ基盤（キーワード/コメント/文字列/数値/演算子のトークン化、langs.model.xml のキーワード利用）
-- [ ] ` #5.03` 主要レクサー実装（C/C++・Python・JS/JSON・Rust・Markdown・HTML/XML・Shell 等を優先度順）
-- [ ] ` #5.04` npp-ui: トークン別の色付き描画（TextRun）と現在行・検索ハイライトとの共存
 - [ ] `   #06` M5: エディタ UI 拡張（分割ビュー・マクロ・設定ダイアログ等）
 - [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
-
-## in_progress
-
-- [ ] `   #05` M4: シンタックスハイライト（stylers.model.xml / Lexilla 移植）
 
 ## done
 
 - [x] `   #01` M0: 土台（ワークスペース・npp-core・npp-editor・GPUI UI）
   > M0 土台を実装（npp-core/npp-editor/npp-ui/npp-app、GPUI ウィンドウ起動確認、テスト23件通過） commit: c25d645
+  > 履歴書き換え（作者匿名化）でハッシュ変更: c25d645 -> d0d5a74
 - [x] `   #02` M1: 編集機能の充実（仮想化・行操作・折り返し・未保存確認）
   > M1 実装（仮想化・スクロール・行単位 EOL 保持・行操作・インデント・未保存確認・D&D）。word wrap 等は M1.1 候補 commit: 00e763b
+  > 履歴書き換え（作者匿名化）でハッシュ変更: 00e763b -> 280a39f
 - [x] ` #2.01` 行単位 EOL 保持（Scintilla line-end モデル）
   > M1 実装・テスト通過（commit 00e763b） commit: 00e763b
 - [x] ` #2.02` エディタ仮想化・スクロール・キャレット自動スクロール
@@ -33,6 +27,7 @@
   > M1 実装・テスト通過（commit 00e763b） commit: 00e763b
 - [x] `   #03` M2: 検索・置換・移動（FindReplaceDlg / GoToLineDlg 移植）
   > M2 実装（検索・置換エンジン、検索パネル、Go To Line、ハイライト、F3）。ブックマーク等は M2.1 候補 commit: faf1a5d
+  > 履歴書き換え（作者匿名化）でハッシュ変更: faf1a5d -> 7489693
 - [x] ` #3.01` 検索エンジン npp-core::find（リテラル/正規表現/オプション/前後/折り返し/選択範囲/置換）
   > npp-core::find 実装（リテラル/正規表現/大小文字/単語単位/前後/折り返し/選択範囲/置換）。テスト7件 commit: faf1a5d
 - [x] ` #3.02` 検索・置換パネル UI とテキスト入力
@@ -43,6 +38,7 @@
   > 検索結果ハイライト（全一致＋現在の一致）、F3/Shift+F3 連続検索、テスト（find 範囲指定） commit: faf1a5d
 - [x] `   #04` M3: 設定・文字コード・言語定義（Parameters / langs.model.xml 移植）
   > M3 実装（全コードページ・langs.model.xml 解析・設定・ステータスバー切替）。OEM/DOS ページ・設定ダイアログ UI・ローカライズは持ち越し commit: c5ffe2e
+  > 履歴書き換え（作者匿名化）でハッシュ変更: c5ffe2e -> b937560
 - [x] ` #4.01` npp-core::encoding に全コードページ対応（encoding_rs。Shift_JIS/GBK/Big5/EUC-KR/Windows-125x/ISO-8859-x 等）
   > npp-core::encoding を encoding_rs で全コードページ対応（Windows-125x/ISO-8859-x/Shift_JIS/GBK/Big5/EUC-KR/TIS-620/KOI8/Mac/OEM866）。CODE_PAGES 一覧、表現不能は ? 置換＋UTF-8 フォールバック保存 commit: c5ffe2e
 - [x] ` #4.02` npp-core::language で langs.model.xml を埋め込み・解析（名前/拡張子/コメント構文/キーワード）
@@ -51,4 +47,14 @@
   > npp-core::config 実装（Config/serde JSON、、config.xml サブセット読み書き、apply_new_document、最近使ったファイル管理） commit: c5ffe2e
 - [x] ` #4.04` npp-ui: ステータスバーのドロップダウンで EOL・文字コード・言語を切り替え、設定を反映
   > npp-ui ステータスバーの EOL/文字コード/言語ドロップダウン、設定の起動時適用、最近使ったファイル更新。Esc で閉じる commit: c5ffe2e
+- [x] `   #05` M4: シンタックスハイライト（stylers.model.xml / Lexilla 移植）
+  > M4 実装（stylers.model.xml 解析・行単位レクサー・色付き描画・E2Eテスト）。簡易トークナイザ/UDL/フォント適用は持ち越し。README と移植計画に反映 commit: c12b231
+  > 履歴書き換え（作者匿名化）でハッシュ変更: b10f86e -> f71d4ee, 796d371 -> 6bd3d13, docs 8785b30 -> c12b231。git user.name/email を匿名に変更（今後も匿名）
+- [x] ` #5.01` npp-core::style: stylers.model.xml の解析（スタイル名・色・フォント）と既定テーマ
+- [x] ` #5.02` npp-core::lexer: トークナイザ基盤（キーワード/コメント/文字列/数値/演算子のトークン化、langs.model.xml のキーワード利用）
+  > npp-core::lexer 実装（行単位トークナイザ、LexState 持ち越し、TokenKind、C系/Python/Hash/Markup/Markdown の LexerKind、langs.model.xml のキーワード・コメント構文を利用）。テスト8件 commit: b10f86e
+- [x] ` #5.03` 主要レクサー実装（C/C++・Python・JS/JSON・Rust・Markdown・HTML/XML・Shell 等を優先度順）
+  > 主要レクサーを LexerKind でカバー（C/C++/C#/Java/JS/JSON/Rust/Go/CSS/TS/Swift、Python、bash/yaml/toml/ini/makefile、HTML/XML、Markdown）。色解決のE2Eテスト追加 commit: 796d371
+- [x] ` #5.04` npp-ui: トークン別の色付き描画（TextRun）と現在行・検索ハイライトとの共存
+  > npp-ui: 可視行のみトークン化し stylers の色+bold/italic で TextRun 描画。行頭状態キャッシュと version/change_line による差分再レキシング。現在行・検索ハイライトと共存 commit: b10f86e
 
