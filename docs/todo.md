@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: bf2a91a64f4f64e95874bdfc9b4cdfbfb75780c3 -->
+<!-- hash: b74eff9c69739503f2c9fcdaaa8711d9143da20b -->
 
 ## todo
 
@@ -74,4 +74,6 @@
   > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
 - [x] ` #6.08` タブのドラッグ&amp;ドロップ（並べ替え・分割ビューのペイン間移動）
   > タブのドラッグ&ドロップ実装（on_drag/on_drop。タブをドラッグして並べ替え、分割ビューのペインへドロップでそのペインに表示。active/secondary を追従） commit: a394331
+- [x] ` #6.09` 選択テキストのドラッグ移動（掴んで別位置へ移動）
+  > 選択テキストのドラッグ移動を実装（選択範囲内でマウス押下→4px 超でドラッグ開始→ドロップ位置へ移動。npp-editor::move_selection_to にテスト追加。移動しないクリックは選択解除） commit: 57f76e8
 
