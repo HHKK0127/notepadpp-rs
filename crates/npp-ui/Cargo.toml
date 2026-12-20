@@ -14,6 +14,7 @@ npp-core.workspace = true
 npp-editor.workspace = true
 npp-plugin.workspace = true
 gpui.workspace = true
+smol.workspace = true
 gpui_platform.workspace = true
 unicode-segmentation.workspace = true
 rfd.workspace = true

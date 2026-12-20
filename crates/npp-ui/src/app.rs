@@ -204,6 +204,8 @@ pub struct NotepadApp {
     loc: npp_core::Localization,
     /// Registered plugins.
     plugins: npp_plugin::PluginRegistry,
+    /// Crash-recovery backup manager.
+    backups: npp_core::BackupManager,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -254,6 +256,7 @@ impl NotepadApp {
             menu_open: None,
             loc: load_localization(),
             plugins: npp_plugin::registry_with_builtins(),
+            backups: npp_core::BackupManager::new_default(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -269,6 +272,27 @@ impl NotepadApp {
             } else {
                 app.new_tab(cx);
             }
+            if app.config.auto_save {
+                let recovered = app.recover_backups(cx);
+                if recovered > 0 {
+                    // Drop the empty placeholder tab we started with.
+                    if app.tabs.len() > 1 {
+                        let first_empty = {
+                            let v = app.tabs[0].view.read(cx);
+                            v.state.path().is_none()
+                                && v.state.text().is_empty()
+                                && !v.state.is_dirty()
+                        };
+                        if first_empty {
+                            app.tabs.remove(0);
+                            app.active = app.active.saturating_sub(1);
+                            app.secondary = app.secondary.saturating_sub(1);
+                        }
+                    }
+                    app.status_message = Some(format!("Recovered {recovered} unsaved file(s)"));
+                    app.save_session(cx);
+                }
+            }
         } else {
             for path in files {
                 app.open_path(path, cx);
@@ -277,7 +301,98 @@ impl NotepadApp {
                 app.new_tab(cx);
             }
         }
+        app.start_autosave(cx);
         app
+    }
+
+    /// Start the periodic auto-save task.
+    fn start_autosave(&mut self, cx: &mut Context<Self>) {
+        if !self.config.auto_save {
+            return;
+        }
+        let interval = self.config.auto_save_interval_secs.max(5);
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(std::time::Duration::from_secs(interval)).await;
+                let ok = this.update(cx, |this, cx| this.write_backups(cx)).is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Backup key for a tab: its path, or `untitled-<n>`.
+    fn backup_key(&self, tab: &Tab, cx: &Context<Self>) -> String {
+        let view = tab.view.read(cx);
+        match view.state.path() {
+            Some(path) => path.to_string_lossy().to_string(),
+            None => format!("untitled-{}", tab.untitled_id),
+        }
+    }
+
+    /// Write backups for dirty tabs and remove them for clean tabs.
+    fn write_backups(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            let key = self.backup_key(tab, cx);
+            let view = tab.view.clone();
+            let (dirty, text) = {
+                let v = view.read(cx);
+                (v.state.is_dirty(), v.state.text())
+            };
+            if dirty {
+                let _ = self.backups.write(&key, &text);
+            } else {
+                let _ = self.backups.remove(&key);
+            }
+        }
+    }
+
+    /// Restore backups left over from a crash. Returns how many were recovered.
+    fn recover_backups(&mut self, cx: &mut Context<Self>) -> usize {
+        let entries = self.backups.list().unwrap_or_default();
+        let mut recovered = 0;
+        for entry in entries {
+            let Some(text) = self.backups.read(&entry.key).ok().flatten() else {
+                continue;
+            };
+            let path = PathBuf::from(&entry.key);
+            // A file backup: replace the text of an already-open tab with the
+            // same path, otherwise open a new untitled tab with the text.
+            let existing = self
+                .tabs
+                .iter()
+                .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
+            if let Some(index) = existing {
+                let view = self.tabs[index].view.clone();
+                let _ = view.update(cx, |v, _cx| {
+                    let len = v.state.char_len();
+                    v.state.replace_chars(0, len, &text);
+                });
+            } else {
+                let tab_width = self.config.tab_width;
+                let use_spaces = self.config.use_spaces;
+                let auto_indent = self.config.auto_indent;
+                let view = cx.new(move |cx| {
+                    let mut state = EditorState::new();
+                    state.set_tab_width(tab_width);
+                    state.set_use_spaces(use_spaces);
+                    state.set_auto_indent(auto_indent);
+                    let len = state.char_len();
+                    state.replace_chars(0, len, &text);
+                    EditorView::new(state, cx)
+                });
+                let untitled_id = self.next_untitled;
+                self.next_untitled += 1;
+                self.push_tab(view, untitled_id, cx);
+            }
+            recovered += 1;
+        }
+        if recovered > 0 {
+            let _ = self.backups.clear();
+        }
+        recovered
     }
 
     fn push_tab(
@@ -553,6 +668,10 @@ impl NotepadApp {
         match result {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", target.display()));
+                if let Some(tab) = self.tabs.get(index) {
+                    let key = self.backup_key(tab, cx);
+                    let _ = self.backups.remove(&key);
+                }
                 cx.notify();
                 true
             }
@@ -2227,6 +2346,8 @@ impl NotepadApp {
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
         let detect_encoding = self.settings_draft.detect_encoding;
+        let auto_save = self.settings_draft.auto_save;
+        let auto_save_secs = self.settings_draft.auto_save_interval_secs;
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
 
@@ -2417,6 +2538,39 @@ impl NotepadApp {
                                     !this.settings_draft.detect_encoding;
                                 cx.notify();
                             }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Auto-save (crash recovery)",
+                        toggle_chip(
+                            if auto_save { "On" } else { "Off" },
+                            "set-autosave",
+                            auto_save,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.auto_save = !this.settings_draft.auto_save;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Auto-save interval (sec)",
+                        stepper(
+                            auto_save_secs.to_string(),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.auto_save_interval_secs = this
+                                    .settings_draft
+                                    .auto_save_interval_secs
+                                    .saturating_sub(5)
+                                    .max(5);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.auto_save_interval_secs =
+                                    (this.settings_draft.auto_save_interval_secs + 5).min(3600);
+                                cx.notify();
+                            }),
+                            "set-autosave-dec",
+                            "set-autosave-inc",
                         ),
                     ))
                     .child(settings_row(

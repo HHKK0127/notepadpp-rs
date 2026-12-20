@@ -56,6 +56,10 @@ pub struct Config {
     pub font_size: f32,
     /// `<GUIConfig name="DetectEncoding">`.
     pub detect_encoding: bool,
+    /// Periodically back up unsaved documents for crash recovery.
+    pub auto_save: bool,
+    /// Auto-save interval in seconds.
+    pub auto_save_interval_secs: u64,
     /// `<GUIConfig name="MRU">`.
     pub remember_last_session: bool,
     /// Recently opened files, most recent first.
@@ -78,6 +82,8 @@ impl Default for Config {
             font_name: "monospace".to_string(),
             font_size: 14.0,
             detect_encoding: true,
+            auto_save: true,
+            auto_save_interval_secs: 30,
             remember_last_session: true,
             recent_files: Vec::new(),
             max_recent_files: 10,

@@ -3141,6 +3141,7 @@ dependencies = [
  "npp-editor",
  "npp-plugin",
  "rfd",
+ "smol",
  "unicode-segmentation",
 ]
 

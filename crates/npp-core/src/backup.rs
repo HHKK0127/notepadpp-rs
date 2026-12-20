@@ -1,0 +1,186 @@
+//! Crash-recovery backups.
+//!
+//! While a document has unsaved changes, its text is periodically written to a
+//! backup file under `<config_dir>/backup/`. On the next start the backups are
+//! read back so unsaved work survives a crash. A clean save or close removes
+//! the backup.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::Config;
+
+/// A backup file's contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct BackupFile {
+    key: String,
+    text: String,
+}
+
+/// One backup on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupEntry {
+    /// The original key (a file path, or `untitled-<n>`).
+    pub key: String,
+    pub path: PathBuf,
+}
+
+/// Reads and writes crash-recovery backups.
+#[derive(Debug, Clone)]
+pub struct BackupManager {
+    dir: PathBuf,
+}
+
+impl BackupManager {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// The default backup directory (`<config_dir>/backup`).
+    pub fn new_default() -> Self {
+        Self::new(Config::config_dir().join("backup"))
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn file(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{}.bak", sanitize(key)))
+    }
+
+    /// Write (or overwrite) the backup for `key`.
+    pub fn write(&self, key: &str, text: &str) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let payload = BackupFile {
+            key: key.to_string(),
+            text: text.to_string(),
+        };
+        let json = serde_json::to_string(&payload)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(self.file(key), json)
+    }
+
+    /// Read the backup for `key`, if present.
+    pub fn read(&self, key: &str) -> io::Result<Option<String>> {
+        match fs::read_to_string(self.file(key)) {
+            Ok(raw) => Ok(serde_json::from_str::<BackupFile>(&raw)
+                .ok()
+                .map(|b| b.text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Remove the backup for `key` (missing file is not an error).
+    pub fn remove(&self, key: &str) -> io::Result<()> {
+        match fs::remove_file(self.file(key)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every backup on disk.
+    pub fn list(&self) -> io::Result<Vec<BackupEntry>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bak") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(file) = serde_json::from_str::<BackupFile>(&raw)
+            {
+                out.push(BackupEntry {
+                    key: file.key,
+                    path,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+
+    /// Delete every backup.
+    pub fn clear(&self) -> io::Result<()> {
+        if let Ok(entries) = fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sanitize(key: &str) -> String {
+    let mut out: String = key
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // Keep filenames bounded.
+    if out.chars().count() > 120 {
+        out = out.chars().take(120).collect();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_manager() -> (BackupManager, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "npp-backup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        (BackupManager::new(&dir), dir)
+    }
+
+    #[test]
+    fn write_read_remove_roundtrip() {
+        let (mgr, dir) = temp_manager();
+        assert_eq!(mgr.read("/tmp/a.txt").unwrap(), None);
+        mgr.write("/tmp/a.txt", "hello\nworld").unwrap();
+        assert_eq!(
+            mgr.read("/tmp/a.txt").unwrap().as_deref(),
+            Some("hello\nworld")
+        );
+        let list = mgr.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, "/tmp/a.txt");
+        mgr.remove("/tmp/a.txt").unwrap();
+        assert_eq!(mgr.read("/tmp/a.txt").unwrap(), None);
+        assert!(mgr.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_preserves_original_keys() {
+        let (mgr, dir) = temp_manager();
+        mgr.write("untitled-1", "draft").unwrap();
+        mgr.write("/home/user/x.rs", "code").unwrap();
+        let keys: Vec<_> = mgr.list().unwrap().into_iter().map(|e| e.key).collect();
+        assert!(keys.contains(&"untitled-1".to_string()));
+        assert!(keys.contains(&"/home/user/x.rs".to_string()));
+        mgr.clear().unwrap();
+        assert!(mgr.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
