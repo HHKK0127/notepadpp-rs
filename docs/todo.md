@@ -2,12 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: a5afb4abebc9f6fd7de9dc5002036a033e718bdf -->
+<!-- hash: 368285aa8b501c3209ad3a9a8427a67ad7a5c766 -->
 
 ## todo
 
-- [ ] ` #6.04` マクロ記録・再生、カラムエディタ、文字列比較
 - [ ] ` #6.05` ローカライズ（localization.cpp 相当。UI 文字列の外部化）
+- [ ] ` #6.07` 文字列比較（2 文書の行差分表示）
 - [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
 
 ## in_progress
@@ -68,6 +68,8 @@
   > 分割ビュー実装（Ctrl+\。2 ペイン、クリックでフォーカス切替、ペインごとに独立したアクティブタブ・スクロール・キャレット。タブ操作はフォーカス中ペインに作用） commit: 32472f5
 - [x] ` #6.03` 関数リスト / ドキュメントマップ（functionList 相当）
   > 関数リスト/アウトライン実装（Ctrl+Shift+O。npp-core::outline で関数・クラス・見出しを抽出、version/language でキャッシュ、クリックで該当行へ移動）。ドキュメントマップは未実装 commit: 8d2d63f
+- [x] ` #6.04` マクロ記録・再生、カラムエディタ、文字列比較
+  > カラムエディタ（Alt+C、選択行の同一カラムに挿入、\i 連番対応。npp-editor::insert_column）とマクロ記録・再生（Ctrl+Shift+R/P、入力・編集・カーソル移動を記録、npp-editor::MacroStep）を実装。文字列比較は 6.7 に分離 commit: 4535eea
 - [x] ` #6.06` メニューバーのドロップダウン（File/Edit/Search/View/Encoding/Language/Settings。既存アクションへ接続）
   > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
 
