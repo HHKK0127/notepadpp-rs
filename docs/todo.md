@@ -2,15 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 77e59306e6c48f8ab194e0d87791ca5b06236004 -->
+<!-- hash: 767749dc2b81a2a11618c059da621d95b254dded -->
 
 ## todo
 
 - [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
-
-## in_progress
-
-- [ ] `   #06` M5: エディタ UI 拡張（分割ビュー・マクロ・設定ダイアログ等）
 
 ## done
 
@@ -60,6 +56,8 @@
   > 主要レクサーを LexerKind でカバー（C/C++/C#/Java/JS/JSON/Rust/Go/CSS/TS/Swift、Python、bash/yaml/toml/ini/makefile、HTML/XML、Markdown）。色解決のE2Eテスト追加 commit: 796d371
 - [x] ` #5.04` npp-ui: トークン別の色付き描画（TextRun）と現在行・検索ハイライトとの共存
   > npp-ui: 可視行のみトークン化し stylers の色+bold/italic で TextRun 描画。行頭状態キャッシュと version/change_line による差分再レキシング。現在行・検索ハイライトと共存 commit: b10f86e
+- [x] `   #06` M5: エディタ UI 拡張（分割ビュー・マクロ・設定ダイアログ等）
+  > M5 完了（設定ダイアログ・分割ビュー・関数リスト・カラムエディタ・マクロ記録再生・メニューバー・タブD&D・選択テキストD&D・文字列比較・ローカライズ）。ドキュメントマップは未実装として残す commit: fecb87a
 - [x] ` #6.01` 設定ダイアログ（preferenceDlg 相当。タブ幅・スペース・自動インデント・フォント・既定 EOL/文字コード/言語を編集、npp-core::config と連携）
   > 設定ダイアログ実装（Ctrl+,/ツールバー。タブ幅・スペース・自動インデント・行番号・フォント・既定EOL/文字コード/言語・検出・セッション・最近ファイル数を編集、Config 保存、Apply で全タブ反映）。EditorView に行番号表示切替を追加。word wrap は設定のみ commit: 7046dcb
 - [x] ` #6.02` 分割ビュー（ScintillaCtrls 相当。2 ペイン、タブ移動、独立スクロール）
