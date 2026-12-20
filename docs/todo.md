@@ -2,11 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 51ad0055db5a2021790f433a8a8e7c193fb4878c -->
+<!-- hash: 77e59306e6c48f8ab194e0d87791ca5b06236004 -->
 
 ## todo
 
-- [ ] ` #6.05` ローカライズ（localization.cpp 相当。UI 文字列の外部化）
 - [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
 
 ## in_progress
@@ -69,6 +68,8 @@
   > 関数リスト/アウトライン実装（Ctrl+Shift+O。npp-core::outline で関数・クラス・見出しを抽出、version/language でキャッシュ、クリックで該当行へ移動）。ドキュメントマップは未実装 commit: 8d2d63f
 - [x] ` #6.04` マクロ記録・再生、カラムエディタ、文字列比較
   > カラムエディタ（Alt+C、選択行の同一カラムに挿入、\i 連番対応。npp-editor::insert_column）とマクロ記録・再生（Ctrl+Shift+R/P、入力・編集・カーソル移動を記録、npp-editor::MacroStep）を実装。文字列比較は 6.7 に分離 commit: 4535eea
+- [x] ` #6.05` ローカライズ（localization.cpp 相当。UI 文字列の外部化）
+  > ローカライズを実装（npp-core::localization の文字列テーブル。既定は英語、~/.config/notepadpp-rs/lang.json で上書き。メニュー・ダイアログのタイトル/ボタンを配線。docs/lang.example.json 追加）。全文字列の網羅は段階的 commit: fecb87a
 - [x] ` #6.06` メニューバーのドロップダウン（File/Edit/Search/View/Encoding/Language/Settings。既存アクションへ接続）
   > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
 - [x] ` #6.07` 文字列比較（2 文書の行差分表示）
