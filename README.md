@@ -116,6 +116,7 @@ Ctrl+F          検索パネル
 Ctrl+H          置換パネル
 Ctrl+G          Go To Line
 Ctrl+,          設定ダイアログ
+Ctrl+\          分割ビュー切替
 F3 / Shift+F3   次の一致 / 前の一致
 Esc             パネルを閉じる / ダイアログをキャンセル
 

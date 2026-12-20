@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, QuitMode, Render, Subscription, TaskExt, Window, WindowBounds, WindowOptions,
-    actions, div, prelude::*, px, rgb, rgba, size,
+    KeyBinding, MouseButton, MouseDownEvent, QuitMode, Render, Subscription, TaskExt, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, SearchOptions};
@@ -34,6 +34,7 @@ actions!(
         ConfirmGoToLine,
         ClosePanel,
         OpenSettings,
+        ToggleSplit,
     ]
 );
 
@@ -50,6 +51,13 @@ enum StatusMenu {
     Language,
 }
 
+/// Which editor pane has focus when the view is split.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Primary,
+    Secondary,
+}
+
 /// Nested picker inside the settings dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPicker {
@@ -61,6 +69,10 @@ enum SettingsPicker {
 pub struct NotepadApp {
     tabs: Vec<Tab>,
     active: usize,
+    /// Active tab of the secondary pane (used when the view is split).
+    secondary: usize,
+    split_open: bool,
+    focused_pane: Pane,
     next_untitled: usize,
     subscriptions: Vec<Subscription>,
     focus_handle: FocusHandle,
@@ -98,6 +110,9 @@ impl NotepadApp {
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
+            secondary: 0,
+            split_open: false,
+            focused_pane: Pane::Primary,
             next_untitled: 1,
             subscriptions: Vec::new(),
             focus_handle: cx.focus_handle(),
@@ -183,11 +198,29 @@ impl NotepadApp {
         }
     }
 
+    /// Index of the tab shown by the focused pane.
+    fn active_index(&self) -> usize {
+        if self.split_open && self.focused_pane == Pane::Secondary {
+            self.secondary
+        } else {
+            self.active
+        }
+    }
+
     fn activate_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if index < self.tabs.len() {
-            self.active = index;
-            self.focus_active(window, cx);
-            cx.notify();
+        if index >= self.tabs.len() {
+            return;
+        }
+        self.set_focused_index(index);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Set the active tab of the focused pane.
+    fn set_focused_index(&mut self, index: usize) {
+        match self.focused_pane {
+            Pane::Secondary if self.split_open => self.secondary = index,
+            _ => self.active = index,
         }
     }
 
@@ -197,18 +230,41 @@ impl NotepadApp {
         }
         self.tabs.remove(index);
         if self.tabs.is_empty() {
+            self.active = 0;
+            self.secondary = 0;
             self.new_tab(cx);
-        } else if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        } else if index < self.active {
-            self.active -= 1;
+        } else {
+            if index < self.active {
+                self.active -= 1;
+            }
+            if index < self.secondary {
+                self.secondary -= 1;
+            }
+            let last = self.tabs.len() - 1;
+            self.active = self.active.min(last);
+            self.secondary = self.secondary.min(last);
         }
         self.focus_active(window, cx);
         cx.notify();
     }
 
+    fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_open = !self.split_open;
+        if self.split_open {
+            self.secondary = if self.tabs.len() > 1 {
+                (self.active + 1) % self.tabs.len()
+            } else {
+                self.active
+            };
+        }
+        self.focused_pane = Pane::Primary;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
     fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
+        let index = self.active_index();
+        if let Some(tab) = self.tabs.get(index) {
             let handle = tab.view.focus_handle(cx);
             window.focus(&handle, cx);
         }
@@ -258,7 +314,7 @@ impl NotepadApp {
     }
 
     fn save_active(&mut self, force_dialog: bool, cx: &mut Context<Self>) {
-        let active = self.active;
+        let active = self.active_index();
         self.save_tab(active, force_dialog, cx);
     }
 
@@ -314,13 +370,14 @@ impl NotepadApp {
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
+        let active = self.active_index();
         self.request_close_tab(active, window, cx);
     }
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
-            self.active = (self.active + 1) % self.tabs.len();
+            let next = (self.active_index() + 1) % self.tabs.len();
+            self.set_focused_index(next);
             self.focus_active(window, cx);
             cx.notify();
         }
@@ -328,7 +385,8 @@ impl NotepadApp {
 
     fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() > 1 {
-            self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+            let prev = (self.active_index() + self.tabs.len() - 1) % self.tabs.len();
+            self.set_focused_index(prev);
             self.focus_active(window, cx);
             cx.notify();
         }
@@ -399,7 +457,11 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
             return;
         };
         let opts = self.current_options(if forward {
@@ -465,7 +527,11 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
             return;
         };
         let opts = self.current_options(Direction::Forward);
@@ -497,7 +563,11 @@ impl NotepadApp {
             return;
         }
         let replacement = self.replacement(cx);
-        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
             return;
         };
         let opts = self.current_options(Direction::Forward);
@@ -558,7 +628,11 @@ impl NotepadApp {
             return;
         }
         let replacement = self.replacement(cx);
-        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
             return;
         };
         let opts = self.current_options(Direction::Forward);
@@ -588,7 +662,11 @@ impl NotepadApp {
     }
 
     fn confirm_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) else {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
             return;
         };
         let raw = self.goto_input.read(cx).value().trim().to_string();
@@ -691,7 +769,11 @@ impl NotepadApp {
             cx.notify();
         } else if self.find_open {
             self.find_open = false;
-            if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+            if let Some(view) = self
+                .tabs
+                .get(self.active_index())
+                .map(|tab| tab.view.clone())
+            {
                 let _ = view.update(cx, |v, cx| v.clear_search_highlights(cx));
             }
             self.focus_active(window, cx);
@@ -789,7 +871,7 @@ impl NotepadApp {
                     .unwrap_or_else(|| format!("new {}", tab.untitled_id));
                 (name, v.state.is_dirty())
             };
-            let is_active = i == self.active;
+            let is_active = i == self.active || (self.split_open && i == self.secondary);
             let bg = if is_active {
                 theme::TAB_ACTIVE_BG
             } else {
@@ -850,35 +932,102 @@ impl NotepadApp {
         )
     }
 
-    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (text, eol_label, enc_label, lang_label) = if let Some(tab) = self.tabs.get(self.active)
-        {
-            let v = tab.view.read(cx);
-            let state = &v.state;
-            let (line, col) = state.line_col();
-            let (sel_start, sel_end) = state.selection();
-            let mixed = if state.has_mixed_eol() {
-                " (Mixed)"
-            } else {
-                ""
-            };
-            let text = format!(
-                "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {} lines",
-                line + 1,
-                col + 1,
-                sel_end - sel_start,
-                state.char_len(),
-                state.line_count()
-            );
-            (
-                text,
-                format!("{}{}", state.eol().label(), mixed),
-                state.encoding().label().to_string(),
-                state.language().short_name().to_string(),
+    fn render_editor_area(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let primary = self.tabs.get(self.active).map(|tab| tab.view.clone());
+        if !self.split_open {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .children(primary)
+                .into_any_element();
+        }
+        let secondary = self.tabs.get(self.secondary).map(|tab| tab.view.clone());
+        let primary_focused = self.focused_pane == Pane::Primary;
+        let secondary_focused = self.focused_pane == Pane::Secondary;
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(rgb(if primary_focused {
+                        theme::ACCENT
+                    } else {
+                        theme::CHROME_BG
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            this.focused_pane = Pane::Primary;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .children(primary),
             )
-        } else {
-            (String::new(), String::new(), String::new(), String::new())
-        };
+            .child(div().w(px(1.0)).h_full().bg(rgb(theme::CHROME_BORDER)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
+                    .border_2()
+                    .border_color(rgb(if secondary_focused {
+                        theme::ACCENT
+                    } else {
+                        theme::CHROME_BG
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            this.focused_pane = Pane::Secondary;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .children(secondary),
+            )
+            .into_any_element()
+    }
+
+    fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (text, eol_label, enc_label, lang_label) =
+            if let Some(tab) = self.tabs.get(self.active_index()) {
+                let v = tab.view.read(cx);
+                let state = &v.state;
+                let (line, col) = state.line_col();
+                let (sel_start, sel_end) = state.selection();
+                let mixed = if state.has_mixed_eol() {
+                    " (Mixed)"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {} lines",
+                    line + 1,
+                    col + 1,
+                    sel_end - sel_start,
+                    state.char_len(),
+                    state.line_count()
+                );
+                (
+                    text,
+                    format!("{}{}", state.eol().label(), mixed),
+                    state.encoding().label().to_string(),
+                    state.language().short_name().to_string(),
+                )
+            } else {
+                (String::new(), String::new(), String::new(), String::new())
+            };
         let message = self.status_message.clone().unwrap_or_default();
         div()
             .flex()
@@ -998,8 +1147,16 @@ impl NotepadApp {
         self.open_settings(cx);
     }
 
+    fn on_toggle_split(&mut self, _: &ToggleSplit, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_split(window, cx);
+    }
+
     fn apply_eol(&mut self, eol: Eol, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
             let _ = view.update(cx, |view, cx| {
                 view.state.set_eol(eol);
                 view.reveal_cursor(cx);
@@ -1011,7 +1168,11 @@ impl NotepadApp {
     }
 
     fn apply_encoding(&mut self, encoding: Encoding, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
             let _ = view.update(cx, |view, cx| {
                 view.state.set_encoding(encoding);
                 cx.notify();
@@ -1023,7 +1184,11 @@ impl NotepadApp {
     }
 
     fn apply_language(&mut self, language: Language, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
             let _ = view.update(cx, |view, cx| {
                 view.state.set_language(language);
                 cx.notify();
@@ -1407,7 +1572,7 @@ impl NotepadApp {
     ) -> impl IntoElement + use<> {
         let (cur_eol, cur_enc, cur_lang) = self
             .tabs
-            .get(self.active)
+            .get(self.active_index())
             .map(|tab| {
                 let view = tab.view.read(cx);
                 (
@@ -1845,7 +2010,7 @@ impl Focusable for NotepadApp {
 
 impl Render for NotepadApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get(self.active_index()) {
             let v = tab.view.read(cx);
             let name = v
                 .state
@@ -1859,7 +2024,6 @@ impl Render for NotepadApp {
             window.set_window_title(&title);
         }
 
-        let active_view = self.tabs.get(self.active).map(|tab| tab.view.clone());
         let dialog = self
             .pending_close
             .map(|index| self.render_confirm_dialog(index, cx));
@@ -1890,6 +2054,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_confirm_goto_line))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_toggle_split))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -1905,13 +2070,7 @@ impl Render for NotepadApp {
             .text_color(rgb(theme::TEXT))
             .child(self.render_menu_bar(cx))
             .child(self.render_tab_bar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .children(active_view),
-            )
+            .child(self.render_editor_area(cx))
             .children(find_panel)
             .child(self.render_status_bar(cx))
             .children(status_menu)
@@ -2145,6 +2304,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-h", OpenReplace, None),
         KeyBinding::new("ctrl-g", OpenGoToLine, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
+        KeyBinding::new("ctrl-\\", ToggleSplit, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("escape", ClosePanel, None),
