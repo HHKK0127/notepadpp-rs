@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: c78ef5e4c232b57eadd1b3f973b6c52fb9f76611 -->
+<!-- hash: a5afb4abebc9f6fd7de9dc5002036a033e718bdf -->
 
 ## todo
 
@@ -68,4 +68,6 @@
   > 分割ビュー実装（Ctrl+\。2 ペイン、クリックでフォーカス切替、ペインごとに独立したアクティブタブ・スクロール・キャレット。タブ操作はフォーカス中ペインに作用） commit: 32472f5
 - [x] ` #6.03` 関数リスト / ドキュメントマップ（functionList 相当）
   > 関数リスト/アウトライン実装（Ctrl+Shift+O。npp-core::outline で関数・クラス・見出しを抽出、version/language でキャッシュ、クリックで該当行へ移動）。ドキュメントマップは未実装 commit: 8d2d63f
+- [x] ` #6.06` メニューバーのドロップダウン（File/Edit/Search/View/Encoding/Language/Settings。既存アクションへ接続）
+  > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
 
