@@ -78,7 +78,9 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）: 入力・編集・カーソル移動を記録して再生
   - タブのドラッグ&ドロップ: タブをドラッグして並べ替え、分割ビューのペインへドラッグしてそのペインに表示
   - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動
-  - 未対応: ドキュメントマップ、文字列比較、ローカライズ（word wrap は設定のみで未適用）
+  - 文字列比較（Alt+D / Tools メニュー）: 2 つのタブ（分割ビュー時は他ペイン）の行差分を色付きで表示（`npp-core::compare`）
+  - ローカライズ（`npp-core::localization`）: UI 文字列をキーで参照（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き可能。メニュー・ダイアログのタイトル/ボタンを対象
+  - 未対応: ドキュメントマップ（word wrap は設定のみで未適用）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 

@@ -91,9 +91,20 @@ impl Render for TabDragPreview {
 }
 
 /// Top-level menu labels (order matters; index == menu id).
-const MENUS: [&str; 13] = [
-    "File", "Edit", "Search", "View", "Encoding", "Language", "Settings", "Tools", "Macro", "Run",
-    "Plugins", "Window", "?",
+const MENU_KEYS: [&str; 13] = [
+    "menu.file",
+    "menu.edit",
+    "menu.search",
+    "menu.view",
+    "menu.encoding",
+    "menu.language",
+    "menu.settings",
+    "menu.tools",
+    "menu.macro",
+    "menu.run",
+    "menu.plugins",
+    "menu.window",
+    "menu.help",
 ];
 
 /// A command runnable from a menu.
@@ -187,6 +198,8 @@ pub struct NotepadApp {
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
     menu_open: Option<usize>,
+    /// UI string table.
+    loc: npp_core::Localization,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -235,6 +248,7 @@ impl NotepadApp {
             outline_open: false,
             outline_cache: None,
             menu_open: None,
+            loc: load_localization(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -935,42 +949,39 @@ impl NotepadApp {
             .border_color(rgb(theme::CHROME_BORDER))
             .text_sm()
             .text_color(rgb(theme::TEXT))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .children(MENUS.iter().enumerate().map(|(i, label)| {
-                        let bg = if self.menu_open == Some(i) {
-                            rgb(0xE0ECFF)
-                        } else {
-                            rgb(theme::CHROME_BG)
-                        };
-                        div()
-                            .id(("menu", i))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded_md()
-                            .bg(bg)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xE0ECFF)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                                this.menu_open = if this.menu_open == Some(i) {
-                                    None
-                                } else {
-                                    Some(i)
-                                };
+            .child(div().flex().items_center().gap(px(2.0)).children(
+                MENU_KEYS.iter().enumerate().map(|(i, key)| {
+                    let label = self.loc.get(key).to_string();
+                    let bg = if self.menu_open == Some(i) {
+                        rgb(0xE0ECFF)
+                    } else {
+                        rgb(theme::CHROME_BG)
+                    };
+                    div()
+                        .id(("menu", i))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded_md()
+                        .bg(bg)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0xE0ECFF)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                            this.menu_open = if this.menu_open == Some(i) {
+                                None
+                            } else {
+                                Some(i)
+                            };
+                            cx.notify();
+                        }))
+                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                            if this.menu_open.is_some() && this.menu_open != Some(i) {
+                                this.menu_open = Some(i);
                                 cx.notify();
-                            }))
-                            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
-                                if this.menu_open.is_some() && this.menu_open != Some(i) {
-                                    this.menu_open = Some(i);
-                                    cx.notify();
-                                }
-                            }))
-                            .child(*label)
-                    })),
-            )
+                            }
+                        }))
+                        .child(label)
+                }),
+            ))
             .child(
                 div()
                     .flex()
@@ -1331,7 +1342,7 @@ impl NotepadApp {
                             .children(items),
                     )
                     .child(div().flex().justify_end().child(dialog_button(
-                        "Close",
+                        self.loc.get("button.close").to_string(),
                         "cmp-close",
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.compare_open = false;
@@ -1391,7 +1402,11 @@ impl NotepadApp {
                     .border_color(rgb(theme::CHROME_BORDER))
                     .text_sm()
                     .text_color(rgb(theme::TEXT))
-                    .child(div().text_base().child("Column Editor"))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("dialog.column_editor").to_string()),
+                    )
                     .child(settings_row(
                         "Text to insert",
                         div()
@@ -1454,7 +1469,7 @@ impl NotepadApp {
                             .gap(px(8.0))
                             .pt(px(6.0))
                             .child(dialog_button(
-                                "Cancel",
+                                self.loc.get("button.cancel").to_string(),
                                 "col-cancel",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.column_open = false;
@@ -1463,7 +1478,7 @@ impl NotepadApp {
                                 }),
                             ))
                             .child(dialog_button(
-                                "Insert",
+                                self.loc.get("button.insert").to_string(),
                                 "col-insert",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.apply_column_editor(window, cx);
@@ -1822,10 +1837,11 @@ impl NotepadApp {
             })
             .collect();
 
+        let labels: Vec<&str> = MENU_KEYS.iter().map(|k| self.loc.get(k)).collect();
         div()
             .absolute()
             .top(px(28.0))
-            .left(px(menu_x(index)))
+            .left(px(menu_x(index, &labels)))
             .min_w(px(240.0))
             .max_h(px(560.0))
             .overflow_hidden()
@@ -2100,7 +2116,11 @@ impl NotepadApp {
                     .border_color(rgb(theme::CHROME_BORDER))
                     .text_sm()
                     .text_color(rgb(theme::TEXT))
-                    .child(div().text_base().child("Settings"))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("dialog.settings").to_string()),
+                    )
                     .child(settings_section("Indentation"))
                     .child(settings_row(
                         "Tab width",
@@ -2281,21 +2301,21 @@ impl NotepadApp {
                             .gap(px(8.0))
                             .pt(px(6.0))
                             .child(dialog_button(
-                                "Reset",
+                                self.loc.get("button.reset").to_string(),
                                 "set-reset",
                                 cx.listener(|this, _: &ClickEvent, _w, cx| {
                                     this.reset_settings(cx);
                                 }),
                             ))
                             .child(dialog_button(
-                                "Cancel",
+                                self.loc.get("button.cancel").to_string(),
                                 "set-cancel",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.cancel_settings(window, cx);
                                 }),
                             ))
                             .child(dialog_button(
-                                "Apply",
+                                self.loc.get("button.apply").to_string(),
                                 "set-apply",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.apply_settings(window, cx);
@@ -2754,14 +2774,14 @@ impl NotepadApp {
                             .justify_end()
                             .gap(px(8.0))
                             .child(dialog_button(
-                                "Go",
+                                self.loc.get("button.go").to_string(),
                                 "goto-go",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.confirm_goto(window, cx);
                                 }),
                             ))
                             .child(dialog_button(
-                                "Cancel",
+                                self.loc.get("button.cancel").to_string(),
                                 "goto-cancel",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.goto_open = false;
@@ -2817,14 +2837,14 @@ impl NotepadApp {
                             .justify_end()
                             .gap(px(8.0))
                             .child(dialog_button(
-                                "Save",
+                                self.loc.get("button.save").to_string(),
                                 "dlg-save",
                                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.confirm_save_and_close(index, window, cx)
                                 }),
                             ))
                             .child(dialog_button(
-                                "Don't Save",
+                                self.loc.get("button.dont_save").to_string(),
                                 "dlg-discard",
                                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.pending_close = None;
@@ -2832,7 +2852,7 @@ impl NotepadApp {
                                 }),
                             ))
                             .child(dialog_button(
-                                "Cancel",
+                                self.loc.get("button.cancel").to_string(),
                                 "dlg-cancel",
                                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.pending_close = None;
@@ -2945,10 +2965,11 @@ impl Render for NotepadApp {
 }
 
 fn dialog_button(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
         .px(px(12.0))
@@ -3060,10 +3081,16 @@ fn menu_item(
         .child(label)
 }
 
+/// Load the UI localization from the config directory, or fall back to English.
+fn load_localization() -> npp_core::Localization {
+    let path = npp_core::Config::config_dir().join("lang.json");
+    npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
+}
+
 /// Approximate left offset (px) of a top-level menu label.
-fn menu_x(index: usize) -> f32 {
+fn menu_x(index: usize, labels: &[&str]) -> f32 {
     let mut x = 8.0;
-    for (i, label) in MENUS.iter().enumerate() {
+    for (i, label) in labels.iter().enumerate() {
         if i == index {
             return x;
         }
