@@ -657,4 +657,22 @@ mod tests {
         let kinds = tokens_of(&lexer, "<!-- c -->");
         assert_eq!(kinds[0].0, TokenKind::Comment);
     }
+
+    #[test]
+    fn tokens_resolve_to_style_colors() {
+        // End-to-end: a token kind picks a WordsStyle and its colour.
+        let lexer = lexer("cpp");
+        let styles = crate::style::StyleTable::embedded();
+        let cpp = styles.lexer("cpp").unwrap();
+        let color = |line: &str| {
+            let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+            let kind = tokens[0].kind;
+            cpp.first_of(kind.style_names())
+                .and_then(|s| s.fg_color)
+                .unwrap()
+        };
+        assert_eq!(color("// c"), 0x008000); // COMMENT LINE (green)
+        assert_eq!(color("42"), 0xFF8000); // NUMBER (orange)
+        assert_eq!(color("\"s\""), 0x808080); // STRING (grey)
+    }
 }
