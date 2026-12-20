@@ -6,7 +6,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M4 シンタックスハイライト）
+## 現在の状態（M5 エディタ UI の拡張）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -70,17 +70,31 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - User Defined Language（`UserDefineDialog.cpp`）
     - `stylers.model.xml` の `fontName` / `fontSize` は未適用（エディタは monospace 固定。グローバルフォント適用は将来）
 
-- エディタ UI 拡張（M5、進行中）
-  - 設定ダイアログ（Ctrl+, / ツールバー「Settings」）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL/文字コード/言語・エンコーディング検出・セッション記憶・最近使ったファイル数を編集して保存（`npp-core::config`）。Apply で開いているタブへ反映
-  - 分割ビュー（Ctrl+\）: 2 ペイン表示。クリックしたペインが操作対象になり、タブは各ペインで独立（スクロール・キャレットも独立）
-  - 関数リスト / アウトライン（Ctrl+Shift+O）: 関数・クラス・見出しを抽出して一覧表示し、クリックでその行へ移動（C 系 / Python / Shell）
-  - カラムエディタ（Alt+C）: 選択行の同じカラムに文字列を挿入。`\i` で連番（開始値・増分を指定）も挿入可能
-  - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）: 入力・編集・カーソル移動を記録して再生
-  - タブのドラッグ&ドロップ: タブをドラッグして並べ替え、分割ビューのペインへドラッグしてそのペインに表示
-  - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動
-  - 文字列比較（Alt+D / Tools メニュー）: 2 つのタブ（分割ビュー時は他ペイン）の行差分を色付きで表示（`npp-core::compare`）
-  - ローカライズ（`npp-core::localization`）: UI 文字列をキーで参照（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き可能。メニュー・ダイアログのタイトル/ボタンを対象
-  - 未対応: ドキュメントマップ（word wrap は設定のみで未適用）
+- エディタ UI 拡張（M5、一部持ち越し）
+  - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）
+    - タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を編集し `npp-core::config` へ保存
+    - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
+  - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
+    - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
+  - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）
+    - `npp-core::outline` が C 系 / Python / Shell の関数・クラスと Markdown 見出しを抽出
+    - `version` / `language` でキャッシュし、クリックで該当行へ移動（ドキュメントマップは未実装）
+  - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
+  - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
+    - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
+  - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings）
+    - クリックで開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生。他は未実装表示。Esc で閉じる
+  - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
+  - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）
+  - 文字列比較（Compare プラグイン相当、Alt+D / Tools メニュー）
+    - `npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示
+  - ローカライズ（`localization.cpp` 相当）
+    - `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
+    - メニュー・ダイアログのタイトル / ボタンを配線（全文字列の網羅は段階的）
+  - 未対応（持ち越し）
+    - ドキュメントマップ（`functionList` の一部）
+    - word wrap 本体（設定項目のみで未適用）
+    - ローカライズの全文字列網羅
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 

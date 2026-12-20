@@ -26,10 +26,14 @@ PowerEditor/src/Parameters.*         npp-core::config                           
 ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
 ScintillaComponent/FindReplaceDlg.*  npp-core::find + npp-ui::app              M2 実装済み（検索・置換・カウント）
 ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2、表示名テーブルは M3、構文ハイライトは M4 で参照）
+ScintillaComponent/ScintillaCtrls.cpp  npp-ui::app（分割ビュー）                 M5 実装済み（2 ペイン・独立タブ）
+functionList/*                       npp-core::outline + npp-ui                M5 実装済み（関数リスト。ドキュメントマップ未対応）
 WinControls/TabBar/TabBar.*          npp-ui::app（タブバー）                    M0 一部
 PowerEditor/src/stylers.model.xml    npp-core::style                            M4 実装済み（stylers.model.xml 解析）
-PowerEditor/src/localization.*       npp-ui ロケール（未作成）                 予定
-PowerEditor/src/WinControls/*        各ダイアログ（未作成）                     予定
+PowerEditor/src/preferenceDlg.cpp    npp-ui（設定ダイアログ）                  M5 実装済み（npp-core::config 連携）
+PowerEditor/src/localization.*       npp-core::localization                    M5 実装済み（英語既定・lang.json 上書き）
+Plugins/ComparePlugin                npp-core::compare + npp-ui                M5 実装済み（LCS 行差分）
+PowerEditor/src/WinControls/*        各ダイアログ（npp-ui）                    M5 一部（設定ダイアログのみ）
 lexilla/*                            npp-core::lexer（簡易トークナイザ）        M4 一部対応（Lexilla 完全移植は将来）
 ```
 
@@ -73,11 +77,18 @@ lexilla/*                            npp-core::lexer（簡易トークナイザ�
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
 - 未対応（持ち越し）: Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）、User Defined Language（`UserDefineDialog.cpp`）、`stylers.model.xml` の `fontName` / `fontSize`（エディタは monospace 固定。グローバルフォント適用は将来）
 
-### M5: エディタ UI の拡張
-- 分割ビュー（`ScintillaCtrls.cpp`）、ドキュメントマップ、関数リスト
-- マクロ記録・再生、カラムエディタ、文字列比較
-- 設定ダイアログ群（`preferenceDlg.cpp` 等）
-- ローカライズ（`localization.cpp`）
+### M5: エディタ UI の拡張（完了、一部持ち越し）
+- 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
+- 分割ビュー（`ScintillaCtrls.cpp`）: Ctrl+\ で 2 ペイン。クリックでフォーカスを切り替え、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
+- 関数リスト / アウトライン（`functionList`）: Ctrl+Shift+O。`npp-core::outline` が C 系 / Python / Shell の関数・クラスと Markdown 見出しを抽出し、`version` / `language` でキャッシュ。クリックで該当行へ移動
+- カラムエディタ: Alt+C。`npp-editor::insert_column` で選択行の同一カラムに文字列を挿入し、`\i` で連番（開始値・増分を指定）
+- マクロ記録・再生: Ctrl+Shift+R / Ctrl+Shift+P。`npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
+- メニューバーのドロップダウン: File / Edit / Search / View / Encoding / Language / Settings を開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生。他は未実装表示、Esc で閉じる
+- タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
+- 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）
+- 文字列比較（Compare プラグイン）: Alt+D / Tools メニュー。`npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示
+- ローカライズ（`localization.cpp`）: `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き。メニュー・ダイアログのタイトル / ボタンを配線
+- 未対応（持ち越し）: ドキュメントマップ（`functionList` の一部）、word wrap 本体（設定項目のみで未適用）、ローカライズの全文字列網羅
 
 ### M6: プラグインと仕上げ
 - プラグイン API の設計（Notepad++ の C++ プラグイン ABI は Win32 依存のため、Rust 向け ABI を新設）
@@ -112,4 +123,12 @@ lexilla/*                            npp-core::lexer（簡易トークナイザ�
 - **正規表現エンジン**: Notepad++ は Boost.Regex を使うが、本プロジェクトは `regex` クレートを使う。
   後読み（lookbehind）・後方参照（backreference）・`\K` などは未対応で、必要になった時点で
   `fancy-regex` 等への差し替えを検討する。差異は `npp-core::find` のドキュメントに明記する。
+- **分割ビューのフォーカス管理**: 2 ペインはそれぞれ独立したアクティブタブ・スクロール・キャレットを持つ。
+  クリックしたペインが操作対象（フォーカス中）になり、キーボード入力・メニューアクションはそのペインへ適用する。
+  分割ビュー時の文字列比較は、他ペインの文書を比較対象にする。
+- **行差分の方式**: `npp-core::compare` は LCS（最長共通部分列）による行差分で `+ins` / `-del` / `=eq` を返す。
+  行数が多い文書では計算コスト（O(N×M)）が増えるため、比較対象行数に上限を設けて打ち切るフォールバックを用意する。
+- **ローカライズのキー方式**: UI 文字列は `npp-core::localization` の文字列テーブルをキーで参照し、既定は英語。
+  `~/.config/notepadpp-rs/lang.json` があれば上書きする。現状はメニュー・ダイアログのタイトル / ボタンに限定し、
+  全文字列の網羅は段階的に進める。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
