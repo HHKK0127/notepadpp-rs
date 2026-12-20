@@ -35,6 +35,7 @@ actions!(
         ClosePanel,
         OpenSettings,
         ToggleSplit,
+        ToggleOutline,
     ]
 );
 
@@ -103,6 +104,10 @@ pub struct NotepadApp {
     settings_draft: Config,
     settings_font_input: gpui::Entity<TextInput>,
     settings_picker: SettingsPicker,
+    /// Whether the function-list side panel is shown.
+    outline_open: bool,
+    /// Cached outline keyed by (document version, language).
+    outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
 }
 
 impl NotepadApp {
@@ -138,6 +143,8 @@ impl NotepadApp {
             settings_draft: Config::default(),
             settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
             settings_picker: SettingsPicker::None,
+            outline_open: false,
+            outline_cache: None,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -930,6 +937,117 @@ impl NotepadApp {
                 }))
                 .child("+"),
         )
+    }
+
+    /// Outline of the focused document (cached by version + language).
+    fn current_outline(&mut self, cx: &mut Context<Self>) -> Vec<npp_core::OutlineEntry> {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return Vec::new();
+        };
+        let (version, language, text) = {
+            let v = view.read(cx);
+            (v.state.version(), v.state.language(), v.state.text())
+        };
+        if let Some((v, l, entries)) = &self.outline_cache
+            && *v == version
+            && *l == language
+        {
+            return entries.clone();
+        }
+        let entries = npp_core::outline(&text, language);
+        self.outline_cache = Some((version, language, entries.clone()));
+        entries
+    }
+
+    fn goto_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            let target = view
+                .read(cx)
+                .state
+                .line_char_range(line)
+                .map(|(start, _)| start);
+            if let Some(char_idx) = target {
+                let _ = view.update(cx, |v, cx| {
+                    v.state.set_cursor(char_idx, false);
+                    v.reveal_cursor(cx);
+                });
+            }
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn on_toggle_outline(
+        &mut self,
+        _: &ToggleOutline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.outline_open = !self.outline_open;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn render_outline_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let entries = self.current_outline(cx);
+        let items: Vec<gpui::AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                let line = entry.line;
+                let marker = match entry.kind {
+                    npp_core::OutlineKind::Function => "ƒ",
+                    npp_core::OutlineKind::Class => "C",
+                    npp_core::OutlineKind::Heading => "#",
+                };
+                div()
+                    .id(("outline-item", i))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.goto_line(line, window, cx);
+                    }))
+                    .child(format!("{marker} {}", entry.name))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w(px(260.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::PANEL_BG))
+            .border_l_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!("Function List ({})", entries.len())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(items),
+            )
     }
 
     fn render_editor_area(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2035,6 +2153,7 @@ impl Render for NotepadApp {
         let settings_dialog = self.settings_open.then(|| self.render_settings_dialog(cx));
         let settings_picker =
             (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
+        let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
 
         div()
             .key_context("NotepadApp")
@@ -2055,6 +2174,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
+            .on_action(cx.listener(Self::on_toggle_outline))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -2070,7 +2190,16 @@ impl Render for NotepadApp {
             .text_color(rgb(theme::TEXT))
             .child(self.render_menu_bar(cx))
             .child(self.render_tab_bar(cx))
-            .child(self.render_editor_area(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_editor_area(cx))
+                    .children(outline_panel),
+            )
             .children(find_panel)
             .child(self.render_status_bar(cx))
             .children(status_menu)
@@ -2305,6 +2434,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-g", OpenGoToLine, None),
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-\\", ToggleSplit, None),
+        KeyBinding::new("ctrl-shift-o", ToggleOutline, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("escape", ClosePanel, None),

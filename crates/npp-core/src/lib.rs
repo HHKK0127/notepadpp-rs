@@ -14,6 +14,7 @@ pub mod eol;
 pub mod find;
 pub mod language;
 pub mod lexer;
+pub mod outline;
 pub mod style;
 
 pub use config::Config;
@@ -23,4 +24,5 @@ pub use eol::Eol;
 pub use find::{Direction, FindError, Match, SearchOptions};
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};
+pub use outline::{OutlineEntry, OutlineKind, outline};
 pub use style::{LexerStyle, StyleDef, StyleTable};
