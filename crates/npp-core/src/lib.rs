@@ -17,6 +17,7 @@ pub mod language;
 pub mod lexer;
 pub mod localization;
 pub mod outline;
+pub mod session;
 pub mod style;
 
 pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};
@@ -29,4 +30,5 @@ pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_lang
 pub use lexer::{LexState, Lexer, Token, TokenKind};
 pub use localization::Localization;
 pub use outline::{OutlineEntry, OutlineKind, outline};
+pub use session::{Session, SessionTab};
 pub use style::{LexerStyle, StyleDef, StyleTable};

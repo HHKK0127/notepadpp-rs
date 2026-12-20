@@ -264,7 +264,11 @@ impl NotepadApp {
             compare_result: Vec::new(),
         };
         if files.is_empty() {
-            app.new_tab(cx);
+            if app.config.remember_last_session && app.restore_session(cx) {
+                // Restored the previous session.
+            } else {
+                app.new_tab(cx);
+            }
         } else {
             for path in files {
                 app.open_path(path, cx);
@@ -302,9 +306,20 @@ impl NotepadApp {
         let untitled_id = self.next_untitled;
         self.next_untitled += 1;
         self.push_tab(view, untitled_id, cx);
+        self.save_session(cx);
     }
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.open_path_inner(path.clone(), cx) {
+            self.config.push_recent(&path);
+            let _ = self.config.save();
+        }
+        self.save_session(cx);
+    }
+
+    /// Open `path` without touching the recent-files list (used by session
+    /// restore). Returns whether it opened.
+    fn open_path_inner(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         match EditorState::load(&path) {
             Ok(mut state) => {
                 state.set_tab_width(self.config.tab_width);
@@ -312,14 +327,99 @@ impl NotepadApp {
                 state.set_auto_indent(self.config.auto_indent);
                 let view = cx.new(|cx| EditorView::new(state, cx));
                 self.push_tab(view, 0, cx);
-                self.config.push_recent(&path);
-                let _ = self.config.save();
                 self.status_message = Some(format!("Opened {}", path.display()));
+                true
             }
             Err(err) => {
                 self.status_message = Some(format!("Failed to open {}: {err}", path.display()));
+                false
             }
         }
+    }
+
+    /// Restore the previous session (tabs, cursors, split state).
+    fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = npp_core::Session::load() else {
+            return false;
+        };
+        if session.is_empty() {
+            return false;
+        }
+        for saved in &session.tabs {
+            if let Some(path) = &saved.path {
+                self.open_path_inner(PathBuf::from(path), cx);
+            } else if let Some(text) = &saved.text {
+                let tab_width = self.config.tab_width;
+                let use_spaces = self.config.use_spaces;
+                let auto_indent = self.config.auto_indent;
+                let text = text.clone();
+                let view = cx.new(move |cx| {
+                    let mut state = EditorState::new();
+                    state.set_tab_width(tab_width);
+                    state.set_use_spaces(use_spaces);
+                    state.set_auto_indent(auto_indent);
+                    let len = state.char_len();
+                    state.replace_chars(0, len, &text);
+                    EditorView::new(state, cx)
+                });
+                let untitled_id = self.next_untitled;
+                self.next_untitled += 1;
+                self.push_tab(view, untitled_id, cx);
+            }
+            // Restore the cursor.
+            if let Some(tab) = self.tabs.last() {
+                let view = tab.view.clone();
+                let line = saved.cursor_line;
+                let col = saved.cursor_col;
+                let _ = view.update(cx, |v, _cx| {
+                    if let Some((start, end)) = v.state.line_char_range(line) {
+                        let idx = (start + col).min(end);
+                        v.state.set_cursor(idx, false);
+                    }
+                });
+            }
+        }
+        if self.tabs.is_empty() {
+            return false;
+        }
+        let last = self.tabs.len() - 1;
+        self.active = session.active.min(last);
+        self.secondary = session.secondary.min(last);
+        self.split_open = session.split_open;
+        true
+    }
+
+    /// Persist the current session.
+    fn save_session(&self, cx: &Context<Self>) {
+        if !self.config.remember_last_session {
+            return;
+        }
+        let mut session = npp_core::Session {
+            tabs: Vec::new(),
+            active: self.active,
+            split_open: self.split_open,
+            secondary: self.secondary,
+        };
+        for tab in &self.tabs {
+            let view = tab.view.read(cx);
+            let (line, col) = view.state.line_col();
+            let saved = match view.state.path() {
+                Some(path) => npp_core::SessionTab {
+                    path: Some(path.to_string_lossy().to_string()),
+                    text: None,
+                    cursor_line: line,
+                    cursor_col: col,
+                },
+                None => npp_core::SessionTab {
+                    path: None,
+                    text: Some(view.state.text()),
+                    cursor_line: line,
+                    cursor_col: col,
+                },
+            };
+            session.tabs.push(saved);
+        }
+        let _ = session.save();
     }
 
     /// Index of the tab shown by the focused pane.
@@ -337,6 +437,7 @@ impl NotepadApp {
         }
         self.set_focused_index(index);
         self.focus_active(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -393,6 +494,7 @@ impl NotepadApp {
             self.secondary = self.secondary.min(last);
         }
         self.focus_active(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -407,6 +509,7 @@ impl NotepadApp {
         }
         self.focused_pane = Pane::Primary;
         self.focus_active(window, cx);
+        self.save_session(cx);
         cx.notify();
     }
 

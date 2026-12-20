@@ -98,6 +98,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 
 - プラグインと仕上げ（M6、進行中）
   - プラグイン API（`npp-plugin`）: Rust ネイティブの `Plugin` トレイトと `PluginRegistry`。ドキュメント本文を変換するコマンドを公開し、Plugins メニューから実行。同梱プラグイン: Whitespace（トリム/タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（大文字/小文字/タイトル）、Line Tools（行番号付与/逆順/空行削除）
+  - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元（設定「Remember last session」に連動）。未保存タブの本文も保持（上限付き）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
