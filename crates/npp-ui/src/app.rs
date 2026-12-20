@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, QuitMode, Render, Subscription, TaskExt, Window,
-    WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription,
+    TaskExt, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, SearchOptions};
@@ -59,6 +59,48 @@ enum Pane {
     Secondary,
 }
 
+/// Top-level menu labels (order matters; index == menu id).
+const MENUS: [&str; 13] = [
+    "File", "Edit", "Search", "View", "Encoding", "Language", "Settings", "Tools", "Macro", "Run",
+    "Plugins", "Window", "?",
+];
+
+/// A command runnable from a menu.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuCommand {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    CloseTab,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    DuplicateLine,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+    Indent,
+    Unindent,
+    Find,
+    Replace,
+    FindNext,
+    FindPrev,
+    GoToLine,
+    ToggleSplit,
+    ToggleOutline,
+    Settings,
+    Eol(Eol),
+    Encoding(Encoding),
+    Language(Language),
+    /// A greyed-out, non-clickable entry.
+    Disabled,
+}
+
 /// Nested picker inside the settings dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPicker {
@@ -108,6 +150,8 @@ pub struct NotepadApp {
     outline_open: bool,
     /// Cached outline keyed by (document version, language).
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
+    /// Index of the open top-level menu, if any.
+    menu_open: Option<usize>,
 }
 
 impl NotepadApp {
@@ -145,6 +189,7 @@ impl NotepadApp {
             settings_picker: SettingsPicker::None,
             outline_open: false,
             outline_cache: None,
+            menu_open: None,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -757,7 +802,10 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_picker != SettingsPicker::None {
+        if self.menu_open.is_some() {
+            self.menu_open = None;
+            cx.notify();
+        } else if self.settings_picker != SettingsPicker::None {
             self.settings_picker = SettingsPicker::None;
             cx.notify();
         } else if self.settings_open {
@@ -791,10 +839,6 @@ impl NotepadApp {
     // ---- rendering -------------------------------------------------------
 
     fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let menus = [
-            "File", "Edit", "Search", "View", "Encoding", "Language", "Settings", "Tools", "Macro",
-            "Run", "Plugins", "Window", "?",
-        ];
         div()
             .flex()
             .items_center()
@@ -810,8 +854,37 @@ impl NotepadApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.0))
-                    .children(menus.iter().map(|label| div().child(*label))),
+                    .gap(px(2.0))
+                    .children(MENUS.iter().enumerate().map(|(i, label)| {
+                        let bg = if self.menu_open == Some(i) {
+                            rgb(0xE0ECFF)
+                        } else {
+                            rgb(theme::CHROME_BG)
+                        };
+                        div()
+                            .id(("menu", i))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(bg)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xE0ECFF)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.menu_open = if this.menu_open == Some(i) {
+                                    None
+                                } else {
+                                    Some(i)
+                                };
+                                cx.notify();
+                            }))
+                            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                                if this.menu_open.is_some() && this.menu_open != Some(i) {
+                                    this.menu_open = Some(i);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(*label)
+                    })),
             )
             .child(
                 div()
@@ -1115,6 +1188,224 @@ impl NotepadApp {
                     .children(secondary),
             )
             .into_any_element()
+    }
+
+    fn run_menu_command(&mut self, cmd: MenuCommand, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu_open = None;
+        match cmd {
+            MenuCommand::New => self.on_new_tab(&NewTab, window, cx),
+            MenuCommand::Open => self.on_open_file(&OpenFile, window, cx),
+            MenuCommand::Save => self.on_save_file(&SaveFile, window, cx),
+            MenuCommand::SaveAs => self.on_save_file_as(&SaveFileAs, window, cx),
+            MenuCommand::CloseTab => self.on_close_tab(&CloseTab, window, cx),
+            MenuCommand::Quit => cx.quit(),
+            MenuCommand::Undo => window.dispatch_action(Box::new(editor_view::Undo), cx),
+            MenuCommand::Redo => window.dispatch_action(Box::new(editor_view::Redo), cx),
+            MenuCommand::Cut => window.dispatch_action(Box::new(editor_view::Cut), cx),
+            MenuCommand::Copy => window.dispatch_action(Box::new(editor_view::Copy), cx),
+            MenuCommand::Paste => window.dispatch_action(Box::new(editor_view::Paste), cx),
+            MenuCommand::SelectAll => {
+                window.dispatch_action(Box::new(editor_view::SelectAll), cx);
+            }
+            MenuCommand::DuplicateLine => {
+                window.dispatch_action(Box::new(editor_view::DuplicateLine), cx);
+            }
+            MenuCommand::DeleteLine => {
+                window.dispatch_action(Box::new(editor_view::DeleteLine), cx);
+            }
+            MenuCommand::MoveLineUp => {
+                window.dispatch_action(Box::new(editor_view::MoveLineUp), cx);
+            }
+            MenuCommand::MoveLineDown => {
+                window.dispatch_action(Box::new(editor_view::MoveLineDown), cx);
+            }
+            MenuCommand::Indent => window.dispatch_action(Box::new(editor_view::Tab), cx),
+            MenuCommand::Unindent => window.dispatch_action(Box::new(editor_view::Unindent), cx),
+            MenuCommand::Find => self.on_open_find(&OpenFind, window, cx),
+            MenuCommand::Replace => self.on_open_replace(&OpenReplace, window, cx),
+            MenuCommand::FindNext => self.on_find_next(&FindNext, window, cx),
+            MenuCommand::FindPrev => self.on_find_prev(&FindPrev, window, cx),
+            MenuCommand::GoToLine => self.on_open_goto_line(&OpenGoToLine, window, cx),
+            MenuCommand::ToggleSplit => self.toggle_split(window, cx),
+            MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
+            MenuCommand::Settings => self.open_settings(cx),
+            MenuCommand::Eol(eol) => self.apply_eol(eol, cx),
+            MenuCommand::Encoding(encoding) => self.apply_encoding(encoding, cx),
+            MenuCommand::Language(language) => self.apply_language(language, cx),
+            MenuCommand::Disabled => {}
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn render_menu_dropdown(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        type Row = (MenuCommand, String, &'static str);
+        let rows: Vec<Row> = match index {
+            0 => vec![
+                (MenuCommand::New, "New".into(), "Ctrl+N"),
+                (MenuCommand::Open, "Open…".into(), "Ctrl+O"),
+                (MenuCommand::Save, "Save".into(), "Ctrl+S"),
+                (MenuCommand::SaveAs, "Save As…".into(), "Ctrl+Shift+S"),
+                (MenuCommand::CloseTab, "Close Tab".into(), "Ctrl+W"),
+                (MenuCommand::Quit, "Exit".into(), "Ctrl+Q"),
+            ],
+            1 => vec![
+                (MenuCommand::Undo, "Undo".into(), "Ctrl+Z"),
+                (MenuCommand::Redo, "Redo".into(), "Ctrl+Y"),
+                (MenuCommand::Cut, "Cut".into(), "Ctrl+X"),
+                (MenuCommand::Copy, "Copy".into(), "Ctrl+C"),
+                (MenuCommand::Paste, "Paste".into(), "Ctrl+V"),
+                (MenuCommand::SelectAll, "Select All".into(), "Ctrl+A"),
+                (
+                    MenuCommand::DuplicateLine,
+                    "Duplicate Line".into(),
+                    "Ctrl+D",
+                ),
+                (MenuCommand::DeleteLine, "Delete Line".into(), "Ctrl+L"),
+                (
+                    MenuCommand::MoveLineUp,
+                    "Move Line Up".into(),
+                    "Ctrl+Shift+Up",
+                ),
+                (
+                    MenuCommand::MoveLineDown,
+                    "Move Line Down".into(),
+                    "Ctrl+Shift+Down",
+                ),
+                (MenuCommand::Indent, "Indent".into(), "Tab"),
+                (MenuCommand::Unindent, "Unindent".into(), "Shift+Tab"),
+                (MenuCommand::Eol(Eol::Lf), "EOL: Unix (LF)".into(), ""),
+                (
+                    MenuCommand::Eol(Eol::CrLf),
+                    "EOL: Windows (CR LF)".into(),
+                    "",
+                ),
+                (MenuCommand::Eol(Eol::Cr), "EOL: Macintosh (CR)".into(), ""),
+            ],
+            2 => vec![
+                (MenuCommand::Find, "Find…".into(), "Ctrl+F"),
+                (MenuCommand::Replace, "Replace…".into(), "Ctrl+H"),
+                (MenuCommand::FindNext, "Find Next".into(), "F3"),
+                (MenuCommand::FindPrev, "Find Previous".into(), "Shift+F3"),
+                (MenuCommand::GoToLine, "Go To Line…".into(), "Ctrl+G"),
+            ],
+            3 => vec![
+                (MenuCommand::ToggleSplit, "Split View".into(), "Ctrl+\\"),
+                (
+                    MenuCommand::ToggleOutline,
+                    "Function List".into(),
+                    "Ctrl+Shift+O",
+                ),
+            ],
+            4 => {
+                let mut v: Vec<Row> = vec![
+                    (MenuCommand::Encoding(Encoding::Ansi), "ANSI".into(), ""),
+                    (MenuCommand::Encoding(Encoding::Utf8), "UTF-8".into(), ""),
+                    (
+                        MenuCommand::Encoding(Encoding::Utf8Bom),
+                        "UTF-8-BOM".into(),
+                        "",
+                    ),
+                    (
+                        MenuCommand::Encoding(Encoding::Utf16Be),
+                        "UTF-16 BE BOM".into(),
+                        "",
+                    ),
+                    (
+                        MenuCommand::Encoding(Encoding::Utf16Le),
+                        "UTF-16 LE BOM".into(),
+                        "",
+                    ),
+                ];
+                v.extend(npp_core::CODE_PAGES.iter().map(|info| {
+                    (
+                        MenuCommand::Encoding(Encoding::CodePage(info.code_page)),
+                        info.label.to_string(),
+                        "",
+                    )
+                }));
+                v
+            }
+            5 => LanguageTable::embedded()
+                .all()
+                .iter()
+                .map(|def| {
+                    (
+                        MenuCommand::Language(Language::from_name(&def.name)),
+                        def.short_name.clone(),
+                        "",
+                    )
+                })
+                .collect(),
+            6 => vec![(MenuCommand::Settings, "Settings…".into(), "Ctrl+,")],
+            8 => vec![
+                (MenuCommand::Disabled, "Start Recording (未実装)".into(), ""),
+                (MenuCommand::Disabled, "Stop Recording (未実装)".into(), ""),
+                (MenuCommand::Disabled, "Play (未実装)".into(), ""),
+            ],
+            _ => vec![(MenuCommand::Disabled, "(未実装)".into(), "")],
+        };
+
+        let items: Vec<gpui::AnyElement> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, (cmd, label, shortcut))| {
+                let disabled = cmd == MenuCommand::Disabled;
+                let fg = if disabled {
+                    rgb(theme::TEXT_MUTED)
+                } else {
+                    rgb(theme::TEXT)
+                };
+                div()
+                    .id(("menu-item", index * 100 + i))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(20.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_md()
+                    .text_color(fg)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if cmd != MenuCommand::Disabled {
+                            this.run_menu_command(cmd, window, cx);
+                        }
+                    }))
+                    .child(label)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(shortcut.to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .absolute()
+            .top(px(28.0))
+            .left(px(menu_x(index)))
+            .min_w(px(240.0))
+            .max_h(px(560.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .p(px(4.0))
+            .rounded_md()
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .children(items)
     }
 
     fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2154,6 +2445,7 @@ impl Render for NotepadApp {
         let settings_picker =
             (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
         let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
+        let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
 
         div()
             .key_context("NotepadApp")
@@ -2189,6 +2481,7 @@ impl Render for NotepadApp {
             .bg(rgb(theme::CHROME_BG))
             .text_color(rgb(theme::TEXT))
             .child(self.render_menu_bar(cx))
+            .children(menu_dropdown)
             .child(self.render_tab_bar(cx))
             .child(
                 div()
@@ -2324,6 +2617,18 @@ fn menu_item(
         .on_click(on_click)
         .child(div().w(px(12.0)).child(if selected { "✓" } else { "" }))
         .child(label)
+}
+
+/// Approximate left offset (px) of a top-level menu label.
+fn menu_x(index: usize) -> f32 {
+    let mut x = 8.0;
+    for (i, label) in MENUS.iter().enumerate() {
+        if i == index {
+            return x;
+        }
+        x += label.chars().count() as f32 * 7.2 + 14.0;
+    }
+    x
 }
 
 fn settings_section(title: &str) -> gpui::Div {

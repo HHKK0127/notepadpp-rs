@@ -10,7 +10,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
-  - メニューバー（ラベルは配置のみ、ドロップダウンは未実装）
+  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings。クリックでドロップダウンを開き、既存アクションを実行。Tools / Macro / Run / Plugins / Window は未実装表示）
   - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
@@ -73,7 +73,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - エディタ UI 拡張（M5、進行中）
   - 設定ダイアログ（Ctrl+, / ツールバー「Settings」）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL/文字コード/言語・エンコーディング検出・セッション記憶・最近使ったファイル数を編集して保存（`npp-core::config`）。Apply で開いているタブへ反映
   - 分割ビュー（Ctrl+\）: 2 ペイン表示。クリックしたペインが操作対象になり、タブは各ペインで独立（スクロール・キャレットも独立）
-  - 未対応: 関数リスト / ドキュメントマップ、マクロ、カラムエディタ、ローカライズ（word wrap は設定のみで未適用）
+  - 関数リスト / アウトライン（Ctrl+Shift+O）: 関数・クラス・見出しを抽出して一覧表示し、クリックでその行へ移動（C 系 / Python / Shell）
+  - 未対応: ドキュメントマップ、マクロ、カラムエディタ、ローカライズ（word wrap は設定のみで未適用）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
