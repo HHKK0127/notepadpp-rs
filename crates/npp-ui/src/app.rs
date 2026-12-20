@@ -39,6 +39,7 @@ actions!(
         OpenColumnEditor,
         MacroRecord,
         MacroPlay,
+        CompareFiles,
     ]
 );
 
@@ -126,6 +127,7 @@ enum MenuCommand {
     ColumnEditor,
     MacroRecord,
     MacroPlay,
+    Compare,
     Settings,
     Eol(Eol),
     Encoding(Encoding),
@@ -191,6 +193,10 @@ pub struct NotepadApp {
     column_number: bool,
     column_start: i64,
     column_increment: i64,
+    // ---- compare ---------------------------------------------------------
+    compare_open: bool,
+    compare_title: String,
+    compare_result: Vec<npp_core::DiffLine>,
 }
 
 impl NotepadApp {
@@ -234,6 +240,9 @@ impl NotepadApp {
             column_number: false,
             column_start: 1,
             column_increment: 1,
+            compare_open: false,
+            compare_title: String::new(),
+            compare_result: Vec::new(),
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -873,6 +882,10 @@ impl NotepadApp {
         if self.menu_open.is_some() {
             self.menu_open = None;
             cx.notify();
+        } else if self.compare_open {
+            self.compare_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.column_open {
             self.column_open = false;
             self.focus_active(window, cx);
@@ -1214,6 +1227,121 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn on_compare(&mut self, _: &CompareFiles, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() < 2 {
+            self.status_message = Some("Compare: need at least two tabs".to_string());
+            self.menu_open = None;
+            cx.notify();
+            return;
+        }
+        let a_idx = self.active;
+        let b_idx = if self.split_open && self.secondary != self.active {
+            self.secondary
+        } else {
+            (self.active + 1) % self.tabs.len()
+        };
+        let (a_text, a_name) = {
+            let v = self.tabs[a_idx].view.read(cx);
+            (
+                v.state.text(),
+                v.state.file_name().unwrap_or_else(|| "A".to_string()),
+            )
+        };
+        let (b_text, b_name) = {
+            let v = self.tabs[b_idx].view.read(cx);
+            (
+                v.state.text(),
+                v.state.file_name().unwrap_or_else(|| "B".to_string()),
+            )
+        };
+        let diff = npp_core::diff_lines(&a_text, &b_text);
+        let (equal, inserted, deleted) = npp_core::diff_counts(&diff);
+        self.compare_result = diff;
+        self.compare_title = format!("{a_name} ↔ {b_name}    (+{inserted} -{deleted}, ={equal})");
+        self.compare_open = true;
+        self.menu_open = None;
+        cx.notify();
+    }
+
+    fn render_compare_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let items: Vec<gpui::AnyElement> = self
+            .compare_result
+            .iter()
+            .take(2000)
+            .enumerate()
+            .map(|(i, line)| {
+                let (bg, prefix, num) = match line.kind {
+                    npp_core::DiffKind::Equal => (rgb(0xFFFFFF), " ", line.a_line.map(|l| l + 1)),
+                    npp_core::DiffKind::Insert => (rgb(0xE7F7E7), "+", line.b_line.map(|l| l + 1)),
+                    npp_core::DiffKind::Delete => (rgb(0xFBE7E7), "-", line.a_line.map(|l| l + 1)),
+                };
+                div()
+                    .id(("cmp", i))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .bg(bg)
+                    .child(
+                        div()
+                            .w(px(44.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(num.map(|n| n.to_string()).unwrap_or_default()),
+                    )
+                    .child(div().w(px(10.0)).flex_shrink_0().child(prefix))
+                    .child(div().flex_1().child(line.text.clone()))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .key_context("Compare")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(780.0))
+                    .max_h(px(620.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(div().text_base().child(self.compare_title.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(items),
+                    )
+                    .child(div().flex().justify_end().child(dialog_button(
+                        "Close",
+                        "cmp-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.compare_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
     fn apply_column_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.column_text_input.read(cx).value().to_string();
         let number = self.column_number.then_some(self.column_start);
@@ -1523,6 +1651,7 @@ impl NotepadApp {
             MenuCommand::ColumnEditor => self.on_open_column_editor(&OpenColumnEditor, window, cx),
             MenuCommand::MacroRecord => self.macro_toggle_recording(cx),
             MenuCommand::MacroPlay => self.macro_play(window, cx),
+            MenuCommand::Compare => self.on_compare(&CompareFiles, window, cx),
             MenuCommand::Settings => self.open_settings(cx),
             MenuCommand::Eol(eol) => self.apply_eol(eol, cx),
             MenuCommand::Encoding(encoding) => self.apply_encoding(encoding, cx),
@@ -1647,6 +1776,11 @@ impl NotepadApp {
                 (MenuCommand::MacroPlay, "Play".into(), "Ctrl+Shift+P"),
             ],
             _ => vec![(MenuCommand::Disabled, "(未実装)".into(), "")],
+        };
+        let rows = if index == 7 {
+            vec![(MenuCommand::Compare, "Compare Documents…".into(), "Alt+D")]
+        } else {
+            rows
         };
 
         let items: Vec<gpui::AnyElement> = rows
@@ -2746,6 +2880,7 @@ impl Render for NotepadApp {
         let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
         let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
         let column_dialog = self.column_open.then(|| self.render_column_dialog(cx));
+        let compare_dialog = self.compare_open.then(|| self.render_compare_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -2770,6 +2905,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_open_column_editor))
             .on_action(cx.listener(Self::on_macro_record))
             .on_action(cx.listener(Self::on_macro_play))
+            .on_action(cx.listener(Self::on_compare))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -2803,6 +2939,7 @@ impl Render for NotepadApp {
             .children(settings_dialog)
             .children(settings_picker)
             .children(column_dialog)
+            .children(compare_dialog)
             .children(dialog)
     }
 }
@@ -3047,6 +3184,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("alt-c", OpenColumnEditor, None),
         KeyBinding::new("ctrl-shift-r", MacroRecord, None),
         KeyBinding::new("ctrl-shift-p", MacroPlay, None),
+        KeyBinding::new("alt-d", CompareFiles, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("escape", ClosePanel, None),

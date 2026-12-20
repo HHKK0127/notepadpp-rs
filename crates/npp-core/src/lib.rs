@@ -7,6 +7,7 @@
 //!   as used by Notepad++.
 //! - Language detection: `PowerEditor/src/langs.model.xml` (subset for now).
 
+pub mod compare;
 pub mod config;
 pub mod document;
 pub mod encoding;
@@ -17,6 +18,7 @@ pub mod lexer;
 pub mod outline;
 pub mod style;
 
+pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};
 pub use config::Config;
 pub use document::Document;
 pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};

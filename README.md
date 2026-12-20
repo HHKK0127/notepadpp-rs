@@ -127,6 +127,7 @@ Ctrl+Shift+O    関数リスト（アウトライン）パネル
 Alt+C           カラムエディタ
 Ctrl+Shift+R    マクロ記録の開始 / 停止
 Ctrl+Shift+P    マクロ再生
+Alt+D           文字列比較（2 文書の行差分）
 F3 / Shift+F3   次の一致 / 前の一致
 Esc             パネルを閉じる / ダイアログをキャンセル
 
