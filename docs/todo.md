@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 368285aa8b501c3209ad3a9a8427a67ad7a5c766 -->
+<!-- hash: bf2a91a64f4f64e95874bdfc9b4cdfbfb75780c3 -->
 
 ## todo
 
@@ -72,4 +72,6 @@
   > カラムエディタ（Alt+C、選択行の同一カラムに挿入、\i 連番対応。npp-editor::insert_column）とマクロ記録・再生（Ctrl+Shift+R/P、入力・編集・カーソル移動を記録、npp-editor::MacroStep）を実装。文字列比較は 6.7 に分離 commit: 4535eea
 - [x] ` #6.06` メニューバーのドロップダウン（File/Edit/Search/View/Encoding/Language/Settings。既存アクションへ接続）
   > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
+- [x] ` #6.08` タブのドラッグ&amp;ドロップ（並べ替え・分割ビューのペイン間移動）
+  > タブのドラッグ&ドロップ実装（on_drag/on_drop。タブをドラッグして並べ替え、分割ビューのペインへドロップでそのペインに表示。active/secondary を追従） commit: a394331
 
