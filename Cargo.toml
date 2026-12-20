@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/npp-core",
     "crates/npp-editor",
+    "crates/npp-plugin",
     "crates/npp-ui",
     "crates/npp-app",
 ]
@@ -15,6 +16,7 @@ license = "GPL-3.0-or-later"
 [workspace.dependencies]
 npp-core = { path = "crates/npp-core" }
 npp-editor = { path = "crates/npp-editor" }
+npp-plugin = { path = "crates/npp-plugin" }
 npp-ui = { path = "crates/npp-ui" }
 gpui = { version = "0.3.0", default-features = false, features = ["wayland"] }
 gpui_platform = { version = "0.3.0", default-features = false, features = ["wayland"] }

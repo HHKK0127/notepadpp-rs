@@ -1,0 +1,12 @@
+[package]
+name = "npp-plugin"
+description = "Rust-native plugin API for the Notepad++ Rust port"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "npp_plugin"
+path = "src/lib.rs"
+
+[dependencies]

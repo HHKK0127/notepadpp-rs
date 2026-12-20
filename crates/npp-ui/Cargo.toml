@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 npp-core.workspace = true
 npp-editor.workspace = true
+npp-plugin.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 unicode-segmentation.workspace = true

@@ -108,7 +108,7 @@ const MENU_KEYS: [&str; 13] = [
 ];
 
 /// A command runnable from a menu.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum MenuCommand {
     New,
     Open,
@@ -145,6 +145,8 @@ enum MenuCommand {
     Language(Language),
     /// A greyed-out, non-clickable entry.
     Disabled,
+    /// A plugin command `(plugin_name, command_id)`.
+    Plugin(String, String),
 }
 
 /// Nested picker inside the settings dialog.
@@ -200,6 +202,8 @@ pub struct NotepadApp {
     menu_open: Option<usize>,
     /// UI string table.
     loc: npp_core::Localization,
+    /// Registered plugins.
+    plugins: npp_plugin::PluginRegistry,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -249,6 +253,7 @@ impl NotepadApp {
             outline_cache: None,
             menu_open: None,
             loc: load_localization(),
+            plugins: npp_plugin::registry_with_builtins(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -1238,6 +1243,44 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn run_plugin(&mut self, plugin: &str, command: &str, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let (mut text, file_name, language) = {
+            let v = view.read(cx);
+            (
+                v.state.text(),
+                v.state.file_name(),
+                v.state.language().name().to_string(),
+            )
+        };
+        let mut pctx = npp_plugin::PluginContext {
+            text: &mut text,
+            file_name,
+            language,
+            selection: None,
+        };
+        let result = self.plugins.run(plugin, command, &mut pctx);
+        match result {
+            Ok(()) => {
+                let new_text = text;
+                let _ = view.update(cx, |v, cx| {
+                    let len = v.state.char_len();
+                    v.state.replace_chars(0, len, &new_text);
+                    v.reveal_cursor(cx);
+                });
+                self.status_message = Some(format!("Plugin {plugin}: {command}"));
+            }
+            Err(err) => self.status_message = Some(format!("Plugin error: {err}")),
+        }
+        cx.notify();
+    }
+
     fn on_compare(&mut self, _: &CompareFiles, _window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 {
             self.status_message = Some("Compare: need at least two tabs".to_string());
@@ -1667,6 +1710,7 @@ impl NotepadApp {
             MenuCommand::MacroRecord => self.macro_toggle_recording(cx),
             MenuCommand::MacroPlay => self.macro_play(window, cx),
             MenuCommand::Compare => self.on_compare(&CompareFiles, window, cx),
+            MenuCommand::Plugin(plugin, command) => self.run_plugin(&plugin, &command, cx),
             MenuCommand::Settings => self.open_settings(cx),
             MenuCommand::Eol(eol) => self.apply_eol(eol, cx),
             MenuCommand::Encoding(encoding) => self.apply_encoding(encoding, cx),
@@ -1782,6 +1826,18 @@ impl NotepadApp {
                 })
                 .collect(),
             6 => vec![(MenuCommand::Settings, "Settings…".into(), "Ctrl+,")],
+            10 => self
+                .plugins
+                .commands()
+                .into_iter()
+                .map(|(plugin, command, label)| {
+                    (
+                        MenuCommand::Plugin(plugin.clone(), command),
+                        format!("{plugin}: {label}"),
+                        "",
+                    )
+                })
+                .collect(),
             8 => vec![
                 (
                     MenuCommand::MacroRecord,
@@ -1823,7 +1879,7 @@ impl NotepadApp {
                     .hover(|style| style.bg(rgb(0xE0ECFF)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if cmd != MenuCommand::Disabled {
-                            this.run_menu_command(cmd, window, cx);
+                            this.run_menu_command(cmd.clone(), window, cx);
                         }
                     }))
                     .child(label)

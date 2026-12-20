@@ -8,7 +8,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 
 ## 現在の状態（M5 エディタ UI の拡張）
 
-- ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
+- ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
   - メニューバー（File / Edit / Search / View / Encoding / Language / Settings。クリックでドロップダウンを開き、既存アクションを実行。Tools / Macro / Run / Plugins / Window は未実装表示）
   - ツールバー（New / Open / Save / Save As）
@@ -95,6 +95,9 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - ドキュメントマップ（`functionList` の一部）
     - word wrap 本体（設定項目のみで未適用）
     - ローカライズの全文字列網羅
+
+- プラグインと仕上げ（M6、進行中）
+  - プラグイン API（`npp-plugin`）: Rust ネイティブの `Plugin` トレイトと `PluginRegistry`。ドキュメント本文を変換するコマンドを公開し、Plugins メニューから実行。同梱プラグイン: Whitespace（トリム/タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（大文字/小文字/タイトル）、Line Tools（行番号付与/逆順/空行削除）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
