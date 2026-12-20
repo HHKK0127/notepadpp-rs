@@ -33,6 +33,7 @@ actions!(
         FindPrev,
         ConfirmGoToLine,
         ClosePanel,
+        OpenSettings,
     ]
 );
 
@@ -45,6 +46,14 @@ pub struct Tab {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusMenu {
     Eol,
+    Encoding,
+    Language,
+}
+
+/// Nested picker inside the settings dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsPicker {
+    None,
     Encoding,
     Language,
 }
@@ -78,6 +87,10 @@ pub struct NotepadApp {
     // ---- settings / status bar menus ------------------------------------
     config: Config,
     status_menu: Option<StatusMenu>,
+    settings_open: bool,
+    settings_draft: Config,
+    settings_font_input: gpui::Entity<TextInput>,
+    settings_picker: SettingsPicker,
 }
 
 impl NotepadApp {
@@ -106,6 +119,10 @@ impl NotepadApp {
             search_scope_ready: false,
             config: Config::load(),
             status_menu: None,
+            settings_open: false,
+            settings_draft: Config::default(),
+            settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
+            settings_picker: SettingsPicker::None,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -655,7 +672,14 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.status_menu.is_some() {
+        if self.settings_picker != SettingsPicker::None {
+            self.settings_picker = SettingsPicker::None;
+            cx.notify();
+        } else if self.settings_open {
+            self.settings_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.status_menu.is_some() {
             self.status_menu = None;
             cx.notify();
         } else if self.pending_close.is_some() {
@@ -731,6 +755,13 @@ impl NotepadApp {
                         "tb-save-as",
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.on_save_file_as(&SaveFileAs, window, cx)
+                        }),
+                    ))
+                    .child(toolbar_button(
+                        "Settings",
+                        "tb-settings",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.on_open_settings(&OpenSettings, window, cx)
                         }),
                     )),
             )
@@ -903,6 +934,70 @@ impl NotepadApp {
         cx.notify();
     }
 
+    // ---- settings dialog -------------------------------------------------
+
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_draft = self.config.clone();
+        let font = self.settings_draft.font_name.clone();
+        let _ = self
+            .settings_font_input
+            .update(cx, |input, cx| input.set_value(font, cx));
+        self.settings_picker = SettingsPicker::None;
+        self.settings_open = true;
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    fn cancel_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_picker = SettingsPicker::None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_draft = Config::default();
+        let font = self.settings_draft.font_name.clone();
+        let _ = self
+            .settings_font_input
+            .update(cx, |input, cx| input.set_value(font, cx));
+        cx.notify();
+    }
+
+    fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_draft.font_name = self.settings_font_input.read(cx).value().to_string();
+        self.config = self.settings_draft.clone();
+        let saved = self.config.save();
+        self.apply_config_to_all_tabs(cx);
+        self.settings_open = false;
+        self.settings_picker = SettingsPicker::None;
+        self.status_message = Some(match saved {
+            Ok(()) => "Settings saved".to_string(),
+            Err(err) => format!("Settings applied but not saved: {err}"),
+        });
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let tab_width = self.config.tab_width;
+        let use_spaces = self.config.use_spaces;
+        let auto_indent = self.config.auto_indent;
+        let show_line_numbers = self.config.show_line_numbers;
+        for tab in &self.tabs {
+            let _ = tab.view.update(cx, |view, cx| {
+                view.state.set_tab_width(tab_width);
+                view.state.set_use_spaces(use_spaces);
+                view.state.set_auto_indent(auto_indent);
+                view.set_show_line_numbers(show_line_numbers, cx);
+            });
+        }
+    }
+
+    fn on_open_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(cx);
+    }
+
     fn apply_eol(&mut self, eol: Eol, cx: &mut Context<Self>) {
         if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
             let _ = view.update(cx, |view, cx| {
@@ -937,6 +1032,372 @@ impl NotepadApp {
         }
         self.status_menu = None;
         cx.notify();
+    }
+
+    fn render_settings_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let tab_width = self.settings_draft.tab_width;
+        let use_spaces = self.settings_draft.use_spaces;
+        let auto_indent = self.settings_draft.auto_indent;
+        let show_line_numbers = self.settings_draft.show_line_numbers;
+        let word_wrap = self.settings_draft.word_wrap;
+        let font_size = self.settings_draft.font_size;
+        let default_eol = self.settings_draft.default_eol;
+        let default_encoding = self.settings_draft.default_encoding;
+        let default_language_name = self.settings_draft.default_language.clone();
+        let detect_encoding = self.settings_draft.detect_encoding;
+        let remember_last_session = self.settings_draft.remember_last_session;
+        let max_recent_files = self.settings_draft.max_recent_files;
+
+        let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
+            .iter()
+            .enumerate()
+            .map(|(i, &eol)| {
+                toggle_chip(
+                    eol.label(),
+                    ("set-eol", i),
+                    eol == default_eol,
+                    cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.settings_draft.default_eol = eol;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
+        let language_label = Language::from_name(&default_language_name)
+            .short_name()
+            .to_string();
+
+        div()
+            .key_context("Settings")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(620.0))
+                    .max_h(px(680.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(div().text_base().child("Settings"))
+                    .child(settings_section("Indentation"))
+                    .child(settings_row(
+                        "Tab width",
+                        stepper(
+                            tab_width.to_string(),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.tab_width =
+                                    this.settings_draft.tab_width.saturating_sub(1).max(1);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.tab_width =
+                                    (this.settings_draft.tab_width + 1).min(16);
+                                cx.notify();
+                            }),
+                            "set-tab-dec",
+                            "set-tab-inc",
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Replace by spaces",
+                        toggle_chip(
+                            if use_spaces { "On" } else { "Off" },
+                            "set-spaces",
+                            use_spaces,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.use_spaces = !this.settings_draft.use_spaces;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Auto-indent",
+                        toggle_chip(
+                            if auto_indent { "On" } else { "Off" },
+                            "set-autoindent",
+                            auto_indent,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.auto_indent = !this.settings_draft.auto_indent;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_section("Display"))
+                    .child(settings_row(
+                        "Show line numbers",
+                        toggle_chip(
+                            if show_line_numbers { "On" } else { "Off" },
+                            "set-linenum",
+                            show_line_numbers,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.show_line_numbers =
+                                    !this.settings_draft.show_line_numbers;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Word wrap (stored, not applied yet)",
+                        toggle_chip(
+                            if word_wrap { "On" } else { "Off" },
+                            "set-wrap",
+                            word_wrap,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.word_wrap = !this.settings_draft.word_wrap;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Font family",
+                        div()
+                            .w(px(240.0))
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.settings_font_input.clone()),
+                    ))
+                    .child(settings_row(
+                        "Font size",
+                        stepper(
+                            format!("{font_size:.0}"),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.font_size =
+                                    (this.settings_draft.font_size - 1.0).max(6.0);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.font_size =
+                                    (this.settings_draft.font_size + 1.0).min(48.0);
+                                cx.notify();
+                            }),
+                            "set-font-dec",
+                            "set-font-inc",
+                        ),
+                    ))
+                    .child(settings_section("New documents"))
+                    .child(settings_row(
+                        "Default EOL",
+                        div().flex().items_center().gap(px(4.0)).children(eol_chips),
+                    ))
+                    .child(settings_row(
+                        "Default encoding",
+                        picker_button(
+                            default_encoding.label().to_string(),
+                            "set-enc-pick",
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_picker = SettingsPicker::Encoding;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Default language",
+                        picker_button(
+                            language_label,
+                            "set-lang-pick",
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_picker = SettingsPicker::Language;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_section("Misc"))
+                    .child(settings_row(
+                        "Detect encoding on open",
+                        toggle_chip(
+                            if detect_encoding { "On" } else { "Off" },
+                            "set-detect",
+                            detect_encoding,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.detect_encoding =
+                                    !this.settings_draft.detect_encoding;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Remember last session",
+                        toggle_chip(
+                            if remember_last_session { "On" } else { "Off" },
+                            "set-session",
+                            remember_last_session,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.remember_last_session =
+                                    !this.settings_draft.remember_last_session;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Max recent files",
+                        stepper(
+                            max_recent_files.to_string(),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.max_recent_files = this
+                                    .settings_draft
+                                    .max_recent_files
+                                    .saturating_sub(1)
+                                    .max(1);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.max_recent_files =
+                                    (this.settings_draft.max_recent_files + 1).min(50);
+                                cx.notify();
+                            }),
+                            "set-recent-dec",
+                            "set-recent-inc",
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(6.0))
+                            .child(dialog_button(
+                                "Reset",
+                                "set-reset",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.reset_settings(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Cancel",
+                                "set-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_settings(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Apply",
+                                "set-apply",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.apply_settings(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    fn render_settings_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (title, items): (&str, Vec<gpui::AnyElement>) = match self.settings_picker {
+            SettingsPicker::Encoding => {
+                let current = self.settings_draft.default_encoding;
+                let mut options = vec![
+                    Encoding::Ansi,
+                    Encoding::Utf8,
+                    Encoding::Utf8Bom,
+                    Encoding::Utf16Be,
+                    Encoding::Utf16Le,
+                ];
+                options.extend(
+                    npp_core::CODE_PAGES
+                        .iter()
+                        .map(|info| Encoding::CodePage(info.code_page)),
+                );
+                let items = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &encoding)| {
+                        menu_item(
+                            encoding.label().to_string(),
+                            encoding == current,
+                            ("set-enc-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.default_encoding = encoding;
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Default encoding", items)
+            }
+            SettingsPicker::Language => {
+                let current = Language::from_name(&self.settings_draft.default_language);
+                let table = LanguageTable::embedded();
+                let items = table
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        let language = Language::from_name(&def.name);
+                        menu_item(
+                            def.short_name.clone(),
+                            language == current,
+                            ("set-lang-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.default_language = language.name().to_string();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .w(px(180.0))
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Default language", items)
+            }
+            SettingsPicker::None => ("", Vec::new()),
+        };
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .max_h(px(520.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(title))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(2.0))
+                            .w(px(if self.settings_picker == SettingsPicker::Language {
+                                760.0
+                            } else {
+                                300.0
+                            }))
+                            .children(items),
+                    ),
+            )
     }
 
     fn render_status_menu(
@@ -1407,6 +1868,9 @@ impl Render for NotepadApp {
         let status_menu = self
             .status_menu
             .map(|menu| self.render_status_menu(menu, cx));
+        let settings_dialog = self.settings_open.then(|| self.render_settings_dialog(cx));
+        let settings_picker =
+            (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
 
         div()
             .key_context("NotepadApp")
@@ -1425,6 +1889,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_find_prev))
             .on_action(cx.listener(Self::on_confirm_goto_line))
             .on_action(cx.listener(Self::on_close_panel))
+            .on_action(cx.listener(Self::on_open_settings))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -1451,6 +1916,8 @@ impl Render for NotepadApp {
             .child(self.render_status_bar(cx))
             .children(status_menu)
             .children(goto_dialog)
+            .children(settings_dialog)
+            .children(settings_picker)
             .children(dialog)
     }
 }
@@ -1495,7 +1962,7 @@ fn panel_button(
 
 fn toggle_chip(
     label: &'static str,
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1571,6 +2038,80 @@ fn menu_item(
         .child(label)
 }
 
+fn settings_section(title: &str) -> gpui::Div {
+    div()
+        .pt(px(6.0))
+        .border_t_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(title.to_string())
+}
+
+fn settings_row(label: &str, control: impl IntoElement) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(div().flex_shrink_0().child(label.to_string()))
+        .child(control)
+}
+
+fn stepper(
+    value: String,
+    on_minus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_plus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    id_minus: &'static str,
+    id_plus: &'static str,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .child(small_button("−", id_minus, on_minus))
+        .child(div().w(px(44.0)).text_center().child(value))
+        .child(small_button("+", id_plus, on_plus))
+}
+
+fn small_button(
+    label: &'static str,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(1.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .bg(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn picker_button(
+    label: String,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(240.0))
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .bg(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
 fn toolbar_button(
     label: &'static str,
     id: &'static str,
@@ -1603,6 +2144,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-f", OpenFind, None),
         KeyBinding::new("ctrl-h", OpenReplace, None),
         KeyBinding::new("ctrl-g", OpenGoToLine, None),
+        KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("escape", ClosePanel, None),

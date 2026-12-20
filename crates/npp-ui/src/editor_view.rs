@@ -88,6 +88,8 @@ pub struct EditorView {
     search_matches: Vec<(usize, usize)>,
     /// Index into `search_matches` of the current match.
     search_current: Option<usize>,
+    /// Whether the line-number gutter is shown.
+    show_line_numbers: bool,
     /// Cached syntax state per line (invalidated on edit / language change).
     lex_cache: LexCache,
 }
@@ -129,8 +131,24 @@ impl EditorView {
             viewport_width: px(0.0),
             search_matches: Vec::new(),
             search_current: None,
+            show_line_numbers: true,
             lex_cache: LexCache::default(),
         }
+    }
+
+    /// Width of the line-number gutter (0 when hidden).
+    fn gutter_width(&self) -> Pixels {
+        if self.show_line_numbers {
+            px(GUTTER_WIDTH)
+        } else {
+            px(0.0)
+        }
+    }
+
+    /// Show or hide the line-number gutter.
+    pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.show_line_numbers = show;
+        cx.notify();
     }
 
     /// Tokenize lines `first..=last` (inclusive), using the cached line states.
@@ -248,7 +266,8 @@ impl EditorView {
             }
             let char_w = self.last_char_width;
             let caret_x = char_w * col as f32;
-            let visible_w = (self.viewport_width - px(GUTTER_WIDTH + SCROLLBAR_WIDTH)).max(px(0.0));
+            let visible_w =
+                (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
             if caret_x < self.scroll_x {
                 self.scroll_x = caret_x;
             } else if caret_x + char_w > self.scroll_x + visible_w && visible_w > px(0.0) {
@@ -531,7 +550,7 @@ impl EditorView {
         };
         let (line_start, line_end) = self.state.line_char_range(line)?;
         let line_text = self.state.line(line).unwrap_or_default();
-        let rel_x = position.x - bounds.left() - px(GUTTER_WIDTH) + self.scroll_x;
+        let rel_x = position.x - bounds.left() - self.gutter_width() + self.scroll_x;
         let char_col = if line_text.is_empty() || rel_x <= px(0.0) {
             0
         } else {
@@ -711,7 +730,7 @@ impl EntityInputHandler for EditorView {
         let end = self.state.utf16_to_char(range_utf16.end);
         let last_bounds = self.last_bounds?;
         let (line, col) = self.state.line_col_for_char(start);
-        let x = last_bounds.left() + px(GUTTER_WIDTH) - self.scroll_x
+        let x = last_bounds.left() + self.gutter_width() - self.scroll_x
             + self.last_char_width * col as f32;
         let y = last_bounds.top() + px(LINE_HEIGHT) * line as f32 - self.scroll_y;
         Some(Bounds::new(
@@ -823,6 +842,8 @@ struct PrepaintState {
     scrollbars: Vec<PaintQuad>,
     viewport_height: Pixels,
     viewport_width: Pixels,
+    gutter: Pixels,
+    show_line_numbers: bool,
 }
 
 impl Element for EditorElement {
@@ -894,7 +915,8 @@ impl Element for EditorElement {
         let cursor_char = state.head();
         let (cursor_line, _) = state.line_col();
         let marked = view.marked_range.clone();
-        let text_left = bounds.left() + px(GUTTER_WIDTH);
+        let gutter = view.gutter_width();
+        let text_left = bounds.left() + gutter;
         let text_origin_x = text_left - scroll_x;
         let lexer_style = StyleTable::embedded().lexer(state.language().lexer());
 
@@ -942,10 +964,7 @@ impl Element for EditorElement {
                 active_line = Some(fill(
                     Bounds::new(
                         point(text_left, line_top),
-                        size(
-                            (bounds.size.width - px(GUTTER_WIDTH)).max(px(0.0)),
-                            line_height,
-                        ),
+                        size((bounds.size.width - gutter).max(px(0.0)), line_height),
                     ),
                     rgba(theme::ACTIVE_LINE),
                 ));
@@ -1068,6 +1087,8 @@ impl Element for EditorElement {
             scrollbars,
             viewport_height,
             viewport_width,
+            gutter,
+            show_line_numbers: view.show_line_numbers,
         }
     }
 
@@ -1098,7 +1119,7 @@ impl Element for EditorElement {
         }
 
         let line_height = px(LINE_HEIGHT);
-        let text_left = bounds.left() + px(GUTTER_WIDTH) - prepaint.scroll_x;
+        let text_left = bounds.left() + prepaint.gutter - prepaint.scroll_x;
         let scroll_y = prepaint.scroll_y;
         for (i, line) in prepaint.lines.iter().enumerate() {
             let line_idx = prepaint.first_line + i;
@@ -1115,21 +1136,23 @@ impl Element for EditorElement {
 
         // Gutter is painted after the text so horizontally scrolled text
         // cannot draw over the line numbers.
-        window.paint_quad(fill(
-            Bounds::new(bounds.origin, size(px(GUTTER_WIDTH), bounds.size.height)),
-            rgb(theme::GUTTER_BG),
-        ));
-        for (i, number) in prepaint.numbers.iter().enumerate() {
-            let line_idx = prepaint.first_line + i;
-            let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
-            let _ = number.paint(
-                point(bounds.left(), top),
-                line_height,
-                TextAlign::Right,
-                Some(px(GUTTER_WIDTH - 8.0)),
-                window,
-                cx,
-            );
+        if prepaint.show_line_numbers {
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin, size(prepaint.gutter, bounds.size.height)),
+                rgb(theme::GUTTER_BG),
+            ));
+            for (i, number) in prepaint.numbers.iter().enumerate() {
+                let line_idx = prepaint.first_line + i;
+                let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
+                let _ = number.paint(
+                    point(bounds.left(), top),
+                    line_height,
+                    TextAlign::Right,
+                    Some(px(GUTTER_WIDTH - 8.0)),
+                    window,
+                    cx,
+                );
+            }
         }
 
         if prepaint.focus_handle.is_focused(window) {

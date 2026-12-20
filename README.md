@@ -49,8 +49,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 文字コードは基本 5 種 + 全コードページ、言語は `langs.model.xml` の全言語（short name 表示）
   - 起動時に設定を読み込み、新規タブ・開いたファイルへタブ幅・スペース設定・自動インデントを適用。開いたファイルは最近使ったファイルへ記録して保存
   - Esc でドロップダウンを閉じる
-- シンタックスハイライト（M4）
-  - スタイル（`npp-core::style`）
+- シンタックスハイライト（M4）  - スタイル（`npp-core::style`）
     - 上流 `stylers.model.xml` を同梱し、`quick-xml` で初回のみ遅延解析（`StyleTable::embedded()`）
     - `<LexerStyles>` の `LexerType`（93 レクサー）と `WordsStyle`（1783 件）、`<GlobalStyles>` の `WidgetStyle` を取得
     - `StyleDef`（name / style_id / fg_color / bg_color / font_name / font_style / font_size / keyword_class）、`LexerStyle`、`StyleTable`
@@ -70,6 +69,10 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
     - User Defined Language（`UserDefineDialog.cpp`）
     - `stylers.model.xml` の `fontName` / `fontSize` は未適用（エディタは monospace 固定。グローバルフォント適用は将来）
+
+- エディタ UI 拡張（M5、進行中）
+  - 設定ダイアログ（Ctrl+, / ツールバー「Settings」）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL/文字コード/言語・エンコーディング検出・セッション記憶・最近使ったファイル数を編集して保存（`npp-core::config`）。Apply で開いているタブへ反映
+  - 未対応: 分割ビュー、関数リスト / ドキュメントマップ、マクロ、カラムエディタ、ローカライズ（word wrap は設定のみで未適用）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -97,7 +100,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M4）
+## キーバインド（M5）
 
 ```text
 Ctrl+N          新規タブ
@@ -112,6 +115,7 @@ Ctrl+Q          終了
 Ctrl+F          検索パネル
 Ctrl+H          置換パネル
 Ctrl+G          Go To Line
+Ctrl+,          設定ダイアログ
 F3 / Shift+F3   次の一致 / 前の一致
 Esc             パネルを閉じる / ダイアログをキャンセル
 
