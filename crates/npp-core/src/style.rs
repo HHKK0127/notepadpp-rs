@@ -1,0 +1,303 @@
+//! Syntax highlighting styles parsed from Notepad++'s `stylers.model.xml`.
+//!
+//! The file has two sections:
+//! - `<LexerStyles>` with one `<LexerType name="…">` per lexer, each holding
+//!   `<WordsStyle>` entries (Scintilla style id, colours, font, keyword class).
+//! - `<GlobalStyles>` with `<WidgetStyle>` entries (editor-wide defaults).
+//!
+//! The whole table is parsed once, lazily, from the embedded XML. Colours are
+//! stored as `0xRRGGBB` and the `fontStyle` bits match Notepad++'s
+//! `FontStyle` (`1` = bold, `2` = italic, `4` = underline).
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+
+pub const FONTSTYLE_BOLD: u8 = 1;
+pub const FONTSTYLE_ITALIC: u8 = 2;
+pub const FONTSTYLE_UNDERLINE: u8 = 4;
+
+/// One `<WordsStyle>` / `<WidgetStyle>` entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyleDef {
+    /// Display name, e.g. `"COMMENT LINE"`.
+    pub name: String,
+    /// Scintilla style id.
+    pub style_id: u32,
+    /// Foreground colour (`0xRRGGBB`), if set.
+    pub fg_color: Option<u32>,
+    /// Background colour (`0xRRGGBB`), if set.
+    pub bg_color: Option<u32>,
+    /// Font name, if set.
+    pub font_name: Option<String>,
+    /// `fontStyle` bits (`FONTSTYLE_*`).
+    pub font_style: u8,
+    /// Font size in points, if set.
+    pub font_size: Option<f32>,
+    /// Keyword class this style colours (`instre1`, `type1`, …), if any.
+    pub keyword_class: Option<String>,
+}
+
+impl StyleDef {
+    fn empty(name: impl Into<String>, style_id: u32) -> Self {
+        Self {
+            name: name.into(),
+            style_id,
+            fg_color: None,
+            bg_color: None,
+            font_name: None,
+            font_style: 0,
+            font_size: None,
+            keyword_class: None,
+        }
+    }
+
+    pub fn is_bold(&self) -> bool {
+        self.font_style & FONTSTYLE_BOLD != 0
+    }
+
+    pub fn is_italic(&self) -> bool {
+        self.font_style & FONTSTYLE_ITALIC != 0
+    }
+
+    pub fn is_underline(&self) -> bool {
+        self.font_style & FONTSTYLE_UNDERLINE != 0
+    }
+}
+
+/// One `<LexerType>`: all styles for a lexer.
+#[derive(Debug, Clone)]
+pub struct LexerStyle {
+    /// Lexer name (e.g. `"cpp"`), matching `langs.model.xml`'s `_lexerID`.
+    pub name: String,
+    /// Human description (e.g. `"C++"`).
+    pub desc: String,
+    pub styles: Vec<StyleDef>,
+    by_id: HashMap<u32, usize>,
+    by_name: HashMap<String, usize>,
+}
+
+impl LexerStyle {
+    pub fn style_by_id(&self, style_id: u32) -> Option<&StyleDef> {
+        self.by_id.get(&style_id).map(|&i| &self.styles[i])
+    }
+
+    pub fn style_by_name(&self, name: &str) -> Option<&StyleDef> {
+        self.by_name.get(name).map(|&i| &self.styles[i])
+    }
+
+    /// The `DEFAULT` style (Scintilla style 0 for most lexers).
+    pub fn default_style(&self) -> Option<&StyleDef> {
+        self.style_by_name("DEFAULT")
+            .or_else(|| self.style_by_id(0))
+    }
+
+    /// First style matching any of `names` (used to map token kinds onto the
+    /// slightly different style names lexers use).
+    pub fn first_of(&self, names: &[&str]) -> Option<&StyleDef> {
+        names.iter().find_map(|name| self.style_by_name(name))
+    }
+}
+
+/// The full style table parsed from `stylers.model.xml`.
+pub struct StyleTable {
+    lexers: Vec<LexerStyle>,
+    by_name: HashMap<String, usize>,
+    globals: Vec<StyleDef>,
+    global_by_name: HashMap<String, usize>,
+}
+
+impl StyleTable {
+    /// Parse a `stylers.model.xml` document. Malformed input yields an empty
+    /// table.
+    pub fn parse(xml: &str) -> Self {
+        let mut lexers: Vec<LexerStyle> = Vec::new();
+        let mut globals: Vec<StyleDef> = Vec::new();
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(true);
+
+        let mut current: Option<LexerStyle> = None;
+        let mut in_globals = false;
+
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"GlobalStyles" => in_globals = true,
+                    b"LexerStyles" => in_globals = false,
+                    b"LexerType" => {
+                        current = Some(LexerStyle {
+                            name: xml_attr(&e, b"name"),
+                            desc: xml_attr(&e, b"desc"),
+                            styles: Vec::new(),
+                            by_id: HashMap::new(),
+                            by_name: HashMap::new(),
+                        });
+                    }
+                    _ => {}
+                },
+                Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                    b"WordsStyle" => {
+                        if let Some(lexer) = current.as_mut() {
+                            lexer.styles.push(parse_style(&e));
+                        }
+                    }
+                    b"WidgetStyle" => globals.push(parse_style(&e)),
+                    _ => {}
+                },
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    b"GlobalStyles" => in_globals = false,
+                    b"LexerType" => {
+                        if let Some(mut lexer) = current.take() {
+                            for (i, style) in lexer.styles.iter().enumerate() {
+                                lexer.by_id.entry(style.style_id).or_insert(i);
+                                lexer.by_name.entry(style.name.clone()).or_insert(i);
+                            }
+                            lexers.push(lexer);
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        let _ = in_globals;
+
+        let by_name = lexers
+            .iter()
+            .enumerate()
+            .map(|(i, lexer)| (lexer.name.clone(), i))
+            .collect();
+        let global_by_name = globals
+            .iter()
+            .enumerate()
+            .map(|(i, style)| (style.name.clone(), i))
+            .collect();
+
+        Self {
+            lexers,
+            by_name,
+            globals,
+            global_by_name,
+        }
+    }
+
+    /// The process-wide table parsed from the embedded `stylers.model.xml`.
+    pub fn embedded() -> &'static StyleTable {
+        static TABLE: OnceLock<StyleTable> = OnceLock::new();
+        TABLE.get_or_init(|| StyleTable::parse(include_str!("../assets/stylers.model.xml")))
+    }
+
+    pub fn all(&self) -> &[LexerStyle] {
+        &self.lexers
+    }
+
+    pub fn lexer(&self, name: &str) -> Option<&LexerStyle> {
+        self.by_name.get(name).map(|&i| &self.lexers[i])
+    }
+
+    /// Global widget styles (`<GlobalStyles>`).
+    pub fn globals(&self) -> &[StyleDef] {
+        &self.globals
+    }
+
+    pub fn global(&self, name: &str) -> Option<&StyleDef> {
+        self.global_by_name.get(name).map(|&i| &self.globals[i])
+    }
+}
+
+fn parse_style(e: &quick_xml::events::BytesStart<'_>) -> StyleDef {
+    let mut style = StyleDef::empty("", 0);
+    for attr in e.attributes().flatten() {
+        let value = attr_string(&attr);
+        match attr.key.as_ref() {
+            b"name" => style.name = value,
+            b"styleID" => style.style_id = value.parse().unwrap_or(0),
+            b"fgColor" => style.fg_color = parse_color(&value),
+            b"bgColor" => style.bg_color = parse_color(&value),
+            b"fontName" => style.font_name = non_empty(value),
+            b"fontStyle" => style.font_style = value.parse().unwrap_or(0),
+            b"fontSize" => style.font_size = value.parse::<f32>().ok(),
+            b"keywordClass" => style.keyword_class = non_empty(value),
+            _ => {}
+        }
+    }
+    style
+}
+
+fn parse_color(value: &str) -> Option<u32> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(value, 16).ok()
+}
+
+fn xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> String {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == key)
+        .map(|a| attr_string(&a))
+        .unwrap_or_default()
+}
+
+fn attr_string(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    let raw = String::from_utf8_lossy(&attr.value);
+    match quick_xml::escape::unescape(&raw) {
+        Ok(value) => value.into_owned(),
+        Err(_) => raw.into_owned(),
+    }
+}
+
+fn non_empty(value: String) -> Option<String> {
+    if value.is_empty() { None } else { Some(value) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_large() {
+        let table = StyleTable::embedded();
+        assert!(table.all().len() >= 90, "got {}", table.all().len());
+        assert!(table.lexer("cpp").is_some());
+        assert!(table.lexer("python").is_some());
+    }
+
+    #[test]
+    fn cpp_styles_have_colors_and_keyword_classes() {
+        let cpp = StyleTable::embedded().lexer("cpp").unwrap();
+        let comment = cpp.style_by_name("COMMENT LINE").unwrap();
+        assert_eq!(comment.fg_color, Some(0x008000));
+        assert_eq!(comment.style_id, 2);
+        let instre = cpp.style_by_name("INSTRUCTION WORD").unwrap();
+        assert_eq!(instre.keyword_class.as_deref(), Some("instre1"));
+        assert!(instre.is_bold());
+        let default = cpp.default_style().unwrap();
+        assert_eq!(default.fg_color, Some(0x000000));
+    }
+
+    #[test]
+    fn lookup_by_id_and_first_of() {
+        let cpp = StyleTable::embedded().lexer("cpp").unwrap();
+        assert_eq!(cpp.style_by_id(2).unwrap().name, "COMMENT LINE");
+        assert_eq!(cpp.first_of(&["NOPE", "NUMBER"]).unwrap().name, "NUMBER");
+        assert!(cpp.first_of(&["NOPE"]).is_none());
+    }
+
+    #[test]
+    fn global_styles_are_parsed() {
+        let table = StyleTable::embedded();
+        assert!(!table.globals().is_empty());
+        // The editor default style is present.
+        assert!(table.globals().iter().any(|s| s.name == "Default Style"));
+    }
+
+    #[test]
+    fn unknown_lexer_is_none() {
+        assert!(StyleTable::embedded().lexer("no-such-lexer").is_none());
+    }
+}

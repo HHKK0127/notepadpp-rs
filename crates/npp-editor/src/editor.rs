@@ -54,6 +54,10 @@ pub struct EditorState {
     tab_width: usize,
     use_spaces: bool,
     auto_indent: bool,
+    /// Bumped on every text change (used to invalidate the syntax cache).
+    version: u64,
+    /// Lowest line affected by the most recent change.
+    change_line: usize,
 }
 
 impl EditorState {
@@ -74,6 +78,8 @@ impl EditorState {
             tab_width: 4,
             use_spaces: false,
             auto_indent: true,
+            version: 0,
+            change_line: 0,
         }
     }
 
@@ -206,6 +212,16 @@ impl EditorState {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Monotonic counter bumped on every text change.
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Lowest line affected by the most recent change.
+    pub fn change_line(&self) -> usize {
+        self.change_line
     }
 
     pub fn text(&self) -> String {
@@ -421,6 +437,8 @@ impl EditorState {
         });
         self.redo_stack.clear();
         self.dirty = true;
+        self.version = self.version.wrapping_add(1);
+        self.change_line = line;
         start + inserted_chars
     }
 
@@ -883,6 +901,8 @@ impl EditorState {
         self.anchor = self.head;
         self.preferred_col = None;
         self.dirty = true;
+        self.version = self.version.wrapping_add(1);
+        self.change_line = line;
         self.redo_stack.push(edit);
         true
     }
@@ -904,6 +924,8 @@ impl EditorState {
         self.anchor = self.head;
         self.preferred_col = None;
         self.dirty = true;
+        self.version = self.version.wrapping_add(1);
+        self.change_line = line;
         self.undo_stack.push(edit);
         true
     }

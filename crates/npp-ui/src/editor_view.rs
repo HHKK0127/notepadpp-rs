@@ -14,6 +14,7 @@ use gpui::{
     ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
     Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
 };
+use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
 use npp_editor::{EditorState, Motion};
 
 use crate::theme;
@@ -87,6 +88,30 @@ pub struct EditorView {
     search_matches: Vec<(usize, usize)>,
     /// Index into `search_matches` of the current match.
     search_current: Option<usize>,
+    /// Cached syntax state per line (invalidated on edit / language change).
+    lex_cache: LexCache,
+}
+
+/// Line-start lexer states for the current document version.
+struct LexCache {
+    language: npp_core::Language,
+    version: u64,
+    change_line: usize,
+    lexer: Option<Lexer>,
+    /// `states[i]` is the lexer state at the start of line `i`.
+    states: Vec<LexState>,
+}
+
+impl Default for LexCache {
+    fn default() -> Self {
+        Self {
+            language: npp_core::Language::plain(),
+            version: u64::MAX,
+            change_line: 0,
+            lexer: None,
+            states: Vec::new(),
+        }
+    }
 }
 
 impl EditorView {
@@ -104,7 +129,49 @@ impl EditorView {
             viewport_width: px(0.0),
             search_matches: Vec::new(),
             search_current: None,
+            lex_cache: LexCache::default(),
         }
+    }
+
+    /// Tokenize lines `first..=last` (inclusive), using the cached line states.
+    /// Extends the cache as needed; only re-lexes from the last changed line.
+    fn lex_lines(&mut self, first: usize, last: usize) -> Vec<Vec<Token>> {
+        let language = self.state.language();
+        let version = self.state.version();
+        let change_line = self.state.change_line();
+        if self.lex_cache.language != language {
+            self.lex_cache.language = language;
+            self.lex_cache.version = u64::MAX;
+            self.lex_cache.states.clear();
+        }
+        if self.lex_cache.version != version {
+            self.lex_cache.version = version;
+            self.lex_cache.change_line = change_line;
+            self.lex_cache.lexer = Lexer::for_language(language);
+            // States up to and including `change_line` are still valid.
+            let keep = (change_line + 1).min(self.lex_cache.states.len());
+            self.lex_cache.states.truncate(keep);
+        }
+
+        let LexCache { lexer, states, .. } = &mut self.lex_cache;
+        let Some(lexer) = lexer.as_ref() else {
+            return vec![Vec::new(); last.saturating_sub(first) + 1];
+        };
+        // Ensure `states[0..=last+1]` exists.
+        while states.len() <= last {
+            let line_idx = states.len();
+            let line = self.state.line(line_idx).unwrap_or_default();
+            let state = states.last().copied().unwrap_or_default();
+            let (_tokens, next) = lexer.tokenize_line(&line, state);
+            states.push(next);
+        }
+        (first..=last)
+            .map(|i| {
+                let line = self.state.line(i).unwrap_or_default();
+                let state = states.get(i).copied().unwrap_or_default();
+                lexer.tokenize_line(&line, state).0
+            })
+            .collect()
     }
 
     pub fn set_search_highlights(
@@ -792,12 +859,34 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let view = self.view.read(cx);
-        let state = &view.state;
-        let line_count = state.line_count().max(1);
         let editor_font = font("monospace");
         let line_height = px(LINE_HEIGHT);
         let text_color: Hsla = rgb(theme::EDITOR_FG).into();
+        let viewport_height = bounds.size.height;
+        let viewport_width = bounds.size.width;
+
+        // Geometry and visible range (short-lived read borrow).
+        let (line_count, view_scroll_y, view_scroll_x) = {
+            let view = self.view.read(cx);
+            (view.state.line_count().max(1), view.scroll_y, view.scroll_x)
+        };
+        let content_height = line_height * line_count as f32;
+        let max_scroll_y = (content_height - viewport_height).max(px(0.0));
+        let scroll_y = view_scroll_y.clamp(px(0.0), max_scroll_y);
+        let scroll_x = view_scroll_x.max(px(0.0));
+        let first_visible = ((scroll_y / line_height).floor() as usize).min(line_count - 1);
+        let last_visible =
+            (((scroll_y + viewport_height) / line_height).ceil() as usize).min(line_count - 1);
+        let first_line = first_visible.saturating_sub(OVERSCAN_LINES);
+        let last_line = (last_visible + OVERSCAN_LINES).min(line_count - 1);
+
+        // Tokenize the visible lines (mutates the syntax cache).
+        let tokens_per_line = self
+            .view
+            .update(cx, |view, _cx| view.lex_lines(first_line, last_line));
+
+        let view = self.view.read(cx);
+        let state = &view.state;
         let gutter_color: Hsla = rgb(theme::GUTTER_FG).into();
         let gutter_active_color: Hsla = rgb(theme::GUTTER_ACTIVE_FG).into();
         let (sel_start, sel_end) = state.selection();
@@ -805,23 +894,12 @@ impl Element for EditorElement {
         let cursor_char = state.head();
         let (cursor_line, _) = state.line_col();
         let marked = view.marked_range.clone();
-        let viewport_height = bounds.size.height;
-        let viewport_width = bounds.size.width;
-        let content_height = line_height * line_count as f32;
-        let max_scroll_y = (content_height - viewport_height).max(px(0.0));
-        let scroll_y = view.scroll_y.clamp(px(0.0), max_scroll_y);
-        let scroll_x = view.scroll_x.max(px(0.0));
         let text_left = bounds.left() + px(GUTTER_WIDTH);
         let text_origin_x = text_left - scroll_x;
+        let lexer_style = StyleTable::embedded().lexer(state.language().lexer());
 
         let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;
-
-        let first_visible = ((scroll_y / line_height).floor() as usize).min(line_count - 1);
-        let last_visible =
-            (((scroll_y + viewport_height) / line_height).ceil() as usize).min(line_count - 1);
-        let first_line = first_visible.saturating_sub(OVERSCAN_LINES);
-        let last_line = (last_visible + OVERSCAN_LINES).min(line_count - 1);
 
         let mut lines = Vec::with_capacity(last_line - first_line + 1);
         let mut numbers = Vec::with_capacity(last_line - first_line + 1);
@@ -834,10 +912,16 @@ impl Element for EditorElement {
             let line_text = state.line(i).unwrap_or_default();
             let (line_start_char, line_end_char) = state.line_char_range(i).unwrap_or((0, 0));
             let line_char_len = line_text.chars().count();
-            let runs = build_runs(
+            let tokens = tokens_per_line
+                .get(i - first_line)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let runs = build_line_runs(
                 &line_text,
-                line_start_char,
+                tokens,
+                lexer_style,
                 marked.as_ref(),
+                line_start_char,
                 &editor_font,
                 text_color,
             );
@@ -1073,56 +1157,157 @@ impl Element for EditorElement {
     }
 }
 
-fn build_runs(
+/// One coloured piece of a line (character range).
+struct RunSeg {
+    start: usize,
+    end: usize,
+    color: u32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+/// Build the `TextRun`s for one line: syntax colours from `lexer_style` plus
+/// the IME underline for the marked range.
+fn build_line_runs(
     text: &str,
-    line_start_char: usize,
+    tokens: &[Token],
+    lexer_style: Option<&LexerStyle>,
     marked: Option<&Range<usize>>,
+    line_start_char: usize,
     font: &Font,
-    color: Hsla,
+    default_color: Hsla,
 ) -> Vec<TextRun> {
     if text.is_empty() {
         return Vec::new();
     }
-    let base = TextRun {
-        len: text.len(),
-        font: font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let Some(m) = marked else {
-        return vec![base];
-    };
-    let line_char_len = text.chars().count();
-    let rel_start = m.start.saturating_sub(line_start_char).min(line_char_len);
-    let rel_end = m.end.saturating_sub(line_start_char).min(line_char_len);
-    if rel_start >= rel_end {
-        return vec![base];
+    let n = text.chars().count();
+    let default_rgb = theme::EDITOR_FG;
+
+    // Turn tokens into coloured segments, filling gaps with the default colour.
+    let mut segs: Vec<RunSeg> = Vec::new();
+    let mut pos = 0usize;
+    for token in tokens {
+        let s = token.start.min(n);
+        let e = token.end.min(n);
+        if s > pos {
+            segs.push(RunSeg {
+                start: pos,
+                end: s,
+                color: default_rgb,
+                bold: false,
+                italic: false,
+                underline: false,
+            });
+        }
+        if e > s {
+            let style = lexer_style.and_then(|ls| ls.first_of(token.kind.style_names()));
+            segs.push(RunSeg {
+                start: s,
+                end: e,
+                color: style.and_then(|st| st.fg_color).unwrap_or(default_rgb),
+                bold: style.map(|st| st.is_bold()).unwrap_or(false),
+                italic: style.map(|st| st.is_italic()).unwrap_or(false),
+                underline: false,
+            });
+        }
+        pos = pos.max(e);
     }
-    let b_start = byte_index_of_char(text, rel_start);
-    let b_end = byte_index_of_char(text, rel_end);
-    let underline = Some(UnderlineStyle {
-        color: Some(color),
-        thickness: px(1.0),
-        wavy: false,
-    });
-    let mut runs = Vec::new();
-    if b_start > 0 {
-        runs.push(TextRun {
-            len: b_start,
-            ..base.clone()
+    if pos < n {
+        segs.push(RunSeg {
+            start: pos,
+            end: n,
+            color: default_rgb,
+            bold: false,
+            italic: false,
+            underline: false,
         });
     }
-    runs.push(TextRun {
-        len: b_end - b_start,
-        underline,
-        ..base.clone()
+
+    // Apply the IME underline by splitting at the marked range.
+    let mark = marked.map(|m| {
+        (
+            m.start.saturating_sub(line_start_char).min(n),
+            m.end.saturating_sub(line_start_char).min(n),
+        )
     });
-    if b_end < text.len() {
+    let mut pieces: Vec<RunSeg> = Vec::new();
+    for seg in segs {
+        match mark {
+            Some((ms, me)) if seg.end > ms && seg.start < me => {
+                if seg.start < ms {
+                    pieces.push(RunSeg { end: ms, ..seg });
+                }
+                let us = seg.start.max(ms);
+                let ue = seg.end.min(me);
+                if ue > us {
+                    pieces.push(RunSeg {
+                        start: us,
+                        end: ue,
+                        underline: true,
+                        ..seg
+                    });
+                }
+                if seg.end > me {
+                    pieces.push(RunSeg { start: me, ..seg });
+                }
+            }
+            _ => pieces.push(seg),
+        }
+    }
+
+    // Merge adjacent pieces that share colour and font attributes.
+    let mut merged: Vec<RunSeg> = Vec::new();
+    for seg in pieces {
+        if let Some(last) = merged.last_mut() {
+            if last.color == seg.color
+                && last.bold == seg.bold
+                && last.italic == seg.italic
+                && last.underline == seg.underline
+                && last.end == seg.start
+            {
+                last.end = seg.end;
+                continue;
+            }
+        }
+        merged.push(seg);
+    }
+
+    // Convert character ranges to byte lengths and build the runs.
+    let mut byte_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    byte_offsets.push(text.len());
+    let mut runs = Vec::with_capacity(merged.len());
+    for seg in merged {
+        if seg.end <= seg.start {
+            continue;
+        }
+        let len = byte_offsets[seg.end] - byte_offsets[seg.start];
+        let mut run_font = font.clone();
+        if seg.bold {
+            run_font = run_font.bold();
+        }
+        if seg.italic {
+            run_font = run_font.italic();
+        }
         runs.push(TextRun {
-            len: text.len() - b_end,
-            ..base
+            len,
+            font: run_font,
+            color: if seg.color == default_rgb {
+                default_color
+            } else {
+                rgb(seg.color).into()
+            },
+            background_color: None,
+            underline: if seg.underline {
+                Some(UnderlineStyle {
+                    color: Some(default_color),
+                    thickness: px(1.0),
+                    wavy: false,
+                })
+            } else {
+                None
+            },
+            strikethrough: None,
         });
     }
     runs

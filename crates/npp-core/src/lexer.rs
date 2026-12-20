@@ -1,0 +1,660 @@
+//! Lightweight, line-based syntax lexer.
+//!
+//! The editor renders only the visible lines, so lexing is done per line with a
+//! small [`LexState`] carried from one line to the next (like Scintilla's line
+//! state). This handles multi-line block comments and multi-line strings
+//! without lexing the whole document on every frame.
+//!
+//! Keyword and comment definitions come from [`Language`] (parsed from
+//! `langs.model.xml`); colours come from `npp-core::style`
+//! (`stylers.model.xml`). The tokenizer is intentionally simple: it is not a
+//! full Lexilla port, but it covers the common cases for the supported
+//! languages.
+
+use std::collections::HashSet;
+
+use crate::language::Language;
+
+/// Kind of a token, used to pick a colour from the style table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+    /// Not highlighted (identifiers, whitespace, punctuation fallback).
+    Default,
+    /// A keyword (`instre1` / `instre2`).
+    Keyword,
+    /// A type keyword (`type1`..`type4`).
+    Type,
+    /// A preprocessor directive (`#include`, `#define`, …).
+    Preprocessor,
+    /// A numeric literal.
+    Number,
+    /// A string literal.
+    String,
+    /// A character literal.
+    Char,
+    /// An operator or delimiter.
+    Operator,
+    /// A block comment.
+    Comment,
+    /// A line comment.
+    CommentLine,
+    /// A documentation comment.
+    CommentDoc,
+    /// A function name (currently unused by the tokenizer).
+    Function,
+}
+
+impl TokenKind {
+    /// Candidate `WordsStyle` names (in priority order) for this kind.
+    pub fn style_names(self) -> &'static [&'static str] {
+        match self {
+            TokenKind::Keyword => &["INSTRUCTION WORD", "KEYWORDS", "KEYWORD", "RESERVED WORD"],
+            TokenKind::Type => &["TYPE WORD", "TYPES", "TYPE", "KEYWORDS"],
+            TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
+            TokenKind::Number => &["NUMBER", "NUMBERS"],
+            TokenKind::String => &[
+                "STRING",
+                "LITERAL STRING",
+                "CHARACTER",
+                "DOUBLE QUOTED STRING",
+            ],
+            TokenKind::Char => &["CHARACTER", "CHAR", "STRING"],
+            TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER"],
+            TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
+            TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
+            TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
+            TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
+            TokenKind::Default => &["DEFAULT"],
+        }
+    }
+}
+
+/// A token as a range of character indices within one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    pub start: usize,
+    pub end: usize,
+    pub kind: TokenKind,
+}
+
+impl Token {
+    fn new(start: usize, end: usize, kind: TokenKind) -> Self {
+        Self { start, end, kind }
+    }
+}
+
+/// Lexer state carried from one line to the next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LexState {
+    /// Inside a block comment that continues onto this line.
+    pub in_block_comment: bool,
+    /// Inside a multi-line string; the delimiter character.
+    pub in_string: Option<char>,
+    /// The multi-line string uses a triple-quote delimiter (Python).
+    pub in_triple: bool,
+}
+
+/// Which tokenizer family a language uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LexerKind {
+    /// C / C++ / Java / JS / Rust / Go / JSON / CSS / …: `//`, `/* */`.
+    CLike,
+    /// Python: `#`, triple-quoted strings.
+    Python,
+    /// Shell / YAML / TOML / ini / makefile: `#` comments.
+    Hash,
+    /// HTML / XML: `<!-- -->` comments, tags.
+    Markup,
+    /// Markdown.
+    Markdown,
+}
+
+/// A configured lexer for one language.
+pub struct Lexer {
+    kind: LexerKind,
+    keywords: HashSet<String>,
+    types: HashSet<String>,
+    preprocessor: HashSet<String>,
+    comment_line: Option<String>,
+    comment_start: Option<String>,
+    comment_end: Option<String>,
+}
+
+impl Lexer {
+    /// Build a lexer for `language`, or `None` for plain text (no highlighting).
+    pub fn for_language(language: Language) -> Option<Lexer> {
+        let kind = lexer_kind(language.lexer(), language.name())?;
+        let mut keywords = HashSet::new();
+        let mut types = HashSet::new();
+        for (class, words) in language.keywords() {
+            let target = match class.as_str() {
+                "instre1" | "instre2" => &mut keywords,
+                "type1" | "type2" | "type3" | "type4" => &mut types,
+                _ => continue,
+            };
+            for word in words.split_whitespace() {
+                target.insert(word.to_string());
+            }
+        }
+        Some(Lexer {
+            kind,
+            keywords,
+            types,
+            preprocessor: HashSet::new(),
+            comment_line: language.comment_line().map(str::to_string),
+            comment_start: language.comment_start().map(str::to_string),
+            comment_end: language.comment_end().map(str::to_string),
+        })
+    }
+
+    /// Tokenize one line (without its newline). `state` is the state at the
+    /// start of the line; the returned state applies to the next line.
+    pub fn tokenize_line(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        match self.kind {
+            LexerKind::Markdown => self.tokenize_markdown(line),
+            LexerKind::Markup => self.tokenize_markup(line, state),
+            _ => self.tokenize_code(line, state),
+        }
+    }
+
+    fn tokenize_code(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+
+        while i < n {
+            // Continue a block comment from a previous line.
+            if state.in_block_comment {
+                match self
+                    .comment_end
+                    .as_deref()
+                    .and_then(|end| find_seq(&chars, i, end))
+                {
+                    Some(pos) => {
+                        let e = pos + self.comment_end.as_ref().unwrap().chars().count();
+                        tokens.push(Token::new(i, e, TokenKind::Comment));
+                        i = e;
+                        state.in_block_comment = false;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            // Continue a multi-line string.
+            if let Some(quote) = state.in_string {
+                let (end, closed) = self.scan_string(&chars, i, quote, state.in_triple);
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                if closed {
+                    state.in_string = None;
+                    state.in_triple = false;
+                }
+                continue;
+            }
+
+            let c = chars[i];
+            if c == '\n' || c == '\r' {
+                i += 1;
+                continue;
+            }
+
+            // Line comment.
+            if let Some(cl) = &self.comment_line {
+                if !cl.is_empty() && starts_with(&chars, i, cl) {
+                    tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                    i = n;
+                    continue;
+                }
+            }
+            // Block comment start.
+            if let Some(cs) = &self.comment_start {
+                if !cs.is_empty() && starts_with(&chars, i, cs) {
+                    let e = i + cs.chars().count();
+                    match self
+                        .comment_end
+                        .as_deref()
+                        .and_then(|end| find_seq(&chars, e, end))
+                    {
+                        Some(pos) => {
+                            let ee = pos + self.comment_end.as_ref().unwrap().chars().count();
+                            tokens.push(Token::new(i, ee, TokenKind::Comment));
+                            i = ee;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, e, TokenKind::Comment));
+                            state.in_block_comment = true;
+                            i = e;
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Strings / chars.
+            if c == '"' || c == '\'' {
+                if self.kind == LexerKind::Python
+                    && starts_with(&chars, i, &c.to_string().repeat(3))
+                {
+                    let e = i + 3;
+                    let (end, closed) = self.scan_triple(&chars, e, c);
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    if !closed {
+                        state.in_string = Some(c);
+                        state.in_triple = true;
+                    }
+                    continue;
+                }
+                let (end, closed) = self.scan_string(&chars, i, c, false);
+                let kind = if c == '\'' && self.kind == LexerKind::CLike {
+                    TokenKind::Char
+                } else {
+                    TokenKind::String
+                };
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                if !closed {
+                    state.in_string = Some(c);
+                }
+                continue;
+            }
+
+            // Numbers.
+            if c.is_ascii_digit() {
+                let mut j = i + 1;
+                while j < n
+                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
+                {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Number));
+                i = j;
+                continue;
+            }
+
+            // Identifiers and keywords.
+            if is_ident_start(c) {
+                let mut j = i + 1;
+                while j < n && is_ident_continue(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[i..j].iter().collect();
+                let kind = if self.keywords.contains(&word) {
+                    TokenKind::Keyword
+                } else if self.types.contains(&word) {
+                    TokenKind::Type
+                } else if word.starts_with('#') || self.preprocessor.contains(&word) {
+                    TokenKind::Preprocessor
+                } else {
+                    TokenKind::Default
+                };
+                if kind != TokenKind::Default {
+                    tokens.push(Token::new(i, j, kind));
+                }
+                i = j;
+                continue;
+            }
+
+            // Preprocessor directives (`#include`, …) for C-like languages.
+            if c == '#' && self.kind == LexerKind::CLike {
+                let mut j = i + 1;
+                while j < n && chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Preprocessor));
+                i = j;
+                continue;
+            }
+
+            // Operators / delimiters.
+            if is_operator(c) {
+                let mut j = i + 1;
+                while j < n && is_operator(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Operator));
+                i = j;
+                continue;
+            }
+
+            i += 1;
+        }
+
+        (tokens, state)
+    }
+
+    /// Scan a single-line string starting at `start` (which holds the opening
+    /// quote). Returns `(end, closed)`.
+    fn scan_string(
+        &self,
+        chars: &[char],
+        start: usize,
+        quote: char,
+        triple: bool,
+    ) -> (usize, bool) {
+        if triple {
+            return self.scan_triple(chars, start + 3, quote);
+        }
+        let n = chars.len();
+        let mut j = start + 1;
+        while j < n {
+            if chars[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if chars[j] == quote {
+                return (j + 1, true);
+            }
+            j += 1;
+        }
+        (n, false)
+    }
+
+    /// Scan to the closing triple quote (Python).
+    fn scan_triple(&self, chars: &[char], start: usize, quote: char) -> (usize, bool) {
+        let n = chars.len();
+        let mut j = start;
+        while j + 2 < n {
+            if chars[j] == quote && chars[j + 1] == quote && chars[j + 2] == quote {
+                return (j + 3, true);
+            }
+            if chars[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            j += 1;
+        }
+        // Check the final triple at the very end.
+        if n >= 3 && chars[n - 3] == quote && chars[n - 2] == quote && chars[n - 1] == quote {
+            return (n, true);
+        }
+        (n, false)
+    }
+
+    fn tokenize_markup(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0;
+        while i < n {
+            if state.in_block_comment {
+                match find_seq(&chars, i, "-->") {
+                    Some(pos) => {
+                        let e = pos + 3;
+                        tokens.push(Token::new(i, e, TokenKind::Comment));
+                        i = e;
+                        state.in_block_comment = false;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if starts_with(&chars, i, "<!--") {
+                match find_seq(&chars, i + 4, "-->") {
+                    Some(pos) => {
+                        let e = pos + 3;
+                        tokens.push(Token::new(i, e, TokenKind::Comment));
+                        i = e;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        state.in_block_comment = true;
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if chars[i] == '<' {
+                let mut j = i + 1;
+                while j < n && chars[j] != '>' {
+                    j += 1;
+                }
+                if j < n {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Keyword));
+                i = j;
+                continue;
+            }
+            if chars[i] == '"' || chars[i] == '\'' {
+                let (end, _) = self.scan_string(&chars, i, chars[i], false);
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
+    fn tokenize_markdown(&self, line: &str) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        // Headings: leading `#`+ → the whole line is a heading.
+        let trimmed = chars.iter().take_while(|c| **c == ' ').count();
+        if chars.get(trimmed) == Some(&'#') {
+            tokens.push(Token::new(0, n, TokenKind::Keyword));
+            return (tokens, LexState::default());
+        }
+        let mut i = 0;
+        while i < n {
+            match chars[i] {
+                '`' => {
+                    let mut j = i + 1;
+                    while j < n && chars[j] != '`' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::String));
+                    i = j;
+                }
+                '*' | '_' => {
+                    let mut j = i;
+                    while j < n && (chars[j] == '*' || chars[j] == '_') {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Operator));
+                    i = j;
+                }
+                _ => i += 1,
+            }
+        }
+        (tokens, LexState::default())
+    }
+}
+
+fn lexer_kind(lexer: &str, name: &str) -> Option<LexerKind> {
+    // Known model names first (some languages share a lexer id like "cpp").
+    match name {
+        "python" => return Some(LexerKind::Python),
+        "bash" | "yaml" | "toml" | "ini" | "makefile" | "batch" | "cmake" => {
+            return Some(LexerKind::Hash);
+        }
+        "xml" | "html" => return Some(LexerKind::Markup),
+        "c" | "cpp" | "cs" | "java" | "javascript" | "javascript.js" | "json" | "json5"
+        | "rust" | "go" | "css" | "typescript" | "swift" | "d" | "php" => {
+            return Some(LexerKind::CLike);
+        }
+        _ => {}
+    }
+    // Fall back to the lexer id from `_langNameInfoArray`.
+    match lexer {
+        "python" => Some(LexerKind::Python),
+        "bash" | "yaml" | "toml" | "ini" | "makefile" | "props" | "batch" => Some(LexerKind::Hash),
+        "markdown" => Some(LexerKind::Markdown),
+        "xml" | "hypertext" => Some(LexerKind::Markup),
+        "json" => Some(LexerKind::CLike),
+        "cpp" | "rust" | "go" | "css" | "sql" => Some(LexerKind::CLike),
+        _ => None,
+    }
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_operator(c: char) -> bool {
+    matches!(
+        c,
+        '+' | '-'
+            | '*'
+            | '/'
+            | '%'
+            | '='
+            | '!'
+            | '<'
+            | '>'
+            | '&'
+            | '|'
+            | '^'
+            | '~'
+            | '?'
+            | ':'
+            | '.'
+            | ','
+            | ';'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '@'
+            | '$'
+            | '\\'
+    )
+}
+
+fn starts_with(chars: &[char], at: usize, needle: &str) -> bool {
+    let needle: Vec<char> = needle.chars().collect();
+    !needle.is_empty() && chars[at..].starts_with(&needle)
+}
+
+fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || from >= chars.len() {
+        return None;
+    }
+    (from..=chars.len().saturating_sub(needle.len())).find(|&i| chars[i..].starts_with(&needle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lexer(name: &str) -> Lexer {
+        Lexer::for_language(Language::from_name(name)).unwrap()
+    }
+
+    fn tokens_of(lexer: &Lexer, line: &str) -> Vec<(TokenKind, String)> {
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        tokens
+            .iter()
+            .map(|t| {
+                let text: String = line.chars().skip(t.start).take(t.end - t.start).collect();
+                (t.kind, text)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plain_text_has_no_lexer() {
+        assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn cpp_keywords_comments_and_strings() {
+        let lexer = lexer("cpp");
+        let kinds = tokens_of(&lexer, "int x = 42; // hi");
+        assert!(kinds.contains(&(TokenKind::Type, "int".into())));
+        assert!(kinds.contains(&(TokenKind::Number, "42".into())));
+        assert!(kinds.contains(&(TokenKind::CommentLine, "// hi".into())));
+        let kinds = tokens_of(&lexer, "#include <stdio.h>");
+        assert_eq!(kinds[0], (TokenKind::Preprocessor, "#include".into()));
+        let kinds = tokens_of(&lexer, r#"const char* s = "hi";"#);
+        assert!(kinds.contains(&(TokenKind::Type, "const".into())));
+        assert!(kinds.contains(&(TokenKind::String, "\"hi\"".into())));
+    }
+
+    #[test]
+    fn cpp_block_comment_spans_lines() {
+        let lexer = lexer("cpp");
+        let (tokens, state) = lexer.tokenize_line("code /* start", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::Comment);
+        assert!(state.in_block_comment);
+        let (tokens, state) = lexer.tokenize_line("still comment", state);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_block_comment);
+        let (tokens, state) = lexer.tokenize_line("end */ code", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(!state.in_block_comment);
+    }
+
+    #[test]
+    fn python_triple_quoted_string() {
+        let lexer = lexer("python");
+        let (tokens, state) = lexer.tokenize_line("s = \"\"\"hello", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::String);
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.in_triple);
+        let (tokens, state) = lexer.tokenize_line("world\"\"\"", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(state.in_string, None);
+    }
+
+    #[test]
+    fn hash_language_line_comment() {
+        let lexer = lexer("bash");
+        let kinds = tokens_of(&lexer, "echo hi # comment");
+        assert!(kinds.contains(&(TokenKind::CommentLine, "# comment".into())));
+    }
+
+    #[test]
+    fn markdown_tokenizer_handles_headings_and_code() {
+        // Markdown is not in the shipped `langs.model.xml`, so build the lexer
+        // directly through its tokenizer via a synthetic language.
+        let lexer = Lexer {
+            kind: LexerKind::Markdown,
+            keywords: HashSet::new(),
+            types: HashSet::new(),
+            preprocessor: HashSet::new(),
+            comment_line: None,
+            comment_start: None,
+            comment_end: None,
+        };
+        let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Keyword);
+        let (tokens, _) = lexer.tokenize_line("use `code` here", LexState::default());
+        let text: String = "use `code` here"
+            .chars()
+            .skip(tokens[0].start)
+            .take(tokens[0].end - tokens[0].start)
+            .collect();
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(text, "`code`");
+    }
+
+    #[test]
+    fn markup_tags_and_comments() {
+        let lexer = lexer("xml");
+        let kinds = tokens_of(&lexer, "<a href=\"x\">text</a>");
+        assert!(kinds.iter().any(|(k, _)| *k == TokenKind::Keyword));
+        let kinds = tokens_of(&lexer, "<!-- c -->");
+        assert_eq!(kinds[0].0, TokenKind::Comment);
+    }
+}

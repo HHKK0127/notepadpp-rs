@@ -13,6 +13,8 @@ pub mod encoding;
 pub mod eol;
 pub mod find;
 pub mod language;
+pub mod lexer;
+pub mod style;
 
 pub use config::Config;
 pub use document::Document;
@@ -20,3 +22,5 @@ pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
 pub use find::{Direction, FindError, Match, SearchOptions};
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
+pub use lexer::{LexState, Lexer, Token, TokenKind};
+pub use style::{LexerStyle, StyleDef, StyleTable};
