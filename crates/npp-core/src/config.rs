@@ -1,0 +1,441 @@
+//! Application settings (Notepad++'s `NppParameters` / `config.xml`).
+//!
+//! The native format is JSON (serde), written to the user config directory.
+//! For interoperability we also read and write the subset of Notepad++'s
+//! `config.xml` that maps onto these settings:
+//!
+//! ```text
+//! Notepad++ element                       Config field
+//! --------------------------------------  ------------------------------------
+//! <GUIConfig name="TabSetting" ...>        tab_width, use_spaces, backspace_unindent
+//! <GUIConfig name="NewDocDefaultSettings"> default_eol, default_encoding
+//! <GUIConfig name="ScintillaPrimaryView">  word_wrap, show_line_numbers
+//! <GUIConfig name="DetectEncoding">        detect_encoding
+//! <GUIConfig name="MRU">                   remember_last_session
+//! ```
+//!
+//! The editor font lives in `stylers.xml` (`<GlobalStyles>`) in Notepad++, so
+//! `font_name` / `font_size` are only persisted in the native JSON for now.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use serde::{Deserialize, Serialize};
+
+use crate::encoding::Encoding;
+use crate::eol::Eol;
+
+/// User settings. New fields fall back to [`Config::default`] thanks to
+/// `#[serde(default)]`, so older config files keep loading.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// `<GUIConfig name="TabSetting" size>`.
+    pub tab_width: usize,
+    /// `<GUIConfig name="TabSetting" replaceBySpace>`.
+    pub use_spaces: bool,
+    /// `<GUIConfig name="TabSetting" backspaceUnindent>`.
+    pub backspace_unindent: bool,
+    /// Auto-indent new lines.
+    pub auto_indent: bool,
+    /// `<GUIConfig name="NewDocDefaultSettings" format>`.
+    pub default_eol: Eol,
+    /// `<GUIConfig name="NewDocDefaultSettings" encoding>`.
+    pub default_encoding: Encoding,
+    /// `<GUIConfig name="NewDocDefaultSettings" lang>` (model name).
+    pub default_language: String,
+    /// `<GUIConfig name="ScintillaPrimaryView" Wrap>`.
+    pub word_wrap: bool,
+    /// `<GUIConfig name="ScintillaPrimaryView" lineNumberMargin>`.
+    pub show_line_numbers: bool,
+    /// Editor font (native JSON only; maps to `stylers.xml` in Notepad++).
+    pub font_name: String,
+    pub font_size: f32,
+    /// `<GUIConfig name="DetectEncoding">`.
+    pub detect_encoding: bool,
+    /// `<GUIConfig name="MRU">`.
+    pub remember_last_session: bool,
+    /// Recently opened files, most recent first.
+    pub recent_files: Vec<PathBuf>,
+    pub max_recent_files: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            tab_width: 4,
+            use_spaces: false,
+            backspace_unindent: true,
+            auto_indent: true,
+            default_eol: Eol::default_for_platform(),
+            default_encoding: Encoding::Utf8,
+            default_language: "normal".to_string(),
+            word_wrap: false,
+            show_line_numbers: true,
+            font_name: "monospace".to_string(),
+            font_size: 14.0,
+            detect_encoding: true,
+            remember_last_session: true,
+            recent_files: Vec::new(),
+            max_recent_files: 10,
+        }
+    }
+}
+
+impl Config {
+    /// Directory holding the config file (`$XDG_CONFIG_HOME/notepadpp-rs` or
+    /// `~/.config/notepadpp-rs`).
+    pub fn config_dir() -> PathBuf {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("notepadpp-rs")
+    }
+
+    /// Default config file path (`<config_dir>/config.json`).
+    pub fn default_path() -> PathBuf {
+        Self::config_dir().join("config.json")
+    }
+
+    /// Load the config from the default path, falling back to defaults.
+    pub fn load() -> Self {
+        Self::load_from(Self::default_path()).unwrap_or_default()
+    }
+
+    /// Load a config file. Returns an error if it cannot be read or parsed.
+    pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
+        serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Save the config to the default path.
+    pub fn save(&self) -> io::Result<()> {
+        self.save_to(Self::default_path())
+    }
+
+    /// Save the config to `path`, creating parent directories.
+    pub fn save_to(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        fs::write(path, text)
+    }
+
+    /// Record `path` at the front of the recent list (deduplicated, capped).
+    pub fn push_recent(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref().to_path_buf();
+        self.recent_files.retain(|p| p != &path);
+        self.recent_files.insert(0, path);
+        let max = self.max_recent_files.max(1);
+        self.recent_files.truncate(max);
+    }
+
+    /// Apply the settings that live in [`crate::document::Document`] to a new
+    /// document (default EOL, encoding and language).
+    pub fn apply_new_document(&self, doc: &mut crate::document::Document) {
+        doc.set_eol(self.default_eol);
+        doc.set_encoding(self.default_encoding);
+        doc.set_language(crate::language::Language::from_name(&self.default_language));
+    }
+
+    // ---- Notepad++ config.xml interoperability ---------------------------
+
+    /// Parse the supported subset of a Notepad++ `config.xml`.
+    pub fn from_xml(xml: &str) -> Self {
+        let mut config = Config::default();
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(true);
+
+        let mut current: Option<String> = None;
+        let mut text_buf = String::new();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) => {
+                    if e.local_name().as_ref() == b"GUIConfig" {
+                        let name = xml_attr(&e, b"name");
+                        apply_guiconfig_attrs(&mut config, &name, &e);
+                        current = Some(name);
+                        text_buf.clear();
+                    }
+                }
+                Ok(Event::Empty(e)) => {
+                    if e.local_name().as_ref() == b"GUIConfig" {
+                        let name = xml_attr(&e, b"name");
+                        apply_guiconfig_attrs(&mut config, &name, &e);
+                    }
+                }
+                Ok(Event::Text(t)) => {
+                    if current.is_some() {
+                        text_buf.push_str(&t.decode().unwrap_or_default());
+                    }
+                }
+                Ok(Event::End(e)) => {
+                    if e.local_name().as_ref() == b"GUIConfig" {
+                        if let Some(name) = current.take() {
+                            apply_guiconfig_text(&mut config, &name, text_buf.trim());
+                        }
+                        text_buf.clear();
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        config
+    }
+
+    /// Emit the supported subset of a Notepad++ `config.xml`.
+    pub fn to_xml(&self) -> String {
+        let eol = match self.default_eol {
+            Eol::CrLf => 0,
+            Eol::Cr => 1,
+            Eol::Lf => 2,
+        };
+        let uni = uni_mode(self.default_encoding);
+        let mut out = String::new();
+        out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
+        out.push_str("<NotepadPlus>\n");
+        out.push_str(&format!(
+            "    <GUIConfig name=\"TabSetting\" replaceBySpace=\"{}\" size=\"{}\" backspaceUnindent=\"{}\" />\n",
+            yesno(self.use_spaces),
+            self.tab_width,
+            yesno(self.backspace_unindent)
+        ));
+        out.push_str(&format!(
+            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"0\" codepage=\"-1\" />\n"
+        ));
+        out.push_str(&format!(
+            "    <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" />\n",
+            showhide(self.show_line_numbers),
+            yesno(self.word_wrap)
+        ));
+        out.push_str(&format!(
+            "    <GUIConfig name=\"DetectEncoding\">{}</GUIConfig>\n",
+            yesno(self.detect_encoding)
+        ));
+        out.push_str(&format!(
+            "    <GUIConfig name=\"MRU\">{}</GUIConfig>\n",
+            yesno(self.remember_last_session)
+        ));
+        out.push_str("</NotepadPlus>\n");
+        out
+    }
+}
+
+fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events::BytesStart<'_>) {
+    match name {
+        "TabSetting" => {
+            if let Some(size) = xml_attr(e, b"size").parse::<usize>().ok() {
+                if size > 0 {
+                    config.tab_width = size;
+                }
+            }
+            if let Some(v) = xml_bool(e, b"replaceBySpace") {
+                config.use_spaces = v;
+            }
+            if let Some(v) = xml_bool(e, b"backspaceUnindent") {
+                config.backspace_unindent = v;
+            }
+        }
+        "NewDocDefaultSettings" => {
+            if let Ok(format) = xml_attr(e, b"format").parse::<i32>() {
+                config.default_eol = match format {
+                    1 => Eol::Cr,
+                    2 => Eol::Lf,
+                    _ => Eol::CrLf,
+                };
+            }
+            if let Ok(uni) = xml_attr(e, b"encoding").parse::<i32>() {
+                config.default_encoding = encoding_from_uni_mode(uni);
+            }
+        }
+        "ScintillaPrimaryView" => {
+            if let Some(v) = xml_bool(e, b"Wrap") {
+                config.word_wrap = v;
+            }
+            if let Some(v) = xml_showhide(e, b"lineNumberMargin") {
+                config.show_line_numbers = v;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
+    match name {
+        "DetectEncoding" => config.detect_encoding = parse_bool(text, config.detect_encoding),
+        "MRU" => config.remember_last_session = parse_bool(text, config.remember_last_session),
+        _ => {}
+    }
+}
+
+fn xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> String {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.as_ref() == key)
+        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+        .unwrap_or_default()
+}
+
+fn xml_bool(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<bool> {
+    let value = xml_attr(e, key);
+    if value.is_empty() {
+        None
+    } else {
+        Some(parse_bool(&value, false))
+    }
+}
+
+fn xml_showhide(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<bool> {
+    let value = xml_attr(e, key);
+    match value.as_str() {
+        "show" => Some(true),
+        "hide" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_bool(value: &str, default: bool) -> bool {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "show" => true,
+        "no" | "false" | "0" | "hide" => false,
+        _ => default,
+    }
+}
+
+fn yesno(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
+}
+
+fn showhide(value: bool) -> &'static str {
+    if value { "show" } else { "hide" }
+}
+
+/// Notepad++ `UniMode` → [`Encoding`].
+fn encoding_from_uni_mode(mode: i32) -> Encoding {
+    match mode {
+        1 => Encoding::Utf8Bom, // uniUTF8 (with BOM)
+        2 => Encoding::Utf16Be, // uni16BE
+        3 => Encoding::Utf16Le, // uni16LE
+        4 => Encoding::Utf8,    // uniCookie (UTF-8 without BOM)
+        6 => Encoding::Utf16Be, // uni16BE_NoBOM
+        7 => Encoding::Utf16Le, // uni16LE_NoBOM
+        _ => Encoding::Ansi,    // uni8Bit / uni7Bit
+    }
+}
+
+/// [`Encoding`] → Notepad++ `UniMode`.
+fn uni_mode(encoding: Encoding) -> i32 {
+    match encoding {
+        Encoding::Utf8 => 4,
+        Encoding::Utf8Bom => 1,
+        Encoding::Utf16Be => 2,
+        Encoding::Utf16Le => 3,
+        Encoding::Ansi | Encoding::CodePage(_) => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_sane() {
+        let c = Config::default();
+        assert_eq!(c.tab_width, 4);
+        assert!(!c.use_spaces);
+        assert_eq!(c.max_recent_files, 10);
+    }
+
+    #[test]
+    fn json_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("npp-cfg-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut c = Config::default();
+        c.tab_width = 2;
+        c.use_spaces = true;
+        c.default_encoding = Encoding::CodePage(932);
+        c.default_eol = Eol::Lf;
+        c.push_recent("/tmp/a.txt");
+        c.push_recent("/tmp/b.txt");
+        c.save_to(&path).unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert_eq!(loaded, c);
+        // Unknown fields fall back to defaults.
+        fs::write(&path, "{\"tab_width\": 8}").unwrap();
+        let partial = Config::load_from(&path).unwrap();
+        assert_eq!(partial.tab_width, 8);
+        assert_eq!(partial.font_size, 14.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_files_dedupe_and_cap() {
+        let mut c = Config::default();
+        c.max_recent_files = 2;
+        c.push_recent("/a");
+        c.push_recent("/b");
+        c.push_recent("/a");
+        assert_eq!(
+            c.recent_files,
+            vec![PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        c.push_recent("/c");
+        assert_eq!(
+            c.recent_files,
+            vec![PathBuf::from("/c"), PathBuf::from("/a")]
+        );
+    }
+
+    #[test]
+    fn xml_roundtrip_subset() {
+        let mut c = Config::default();
+        c.tab_width = 3;
+        c.use_spaces = true;
+        c.word_wrap = true;
+        c.show_line_numbers = false;
+        c.default_eol = Eol::Lf;
+        c.default_encoding = Encoding::Utf8Bom;
+        c.detect_encoding = false;
+        let xml = c.to_xml();
+        let parsed = Config::from_xml(&xml);
+        assert_eq!(parsed.tab_width, 3);
+        assert!(parsed.use_spaces);
+        assert!(parsed.word_wrap);
+        assert!(!parsed.show_line_numbers);
+        assert_eq!(parsed.default_eol, Eol::Lf);
+        assert_eq!(parsed.default_encoding, Encoding::Utf8Bom);
+        assert!(!parsed.detect_encoding);
+    }
+
+    #[test]
+    fn parses_notepadpp_style_config() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+    <GUIConfig name="TabSetting" replaceBySpace="yes" size="8" backspaceUnindent="no" />
+    <GUIConfig name="NewDocDefaultSettings" format="2" encoding="1" lang="0" codepage="-1" />
+    <GUIConfig name="ScintillaPrimaryView" lineNumberMargin="hide" Wrap="yes" />
+    <GUIConfig name="DetectEncoding">no</GUIConfig>
+    <GUIConfig name="MRU">no</GUIConfig>
+</NotepadPlus>"#;
+        let c = Config::from_xml(xml);
+        assert_eq!(c.tab_width, 8);
+        assert!(c.use_spaces);
+        assert!(!c.backspace_unindent);
+        assert_eq!(c.default_eol, Eol::Lf);
+        assert_eq!(c.default_encoding, Encoding::Utf8Bom);
+        assert!(!c.show_line_numbers);
+        assert!(c.word_wrap);
+        assert!(!c.detect_encoding);
+        assert!(!c.remember_last_session);
+    }
+}

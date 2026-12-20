@@ -18,14 +18,14 @@ Notepad++ 本体は Win32 API に強く依存するため、Linux 向けには�
 上流（C++）                          Rust 側（本プロジェクト）                 状態
 -----------------------------------  ----------------------------------------  --------
 PowerEditor/src/Utf8_16.{cpp,h}      npp-core::encoding                         M0 実装済み（ANSI は暫定）
-PowerEditor/src/EncodingMapper.*     npp-core::encoding                         M0 実装済み（一部）
+PowerEditor/src/EncodingMapper.*     npp-core::encoding                         M3 拡張済み（全コードページ）
 Scintilla EOL モード                 npp-core::eol                              M1 実装済み（行単位 EOL 保持）
-PowerEditor/src/langs.model.xml      npp-core::language                         M0 一部（拡張子表）
+PowerEditor/src/langs.model.xml      npp-core::language                         M3 実装済み（96 言語・コメント構文）
 Scintilla Document/Selection/Undo    npp-editor::editor                         M1 実装済み（基本操作・行操作）
-PowerEditor/src/Parameters.*         npp-core::config（未作成）                 予定
+PowerEditor/src/Parameters.*         npp-core::config                           M3 実装済み（JSON + config.xml サブセット）
 ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
 ScintillaComponent/FindReplaceDlg.*  npp-core::find + npp-ui::app              M2 実装済み（検索・置換・カウント）
-ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2）
+ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2、表示名テーブルは M3 で参照）
 WinControls/TabBar/TabBar.*          npp-ui::app（タブバー）                    M0 一部
 PowerEditor/src/stylers.model.xml    npp-core::style（未作成）                 予定
 PowerEditor/src/localization.*       npp-ui ロケール（未作成）                 予定
@@ -60,11 +60,12 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
 - Go To Line（`GoToLineDlg.cpp`）
 - 未対応（M2.1 候補）: インクリメンタル検索、検索マーク、ブックマーク、検索履歴、Boost.Regex 固有機能（`\K` 等）
 
-### M3: 設定・文字コード・言語
-- `Parameters.cpp` 相当の設定（INI/XML 保存）、`config.xml` 互換の読み書き
-- 文字コード一覧（EncodingMapper の全コードページ、Shift_JIS 等）
-- 言語定義を `langs.model.xml` から読み込み、拡張子・レクサー・コメント構文を定義
-- ステータスバーから EOL・文字コード・言語を切り替えるメニュー
+### M3: 設定・文字コード・言語（完了、一部持ち越し）
+- 設定（`npp-core::config`）: `Config`（serde / JSON）と `config.xml` サブセットの読み書き、`apply_new_document`、最近使ったファイル管理
+- 文字コード（`npp-core::encoding`）: `encoding_rs` による全コードページ対応、`Encoding`（`Utf8` / `Utf8Bom` / `Utf16Le` / `Utf16Be` / `Ansi` / `CodePage`）、`CODE_PAGES` 一覧、表現不能文字の `?` 置換と UTF-8 フォールバック保存
+- 言語定義（`npp-core::language`）: `langs.model.xml`（96 言語）の同梱・遅延解析、拡張子・コメント構文・キーワード取得、`LANG_NAMES`（`_langNameInfoArray` 由来）、`detect_language`
+- ステータスバーの EOL / 文字コード / 言語ドロップダウン、起動時の設定適用
+- 未対応（持ち越し）: OEM/DOS コードページ（437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 865, 869。WHATWG 非収録のため未対応、windows-949 は EUC-KR として扱う）、設定ダイアログ UI（`preferenceDlg.cpp`、M5）、ローカライズ（`localization.cpp`、M5）、レクサー本体（M4）
 
 ### M4: シンタックスハイライト
 - `stylers.model.xml` 相当のスタイル設定
@@ -89,7 +90,15 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
   EOL モード変更時は全行をその EOL に変換する。
 - **文字インデックス**: 編集モデルは char 単位（`Rope` の char index）。GPUI 境界（IME・選択通知）は UTF-16。
   書記素クラスタ単位の移動は M1 で `unicode-segmentation` を使い導入する。
-- **ANSI**: 現状は Latin-1 相当の 1:1 変換。全コードページ対応は M3。
+- **ANSI とコードページ**: `Ansi` は Windows-1252（既定 ANSI コードページ）として扱う。全コードページ対応は
+  `encoding_rs`（WHATWG エンコーディング集合）に委ねる。WHATWG に無い Notepad++ の OEM/DOS コードページ
+  （437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 865, 869）は未対応。windows-949 は EUC-KR として扱う。
+  表現できない文字は保存時に `?` へ置換するが、コードページで表現できない文字を含む文書は
+  データ消失を避けて UTF-8 で保存する（`Document::to_bytes`）。
+- **言語表示名**: `langs.model.xml` には表示名が無いため、short / long 名と lexer id は
+  上流 `_langNameInfoArray`（`ScintillaEditView.cpp`）から生成した埋め込みテーブル `LANG_NAMES` を使用する。
+- **設定の保存形式**: ネイティブ形式は JSON（`~/.config/notepadpp-rs/config.json`、`$XDG_CONFIG_HOME` 優先）。
+  `#[serde(default)]` により未知・欠落フィールドは既定値で読める。Notepad++ `config.xml` はサブセットのみ読み書きする。
 - **正規表現エンジン**: Notepad++ は Boost.Regex を使うが、本プロジェクトは `regex` クレートを使う。
   後読み（lookbehind）・後方参照（backreference）・`\K` などは未対応で、必要になった時点で
   `fancy-regex` 等への差し替えを検討する。差異は `npp-core::find` のドキュメントに明記する。

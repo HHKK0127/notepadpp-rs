@@ -69,7 +69,7 @@ impl EditorState {
             encoding: Encoding::Utf8,
             eol: Eol::default_for_platform(),
             line_endings: Vec::new(),
-            language: Language::PLAIN,
+            language: Language::plain(),
             dirty: false,
             tab_width: 4,
             use_spaces: false,
@@ -192,6 +192,16 @@ impl EditorState {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// Set the language (model name resolved through the language table).
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+    }
+
+    /// Set the language by model name (e.g. `"cpp"`).
+    pub fn set_language_by_name(&mut self, name: &str) {
+        self.language = Language::from_name(name);
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1286,5 +1296,24 @@ mod tests {
         ed.set_selection(0, 0);
         ed.unindent_lines();
         assert_eq!(ed.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn language_and_encoding_switching() {
+        let mut ed = editor_with("a\nb\n");
+        ed.set_language_by_name("cpp");
+        assert_eq!(ed.language().name(), "cpp");
+        assert_eq!(ed.language().comment_line(), Some("//"));
+        ed.set_eol(Eol::CrLf);
+        assert_eq!(ed.eol(), Eol::CrLf);
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\r\n");
+        // Code pages round-trip through the document bytes when decoded with
+        // the same explicit encoding.
+        ed.set_encoding(Encoding::CodePage(932));
+        let bytes = ed.to_document().to_bytes();
+        let decoded = npp_core::encoding::decode(&bytes, Encoding::CodePage(932));
+        assert_eq!(decoded, "a\r\nb\r\n");
+        // Changing EOL/encoding marks the document modified.
+        assert!(ed.is_dirty());
     }
 }

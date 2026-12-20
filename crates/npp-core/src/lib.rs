@@ -7,14 +7,16 @@
 //!   as used by Notepad++.
 //! - Language detection: `PowerEditor/src/langs.model.xml` (subset for now).
 
+pub mod config;
 pub mod document;
 pub mod encoding;
 pub mod eol;
 pub mod find;
 pub mod language;
 
+pub use config::Config;
 pub use document::Document;
-pub use encoding::Encoding;
+pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
 pub use find::{Direction, FindError, Match, SearchOptions};
-pub use language::{Language, detect_language};
+pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};

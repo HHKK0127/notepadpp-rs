@@ -37,7 +37,7 @@ impl Document {
             encoding: Encoding::Utf8,
             eol: Eol::default_for_platform(),
             line_endings: Vec::new(),
-            language: Language::PLAIN,
+            language: Language::plain(),
         }
     }
 
@@ -56,7 +56,7 @@ impl Document {
             encoding,
             eol,
             line_endings,
-            language: Language::PLAIN,
+            language: Language::plain(),
         }
     }
 
@@ -81,11 +81,12 @@ impl Document {
 
     /// Bytes that would be written to disk (EOL applied, encoding applied).
     ///
-    /// If the document is ANSI but contains characters that cannot be encoded
-    /// in ANSI, it is saved as UTF-8 instead of silently losing data.
+    /// If the document uses a code page (ANSI or an explicit `CodePage`) but
+    /// contains characters that cannot be represented in it, it is saved as
+    /// UTF-8 instead of silently losing data.
     pub fn to_bytes(&self) -> Vec<u8> {
         let text = eol::apply_line_endings(&self.text, &self.line_endings, self.eol);
-        if self.encoding == Encoding::Ansi && !encoding::can_encode_ansi(&text) {
+        if self.encoding.is_code_page() && !encoding::can_encode(&text, self.encoding) {
             return encoding::encode(&text, Encoding::Utf8);
         }
         encoding::encode(&text, self.encoding)
@@ -226,10 +227,10 @@ mod tests {
         let mut doc = Document::from_text("fn main() {}\n");
         doc.save_to(&path).unwrap();
         assert_eq!(doc.path(), Some(path.as_path()));
-        assert_eq!(doc.language().name, "Rust");
+        assert_eq!(doc.language().short_name(), "Rust");
         let loaded = Document::load(&path).unwrap();
         assert_eq!(loaded.text(), "fn main() {}\n");
-        assert_eq!(loaded.language().name, "Rust");
+        assert_eq!(loaded.language().short_name(), "Rust");
         let _ = fs::remove_dir_all(&dir);
     }
 }

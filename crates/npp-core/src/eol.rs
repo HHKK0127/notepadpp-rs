@@ -6,7 +6,8 @@
 //! Scintilla's per-line `lineEnd` types), so mixed-EOL files round-trip
 //! without losing their line endings.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Eol {
     Lf,
     CrLf,

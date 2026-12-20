@@ -8,7 +8,7 @@ use gpui::{
     actions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
-use npp_core::{Direction, SearchOptions};
+use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, SearchOptions};
 use npp_editor::EditorState;
 
 use crate::editor_view::{self, EditorView};
@@ -41,6 +41,14 @@ pub struct Tab {
     pub untitled_id: usize,
 }
 
+/// Which status bar dropdown is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusMenu {
+    Eol,
+    Encoding,
+    Language,
+}
+
 pub struct NotepadApp {
     tabs: Vec<Tab>,
     active: usize,
@@ -67,6 +75,9 @@ pub struct NotepadApp {
     search_scope: Option<(usize, usize)>,
     /// Whether the "In selection" scope has been captured for this search.
     search_scope_ready: bool,
+    // ---- settings / status bar menus ------------------------------------
+    config: Config,
+    status_menu: Option<StatusMenu>,
 }
 
 impl NotepadApp {
@@ -93,6 +104,8 @@ impl NotepadApp {
             backward: false,
             search_scope: None,
             search_scope_ready: false,
+            config: Config::load(),
+            status_menu: None,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -120,7 +133,16 @@ impl NotepadApp {
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| EditorView::new(EditorState::new(), cx));
+        let tab_width = self.config.tab_width;
+        let use_spaces = self.config.use_spaces;
+        let auto_indent = self.config.auto_indent;
+        let view = cx.new(move |cx| {
+            let mut state = EditorState::new();
+            state.set_tab_width(tab_width);
+            state.set_use_spaces(use_spaces);
+            state.set_auto_indent(auto_indent);
+            EditorView::new(state, cx)
+        });
         let untitled_id = self.next_untitled;
         self.next_untitled += 1;
         self.push_tab(view, untitled_id, cx);
@@ -128,9 +150,14 @@ impl NotepadApp {
 
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         match EditorState::load(&path) {
-            Ok(state) => {
+            Ok(mut state) => {
+                state.set_tab_width(self.config.tab_width);
+                state.set_use_spaces(self.config.use_spaces);
+                state.set_auto_indent(self.config.auto_indent);
                 let view = cx.new(|cx| EditorView::new(state, cx));
                 self.push_tab(view, 0, cx);
+                self.config.push_recent(&path);
+                let _ = self.config.save();
                 self.status_message = Some(format!("Opened {}", path.display()));
             }
             Err(err) => {
@@ -628,7 +655,10 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending_close.is_some() {
+        if self.status_menu.is_some() {
+            self.status_menu = None;
+            cx.notify();
+        } else if self.pending_close.is_some() {
             self.pending_close = None;
             cx.notify();
         } else if self.goto_open {
@@ -790,7 +820,8 @@ impl NotepadApp {
     }
 
     fn render_status_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let text = if let Some(tab) = self.tabs.get(self.active) {
+        let (text, eol_label, enc_label, lang_label) = if let Some(tab) = self.tabs.get(self.active)
+        {
             let v = tab.view.read(cx);
             let state = &v.state;
             let (line, col) = state.line_col();
@@ -800,20 +831,22 @@ impl NotepadApp {
             } else {
                 ""
             };
-            format!(
-                "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {}{}   |   {}   |   {}   |   {} lines",
+            let text = format!(
+                "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {} lines",
                 line + 1,
                 col + 1,
                 sel_end - sel_start,
                 state.char_len(),
-                state.eol().label(),
-                mixed,
-                state.encoding().label(),
-                state.language().name,
                 state.line_count()
+            );
+            (
+                text,
+                format!("{}{}", state.eol().label(), mixed),
+                state.encoding().label().to_string(),
+                state.language().short_name().to_string(),
             )
         } else {
-            String::new()
+            (String::new(), String::new(), String::new(), String::new())
         };
         let message = self.status_message.clone().unwrap_or_default();
         div()
@@ -828,7 +861,219 @@ impl NotepadApp {
             .text_xs()
             .text_color(rgb(theme::TEXT))
             .child(div().child(text))
-            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(message))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(message))
+                    .child(status_chip(
+                        eol_label,
+                        "status-eol",
+                        self.status_menu == Some(StatusMenu::Eol),
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.toggle_status_menu(StatusMenu::Eol, cx)
+                        }),
+                    ))
+                    .child(status_chip(
+                        enc_label,
+                        "status-enc",
+                        self.status_menu == Some(StatusMenu::Encoding),
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.toggle_status_menu(StatusMenu::Encoding, cx)
+                        }),
+                    ))
+                    .child(status_chip(
+                        lang_label,
+                        "status-lang",
+                        self.status_menu == Some(StatusMenu::Language),
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.toggle_status_menu(StatusMenu::Language, cx)
+                        }),
+                    )),
+            )
+    }
+
+    fn toggle_status_menu(&mut self, menu: StatusMenu, cx: &mut Context<Self>) {
+        self.status_menu = if self.status_menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
+        cx.notify();
+    }
+
+    fn apply_eol(&mut self, eol: Eol, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+            let _ = view.update(cx, |view, cx| {
+                view.state.set_eol(eol);
+                view.reveal_cursor(cx);
+            });
+            self.status_message = Some(format!("EOL set to {}", eol.label()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    fn apply_encoding(&mut self, encoding: Encoding, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+            let _ = view.update(cx, |view, cx| {
+                view.state.set_encoding(encoding);
+                cx.notify();
+            });
+            self.status_message = Some(format!("Encoding set to {}", encoding.label()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    fn apply_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active).map(|tab| tab.view.clone()) {
+            let _ = view.update(cx, |view, cx| {
+                view.state.set_language(language);
+                cx.notify();
+            });
+            self.status_message = Some(format!("Language set to {}", language.short_name()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    fn render_status_menu(
+        &mut self,
+        menu: StatusMenu,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (cur_eol, cur_enc, cur_lang) = self
+            .tabs
+            .get(self.active)
+            .map(|tab| {
+                let view = tab.view.read(cx);
+                (
+                    view.state.eol(),
+                    view.state.encoding(),
+                    view.state.language(),
+                )
+            })
+            .unwrap_or((Eol::Lf, Encoding::Utf8, Language::plain()));
+
+        let (title, body): (&str, gpui::AnyElement) = match menu {
+            StatusMenu::Eol => {
+                let options = [Eol::Lf, Eol::CrLf, Eol::Cr];
+                let items: Vec<gpui::AnyElement> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &eol)| {
+                        menu_item(
+                            eol.label().to_string(),
+                            eol == cur_eol,
+                            ("eol-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.apply_eol(eol, cx)
+                            }),
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                (
+                    "Line ending (EOL)",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(280.0))
+                        .children(items)
+                        .into_any_element(),
+                )
+            }
+            StatusMenu::Encoding => {
+                let mut options: Vec<Encoding> = vec![
+                    Encoding::Ansi,
+                    Encoding::Utf8,
+                    Encoding::Utf8Bom,
+                    Encoding::Utf16Be,
+                    Encoding::Utf16Le,
+                ];
+                options.extend(
+                    npp_core::CODE_PAGES
+                        .iter()
+                        .map(|info| Encoding::CodePage(info.code_page)),
+                );
+                let items: Vec<gpui::AnyElement> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &encoding)| {
+                        menu_item(
+                            encoding.label().to_string(),
+                            encoding == cur_enc,
+                            ("enc-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.apply_encoding(encoding, cx)
+                            }),
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                (
+                    "Encoding",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(280.0))
+                        .children(items)
+                        .into_any_element(),
+                )
+            }
+            StatusMenu::Language => {
+                let table = LanguageTable::embedded();
+                let items: Vec<gpui::AnyElement> = table
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        let language = Language::from_name(&def.name);
+                        menu_item(
+                            def.short_name.clone(),
+                            language == cur_lang,
+                            ("lang-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.apply_language(language, cx)
+                            }),
+                        )
+                        .w(px(170.0))
+                        .into_any_element()
+                    })
+                    .collect();
+                (
+                    "Language",
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(2.0))
+                        .w(px(880.0))
+                        .children(items)
+                        .into_any_element(),
+                )
+            }
+        };
+
+        div()
+            .absolute()
+            .bottom(px(26.0))
+            .right(px(8.0))
+            .max_h(px(460.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(8.0))
+            .rounded_md()
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(title))
+            .child(body)
     }
 
     fn render_find_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -1159,6 +1404,9 @@ impl Render for NotepadApp {
             .map(|index| self.render_confirm_dialog(index, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
+        let status_menu = self
+            .status_menu
+            .map(|menu| self.render_status_menu(menu, cx));
 
         div()
             .key_context("NotepadApp")
@@ -1201,6 +1449,7 @@ impl Render for NotepadApp {
             )
             .children(find_panel)
             .child(self.render_status_bar(cx))
+            .children(status_menu)
             .children(goto_dialog)
             .children(dialog)
     }
@@ -1273,6 +1522,52 @@ fn toggle_chip(
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0xE8F0FF)))
         .on_click(on_click)
+        .child(label)
+}
+
+fn status_chip(
+    label: String,
+    id: &'static str,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let bg = if active {
+        rgb(0xDCE8FF)
+    } else {
+        rgb(theme::STATUS_BG)
+    };
+    div()
+        .id(id)
+        .px(px(6.0))
+        .py(px(1.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .bg(bg)
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn menu_item(
+    label: String,
+    selected: bool,
+    id: impl Into<gpui::ElementId>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded_md()
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(div().w(px(12.0)).child(if selected { "✓" } else { "" }))
         .child(label)
 }
 
