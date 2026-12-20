@@ -25,12 +25,12 @@ Scintilla Document/Selection/Undo    npp-editor::editor                         
 PowerEditor/src/Parameters.*         npp-core::config                           M3 実装済み（JSON + config.xml サブセット）
 ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
 ScintillaComponent/FindReplaceDlg.*  npp-core::find + npp-ui::app              M2 実装済み（検索・置換・カウント）
-ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2、表示名テーブルは M3 で参照）
+ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2、表示名テーブルは M3、構文ハイライトは M4 で参照）
 WinControls/TabBar/TabBar.*          npp-ui::app（タブバー）                    M0 一部
-PowerEditor/src/stylers.model.xml    npp-core::style（未作成）                 予定
+PowerEditor/src/stylers.model.xml    npp-core::style                            M4 実装済み（stylers.model.xml 解析）
 PowerEditor/src/localization.*       npp-ui ロケール（未作成）                 予定
 PowerEditor/src/WinControls/*        各ダイアログ（未作成）                     予定
-lexilla/*                            レクサー移植 or tree-sitter 併用           予定
+lexilla/*                            npp-core::lexer（簡易トークナイザ）        M4 一部対応（Lexilla 完全移植は将来）
 ```
 
 ## マイルストーン
@@ -67,10 +67,11 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
 - ステータスバーの EOL / 文字コード / 言語ドロップダウン、起動時の設定適用
 - 未対応（持ち越し）: OEM/DOS コードページ（437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 865, 869。WHATWG 非収録のため未対応、windows-949 は EUC-KR として扱う）、設定ダイアログ UI（`preferenceDlg.cpp`、M5）、ローカライズ（`localization.cpp`、M5）、レクサー本体（M4）
 
-### M4: シンタックスハイライト
-- `stylers.model.xml` 相当のスタイル設定
-- Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
-- User Defined Language（`UserDefineDialog.cpp`）
+### M4: シンタックスハイライト（完了、一部持ち越し）
+- スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）
+- レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / Markdown）
+- 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
+- 未対応（持ち越し）: Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）、User Defined Language（`UserDefineDialog.cpp`）、`stylers.model.xml` の `fontName` / `fontSize`（エディタは monospace 固定。グローバルフォント適用は将来）
 
 ### M5: エディタ UI の拡張
 - 分割ビュー（`ScintillaCtrls.cpp`）、ドキュメントマップ、関数リスト
@@ -97,6 +98,15 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
   データ消失を避けて UTF-8 で保存する（`Document::to_bytes`）。
 - **言語表示名**: `langs.model.xml` には表示名が無いため、short / long 名と lexer id は
   上流 `_langNameInfoArray`（`ScintillaEditView.cpp`）から生成した埋め込みテーブル `LANG_NAMES` を使用する。
+- **構文ハイライト**: 色・フォントスタイルは上流 `stylers.model.xml` を同梱し、`npp-core::style` で
+  初回のみ遅延解析して引く（色は `0xRRGGBB`、`fontStyle` は Notepad++ と同じビット）。
+  字句解析は `npp-core::lexer` の行単位トークナイザで、行頭の `LexState`（ブロックコメント内 /
+  複数行文字列内 / 三重引用符）を次行へ持ち越す。`npp-ui` は可視行のみをトークン化し、
+  行頭状態を `LexCache` に保持して、編集時は `EditorState::version()` と `change_line()` により
+  変更行以降のみ再レキシングする（ファイル全体の再解析を避ける）。
+  これは Lexilla の完全移植ではなく簡易トークナイザであり、正規表現リテラル・複雑な字句・
+  埋め込み言語・ヒアドキュメント等は不完全。`stylers.model.xml` の `fontName` / `fontSize` は
+  未適用で、エディタは monospace 固定（グローバルフォント適用は将来）。
 - **設定の保存形式**: ネイティブ形式は JSON（`~/.config/notepadpp-rs/config.json`、`$XDG_CONFIG_HOME` 優先）。
   `#[serde(default)]` により未知・欠落フィールドは既定値で読める。Notepad++ `config.xml` はサブセットのみ読み書きする。
 - **正規表現エンジン**: Notepad++ は Boost.Regex を使うが、本プロジェクトは `regex` クレートを使う。

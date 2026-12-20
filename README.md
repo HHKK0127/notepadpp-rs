@@ -6,7 +6,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M3 設定・文字コード・言語）
+## 現在の状態（M4 シンタックスハイライト）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -49,6 +49,27 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 文字コードは基本 5 種 + 全コードページ、言語は `langs.model.xml` の全言語（short name 表示）
   - 起動時に設定を読み込み、新規タブ・開いたファイルへタブ幅・スペース設定・自動インデントを適用。開いたファイルは最近使ったファイルへ記録して保存
   - Esc でドロップダウンを閉じる
+- シンタックスハイライト（M4）
+  - スタイル（`npp-core::style`）
+    - 上流 `stylers.model.xml` を同梱し、`quick-xml` で初回のみ遅延解析（`StyleTable::embedded()`）
+    - `<LexerStyles>` の `LexerType`（93 レクサー）と `WordsStyle`（1783 件）、`<GlobalStyles>` の `WidgetStyle` を取得
+    - `StyleDef`（name / style_id / fg_color / bg_color / font_name / font_style / font_size / keyword_class）、`LexerStyle`、`StyleTable`
+    - 色は `0xRRGGBB`。`fontStyle` は Notepad++ の `FontStyle` と同じビット（`1` = bold / `2` = italic / `4` = underline）
+    - 参照用 API: `LexerStyle::style_by_name` / `style_by_id` / `first_of` / `default_style`
+  - レクサー（`npp-core::lexer`）
+    - 行単位トークナイザ。行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）を持ち越し、行ごとにトークンと次行の状態を返す
+    - `TokenKind`: `Default` / `Keyword` / `Type` / `Preprocessor` / `Number` / `String` / `Char` / `Operator` / `Comment` / `CommentLine` / `CommentDoc` / `Function`
+    - キーワードは `langs.model.xml` の `instre1` / `instre2` → `Keyword`、`type1`〜`type4` → `Type`。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
+    - レクサー種別（`LexerKind`）: C 系（`c` / `cpp` / `cs` / `java` / `javascript` / `json` / `json5` / `rust` / `go` / `css` / `typescript` / `swift` など）、Python（`#` コメント・三重引用符文字列）、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` / `xml`）、Markdown
+    - `TokenKind::style_names()` が `WordsStyle` 名の候補を返し、色を引く
+  - 描画（`npp-ui`）
+    - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
+    - 行頭 lexer 状態を `LexCache` にキャッシュ。`EditorState::version()` と `change_line()` を使い、編集時は変更行以降のみ再レキシング（ファイル全体の再レキシングを回避）
+    - 現在行ハイライト・検索結果ハイライトと共存（背景クアッドを先に、テキストを後に描画）
+  - 未対応（持ち越し）
+    - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
+    - User Defined Language（`UserDefineDialog.cpp`）
+    - `stylers.model.xml` の `fontName` / `fontSize` は未適用（エディタは monospace 固定。グローバルフォント適用は将来）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -76,7 +97,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M3）
+## キーバインド（M4）
 
 ```text
 Ctrl+N          新規タブ
@@ -113,6 +134,11 @@ Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
 
 検索パネルのオプション（Match case / Whole word / Regex / Wrap around / In selection /
 Backward）はパネル上のチップで切り替えます。
+
+構文ハイライトは `stylers.model.xml` の色定義を使った簡易トークナイザで、C 系（`c` / `cpp` / `cs` /
+`java` / `javascript` / `json` / `json5` / `rust` / `go` / `css` / `typescript` / `swift` など）、
+Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` /
+`xml`）、Markdown に対応します。
 
 ## 移植方針
 
