@@ -2,12 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: b74eff9c69739503f2c9fcdaaa8711d9143da20b -->
+<!-- hash: 51ad0055db5a2021790f433a8a8e7c193fb4878c -->
 
 ## todo
 
 - [ ] ` #6.05` ローカライズ（localization.cpp 相当。UI 文字列の外部化）
-- [ ] ` #6.07` 文字列比較（2 文書の行差分表示）
 - [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
 
 ## in_progress
@@ -72,6 +71,8 @@
   > カラムエディタ（Alt+C、選択行の同一カラムに挿入、\i 連番対応。npp-editor::insert_column）とマクロ記録・再生（Ctrl+Shift+R/P、入力・編集・カーソル移動を記録、npp-editor::MacroStep）を実装。文字列比較は 6.7 に分離 commit: 4535eea
 - [x] ` #6.06` メニューバーのドロップダウン（File/Edit/Search/View/Encoding/Language/Settings。既存アクションへ接続）
   > メニューバーのドロップダウン実装（File/Edit/Search/View/Encoding/Language/Settings を開閉、既存アクションへ接続。Encoding/Language は一覧、Tools/Macro/Run/Plugins/Window は未実装表示。Esc で閉じる） commit: 427602b
+- [x] ` #6.07` 文字列比較（2 文書の行差分表示）
+  > 文字列比較を実装（Alt+D / Tools メニュー。npp-core::compare の LCS 行差分、分割ビュー時は他ペインと比較、色付きダイアログで +ins/-del/=eq を表示） commit: 1d2b49a
 - [x] ` #6.08` タブのドラッグ&amp;ドロップ（並べ替え・分割ビューのペイン間移動）
   > タブのドラッグ&ドロップ実装（on_drag/on_drop。タブをドラッグして並べ替え、分割ビューのペインへドロップでそのペインに表示。active/secondary を追従） commit: a394331
 - [x] ` #6.09` 選択テキストのドラッグ移動（掴んで別位置へ移動）
