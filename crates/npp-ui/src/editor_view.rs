@@ -1,7 +1,8 @@
 //! GPUI text editor view backed by `npp_editor::EditorState`.
 //!
-//! M0 scope: multi-line editing, line numbers, selection, clipboard,
-//! undo/redo, mouse click/drag caret placement, IME/text input hook.
+//! M1 scope: virtualized line rendering (only visible lines are shaped and
+//! painted), vertical/horizontal scrolling with a custom scrollbar, caret
+//! auto-scroll, line operations, tab/space indentation and auto-indent.
 
 use std::ops::Range;
 
@@ -9,9 +10,9 @@ use gpui::{
     App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine, SharedString, Style,
-    Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
+    ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use npp_editor::{EditorState, Motion};
 
@@ -24,6 +25,7 @@ actions!(
         Delete,
         Enter,
         Tab,
+        Unindent,
         Left,
         Right,
         Up,
@@ -54,13 +56,20 @@ actions!(
         Copy,
         Cut,
         Paste,
+        DuplicateLine,
+        DeleteLine,
+        MoveLineUp,
+        MoveLineDown,
     ]
 );
 
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
+pub const SCROLLBAR_WIDTH: f32 = 12.0;
 pub const PAGE_LINES: usize = 30;
+/// Extra lines shaped above/below the viewport to smooth scrolling.
+const OVERSCAN_LINES: usize = 2;
 
 pub struct EditorView {
     pub state: EditorState,
@@ -70,6 +79,10 @@ pub struct EditorView {
     /// IME marked text range, in character indices.
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
+    scroll_y: Pixels,
+    scroll_x: Pixels,
+    viewport_height: Pixels,
+    viewport_width: Pixels,
 }
 
 impl EditorView {
@@ -81,13 +94,51 @@ impl EditorView {
             last_char_width: px(8.0),
             marked_range: None,
             is_selecting: false,
+            scroll_y: px(0.0),
+            scroll_x: px(0.0),
+            viewport_height: px(0.0),
+            viewport_width: px(0.0),
         }
     }
 
     fn after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.ensure_cursor_visible();
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    fn clamp_scroll(&mut self) {
+        let line_height = px(LINE_HEIGHT);
+        let total = line_height * self.state.line_count().max(1) as f32;
+        let max_y = (total - self.viewport_height).max(px(0.0));
+        self.scroll_y = self.scroll_y.clamp(px(0.0), max_y);
+        self.scroll_x = self.scroll_x.max(px(0.0));
+    }
+
+    /// Keep the caret line/column inside the visible viewport.
+    fn ensure_cursor_visible(&mut self) {
+        let line_height = px(LINE_HEIGHT);
+        let (line, col) = self.state.line_col();
+        let line_top = line_height * line as f32;
+        let line_bottom = line_top + line_height;
+        let vh = self.viewport_height;
+        if vh > px(0.0) {
+            if line_top < self.scroll_y {
+                self.scroll_y = line_top;
+            } else if line_bottom > self.scroll_y + vh {
+                self.scroll_y = line_bottom - vh;
+            }
+            let char_w = self.last_char_width;
+            let caret_x = char_w * col as f32;
+            let visible_w = (self.viewport_width - px(GUTTER_WIDTH + SCROLLBAR_WIDTH)).max(px(0.0));
+            if caret_x < self.scroll_x {
+                self.scroll_x = caret_x;
+            } else if caret_x + char_w > self.scroll_x + visible_w && visible_w > px(0.0) {
+                self.scroll_x = caret_x + char_w - visible_w;
+            }
+        }
+        self.clamp_scroll();
     }
 
     // ---- action handlers -------------------------------------------------
@@ -105,15 +156,52 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.insert_str("\n");
+        self.state.insert_newline_auto_indent();
         self.marked_range = None;
         self.after_edit(window, cx);
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.insert_str("\t");
+        self.state.insert_tab();
         self.marked_range = None;
         self.after_edit(window, cx);
+    }
+
+    fn on_unindent(&mut self, _: &Unindent, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.unindent_lines();
+        self.marked_range = None;
+        self.after_edit(window, cx);
+    }
+
+    fn on_duplicate_line(
+        &mut self,
+        _: &DuplicateLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.duplicate_line();
+        self.marked_range = None;
+        self.after_edit(window, cx);
+    }
+
+    fn on_delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.delete_line();
+        self.marked_range = None;
+        self.after_edit(window, cx);
+    }
+
+    fn on_move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.move_lines(true) {
+            self.marked_range = None;
+            self.after_edit(window, cx);
+        }
+    }
+
+    fn on_move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.move_lines(false) {
+            self.marked_range = None;
+            self.after_edit(window, cx);
+        }
     }
 
     fn move_to(
@@ -261,6 +349,23 @@ impl EditorView {
         }
     }
 
+    // ---- scrolling -------------------------------------------------------
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let (mut dx, mut dy) = match event.delta {
+            ScrollDelta::Lines(p) => (p.x * LINE_HEIGHT, p.y * LINE_HEIGHT),
+            ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
+        };
+        if event.modifiers.shift && dx == 0.0 {
+            dx = dy;
+            dy = 0.0;
+        }
+        self.scroll_x = (self.scroll_x + px(-dx)).max(px(0.0));
+        self.scroll_y = (self.scroll_y + px(-dy)).max(px(0.0));
+        self.clamp_scroll();
+        cx.notify();
+    }
+
     // ---- mouse -----------------------------------------------------------
 
     fn on_mouse_down(
@@ -300,34 +405,25 @@ impl EditorView {
     fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
         let bounds = self.last_bounds?;
         let line_height = px(LINE_HEIGHT);
-        let rel_y = position.y - bounds.top();
+        let rel_y = position.y - bounds.top() + self.scroll_y;
         let line_count = self.state.line_count().max(1);
-        let line = if rel_y <= px(0.) {
+        let line = if rel_y <= px(0.0) {
             0
         } else {
             ((rel_y / line_height).floor() as usize).min(line_count - 1)
         };
         let (line_start, line_end) = self.state.line_char_range(line)?;
         let line_text = self.state.line(line).unwrap_or_default();
-        let rel_x = position.x - bounds.left() - px(GUTTER_WIDTH);
-        let char_col = if line_text.is_empty() || rel_x <= px(0.) {
+        let rel_x = position.x - bounds.left() - px(GUTTER_WIDTH) + self.scroll_x;
+        let char_col = if line_text.is_empty() || rel_x <= px(0.0) {
             0
         } else {
-            let font = font("monospace");
-            let color: Hsla = rgb(theme::EDITOR_FG).into();
-            let run = TextRun {
-                len: line_text.len(),
-                font,
-                color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window.text_system().shape_line(
-                SharedString::from(line_text.clone()),
-                px(FONT_SIZE),
-                &[run],
-                None,
+            let shaped = shape_line(
+                &line_text,
+                &[],
+                window,
+                font("monospace"),
+                rgb(theme::EDITOR_FG).into(),
             );
             let byte_idx = shaped.closest_index_for_x(rel_x);
             line_text
@@ -337,6 +433,35 @@ impl EditorView {
         };
         Some(line_start + char_col.min(line_end - line_start))
     }
+}
+
+fn shape_line(
+    text: &str,
+    runs: &[TextRun],
+    window: &mut Window,
+    font: Font,
+    color: Hsla,
+) -> ShapedLine {
+    let fallback;
+    let runs = if runs.is_empty() && !text.is_empty() {
+        fallback = [TextRun {
+            len: text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }];
+        &fallback[..]
+    } else {
+        runs
+    };
+    window.text_system().shape_line(
+        SharedString::from(text.to_owned()),
+        px(FONT_SIZE),
+        runs,
+        None,
+    )
 }
 
 impl Focusable for EditorView {
@@ -469,8 +594,9 @@ impl EntityInputHandler for EditorView {
         let end = self.state.utf16_to_char(range_utf16.end);
         let last_bounds = self.last_bounds?;
         let (line, col) = self.state.line_col_for_char(start);
-        let x = last_bounds.left() + px(GUTTER_WIDTH) + self.last_char_width * col as f32;
-        let y = last_bounds.top() + px(LINE_HEIGHT * line as f32);
+        let x = last_bounds.left() + px(GUTTER_WIDTH) - self.scroll_x
+            + self.last_char_width * col as f32;
+        let y = last_bounds.top() + px(LINE_HEIGHT) * line as f32 - self.scroll_y;
         Some(Bounds::new(
             point(x, y),
             size(
@@ -510,11 +636,17 @@ impl Render for EditorView {
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
             .size_full()
+            .overflow_hidden()
             .bg(rgb(theme::EDITOR_BG))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_enter))
             .on_action(cx.listener(Self::on_tab))
+            .on_action(cx.listener(Self::on_unindent))
+            .on_action(cx.listener(Self::on_duplicate_line))
+            .on_action(cx.listener(Self::on_delete_line))
+            .on_action(cx.listener(Self::on_move_line_up))
+            .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -545,16 +677,11 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(
-                div()
-                    .id("editor-scroll")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .child(EditorElement { view: cx.entity() }),
-            )
+            .child(EditorElement { view: cx.entity() })
     }
 }
 
@@ -567,11 +694,17 @@ struct EditorElement {
 struct PrepaintState {
     lines: Vec<ShapedLine>,
     numbers: Vec<ShapedLine>,
+    first_line: usize,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     active_line: Option<PaintQuad>,
     char_width: Pixels,
     focus_handle: FocusHandle,
+    scroll_y: Pixels,
+    scroll_x: Pixels,
+    scrollbars: Vec<PaintQuad>,
+    viewport_height: Pixels,
+    viewport_width: Pixels,
 }
 
 impl Element for EditorElement {
@@ -593,10 +726,9 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let line_count = self.view.read(cx).state.line_count().max(1);
         let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = px(LINE_HEIGHT * line_count as f32).into();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -613,7 +745,6 @@ impl Element for EditorElement {
         let state = &view.state;
         let line_count = state.line_count().max(1);
         let editor_font = font("monospace");
-        let font_size = px(FONT_SIZE);
         let line_height = px(LINE_HEIGHT);
         let text_color: Hsla = rgb(theme::EDITOR_FG).into();
         let gutter_color: Hsla = rgb(theme::GUTTER_FG).into();
@@ -623,29 +754,31 @@ impl Element for EditorElement {
         let cursor_char = state.head();
         let (cursor_line, _) = state.line_col();
         let marked = view.marked_range.clone();
+        let viewport_height = bounds.size.height;
+        let viewport_width = bounds.size.width;
+        let content_height = line_height * line_count as f32;
+        let max_scroll_y = (content_height - viewport_height).max(px(0.0));
+        let scroll_y = view.scroll_y.clamp(px(0.0), max_scroll_y);
+        let scroll_x = view.scroll_x.max(px(0.0));
         let text_left = bounds.left() + px(GUTTER_WIDTH);
+        let text_origin_x = text_left - scroll_x;
 
-        let measure_run = TextRun {
-            len: 10,
-            font: editor_font.clone(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let measure =
-            window
-                .text_system()
-                .shape_line("MMMMMMMMMM".into(), font_size, &[measure_run], None);
+        let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;
 
-        let mut lines = Vec::with_capacity(line_count);
-        let mut numbers = Vec::with_capacity(line_count);
+        let first_visible = ((scroll_y / line_height).floor() as usize).min(line_count - 1);
+        let last_visible =
+            (((scroll_y + viewport_height) / line_height).ceil() as usize).min(line_count - 1);
+        let first_line = first_visible.saturating_sub(OVERSCAN_LINES);
+        let last_line = (last_visible + OVERSCAN_LINES).min(line_count - 1);
+
+        let mut lines = Vec::with_capacity(last_line - first_line + 1);
+        let mut numbers = Vec::with_capacity(last_line - first_line + 1);
         let mut selections = Vec::new();
         let mut cursor = None;
         let mut active_line = None;
 
-        for i in 0..line_count {
+        for i in first_line..=last_line {
             let line_text = state.line(i).unwrap_or_default();
             let (line_start_char, line_end_char) = state.line_char_range(i).unwrap_or((0, 0));
             let line_char_len = line_text.chars().count();
@@ -656,12 +789,7 @@ impl Element for EditorElement {
                 &editor_font,
                 text_color,
             );
-            let shaped = window.text_system().shape_line(
-                SharedString::from(line_text.clone()),
-                font_size,
-                &runs,
-                None,
-            );
+            let shaped = shape_line(&line_text, &runs, window, editor_font.clone(), text_color);
 
             let number_text = (i + 1).to_string();
             let number_color = if i == cursor_line {
@@ -669,28 +797,19 @@ impl Element for EditorElement {
             } else {
                 gutter_color
             };
-            let number_run = TextRun {
-                len: number_text.len(),
-                font: editor_font.clone(),
-                color: number_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let number_shaped = window.text_system().shape_line(
-                SharedString::from(number_text),
-                font_size,
-                &[number_run],
-                None,
-            );
+            let number_shaped =
+                shape_line(&number_text, &[], window, editor_font.clone(), number_color);
 
-            let line_top = bounds.top() + px(LINE_HEIGHT * i as f32);
+            let line_top = bounds.top() + line_height * i as f32 - scroll_y;
 
             if i == cursor_line {
                 active_line = Some(fill(
                     Bounds::new(
                         point(text_left, line_top),
-                        size(bounds.size.width - px(GUTTER_WIDTH), line_height),
+                        size(
+                            (bounds.size.width - px(GUTTER_WIDTH)).max(px(0.0)),
+                            line_height,
+                        ),
                     ),
                     rgba(theme::ACTIVE_LINE),
                 ));
@@ -707,9 +826,11 @@ impl Element for EditorElement {
                 if sel_end > line_end_char && has_newline {
                     x2 = x2.max(x1 + px(4.0));
                 }
-                if x2 > x1 {
+                let left = (text_origin_x + x1).max(text_left);
+                let right = text_origin_x + x2;
+                if right > left {
                     selections.push(fill(
-                        Bounds::new(point(text_left + x1, line_top), size(x2 - x1, line_height)),
+                        Bounds::new(point(left, line_top), size(right - left, line_height)),
                         rgba(theme::SELECTION),
                     ));
                 }
@@ -720,9 +841,9 @@ impl Element for EditorElement {
                     .saturating_sub(line_start_char)
                     .min(line_char_len);
                 let byte = byte_index_of_char(&line_text, rel);
-                let x = shaped.x_for_index(byte);
+                let x = text_origin_x + shaped.x_for_index(byte);
                 cursor = Some(fill(
-                    Bounds::new(point(text_left + x, line_top), size(px(2.0), line_height)),
+                    Bounds::new(point(x, line_top), size(px(2.0), line_height)),
                     rgb(theme::CURSOR),
                 ));
             }
@@ -731,14 +852,45 @@ impl Element for EditorElement {
             numbers.push(number_shaped);
         }
 
+        // Scrollbars (drawn on top of the text).
+        let mut scrollbars = Vec::new();
+        let track_x = bounds.right() - px(SCROLLBAR_WIDTH);
+        scrollbars.push(fill(
+            Bounds::new(
+                point(track_x, bounds.top()),
+                size(px(SCROLLBAR_WIDTH), viewport_height),
+            ),
+            rgba(0x00000010),
+        ));
+        if content_height > viewport_height && viewport_height > px(0.0) {
+            let vh = viewport_height.as_f32();
+            let content_h = content_height.as_f32();
+            let thumb_h = (vh * vh / content_h).max(24.0).min(vh);
+            let max_scroll = (content_h - vh).max(1.0);
+            let thumb_y = (scroll_y.as_f32() / max_scroll) * (vh - thumb_h);
+            scrollbars.push(fill(
+                Bounds::new(
+                    point(track_x + px(2.0), bounds.top() + px(thumb_y)),
+                    size(px(SCROLLBAR_WIDTH - 4.0), px(thumb_h)),
+                ),
+                rgba(0x00000060),
+            ));
+        }
+
         PrepaintState {
             lines,
             numbers,
+            first_line,
             selections,
             cursor,
             active_line,
             char_width,
             focus_handle: view.focus_handle.clone(),
+            scroll_y,
+            scroll_x,
+            scrollbars,
+            viewport_height,
+            viewport_width,
         }
     }
 
@@ -758,11 +910,6 @@ impl Element for EditorElement {
             cx,
         );
 
-        window.paint_quad(fill(
-            Bounds::new(bounds.origin, size(px(GUTTER_WIDTH), bounds.size.height)),
-            rgb(theme::GUTTER_BG),
-        ));
-
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
         }
@@ -771,22 +918,11 @@ impl Element for EditorElement {
         }
 
         let line_height = px(LINE_HEIGHT);
-        let text_left = bounds.left() + px(GUTTER_WIDTH);
-        for (i, (line, number)) in prepaint
-            .lines
-            .iter()
-            .zip(prepaint.numbers.iter())
-            .enumerate()
-        {
-            let top = bounds.top() + px(LINE_HEIGHT * i as f32);
-            let _ = number.paint(
-                point(bounds.left(), top),
-                line_height,
-                TextAlign::Right,
-                Some(px(GUTTER_WIDTH - 8.0)),
-                window,
-                cx,
-            );
+        let text_left = bounds.left() + px(GUTTER_WIDTH) - prepaint.scroll_x;
+        let scroll_y = prepaint.scroll_y;
+        for (i, line) in prepaint.lines.iter().enumerate() {
+            let line_idx = prepaint.first_line + i;
+            let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
             let _ = line.paint(
                 point(text_left, top),
                 line_height,
@@ -797,16 +933,46 @@ impl Element for EditorElement {
             );
         }
 
+        // Gutter is painted after the text so horizontally scrolled text
+        // cannot draw over the line numbers.
+        window.paint_quad(fill(
+            Bounds::new(bounds.origin, size(px(GUTTER_WIDTH), bounds.size.height)),
+            rgb(theme::GUTTER_BG),
+        ));
+        for (i, number) in prepaint.numbers.iter().enumerate() {
+            let line_idx = prepaint.first_line + i;
+            let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
+            let _ = number.paint(
+                point(bounds.left(), top),
+                line_height,
+                TextAlign::Right,
+                Some(px(GUTTER_WIDTH - 8.0)),
+                window,
+                cx,
+            );
+        }
+
         if prepaint.focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
         }
+        for quad in prepaint.scrollbars.drain(..) {
+            window.paint_quad(quad);
+        }
 
         let char_width = prepaint.char_width;
+        let scroll_y = prepaint.scroll_y;
+        let scroll_x = prepaint.scroll_x;
+        let viewport_height = prepaint.viewport_height;
+        let viewport_width = prepaint.viewport_width;
         self.view.update(cx, |view, _cx| {
             view.last_bounds = Some(bounds);
             view.last_char_width = char_width;
+            view.scroll_y = scroll_y;
+            view.scroll_x = scroll_x;
+            view.viewport_height = viewport_height;
+            view.viewport_width = viewport_width;
         });
     }
 }

@@ -17,6 +17,8 @@ pub struct Document {
     text: String,
     encoding: Encoding,
     eol: Eol,
+    /// Original line ending for each line break in `text` (empty = use `eol`).
+    line_endings: Vec<Eol>,
     language: Language,
 }
 
@@ -34,6 +36,7 @@ impl Document {
             text: String::new(),
             encoding: Encoding::Utf8,
             eol: Eol::default_for_platform(),
+            line_endings: Vec::new(),
             language: Language::PLAIN,
         }
     }
@@ -42,13 +45,17 @@ impl Document {
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let encoding = encoding::detect_encoding(bytes);
         let decoded = encoding::decode(bytes, encoding);
-        let eol = eol::detect_eol(&decoded).unwrap_or_else(Eol::default_for_platform);
-        let text = eol::normalize_newlines(&decoded);
+        let (text, line_endings) = eol::split_line_endings(&decoded);
+        let eol = line_endings
+            .first()
+            .copied()
+            .unwrap_or_else(Eol::default_for_platform);
         Self {
             path: None,
             text,
             encoding,
             eol,
+            line_endings,
             language: Language::PLAIN,
         }
     }
@@ -77,7 +84,7 @@ impl Document {
     /// If the document is ANSI but contains characters that cannot be encoded
     /// in ANSI, it is saved as UTF-8 instead of silently losing data.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let text = eol::apply_eol(&self.text, self.eol);
+        let text = eol::apply_line_endings(&self.text, &self.line_endings, self.eol);
         if self.encoding == Encoding::Ansi && !encoding::can_encode_ansi(&text) {
             return encoding::encode(&text, Encoding::Utf8);
         }
@@ -116,6 +123,7 @@ impl Document {
     }
 
     pub fn set_text(&mut self, text: String) {
+        self.line_endings = vec![self.eol; text.bytes().filter(|&b| b == b'\n').count()];
         self.text = text;
     }
 
@@ -131,8 +139,24 @@ impl Document {
         self.eol
     }
 
+    /// Convert the whole document to `eol` (also replaces per-line endings).
     pub fn set_eol(&mut self, eol: Eol) {
         self.eol = eol;
+        self.line_endings = vec![eol; self.text.bytes().filter(|&b| b == b'\n').count()];
+    }
+
+    /// Per-line line endings (one per line break in [`Self::text`]).
+    pub fn line_endings(&self) -> &[Eol] {
+        &self.line_endings
+    }
+
+    pub fn set_line_endings(&mut self, endings: Vec<Eol>) {
+        self.line_endings = endings;
+    }
+
+    /// Line ending of `line` (0-based), or `None` if the line has no terminator.
+    pub fn line_ending(&self, line: usize) -> Option<Eol> {
+        self.line_endings.get(line).copied()
     }
 
     pub fn language(&self) -> Language {
@@ -176,6 +200,22 @@ mod tests {
         doc.set_encoding(Encoding::Ansi);
         let bytes = doc.to_bytes();
         assert_eq!(Document::from_bytes(&bytes).encoding(), Encoding::Utf8);
+    }
+
+    #[test]
+    fn mixed_eol_roundtrips() {
+        let doc = Document::from_bytes(b"a\r\nb\nc\rd");
+        assert_eq!(doc.text(), "a\nb\nc\nd");
+        assert_eq!(doc.eol(), Eol::CrLf);
+        assert_eq!(doc.line_ending(0), Some(Eol::CrLf));
+        assert_eq!(doc.line_ending(1), Some(Eol::Lf));
+        assert_eq!(doc.line_ending(2), Some(Eol::Cr));
+        assert_eq!(doc.line_ending(3), None);
+        assert_eq!(doc.to_bytes(), b"a\r\nb\nc\rd");
+
+        let mut converted = doc.clone();
+        converted.set_eol(Eol::Lf);
+        assert_eq!(converted.to_bytes(), b"a\nb\nc\nd");
     }
 
     #[test]

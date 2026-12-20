@@ -19,9 +19,9 @@ Notepad++ 本体は Win32 API に強く依存するため、Linux 向けには�
 -----------------------------------  ----------------------------------------  --------
 PowerEditor/src/Utf8_16.{cpp,h}      npp-core::encoding                         M0 実装済み（ANSI は暫定）
 PowerEditor/src/EncodingMapper.*     npp-core::encoding                         M0 実装済み（一部）
-Scintilla EOL モード                 npp-core::eol                              M0 実装済み（行単位は未対応）
+Scintilla EOL モード                 npp-core::eol                              M1 実装済み（行単位 EOL 保持）
 PowerEditor/src/langs.model.xml      npp-core::language                         M0 一部（拡張子表）
-Scintilla Document/Selection/Undo    npp-editor::editor                         M0 実装済み（基本操作）
+Scintilla Document/Selection/Undo    npp-editor::editor                         M1 実装済み（基本操作・行操作）
 PowerEditor/src/Parameters.*         npp-core::config（未作成）                 予定
 ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
 ScintillaComponent/FindReplaceDlg.*  npp-core::find（未作成） + UI             予定
@@ -43,14 +43,15 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
 - ファイル開く・保存・名前を付けて保存（`rfd` GTK3 ダイアログ）
 - ユニットテスト（コア・編集モデル）
 
-### M1: 編集機能の充実
-- エディタの仮想化（`uniform_list` 等で可視行のみ描画）
-- キャレットの自動スクロール、スクロールバー同期
-- 行単位の EOL 保持（Scintilla の line-end モデル移植）
-- タブ幅・タブ⇔スペース変換、インデント/アンインデント、行操作（複製・削除・移動）
-- 折り返し（word wrap）、現在行/検索結果のハイライト
-- ダーティタブを閉じるときの確認ダイアログ
-- クリップボードのリッチ化、ドラッグ＆ドロップでファイルを開く
+### M1: 編集機能の充実（完了、word wrap のみ M1.1 へ持ち越し）
+- エディタの仮想化（可視行のみ整形・描画）
+- キャレットの自動スクロール、縦横スクロール、カスタムスクロールバー
+- 行単位の EOL 保持（Scintilla の line-end モデル。混在 EOL をそのまま保存、Undo でも復元）
+- タブ幅・タブ⇔スペース変換、インデント/アンインデント、自動インデント、行操作（複製・削除・上下移動）
+- 現在行ハイライト（検索結果ハイライトは M2）
+- ダーティタブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
+- ドラッグ＆ドロップでファイルを開く
+- 未対応（M1.1 候補）: 折り返し（word wrap）、スクロールバーのドラッグ操作、クリップボードのリッチ化
 
 ### M2: 検索・置換・移動
 - `FindReplaceDlg.cpp` 相当の検索・置換ダイアログ（正規表現、大文字小文字、単語単位、ループ、全置換、カウント）
@@ -82,8 +83,9 @@ lexilla/*                            レクサー移植 or tree-sitter 併用   
 
 ## 設計上の判断メモ
 
-- **テキスト内部表現**: LF 正規化した UTF-8 を `ropey::Rope` に保持。文字コードと EOL は読み書き時に適用。
-  上流 Scintilla は行ごとに EOL を保持できるが、M0 では最初に検出した EOL に正規化する。
+- **テキスト内部表現**: LF 正規化した UTF-8 を `ropey::Rope` に保持し、行ごとの EOL を `line_endings` に別持ちする。
+  編集で改行を挿入した行は文書の代表 EOL（最初に検出した EOL）を使い、削除した行の EOL は Undo 用に Edit へ保存する。
+  EOL モード変更時は全行をその EOL に変換する。
 - **文字インデックス**: 編集モデルは char 単位（`Rope` の char index）。GPUI 境界（IME・選択通知）は UTF-16。
   書記素クラスタ単位の移動は M1 で `unicode-segmentation` を使い導入する。
 - **ANSI**: 現状は Latin-1 相当の 1:1 変換。全コードページ対応は M3。

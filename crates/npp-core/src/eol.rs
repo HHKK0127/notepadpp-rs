@@ -2,9 +2,9 @@
 //!
 //! Notepad++ exposes Scintilla's three EOL modes: Unix (LF), Windows (CR LF)
 //! and Macintosh (CR). Internally the Rust port stores text with LF only and
-//! converts on load/save. Mixed-EOL files are normalized on load (the first
-//! detected EOL wins); per-line EOL preservation is a planned port of
-//! Scintilla's line-end model.
+//! keeps a per-line list of original line endings (the equivalent of
+//! Scintilla's per-line `lineEnd` types), so mixed-EOL files round-trip
+//! without losing their line endings.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Eol {
@@ -96,6 +96,60 @@ pub fn apply_eol(text: &str, eol: Eol) -> String {
     }
 }
 
+/// Normalize all line endings to LF and return them in order.
+///
+/// The returned vector has one entry per line break in the normalized text
+/// (i.e. `normalized.matches('\n').count()`).
+pub fn split_line_endings(text: &str) -> (String, Vec<Eol>) {
+    if !text.contains('\r') {
+        let endings = vec![Eol::Lf; text.bytes().filter(|&b| b == b'\n').count()];
+        return (text.to_owned(), endings);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut endings = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    endings.push(Eol::CrLf);
+                } else {
+                    endings.push(Eol::Cr);
+                }
+                out.push('\n');
+            }
+            '\n' => {
+                endings.push(Eol::Lf);
+                out.push('\n');
+            }
+            other => out.push(other),
+        }
+    }
+    (out, endings)
+}
+
+/// Rebuild text from LF-normalized `text` using per-line `endings`.
+///
+/// Missing entries (for lines added after loading) fall back to `default`.
+pub fn apply_line_endings(text: &str, endings: &[Eol], default: Eol) -> String {
+    if !text.contains('\n') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len() + endings.len());
+    let mut idx = 0;
+    for c in text.chars() {
+        if c == '\n' {
+            let eol = endings.get(idx).copied().unwrap_or(default);
+            out.push_str(eol.as_str());
+            idx += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +173,18 @@ mod tests {
         assert_eq!(apply_eol("a\nb", Eol::CrLf), "a\r\nb");
         assert_eq!(apply_eol("a\nb", Eol::Cr), "a\rb");
         assert_eq!(apply_eol("a\nb", Eol::Lf), "a\nb");
+    }
+
+    #[test]
+    fn splits_and_reapplies_mixed_endings() {
+        let (text, endings) = split_line_endings("a\r\nb\nc\rd");
+        assert_eq!(text, "a\nb\nc\nd");
+        assert_eq!(endings, vec![Eol::CrLf, Eol::Lf, Eol::Cr]);
+        assert_eq!(apply_line_endings(&text, &endings, Eol::Lf), "a\r\nb\nc\rd");
+        // Lines added later fall back to the default EOL.
+        assert_eq!(
+            apply_line_endings("a\nb\nc", &[Eol::CrLf], Eol::Lf),
+            "a\r\nb\nc"
+        );
     }
 }

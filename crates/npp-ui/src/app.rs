@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext, Bounds, ClickEvent, Context, FocusHandle, Focusable, KeyBinding, QuitMode,
-    Render, Subscription, TaskExt, Window, WindowBounds, WindowOptions, actions, div, prelude::*,
-    px, rgb, size,
+    App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
+    KeyBinding, QuitMode, Render, Subscription, TaskExt, Window, WindowBounds, WindowOptions,
+    actions, div, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 use npp_editor::EditorState;
@@ -32,6 +32,8 @@ pub struct NotepadApp {
     subscriptions: Vec<Subscription>,
     focus_handle: FocusHandle,
     status_message: Option<String>,
+    /// Tab index waiting for the "save changes?" confirmation.
+    pending_close: Option<usize>,
 }
 
 impl NotepadApp {
@@ -43,6 +45,7 @@ impl NotepadApp {
             subscriptions: Vec::new(),
             focus_handle: cx.focus_handle(),
             status_message: None,
+            pending_close: None,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -120,9 +123,10 @@ impl NotepadApp {
         }
     }
 
-    fn save_active(&mut self, force_dialog: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
+    /// Save tab `index`. Returns `true` when the file was written.
+    fn save_tab(&mut self, index: usize, force_dialog: bool, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
+            return false;
         };
         let view = tab.view.clone();
         let (existing_path, default_name) = {
@@ -142,7 +146,7 @@ impl NotepadApp {
             existing_path
         };
         let Some(target) = target else {
-            return;
+            return false;
         };
         let mut result: std::io::Result<()> = Ok(());
         let _ = view.update(cx, |view, _cx| {
@@ -151,12 +155,47 @@ impl NotepadApp {
         match result {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", target.display()));
+                cx.notify();
+                true
             }
             Err(err) => {
                 self.status_message = Some(format!("Save failed: {err}"));
+                cx.notify();
+                false
             }
         }
-        cx.notify();
+    }
+
+    fn save_active(&mut self, force_dialog: bool, cx: &mut Context<Self>) {
+        let active = self.active;
+        self.save_tab(active, force_dialog, cx);
+    }
+
+    /// Close `index`, asking for confirmation first when it has unsaved changes.
+    fn request_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let dirty = tab.view.read(cx).state.is_dirty();
+        if dirty {
+            self.pending_close = Some(index);
+            cx.notify();
+        } else {
+            self.pending_close = None;
+            self.close_tab(index, window, cx);
+        }
+    }
+
+    fn confirm_save_and_close(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.save_tab(index, false, cx) {
+            self.pending_close = None;
+            self.close_tab(index, window, cx);
+        }
     }
 
     // ---- action handlers -------------------------------------------------
@@ -185,7 +224,7 @@ impl NotepadApp {
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         let active = self.active;
-        self.close_tab(active, window, cx);
+        self.request_close_tab(active, window, cx);
     }
 
     fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -325,7 +364,7 @@ impl NotepadApp {
                             .cursor_pointer()
                             .hover(|style| style.bg(rgb(0xE0E0E0)))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.close_tab(i, window, cx)
+                                this.request_close_tab(i, window, cx)
                             }))
                             .child("×"),
                     ),
@@ -354,15 +393,22 @@ impl NotepadApp {
             let state = &v.state;
             let (line, col) = state.line_col();
             let (sel_start, sel_end) = state.selection();
+            let mixed = if state.has_mixed_eol() {
+                " (Mixed)"
+            } else {
+                ""
+            };
             format!(
-                "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {}   |   {}   |   {}",
+                "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {}{}   |   {}   |   {}   |   {} lines",
                 line + 1,
                 col + 1,
                 sel_end - sel_start,
                 state.char_len(),
                 state.eol().label(),
+                mixed,
                 state.encoding().label(),
-                state.language().name
+                state.language().name,
+                state.line_count()
             )
         } else {
             String::new()
@@ -381,6 +427,76 @@ impl NotepadApp {
             .text_color(rgb(theme::TEXT))
             .child(div().child(text))
             .child(div().text_color(rgb(theme::TEXT_MUTED)).child(message))
+    }
+
+    fn render_confirm_dialog(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = self
+            .tabs
+            .get(index)
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
+            })
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(format!("Save changes to \"{name}\" before closing?"))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                "Save",
+                                "dlg-save",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.confirm_save_and_close(index, window, cx)
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Don't Save",
+                                "dlg-discard",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.pending_close = None;
+                                    this.close_tab(index, window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Cancel",
+                                "dlg-cancel",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.pending_close = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
     }
 }
 
@@ -407,6 +523,9 @@ impl Render for NotepadApp {
         }
 
         let active_view = self.tabs.get(self.active).map(|tab| tab.view.clone());
+        let dialog = self
+            .pending_close
+            .map(|index| self.render_confirm_dialog(index, cx));
 
         div()
             .key_context("NotepadApp")
@@ -418,6 +537,14 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                for path in paths.paths() {
+                    this.open_path(path.clone(), cx);
+                }
+                this.focus_active(window, cx);
+                cx.notify();
+            }))
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -433,7 +560,27 @@ impl Render for NotepadApp {
                     .children(active_view),
             )
             .child(self.render_status_bar(cx))
+            .children(dialog)
     }
+}
+
+fn dialog_button(
+    label: &'static str,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .bg(rgb(0xF7F7F7))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
 }
 
 fn toolbar_button(
@@ -470,6 +617,11 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("delete", editor_view::Delete, Some("Editor")),
         KeyBinding::new("enter", editor_view::Enter, Some("Editor")),
         KeyBinding::new("tab", editor_view::Tab, Some("Editor")),
+        KeyBinding::new("shift-tab", editor_view::Unindent, Some("Editor")),
+        KeyBinding::new("ctrl-d", editor_view::DuplicateLine, Some("Editor")),
+        KeyBinding::new("ctrl-l", editor_view::DeleteLine, Some("Editor")),
+        KeyBinding::new("ctrl-shift-up", editor_view::MoveLineUp, Some("Editor")),
+        KeyBinding::new("ctrl-shift-down", editor_view::MoveLineDown, Some("Editor")),
         KeyBinding::new("left", editor_view::Left, Some("Editor")),
         KeyBinding::new("right", editor_view::Right, Some("Editor")),
         KeyBinding::new("up", editor_view::Up, Some("Editor")),

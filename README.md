@@ -6,7 +6,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M0 土台）
+## 現在の状態（M1 編集機能）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -14,11 +14,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
-  - ステータスバー（Ln / Col / Sel / 文字数 / EOL / 文字コード / 言語）
+  - 可視行のみを整形・描画する仮想化、縦横スクロール、スクロールバー、キャレット自動スクロール
+  - 現在行ハイライト、行操作（複製・削除・上下移動）、インデント/アンインデント、自動インデント、タブ⇔スペース
+  - ステータスバー（Ln / Col / Sel / 文字数 / EOL（混在表示対応）/ 文字コード / 言語 / 行数）
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI 暫定）
-- 改行コード検出・変換（LF / CRLF / CR）
+- 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
 - Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
-- ファイル読み込み（CLI 引数 / Open ダイアログ）、保存（Save / Save As）
+- 未保存タブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
+- ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -46,7 +49,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M0）
+## キーバインド（M1）
 
 ```text
 Ctrl+N          新規タブ
@@ -66,6 +69,11 @@ Ctrl+← / Ctrl+→                 単語単位移動
 Home / End / Ctrl+Home / Ctrl+End
 PageUp / PageDown
 Backspace / Delete / Enter / Tab
+Shift+Tab                       選択行のアンインデント
+Ctrl+D                          現在行を複製
+Ctrl+L                          現在行を削除
+Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
+ホイール / Shift+ホイール        縦スクロール / 横スクロール
 ```
 
 ## 移植方針

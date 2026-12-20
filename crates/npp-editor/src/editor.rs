@@ -28,6 +28,10 @@ struct Edit {
     start: usize,
     removed: String,
     inserted: String,
+    /// Line endings removed/inserted by this edit, so undo restores the exact
+    /// per-line endings even in mixed-EOL documents.
+    removed_endings: Vec<Eol>,
+    inserted_endings: Vec<Eol>,
 }
 
 /// Editing state for one tab: text buffer + selection + undo history +
@@ -42,8 +46,13 @@ pub struct EditorState {
     path: Option<PathBuf>,
     encoding: Encoding,
     eol: Eol,
+    /// Line ending for each line break in `rope` (Scintilla's line-end model).
+    line_endings: Vec<Eol>,
     language: Language,
     dirty: bool,
+    tab_width: usize,
+    use_spaces: bool,
+    auto_indent: bool,
 }
 
 impl EditorState {
@@ -58,14 +67,19 @@ impl EditorState {
             path: None,
             encoding: Encoding::Utf8,
             eol: Eol::default_for_platform(),
+            line_endings: Vec::new(),
             language: Language::PLAIN,
             dirty: false,
+            tab_width: 4,
+            use_spaces: false,
+            auto_indent: true,
         }
     }
 
     pub fn from_document(doc: Document) -> Self {
         let mut state = Self::new();
         state.rope = Rope::from_str(doc.text());
+        state.line_endings = doc.line_endings().to_vec();
         state.path = doc.path().map(Path::to_path_buf);
         state.encoding = doc.encoding();
         state.eol = doc.eol();
@@ -78,6 +92,7 @@ impl EditorState {
         doc.set_path(self.path.clone());
         doc.set_encoding(self.encoding);
         doc.set_eol(self.eol);
+        doc.set_line_endings(self.line_endings.clone());
         doc.set_language(self.language);
         doc
     }
@@ -131,11 +146,47 @@ impl EditorState {
         self.eol
     }
 
+    /// Change the document EOL mode: converts every line ending to `eol`.
     pub fn set_eol(&mut self, eol: Eol) {
-        if self.eol != eol {
+        if self.eol != eol || self.line_endings.iter().any(|&e| e != eol) {
             self.eol = eol;
+            self.line_endings = vec![eol; self.line_endings.len()];
             self.dirty = true;
         }
+    }
+
+    /// Line ending of `line` (0-based), or `None` if the line has no terminator.
+    pub fn line_ending(&self, line: usize) -> Option<Eol> {
+        self.line_endings.get(line).copied()
+    }
+
+    /// Whether the document mixes line endings.
+    pub fn has_mixed_eol(&self) -> bool {
+        self.line_endings.iter().any(|&e| e != self.eol)
+    }
+
+    pub fn tab_width(&self) -> usize {
+        self.tab_width
+    }
+
+    pub fn set_tab_width(&mut self, tab_width: usize) {
+        self.tab_width = tab_width.max(1);
+    }
+
+    pub fn use_spaces(&self) -> bool {
+        self.use_spaces
+    }
+
+    pub fn set_use_spaces(&mut self, use_spaces: bool) {
+        self.use_spaces = use_spaces;
+    }
+
+    pub fn auto_indent(&self) -> bool {
+        self.auto_indent
+    }
+
+    pub fn set_auto_indent(&mut self, auto_indent: bool) {
+        self.auto_indent = auto_indent;
     }
 
     pub fn language(&self) -> Language {
@@ -325,11 +376,24 @@ impl EditorState {
         self.preferred_col = None;
     }
 
+    fn splice_endings(&mut self, line: usize, remove_count: usize, insert: &[Eol]) -> Vec<Eol> {
+        let line = line.min(self.line_endings.len());
+        let end = (line + remove_count).min(self.line_endings.len());
+        let removed: Vec<Eol> = self.line_endings[line..end].to_vec();
+        self.line_endings.splice(line..end, insert.iter().copied());
+        removed
+    }
+
     fn replace_range_internal(&mut self, start: usize, end: usize, inserted: &str) -> usize {
         let len = self.char_len();
         let start = start.min(len);
         let end = end.min(len).max(start);
         let removed: String = self.rope.slice(start..end).to_string();
+        let removed_newlines = removed.bytes().filter(|&b| b == b'\n').count();
+        let inserted_newlines = inserted.bytes().filter(|&b| b == b'\n').count();
+        let line = self.rope.char_to_line(start);
+        let inserted_endings = vec![self.eol; inserted_newlines];
+        let removed_endings = self.splice_endings(line, removed_newlines, &inserted_endings);
         if !removed.is_empty() {
             self.rope.remove(start..end);
         }
@@ -341,6 +405,8 @@ impl EditorState {
             start,
             removed,
             inserted: inserted.to_owned(),
+            removed_endings,
+            inserted_endings,
         });
         self.redo_stack.clear();
         self.dirty = true;
@@ -377,10 +443,315 @@ impl EditorState {
         }
     }
 
+    /// Line index containing `char_idx`.
+    pub fn line_of_char(&self, char_idx: usize) -> usize {
+        self.rope.char_to_line(char_idx.min(self.char_len()))
+    }
+
+    /// Character range of line `line` including its trailing newline (if any).
+    pub fn line_full_char_range(&self, line: usize) -> Option<(usize, usize)> {
+        if line >= self.rope.len_lines() {
+            return None;
+        }
+        let start = self.rope.line_to_char(line);
+        let end = start + self.rope.line(line).len_chars();
+        Some((start, end))
+    }
+
+    /// First and last (inclusive) lines touched by the selection or caret.
+    pub fn selected_line_range(&self) -> (usize, usize) {
+        let (start, end) = self.selection();
+        let first = self.line_of_char(start);
+        let mut last = self.line_of_char(end);
+        if last > first && end == self.rope.line_to_char(last) {
+            last -= 1;
+        }
+        (first, last)
+    }
+
+    /// Duplicate the current line below itself (Notepad++ Ctrl+D).
+    pub fn duplicate_line(&mut self) {
+        let (line, col) = self.line_col();
+        let Some((start, end)) = self.line_char_range(line) else {
+            return;
+        };
+        let text = self.text_in_char_range(start, end);
+        let text_len = text.chars().count();
+        let full_end = self
+            .line_full_char_range(line)
+            .map(|(_, e)| e)
+            .unwrap_or(end);
+        let has_newline = full_end > end;
+        let (insert_at, inserted, dup_start) = if has_newline {
+            (full_end, format!("{text}\n"), full_end)
+        } else {
+            (end, format!("\n{text}"), end + 1)
+        };
+        let new_head = dup_start + col.min(text_len);
+        self.replace_chars(insert_at, insert_at, &inserted);
+        self.set_cursor(new_head, false);
+    }
+
+    /// Delete the current line including its line break (Notepad++ Ctrl+L).
+    pub fn delete_line(&mut self) {
+        let (line, _) = self.line_col();
+        let Some((start, full_end)) = self.line_full_char_range(line) else {
+            return;
+        };
+        let has_newline = full_end > start && self.rope.char(full_end - 1) == '\n';
+        let (del_start, del_end) = if has_newline || line == 0 {
+            (start, full_end)
+        } else {
+            (start - 1, full_end)
+        };
+        if del_start < del_end {
+            self.replace_chars(del_start, del_end, "");
+        }
+    }
+
+    /// Move the current line (or selected lines) up/down (Ctrl+Shift+Up/Down).
+    pub fn move_lines(&mut self, up: bool) -> bool {
+        let (first, last) = self.selected_line_range();
+        let line_count = self.line_count();
+        if up {
+            if first == 0 {
+                return false;
+            }
+            let prev = first - 1;
+            let span_start = self.rope.line_to_char(prev);
+            let span_end = self
+                .line_full_char_range(last)
+                .map(|(_, e)| e)
+                .unwrap_or(span_start);
+            let prev_text = self.line(prev).unwrap_or_default();
+            let block: Vec<String> = (first..=last)
+                .map(|l| self.line(l).unwrap_or_default())
+                .collect();
+            let block = block.join("\n");
+            let last_trailing = self
+                .line_full_char_range(last)
+                .map(|(s, e)| e > s && self.rope.char(e - 1) == '\n')
+                .unwrap_or(false);
+            let mut new_span = format!("{block}\n{prev_text}");
+            if last_trailing {
+                new_span.push('\n');
+            }
+            let delta = -((prev_text.chars().count() + 1) as isize);
+            self.apply_block_replace(span_start, span_end, &new_span, delta);
+            true
+        } else {
+            if last + 1 >= line_count {
+                return false;
+            }
+            let next = last + 1;
+            let span_start = self.rope.line_to_char(first);
+            let span_end = self
+                .line_full_char_range(next)
+                .map(|(_, e)| e)
+                .unwrap_or(span_start);
+            let next_text = self.line(next).unwrap_or_default();
+            let block: Vec<String> = (first..=last)
+                .map(|l| self.line(l).unwrap_or_default())
+                .collect();
+            let block = block.join("\n");
+            let next_trailing = self
+                .line_full_char_range(next)
+                .map(|(s, e)| e > s && self.rope.char(e - 1) == '\n')
+                .unwrap_or(false);
+            let mut new_span = format!("{next_text}\n{block}");
+            if next_trailing {
+                new_span.push('\n');
+            }
+            let delta = (next_text.chars().count() + 1) as isize;
+            self.apply_block_replace(span_start, span_end, &new_span, delta);
+            true
+        }
+    }
+
+    fn apply_block_replace(&mut self, start: usize, end: usize, text: &str, delta: isize) {
+        let anchor_rel = self.anchor as isize - start as isize;
+        let head_rel = self.head as isize - start as isize;
+        self.replace_chars(start, end, text);
+        let len = self.char_len() as isize;
+        self.anchor = (start as isize + anchor_rel + delta).clamp(0, len) as usize;
+        self.head = (start as isize + head_rel + delta).clamp(0, len) as usize;
+    }
+
+    /// Insert a line break, copying the current line's leading whitespace
+    /// (Notepad++ auto-indent).
+    pub fn insert_newline_auto_indent(&mut self) {
+        if !self.auto_indent {
+            self.insert_str("\n");
+            return;
+        }
+        let (line, col) = self.line_col();
+        let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
+        let before = self.text_in_char_range(line_start, line_start + col);
+        let indent: String = before
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let mut text = String::with_capacity(indent.len() + 1);
+        text.push('\n');
+        text.push_str(&indent);
+        self.insert_str(&text);
+    }
+
+    /// Number of spaces needed to reach the next tab stop from `col`.
+    pub fn spaces_to_tab_stop(&self, col: usize) -> usize {
+        let width = self.tab_width.max(1);
+        let (line, _) = self.line_col();
+        let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
+        let mut visual = 0;
+        for c in self
+            .text_in_char_range(line_start, line_start + col)
+            .chars()
+        {
+            if c == '\t' {
+                visual += width - (visual % width);
+            } else {
+                visual += 1;
+            }
+        }
+        width - (visual % width)
+    }
+
+    /// Tab key: indent selected lines, or insert a tab / spaces at the caret.
+    pub fn insert_tab(&mut self) {
+        let (start, end) = self.selection();
+        if start != end {
+            let (first, last) = self.selected_line_range();
+            if first != last {
+                self.indent_lines();
+                return;
+            }
+        }
+        if self.use_spaces {
+            let (_, col) = self.line_col();
+            let n = self.spaces_to_tab_stop(col);
+            self.insert_str(&" ".repeat(n));
+        } else {
+            self.insert_str("\t");
+        }
+    }
+
+    /// Indent all selected lines (or the current line) by one tab stop.
+    pub fn indent_lines(&mut self) {
+        let (first, last) = self.selected_line_range();
+        let Some((span_start, _)) = self.line_full_char_range(first) else {
+            return;
+        };
+        let span_end = self
+            .line_full_char_range(last)
+            .map(|(_, e)| e)
+            .unwrap_or(span_start);
+        let indent = if self.use_spaces {
+            " ".repeat(self.tab_width)
+        } else {
+            "\t".to_string()
+        };
+        let indent_chars = indent.chars().count();
+        let span_text = self.text_in_char_range(span_start, span_end);
+        let (body, trailing) = match span_text.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (span_text.as_str(), false),
+        };
+        let new_body = body
+            .split('\n')
+            .map(|l| format!("{indent}{l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut new_span = new_body;
+        if trailing {
+            new_span.push('\n');
+        }
+        let map = |pos: usize| -> usize {
+            let line = self.line_of_char(pos);
+            if line < first {
+                pos
+            } else if line > last {
+                pos + indent_chars * (last - first + 1)
+            } else {
+                pos + indent_chars * (line - first + 1)
+            }
+        };
+        let anchor = map(self.anchor);
+        let head = map(self.head);
+        self.replace_chars(span_start, span_end, &new_span);
+        self.anchor = anchor.min(self.char_len());
+        self.head = head.min(self.char_len());
+        self.preferred_col = None;
+    }
+
+    /// Remove one indent level from all selected lines (Shift+Tab).
+    pub fn unindent_lines(&mut self) {
+        let (first, last) = self.selected_line_range();
+        let Some((span_start, _)) = self.line_full_char_range(first) else {
+            return;
+        };
+        let span_end = self
+            .line_full_char_range(last)
+            .map(|(_, e)| e)
+            .unwrap_or(span_start);
+        let span_text = self.text_in_char_range(span_start, span_end);
+        let (body, trailing) = match span_text.strip_suffix('\n') {
+            Some(body) => (body, true),
+            None => (span_text.as_str(), false),
+        };
+        let mut removed = Vec::with_capacity(last - first + 1);
+        let mut new_lines = Vec::with_capacity(last - first + 1);
+        for line in body.split('\n') {
+            let mut count = 0;
+            if line.starts_with('\t') {
+                count = 1;
+            } else {
+                for c in line.chars().take(self.tab_width) {
+                    if c == ' ' {
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            removed.push(count);
+            new_lines.push(&line[count..]);
+        }
+        let total_removed: usize = removed.iter().sum();
+        if total_removed == 0 {
+            return;
+        }
+        let mut new_span = new_lines.join("\n");
+        if trailing {
+            new_span.push('\n');
+        }
+        let map = |pos: usize| -> usize {
+            let line = self.line_of_char(pos);
+            if line < first {
+                pos
+            } else if line > last {
+                pos - total_removed
+            } else {
+                let idx = line - first;
+                let line_start = self.rope.line_to_char(line);
+                let col = pos - line_start;
+                let before: usize = removed[..idx].iter().sum();
+                let new_col = col.saturating_sub(removed[idx]);
+                line_start - before + new_col
+            }
+        };
+        let anchor = map(self.anchor);
+        let head = map(self.head);
+        self.replace_chars(span_start, span_end, &new_span);
+        self.anchor = anchor.min(self.char_len());
+        self.head = head.min(self.char_len());
+        self.preferred_col = None;
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(edit) = self.undo_stack.pop() else {
             return false;
         };
+        let line = self.rope.char_to_line(edit.start);
         let inserted_chars = edit.inserted.chars().count();
         if inserted_chars > 0 {
             self.rope.remove(edit.start..edit.start + inserted_chars);
@@ -388,6 +759,7 @@ impl EditorState {
         if !edit.removed.is_empty() {
             self.rope.insert(edit.start, &edit.removed);
         }
+        self.splice_endings(line, edit.inserted_endings.len(), &edit.removed_endings);
         let removed_chars = edit.removed.chars().count();
         self.head = edit.start + removed_chars;
         self.anchor = self.head;
@@ -401,6 +773,7 @@ impl EditorState {
         let Some(edit) = self.redo_stack.pop() else {
             return false;
         };
+        let line = self.rope.char_to_line(edit.start);
         let removed_chars = edit.removed.chars().count();
         if removed_chars > 0 {
             self.rope.remove(edit.start..edit.start + removed_chars);
@@ -408,6 +781,7 @@ impl EditorState {
         if !edit.inserted.is_empty() {
             self.rope.insert(edit.start, &edit.inserted);
         }
+        self.splice_endings(line, edit.removed_endings.len(), &edit.inserted_endings);
         self.head = edit.start + edit.inserted.chars().count();
         self.anchor = self.head;
         self.preferred_col = None;
@@ -646,5 +1020,103 @@ mod tests {
         assert_eq!(loaded.eol(), Eol::CrLf);
         assert_eq!(loaded.encoding(), Encoding::Utf8Bom);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_eol_is_preserved_across_edits_and_undo() {
+        let doc = Document::from_bytes(b"a\r\nb\nc\r\n");
+        let mut ed = EditorState::from_document(doc);
+        ed.set_cursor(ed.char_len(), false);
+        ed.insert_str("d");
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\nc\r\nd");
+        ed.set_cursor(1, false); // end of line 0
+        ed.delete_forward(); // remove CRLF after line 0
+        assert_eq!(ed.text(), "ab\nc\nd");
+        assert_eq!(ed.to_document().to_bytes(), b"ab\nc\r\nd");
+        assert!(ed.undo());
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\nc\r\nd");
+        assert!(ed.undo());
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\nc\r\n");
+        // New lines use the dominant EOL.
+        ed.set_cursor(ed.char_len(), false);
+        ed.insert_str("\nnew");
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\nc\r\n\r\nnew");
+        assert!(ed.has_mixed_eol());
+    }
+
+    #[test]
+    fn duplicate_and_delete_line() {
+        let mut ed = editor_with("one\ntwo\nthree");
+        ed.set_cursor(5, false); // "two", col 1
+        ed.duplicate_line();
+        assert_eq!(ed.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(ed.line_col(), (2, 1));
+        ed.delete_line();
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+        // Last line without trailing newline.
+        ed.set_cursor(ed.char_len(), false);
+        ed.duplicate_line();
+        assert_eq!(ed.text(), "one\ntwo\nthree\nthree");
+        ed.set_cursor(ed.char_len(), false);
+        ed.delete_line();
+        assert_eq!(ed.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn move_lines_up_and_down() {
+        let mut ed = editor_with("A\nB\nC");
+        ed.set_cursor(0, false);
+        assert!(ed.move_lines(false));
+        assert_eq!(ed.text(), "B\nA\nC");
+        assert_eq!(ed.head(), 2);
+        assert!(ed.move_lines(true));
+        assert_eq!(ed.text(), "A\nB\nC");
+        assert_eq!(ed.head(), 0);
+        ed.set_cursor(4, false); // C
+        assert!(ed.move_lines(true));
+        assert_eq!(ed.text(), "A\nC\nB");
+        assert!(ed.move_lines(false));
+        assert_eq!(ed.text(), "A\nB\nC");
+        // Single undo restores the previous text.
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "A\nC\nB");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "A\nB\nC");
+    }
+
+    #[test]
+    fn auto_indent_and_tab_stops() {
+        let mut ed = editor_with("    foo");
+        ed.set_cursor(7, false);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "    foo\n    ");
+        let mut ed = EditorState::new();
+        ed.set_use_spaces(true);
+        ed.set_tab_width(4);
+        ed.insert_str("ab");
+        ed.insert_tab();
+        assert_eq!(ed.text(), "ab  ");
+        ed.insert_tab();
+        assert_eq!(ed.text(), "ab      ");
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "ab      \n");
+    }
+
+    #[test]
+    fn indent_and_unindent_selected_lines() {
+        let mut ed = editor_with("a\nb\nc");
+        ed.set_selection(0, 3); // lines 0..=1
+        ed.indent_lines();
+        assert_eq!(ed.text(), "\ta\n\tb\nc");
+        ed.unindent_lines();
+        assert_eq!(ed.text(), "a\nb\nc");
+        ed.set_use_spaces(true);
+        ed.set_tab_width(2);
+        ed.set_selection(0, 0);
+        ed.indent_lines();
+        assert_eq!(ed.text(), "  a\nb\nc");
+        ed.set_selection(0, 0);
+        ed.unindent_lines();
+        assert_eq!(ed.text(), "a\nb\nc");
     }
 }
