@@ -62,6 +62,33 @@ enum Pane {
     Secondary,
 }
 
+/// Payload carried while dragging a tab.
+#[derive(Clone)]
+struct TabDrag {
+    index: usize,
+    title: String,
+}
+
+/// The floating preview shown while dragging a tab.
+struct TabDragPreview {
+    title: String,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(3.0))
+            .rounded_md()
+            .bg(rgb(0xFFFFFF))
+            .border_1()
+            .border_color(rgb(theme::ACCENT))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(self.title.clone())
+    }
+}
+
 /// Top-level menu labels (order matters; index == menu id).
 const MENUS: [&str; 13] = [
     "File", "Edit", "Search", "View", "Encoding", "Language", "Settings", "Tools", "Macro", "Run",
@@ -291,6 +318,30 @@ impl NotepadApp {
             Pane::Secondary if self.split_open => self.secondary = index,
             _ => self.active = index,
         }
+    }
+
+    /// Move the tab at `from` to position `to` (drag reorder).
+    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let len = self.tabs.len();
+        if from == to || from >= len || to >= len {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        let remap = |i: usize| -> usize {
+            if i == from {
+                to
+            } else if from < to && i > from && i <= to {
+                i - 1
+            } else if to < from && i >= to && i < from {
+                i + 1
+            } else {
+                i
+            }
+        };
+        self.active = remap(self.active);
+        self.secondary = remap(self.secondary);
+        cx.notify();
     }
 
     fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -995,6 +1046,22 @@ impl NotepadApp {
                             .h_full()
                             .px(px(10.0))
                             .cursor_pointer()
+                            .on_drag(
+                                TabDrag {
+                                    index: i,
+                                    title: title_text.clone(),
+                                },
+                                |drag, _offset, _window, cx| {
+                                    cx.new(|_| TabDragPreview {
+                                        title: drag.title.clone(),
+                                    })
+                                },
+                            )
+                            .on_drop::<TabDrag>(cx.listener(
+                                move |this, drag: &TabDrag, _window, cx| {
+                                    this.move_tab(drag.index, i, cx);
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.activate_tab(i, window, cx)
                             }))
@@ -1371,6 +1438,14 @@ impl NotepadApp {
                             cx.notify();
                         }),
                     )
+                    .on_drop::<TabDrag>(cx.listener(|this, drag: &TabDrag, window, cx| {
+                        if drag.index < this.tabs.len() {
+                            this.active = drag.index;
+                            this.focused_pane = Pane::Primary;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }
+                    }))
                     .children(primary),
             )
             .child(div().w(px(1.0)).h_full().bg(rgb(theme::CHROME_BORDER)))
@@ -1394,6 +1469,14 @@ impl NotepadApp {
                             cx.notify();
                         }),
                     )
+                    .on_drop::<TabDrag>(cx.listener(|this, drag: &TabDrag, window, cx| {
+                        if drag.index < this.tabs.len() {
+                            this.secondary = drag.index;
+                            this.focused_pane = Pane::Secondary;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }
+                    }))
                     .children(secondary),
             )
             .into_any_element()
