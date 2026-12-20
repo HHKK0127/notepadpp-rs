@@ -6,4 +6,4 @@
 
 pub mod editor;
 
-pub use editor::{EditorState, Motion};
+pub use editor::{EditorState, MacroStep, Motion};

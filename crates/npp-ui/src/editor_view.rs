@@ -15,7 +15,7 @@ use gpui::{
     Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
-use npp_editor::{EditorState, Motion};
+use npp_editor::{EditorState, MacroStep, Motion};
 
 use crate::theme;
 
@@ -90,6 +90,10 @@ pub struct EditorView {
     search_current: Option<usize>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
+    /// Macro recording state.
+    macro_recording: bool,
+    macro_playing: bool,
+    macro_steps: Vec<MacroStep>,
     /// Cached syntax state per line (invalidated on edit / language change).
     lex_cache: LexCache,
 }
@@ -132,7 +136,77 @@ impl EditorView {
             search_matches: Vec::new(),
             search_current: None,
             show_line_numbers: true,
+            macro_recording: false,
+            macro_playing: false,
+            macro_steps: Vec::new(),
             lex_cache: LexCache::default(),
+        }
+    }
+
+    /// Record a macro step when recording is active.
+    fn record(&mut self, step: MacroStep) {
+        if self.macro_recording && !self.macro_playing {
+            self.macro_steps.push(step);
+        }
+    }
+
+    /// Start/stop macro recording. Starting clears any previous recording.
+    pub fn toggle_macro_recording(&mut self, cx: &mut Context<Self>) {
+        if self.macro_recording {
+            self.macro_recording = false;
+        } else {
+            self.macro_steps.clear();
+            self.macro_recording = true;
+        }
+        cx.notify();
+    }
+
+    pub fn is_macro_recording(&self) -> bool {
+        self.macro_recording
+    }
+
+    pub fn macro_len(&self) -> usize {
+        self.macro_steps.len()
+    }
+
+    /// Replay the recorded macro.
+    pub fn play_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.macro_steps.is_empty() {
+            return;
+        }
+        let steps = self.macro_steps.clone();
+        self.macro_playing = true;
+        for step in steps {
+            self.apply_macro_step(step);
+        }
+        self.macro_playing = false;
+        self.after_content_change(window, cx);
+    }
+
+    fn apply_macro_step(&mut self, step: MacroStep) {
+        match step {
+            MacroStep::Insert(text) => self.state.insert_str(&text),
+            MacroStep::Backspace => self.state.backspace(),
+            MacroStep::Delete => self.state.delete_forward(),
+            MacroStep::Enter => self.state.insert_newline_auto_indent(),
+            MacroStep::Tab => self.state.insert_tab(),
+            MacroStep::Unindent => self.state.unindent_lines(),
+            MacroStep::Motion(motion, extend) => self.state.move_cursor(motion, extend, PAGE_LINES),
+            MacroStep::SelectAll => self.state.select_all(),
+            MacroStep::Undo => {
+                self.state.undo();
+            }
+            MacroStep::Redo => {
+                self.state.redo();
+            }
+            MacroStep::DuplicateLine => self.state.duplicate_line(),
+            MacroStep::DeleteLine => self.state.delete_line(),
+            MacroStep::MoveLineUp => {
+                self.state.move_lines(true);
+            }
+            MacroStep::MoveLineDown => {
+                self.state.move_lines(false);
+            }
         }
     }
 
@@ -280,30 +354,35 @@ impl EditorView {
     // ---- action handlers -------------------------------------------------
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Backspace);
         self.state.backspace();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Delete);
         self.state.delete_forward();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Enter);
         self.state.insert_newline_auto_indent();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Tab);
         self.state.insert_tab();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_unindent(&mut self, _: &Unindent, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Unindent);
         self.state.unindent_lines();
         self.marked_range = None;
         self.after_content_change(window, cx);
@@ -315,18 +394,21 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record(MacroStep::DuplicateLine);
         self.state.duplicate_line();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::DeleteLine);
         self.state.delete_line();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::MoveLineUp);
         if self.state.move_lines(true) {
             self.marked_range = None;
             self.after_content_change(window, cx);
@@ -334,6 +416,7 @@ impl EditorView {
     }
 
     fn on_move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::MoveLineDown);
         if self.state.move_lines(false) {
             self.marked_range = None;
             self.after_content_change(window, cx);
@@ -347,6 +430,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record(MacroStep::Motion(motion, extend));
         self.state.move_cursor(motion, extend, PAGE_LINES);
         self.after_edit(window, cx);
     }
@@ -445,17 +529,20 @@ impl EditorView {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::SelectAll);
         self.state.select_all();
         self.after_edit(window, cx);
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Undo);
         self.state.undo();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        self.record(MacroStep::Redo);
         self.state.redo();
         self.marked_range = None;
         self.after_content_change(window, cx);
@@ -675,6 +762,7 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record(MacroStep::Insert(new_text.to_string()));
         if let Some(range) = range_utf16 {
             let start = self.state.utf16_to_char(range.start);
             let end = self.state.utf16_to_char(range.end);

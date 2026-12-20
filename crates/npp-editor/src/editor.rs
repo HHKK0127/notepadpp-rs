@@ -23,6 +23,27 @@ pub enum Motion {
     PageDown,
 }
 
+/// One recorded macro step (Notepad++'s macro recording).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacroStep {
+    /// Text typed/inserted.
+    Insert(String),
+    Backspace,
+    Delete,
+    Enter,
+    Tab,
+    Unindent,
+    /// A caret motion (the `bool` is "extend selection").
+    Motion(Motion, bool),
+    SelectAll,
+    Undo,
+    Redo,
+    DuplicateLine,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+}
+
 #[derive(Debug, Clone)]
 struct Edit {
     /// Character index where the edit starts.
@@ -713,6 +734,52 @@ impl EditorState {
     }
 
     /// Remove one indent level from all selected lines (Shift+Tab).
+    /// Insert `text` at the caret column on every line in the selected line
+    /// range (Notepad++'s Column Editor).
+    ///
+    /// When `start_number` is `Some`, every `\i` in `text` is replaced by a
+    /// number that starts at `start_number` and increases by `increment` per
+    /// line (top to bottom). Returns the number of lines changed.
+    pub fn insert_column(
+        &mut self,
+        text: &str,
+        start_number: Option<i64>,
+        increment: i64,
+    ) -> usize {
+        let (first, last) = self.selected_line_range();
+        let col = self.line_col().1;
+        let (anchor, head) = (self.anchor, self.head);
+        let mut pieces = Vec::new();
+        let mut number = start_number.unwrap_or(0);
+        for _ in first..=last {
+            let mut piece = text.to_string();
+            if start_number.is_some() {
+                piece = piece.replace("\\i", &number.to_string());
+                number += increment;
+            }
+            pieces.push(piece);
+        }
+        let mut changed = 0;
+        for (offset, piece) in pieces.iter().enumerate().rev() {
+            let line = first + offset;
+            let Some((line_start, line_end)) = self.line_char_range(line) else {
+                continue;
+            };
+            let line_len = line_end - line_start;
+            let at = line_start + col.min(line_len);
+            if !piece.is_empty() {
+                self.replace_chars(at, at, piece);
+                changed += 1;
+            }
+        }
+        // Restore the caret to where it was before the insertion.
+        let len = self.char_len();
+        self.anchor = anchor.min(len);
+        self.head = head.min(len);
+        self.preferred_col = None;
+        changed
+    }
+
     pub fn unindent_lines(&mut self) {
         let (first, last) = self.selected_line_range();
         let Some((span_start, _)) = self.line_full_char_range(first) else {
@@ -1318,6 +1385,24 @@ mod tests {
         ed.set_selection(0, 0);
         ed.unindent_lines();
         assert_eq!(ed.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn insert_column_with_numbers() {
+        // Select all three lines with the caret at column 0.
+        let mut ed = editor_with("a\nbb\nccc");
+        let end = ed.char_len();
+        ed.set_selection(end, 0);
+        let n = ed.insert_column("x", None, 0);
+        assert_eq!(n, 3);
+        assert_eq!(ed.text(), "xa\nxbb\nxccc");
+        // Numbered column at column 1.
+        let mut ed = editor_with("a\nbb\nccc");
+        let end = ed.char_len();
+        ed.set_selection(end, 1);
+        let n = ed.insert_column("\\i-", Some(1), 1);
+        assert_eq!(n, 3);
+        assert_eq!(ed.text(), "a1-\nb2-b\nc3-cc");
     }
 
     #[test]

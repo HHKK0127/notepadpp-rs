@@ -36,6 +36,9 @@ actions!(
         OpenSettings,
         ToggleSplit,
         ToggleOutline,
+        OpenColumnEditor,
+        MacroRecord,
+        MacroPlay,
     ]
 );
 
@@ -93,6 +96,9 @@ enum MenuCommand {
     GoToLine,
     ToggleSplit,
     ToggleOutline,
+    ColumnEditor,
+    MacroRecord,
+    MacroPlay,
     Settings,
     Eol(Eol),
     Encoding(Encoding),
@@ -152,6 +158,12 @@ pub struct NotepadApp {
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
     menu_open: Option<usize>,
+    // ---- column editor ---------------------------------------------------
+    column_open: bool,
+    column_text_input: gpui::Entity<TextInput>,
+    column_number: bool,
+    column_start: i64,
+    column_increment: i64,
 }
 
 impl NotepadApp {
@@ -190,6 +202,11 @@ impl NotepadApp {
             outline_open: false,
             outline_cache: None,
             menu_open: None,
+            column_open: false,
+            column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
+            column_number: false,
+            column_start: 1,
+            column_increment: 1,
         };
         if files.is_empty() {
             app.new_tab(cx);
@@ -805,6 +822,10 @@ impl NotepadApp {
         if self.menu_open.is_some() {
             self.menu_open = None;
             cx.notify();
+        } else if self.column_open {
+            self.column_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.settings_picker != SettingsPicker::None {
             self.settings_picker = SettingsPicker::None;
             cx.notify();
@@ -1069,6 +1090,194 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn on_open_column_editor(
+        &mut self,
+        _: &OpenColumnEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.column_open = true;
+        self.menu_open = None;
+        window.focus(&self.column_text_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn on_macro_record(&mut self, _: &MacroRecord, _window: &mut Window, cx: &mut Context<Self>) {
+        self.macro_toggle_recording(cx);
+    }
+
+    fn on_macro_play(&mut self, _: &MacroPlay, window: &mut Window, cx: &mut Context<Self>) {
+        self.macro_play(window, cx);
+    }
+
+    fn macro_toggle_recording(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            let _ = view.update(cx, |v, cx| v.toggle_macro_recording(cx));
+            let (recording, len) = {
+                let v = view.read(cx);
+                (v.is_macro_recording(), v.macro_len())
+            };
+            self.status_message = Some(if recording {
+                "Macro recording started".to_string()
+            } else {
+                format!("Macro recording stopped ({len} steps)")
+            });
+        }
+        cx.notify();
+    }
+
+    fn macro_play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            let len = view.read(cx).macro_len();
+            if len == 0 {
+                self.status_message = Some("No macro recorded".to_string());
+            } else {
+                let _ = view.update(cx, |v, cx| v.play_macro(window, cx));
+                self.status_message = Some(format!("Played macro ({len} steps)"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_column_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.column_text_input.read(cx).value().to_string();
+        let number = self.column_number.then_some(self.column_start);
+        let increment = self.column_increment;
+        let mut changed = 0;
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            changed = view.update(cx, |view, cx| {
+                let n = view.state.insert_column(&text, number, increment);
+                view.reveal_cursor(cx);
+                n
+            });
+        }
+        self.status_message = Some(format!("Column insert on {changed} line(s)"));
+        self.column_open = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn render_column_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let number = self.column_number;
+        let start = self.column_start;
+        let increment = self.column_increment;
+        div()
+            .key_context("ColumnEditor")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(430.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(div().text_base().child("Column Editor"))
+                    .child(settings_row(
+                        "Text to insert",
+                        div()
+                            .w(px(220.0))
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.column_text_input.clone()),
+                    ))
+                    .child(settings_row(
+                        "Insert number (\\i)",
+                        toggle_chip(
+                            if number { "On" } else { "Off" },
+                            "col-number",
+                            number,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.column_number = !this.column_number;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Start",
+                        stepper(
+                            start.to_string(),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.column_start -= 1;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.column_start += 1;
+                                cx.notify();
+                            }),
+                            "col-start-dec",
+                            "col-start-inc",
+                        ),
+                    ))
+                    .child(settings_row(
+                        "Increment",
+                        stepper(
+                            increment.to_string(),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.column_increment -= 1;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.column_increment += 1;
+                                cx.notify();
+                            }),
+                            "col-inc-dec",
+                            "col-inc-inc",
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(6.0))
+                            .child(dialog_button(
+                                "Cancel",
+                                "col-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.column_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Insert",
+                                "col-insert",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.apply_column_editor(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_outline_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entries = self.current_outline(cx);
         let items: Vec<gpui::AnyElement> = entries
@@ -1228,6 +1437,9 @@ impl NotepadApp {
             MenuCommand::GoToLine => self.on_open_goto_line(&OpenGoToLine, window, cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
+            MenuCommand::ColumnEditor => self.on_open_column_editor(&OpenColumnEditor, window, cx),
+            MenuCommand::MacroRecord => self.macro_toggle_recording(cx),
+            MenuCommand::MacroPlay => self.macro_play(window, cx),
             MenuCommand::Settings => self.open_settings(cx),
             MenuCommand::Eol(eol) => self.apply_eol(eol, cx),
             MenuCommand::Encoding(encoding) => self.apply_encoding(encoding, cx),
@@ -1285,6 +1497,7 @@ impl NotepadApp {
                     "",
                 ),
                 (MenuCommand::Eol(Eol::Cr), "EOL: Macintosh (CR)".into(), ""),
+                (MenuCommand::ColumnEditor, "Column Editor…".into(), "Alt+C"),
             ],
             2 => vec![
                 (MenuCommand::Find, "Find…".into(), "Ctrl+F"),
@@ -1343,9 +1556,12 @@ impl NotepadApp {
                 .collect(),
             6 => vec![(MenuCommand::Settings, "Settings…".into(), "Ctrl+,")],
             8 => vec![
-                (MenuCommand::Disabled, "Start Recording (未実装)".into(), ""),
-                (MenuCommand::Disabled, "Stop Recording (未実装)".into(), ""),
-                (MenuCommand::Disabled, "Play (未実装)".into(), ""),
+                (
+                    MenuCommand::MacroRecord,
+                    "Start / Stop Recording".into(),
+                    "Ctrl+Shift+R",
+                ),
+                (MenuCommand::MacroPlay, "Play".into(), "Ctrl+Shift+P"),
             ],
             _ => vec![(MenuCommand::Disabled, "(未実装)".into(), "")],
         };
@@ -2446,6 +2662,7 @@ impl Render for NotepadApp {
             (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
         let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
         let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
+        let column_dialog = self.column_open.then(|| self.render_column_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -2467,6 +2684,9 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
             .on_action(cx.listener(Self::on_toggle_outline))
+            .on_action(cx.listener(Self::on_open_column_editor))
+            .on_action(cx.listener(Self::on_macro_record))
+            .on_action(cx.listener(Self::on_macro_play))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -2499,6 +2719,7 @@ impl Render for NotepadApp {
             .children(goto_dialog)
             .children(settings_dialog)
             .children(settings_picker)
+            .children(column_dialog)
             .children(dialog)
     }
 }
@@ -2740,6 +2961,9 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-\\", ToggleSplit, None),
         KeyBinding::new("ctrl-shift-o", ToggleOutline, None),
+        KeyBinding::new("alt-c", OpenColumnEditor, None),
+        KeyBinding::new("ctrl-shift-r", MacroRecord, None),
+        KeyBinding::new("ctrl-shift-p", MacroPlay, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("shift-f3", FindPrev, None),
         KeyBinding::new("escape", ClosePanel, None),
