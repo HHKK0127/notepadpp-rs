@@ -780,6 +780,31 @@ impl EditorState {
         changed
     }
 
+    /// Move the selected text to `target` (a character index). Returns `false`
+    /// when there is no selection. The moved text stays selected.
+    pub fn move_selection_to(&mut self, target: usize) -> bool {
+        let (start, end) = self.selection();
+        if start == end {
+            return false;
+        }
+        let text = self.text_in_char_range(start, end);
+        let target = target.min(self.char_len());
+        self.replace_chars(start, end, "");
+        // Adjust the target for the removed selection.
+        let mut t = if target >= end {
+            target - (end - start)
+        } else if target > start {
+            start
+        } else {
+            target
+        };
+        t = t.min(self.char_len());
+        self.replace_chars(t, t, &text);
+        let len = text.chars().count();
+        self.set_selection(t, t + len);
+        true
+    }
+
     pub fn unindent_lines(&mut self) {
         let (first, last) = self.selected_line_range();
         let Some((span_start, _)) = self.line_full_char_range(first) else {
@@ -1385,6 +1410,20 @@ mod tests {
         ed.set_selection(0, 0);
         ed.unindent_lines();
         assert_eq!(ed.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn move_selection_to_target() {
+        let mut ed = editor_with("hello world");
+        ed.set_selection(0, 5); // "hello"
+        assert!(ed.move_selection_to(11)); // after "world"
+        assert_eq!(ed.text(), " worldhello");
+        assert_eq!(ed.selection(), (6, 11));
+        // No selection -> no-op.
+        let mut ed2 = editor_with("abc");
+        ed2.set_cursor(1, false);
+        assert!(!ed2.move_selection_to(2));
+        assert_eq!(ed2.text(), "abc");
     }
 
     #[test]

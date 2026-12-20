@@ -80,6 +80,10 @@ pub struct EditorView {
     /// IME marked text range, in character indices.
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
+    /// Where a possible text drag started (mouse down inside the selection).
+    drag_start: Option<Point<Pixels>>,
+    /// Whether the pointer moved far enough to be a real text drag.
+    dragging_text: bool,
     scroll_y: Pixels,
     scroll_x: Pixels,
     viewport_height: Pixels,
@@ -129,6 +133,8 @@ impl EditorView {
             last_char_width: px(8.0),
             marked_range: None,
             is_selecting: false,
+            drag_start: None,
+            dragging_text: false,
             scroll_y: px(0.0),
             scroll_x: px(0.0),
             viewport_height: px(0.0),
@@ -598,11 +604,23 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if let Some(idx) = self.char_index_for_point(event.position, window) {
-            self.state.set_cursor(idx, event.modifiers.shift);
-            self.is_selecting = true;
-            self.after_edit(window, cx);
+        let Some(idx) = self.char_index_for_point(event.position, window) else {
+            return;
+        };
+        let (sel_start, sel_end) = self.state.selection();
+        let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
+        if inside && !event.modifiers.shift {
+            // Pressing inside the selection may start a drag-move.
+            self.drag_start = Some(event.position);
+            self.dragging_text = false;
+            self.is_selecting = false;
+            return;
         }
+        self.drag_start = None;
+        self.dragging_text = false;
+        self.state.set_cursor(idx, event.modifiers.shift);
+        self.is_selecting = true;
+        self.after_edit(window, cx);
     }
 
     fn on_mouse_move(
@@ -611,6 +629,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(start) = self.drag_start {
+            if !self.dragging_text {
+                let dx = (event.position.x - start.x).as_f32().abs();
+                let dy = (event.position.y - start.y).as_f32().abs();
+                if dx + dy > 4.0 {
+                    self.dragging_text = true;
+                }
+            }
+            return;
+        }
         if !self.is_selecting {
             return;
         }
@@ -621,7 +649,25 @@ impl EditorView {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dragging_text {
+            if let Some(idx) = self.char_index_for_point(event.position, window) {
+                self.state.move_selection_to(idx);
+                self.marked_range = None;
+            }
+            self.drag_start = None;
+            self.dragging_text = false;
+            self.after_content_change(window, cx);
+            return;
+        }
+        if self.drag_start.take().is_some() {
+            // A click inside the selection without movement collapses it.
+            if let Some(idx) = self.char_index_for_point(event.position, window) {
+                self.state.set_cursor(idx, false);
+                self.after_edit(window, cx);
+            }
+            return;
+        }
         self.is_selecting = false;
     }
 
