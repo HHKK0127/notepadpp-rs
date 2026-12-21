@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 73d588d448fa527ac0c45368e2f89d5e9f7cd137 -->
+<!-- hash: d8f5c03d70f9eaee49fe1e5e8b6ebef478c6e7a3 -->
 
 ## todo
 
@@ -174,6 +174,8 @@
   > Lexilla 第4段: HTML/XML の埋め込み言語に対応（<script>→JS、<style>→CSS、<?php … ?>→PHP としてコメント/文字列/数値を字句解析。LexState に Copy な Embedded enum を追加し、ブロックコメントは行をまたいで保持）。テスト2件追加（計 127） commit: bf29b3d
 - [x] `#15.05` M14 第5段: テンプレート文字列（JS/TS バッククォート・Shell コマンド置換）
   > Lexilla 第5段: JS/TS のテンプレート文字列（バッククォート、行をまたいで保持）と Shell のバッククォートを String として扱う。テスト1件追加（計 128） commit: 95f0fcd
+- [x] `#15.06` M14 第6段: テキストブロック（Java/Kotlin 等）と C++ raw 文字列
+  > Lexilla 第6段: Java/Kotlin/Scala/Groovy のテキストブロック（"""…"""、行をまたいで保持）と C++ の raw 文字列（R"(…)"）を文字列として扱う。テスト1件追加（計 129） commit: 10e1e01
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
 
