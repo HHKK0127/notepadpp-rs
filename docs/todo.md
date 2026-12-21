@@ -2,12 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 93980bff122e73b080a507f06473ccea7180e2c0 -->
+<!-- hash: 246d6d4b7e52978e9f6e98a1e9e2df9d9faf0dbd -->
 
 ## todo
 
 - [ ] `   #08` M7: 持ち越し機能の実装（word wrap・ドキュメントマップ・レクサー拡充・ローカライズ網羅）
-- [ ] ` #8.02` ドキュメントマップ（ミニマップ）
 - [ ] ` #8.04` ローカライズの全文字列網羅
 
 ## done
@@ -92,6 +91,8 @@
   > パッケージングを整備（[profile.release] で LTO/strip、GitHub Actions CI で fmt/build/test、README に release/cargo-deb/AppImage 手順）。cargo build --release で 24.9MB のバイナリ生成と --version を確認 commit: 3a6e6de
 - [x] ` #8.01` word wrap（折り返し表示。仮想化とスクロール・キャレット・マウス位置の対応）
   > word wrap を実装（可視行=visual row モデルに統一。chars_per_row による折り返し、WrapCache で行→可視行をキャッシュ、スクロール/キャレット自動スクロール/マウス位置/選択/検索ハイライト/行番号に対応。設定ダイアログから切替） commit: 6dc3152
+- [x] ` #8.02` ドキュメントマップ（ミニマップ）
+  > ドキュメントマップを実装（Ctrl+Shift+M / View メニュー。行長を横棒で縮小表示、クリックで該当行へジャンプ、表示範囲インジケータ。version でバケット幅をキャッシュ、50k 行で動作確認） commit: 22ff233
 - [x] ` #8.03` レクサー拡充（対応言語を増やす）
   > レクサー拡充（言語のコメント構文から LexerKind を自動判定。<!-- --> → Markup、// と /* */ → C 系、その他行コメント → Hash、Python/Markdown/コメント無しデータ形式を特別扱い。ブロックコメントを先に判定して Lua 等の --[[ にも対応。langs.model.xml の 41 言語で有効、テスト2件追加） commit: 0516ffd
 
