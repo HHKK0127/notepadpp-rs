@@ -72,6 +72,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - キーワードは `langs.model.xml` の `instre1` / `instre2` → `Keyword`、`type1`〜`type4` → `Type`。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
     - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて Python・Markdown・コメント無しのデータ形式）。`langs.model.xml` の 41 言語で有効（例: C/C++/C#/Java/JS/JSON/Rust/Go/CSS/TS/Swift/PHP/ObjC/SQL/Haskell/Pascal/Python/Ruby/Perl/R/Tex/Erlang/MATLAB/Fortran/Lisp/PowerShell/YAML/TOML/ini/Makefile/HTML/XML など）
     - `TokenKind::style_names()` が `WordsStyle` 名の候補を返し、色を引く
+    - JavaScript / TypeScript は正規表現リテラル `/…/flags` を `Regex` として字句解析（直前が値なら除算）。数値は 16/2/8 進・指数・接尾辞（`f32` / `u64` / `L` 等）に対応。JS/TS ファイルは `stylers.model.xml` の専用レクサー（`javascript` / `typescript`）を使う
   - 描画（`npp-ui`）
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
     - 行頭 lexer 状態を `LexCache` にキャッシュ。`EditorState::version()` と `change_line()` を使い、編集時は変更行以降のみ再レキシング（ファイル全体の再レキシングを回避）

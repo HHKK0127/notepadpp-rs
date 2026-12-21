@@ -40,6 +40,8 @@ pub enum TokenKind {
     CommentLine,
     /// A documentation comment.
     CommentDoc,
+    /// A regular-expression literal (JavaScript / TypeScript).
+    Regex,
     /// A function name (currently unused by the tokenizer).
     Function,
 }
@@ -63,6 +65,7 @@ impl TokenKind {
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
+            TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
             TokenKind::Default => &["DEFAULT"],
         }
@@ -118,6 +121,8 @@ pub struct Lexer {
     comment_line: Option<String>,
     comment_start: Option<String>,
     comment_end: Option<String>,
+    /// Whether `/…/` is a regular-expression literal (JavaScript / TypeScript).
+    js_regex: bool,
 }
 
 impl Lexer {
@@ -144,6 +149,8 @@ impl Lexer {
             comment_line: language.comment_line().map(str::to_string),
             comment_start: language.comment_start().map(str::to_string),
             comment_end: language.comment_end().map(str::to_string),
+            js_regex: language.name().starts_with("javascript")
+                || language.name().starts_with("typescript"),
         })
     }
 
@@ -174,6 +181,7 @@ impl Lexer {
             comment_line: udl.comment_line.clone(),
             comment_start: udl.comment_start.clone(),
             comment_end: udl.comment_end.clone(),
+            js_regex: false,
         }
     }
 
@@ -192,6 +200,9 @@ impl Lexer {
         let n = chars.len();
         let mut tokens = Vec::new();
         let mut i = 0;
+        // Whether the previous significant token ends a value (so `/` is
+        // division, not a regex literal).
+        let mut prev_value = false;
 
         while i < n {
             // Continue a block comment from a previous line.
@@ -219,6 +230,7 @@ impl Lexer {
                 let (end, closed) = self.scan_string(&chars, i, quote, state.in_triple);
                 tokens.push(Token::new(i, end, TokenKind::String));
                 i = end;
+                prev_value = true;
                 if closed {
                     state.in_string = None;
                     state.in_triple = false;
@@ -276,6 +288,7 @@ impl Lexer {
                     let (end, closed) = self.scan_triple(&chars, e, c);
                     tokens.push(Token::new(i, end, TokenKind::String));
                     i = end;
+                    prev_value = true;
                     if !closed {
                         state.in_string = Some(c);
                         state.in_triple = true;
@@ -290,22 +303,19 @@ impl Lexer {
                 };
                 tokens.push(Token::new(i, end, kind));
                 i = end;
+                prev_value = true;
                 if !closed {
                     state.in_string = Some(c);
                 }
                 continue;
             }
 
-            // Numbers.
+            // Numbers (decimal / hex / binary / octal, exponents, suffixes).
             if c.is_ascii_digit() {
-                let mut j = i + 1;
-                while j < n
-                    && (chars[j].is_ascii_alphanumeric() || chars[j] == '.' || chars[j] == '_')
-                {
-                    j += 1;
-                }
+                let j = scan_number(&chars, i);
                 tokens.push(Token::new(i, j, TokenKind::Number));
                 i = j;
+                prev_value = true;
                 continue;
             }
 
@@ -325,6 +335,11 @@ impl Lexer {
                 } else {
                     TokenKind::Default
                 };
+                prev_value = match kind {
+                    TokenKind::Keyword => is_value_keyword(&word),
+                    TokenKind::Preprocessor => false,
+                    _ => true,
+                };
                 if kind != TokenKind::Default {
                     tokens.push(Token::new(i, j, kind));
                 }
@@ -343,13 +358,27 @@ impl Lexer {
                 continue;
             }
 
+            // Regular-expression literal (`/…/flags`) for JavaScript / TypeScript.
+            if self.js_regex
+                && c == '/'
+                && !prev_value
+                && let Some(end) = scan_regex(&chars, i)
+            {
+                tokens.push(Token::new(i, end, TokenKind::Regex));
+                i = end;
+                prev_value = true;
+                continue;
+            }
+
             // Operators / delimiters.
             if is_operator(c) {
                 let mut j = i + 1;
                 while j < n && is_operator(chars[j]) {
                     j += 1;
                 }
+                let last = chars[j - 1];
                 tokens.push(Token::new(i, j, TokenKind::Operator));
+                prev_value = last == ')' || last == ']';
                 i = j;
                 continue;
             }
@@ -543,6 +572,93 @@ fn lexer_kind(language: Language) -> Option<LexerKind> {
     }
 }
 
+/// Scan a numeric literal starting at `i` (decimal / hex / binary / octal,
+/// exponent, and common numeric suffixes like `f32` / `u64` / `L`).
+fn scan_number(chars: &[char], i: usize) -> usize {
+    let n = chars.len();
+    let mut j = i;
+    let radix = |c: char| matches!(c, 'x' | 'X' | 'b' | 'B' | 'o' | 'O');
+    if chars[j] == '0' && j + 1 < n && radix(chars[j + 1]) {
+        j += 2;
+        while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        return j;
+    }
+    while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+        j += 1;
+    }
+    if j < n && chars[j] == '.' && !(j + 1 < n && chars[j + 1] == '.') {
+        j += 1;
+        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            j += 1;
+        }
+    }
+    if j < n && (chars[j] == 'e' || chars[j] == 'E') {
+        let mut k = j + 1;
+        if k < n && (chars[k] == '+' || chars[k] == '-') {
+            k += 1;
+        }
+        if k < n && chars[k].is_ascii_digit() {
+            j = k;
+            while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+                j += 1;
+            }
+        }
+    }
+    while j < n
+        && matches!(
+            chars[j],
+            'f' | 'F' | 'l' | 'L' | 'u' | 'U' | 'd' | 'D' | 'i' | 'I' | 'z' | 'Z' | '0'..='9'
+        )
+    {
+        j += 1;
+    }
+    j
+}
+
+/// Scan a `/…/flags` regular-expression literal. Returns the end index, or
+/// `None` when the line ends before the closing `/`.
+fn scan_regex(chars: &[char], i: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = i + 1;
+    let mut in_class = false;
+    let mut escaped = false;
+    while j < n {
+        let c = chars[j];
+        if escaped {
+            escaped = false;
+            j += 1;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                j += 1;
+                while j < n && chars[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                return Some(j);
+            }
+            '\n' | '\r' => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Keywords that are themselves values (`true`, `null`, …); other keywords are
+/// followed by an expression, so a `/` after them is not division.
+fn is_value_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "true" | "false" | "null" | "undefined" | "this" | "super" | "NaN" | "Infinity"
+    )
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -618,6 +734,43 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn javascript_regex_literals() {
+        let lexer = lexer("javascript");
+        // A regex literal after `=` (a character class may contain `/`).
+        let kinds = tokens_of(&lexer, "const re = /ab[/]c/gi;");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "/ab[/]c/gi".to_string())),
+            "{kinds:?}"
+        );
+        // Division after a value is not a regex.
+        let kinds = tokens_of(&lexer, "let x = a / b / c;");
+        assert!(
+            !kinds.iter().any(|(k, _)| *k == TokenKind::Regex),
+            "{kinds:?}"
+        );
+        // A regex after `return` (keyword, not a value).
+        let kinds = tokens_of(&lexer, "return /x/.test(s);");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "/x/".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn number_literals() {
+        let lexer = lexer("cpp");
+        let kinds = tokens_of(&lexer, "x = 0xFF + 0b1010 + 1.5e-3f + 42u64 + 1_000;");
+        let nums: Vec<String> = kinds
+            .iter()
+            .filter(|(k, _)| *k == TokenKind::Number)
+            .map(|(_, s)| s.clone())
+            .collect();
+        for want in ["0xFF", "0b1010", "1.5e-3f", "42u64", "1_000"] {
+            assert!(nums.contains(&want.to_string()), "{want} not in {nums:?}");
+        }
     }
 
     #[test]
@@ -707,6 +860,7 @@ mod tests {
             comment_line: None,
             comment_start: None,
             comment_end: None,
+            js_regex: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);

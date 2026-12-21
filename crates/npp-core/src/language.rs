@@ -143,7 +143,16 @@ impl LanguageTable {
             {
                 def.short_name = (*short).to_string();
                 def.long_name = (*long).to_string();
-                def.lexer = (*lexer).to_string();
+                // `LANG_NAMES` carries upstream's `_lexerID`, which uses `cpp`
+                // as a placeholder for the JavaScript / TypeScript languages
+                // (they are also used for embedded code). Point the file
+                // languages at their dedicated `stylers.model.xml` lexers so
+                // their colours (and the `REGEX` style) apply.
+                def.lexer = match def.name.as_str() {
+                    "javascript.js" => "javascript".to_string(),
+                    "typescript" => "typescript".to_string(),
+                    _ => (*lexer).to_string(),
+                };
             } else {
                 def.short_name = def.name.clone();
                 def.long_name = def.name.clone();
@@ -357,6 +366,14 @@ mod tests {
         assert_eq!(lang.short_name(), "Rust");
         assert_eq!(lang.long_name(), "Rust file");
         assert_eq!(lang.lexer(), "rust");
+    }
+
+    #[test]
+    fn javascript_file_uses_dedicated_lexer() {
+        // Upstream's `_lexerID` uses `cpp` as a placeholder for JavaScript /
+        // TypeScript; we point the file languages at their own lexers.
+        assert_eq!(Language::from_name("javascript.js").lexer(), "javascript");
+        assert_eq!(Language::from_name("typescript").lexer(), "typescript");
     }
 
     #[test]
