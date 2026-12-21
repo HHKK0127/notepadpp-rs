@@ -93,6 +93,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 行の長さを横棒で縮小表示し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
+  - 印刷（File メニュー / Ctrl+P）: 文書を A4 の PDF（Courier 10pt・自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）
+  - 印刷プレビュー（File メニュー）: 折り返し後の 1 ページ目をモーダルで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
@@ -183,6 +185,7 @@ Ctrl+Alt+F      現在のブロックを折りたたみ / 展開
 Alt+0           すべて折りたたみ
 Alt+Shift+0     すべて展開
 Ctrl+Alt+↓ / ↑  下 / 上にキャレットを追加（マルチカーソル）
+Ctrl+P          印刷（A4 PDF を生成して開く）
 Ctrl+= / Ctrl+- / Ctrl+0   ズームイン / アウト / リセット（Ctrl+ホイールでも可）
 Ctrl+F2         ブックマークの切替（ガター左の印クリックでも可）
 F2 / Shift+F2   次のブックマーク / 前のブックマーク

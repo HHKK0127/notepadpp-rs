@@ -19,6 +19,7 @@ pub mod lexer;
 pub mod localization;
 pub mod oem;
 pub mod outline;
+pub mod pdf;
 pub mod session;
 pub mod style;
 pub mod udl;

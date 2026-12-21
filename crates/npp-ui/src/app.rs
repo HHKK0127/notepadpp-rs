@@ -22,6 +22,7 @@ actions!(
         OpenFile,
         SaveFile,
         SaveFileAs,
+        Print,
         CloseTab,
         QuitApp,
         NextTab,
@@ -183,6 +184,8 @@ enum MenuCommand {
     ZoomReset,
     ToggleTabPin,
     CycleTabColor,
+    Print,
+    PrintPreview,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -290,6 +293,9 @@ pub struct NotepadApp {
     /// Selected row in the key-binding editor.
     keys_selected: Option<usize>,
     keys_input: gpui::Entity<TextInput>,
+    // ---- print -----------------------------------------------------------
+    print_preview_open: bool,
+    print_preview_text: String,
 }
 
 impl NotepadApp {
@@ -355,6 +361,8 @@ impl NotepadApp {
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
+            print_preview_open: false,
+            print_preview_text: String::new(),
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -829,6 +837,66 @@ impl NotepadApp {
         self.save_tab(active, force_dialog, cx);
     }
 
+    /// Print the active document by rendering it to a PDF and opening it.
+    fn print_active(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let (text, name) = {
+            let v = view.read(cx);
+            (
+                v.state.text(),
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| "untitled.txt".to_string()),
+            )
+        };
+        let pdf = npp_core::pdf::text_to_pdf(&text, &name);
+        let dir = std::env::temp_dir().join("notepadpp-rs-print");
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            self.status_message = Some(format!("Print failed: {err}"));
+            cx.notify();
+            return;
+        }
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        let path = dir.join(format!("{stem}.pdf"));
+        match std::fs::write(&path, &pdf) {
+            Ok(()) => {
+                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                self.status_message = Some(format!("Printed to {}", path.display()));
+            }
+            Err(err) => self.status_message = Some(format!("Print failed: {err}")),
+        }
+        cx.notify();
+    }
+
+    /// Show the first page of the print layout as a preview.
+    fn preview_print(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let text = view.read(cx).state.text();
+        let lines = npp_core::pdf::wrap_lines(&text);
+        let per_page = npp_core::pdf::lines_per_page();
+        let total = lines.len();
+        let shown: Vec<String> = lines.into_iter().take(per_page).collect();
+        self.print_preview_text = format!(
+            "{}\n\n-- page 1 ({} lines total) --",
+            shown.join("\n"),
+            total
+        );
+        self.print_preview_open = true;
+        cx.notify();
+    }
+
     /// Pin/unpin the active tab.
     fn toggle_tab_pin(&mut self, cx: &mut Context<Self>) {
         let index = self.active_index();
@@ -921,6 +989,10 @@ impl NotepadApp {
 
     fn on_save_file_as(&mut self, _: &SaveFileAs, _window: &mut Window, cx: &mut Context<Self>) {
         self.save_active(true, cx);
+    }
+
+    fn on_print(&mut self, _: &Print, _window: &mut Window, cx: &mut Context<Self>) {
+        self.print_active(cx);
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -1466,6 +1538,10 @@ impl NotepadApp {
             cx.notify();
         } else if self.keys_open {
             self.keys_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.print_preview_open {
+            self.print_preview_open = false;
             self.focus_active(window, cx);
             cx.notify();
         } else if self.compare_open {
@@ -2554,6 +2630,8 @@ impl NotepadApp {
             MenuCommand::ZoomReset => window.dispatch_action(Box::new(editor_view::ZoomReset), cx),
             MenuCommand::ToggleTabPin => self.toggle_tab_pin(cx),
             MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
+            MenuCommand::Print => self.print_active(cx),
+            MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2600,6 +2678,16 @@ impl NotepadApp {
                         MenuCommand::SaveAs,
                         self.loc.get("menu.save_as").to_string(),
                         "Ctrl+Shift+S",
+                    ),
+                    (
+                        MenuCommand::Print,
+                        self.loc.get("menu.print").to_string(),
+                        "Ctrl+P",
+                    ),
+                    (
+                        MenuCommand::PrintPreview,
+                        self.loc.get("menu.print_preview").to_string(),
+                        "",
                     ),
                     (
                         MenuCommand::CloseTab,
@@ -4454,6 +4542,58 @@ impl NotepadApp {
             )
     }
 
+    fn render_print_preview(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let lines: Vec<gpui::AnyElement> = self
+            .print_preview_text
+            .lines()
+            .map(|line| div().child(line.to_string()).into_any_element())
+            .collect();
+        div()
+            .key_context("PrintPreview")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(640.0))
+                    .max_h(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_color(rgb(theme::TEXT))
+                    .text_size(px(11.0))
+                    .child(self.loc.get("dialog.print_preview").to_string())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(lines),
+                    )
+                    .child(div().flex().justify_end().child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "print-preview-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.print_preview_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -4571,6 +4711,9 @@ impl Render for NotepadApp {
             .then(|| self.render_macro_manage_dialog(cx));
         let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
         let keys_dialog = self.keys_open.then(|| self.render_keys_dialog(cx));
+        let print_preview = self
+            .print_preview_open
+            .then(|| self.render_print_preview(cx));
 
         div()
             .key_context("NotepadApp")
@@ -4579,6 +4722,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_open_file))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_file_as))
+            .on_action(cx.listener(Self::on_print))
             .on_action(cx.listener(Self::on_close_tab))
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_prev_tab))
@@ -4637,6 +4781,7 @@ impl Render for NotepadApp {
             .children(macro_manage_dialog)
             .children(ui_lang_dialog)
             .children(keys_dialog)
+            .children(print_preview)
             .children(dialog)
     }
 }
@@ -4908,6 +5053,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new(kb("open", "ctrl-o"), OpenFile, None),
         KeyBinding::new(kb("save", "ctrl-s"), SaveFile, None),
         KeyBinding::new(kb("save_as", "ctrl-shift-s"), SaveFileAs, None),
+        KeyBinding::new(kb("print", "ctrl-p"), Print, None),
         KeyBinding::new(kb("close_tab", "ctrl-w"), CloseTab, None),
         KeyBinding::new(kb("quit", "ctrl-q"), QuitApp, None),
         KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
