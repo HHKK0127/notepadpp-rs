@@ -23,4 +23,6 @@ pub const SEARCH_CURRENT: u32 = 0xFFB347CC;
 pub const MARK: u32 = 0xFFF176AA;
 /// Smart highlight (occurrences of the selected word).
 pub const SMART_HIGHLIGHT: u32 = 0x8AB4F855;
+/// Change-history mark (lines edited since the last save).
+pub const CHANGE_MARK: u32 = 0xF0A030;
 pub const PANEL_BG: u32 = 0xF3F3F3;

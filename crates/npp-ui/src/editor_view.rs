@@ -2298,6 +2298,8 @@ struct PrepaintState {
     extra_carets: Vec<PaintQuad>,
     /// Bookmark marker quads (painted in the gutter).
     bookmarks: Vec<PaintQuad>,
+    /// Change-history marker quads (painted in the gutter).
+    changed: Vec<PaintQuad>,
     /// Persistent search-mark quads.
     marks: Vec<PaintQuad>,
     /// Smart-highlight quads.
@@ -2430,6 +2432,7 @@ impl Element for EditorElement {
         let mut active_line = None;
         let mut extra_carets = Vec::new();
         let mut bookmarks = Vec::new();
+        let mut changed = Vec::new();
         let mut marks = Vec::new();
         let mut smart_highlights = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
@@ -2524,6 +2527,16 @@ impl Element for EditorElement {
             }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
+
+            if start == 0 && view.state.is_changed(line) {
+                changed.push(fill(
+                    Bounds::new(
+                        point(bounds.left() + gutter - px(3.0), row_top),
+                        size(px(3.0), line_height),
+                    ),
+                    rgb(theme::CHANGE_MARK),
+                ));
+            }
 
             if start == 0 && view.state.is_bookmarked(line) {
                 bookmarks.push(fill(
@@ -2767,6 +2780,7 @@ impl Element for EditorElement {
             active_line,
             extra_carets,
             bookmarks,
+            changed,
             marks,
             smart_highlights,
             char_width,
@@ -2864,6 +2878,9 @@ impl Element for EditorElement {
                 );
             }
             for quad in prepaint.bookmarks.drain(..) {
+                window.paint_quad(quad);
+            }
+            for quad in prepaint.changed.drain(..) {
                 window.paint_quad(quad);
             }
         }

@@ -88,6 +88,8 @@ pub struct EditorState {
     extra_carets: Vec<usize>,
     /// Bookmarked line numbers.
     bookmarks: BTreeSet<usize>,
+    /// Lines changed since the last save (change-history marks).
+    changed_lines: BTreeSet<usize>,
 }
 
 impl EditorState {
@@ -114,6 +116,7 @@ impl EditorState {
             rectangular: false,
             extra_carets: Vec::new(),
             bookmarks: BTreeSet::new(),
+            changed_lines: BTreeSet::new(),
         }
     }
 
@@ -158,6 +161,7 @@ impl EditorState {
         self.path = Some(path.to_path_buf());
         self.language = detect_language(Some(path));
         self.dirty = false;
+        self.changed_lines.clear();
         Ok(())
     }
 
@@ -571,6 +575,14 @@ impl EditorState {
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
+        // Change-history marks: the lines touched by this edit.
+        let end_line = self
+            .rope
+            .char_to_line((start + inserted_chars).min(self.rope.len_chars()));
+        let last = end_line.max(line);
+        for l in line..=last {
+            self.changed_lines.insert(l);
+        }
         start + inserted_chars
     }
 
@@ -1151,6 +1163,21 @@ impl EditorState {
     /// Bookmarked line numbers, ascending.
     pub fn bookmark_lines(&self) -> Vec<usize> {
         self.bookmarks.iter().copied().collect()
+    }
+
+    /// Lines changed since the last save, ascending.
+    pub fn changed_lines(&self) -> Vec<usize> {
+        self.changed_lines.iter().copied().collect()
+    }
+
+    /// Whether `line` changed since the last save.
+    pub fn is_changed(&self, line: usize) -> bool {
+        self.changed_lines.contains(&line)
+    }
+
+    /// Clear the change-history marks (called after a successful save).
+    pub fn clear_changed_lines(&mut self) {
+        self.changed_lines.clear();
     }
 
     /// Whether `line` is bookmarked.
@@ -1964,6 +1991,17 @@ mod tests {
         ed.set_cursor(4, false);
         ed.backspace();
         assert_eq!(ed.text(), "   x");
+    }
+
+    #[test]
+    fn change_marks_track_edits() {
+        let mut ed = editor_with("a\nb\nc");
+        ed.replace_chars(0, 0, "x");
+        assert!(ed.is_changed(0));
+        assert!(!ed.is_changed(2));
+        assert_eq!(ed.changed_lines(), vec![0]);
+        ed.clear_changed_lines();
+        assert!(ed.changed_lines().is_empty());
     }
 
     #[test]
