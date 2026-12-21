@@ -119,6 +119,10 @@ pub struct EditorView {
     mark_matches: Vec<(usize, usize)>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
+    /// Whether the caret's line is highlighted.
+    highlight_active_line: bool,
+    /// Whether the autocomplete popup is enabled.
+    auto_completion: bool,
     /// Whether long lines wrap to the viewport width.
     word_wrap: bool,
     /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
@@ -229,6 +233,8 @@ impl EditorView {
             search_current: None,
             mark_matches: Vec::new(),
             show_line_numbers: true,
+            highlight_active_line: true,
+            auto_completion: true,
             word_wrap: false,
             wrap_cache: None,
             macro_recording: false,
@@ -318,6 +324,10 @@ impl EditorView {
 
     /// Recompute the autocomplete popup from the word before the caret.
     fn refresh_completion(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_completion {
+            self.completion = None;
+            return;
+        }
         self.ensure_words();
         let (sel_start, sel_end) = self.state.selection();
         if sel_start != sel_end {
@@ -588,6 +598,21 @@ impl EditorView {
     /// Show or hide the line-number gutter.
     pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_line_numbers = show;
+        cx.notify();
+    }
+
+    /// Enable/disable the caret-line highlight.
+    pub fn set_highlight_active_line(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.highlight_active_line = on;
+        cx.notify();
+    }
+
+    /// Enable/disable the keyword autocomplete popup.
+    pub fn set_auto_completion(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.auto_completion = on;
+        if !on {
+            self.completion = None;
+        }
         cx.notify();
     }
 
@@ -2186,7 +2211,7 @@ impl Element for EditorElement {
                 ));
             }
 
-            if line == cursor_line {
+            if view.highlight_active_line && line == cursor_line {
                 active_line = Some(fill(
                     Bounds::new(
                         point(text_left, row_top),

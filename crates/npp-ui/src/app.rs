@@ -236,6 +236,7 @@ pub struct NotepadApp {
     settings_open: bool,
     settings_draft: Config,
     settings_font_input: gpui::Entity<TextInput>,
+    settings_dir_input: gpui::Entity<TextInput>,
     settings_picker: SettingsPicker,
     /// Whether the function-list side panel is shown.
     outline_open: bool,
@@ -315,6 +316,7 @@ impl NotepadApp {
             settings_open: false,
             settings_draft: Config::default(),
             settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
+            settings_dir_input: cx.new(|cx| TextInput::new("Default directory", cx)),
             settings_picker: SettingsPicker::None,
             outline_open: false,
             document_map_open: false,
@@ -489,6 +491,14 @@ impl NotepadApp {
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
         let _ = view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
+        let highlight_active_line = self.config.highlight_active_line;
+        let auto_completion = self.config.auto_completion;
+        let backspace_unindent = self.config.backspace_unindent;
+        let _ = view.update(cx, |v, cx| {
+            v.set_highlight_active_line(highlight_active_line, cx);
+            v.set_auto_completion(auto_completion, cx);
+            v.state.set_backspace_unindent(backspace_unindent);
+        });
         let udl = self.udl_for_view(&view, cx);
         let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
         self.tabs.push(Tab { view, untitled_id });
@@ -763,9 +773,11 @@ impl NotepadApp {
             )
         };
         let target = if force_dialog || existing_path.is_none() {
-            rfd::FileDialog::new()
-                .set_file_name(&default_name)
-                .save_file()
+            let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
+            if !self.config.default_dir.is_empty() {
+                dialog = dialog.set_directory(&self.config.default_dir);
+            }
+            dialog.save_file()
         } else {
             existing_path
         };
@@ -836,7 +848,11 @@ impl NotepadApp {
     }
 
     fn on_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
+        let mut dialog = rfd::FileDialog::new();
+        if !self.config.default_dir.is_empty() {
+            dialog = dialog.set_directory(&self.config.default_dir);
+        }
+        if let Some(path) = dialog.pick_file() {
             self.open_path(path, cx);
             self.focus_active(window, cx);
         }
@@ -2956,6 +2972,10 @@ impl NotepadApp {
         let _ = self
             .settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
+        let dir = self.settings_draft.default_dir.clone();
+        let _ = self
+            .settings_dir_input
+            .update(cx, |input, cx| input.set_value(dir, cx));
         self.settings_picker = SettingsPicker::None;
         self.settings_open = true;
         self.status_menu = None;
@@ -2975,11 +2995,15 @@ impl NotepadApp {
         let _ = self
             .settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
+        let _ = self
+            .settings_dir_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
         cx.notify();
     }
 
     fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_draft.font_name = self.settings_font_input.read(cx).value().to_string();
+        self.settings_draft.default_dir = self.settings_dir_input.read(cx).value().to_string();
         self.config = self.settings_draft.clone();
         let saved = self.config.save();
         self.apply_config_to_all_tabs(cx);
@@ -3001,14 +3025,20 @@ impl NotepadApp {
         let word_wrap = self.config.word_wrap;
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
+        let highlight_active_line = self.config.highlight_active_line;
+        let auto_completion = self.config.auto_completion;
+        let backspace_unindent = self.config.backspace_unindent;
         for tab in &self.tabs {
             let _ = tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);
                 view.state.set_auto_indent(auto_indent);
+                view.state.set_backspace_unindent(backspace_unindent);
                 view.set_show_line_numbers(show_line_numbers, cx);
                 view.set_word_wrap(word_wrap, cx);
                 view.set_font(&font_name, font_size, cx);
+                view.set_highlight_active_line(highlight_active_line, cx);
+                view.set_auto_completion(auto_completion, cx);
             });
         }
     }
@@ -3073,7 +3103,10 @@ impl NotepadApp {
         let tab_width = self.settings_draft.tab_width;
         let use_spaces = self.settings_draft.use_spaces;
         let auto_indent = self.settings_draft.auto_indent;
+        let backspace_unindent = self.settings_draft.backspace_unindent;
         let show_line_numbers = self.settings_draft.show_line_numbers;
+        let highlight_active_line = self.settings_draft.highlight_active_line;
+        let auto_completion = self.settings_draft.auto_completion;
         let word_wrap = self.settings_draft.word_wrap;
         let font_size = self.settings_draft.font_size;
         let default_eol = self.settings_draft.default_eol;
@@ -3178,6 +3211,19 @@ impl NotepadApp {
                             }),
                         ),
                     ))
+                    .child(settings_row(
+                        self.loc.get("settings.backspace_unindent"),
+                        toggle_chip(
+                            if backspace_unindent { "On" } else { "Off" },
+                            "set-bs-unindent",
+                            backspace_unindent,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.backspace_unindent =
+                                    !this.settings_draft.backspace_unindent;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
                     .child(settings_section(self.loc.get("section.display")))
                     .child(settings_row(
                         self.loc.get("settings.show_line_numbers"),
@@ -3200,6 +3246,32 @@ impl NotepadApp {
                             word_wrap,
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.settings_draft.word_wrap = !this.settings_draft.word_wrap;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("settings.highlight_active_line"),
+                        toggle_chip(
+                            if highlight_active_line { "On" } else { "Off" },
+                            "set-active-line",
+                            highlight_active_line,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.highlight_active_line =
+                                    !this.settings_draft.highlight_active_line;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("settings.auto_completion"),
+                        toggle_chip(
+                            if auto_completion { "On" } else { "Off" },
+                            "set-autocomplete",
+                            auto_completion,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.auto_completion =
+                                    !this.settings_draft.auto_completion;
                                 cx.notify();
                             }),
                         ),
@@ -3340,6 +3412,17 @@ impl NotepadApp {
                             "set-recent-dec",
                             "set-recent-inc",
                         ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("settings.default_dir"),
+                        div()
+                            .w(px(240.0))
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.settings_dir_input.clone()),
                     ))
                     .child(
                         div()

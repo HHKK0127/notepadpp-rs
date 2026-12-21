@@ -51,6 +51,15 @@ pub struct Config {
     pub word_wrap: bool,
     /// `<GUIConfig name="ScintillaPrimaryView" lineNumberMargin>`.
     pub show_line_numbers: bool,
+    /// Highlight the caret's line.
+    #[serde(default = "default_true")]
+    pub highlight_active_line: bool,
+    /// Show the keyword autocomplete popup while typing.
+    #[serde(default = "default_true")]
+    pub auto_completion: bool,
+    /// Initial directory for open/save dialogs (empty = last used).
+    #[serde(default)]
+    pub default_dir: String,
     /// Editor font (native JSON only; maps to `stylers.xml` in Notepad++).
     pub font_name: String,
     pub font_size: f32,
@@ -86,6 +95,9 @@ impl Default for Config {
             default_language: "normal".to_string(),
             word_wrap: false,
             show_line_numbers: true,
+            highlight_active_line: true,
+            auto_completion: true,
+            default_dir: String::new(),
             font_name: "monospace".to_string(),
             font_size: 14.0,
             detect_encoding: true,
@@ -317,6 +329,11 @@ fn xml_showhide(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<boo
         "hide" => Some(false),
         _ => None,
     }
+}
+
+/// Serde default for boolean settings that are on by default.
+fn default_true() -> bool {
+    true
 }
 
 fn parse_bool(value: &str, default: bool) -> bool {

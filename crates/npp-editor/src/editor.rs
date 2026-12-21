@@ -76,6 +76,8 @@ pub struct EditorState {
     tab_width: usize,
     use_spaces: bool,
     auto_indent: bool,
+    /// Backspace removes leading whitespace up to the previous tab stop.
+    backspace_unindent: bool,
     /// Bumped on every text change (used to invalidate the syntax cache).
     version: u64,
     /// Lowest line affected by the most recent change.
@@ -106,6 +108,7 @@ impl EditorState {
             tab_width: 4,
             use_spaces: false,
             auto_indent: true,
+            backspace_unindent: true,
             version: 0,
             change_line: 0,
             rectangular: false,
@@ -225,6 +228,11 @@ impl EditorState {
 
     pub fn set_auto_indent(&mut self, auto_indent: bool) {
         self.auto_indent = auto_indent;
+    }
+
+    /// Whether Backspace unindents to the previous tab stop in leading space.
+    pub fn set_backspace_unindent(&mut self, backspace_unindent: bool) {
+        self.backspace_unindent = backspace_unindent;
     }
 
     pub fn language(&self) -> Language {
@@ -577,7 +585,19 @@ impl EditorState {
             self.head = new_head;
             self.preferred_col = None;
         } else if self.head > 0 {
-            let new_head = self.replace_range_internal(self.head - 1, self.head, "");
+            let mut start = self.head - 1;
+            if self.backspace_unindent {
+                let (line, col) = self.line_col();
+                let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
+                let prefix = self.text_in_char_range(line_start, self.head);
+                if !prefix.is_empty() && prefix.chars().all(|c| c == ' ' || c == '\t') {
+                    let stop = self.spaces_to_tab_stop(col);
+                    if stop > 0 && stop <= prefix.chars().count() {
+                        start = self.head - stop;
+                    }
+                }
+            }
+            let new_head = self.replace_range_internal(start, self.head, "");
             self.anchor = new_head;
             self.head = new_head;
             self.preferred_col = None;
@@ -1922,6 +1942,28 @@ mod tests {
         // Moving the cursor clears the extra carets.
         ed.move_cursor(Motion::Left, false, 10);
         assert!(!ed.has_extra_carets());
+    }
+
+    #[test]
+    fn backspace_unindent_to_tab_stop() {
+        let mut ed = editor_with("        x");
+        ed.set_tab_width(4);
+        ed.set_backspace_unindent(true);
+        ed.set_cursor(8, false);
+        ed.backspace();
+        assert_eq!(ed.text(), "    x");
+        ed.backspace();
+        assert_eq!(ed.text(), "x");
+    }
+
+    #[test]
+    fn backspace_unindent_disabled_deletes_one_char() {
+        let mut ed = editor_with("    x");
+        ed.set_tab_width(4);
+        ed.set_backspace_unindent(false);
+        ed.set_cursor(4, false);
+        ed.backspace();
+        assert_eq!(ed.text(), "   x");
     }
 
     #[test]
