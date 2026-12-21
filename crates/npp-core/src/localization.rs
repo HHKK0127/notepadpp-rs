@@ -103,6 +103,8 @@ impl Localization {
             ("menu.about", "About notepadpp-rs"),
             ("menu.word_wrap", "Word Wrap"),
             ("menu.line_numbers", "Line Numbers"),
+            ("menu.full_screen", "Full Screen"),
+            ("menu.distraction_free", "Distraction Free Mode"),
             ("menu.porting_plan", "Porting Plan (docs/porting-plan.md)"),
             ("menu.compare", "Compare Documents…"),
             ("menu.macro_record", "Start / Stop Recording"),

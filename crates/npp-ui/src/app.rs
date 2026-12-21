@@ -34,6 +34,7 @@ actions!(
         FindPrev,
         ConfirmGoToLine,
         ConfirmSaveMacro,
+        ToggleFullScreen,
         ClosePanel,
         OpenSettings,
         ToggleSplit,
@@ -196,6 +197,10 @@ enum MenuCommand {
     ToggleWordWrap,
     /// Toggle the line-number gutter for the active document.
     ToggleLineNumbers,
+    /// Toggle OS full screen.
+    FullScreen,
+    /// Toggle distraction-free mode.
+    DistractionFree,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -310,6 +315,8 @@ pub struct NotepadApp {
     ui_lang_open: bool,
     /// Open find/replace history dropdown.
     history_menu: Option<HistoryKind>,
+    /// Distraction-free mode: hide the chrome and show only the editor.
+    zen_mode: bool,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -386,6 +393,7 @@ impl NotepadApp {
             udl_table: npp_core::udl::UdlTable::load(),
             ui_lang_open: false,
             history_menu: None,
+            zen_mode: false,
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -1568,6 +1576,15 @@ impl NotepadApp {
         self.confirm_goto(window, cx);
     }
 
+    fn on_toggle_full_screen(
+        &mut self,
+        _: &ToggleFullScreen,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        window.toggle_fullscreen();
+    }
+
     fn on_confirm_save_macro(
         &mut self,
         _: &ConfirmSaveMacro,
@@ -2703,6 +2720,10 @@ impl NotepadApp {
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
+            MenuCommand::FullScreen => window.toggle_fullscreen(),
+            MenuCommand::DistractionFree => {
+                self.zen_mode = !self.zen_mode;
+            }
             MenuCommand::About => {
                 self.about_open = true;
                 cx.notify();
@@ -2999,6 +3020,17 @@ impl NotepadApp {
                 ),
             ],
             3 => vec![
+                (
+                    MenuCommand::FullScreen,
+                    self.loc.get("menu.full_screen").to_string(),
+                    "F11",
+                ),
+                (
+                    MenuCommand::DistractionFree,
+                    self.loc.get("menu.distraction_free").to_string(),
+                    "",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::ToggleWordWrap,
                     self.loc.get("menu.word_wrap").to_string(),
@@ -5076,6 +5108,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_find_prev))
             .on_action(cx.listener(Self::on_confirm_goto_line))
             .on_action(cx.listener(Self::on_confirm_save_macro))
+            .on_action(cx.listener(Self::on_toggle_full_screen))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -5098,9 +5131,9 @@ impl Render for NotepadApp {
             .size_full()
             .bg(rgb(theme::CHROME_BG))
             .text_color(rgb(theme::TEXT))
-            .child(self.render_menu_bar(cx))
+            .children((!self.zen_mode).then(|| self.render_menu_bar(cx)))
             .children(menu_dropdown)
-            .child(self.render_tab_bar(cx))
+            .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
             .child(
                 div()
                     .flex_1()
@@ -5112,8 +5145,8 @@ impl Render for NotepadApp {
                     .children(outline_panel)
                     .children(document_map),
             )
-            .children(find_panel)
-            .child(self.render_status_bar(cx))
+            .children((!self.zen_mode).then_some(find_panel).flatten())
+            .children((!self.zen_mode).then(|| self.render_status_bar(cx)))
             .children(status_menu)
             .children(goto_dialog)
             .children(settings_dialog)
@@ -5419,6 +5452,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new("enter", FindNext, Some("FindPanel")),
         KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
         KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
+        KeyBinding::new("f11", ToggleFullScreen, None),
         // Text inputs in the find / replace / go-to-line panels
         KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
         KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),

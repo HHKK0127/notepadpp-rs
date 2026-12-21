@@ -67,6 +67,8 @@
     "menu.about": "notepadpp-rs について",
     "menu.word_wrap": "折り返し",
     "menu.line_numbers": "行番号",
+    "menu.full_screen": "全画面",
+    "menu.distraction_free": "集中モード",
     "menu.porting_plan": "移植計画 (docs/porting-plan.md)",
     "menu.compare": "文字列比較…",
     "menu.macro_record": "記録の開始 / 停止",
