@@ -89,6 +89,7 @@ impl Localization {
             ("menu.function_list", "Function List"),
             ("menu.document_map", "Document Map"),
             ("menu.settings_item", "Settings…"),
+            ("menu.ui_language", "UI Language…"),
             ("menu.compare", "Compare Documents…"),
             ("menu.macro_record", "Start / Stop Recording"),
             ("menu.macro_play", "Play"),
@@ -146,6 +147,7 @@ impl Localization {
             ("dialog.compare", "Compare Documents"),
             ("dialog.macro_name", "Macro name"),
             ("dialog.macro_manage", "Manage Macros"),
+            ("dialog.ui_language", "UI Language"),
             ("dialog.go_to_line", "Go to line:"),
             ("dialog.save_changes", "Save changes before closing?"),
             ("button.apply", "Apply"),
@@ -200,6 +202,48 @@ impl Localization {
     pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
         self.strings.get(key).map(String::as_str).unwrap_or(key)
     }
+
+    /// Load a UI language by name: `""` = English, otherwise `lang/<name>.json`.
+    pub fn load_named(name: &str) -> Self {
+        if name.is_empty() {
+            return Self::english();
+        }
+        let path = lang_dir().join(format!("{name}.json"));
+        Self::load(path).unwrap_or_else(|_| Self::english())
+    }
+}
+
+/// Directory holding extra UI language files (`<config>/lang/*.json`).
+pub fn lang_dir() -> std::path::PathBuf {
+    crate::config::Config::config_dir().join("lang")
+}
+
+/// Available UI languages: English (`""`) first, then each `lang/*.json`
+/// (labelled by its file stem).
+pub fn available_languages() -> Vec<(String, std::path::PathBuf)> {
+    let mut out = vec![(String::new(), std::path::PathBuf::new())];
+    if let Ok(entries) = std::fs::read_dir(lang_dir()) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .map(|x| x.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            let name = f
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !name.is_empty() {
+                out.push((name, f));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

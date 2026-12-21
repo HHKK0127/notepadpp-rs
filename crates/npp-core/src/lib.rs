@@ -32,7 +32,7 @@ pub use eol::Eol;
 pub use find::{Direction, FindError, Match, SearchOptions};
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};
-pub use localization::Localization;
+pub use localization::{Localization, available_languages};
 pub use outline::{OutlineEntry, OutlineKind, outline};
 pub use session::{Session, SessionTab};
 pub use style::{LexerStyle, StyleDef, StyleTable};

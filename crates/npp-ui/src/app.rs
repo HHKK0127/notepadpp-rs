@@ -146,6 +146,7 @@ enum MenuCommand {
     ManageMacros,
     OpenRecent(usize),
     ClearRecent,
+    UiLanguage,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -245,10 +246,14 @@ pub struct NotepadApp {
     macro_manage_open: bool,
     // ---- user defined languages -----------------------------------------
     udl_table: npp_core::udl::UdlTable,
+    /// Whether the UI-language picker is open.
+    ui_lang_open: bool,
 }
 
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>) -> Self {
+        let config = Config::load();
+        let loc = load_localization(&config);
         let mut app = Self {
             tabs: Vec::new(),
             active: 0,
@@ -276,7 +281,7 @@ impl NotepadApp {
             last_find_query: String::new(),
             search_scope: None,
             search_scope_ready: false,
-            config: Config::load(),
+            config,
             status_menu: None,
             settings_open: false,
             settings_draft: Config::default(),
@@ -287,7 +292,7 @@ impl NotepadApp {
             map_cache: None,
             outline_cache: None,
             menu_open: None,
-            loc: load_localization(),
+            loc,
             plugins: npp_plugin::registry_with_builtins(),
             backups: npp_core::BackupManager::new_default(),
             column_open: false,
@@ -303,6 +308,7 @@ impl NotepadApp {
             macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
             macro_manage_open: false,
             udl_table: npp_core::udl::UdlTable::load(),
+            ui_lang_open: false,
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -1350,6 +1356,10 @@ impl NotepadApp {
             self.macro_manage_open = false;
             self.focus_active(window, cx);
             cx.notify();
+        } else if self.ui_lang_open {
+            self.ui_lang_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.compare_open {
             self.compare_open = false;
             self.focus_active(window, cx);
@@ -2388,6 +2398,10 @@ impl NotepadApp {
                 self.status_message = Some("Recent files cleared".to_string());
                 cx.notify();
             }
+            MenuCommand::UiLanguage => {
+                self.ui_lang_open = true;
+                cx.notify();
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2670,11 +2684,18 @@ impl NotepadApp {
                     )
                 })
                 .collect(),
-            6 => vec![(
-                MenuCommand::Settings,
-                self.loc.get("menu.settings_item").to_string(),
-                "Ctrl+,",
-            )],
+            6 => vec![
+                (
+                    MenuCommand::Settings,
+                    self.loc.get("menu.settings_item").to_string(),
+                    "Ctrl+,",
+                ),
+                (
+                    MenuCommand::UiLanguage,
+                    self.loc.get("menu.ui_language").to_string(),
+                    "",
+                ),
+            ],
             10 => self
                 .plugins
                 .commands()
@@ -3945,6 +3966,85 @@ impl NotepadApp {
             )
     }
 
+    fn render_ui_lang_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let langs = npp_core::available_languages();
+        let current = self.config.lang.clone();
+        let rows: Vec<gpui::AnyElement> = langs
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _path))| {
+                let label = if name.is_empty() {
+                    "English".to_string()
+                } else {
+                    name.clone()
+                };
+                let selected = *name == current;
+                let name = name.clone();
+                let row = div()
+                    .id(("uilang", i))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.set_ui_language(&name, window, cx);
+                    }))
+                    .child(label);
+                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                row.into_any_element()
+            })
+            .collect();
+        div()
+            .key_context("UiLangPanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(360.0))
+                    .max_h(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(self.loc.get("dialog.ui_language").to_string())
+                    .children(rows)
+                    .child(div().flex().justify_end().child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "uilang-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.ui_lang_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
+    /// Switch the UI language and persist the choice.
+    fn set_ui_language(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.lang = name.to_string();
+        let _ = self.config.save();
+        self.loc = npp_core::Localization::load_named(name);
+        self.ui_lang_open = false;
+        let label = if name.is_empty() { "English" } else { name };
+        self.status_message = Some(format!("UI language: {label}"));
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -4060,6 +4160,7 @@ impl Render for NotepadApp {
         let macro_manage_dialog = self
             .macro_manage_open
             .then(|| self.render_macro_manage_dialog(cx));
+        let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -4124,6 +4225,7 @@ impl Render for NotepadApp {
             .children(compare_dialog)
             .children(macro_name_dialog)
             .children(macro_manage_dialog)
+            .children(ui_lang_dialog)
             .children(dialog)
     }
 }
@@ -4248,7 +4350,11 @@ fn menu_item(
 }
 
 /// Load the UI localization from the config directory, or fall back to English.
-fn load_localization() -> npp_core::Localization {
+fn load_localization(config: &Config) -> npp_core::Localization {
+    if !config.lang.is_empty() {
+        return npp_core::Localization::load_named(&config.lang);
+    }
+    // Legacy single-file override.
     let path = npp_core::Config::config_dir().join("lang.json");
     npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
 }

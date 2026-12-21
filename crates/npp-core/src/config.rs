@@ -65,6 +65,9 @@ pub struct Config {
     /// Recently opened files, most recent first.
     pub recent_files: Vec<PathBuf>,
     pub max_recent_files: usize,
+    /// Selected UI language file name (`lang/<name>.json`; empty = English).
+    #[serde(default)]
+    pub lang: String,
 }
 
 impl Default for Config {
@@ -87,6 +90,7 @@ impl Default for Config {
             remember_last_session: true,
             recent_files: Vec::new(),
             max_recent_files: 10,
+            lang: String::new(),
         }
     }
 }
@@ -360,6 +364,7 @@ mod tests {
         assert_eq!(c.tab_width, 4);
         assert!(!c.use_spaces);
         assert_eq!(c.max_recent_files, 10);
+        assert_eq!(c.lang, "");
     }
 
     #[test]
