@@ -36,4 +36,6 @@ pub use lexer::{LexState, Lexer, Token, TokenKind};
 pub use localization::{Localization, available_languages};
 pub use outline::{OutlineEntry, OutlineKind, outline};
 pub use session::{Session, SessionTab};
-pub use style::{LexerStyle, StyleDef, StyleTable};
+pub use style::{
+    LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, load_user_styles, save_user_styles,
+};

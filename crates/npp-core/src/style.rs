@@ -100,6 +100,29 @@ impl LexerStyle {
         names.iter().find_map(|name| self.style_by_name(name))
     }
 
+    /// Apply user overrides (from the Style Configurator) to this lexer.
+    pub fn apply_overrides(
+        &mut self,
+        overrides: &std::collections::HashMap<String, StyleOverride>,
+    ) {
+        if overrides.is_empty() {
+            return;
+        }
+        for style in &mut self.styles {
+            if let Some(o) = overrides.get(&style.name) {
+                if let Some(fg) = o.fg_color {
+                    style.fg_color = Some(fg);
+                }
+                if let Some(bg) = o.bg_color {
+                    style.bg_color = Some(bg);
+                }
+                if let Some(fs) = o.font_style {
+                    style.font_style = fs;
+                }
+            }
+        }
+    }
+
     /// Build a lexer style from a User Defined Language's `<WordsStyle>` list.
     pub fn from_udl(udl: &crate::udl::UdlDef) -> LexerStyle {
         let mut styles = udl.styles.clone();
@@ -294,6 +317,42 @@ fn non_empty(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
 }
 
+/// A user override for one style (`stylers.json`).
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct StyleOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_style: Option<u8>,
+}
+
+/// User style overrides: lexer name → style name → override.
+pub type UserStyles =
+    std::collections::HashMap<String, std::collections::HashMap<String, StyleOverride>>;
+
+/// Path of the user style overrides (`<config>/stylers.json`).
+pub fn user_styles_path() -> std::path::PathBuf {
+    crate::config::Config::config_dir().join("stylers.json")
+}
+
+/// Load the user style overrides (empty when missing or unreadable).
+pub fn load_user_styles() -> UserStyles {
+    let Ok(text) = std::fs::read_to_string(user_styles_path()) else {
+        return UserStyles::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+/// Persist the user style overrides.
+pub fn save_user_styles(styles: &UserStyles) -> std::io::Result<()> {
+    let dir = crate::config::Config::config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let text = serde_json::to_string_pretty(styles).unwrap_or_else(|_| "{}".to_string());
+    std::fs::write(dir.join("stylers.json"), text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +392,24 @@ mod tests {
         assert!(!table.globals().is_empty());
         // The editor default style is present.
         assert!(table.globals().iter().any(|s| s.name == "Default Style"));
+    }
+
+    #[test]
+    fn user_overrides_apply() {
+        let mut lexer = StyleTable::embedded().lexer("cpp").unwrap().clone();
+        let mut inner = std::collections::HashMap::new();
+        inner.insert(
+            "DEFAULT".to_string(),
+            StyleOverride {
+                fg_color: Some(0x112233),
+                bg_color: None,
+                font_style: Some(1),
+            },
+        );
+        lexer.apply_overrides(&inner);
+        let default = lexer.default_style().unwrap();
+        assert_eq!(default.fg_color, Some(0x112233));
+        assert!(default.is_bold());
     }
 
     #[test]

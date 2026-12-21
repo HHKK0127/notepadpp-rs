@@ -130,6 +130,8 @@ pub struct EditorView {
     context_menu: Option<(Point<Pixels>, Vec<ContextAction>)>,
     /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
     scrollbar_drag: Option<f32>,
+    /// User style overrides (Style Configurator).
+    style_overrides: npp_core::UserStyles,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
     /// Whether the caret's line is highlighted.
@@ -287,6 +289,7 @@ impl EditorView {
             smart_cache: None,
             context_menu: None,
             scrollbar_drag: None,
+            style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
@@ -751,6 +754,12 @@ impl EditorView {
     /// Whether the line-number gutter is shown.
     pub fn show_line_numbers(&self) -> bool {
         self.show_line_numbers
+    }
+
+    /// Replace the user style overrides (Style Configurator).
+    pub fn set_style_overrides(&mut self, styles: npp_core::UserStyles, cx: &mut Context<Self>) {
+        self.style_overrides = styles;
+        cx.notify();
     }
 
     /// Enable/disable the caret-line highlight.
@@ -2416,9 +2425,18 @@ impl Element for EditorElement {
         let gutter = view.gutter_width();
         let text_left = bounds.left() + gutter;
         let text_origin_x = text_left - scroll_x;
-        let lexer_style = StyleTable::embedded().lexer(state.language().lexer());
         let udl_style = view.udl.as_ref().map(LexerStyle::from_udl);
-        let lexer_style = udl_style.as_ref().or(lexer_style);
+        let base_style = udl_style
+            .as_ref()
+            .or_else(|| StyleTable::embedded().lexer(state.language().lexer()));
+        let overridden = base_style.and_then(|base| {
+            view.style_overrides.get(state.language().lexer()).map(|o| {
+                let mut ls = base.clone();
+                ls.apply_overrides(o);
+                ls
+            })
+        });
+        let lexer_style = overridden.as_ref().or(base_style);
 
         let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;

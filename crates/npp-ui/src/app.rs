@@ -208,6 +208,8 @@ enum MenuCommand {
     OpenFolder,
     /// Toggle the folder tree panel.
     ToggleFolderPanel,
+    /// Open the Style Configurator.
+    StyleConfigurator,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -331,6 +333,13 @@ pub struct NotepadApp {
     fif_results: Vec<npp_core::FileMatch>,
     fif_status: String,
     // ---- folder tree -----------------------------------------------------
+    // ---- style configurator ---------------------------------------------
+    style_overrides: npp_core::UserStyles,
+    style_dialog_open: bool,
+    style_selected: Option<usize>,
+    style_color_input: gpui::Entity<TextInput>,
+    style_bold: bool,
+    style_italic: bool,
     folder_root: Option<PathBuf>,
     folder_expanded: std::collections::BTreeSet<PathBuf>,
     folder_open: bool,
@@ -416,6 +425,12 @@ impl NotepadApp {
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
+            style_overrides: npp_core::load_user_styles(),
+            style_dialog_open: false,
+            style_selected: None,
+            style_color_input: cx.new(|cx| TextInput::new("RRGGBB", cx)),
+            style_bold: false,
+            style_italic: false,
             folder_root: None,
             folder_expanded: std::collections::BTreeSet::new(),
             folder_open: false,
@@ -583,6 +598,8 @@ impl NotepadApp {
         });
         let udl = self.udl_for_view(&view, cx);
         let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
+        let overrides = self.style_overrides.clone();
+        let _ = view.update(cx, |v, cx| v.set_style_overrides(overrides, cx));
         self.tabs.push(Tab {
             view,
             untitled_id,
@@ -1630,7 +1647,11 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.fif_open {
+        if self.style_dialog_open {
+            self.style_dialog_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.fif_open {
             self.fif_open = false;
             self.focus_active(window, cx);
             cx.notify();
@@ -2759,6 +2780,11 @@ impl NotepadApp {
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
+            MenuCommand::StyleConfigurator => {
+                self.style_dialog_open = true;
+                self.style_selected = None;
+                cx.notify();
+            }
             MenuCommand::OpenFolder => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.folder_expanded.clear();
@@ -3233,6 +3259,11 @@ impl NotepadApp {
                 (
                     MenuCommand::KeyBindings,
                     self.loc.get("menu.key_bindings").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::StyleConfigurator,
+                    self.loc.get("menu.style_configurator").to_string(),
                     "",
                 ),
             ],
@@ -4260,6 +4291,196 @@ impl NotepadApp {
             .text_color(rgb(theme::TEXT))
             .child(div().text_color(rgb(theme::TEXT_MUTED)).child(title))
             .child(body)
+    }
+
+    /// Lexer name of the active document.
+    fn active_lexer(&self, cx: &Context<Self>) -> String {
+        self.tabs
+            .get(self.active_index())
+            .map(|t| t.view.read(cx).state.language().lexer().to_string())
+            .unwrap_or_else(|| "normal".to_string())
+    }
+
+    /// Styles of `lexer` from the embedded table.
+    fn lexer_styles(&self, lexer: &str) -> Vec<npp_core::StyleDef> {
+        npp_core::StyleTable::embedded()
+            .lexer(lexer)
+            .map(|l| l.styles.clone())
+            .unwrap_or_default()
+    }
+
+    /// Select a style row and load its colour / bold / italic into the inputs.
+    fn select_style(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.style_selected = Some(index);
+        let lexer = self.active_lexer(cx);
+        if let Some(style) = self.lexer_styles(&lexer).get(index) {
+            let hex = style
+                .fg_color
+                .map(|c| format!("{c:06X}"))
+                .unwrap_or_default();
+            let _ = self
+                .style_color_input
+                .update(cx, |input, cx| input.set_value(hex, cx));
+            self.style_bold = style.is_bold();
+            self.style_italic = style.is_italic();
+        }
+        cx.notify();
+    }
+
+    /// Apply the edited colour / bold / italic to the selected style.
+    fn apply_style_override(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.style_selected else {
+            return;
+        };
+        let lexer = self.active_lexer(cx);
+        let Some(style) = self.lexer_styles(&lexer).get(index).cloned() else {
+            return;
+        };
+        let hex = self.style_color_input.read(cx).value().trim().to_string();
+        let fg = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok();
+        let mut font_style = 0u8;
+        if self.style_bold {
+            font_style |= 1;
+        }
+        if self.style_italic {
+            font_style |= 2;
+        }
+        let entry = self
+            .style_overrides
+            .entry(lexer)
+            .or_default()
+            .entry(style.name.clone())
+            .or_default();
+        entry.fg_color = fg;
+        entry.font_style = Some(font_style);
+        let _ = npp_core::save_user_styles(&self.style_overrides);
+        let overrides = self.style_overrides.clone();
+        for tab in &self.tabs {
+            let _ = tab
+                .view
+                .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
+        }
+        self.status_message = Some(format!("Style \"{}\" updated", style.name));
+        cx.notify();
+    }
+
+    fn render_style_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let lexer = self.active_lexer(cx);
+        let styles = self.lexer_styles(&lexer);
+        let rows: Vec<gpui::AnyElement> = styles
+            .iter()
+            .enumerate()
+            .map(|(i, style)| {
+                let label = format!(
+                    "{:<24} {}",
+                    style.name,
+                    style
+                        .fg_color
+                        .map(|c| format!("#{c:06X}"))
+                        .unwrap_or_else(|| "#------".to_string())
+                );
+                let selected = self.style_selected == Some(i);
+                let row = div()
+                    .id(("style-row", i))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(1.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.select_style(i, cx);
+                    }))
+                    .child(label);
+                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                row.into_any_element()
+            })
+            .collect();
+        div()
+            .key_context("StylePanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(560.0))
+                    .max_h(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(format!("{} ({lexer})", self.loc.get("dialog.style")))
+                    .child(
+                        div()
+                            .id("style-list")
+                            .max_h(px(320.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(self.loc.get("style.color").to_string())
+                            .child(
+                                div()
+                                    .w(px(120.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.style_color_input.clone()),
+                            )
+                            .child(toggle_chip(
+                                "B".to_string(),
+                                "style-bold",
+                                self.style_bold,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.style_bold = !this.style_bold;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                "I".to_string(),
+                                "style-italic",
+                                self.style_italic,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.style_italic = !this.style_italic;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.apply").to_string(),
+                                "style-apply",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.apply_style_override(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "style-close",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.style_dialog_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
     }
 
     /// Open `path` (or activate its tab) and move the caret to `line`.
@@ -5416,6 +5637,7 @@ impl Render for NotepadApp {
             .map(|index| self.render_confirm_dialog(index, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
         let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
+        let style_dialog = self.style_dialog_open.then(|| self.render_style_dialog(cx));
         let folder_panel = (self.folder_open && self.folder_root.is_some() && !self.zen_mode)
             .then(|| self.render_folder_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
@@ -5515,6 +5737,7 @@ impl Render for NotepadApp {
             .children(keys_dialog)
             .children(print_preview)
             .children(about_dialog)
+            .children(style_dialog)
             .children(dialog)
     }
 }
