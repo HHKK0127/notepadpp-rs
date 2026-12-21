@@ -202,6 +202,12 @@ enum MenuCommand {
     FullScreen,
     /// Toggle distraction-free mode.
     DistractionFree,
+    /// Minimize the window.
+    MinimizeWindow,
+    /// Toggle maximize / restore for the window.
+    MaximizeWindow,
+    /// Close the window.
+    CloseWindow,
     /// Open the Find in Files panel.
     FindInFiles,
     /// Open a folder in the tree panel.
@@ -1723,7 +1729,8 @@ impl NotepadApp {
 
     // ---- rendering -------------------------------------------------------
 
-    fn render_menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_menu_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let maximized = window.is_maximized();
         div()
             .flex()
             .items_center()
@@ -1807,6 +1814,31 @@ impl NotepadApp {
                         "tb-settings",
                         cx.listener(|this, _: &ClickEvent, window, cx| {
                             this.on_open_settings(&OpenSettings, window, cx)
+                        }),
+                    ))
+                    .child(window_control_button(
+                        "—".to_string(),
+                        "wc-minimize",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.minimize_window();
+                        }),
+                    ))
+                    .child(window_control_button(
+                        if maximized {
+                            "▣".to_string()
+                        } else {
+                            "▢".to_string()
+                        },
+                        "wc-maximize",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.zoom_window();
+                        }),
+                    ))
+                    .child(window_control_button(
+                        "✕".to_string(),
+                        "wc-close",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.remove_window();
                         }),
                     )),
             )
@@ -2816,6 +2848,9 @@ impl NotepadApp {
                 }
                 cx.notify();
             }
+            MenuCommand::MinimizeWindow => window.minimize_window(),
+            MenuCommand::MaximizeWindow => window.zoom_window(),
+            MenuCommand::CloseWindow => window.remove_window(),
             MenuCommand::FullScreen => window.toggle_fullscreen(),
             MenuCommand::DistractionFree => {
                 self.zen_mode = !self.zen_mode;
@@ -2903,6 +2938,7 @@ impl NotepadApp {
     fn render_menu_dropdown(
         &mut self,
         index: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         type Row = (MenuCommand, String, &'static str);
@@ -3330,7 +3366,24 @@ impl NotepadApp {
                 items
             }
             11 => {
+                let maximize_label = if window.is_maximized() {
+                    self.loc.get("menu.restore").to_string()
+                } else {
+                    self.loc.get("menu.maximize").to_string()
+                };
                 let mut items: Vec<Row> = vec![
+                    (
+                        MenuCommand::MinimizeWindow,
+                        self.loc.get("menu.minimize").to_string(),
+                        "",
+                    ),
+                    (MenuCommand::MaximizeWindow, maximize_label, ""),
+                    (
+                        MenuCommand::CloseWindow,
+                        self.loc.get("menu.close_window").to_string(),
+                        "",
+                    ),
+                    (MenuCommand::Separator, String::new(), ""),
                     (
                         MenuCommand::NextTab,
                         self.loc.get("menu.next_tab").to_string(),
@@ -5651,7 +5704,9 @@ impl Render for NotepadApp {
             (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
         let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
         let document_map = self.document_map_open.then(|| self.render_document_map(cx));
-        let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
+        let menu_dropdown = self
+            .menu_open
+            .map(|i| self.render_menu_dropdown(i, window, cx));
         let column_dialog = self.column_open.then(|| self.render_column_dialog(cx));
         let compare_dialog = self.compare_open.then(|| self.render_compare_dialog(cx));
         let macro_name_dialog = self
@@ -5709,7 +5764,7 @@ impl Render for NotepadApp {
             .size_full()
             .bg(rgb(theme::CHROME_BG))
             .text_color(rgb(theme::TEXT))
-            .children((!self.zen_mode).then(|| self.render_menu_bar(cx)))
+            .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
             .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
             .child(
                 div()
@@ -5993,6 +6048,26 @@ fn picker_button(
         .border_1()
         .border_color(rgb(theme::CHROME_BORDER))
         .bg(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .on_click(on_click)
+        .child(label)
+}
+
+/// A compact title-bar button (minimize / maximize / close).
+fn window_control_button(
+    label: String,
+    id: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(20.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
         .cursor_pointer()
         .hover(|style| style.bg(rgb(0xE0ECFF)))
         .on_click(on_click)

@@ -107,6 +107,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 変更履歴マーク: 未保存の変更行をガター右端にオレンジのバーで表示（保存でクリア）
   - スクロールバーのドラッグ: 縦スクロールバーのつまみをドラッグ、トラックのクリックでその位置へジャンプ
   - 全画面（F11 / View メニュー）と集中モード（メニュー・ツールバー・タブ・ステータス・パネルを隠す）
+  - ウィンドウ操作: タイトルバー右の最小化（—）/ 最大化・復元（▢ / ▣）/ 閉じる（✕）ボタン、および Window メニューの最小化・最大化・閉じる
   - フォルダツリー（View メニュー「フォルダを開く…」）: 左パネルにフォルダ内容をツリー表示し、ディレクトリは開閉、ファイルはクリックで開く
   - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）
