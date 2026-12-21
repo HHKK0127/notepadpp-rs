@@ -19,4 +19,6 @@ pub const ACCENT: u32 = 0x2F6FDE;
 /// Search match background and the currently selected match (RGBA).
 pub const SEARCH_MATCH: u32 = 0xFFE97A99;
 pub const SEARCH_CURRENT: u32 = 0xFFB347CC;
+/// Persistent search-mark highlight.
+pub const MARK: u32 = 0xFFF176AA;
 pub const PANEL_BG: u32 = 0xF3F3F3;

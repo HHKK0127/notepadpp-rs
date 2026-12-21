@@ -138,6 +138,8 @@ enum MenuCommand {
     NextBookmark,
     PrevBookmark,
     ClearBookmarks,
+    MarkAll,
+    ClearMarks,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -1029,6 +1031,55 @@ impl NotepadApp {
                 self.status_message = Some(format!("Find failed: {err}"));
             }
         }
+        cx.notify();
+    }
+
+    /// Highlight all matches of the current pattern (persistent marks).
+    fn do_mark_all(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Mark: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        match view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope)
+        {
+            Ok(matches) => {
+                let count = matches.len();
+                let _ = view.update(cx, |v, cx| v.set_marks(matches, cx));
+                self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Mark failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remove all persistent search marks.
+    fn do_clear_marks(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            let _ = view.update(cx, |v, cx| v.clear_marks(cx));
+        }
+        self.status_message = Some("Marks cleared".to_string());
         cx.notify();
     }
 
@@ -2182,6 +2233,8 @@ impl NotepadApp {
             MenuCommand::ClearBookmarks => {
                 window.dispatch_action(Box::new(editor_view::ClearBookmarks), cx)
             }
+            MenuCommand::MarkAll => self.do_mark_all(cx),
+            MenuCommand::ClearMarks => self.do_clear_marks(cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2365,6 +2418,16 @@ impl NotepadApp {
                 (
                     MenuCommand::ClearBookmarks,
                     self.loc.get("menu.clear_bookmarks").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::MarkAll,
+                    self.loc.get("menu.mark_all").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ClearMarks,
+                    self.loc.get("menu.clear_marks").to_string(),
                     "",
                 ),
             ],
@@ -3324,6 +3387,20 @@ impl NotepadApp {
                 "find-count",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.do_count(cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.mark_all").to_string(),
+                "find-mark-all",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_mark_all(cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.clear_marks").to_string(),
+                "find-clear-marks",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_clear_marks(cx);
                 }),
             ))
             .child(panel_button(

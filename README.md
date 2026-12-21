@@ -30,6 +30,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - Find Next / Find Prev / Count / Replace / Replace All
   - インクリメンタル検索: 検索欄に入力すると、その場で次の一致へ移動してハイライト（入力のたびに更新）
   - ブックマーク: 行のブックマーク（ガター左の青い印をクリック、または Ctrl+F2）。F2 / Shift+F2 で前後のブックマークへ移動、検索メニューから全解除
+  - 検索マーク: 「Mark All」で全一致を黄色くマーク（持続表示）、「Clear Marks」または検索メニューから解除。編集すると自動で消える
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）

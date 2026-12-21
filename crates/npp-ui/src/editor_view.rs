@@ -111,6 +111,8 @@ pub struct EditorView {
     search_matches: Vec<(usize, usize)>,
     /// Index into `search_matches` of the current match.
     search_current: Option<usize>,
+    /// Persistent search marks (all matches), character ranges.
+    mark_matches: Vec<(usize, usize)>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
     /// Whether long lines wrap to the viewport width.
@@ -206,6 +208,7 @@ impl EditorView {
             viewport_width: px(0.0),
             search_matches: Vec::new(),
             search_current: None,
+            mark_matches: Vec::new(),
             show_line_numbers: true,
             word_wrap: false,
             wrap_cache: None,
@@ -736,6 +739,25 @@ impl EditorView {
         }
     }
 
+    /// Set the persistent search marks (all matches of a search).
+    pub fn set_marks(&mut self, matches: Vec<(usize, usize)>, cx: &mut Context<Self>) {
+        self.mark_matches = matches;
+        cx.notify();
+    }
+
+    /// Remove all search marks.
+    pub fn clear_marks(&mut self, cx: &mut Context<Self>) {
+        if !self.mark_matches.is_empty() {
+            self.mark_matches.clear();
+            cx.notify();
+        }
+    }
+
+    /// Number of active search marks.
+    pub fn mark_count(&self) -> usize {
+        self.mark_matches.len()
+    }
+
     /// Replace the current selection with `text` (used by the replace panel).
     pub fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
         let (start, end) = self.state.selection();
@@ -743,6 +765,7 @@ impl EditorView {
         self.marked_range = None;
         self.search_matches.clear();
         self.search_current = None;
+        self.mark_matches.clear();
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -766,6 +789,7 @@ impl EditorView {
     fn after_content_change(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.search_matches.clear();
         self.search_current = None;
+        self.mark_matches.clear();
         self.after_edit(window, cx);
     }
 
@@ -1792,6 +1816,8 @@ struct PrepaintState {
     extra_carets: Vec<PaintQuad>,
     /// Bookmark marker quads (painted in the gutter).
     bookmarks: Vec<PaintQuad>,
+    /// Persistent search-mark quads.
+    marks: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -1913,6 +1939,7 @@ impl Element for EditorElement {
         let mut active_line = None;
         let mut extra_carets = Vec::new();
         let mut bookmarks = Vec::new();
+        let mut marks = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
             .state
             .extra_carets()
@@ -2068,6 +2095,36 @@ impl Element for EditorElement {
                 }
             }
 
+            // Persistent search marks (all matches).
+            if !view.mark_matches.is_empty() {
+                let first_match = view.mark_matches.partition_point(|m| m.1 <= row_abs_start);
+                for &(m_start, m_end) in view.mark_matches.iter().skip(first_match) {
+                    if m_start >= row_abs_end {
+                        break;
+                    }
+                    if m_start >= m_end {
+                        continue;
+                    }
+                    let cs = m_start.max(row_abs_start).min(row_abs_end);
+                    let ce = m_end.min(row_abs_end).max(cs);
+                    let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                    let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
+                    let x1 = shaped.x_for_index(b1);
+                    let mut x2 = shaped.x_for_index(b2);
+                    if m_end > row_abs_end && at_line_end && has_newline {
+                        x2 = x2.max(x1 + px(4.0));
+                    }
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        marks.push(fill(
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
+                            rgba(theme::MARK),
+                        ));
+                    }
+                }
+            }
+
             // Rectangular (column-mode) selection.
             if let Some((rl1, rc1, rl2, rc2)) = rect
                 && line >= rl1
@@ -2191,6 +2248,7 @@ impl Element for EditorElement {
             active_line,
             extra_carets,
             bookmarks,
+            marks,
             char_width,
             focus_handle: view.focus_handle.clone(),
             scroll_y,
@@ -2221,6 +2279,9 @@ impl Element for EditorElement {
 
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
+        }
+        for quad in prepaint.marks.drain(..) {
+            window.paint_quad(quad);
         }
         for quad in prepaint.search_highlights.drain(..) {
             window.paint_quad(quad);
