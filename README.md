@@ -93,6 +93,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
+    - 名前付きマクロの保存・複数管理: 「マクロを保存…」で記録を名前付き保存し、Macro メニューから選択して再生。`~/.config/notepadpp-rs/macros.json` に永続化、「マクロの管理…」で再生・削除
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings）
     - クリックで開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生。他は未実装表示。Esc で閉じる
   - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）

@@ -32,6 +32,7 @@ actions!(
         FindNext,
         FindPrev,
         ConfirmGoToLine,
+        ConfirmSaveMacro,
         ClosePanel,
         OpenSettings,
         ToggleSplit,
@@ -140,6 +141,9 @@ enum MenuCommand {
     ClearBookmarks,
     MarkAll,
     ClearMarks,
+    SaveMacro,
+    PlayMacro(usize),
+    ManageMacros,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -232,6 +236,11 @@ pub struct NotepadApp {
     compare_open: bool,
     compare_title: String,
     compare_result: Vec<npp_core::DiffLine>,
+    // ---- named macros ----------------------------------------------------
+    macros: Vec<crate::macros::NamedMacro>,
+    macro_name_open: bool,
+    macro_name_input: gpui::Entity<TextInput>,
+    macro_manage_open: bool,
 }
 
 impl NotepadApp {
@@ -285,6 +294,10 @@ impl NotepadApp {
             compare_open: false,
             compare_title: String::new(),
             compare_result: Vec::new(),
+            macros: crate::macros::load(),
+            macro_name_open: false,
+            macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
+            macro_manage_open: false,
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -1282,9 +1295,26 @@ impl NotepadApp {
         self.confirm_goto(window, cx);
     }
 
+    fn on_confirm_save_macro(
+        &mut self,
+        _: &ConfirmSaveMacro,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_save_macro(window, cx);
+    }
+
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu_open.is_some() {
             self.menu_open = None;
+            cx.notify();
+        } else if self.macro_name_open {
+            self.macro_name_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.macro_manage_open {
+            self.macro_manage_open = false;
+            self.focus_active(window, cx);
             cx.notify();
         } else if self.compare_open {
             self.compare_open = false;
@@ -1628,6 +1658,78 @@ impl NotepadApp {
             }
         }
         cx.notify();
+    }
+
+    /// Open the "save macro" dialog.
+    fn on_open_save_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.macro_name_open = true;
+        let _ = self
+            .macro_name_input
+            .update(cx, |input, cx| input.clear(cx));
+        window.focus(&self.macro_name_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Save the current recording under the entered name.
+    fn confirm_save_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.macro_name_input.read(cx).value().trim().to_string();
+        self.macro_name_open = false;
+        if name.is_empty() {
+            self.status_message = Some("Macro name is empty".to_string());
+            self.focus_active(window, cx);
+            cx.notify();
+            return;
+        }
+        let steps = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.read(cx).recorded_macro())
+            .unwrap_or_default();
+        if steps.is_empty() {
+            self.status_message = Some("No macro recorded".to_string());
+        } else {
+            if let Some(existing) = self.macros.iter_mut().find(|m| m.name == name) {
+                existing.steps = steps;
+            } else {
+                self.macros.push(crate::macros::NamedMacro {
+                    name: name.clone(),
+                    steps,
+                });
+            }
+            match crate::macros::save(&self.macros) {
+                Ok(()) => self.status_message = Some(format!("Macro \"{name}\" saved")),
+                Err(err) => self.status_message = Some(format!("Save macro failed: {err}")),
+            }
+        }
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Play the saved macro at `index`.
+    fn play_named_macro(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mac) = self.macros.get(index).cloned() else {
+            return;
+        };
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let _ = view.update(cx, |v, cx| v.play_steps(&mac.steps, window, cx));
+        self.status_message = Some(format!("Played macro \"{}\"", mac.name));
+        cx.notify();
+    }
+
+    /// Delete the saved macro at `index`.
+    fn delete_macro(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.macros.len() {
+            let name = self.macros.remove(index).name;
+            let _ = crate::macros::save(&self.macros);
+            self.status_message = Some(format!("Macro \"{name}\" deleted"));
+            cx.notify();
+        }
     }
 
     fn run_plugin(&mut self, plugin: &str, command: &str, cx: &mut Context<Self>) {
@@ -2235,6 +2337,12 @@ impl NotepadApp {
             }
             MenuCommand::MarkAll => self.do_mark_all(cx),
             MenuCommand::ClearMarks => self.do_clear_marks(cx),
+            MenuCommand::SaveMacro => self.on_open_save_macro(window, cx),
+            MenuCommand::PlayMacro(index) => self.play_named_macro(index, window, cx),
+            MenuCommand::ManageMacros => {
+                self.macro_manage_open = true;
+                cx.notify();
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2505,18 +2613,36 @@ impl NotepadApp {
                     )
                 })
                 .collect(),
-            8 => vec![
-                (
-                    MenuCommand::MacroRecord,
-                    self.loc.get("menu.macro_record").to_string(),
-                    "Ctrl+Shift+R",
-                ),
-                (
-                    MenuCommand::MacroPlay,
-                    self.loc.get("menu.macro_play").to_string(),
-                    "Ctrl+Shift+P",
-                ),
-            ],
+            8 => {
+                let mut items = vec![
+                    (
+                        MenuCommand::MacroRecord,
+                        self.loc.get("menu.macro_record").to_string(),
+                        "Ctrl+Shift+R",
+                    ),
+                    (
+                        MenuCommand::MacroPlay,
+                        self.loc.get("menu.macro_play").to_string(),
+                        "Ctrl+Shift+P",
+                    ),
+                    (
+                        MenuCommand::SaveMacro,
+                        self.loc.get("menu.macro_save").to_string(),
+                        "",
+                    ),
+                ];
+                for (i, mac) in self.macros.iter().enumerate() {
+                    items.push((MenuCommand::PlayMacro(i), mac.name.clone(), ""));
+                }
+                if !self.macros.is_empty() {
+                    items.push((
+                        MenuCommand::ManageMacros,
+                        self.loc.get("menu.macro_manage").to_string(),
+                        "",
+                    ));
+                }
+                items
+            }
             _ => vec![(
                 MenuCommand::Disabled,
                 self.loc.get("menu.not_implemented").to_string(),
@@ -3584,6 +3710,154 @@ impl NotepadApp {
             )
     }
 
+    fn render_macro_name_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .key_context("MacroNamePanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(360.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(self.loc.get("dialog.macro_name").to_string())
+                    .child(
+                        div()
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.macro_name_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.save").to_string(),
+                                "macro-name-save",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_save_macro(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "macro-name-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.macro_name_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    fn render_macro_manage_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let rows: Vec<gpui::AnyElement> = (0..self.macros.len())
+            .map(|i| {
+                let name = self.macros[i].name.clone();
+                let steps = self.macros[i].steps.len();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .py(px(2.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("{name} ({steps} steps)")),
+                    )
+                    .child(
+                        div()
+                            .id(("macro-play", i))
+                            .px(px(8.0))
+                            .py(px(1.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .bg(rgb(0xFFFFFF))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xE0ECFF)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.play_named_macro(i, window, cx);
+                            }))
+                            .child(self.loc.get("find.next").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id(("macro-del", i))
+                            .px(px(8.0))
+                            .py(px(1.0))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(theme::CHROME_BORDER))
+                            .bg(rgb(0xFFFFFF))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xFFE0E0)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                this.delete_macro(i, cx);
+                            }))
+                            .child(self.loc.get("button.delete").to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .key_context("MacroManagePanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(420.0))
+                    .max_h(px(400.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(self.loc.get("dialog.macro_manage").to_string())
+                    .children(rows)
+                    .child(div().flex().justify_end().child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "macro-manage-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.macro_manage_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -3693,6 +3967,12 @@ impl Render for NotepadApp {
         let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
         let column_dialog = self.column_open.then(|| self.render_column_dialog(cx));
         let compare_dialog = self.compare_open.then(|| self.render_compare_dialog(cx));
+        let macro_name_dialog = self
+            .macro_name_open
+            .then(|| self.render_macro_name_dialog(cx));
+        let macro_manage_dialog = self
+            .macro_manage_open
+            .then(|| self.render_macro_manage_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -3710,6 +3990,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_find_next))
             .on_action(cx.listener(Self::on_find_prev))
             .on_action(cx.listener(Self::on_confirm_goto_line))
+            .on_action(cx.listener(Self::on_confirm_save_macro))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -3754,6 +4035,8 @@ impl Render for NotepadApp {
             .children(settings_picker)
             .children(column_dialog)
             .children(compare_dialog)
+            .children(macro_name_dialog)
+            .children(macro_manage_dialog)
             .children(dialog)
     }
 }
@@ -4028,6 +4311,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("escape", ClosePanel, None),
         KeyBinding::new("enter", FindNext, Some("FindPanel")),
         KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
+        KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
         // Text inputs in the find / replace / go-to-line panels
         KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
         KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),

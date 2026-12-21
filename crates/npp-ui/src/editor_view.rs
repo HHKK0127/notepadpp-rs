@@ -425,6 +425,24 @@ impl EditorView {
         self.after_content_change(window, cx);
     }
 
+    /// The steps recorded so far (used to save a named macro).
+    pub fn recorded_macro(&self) -> Vec<MacroStep> {
+        self.macro_steps.clone()
+    }
+
+    /// Play an externally stored macro (a named macro).
+    pub fn play_steps(&mut self, steps: &[MacroStep], window: &mut Window, cx: &mut Context<Self>) {
+        if steps.is_empty() {
+            return;
+        }
+        self.macro_playing = true;
+        for step in steps {
+            self.apply_macro_step(step.clone());
+        }
+        self.macro_playing = false;
+        self.after_content_change(window, cx);
+    }
+
     fn apply_macro_step(&mut self, step: MacroStep) {
         match step {
             MacroStep::Insert(text) => self.state.insert_str(&text),

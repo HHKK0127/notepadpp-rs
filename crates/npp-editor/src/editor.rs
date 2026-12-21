@@ -8,7 +8,7 @@ use ropey::Rope;
 
 /// Cursor motion, mirroring the basic Scintilla caret commands used by
 /// Notepad++ key bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Motion {
     Left,
     Right,
@@ -25,7 +25,7 @@ pub enum Motion {
 }
 
 /// One recorded macro step (Notepad++'s macro recording).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MacroStep {
     /// Text typed/inserted.
     Insert(String),
