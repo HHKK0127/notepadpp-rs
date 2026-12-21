@@ -201,8 +201,8 @@ pub struct Lexer {
     comment_line: Option<String>,
     comment_start: Option<String>,
     comment_end: Option<String>,
-    /// Whether `/…/` is a regular-expression literal (JavaScript / TypeScript).
-    js_regex: bool,
+    /// Whether `/…/` is a regular-expression literal (JS/TS/Ruby/Perl).
+    slash_regex: bool,
     /// Whether `<<EOF … EOF` heredocs are recognised (Shell / Perl / Ruby).
     heredoc: bool,
     /// Whether `"""…"""` is a text block (Python / Java / Kotlin / …).
@@ -215,6 +215,9 @@ pub struct Lexer {
     php_heredoc: bool,
     /// Whether Lua long strings (`[[…]]`) are recognised (`lua`).
     lua_long: bool,
+    /// Whether SQL dollar-quoted strings (`$$…$$`, `$tag$…$tag$`) are
+    /// recognised (`sql`).
+    sql_dollar: bool,
 }
 
 impl Lexer {
@@ -241,8 +244,10 @@ impl Lexer {
             comment_line: language.comment_line().map(str::to_string),
             comment_start: language.comment_start().map(str::to_string),
             comment_end: language.comment_end().map(str::to_string),
-            js_regex: language.name().starts_with("javascript")
-                || language.name().starts_with("typescript"),
+            slash_regex: language.name().starts_with("javascript")
+                || language.name().starts_with("typescript")
+                || language.name().starts_with("ruby")
+                || language.name().starts_with("perl"),
             heredoc: matches!(language.lexer(), "bash" | "perl" | "ruby"),
             triple_quote: {
                 let name = language.name();
@@ -258,6 +263,7 @@ impl Lexer {
             csharp_strings: language.name() == "cs",
             php_heredoc: language.name() == "php",
             lua_long: language.name().starts_with("lua"),
+            sql_dollar: language.name().starts_with("sql"),
         })
     }
 
@@ -288,13 +294,14 @@ impl Lexer {
             comment_line: udl.comment_line.clone(),
             comment_start: udl.comment_start.clone(),
             comment_end: udl.comment_end.clone(),
-            js_regex: false,
+            slash_regex: false,
             heredoc: false,
             triple_quote: false,
             cpp_raw_string: false,
             csharp_strings: false,
             php_heredoc: false,
             lua_long: false,
+            sql_dollar: false,
         }
     }
 
@@ -437,8 +444,19 @@ impl Lexer {
                 }
             }
 
+            // SQL dollar-quoted string (`$$…$$` / `$tag$…$tag$`).
+            if self.sql_dollar
+                && c == '$'
+                && let Some(end) = scan_dollar_quote(&chars, i)
+            {
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                prev_value = true;
+                continue;
+            }
+
             // Strings / chars / template literals.
-            let is_template = c == '`' && (self.js_regex || self.kind == LexerKind::Hash);
+            let is_template = c == '`' && (self.slash_regex || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
@@ -570,7 +588,7 @@ impl Lexer {
             }
 
             // Regular-expression literal (`/…/flags`) for JavaScript / TypeScript.
-            if self.js_regex
+            if self.slash_regex
                 && c == '/'
                 && !prev_value
                 && let Some(end) = scan_regex(&chars, i)
@@ -1175,6 +1193,29 @@ fn find_long_bracket_close(chars: &[char], from: usize, level: u8) -> Option<usi
     None
 }
 
+/// Scan a SQL dollar-quoted string at `i` (`$$…$$` or `$tag$…$tag$`).
+/// Returns the end index, or `None` when it is unterminated on this line.
+fn scan_dollar_quote(chars: &[char], i: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = i + 1;
+    while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if j >= n || chars[j] != '$' {
+        return None;
+    }
+    let tag: Vec<char> = chars[i..=j].to_vec();
+    let body = j + 1;
+    let mut k = body;
+    while k + tag.len() <= n {
+        if chars[k..k + tag.len()] == tag[..] {
+            return Some(k + tag.len());
+        }
+        k += 1;
+    }
+    None
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -1497,6 +1538,37 @@ mod tests {
     }
 
     #[test]
+    fn ruby_perl_regex_literals() {
+        let ruby = lexer("ruby");
+        let kinds = tokens_of(&ruby, "re = /ab[/]c/i");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "/ab[/]c/i".to_string())),
+            "{kinds:?}"
+        );
+        let perl = lexer("perl");
+        let kinds = tokens_of(&perl, "my $re = /foo\\d+/;");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "/foo\\d+/".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn sql_dollar_quoted_strings() {
+        let lexer = lexer("sql");
+        let kinds = tokens_of(&lexer, "SELECT $$hello world$$;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "$$hello world$$".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "SELECT $tag$body$tag$;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "$tag$body$tag$".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn number_literals() {
         let lexer = lexer("cpp");
         let kinds = tokens_of(&lexer, "x = 0xFF + 0b1010 + 1.5e-3f + 42u64 + 1_000;");
@@ -1597,13 +1669,14 @@ mod tests {
             comment_line: None,
             comment_start: None,
             comment_end: None,
-            js_regex: false,
+            slash_regex: false,
             heredoc: false,
             triple_quote: false,
             cpp_raw_string: false,
             csharp_strings: false,
             php_heredoc: false,
             lua_long: false,
+            sql_dollar: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
