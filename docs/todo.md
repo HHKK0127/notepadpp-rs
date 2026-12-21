@@ -2,13 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 69b9c60fd3d4f464bddaff0902b267c1eedddb21 -->
+<!-- hash: 2044847cb29daaf0896e216525fc98ec92a8deb9 -->
 
 ## todo
 
 - [ ] `   #13` M12: 出力・UI の完成（印刷・ズーム・タブ操作・マップ改良）
 - [ ] `#13.01` 印刷 / 印刷プレビュー
-- [ ] `#13.03` タブのピン留め・タブ色・複数行タブ
 - [ ] `#13.04` ドキュメントマップの改良（テキスト縮小表示）
 - [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
 - [ ] `#14.01` 動的プラグイン読み込み（.so / dylib / dll）とプラグインマネージャ UI
@@ -153,4 +152,6 @@
   > UI 言語切替を実装（config.lang に保存、Localization::load_named と available_languages で lang/*.json を列挙。Settings メニュー「UI Language…」のダイアログで選択、即時反映。テスト1件追加） commit: 1a19564
 - [x] `#13.02` ズーム（Ctrl+ホイール / 表示メニュー）
   > ズームを実装（EditorView に zoom 倍率、set_zoom/zoom_in/zoom_out/zoom_reset。行高に反映。Ctrl+ホイールと Ctrl+=/-/0、View メニューに項目。40%〜400% でクランプ） commit: e4dd1e0
+- [x] `#13.03` タブのピン留め・タブ色・複数行タブ
+  > タブ操作を実装（Tab に pinned/color。View メニューでピン留め・タブ色サイクル。ピン留めタブは × を出さず close を拒否。タブバーを flex_wrap で複数行化） commit: 365fbe7
 
