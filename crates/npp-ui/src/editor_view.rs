@@ -120,6 +120,12 @@ pub struct EditorView {
     search_current: Option<usize>,
     /// Persistent search marks (all matches), character ranges.
     mark_matches: Vec<(usize, usize)>,
+    /// Smart-highlight word (the current single-word selection).
+    smart_word: Option<String>,
+    /// Occurrences of `smart_word`, character ranges.
+    smart_matches: Vec<(usize, usize)>,
+    /// Cache for `smart_matches`, keyed by `(version, word)`.
+    smart_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
     /// Whether the caret's line is highlighted.
@@ -237,6 +243,9 @@ impl EditorView {
             search_matches: Vec::new(),
             search_current: None,
             mark_matches: Vec::new(),
+            smart_word: None,
+            smart_matches: Vec::new(),
+            smart_cache: None,
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
@@ -326,6 +335,43 @@ impl EditorView {
             }
         }
         (start, self.state.text_in_char_range(start, head))
+    }
+
+    /// Recompute the smart highlight (occurrences of the selected word).
+    fn refresh_smart_highlight(&mut self) {
+        let (start, end) = self.state.selection();
+        if start == end || self.state.char_len() > 2_000_000 {
+            self.smart_word = None;
+            self.smart_matches.clear();
+            return;
+        }
+        let text = self.state.text_in_char_range(start, end);
+        let is_word = !text.is_empty()
+            && text.chars().count() <= 64
+            && text.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if !is_word {
+            self.smart_word = None;
+            self.smart_matches.clear();
+            return;
+        }
+        let version = self.state.version();
+        if let Some((v, w, matches)) = &self.smart_cache
+            && *v == version
+            && w == &text
+        {
+            self.smart_word = Some(text);
+            self.smart_matches = matches.clone();
+            return;
+        }
+        let opts = npp_core::SearchOptions {
+            match_case: false,
+            whole_word: true,
+            ..Default::default()
+        };
+        let matches = self.state.find_all(&text, &opts).unwrap_or_default();
+        self.smart_cache = Some((version, text.clone(), matches.clone()));
+        self.smart_word = Some(text);
+        self.smart_matches = matches;
     }
 
     /// Recompute the autocomplete popup from the word before the caret.
@@ -977,6 +1023,7 @@ impl EditorView {
 
     fn after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.completion = None;
+        self.refresh_smart_highlight();
         self.ensure_cursor_visible();
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
@@ -2046,6 +2093,8 @@ struct PrepaintState {
     bookmarks: Vec<PaintQuad>,
     /// Persistent search-mark quads.
     marks: Vec<PaintQuad>,
+    /// Smart-highlight quads.
+    smart_highlights: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -2175,6 +2224,7 @@ impl Element for EditorElement {
         let mut extra_carets = Vec::new();
         let mut bookmarks = Vec::new();
         let mut marks = Vec::new();
+        let mut smart_highlights = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
             .state
             .extra_carets()
@@ -2360,6 +2410,33 @@ impl Element for EditorElement {
                 }
             }
 
+            // Smart highlight (occurrences of the selected word).
+            if !view.smart_matches.is_empty() {
+                let first_match = view.smart_matches.partition_point(|m| m.1 <= row_abs_start);
+                for &(m_start, m_end) in view.smart_matches.iter().skip(first_match) {
+                    if m_start >= row_abs_end {
+                        break;
+                    }
+                    if m_start >= m_end {
+                        continue;
+                    }
+                    let cs = m_start.max(row_abs_start).min(row_abs_end);
+                    let ce = m_end.min(row_abs_end).max(cs);
+                    let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                    let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
+                    let x1 = shaped.x_for_index(b1);
+                    let x2 = shaped.x_for_index(b2);
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        smart_highlights.push(fill(
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
+                            rgba(theme::SMART_HIGHLIGHT),
+                        ));
+                    }
+                }
+            }
+
             // Rectangular (column-mode) selection.
             if let Some((rl1, rc1, rl2, rc2)) = rect
                 && line >= rl1
@@ -2484,6 +2561,7 @@ impl Element for EditorElement {
             extra_carets,
             bookmarks,
             marks,
+            smart_highlights,
             char_width,
             line_height,
             focus_handle: view.focus_handle.clone(),
@@ -2515,6 +2593,9 @@ impl Element for EditorElement {
 
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
+        }
+        for quad in prepaint.smart_highlights.drain(..) {
+            window.paint_quad(quad);
         }
         for quad in prepaint.marks.drain(..) {
             window.paint_quad(quad);

@@ -21,4 +21,6 @@ pub const SEARCH_MATCH: u32 = 0xFFE97A99;
 pub const SEARCH_CURRENT: u32 = 0xFFB347CC;
 /// Persistent search-mark highlight.
 pub const MARK: u32 = 0xFFF176AA;
+/// Smart highlight (occurrences of the selected word).
+pub const SMART_HIGHLIGHT: u32 = 0x8AB4F855;
 pub const PANEL_BG: u32 = 0xF3F3F3;
