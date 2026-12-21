@@ -6,11 +6,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M5 エディタ UI の拡張）
+## 現在の状態（M6 プラグインと仕上げ）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
-  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings。クリックでドロップダウンを開き、既存アクションを実行。Tools / Macro / Run / Plugins / Window は未実装表示）
+  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run / Window / Help は未実装表示）
   - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
@@ -49,7 +49,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 文字コードは基本 5 種 + 全コードページ、言語は `langs.model.xml` の全言語（short name 表示）
   - 起動時に設定を読み込み、新規タブ・開いたファイルへタブ幅・スペース設定・自動インデントを適用。開いたファイルは最近使ったファイルへ記録して保存
   - Esc でドロップダウンを閉じる
-- シンタックスハイライト（M4）  - スタイル（`npp-core::style`）
+- シンタックスハイライト（M4）
+  - スタイル（`npp-core::style`）
     - 上流 `stylers.model.xml` を同梱し、`quick-xml` で初回のみ遅延解析（`StyleTable::embedded()`）
     - `<LexerStyles>` の `LexerType`（93 レクサー）と `WordsStyle`（1783 件）、`<GlobalStyles>` の `WidgetStyle` を取得
     - `StyleDef`（name / style_id / fg_color / bg_color / font_name / font_style / font_size / keyword_class）、`LexerStyle`、`StyleTable`
@@ -91,16 +92,26 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ローカライズ（`localization.cpp` 相当）
     - `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
     - メニュー・ダイアログのタイトル / ボタンを配線（全文字列の網羅は段階的）
+- プラグインと仕上げ（M6、一部持ち越し）
+  - プラグイン API（`npp-plugin`）
+    - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
+    - コマンドは Plugins メニューから実行し、本文を変換する。同梱プラグイン: Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）
+    - 動的 `.so` 読み込みは未対応（リンク同梱）
+  - セッション保存・復元（`npp-core::session`）
+    - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
+  - 自動保存・クラッシュ復旧（`npp-core::backup`）
+    - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
+  - バックエンド（X11 対応）
+    - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
+  - パッケージング
+    - `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
+    - Win32 ビルド（未検証）
+    - X11 の実機検証
+    - 動的プラグイン読み込み
     - ドキュメントマップ（`functionList` の一部）
     - word wrap 本体（設定項目のみで未適用）
     - ローカライズの全文字列網羅
-
-- プラグインと仕上げ（M6、進行中）
-  - プラグイン API（`npp-plugin`）: Rust ネイティブの `Plugin` トレイトと `PluginRegistry`。ドキュメント本文を変換するコマンドを公開し、Plugins メニューから実行。同梱プラグイン: Whitespace（トリム/タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（大文字/小文字/タイトル）、Line Tools（行番号付与/逆順/空行削除）
-  - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元（設定「Remember last session」に連動）。未保存タブの本文も保持（上限付き）
-  - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存の文書を一定間隔で `~/.config/notepadpp-rs/backup/` に退避し、クラッシュ後の起動時に復旧（保存・クリーンなタブのバックアップは削除）。設定で有効/無効・間隔を指定
-  - バックエンド: 既定は Wayland。`--features x11` で X11 も有効化（`libxkbcommon-x11-dev` が必要）。Win32 ビルドは未検証
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -129,7 +140,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M5）
+## キーバインド（M6）
 
 ```text
 Ctrl+N          新規タブ
@@ -192,6 +203,8 @@ cargo deb
 # AppImage は linuxdeploy 等で target/release/notepadpp-rs をラップして作成
 ```
 
+- `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
+- `--version` / `--help` に対応しています。
 - CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。
 - Win32 ビルドは未検証です（GPUI の Windows バックエンドは `windows-manifest` feature を要します）。
 

@@ -23,6 +23,7 @@ Scintilla EOL モード                 npp-core::eol                           
 PowerEditor/src/langs.model.xml      npp-core::language                         M3 実装済み（96 言語・コメント構文）
 Scintilla Document/Selection/Undo    npp-editor::editor                         M1 実装済み（基本操作・行操作）
 PowerEditor/src/Parameters.*         npp-core::config                           M3 実装済み（JSON + config.xml サブセット）
+PowerEditor/src/Notepad_plus.cpp     npp-core::session / npp-core::backup       M6 実装済み（session.json / backup/）
 ScintillaComponent/Buffer.*          npp-editor / npp-core に統合予定          一部
 ScintillaComponent/FindReplaceDlg.*  npp-core::find + npp-ui::app              M2 実装済み（検索・置換・カウント）
 ScintillaComponent/ScintillaEditView  npp-ui::editor_view                        M1 一部（検索ハイライトは M2、表示名テーブルは M3、構文ハイライトは M4 で参照）
@@ -33,9 +34,14 @@ PowerEditor/src/stylers.model.xml    npp-core::style                            
 PowerEditor/src/preferenceDlg.cpp    npp-ui（設定ダイアログ）                  M5 実装済み（npp-core::config 連携）
 PowerEditor/src/localization.*       npp-core::localization                    M5 実装済み（英語既定・lang.json 上書き）
 Plugins/ComparePlugin                npp-core::compare + npp-ui                M5 実装済み（LCS 行差分）
+MISC/PluginsManager/PluginInterface.h  npp-plugin（Rust ネイティブ ABI）        M6 新設（動的読み込みは将来）
 PowerEditor/src/WinControls/*        各ダイアログ（npp-ui）                    M5 一部（設定ダイアログのみ）
 lexilla/*                            npp-core::lexer（簡易トークナイザ）        M4 一部対応（Lexilla 完全移植は将来）
+-                                    npp-app / gpui_platform（Wayland / X11）  M6 実装済み（既定 Wayland、--features x11）
+PowerEditor/installer/*              profile.release / CI / パッケージング       M6 追加（cargo-deb / AppImage）
 ```
+
+`-` は上流に対応する C++ 実装が無い項目（例: GPUI バックエンド）を示します。
 
 ## マイルストーン
 
@@ -90,10 +96,13 @@ lexilla/*                            npp-core::lexer（簡易トークナイザ�
 - ローカライズ（`localization.cpp`）: `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き。メニュー・ダイアログのタイトル / ボタンを配線
 - 未対応（持ち越し）: ドキュメントマップ（`functionList` の一部）、word wrap 本体（設定項目のみで未適用）、ローカライズの全文字列網羅
 
-### M6: プラグインと仕上げ
-- プラグイン API の設計（Notepad++ の C++ プラグイン ABI は Win32 依存のため、Rust 向け ABI を新設）
-- セッション保存・復元、最近使ったファイル、自動保存
-- Windows バックエンド（X11 対応、Win32 ビルド）、パッケージング
+### M6: プラグインと仕上げ（完了、一部持ち越し）
+- プラグイン API（`npp-plugin` 新設）: Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）。コマンドは Plugins メニューから実行し本文を変換。同梱プラグインは Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）。動的 `.so` 読み込みは未対応（リンク同梱）
+- セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も保持（20 万文字上限）。設定「Remember last session」に連動
+- 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
+- X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
+- パッケージング: `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
+- 未対応（持ち越し）: Win32 ビルド（未検証）、X11 の実機検証、動的プラグイン読み込み、ドキュメントマップ（`functionList` の一部）、word wrap 本体（設定項目のみで未適用）、ローカライズの全文字列網羅
 
 ## 設計上の判断メモ
 
@@ -131,4 +140,18 @@ lexilla/*                            npp-core::lexer（簡易トークナイザ�
 - **ローカライズのキー方式**: UI 文字列は `npp-core::localization` の文字列テーブルをキーで参照し、既定は英語。
   `~/.config/notepadpp-rs/lang.json` があれば上書きする。現状はメニュー・ダイアログのタイトル / ボタンに限定し、
   全文字列の網羅は段階的に進める。
+- **プラグイン ABI の設計方針**: Notepad++ のプラグイン ABI（`MISC/PluginsManager/PluginInterface.h`）は Win32 / C++
+  依存のため、本プロジェクトは Rust ネイティブの `Plugin` トレイトを新設する（`npp-plugin`）。プラグインは
+  `PluginRegistry` に登録し、`PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を介して本文を読み書きする
+  コマンドを Plugins メニューから実行する。同梱プラグインはアプリへリンクする形で提供し、動的 `.so` 読み込みは
+  将来課題とする。
+- **セッションとバックアップの保存先・復旧順序**: セッションは `~/.config/notepadpp-rs/session.json` に
+  タブ（パス / 未保存本文・20 万文字上限）・カーソル位置・分割ビュー状態を保存し、引数なし起動時に復元する
+  （設定「Remember last session」に連動）。自動保存は未保存文書を `~/.config/notepadpp-rs/backup/` へ JSON 退避し、
+  起動時にセッション復元の**後**でバックアップを読み込んで復旧する。復旧した内容はセッションへ保存し直し、
+  保存済み / クリーンなタブのバックアップは削除する。
+- **リリースプロファイルと CI**: `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip とし、
+  `cargo build --release` のバイナリは約 25MB。`.github/workflows/ci.yml` が fmt / build / test を実行する。
+  配布は `cargo-deb` と AppImage（linuxdeploy 等）を想定する。Win32 ビルドは未検証で、GPUI の Windows
+  バックエンドは `windows-manifest` feature を要する。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
