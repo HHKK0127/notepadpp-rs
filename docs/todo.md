@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 5b697024c0f97b895c67b715edf902090fff456e -->
+<!-- hash: ff54ced5b34e74d913a0e75d03a3d3179d5e36df -->
 
 ## in_progress
 
@@ -192,6 +192,8 @@
   > Lexilla 第13段: Rust の raw 文字列（r"…" / r#"…"# / br#"…"#、行をまたいで保持。LexState に Copy な rust_raw: Option<u8> を追加）と Go のバッククォート文字列（複数行対応）に対応。テスト2件追加（計 147） commit: a3ae788
 - [x] `#15.14` M14 第14段: Swift の複数行文字列と raw 文字列（#"…"#）
   > Lexilla 第14段: Swift の複数行文字列（"""…"""）と raw 文字列（#"…"# / #"""…"""#、行をまたいで保持）に対応。LexState の rust_raw を raw_hashes/raw_triple へ一般化し Rust/Swift で共用。テスト1件追加（計 149） commit: 0580442
+- [x] `#15.15` M14 第15段: GDScript/Nim の複数行文字列、D のバッククォート、Raku の引用リテラル
+  > Lexilla 第15段: GDScript/Nim の複数行文字列（"""…"""）、D のバッククォート文字列、Raku の引用リテラル（q{}/qq{}/m{} 等）に対応。go_raw を backtick_raw へ改名し Go/D で共用。テスト2件追加（計 151） commit: 581d7ba
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
   > 計画書 docs/porting-plan.md に M15 として明記（全 13 トップメニューの項目整備・チェック表示・区切り線・Window タブ一覧・About ダイアログ）。
