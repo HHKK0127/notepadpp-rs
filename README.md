@@ -127,8 +127,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
-    - Win32 の実機検証（`--features windows` と CI の best-effort ビルドは用意）
-    - X11 の実機検証（`--features x11` と CI の best-effort ビルドは用意）
+    - Win32 の実機検証（CI の `windows-build` でコンパイルは検証済み）
+    - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
