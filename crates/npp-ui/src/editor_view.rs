@@ -634,6 +634,16 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether long lines wrap to the viewport width.
+    pub fn word_wrap(&self) -> bool {
+        self.word_wrap
+    }
+
+    /// Whether the line-number gutter is shown.
+    pub fn show_line_numbers(&self) -> bool {
+        self.show_line_numbers
+    }
+
     /// Enable/disable the caret-line highlight.
     pub fn set_highlight_active_line(&mut self, on: bool, cx: &mut Context<Self>) {
         self.highlight_active_line = on;

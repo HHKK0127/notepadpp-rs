@@ -99,9 +99,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
     - 名前付きマクロの保存・複数管理: 「マクロを保存…」で記録を名前付き保存し、Macro メニューから選択して再生。`~/.config/notepadpp-rs/macros.json` に永続化、「マクロの管理…」で再生・削除
-  - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings）
-    - クリックで開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生。他は未実装表示。Esc で閉じる
-    - File メニューに最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
+  - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）
+    - 全トップメニューに項目を整備し、区切り線でグループ化。状態を持つ項目（折り返し・行番号・アウトライン・ドキュメントマップ・分割・タブのピン・EOL / 文字コード / 言語・マクロ記録）は `✓` を表示
+    - File に最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
+    - Window に次のタブ / 前のタブ / タブを閉じると、開いているタブの一覧（クリックでアクティブ化、ピン `◆` と未保存 `●` を表示）
+    - Help に「About notepadpp-rs」（バージョン・ライセンス・上流の表記）と移植計画への項目。Esc で閉じる
   - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
   - タブ操作（View メニュー）: ピン留め（`◆` 表示・閉じられない）/ タブ色のサイクル（上部にアクセント）/ タブは幅に応じて複数行に折り返し
   - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）

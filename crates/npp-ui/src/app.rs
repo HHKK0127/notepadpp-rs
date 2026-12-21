@@ -148,6 +148,8 @@ enum MenuCommand {
     Save,
     SaveAs,
     CloseTab,
+    NextTab,
+    PrevTab,
     Quit,
     Undo,
     Redo,
@@ -186,6 +188,14 @@ enum MenuCommand {
     CycleTabColor,
     Print,
     PrintPreview,
+    /// Activate the tab at this index (Window menu).
+    ActivateTab(usize),
+    /// Open the About dialog.
+    About,
+    /// Toggle word wrap for the active document.
+    ToggleWordWrap,
+    /// Toggle the line-number gutter for the active document.
+    ToggleLineNumbers,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -199,6 +209,8 @@ enum MenuCommand {
     Language(Language),
     /// A greyed-out, non-clickable entry.
     Disabled,
+    /// A horizontal separator line.
+    Separator,
     /// A plugin command `(plugin_name, command_id)`.
     Plugin(String, String),
 }
@@ -297,6 +309,8 @@ pub struct NotepadApp {
     // ---- print -----------------------------------------------------------
     print_preview_open: bool,
     print_preview_text: String,
+    /// Whether the About dialog is open.
+    about_open: bool,
 }
 
 impl NotepadApp {
@@ -367,6 +381,7 @@ impl NotepadApp {
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
             print_preview_open: false,
             print_preview_text: String::new(),
+            about_open: false,
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -1548,6 +1563,10 @@ impl NotepadApp {
             self.print_preview_open = false;
             self.focus_active(window, cx);
             cx.notify();
+        } else if self.about_open {
+            self.about_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.compare_open {
             self.compare_open = false;
             self.focus_active(window, cx);
@@ -2568,6 +2587,8 @@ impl NotepadApp {
             MenuCommand::Save => self.on_save_file(&SaveFile, window, cx),
             MenuCommand::SaveAs => self.on_save_file_as(&SaveFileAs, window, cx),
             MenuCommand::CloseTab => self.on_close_tab(&CloseTab, window, cx),
+            MenuCommand::NextTab => self.on_next_tab(&NextTab, window, cx),
+            MenuCommand::PrevTab => self.on_prev_tab(&PrevTab, window, cx),
             MenuCommand::Quit => cx.quit(),
             MenuCommand::Undo => window.dispatch_action(Box::new(editor_view::Undo), cx),
             MenuCommand::Redo => window.dispatch_action(Box::new(editor_view::Redo), cx),
@@ -2643,6 +2664,27 @@ impl NotepadApp {
             MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
+            MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
+            MenuCommand::About => {
+                self.about_open = true;
+                cx.notify();
+            }
+            MenuCommand::ToggleWordWrap => {
+                if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+                    let on = !view.read(cx).word_wrap();
+                    let _ = view.update(cx, |v, cx| v.set_word_wrap(on, cx));
+                    self.config.word_wrap = on;
+                    let _ = self.config.save();
+                }
+            }
+            MenuCommand::ToggleLineNumbers => {
+                if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+                    let on = !view.read(cx).show_line_numbers();
+                    let _ = view.update(cx, |v, cx| v.set_show_line_numbers(on, cx));
+                    self.config.show_line_numbers = on;
+                    let _ = self.config.save();
+                }
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2656,9 +2698,51 @@ impl NotepadApp {
             MenuCommand::Encoding(encoding) => self.apply_encoding(encoding, cx),
             MenuCommand::Language(language) => self.apply_language(language, cx),
             MenuCommand::Disabled => {}
+            MenuCommand::Separator => {}
         }
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Whether a menu command should show a check mark.
+    fn menu_checked(&self, cmd: &MenuCommand, cx: &Context<Self>) -> bool {
+        match cmd {
+            MenuCommand::ToggleOutline => return self.outline_open,
+            MenuCommand::ToggleDocumentMap => return self.document_map_open,
+            MenuCommand::ToggleSplit => return self.split_open,
+            MenuCommand::ToggleTabPin => {
+                return self
+                    .tabs
+                    .get(self.active_index())
+                    .map(|t| t.pinned)
+                    .unwrap_or(false);
+            }
+            MenuCommand::ToggleWordWrap => {
+                return self
+                    .tabs
+                    .get(self.active_index())
+                    .map(|t| t.view.read(cx).word_wrap())
+                    .unwrap_or(false);
+            }
+            MenuCommand::ToggleLineNumbers => {
+                return self
+                    .tabs
+                    .get(self.active_index())
+                    .map(|t| t.view.read(cx).show_line_numbers())
+                    .unwrap_or(false);
+            }
+            _ => {}
+        }
+        let Some(tab) = self.tabs.get(self.active_index()) else {
+            return false;
+        };
+        let view = tab.view.read(cx);
+        match cmd {
+            MenuCommand::Eol(e) => view.state.eol() == *e,
+            MenuCommand::Encoding(enc) => view.state.encoding() == *enc,
+            MenuCommand::Language(lang) => view.state.language() == *lang,
+            _ => false,
+        }
     }
 
     fn render_menu_dropdown(
@@ -2705,6 +2789,7 @@ impl NotepadApp {
                         self.loc.get("menu.close_tab").to_string(),
                         "Ctrl+W",
                     ),
+                    (MenuCommand::Separator, String::new(), ""),
                     (
                         MenuCommand::Quit,
                         self.loc.get("menu.exit").to_string(),
@@ -2763,6 +2848,7 @@ impl NotepadApp {
                     self.loc.get("menu.select_all").to_string(),
                     "Ctrl+A",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::DuplicateLine,
                     self.loc.get("menu.duplicate_line").to_string(),
@@ -2793,6 +2879,7 @@ impl NotepadApp {
                     self.loc.get("menu.unindent").to_string(),
                     "Shift+Tab",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::Eol(Eol::Lf),
                     self.loc.get("menu.eol_lf").to_string(),
@@ -2808,6 +2895,7 @@ impl NotepadApp {
                     self.loc.get("menu.eol_cr").to_string(),
                     "",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::ColumnEditor,
                     self.loc.get("menu.column_editor").to_string(),
@@ -2835,6 +2923,7 @@ impl NotepadApp {
                     self.loc.get("menu.find_prev").to_string(),
                     "Shift+F3",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::GoToLine,
                     self.loc.get("menu.goto").to_string(),
@@ -2873,6 +2962,17 @@ impl NotepadApp {
             ],
             3 => vec![
                 (
+                    MenuCommand::ToggleWordWrap,
+                    self.loc.get("menu.word_wrap").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleLineNumbers,
+                    self.loc.get("menu.line_numbers").to_string(),
+                    "",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
+                (
                     MenuCommand::ToggleSplit,
                     self.loc.get("menu.split").to_string(),
                     "Ctrl+\\",
@@ -2887,6 +2987,7 @@ impl NotepadApp {
                     self.loc.get("menu.document_map").to_string(),
                     "Ctrl+Shift+M",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::ZoomIn,
                     self.loc.get("menu.zoom_in").to_string(),
@@ -2902,6 +3003,7 @@ impl NotepadApp {
                     self.loc.get("menu.zoom_reset").to_string(),
                     "Ctrl+0",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::ToggleTabPin,
                     self.loc.get("menu.tab_pin").to_string(),
@@ -2966,6 +3068,7 @@ impl NotepadApp {
                     self.loc.get("menu.settings_item").to_string(),
                     "Ctrl+,",
                 ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::UiLanguage,
                     self.loc.get("menu.ui_language").to_string(),
@@ -3020,6 +3123,7 @@ impl NotepadApp {
                         self.loc.get("menu.macro_play").to_string(),
                         "Ctrl+Shift+P",
                     ),
+                    (MenuCommand::Separator, String::new(), ""),
                     (
                         MenuCommand::SaveMacro,
                         self.loc.get("menu.macro_save").to_string(),
@@ -3038,6 +3142,53 @@ impl NotepadApp {
                 }
                 items
             }
+            11 => {
+                let mut items: Vec<Row> = vec![
+                    (
+                        MenuCommand::NextTab,
+                        self.loc.get("menu.next_tab").to_string(),
+                        "Ctrl+Tab",
+                    ),
+                    (
+                        MenuCommand::PrevTab,
+                        self.loc.get("menu.prev_tab").to_string(),
+                        "Ctrl+Shift+Tab",
+                    ),
+                    (
+                        MenuCommand::CloseTab,
+                        self.loc.get("menu.close_tab").to_string(),
+                        "Ctrl+W",
+                    ),
+                    (MenuCommand::Separator, String::new(), ""),
+                ];
+                for (i, tab) in self.tabs.iter().enumerate() {
+                    let (name, dirty) = {
+                        let v = tab.view.read(cx);
+                        (
+                            v.state
+                                .file_name()
+                                .unwrap_or_else(|| format!("new {}", tab.untitled_id)),
+                            v.state.is_dirty(),
+                        )
+                    };
+                    let pin = if tab.pinned { "◆ " } else { "" };
+                    let dot = if dirty { " ●" } else { "" };
+                    items.push((MenuCommand::ActivateTab(i), format!("{pin}{name}{dot}"), ""));
+                }
+                items
+            }
+            12 => vec![
+                (
+                    MenuCommand::About,
+                    self.loc.get("menu.about").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::Disabled,
+                    self.loc.get("menu.porting_plan").to_string(),
+                    "",
+                ),
+            ],
             _ => vec![(
                 MenuCommand::Disabled,
                 self.loc.get("menu.not_implemented").to_string(),
@@ -3058,7 +3209,16 @@ impl NotepadApp {
             .into_iter()
             .enumerate()
             .map(|(i, (cmd, label, shortcut))| {
+                if cmd == MenuCommand::Separator {
+                    return div()
+                        .w_full()
+                        .h(px(1.0))
+                        .my(px(3.0))
+                        .bg(rgb(theme::CHROME_BORDER))
+                        .into_any_element();
+                }
                 let disabled = cmd == MenuCommand::Disabled;
+                let checked = self.menu_checked(&cmd, cx);
                 let fg = if disabled {
                     rgb(theme::TEXT_MUTED)
                 } else {
@@ -3069,8 +3229,7 @@ impl NotepadApp {
                     .w_full()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(20.0))
+                    .gap(px(8.0))
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded_md()
@@ -3082,7 +3241,12 @@ impl NotepadApp {
                             this.run_menu_command(cmd.clone(), window, cx);
                         }
                     }))
-                    .child(label)
+                    .child(div().w(px(12.0)).flex_shrink_0().child(if checked {
+                        "✓"
+                    } else {
+                        ""
+                    }))
+                    .child(div().flex_1().min_w_0().child(label))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -4624,6 +4788,51 @@ impl NotepadApp {
             )
     }
 
+    fn render_about_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let version = env!("CARGO_PKG_VERSION");
+        let lines = [
+            format!("notepadpp-rs {version}"),
+            self.loc.get("about.port").to_string(),
+            String::new(),
+            self.loc.get("about.license").to_string(),
+            self.loc.get("about.upstream").to_string(),
+        ];
+        div()
+            .key_context("AboutPanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .children(lines.into_iter().map(|line| div().child(line)))
+                    .child(div().flex().justify_end().pt(px(6.0)).child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "about-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.about_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -4744,6 +4953,7 @@ impl Render for NotepadApp {
         let print_preview = self
             .print_preview_open
             .then(|| self.render_print_preview(cx));
+        let about_dialog = self.about_open.then(|| self.render_about_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -4812,6 +5022,7 @@ impl Render for NotepadApp {
             .children(ui_lang_dialog)
             .children(keys_dialog)
             .children(print_preview)
+            .children(about_dialog)
             .children(dialog)
     }
 }
