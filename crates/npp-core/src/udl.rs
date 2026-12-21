@@ -120,7 +120,7 @@ impl UdlDef {
     /// Whether `ext` (with or without a leading dot) is handled by this UDL.
     pub fn matches_extension(&self, ext: &str) -> bool {
         let ext = ext.trim_start_matches('.').to_ascii_lowercase();
-        !ext.is_empty() && self.extensions.iter().any(|e| *e == ext)
+        !ext.is_empty() && self.extensions.contains(&ext)
     }
 
     /// Words for a keyword class, if present.
@@ -208,20 +208,14 @@ fn parse_comments(def: &mut UdlDef, text: &str) {
         let (code, marker) = entry.split_at(2);
         let marker = marker.trim();
         match code {
-            "00" => {
-                if !marker.is_empty() {
-                    def.comment_line = Some(marker.to_string());
-                }
+            "00" if !marker.is_empty() => {
+                def.comment_line = Some(marker.to_string());
             }
-            "02" => {
-                if !marker.is_empty() {
-                    def.comment_start = Some(marker.to_string());
-                }
+            "02" if !marker.is_empty() => {
+                def.comment_start = Some(marker.to_string());
             }
-            "03" => {
-                if !marker.is_empty() {
-                    def.comment_end = Some(marker.to_string());
-                }
+            "03" if !marker.is_empty() => {
+                def.comment_end = Some(marker.to_string());
             }
             _ => {}
         }

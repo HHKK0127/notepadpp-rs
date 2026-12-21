@@ -261,10 +261,10 @@ impl Config {
 fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events::BytesStart<'_>) {
     match name {
         "TabSetting" => {
-            if let Some(size) = xml_attr(e, b"size").parse::<usize>().ok() {
-                if size > 0 {
-                    config.tab_width = size;
-                }
+            if let Ok(size) = xml_attr(e, b"size").parse::<usize>()
+                && size > 0
+            {
+                config.tab_width = size;
             }
             if let Some(v) = xml_bool(e, b"replaceBySpace") {
                 config.use_spaces = v;

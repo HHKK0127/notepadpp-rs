@@ -234,35 +234,37 @@ impl Lexer {
 
             // Block comment start (checked before the line comment so a
             // longer opener like Lua's `--[[` wins over `--`).
-            if let Some(cs) = &self.comment_start {
-                if !cs.is_empty() && starts_with(&chars, i, cs) {
-                    let e = i + cs.chars().count();
-                    match self
-                        .comment_end
-                        .as_deref()
-                        .and_then(|end| find_seq(&chars, e, end))
-                    {
-                        Some(pos) => {
-                            let ee = pos + self.comment_end.as_ref().unwrap().chars().count();
-                            tokens.push(Token::new(i, ee, TokenKind::Comment));
-                            i = ee;
-                        }
-                        None => {
-                            tokens.push(Token::new(i, e, TokenKind::Comment));
-                            state.in_block_comment = true;
-                            i = e;
-                        }
+            if let Some(cs) = &self.comment_start
+                && !cs.is_empty()
+                && starts_with(&chars, i, cs)
+            {
+                let e = i + cs.chars().count();
+                match self
+                    .comment_end
+                    .as_deref()
+                    .and_then(|end| find_seq(&chars, e, end))
+                {
+                    Some(pos) => {
+                        let ee = pos + self.comment_end.as_ref().unwrap().chars().count();
+                        tokens.push(Token::new(i, ee, TokenKind::Comment));
+                        i = ee;
                     }
-                    continue;
+                    None => {
+                        tokens.push(Token::new(i, e, TokenKind::Comment));
+                        state.in_block_comment = true;
+                        i = e;
+                    }
                 }
+                continue;
             }
             // Line comment.
-            if let Some(cl) = &self.comment_line {
-                if !cl.is_empty() && starts_with(&chars, i, cl) {
-                    tokens.push(Token::new(i, n, TokenKind::CommentLine));
-                    i = n;
-                    continue;
-                }
+            if let Some(cl) = &self.comment_line
+                && !cl.is_empty()
+                && starts_with(&chars, i, cl)
+            {
+                tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                i = n;
+                continue;
             }
 
             // Strings / chars.

@@ -357,10 +357,12 @@ fn strip_prefix<'a>(bytes: &'a [u8], prefix: &[u8]) -> &'a [u8] {
 }
 
 fn decode_utf16(bytes: &[u8], to_u16: fn([u8; 2]) -> u16) -> String {
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| to_u16([pair[0], pair[1]]))
-        .collect();
+    let mut units = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        units.push(to_u16([bytes[i], bytes[i + 1]]));
+        i += 2;
+    }
     String::from_utf16_lossy(&units)
 }
 

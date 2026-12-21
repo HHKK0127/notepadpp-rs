@@ -69,8 +69,8 @@ pub fn text_to_pdf(text: &str, title: &str) -> Vec<u8> {
     let xref_offset = out.len();
     out.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
     out.extend_from_slice(b"0000000000 65535 f \n");
-    for num in 1..=total_objs {
-        out.extend_from_slice(format!("{:010} 00000 n \n", offsets[num]).as_bytes());
+    for offset in &offsets[1..] {
+        out.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
     }
     let title = escape(title);
     let trailer = format!(

@@ -333,7 +333,7 @@ impl Plugin for LineToolsPlugin {
 
 fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
     let had_trailing = text.ends_with('\n');
-    let mut out = text.lines().map(|l| f(l)).collect::<Vec<_>>().join("\n");
+    let mut out = text.lines().map(&f).collect::<Vec<_>>().join("\n");
     if had_trailing {
         out.push('\n');
     }
