@@ -61,7 +61,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 行単位トークナイザ。行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）を持ち越し、行ごとにトークンと次行の状態を返す
     - `TokenKind`: `Default` / `Keyword` / `Type` / `Preprocessor` / `Number` / `String` / `Char` / `Operator` / `Comment` / `CommentLine` / `CommentDoc` / `Function`
     - キーワードは `langs.model.xml` の `instre1` / `instre2` → `Keyword`、`type1`〜`type4` → `Type`。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
-    - レクサー種別（`LexerKind`）: C 系（`c` / `cpp` / `cs` / `java` / `javascript` / `json` / `json5` / `rust` / `go` / `css` / `typescript` / `swift` など）、Python（`#` コメント・三重引用符文字列）、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` / `xml`）、Markdown
+    - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて Python・Markdown・コメント無しのデータ形式）。`langs.model.xml` の 41 言語で有効（例: C/C++/C#/Java/JS/JSON/Rust/Go/CSS/TS/Swift/PHP/ObjC/SQL/Haskell/Pascal/Python/Ruby/Perl/R/Tex/Erlang/MATLAB/Fortran/Lisp/PowerShell/YAML/TOML/ini/Makefile/HTML/XML など）
     - `TokenKind::style_names()` が `WordsStyle` 名の候補を返し、色を引く
   - 描画（`npp-ui`）
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画

@@ -123,7 +123,7 @@ pub struct Lexer {
 impl Lexer {
     /// Build a lexer for `language`, or `None` for plain text (no highlighting).
     pub fn for_language(language: Language) -> Option<Lexer> {
-        let kind = lexer_kind(language.lexer(), language.name())?;
+        let kind = lexer_kind(language)?;
         let mut keywords = HashSet::new();
         let mut types = HashSet::new();
         for (class, words) in language.keywords() {
@@ -202,15 +202,8 @@ impl Lexer {
                 continue;
             }
 
-            // Line comment.
-            if let Some(cl) = &self.comment_line {
-                if !cl.is_empty() && starts_with(&chars, i, cl) {
-                    tokens.push(Token::new(i, n, TokenKind::CommentLine));
-                    i = n;
-                    continue;
-                }
-            }
-            // Block comment start.
+            // Block comment start (checked before the line comment so a
+            // longer opener like Lua's `--[[` wins over `--`).
             if let Some(cs) = &self.comment_start {
                 if !cs.is_empty() && starts_with(&chars, i, cs) {
                     let e = i + cs.chars().count();
@@ -230,6 +223,14 @@ impl Lexer {
                             i = e;
                         }
                     }
+                    continue;
+                }
+            }
+            // Line comment.
+            if let Some(cl) = &self.comment_line {
+                if !cl.is_empty() && starts_with(&chars, i, cl) {
+                    tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                    i = n;
                     continue;
                 }
             }
@@ -473,28 +474,39 @@ impl Lexer {
     }
 }
 
-fn lexer_kind(lexer: &str, name: &str) -> Option<LexerKind> {
-    // Known model names first (some languages share a lexer id like "cpp").
-    match name {
-        "python" => return Some(LexerKind::Python),
-        "bash" | "yaml" | "toml" | "ini" | "makefile" | "batch" | "cmake" => {
-            return Some(LexerKind::Hash);
-        }
-        "xml" | "html" => return Some(LexerKind::Markup),
-        "c" | "cpp" | "cs" | "java" | "javascript" | "javascript.js" | "json" | "json5"
-        | "rust" | "go" | "css" | "typescript" | "swift" | "d" | "php" => {
-            return Some(LexerKind::CLike);
-        }
+/// Pick a tokenizer family from the language's comment syntax.
+///
+/// `langs.model.xml` gives every language its comment delimiters, so this
+/// covers most languages without hardcoding each one: `<!-- -->` → markup,
+/// `//` or `/* */` → C-like, any other line comment → hash, and a few
+/// special cases (Python, Markdown, comment-less data formats).
+fn lexer_kind(language: Language) -> Option<LexerKind> {
+    match language.name() {
+        "python" | "cython" => return Some(LexerKind::Python),
+        "markdown" => return Some(LexerKind::Markdown),
         _ => {}
     }
-    // Fall back to the lexer id from `_langNameInfoArray`.
-    match lexer {
-        "python" => Some(LexerKind::Python),
-        "bash" | "yaml" | "toml" | "ini" | "makefile" | "props" | "batch" => Some(LexerKind::Hash),
-        "markdown" => Some(LexerKind::Markdown),
-        "xml" | "hypertext" => Some(LexerKind::Markup),
-        "json" => Some(LexerKind::CLike),
-        "cpp" | "rust" | "go" | "css" | "sql" => Some(LexerKind::CLike),
+    if let Some(start) = language.comment_start() {
+        if start.starts_with("<!--") {
+            return Some(LexerKind::Markup);
+        }
+        // C-like block comments and their relatives.
+        for prefix in ["/*", "{-", "(*", "--[[", "{"] {
+            if start.starts_with(prefix) {
+                return Some(LexerKind::CLike);
+            }
+        }
+    }
+    if let Some(line) = language.comment_line() {
+        return Some(if line.starts_with("//") {
+            LexerKind::CLike
+        } else {
+            LexerKind::Hash
+        });
+    }
+    // No comment syntax: still tokenize strings/numbers for data formats.
+    match language.name() {
+        "json" | "json5" | "xml" | "html" => Some(LexerKind::CLike),
         _ => None,
     }
 }
@@ -656,6 +668,78 @@ mod tests {
         assert!(kinds.iter().any(|(k, _)| *k == TokenKind::Keyword));
         let kinds = tokens_of(&lexer, "<!-- c -->");
         assert_eq!(kinds[0].0, TokenKind::Comment);
+    }
+
+    #[test]
+    fn comment_syntax_drives_lexer_family() {
+        // Languages whose tokenizer is picked from their comment syntax.
+        for name in [
+            "cpp",
+            "c",
+            "java",
+            "javascript",
+            "json",
+            "rust",
+            "go",
+            "css",
+            "typescript",
+            "swift",
+            "python",
+            "bash",
+            "yaml",
+            "toml",
+            "ini",
+            "makefile",
+            "batch",
+            "cmake",
+            "ruby",
+            "perl",
+            "r",
+            "tex",
+            "erlang",
+            "matlab",
+            "fortran",
+            "lisp",
+            "powershell",
+            "sql",
+            "haskell",
+            "pascal",
+            "xml",
+            "html",
+            "php",
+            "objc",
+            "actionscript",
+            "vb",
+            "ada",
+            "asm",
+            "coffeescript",
+            "scheme",
+            "d",
+        ] {
+            let language = Language::from_name(name);
+            assert!(
+                Lexer::for_language(language).is_some(),
+                "{name} (model={}) should have a lexer",
+                language.name()
+            );
+        }
+    }
+
+    #[test]
+    fn sql_comments_and_pascal_block() {
+        let sql = Lexer::for_language(Language::from_name("sql")).unwrap();
+        let (tokens, _) = sql.tokenize_line("SELECT 1 -- note", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::CommentLine));
+        let (tokens, _) = sql.tokenize_line("a /* b */ c", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+
+        let pascal = Lexer::for_language(Language::from_name("pascal")).unwrap();
+        let (tokens, _) = pascal.tokenize_line("x := 1 { note } y", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+
+        let tex = Lexer::for_language(Language::from_name("tex")).unwrap();
+        let (tokens, _) = tex.tokenize_line("\\section{a} % note", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::CommentLine));
     }
 
     #[test]
