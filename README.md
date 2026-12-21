@@ -28,6 +28,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - リテラル / 正規表現（`regex` クレート）
   - 大文字小文字の区別、単語単位、ループ（折り返し）、選択範囲内、後方検索
   - Find Next / Find Prev / Count / Replace / Replace All
+  - インクリメンタル検索: 検索欄に入力すると、その場で次の一致へ移動してハイライト（入力のたびに更新）
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）

@@ -185,6 +185,10 @@ pub struct NotepadApp {
     wrap_around: bool,
     in_selection: bool,
     backward: bool,
+    /// Caret position the incremental search anchors at.
+    incr_anchor: Option<usize>,
+    /// Last find-field value seen (to detect real edits).
+    last_find_query: String,
     /// Original selection captured when an "In selection" search starts.
     search_scope: Option<(usize, usize)>,
     /// Whether the "In selection" scope has been captured for this search.
@@ -249,6 +253,8 @@ impl NotepadApp {
             wrap_around: true,
             in_selection: false,
             backward: false,
+            incr_anchor: None,
+            last_find_query: String::new(),
             search_scope: None,
             search_scope_ready: false,
             config: Config::load(),
@@ -310,6 +316,11 @@ impl NotepadApp {
             }
         }
         app.start_autosave(cx);
+        let find_input = app.find_input.clone();
+        app.subscriptions
+            .push(cx.observe(&find_input, |this, _input, cx| {
+                this.on_find_input_changed(cx);
+            }));
         app
     }
 
@@ -830,6 +841,7 @@ impl NotepadApp {
     }
 
     fn do_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.incr_anchor = None;
         let pattern = self.pattern(cx);
         if pattern.is_empty() {
             self.find_open = true;
@@ -884,6 +896,88 @@ impl NotepadApp {
                 .rposition(|&(_, end)| end <= sel_start)
                 .unwrap_or(matches.len() - 1)
         };
+        let (match_start, match_end) = matches[index];
+        let total = matches.len();
+        let _ = view.update(cx, |v, cx| {
+            v.state.set_selection(match_start, match_end);
+            v.set_search_highlights(matches, Some(index), cx);
+            v.reveal_cursor(cx);
+        });
+        self.status_message = Some(format!(
+            "Match {} of {} for \"{pattern}\"",
+            index + 1,
+            total
+        ));
+        cx.notify();
+    }
+
+    /// React to edits in the find field (incremental search).
+    fn on_find_input_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let query = self.pattern(cx);
+        if query == self.last_find_query {
+            return;
+        }
+        if self.last_find_query.is_empty() && !query.is_empty() {
+            // Re-anchor when the query starts from empty.
+            self.incr_anchor = None;
+        }
+        self.last_find_query = query;
+        self.incremental_find(cx);
+    }
+
+    /// Highlight and select the first match at/after the anchor (incremental).
+    fn incremental_find(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        if pattern.is_empty() {
+            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            self.status_message = None;
+            cx.notify();
+            return;
+        }
+        let anchor = match self.incr_anchor {
+            Some(a) => a,
+            None => {
+                let a = view.read(cx).state.selection().0;
+                self.incr_anchor = Some(a);
+                a
+            }
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope);
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+                let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
+        };
+        if matches.is_empty() {
+            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            cx.notify();
+            return;
+        }
+        let index = matches
+            .iter()
+            .position(|&(start, _)| start >= anchor)
+            .unwrap_or(0);
         let (match_start, match_end) = matches[index];
         let total = matches.len();
         let _ = view.update(cx, |v, cx| {
@@ -1089,6 +1183,8 @@ impl NotepadApp {
         self.goto_open = false;
         self.search_scope = None;
         self.search_scope_ready = false;
+        self.incr_anchor = None;
+        self.last_find_query = self.pattern(cx);
         self.focus_find_input(window, cx);
         cx.notify();
     }
@@ -1099,6 +1195,8 @@ impl NotepadApp {
         self.goto_open = false;
         self.search_scope = None;
         self.search_scope_ready = false;
+        self.incr_anchor = None;
+        self.last_find_query = self.pattern(cx);
         self.focus_find_input(window, cx);
         cx.notify();
     }
