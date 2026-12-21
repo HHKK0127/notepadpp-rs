@@ -36,7 +36,7 @@ PowerEditor/src/localization.*       npp-core::localization                    M
 Plugins/ComparePlugin                npp-core::compare + npp-ui                M5 実装済み（LCS 行差分）
 MISC/PluginsManager/PluginInterface.h  npp-plugin（Rust ネイティブ ABI + C ABI）  M6 新設、M13 で動的 .so 読み込みに対応
 PowerEditor/src/WinControls/*        各ダイアログ（npp-ui）                    M5 一部（設定ダイアログのみ）
-lexilla/*                            npp-core::lexer（簡易トークナイザ）        M4 一部対応（Lexilla 完全移植は将来）
+lexilla/*                            npp-core::lexer（行単位トークナイザ）      M4 一部対応（M14 で段階的に拡充中。完全移植は将来）
 -                                    npp-app / gpui_platform（Wayland / X11）  M6 実装済み（既定 Wayland、--features x11）
 PowerEditor/installer/*              profile.release / CI / パッケージング       M6 追加、M13 で tarball / release CI / cargo-deb メタデータ
 ```
@@ -164,10 +164,20 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   8. C# の生文字列（`"""…"""`）、Lua の長文字列（`[[…]]` / `[==[…]==]`）
   9. Ruby / Perl の正規表現リテラル、SQL のドル引用文字列（`$$…$$` / `$tag$…$tag$`）
   10. Rust のライフタイム（`'a` / `'static`）、Ruby の `%`-リテラル、Perl の引用リテラル（`q{…}` 等）
-- 未対応: 言語ごとの細部（`s///` の 2 部構成、複数行 C# verbatim、C# 補間付き生文字列の厳密な扱い等）
+  11. Perl の 2 部構成リテラル（`s///` / `tr///` / `y///`）、複数行にまたがる C# verbatim 文字列
+- 未対応: 言語ごとの細部（C# 補間付き生文字列の厳密な扱い、言語別の演算子・型の色分け等）
 
-### 追加整備（マイルストーン外）
-- メニューの作り込み: 全 13 トップメニューの項目整備、`✓` チェック表示、区切り線、Window のタブ一覧、Help の About ダイアログ
+### M15: メニューの作り込み（完了）
+- 全 13 トップメニューの項目整備、`✓` チェック表示、区切り線、Window のタブ一覧、Help の About ダイアログ
+- ツールバーは設けず、メニューバーのドロップダウンから既存アクションを実行する
+
+### M16: 未実装 UI 機能の実装（完了）
+- 右クリックのコンテキストメニュー（エディタ）、縦スクロールバーのドラッグ / トラッククリック
+- 検索・置換の履歴（`config.find_history` / `replace_history`）、Find in Files（`npp-core::find_in_files`）
+- スマートハイライト（選択語の出現を強調）、変更履歴マーク（未保存の変更行をガターに表示）
+- 全画面（F11）と集中モード（chrome を隠す）、フォルダツリー（View の「フォルダを開く…」）
+- スタイル設定 UI（`stylers.json` の色・フォント上書き）
+- 未対応: 常に手前（always on top）は GPUI 0.3.0 に API が無いため未実装
 
 ## 設計上の判断メモ
 
