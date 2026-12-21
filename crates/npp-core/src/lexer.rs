@@ -178,8 +178,11 @@ pub struct LexState {
     /// Inside a multi-line C# verbatim string (`@"…"`), where `""` is an
     /// escaped quote and backslashes are literal.
     pub in_verbatim: bool,
-    /// Inside a multi-line Rust raw string; the number of `#` in the delimiter.
-    pub rust_raw: Option<u8>,
+    /// Inside a multi-line raw string (Rust `r#"…"#` / Swift `#"…"#`); the
+    /// number of `#` in the delimiter.
+    pub raw_hashes: Option<u8>,
+    /// Whether the raw string uses a `"""` delimiter (Swift).
+    pub raw_triple: bool,
 }
 
 /// Which tokenizer family a language uses.
@@ -229,6 +232,8 @@ pub struct Lexer {
     rust_raw_string: bool,
     /// Whether Go backtick raw strings (`` `…` ``) are recognised (`go`).
     go_raw: bool,
+    /// Whether Swift raw strings (`#"…"#`, `#"""…"""#`) are recognised.
+    swift_raw: bool,
     /// Whether Ruby `%`-literals (`%w[…]`, `%q(…)`, `%r{…}`) are recognised.
     ruby_percent: bool,
     /// Whether Perl quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
@@ -274,6 +279,7 @@ impl Lexer {
                     || name.starts_with("groovy")
                     || name.starts_with("cython")
                     || name.starts_with("cs")
+                    || name.starts_with("swift")
             },
             cpp_raw_string: language.name() == "cpp",
             csharp_strings: language.name() == "cs",
@@ -283,6 +289,7 @@ impl Lexer {
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             go_raw: language.name() == "go",
+            swift_raw: language.name() == "swift",
             ruby_percent: language.name() == "ruby",
             perl_quote: language.name() == "perl",
         })
@@ -326,6 +333,7 @@ impl Lexer {
             rust_lifetime: false,
             rust_raw_string: false,
             go_raw: false,
+            swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
         }
@@ -399,13 +407,14 @@ impl Lexer {
                 }
                 continue;
             }
-            // Continue a multi-line Rust raw string (`r#"…"#`).
-            if let Some(hashes) = state.rust_raw {
-                match find_rust_raw_close(&chars, 0, hashes) {
+            // Continue a multi-line raw string (Rust `r#"…"#` / Swift `#"…"#`).
+            if let Some(hashes) = state.raw_hashes {
+                match find_raw_close(&chars, 0, hashes, state.raw_triple) {
                     Some(e) => {
                         tokens.push(Token::new(0, e, TokenKind::String));
                         i = e;
-                        state.rust_raw = None;
+                        state.raw_hashes = None;
+                        state.raw_triple = false;
                     }
                     None => {
                         tokens.push(Token::new(0, n, TokenKind::String));
@@ -667,7 +676,8 @@ impl Lexer {
                     i = end;
                     prev_value = true;
                     if !closed {
-                        state.rust_raw = Some(hashes);
+                        state.raw_hashes = Some(hashes);
+                        state.raw_triple = false;
                     }
                     continue;
                 }
@@ -707,6 +717,21 @@ impl Lexer {
                     tokens.push(Token::new(i, j, kind));
                 }
                 i = j;
+                continue;
+            }
+
+            // Swift raw strings (`#"…"#`, `#"""…"""#`).
+            if self.swift_raw
+                && c == '#'
+                && let Some((end, closed, hashes, triple)) = scan_swift_raw(&chars, i)
+            {
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                prev_value = true;
+                if !closed {
+                    state.raw_hashes = Some(hashes);
+                    state.raw_triple = triple;
+                }
                 continue;
             }
 
@@ -1431,19 +1456,50 @@ fn scan_rust_raw(chars: &[char], start: usize) -> Option<(usize, bool, u8)> {
     if j >= n || chars[j] != '"' {
         return None;
     }
-    match find_rust_raw_close(chars, j + 1, hashes) {
+    match find_raw_close(chars, j + 1, hashes, false) {
         Some(end) => Some((end, true, hashes)),
         None => Some((n, false, hashes)),
     }
 }
 
-/// Find the close of a Rust raw string (`"` + `hashes` `#`) from `start`.
-fn find_rust_raw_close(chars: &[char], start: usize, hashes: u8) -> Option<usize> {
+/// Scan a Swift raw string opener at `i` (the first `#`). Returns
+/// `(end, closed, hashes, triple)`.
+fn scan_swift_raw(chars: &[char], i: usize) -> Option<(usize, bool, u8, bool)> {
+    let n = chars.len();
+    let mut j = i;
+    let mut hashes = 0u8;
+    while j < n && chars[j] == '#' {
+        hashes = hashes.saturating_add(1);
+        j += 1;
+    }
+    if j >= n || chars[j] != '"' {
+        return None;
+    }
+    let triple = starts_with(chars, j, "\"\"\"");
+    let body = if triple { j + 3 } else { j + 1 };
+    match find_raw_close(chars, body, hashes, triple) {
+        Some(end) => Some((end, true, hashes, triple)),
+        None => Some((n, false, hashes, triple)),
+    }
+}
+
+/// Find the close of a raw string from `start`: `"` (or `"""` when
+/// `triple`) followed by `hashes` `#`.
+fn find_raw_close(chars: &[char], start: usize, hashes: u8, triple: bool) -> Option<usize> {
     let n = chars.len();
     let mut k = start;
     while k < n {
         if chars[k] == '"' {
-            let mut m = k + 1;
+            let quote_len = if triple {
+                if !starts_with(chars, k, "\"\"\"") {
+                    k += 1;
+                    continue;
+                }
+                3
+            } else {
+                1
+            };
+            let mut m = k + quote_len;
             let mut seen = 0u8;
             while m < n && seen < hashes && chars[m] == '#' {
                 seen += 1;
@@ -1780,6 +1836,30 @@ mod tests {
     }
 
     #[test]
+    fn swift_multiline_and_raw_strings() {
+        let lexer = lexer("swift");
+        // A `"""` multi-line string carries over.
+        let (_, state) = lexer.tokenize_line("let s = \"\"\"line1", LexState::default());
+        assert!(state.in_triple);
+        // A raw string may embed quotes: `#"a"b"#`.
+        let kinds = tokens_of(&lexer, "let r = #\"a\"b\"#");
+        assert!(
+            kinds.contains(&(TokenKind::String, "#\"a\"b\"#".to_string())),
+            "{kinds:?}"
+        );
+        // A multi-line raw string carries over.
+        let (_, state) = lexer.tokenize_line("let t = #\"\"\"line1", LexState::default());
+        assert_eq!(state.raw_hashes, Some(1));
+        assert!(state.raw_triple);
+        let (tokens, state) = lexer.tokenize_line("line2\"\"\"#", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert_eq!(state.raw_hashes, None);
+    }
+
+    #[test]
     fn rust_raw_strings() {
         let lexer = lexer("rust");
         let kinds = tokens_of(&lexer, "let s = r\"\\d+\";");
@@ -1794,13 +1874,13 @@ mod tests {
         );
         // A raw string may span lines.
         let (_, state) = lexer.tokenize_line("let s = r#\"line1", LexState::default());
-        assert_eq!(state.rust_raw, Some(1));
+        assert_eq!(state.raw_hashes, Some(1));
         let (tokens, state) = lexer.tokenize_line("line2\"#;", state);
         assert!(
             tokens.iter().any(|t| t.kind == TokenKind::String),
             "{tokens:?}"
         );
-        assert_eq!(state.rust_raw, None);
+        assert_eq!(state.raw_hashes, None);
     }
 
     #[test]
@@ -2064,6 +2144,7 @@ mod tests {
             rust_lifetime: false,
             rust_raw_string: false,
             go_raw: false,
+            swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
         };
