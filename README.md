@@ -31,6 +31,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - インクリメンタル検索: 検索欄に入力すると、その場で次の一致へ移動してハイライト（入力のたびに更新）
   - ブックマーク: 行のブックマーク（ガター左の青い印をクリック、または Ctrl+F2）。F2 / Shift+F2 で前後のブックマークへ移動、検索メニューから全解除
   - 検索マーク: 「Mark All」で全一致を黄色くマーク（持続表示）、「Clear Marks」または検索メニューから解除。編集すると自動で消える
+  - 検索履歴: Find / Replace の▼ボタンで直近の検索語・置換語（各 20 件）を表示し、クリックで入力欄へ反映（`config.find_history` / `replace_history`）
+  - Find in Files（Ctrl+Shift+F / Search メニュー）: フォルダを再帰走査して一致行を一覧表示し、クリックで該当ファイルの該当行へ（`npp-core::find_in_files`。バイナリ・5MB 超・隠しは除外）
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
@@ -100,6 +102,13 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
     - 名前付きマクロの保存・複数管理: 「マクロを保存…」で記録を名前付き保存し、Macro メニューから選択して再生。`~/.config/notepadpp-rs/macros.json` に永続化、「マクロの管理…」で再生・削除
+  - コンテキストメニュー: エディタ上で右クリック（Undo/Redo/Cut/Copy/Paste/Select All/行複製・削除・上下移動/ブックマーク切替。左クリックまたは Esc で閉じる）
+  - スマートハイライト: 単語を選択するとその語の出現を強調（`version` と語でキャッシュ、2MB 超は無効）
+  - 変更履歴マーク: 未保存の変更行をガター右端にオレンジのバーで表示（保存でクリア）
+  - スクロールバーのドラッグ: 縦スクロールバーのつまみをドラッグ、トラックのクリックでその位置へジャンプ
+  - 全画面（F11 / View メニュー）と集中モード（メニュー・ツールバー・タブ・ステータス・パネルを隠す）
+  - フォルダツリー（View メニュー「フォルダを開く…」）: 左パネルにフォルダ内容をツリー表示し、ディレクトリは開閉、ファイルはクリックで開く
+  - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）
     - 全トップメニューに項目を整備し、区切り線でグループ化。状態を持つ項目（折り返し・行番号・アウトライン・ドキュメントマップ・分割・タブのピン・EOL / 文字コード / 言語・マクロ記録）は `✓` を表示
     - File に最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
@@ -132,6 +141,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 未対応（持ち越し）
     - Win32 の実機検証（CI の `windows-build` でコンパイルは検証済み）
     - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
+    - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
+    - スペルチェック / FTP・クラウド / プロジェクト管理: 未実装（上流でも巨大な別機能）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
