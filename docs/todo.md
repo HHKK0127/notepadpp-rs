@@ -2,14 +2,13 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 02e288620e4f4d479c262b36fe230ed313d4d946 -->
+<!-- hash: e819337233d60b2b09cad5bfd4e42cfaa6ec5058 -->
 
 ## todo
 
 - [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
 - [ ] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
 - [ ] `#14.03` X11 バックエンドの実機検証
-- [ ] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
 - [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 
 ## done
@@ -158,4 +157,6 @@
   > ドキュメントマップを改良（行長の横棒から代表行テキストの縮小描画へ。160 バケット・4px フォント・52 文字。version でキャッシュ。50k 行で起動確認） commit: 510a577
 - [x] `#14.01` 動的プラグイン読み込み（.so / dylib / dll）とプラグインマネージャ UI
   > 動的プラグイン読み込みを実装（npp-plugin::dynamic が libloading で plugins/*.so を読み込み、C ABI npp_plugin_vtable を検証。Plugins メニューに動的コマンドを追加し、組み込みで見つからない場合は動的へフォールバック。例プラグイン plugins/reverse を同梱。ロード/実行のテスト付き） commit: 145e3ea
+- [x] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
+  > 配布パッケージを追加（scripts/package-tarball.sh で tarball 生成、packaging/ に .desktop と SVG アイコン、.github/workflows/release.yml で v* タグ時に Release 添付、npp-app に [package.metadata.deb]。ローカルで release ビルドと tarball 内容を検証。CI のフォーマット違反も修正し緑化） commit: f5d8b47
 
