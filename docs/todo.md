@@ -2,11 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: ac8ac15c86b9b060ee92dd994528a9f96151d292 -->
+<!-- hash: 875fbc5961fa24f0ed168d97b45170a03078b724 -->
 
 ## todo
 
-- [ ] `#13.01` 印刷 / 印刷プレビュー
 - [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
 - [ ] `#14.01` 動的プラグイン読み込み（.so / dylib / dll）とプラグインマネージャ UI
 - [ ] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
@@ -150,6 +149,8 @@
   > UI 言語切替を実装（config.lang に保存、Localization::load_named と available_languages で lang/*.json を列挙。Settings メニュー「UI Language…」のダイアログで選択、即時反映。テスト1件追加） commit: 1a19564
 - [x] `   #13` M12: 出力・UI の完成（印刷・ズーム・タブ操作・マップ改良）
   > M12 完了（印刷・ズーム・タブ操作・ドキュメントマップ改良） commit: 93f79af
+- [x] `#13.01` 印刷 / 印刷プレビュー
+  > 印刷を実装（npp-core::pdf に依存なしの PDF 1.4 ライタ。A4 Courier 10pt・自動折り返し・複数ページ。File メニュー Print/Ctrl+P で PDF を生成して xdg-open、Print Preview で 1 ページ目をモーダル表示。PDF 構造のテスト3件） commit: 93f79af
 - [x] `#13.02` ズーム（Ctrl+ホイール / 表示メニュー）
   > ズームを実装（EditorView に zoom 倍率、set_zoom/zoom_in/zoom_out/zoom_reset。行高に反映。Ctrl+ホイールと Ctrl+=/-/0、View メニューに項目。40%〜400% でクランプ） commit: e4dd1e0
 - [x] `#13.03` タブのピン留め・タブ色・複数行タブ
