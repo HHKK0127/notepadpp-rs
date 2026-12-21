@@ -92,6 +92,29 @@ impl Render for TabDragPreview {
     }
 }
 
+/// Commands whose key binding can be changed in the UI: `(id, label key, default)`.
+const REBINDABLE_KEYS: &[(&str, &str, &str)] = &[
+    ("new", "menu.new", "ctrl-n"),
+    ("open", "menu.open", "ctrl-o"),
+    ("save", "menu.save", "ctrl-s"),
+    ("save_as", "menu.save_as", "ctrl-shift-s"),
+    ("close_tab", "menu.close_tab", "ctrl-w"),
+    ("quit", "menu.exit", "ctrl-q"),
+    ("find", "menu.find", "ctrl-f"),
+    ("replace", "menu.replace", "ctrl-h"),
+    ("goto", "menu.goto", "ctrl-g"),
+    ("settings", "menu.settings_item", "ctrl-,"),
+    ("split", "menu.split", "ctrl-\\"),
+    ("outline", "menu.function_list", "ctrl-shift-o"),
+    ("document_map", "menu.document_map", "ctrl-shift-m"),
+    ("column_editor", "menu.column_editor", "alt-c"),
+    ("macro_record", "menu.macro_record", "ctrl-shift-r"),
+    ("macro_play", "menu.macro_play", "ctrl-shift-p"),
+    ("compare", "menu.compare", "alt-d"),
+    ("find_next", "menu.find_next", "f3"),
+    ("find_prev", "menu.find_prev", "shift-f3"),
+];
+
 /// Top-level menu labels (order matters; index == menu id).
 const MENU_KEYS: [&str; 13] = [
     "menu.file",
@@ -147,6 +170,7 @@ enum MenuCommand {
     OpenRecent(usize),
     ClearRecent,
     UiLanguage,
+    KeyBindings,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -248,6 +272,11 @@ pub struct NotepadApp {
     udl_table: npp_core::udl::UdlTable,
     /// Whether the UI-language picker is open.
     ui_lang_open: bool,
+    /// Whether the key-binding editor is open.
+    keys_open: bool,
+    /// Selected row in the key-binding editor.
+    keys_selected: Option<usize>,
+    keys_input: gpui::Entity<TextInput>,
 }
 
 impl NotepadApp {
@@ -309,6 +338,9 @@ impl NotepadApp {
             macro_manage_open: false,
             udl_table: npp_core::udl::UdlTable::load(),
             ui_lang_open: false,
+            keys_open: false,
+            keys_selected: None,
+            keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -1360,6 +1392,10 @@ impl NotepadApp {
             self.ui_lang_open = false;
             self.focus_active(window, cx);
             cx.notify();
+        } else if self.keys_open {
+            self.keys_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.compare_open {
             self.compare_open = false;
             self.focus_active(window, cx);
@@ -2402,6 +2438,11 @@ impl NotepadApp {
                 self.ui_lang_open = true;
                 cx.notify();
             }
+            MenuCommand::KeyBindings => {
+                self.keys_open = true;
+                self.keys_selected = None;
+                cx.notify();
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2693,6 +2734,11 @@ impl NotepadApp {
                 (
                     MenuCommand::UiLanguage,
                     self.loc.get("menu.ui_language").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::KeyBindings,
+                    self.loc.get("menu.key_bindings").to_string(),
                     "",
                 ),
             ],
@@ -4045,6 +4091,166 @@ impl NotepadApp {
         cx.notify();
     }
 
+    /// Current key for a rebindable command (override or default).
+    fn current_key(&self, id: &str, default: &str) -> String {
+        self.config
+            .keybindings
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| default.to_string())
+    }
+
+    /// Select a key-binding row and load its key into the input.
+    fn select_key_binding(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.keys_selected = Some(index);
+        if let Some((id, _, default)) = REBINDABLE_KEYS.get(index) {
+            let key = self.current_key(id, default);
+            let _ = self
+                .keys_input
+                .update(cx, |input, cx| input.set_value(key, cx));
+        }
+        cx.notify();
+    }
+
+    /// Apply the input key to the selected command.
+    fn apply_key_binding(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.keys_selected else {
+            return;
+        };
+        let Some((id, _, _)) = REBINDABLE_KEYS.get(index) else {
+            return;
+        };
+        let key = self.keys_input.read(cx).value().trim().to_string();
+        if key.is_empty() {
+            return;
+        }
+        let leaked: &'static str = Box::leak(key.clone().into_boxed_str());
+        if gpui::Keystroke::parse(leaked).is_err() {
+            self.status_message = Some(format!("Invalid keystroke: {key}"));
+            cx.notify();
+            return;
+        }
+        self.config
+            .keybindings
+            .insert((*id).to_string(), key.clone());
+        let _ = self.config.save();
+        self.status_message = Some(format!("Bound \"{id}\" to {key} (restart to apply)"));
+        cx.notify();
+    }
+
+    /// Remove the override for the selected command (restore the default).
+    fn reset_key_binding(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.keys_selected else {
+            return;
+        };
+        let Some((id, _, default)) = REBINDABLE_KEYS.get(index) else {
+            return;
+        };
+        self.config.keybindings.remove(*id);
+        let _ = self.config.save();
+        let _ = self
+            .keys_input
+            .update(cx, |input, cx| input.set_value(default.to_string(), cx));
+        self.status_message = Some(format!("Reset \"{id}\" to {default}"));
+        cx.notify();
+    }
+
+    fn render_keys_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let rows: Vec<gpui::AnyElement> = REBINDABLE_KEYS
+            .iter()
+            .enumerate()
+            .map(|(i, (id, label_key, default))| {
+                let label = self.loc.get(label_key).to_string();
+                let key = self.current_key(id, default);
+                let selected = self.keys_selected == Some(i);
+                let row = div()
+                    .id(("keybind", i))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.select_key_binding(i, cx);
+                    }))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(key));
+                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                row.into_any_element()
+            })
+            .collect();
+        div()
+            .key_context("KeysPanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .max_h(px(520.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .text_sm()
+                    .text_color(rgb(theme::TEXT))
+                    .child(self.loc.get("dialog.key_bindings").to_string())
+                    .children(rows)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.keys_input.clone()),
+                            )
+                            .child(dialog_button(
+                                self.loc.get("button.apply").to_string(),
+                                "keys-apply",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.apply_key_binding(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.reset").to_string(),
+                                "keys-reset",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.reset_key_binding(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "keys-close",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.keys_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_confirm_dialog(
         &mut self,
         index: usize,
@@ -4161,6 +4367,7 @@ impl Render for NotepadApp {
             .macro_manage_open
             .then(|| self.render_macro_manage_dialog(cx));
         let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
+        let keys_dialog = self.keys_open.then(|| self.render_keys_dialog(cx));
 
         div()
             .key_context("NotepadApp")
@@ -4226,6 +4433,7 @@ impl Render for NotepadApp {
             .children(macro_name_dialog)
             .children(macro_manage_dialog)
             .children(ui_lang_dialog)
+            .children(keys_dialog)
             .children(dialog)
     }
 }
@@ -4478,30 +4686,43 @@ fn toolbar_button(
         .child(label)
 }
 
-fn register_key_bindings(cx: &mut App) {
+fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<String, String>) {
+    let kb = |id: &str, default: &'static str| -> &'static str {
+        match overrides.get(id) {
+            Some(key) => {
+                let leaked: &'static str = Box::leak(key.clone().into_boxed_str());
+                if gpui::Keystroke::parse(leaked).is_ok() {
+                    leaked
+                } else {
+                    default
+                }
+            }
+            None => default,
+        }
+    };
     cx.bind_keys([
-        KeyBinding::new("ctrl-n", NewTab, None),
-        KeyBinding::new("ctrl-o", OpenFile, None),
-        KeyBinding::new("ctrl-s", SaveFile, None),
-        KeyBinding::new("ctrl-shift-s", SaveFileAs, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("ctrl-q", QuitApp, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
-        KeyBinding::new("ctrl-f", OpenFind, None),
-        KeyBinding::new("ctrl-h", OpenReplace, None),
-        KeyBinding::new("ctrl-g", OpenGoToLine, None),
-        KeyBinding::new("ctrl-,", OpenSettings, None),
-        KeyBinding::new("ctrl-\\", ToggleSplit, None),
-        KeyBinding::new("ctrl-shift-o", ToggleOutline, None),
-        KeyBinding::new("ctrl-shift-m", ToggleDocumentMap, None),
-        KeyBinding::new("alt-c", OpenColumnEditor, None),
-        KeyBinding::new("ctrl-shift-r", MacroRecord, None),
-        KeyBinding::new("ctrl-shift-p", MacroPlay, None),
-        KeyBinding::new("alt-d", CompareFiles, None),
-        KeyBinding::new("f3", FindNext, None),
-        KeyBinding::new("shift-f3", FindPrev, None),
-        KeyBinding::new("escape", ClosePanel, None),
+        KeyBinding::new(kb("new", "ctrl-n"), NewTab, None),
+        KeyBinding::new(kb("open", "ctrl-o"), OpenFile, None),
+        KeyBinding::new(kb("save", "ctrl-s"), SaveFile, None),
+        KeyBinding::new(kb("save_as", "ctrl-shift-s"), SaveFileAs, None),
+        KeyBinding::new(kb("close_tab", "ctrl-w"), CloseTab, None),
+        KeyBinding::new(kb("quit", "ctrl-q"), QuitApp, None),
+        KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
+        KeyBinding::new(kb("prev_tab", "ctrl-shift-tab"), PrevTab, None),
+        KeyBinding::new(kb("find", "ctrl-f"), OpenFind, None),
+        KeyBinding::new(kb("replace", "ctrl-h"), OpenReplace, None),
+        KeyBinding::new(kb("goto", "ctrl-g"), OpenGoToLine, None),
+        KeyBinding::new(kb("settings", "ctrl-,"), OpenSettings, None),
+        KeyBinding::new(kb("split", "ctrl-\\"), ToggleSplit, None),
+        KeyBinding::new(kb("outline", "ctrl-shift-o"), ToggleOutline, None),
+        KeyBinding::new(kb("document_map", "ctrl-shift-m"), ToggleDocumentMap, None),
+        KeyBinding::new(kb("column_editor", "alt-c"), OpenColumnEditor, None),
+        KeyBinding::new(kb("macro_record", "ctrl-shift-r"), MacroRecord, None),
+        KeyBinding::new(kb("macro_play", "ctrl-shift-p"), MacroPlay, None),
+        KeyBinding::new(kb("compare", "alt-d"), CompareFiles, None),
+        KeyBinding::new(kb("find_next", "f3"), FindNext, None),
+        KeyBinding::new(kb("find_prev", "shift-f3"), FindPrev, None),
+        KeyBinding::new(kb("close_panel", "escape"), ClosePanel, None),
         KeyBinding::new("enter", FindNext, Some("FindPanel")),
         KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
         KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
@@ -4590,7 +4811,8 @@ pub fn run(files: Vec<PathBuf>) {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            register_key_bindings(cx);
+            let config = Config::load();
+            register_key_bindings(cx, &config.keybindings);
             cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);

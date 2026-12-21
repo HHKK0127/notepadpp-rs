@@ -200,6 +200,8 @@ Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
 ホイール / Shift+ホイール        縦スクロール / 横スクロール
 ```
 
+メニュー・パネル系のショートカットは Settings メニュー「Key Bindings…」で変更できます（`config.keybindings` に保存、次回起動時に反映。書式は `ctrl-shift-x` など）。
+
 ステータスバー右側の EOL / 文字コード / 言語チップはクリックで一覧を開き、選択でアクティブタブに適用します。
 
 検索パネルのオプション（Match case / Whole word / Regex / Wrap around / In selection /

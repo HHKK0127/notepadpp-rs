@@ -68,6 +68,10 @@ pub struct Config {
     /// Selected UI language file name (`lang/<name>.json`; empty = English).
     #[serde(default)]
     pub lang: String,
+    /// Key-binding overrides: command id → keystroke string (e.g. `"save"` →
+    /// `"ctrl-shift-s"`). Empty = built-in defaults.
+    #[serde(default)]
+    pub keybindings: std::collections::HashMap<String, String>,
 }
 
 impl Default for Config {
@@ -91,6 +95,7 @@ impl Default for Config {
             recent_files: Vec::new(),
             max_recent_files: 10,
             lang: String::new(),
+            keybindings: std::collections::HashMap::new(),
         }
     }
 }
