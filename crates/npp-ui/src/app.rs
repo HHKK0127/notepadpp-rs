@@ -255,7 +255,7 @@ pub struct NotepadApp {
     /// Whether the document map (minimap) is shown.
     document_map_open: bool,
     /// Cached document-map bucket widths keyed by (version, line count).
-    map_cache: Option<(u64, usize, Vec<f32>)>,
+    map_cache: Option<(u64, usize, Vec<(usize, String)>)>,
     /// Cached outline keyed by (document version, language).
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
@@ -2207,27 +2207,29 @@ impl NotepadApp {
     }
 
     /// Bucket widths (0..1) for the document map, plus `(line_count, buckets)`.
-    fn document_buckets(&mut self, cx: &mut Context<Self>) -> (Vec<f32>, usize, usize) {
-        const BUCKETS: usize = 300;
+    /// Representative `(line, text)` rows for the document map (mini text).
+    fn document_buckets(&mut self, cx: &mut Context<Self>) -> Vec<(usize, String)> {
+        const BUCKETS: usize = 160;
+        const CHARS: usize = 52;
         let Some(view) = self
             .tabs
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         else {
-            return (Vec::new(), 0, 0);
+            return Vec::new();
         };
         let (version, line_count) = {
             let v = view.read(cx);
             (v.state.version(), v.state.line_count().max(1))
         };
-        if let Some((v, lc, widths)) = &self.map_cache
+        if let Some((v, lc, items)) = &self.map_cache
             && *v == version
             && *lc == line_count
         {
-            return (widths.clone(), line_count, widths.len());
+            return items.clone();
         }
         let buckets = BUCKETS.min(line_count).max(1);
-        let mut widths = vec![0f32; buckets];
+        let mut rep = vec![(0usize, 0usize); buckets];
         {
             let v = view.read(cx);
             for line in 0..line_count {
@@ -2237,23 +2239,34 @@ impl NotepadApp {
                     .map(|(s, e)| e.saturating_sub(s))
                     .unwrap_or(0);
                 let b = (line * buckets) / line_count;
-                if b < buckets && len as f32 > widths[b] {
-                    widths[b] = len as f32;
+                if b < buckets && len > rep[b].1 {
+                    rep[b] = (line, len);
                 }
             }
         }
-        let max = widths.iter().cloned().fold(0.0f32, f32::max).max(1.0);
-        for w in &mut widths {
-            *w /= max;
-        }
-        self.map_cache = Some((version, line_count, widths.clone()));
-        (widths, line_count, buckets)
+        let items: Vec<(usize, String)> = {
+            let v = view.read(cx);
+            rep.iter()
+                .map(|&(line, _)| {
+                    let text: String = v
+                        .state
+                        .line(line)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(CHARS)
+                        .collect();
+                    (line, text)
+                })
+                .collect()
+        };
+        self.map_cache = Some((version, line_count, items.clone()));
+        items
     }
 
     fn render_document_map(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         const MAP_W: f32 = 110.0;
-        const ROW_H: f32 = 2.0;
-        let (widths, line_count, buckets) = self.document_buckets(cx);
+        const ROW_H: f32 = 4.0;
+        let items = self.document_buckets(cx);
         let (scroll_row, viewport_rows, total_rows) = self
             .tabs
             .get(self.active_index())
@@ -2262,19 +2275,18 @@ impl NotepadApp {
                 (v.scroll_row(), v.viewport_rows(), v.total_row_count())
             })
             .unwrap_or((0, 1, 1));
-        let map_h = buckets as f32 * ROW_H;
-        let rows: Vec<gpui::AnyElement> = widths
+        let map_h = items.len() as f32 * ROW_H;
+        let rows: Vec<gpui::AnyElement> = items
             .iter()
             .enumerate()
-            .map(|(i, w)| {
-                let line = (i * line_count) / buckets.max(1);
-                let width = (w * (MAP_W - 8.0)).max(2.0);
+            .map(|(i, (line, text))| {
+                let line = *line;
+                let text = text.clone();
                 div()
                     .id(("map-row", i))
                     .w_full()
                     .h(px(ROW_H))
-                    .flex()
-                    .items_center()
+                    .overflow_hidden()
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(0xE0ECFF)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -2285,7 +2297,9 @@ impl NotepadApp {
                         }
                         cx.notify();
                     }))
-                    .child(div().w(px(width)).h(px(ROW_H)).bg(rgb(theme::GUTTER_FG)))
+                    .text_size(px(ROW_H))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(text)
                     .into_any_element()
             })
             .collect();
