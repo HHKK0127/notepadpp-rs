@@ -111,8 +111,6 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Win32 ビルド（未検証）
     - X11 の実機検証
     - 動的プラグイン読み込み
-    - ドキュメントマップ（`functionList` の一部）
-    - ローカライズの全文字列網羅
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 

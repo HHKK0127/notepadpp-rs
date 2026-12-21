@@ -1543,7 +1543,10 @@ impl NotepadApp {
         let diff = npp_core::diff_lines(&a_text, &b_text);
         let (equal, inserted, deleted) = npp_core::diff_counts(&diff);
         self.compare_result = diff;
-        self.compare_title = format!("{a_name} ↔ {b_name}    (+{inserted} -{deleted}, ={equal})");
+        self.compare_title = format!(
+            "{}: {a_name} ↔ {b_name}    (+{inserted} -{deleted}, ={equal})",
+            self.loc.get("dialog.compare")
+        );
         self.compare_open = true;
         self.menu_open = None;
         cx.notify();
@@ -1683,7 +1686,7 @@ impl NotepadApp {
                             .child(self.loc.get("dialog.column_editor").to_string()),
                     )
                     .child(settings_row(
-                        "Text to insert",
+                        self.loc.get("column.text"),
                         div()
                             .w(px(220.0))
                             .h(px(text_input::INPUT_HEIGHT))
@@ -1694,7 +1697,7 @@ impl NotepadApp {
                             .child(self.column_text_input.clone()),
                     ))
                     .child(settings_row(
-                        "Insert number (\\i)",
+                        self.loc.get("column.number"),
                         toggle_chip(
                             if number { "On" } else { "Off" },
                             "col-number",
@@ -1706,7 +1709,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Start",
+                        self.loc.get("column.start"),
                         stepper(
                             start.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -1722,7 +1725,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Increment",
+                        self.loc.get("column.increment"),
                         stepper(
                             increment.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -1927,7 +1930,11 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child(format!("Function List ({})", entries.len())),
+                    .child(format!(
+                        "{} ({})",
+                        self.loc.get("panel.function_list"),
+                        entries.len()
+                    )),
             )
             .child(
                 div()
@@ -2085,64 +2092,160 @@ impl NotepadApp {
         type Row = (MenuCommand, String, &'static str);
         let rows: Vec<Row> = match index {
             0 => vec![
-                (MenuCommand::New, "New".into(), "Ctrl+N"),
-                (MenuCommand::Open, "Open…".into(), "Ctrl+O"),
-                (MenuCommand::Save, "Save".into(), "Ctrl+S"),
-                (MenuCommand::SaveAs, "Save As…".into(), "Ctrl+Shift+S"),
-                (MenuCommand::CloseTab, "Close Tab".into(), "Ctrl+W"),
-                (MenuCommand::Quit, "Exit".into(), "Ctrl+Q"),
+                (
+                    MenuCommand::New,
+                    self.loc.get("menu.new").to_string(),
+                    "Ctrl+N",
+                ),
+                (
+                    MenuCommand::Open,
+                    self.loc.get("menu.open").to_string(),
+                    "Ctrl+O",
+                ),
+                (
+                    MenuCommand::Save,
+                    self.loc.get("menu.save").to_string(),
+                    "Ctrl+S",
+                ),
+                (
+                    MenuCommand::SaveAs,
+                    self.loc.get("menu.save_as").to_string(),
+                    "Ctrl+Shift+S",
+                ),
+                (
+                    MenuCommand::CloseTab,
+                    self.loc.get("menu.close_tab").to_string(),
+                    "Ctrl+W",
+                ),
+                (
+                    MenuCommand::Quit,
+                    self.loc.get("menu.exit").to_string(),
+                    "Ctrl+Q",
+                ),
             ],
             1 => vec![
-                (MenuCommand::Undo, "Undo".into(), "Ctrl+Z"),
-                (MenuCommand::Redo, "Redo".into(), "Ctrl+Y"),
-                (MenuCommand::Cut, "Cut".into(), "Ctrl+X"),
-                (MenuCommand::Copy, "Copy".into(), "Ctrl+C"),
-                (MenuCommand::Paste, "Paste".into(), "Ctrl+V"),
-                (MenuCommand::SelectAll, "Select All".into(), "Ctrl+A"),
+                (
+                    MenuCommand::Undo,
+                    self.loc.get("menu.undo").to_string(),
+                    "Ctrl+Z",
+                ),
+                (
+                    MenuCommand::Redo,
+                    self.loc.get("menu.redo").to_string(),
+                    "Ctrl+Y",
+                ),
+                (
+                    MenuCommand::Cut,
+                    self.loc.get("menu.cut").to_string(),
+                    "Ctrl+X",
+                ),
+                (
+                    MenuCommand::Copy,
+                    self.loc.get("menu.copy").to_string(),
+                    "Ctrl+C",
+                ),
+                (
+                    MenuCommand::Paste,
+                    self.loc.get("menu.paste").to_string(),
+                    "Ctrl+V",
+                ),
+                (
+                    MenuCommand::SelectAll,
+                    self.loc.get("menu.select_all").to_string(),
+                    "Ctrl+A",
+                ),
                 (
                     MenuCommand::DuplicateLine,
-                    "Duplicate Line".into(),
+                    self.loc.get("menu.duplicate_line").to_string(),
                     "Ctrl+D",
                 ),
-                (MenuCommand::DeleteLine, "Delete Line".into(), "Ctrl+L"),
+                (
+                    MenuCommand::DeleteLine,
+                    self.loc.get("menu.delete_line").to_string(),
+                    "Ctrl+L",
+                ),
                 (
                     MenuCommand::MoveLineUp,
-                    "Move Line Up".into(),
+                    self.loc.get("menu.move_line_up").to_string(),
                     "Ctrl+Shift+Up",
                 ),
                 (
                     MenuCommand::MoveLineDown,
-                    "Move Line Down".into(),
+                    self.loc.get("menu.move_line_down").to_string(),
                     "Ctrl+Shift+Down",
                 ),
-                (MenuCommand::Indent, "Indent".into(), "Tab"),
-                (MenuCommand::Unindent, "Unindent".into(), "Shift+Tab"),
-                (MenuCommand::Eol(Eol::Lf), "EOL: Unix (LF)".into(), ""),
                 (
-                    MenuCommand::Eol(Eol::CrLf),
-                    "EOL: Windows (CR LF)".into(),
+                    MenuCommand::Indent,
+                    self.loc.get("menu.indent").to_string(),
+                    "Tab",
+                ),
+                (
+                    MenuCommand::Unindent,
+                    self.loc.get("menu.unindent").to_string(),
+                    "Shift+Tab",
+                ),
+                (
+                    MenuCommand::Eol(Eol::Lf),
+                    self.loc.get("menu.eol_lf").to_string(),
                     "",
                 ),
-                (MenuCommand::Eol(Eol::Cr), "EOL: Macintosh (CR)".into(), ""),
-                (MenuCommand::ColumnEditor, "Column Editor…".into(), "Alt+C"),
+                (
+                    MenuCommand::Eol(Eol::CrLf),
+                    self.loc.get("menu.eol_crlf").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::Eol(Eol::Cr),
+                    self.loc.get("menu.eol_cr").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ColumnEditor,
+                    self.loc.get("menu.column_editor").to_string(),
+                    "Alt+C",
+                ),
             ],
             2 => vec![
-                (MenuCommand::Find, "Find…".into(), "Ctrl+F"),
-                (MenuCommand::Replace, "Replace…".into(), "Ctrl+H"),
-                (MenuCommand::FindNext, "Find Next".into(), "F3"),
-                (MenuCommand::FindPrev, "Find Previous".into(), "Shift+F3"),
-                (MenuCommand::GoToLine, "Go To Line…".into(), "Ctrl+G"),
+                (
+                    MenuCommand::Find,
+                    self.loc.get("menu.find").to_string(),
+                    "Ctrl+F",
+                ),
+                (
+                    MenuCommand::Replace,
+                    self.loc.get("menu.replace").to_string(),
+                    "Ctrl+H",
+                ),
+                (
+                    MenuCommand::FindNext,
+                    self.loc.get("menu.find_next").to_string(),
+                    "F3",
+                ),
+                (
+                    MenuCommand::FindPrev,
+                    self.loc.get("menu.find_prev").to_string(),
+                    "Shift+F3",
+                ),
+                (
+                    MenuCommand::GoToLine,
+                    self.loc.get("menu.goto").to_string(),
+                    "Ctrl+G",
+                ),
             ],
             3 => vec![
-                (MenuCommand::ToggleSplit, "Split View".into(), "Ctrl+\\"),
+                (
+                    MenuCommand::ToggleSplit,
+                    self.loc.get("menu.split").to_string(),
+                    "Ctrl+\\",
+                ),
                 (
                     MenuCommand::ToggleOutline,
-                    "Function List".into(),
+                    self.loc.get("menu.function_list").to_string(),
                     "Ctrl+Shift+O",
                 ),
                 (
                     MenuCommand::ToggleDocumentMap,
-                    "Document Map".into(),
+                    self.loc.get("menu.document_map").to_string(),
                     "Ctrl+Shift+M",
                 ),
             ],
@@ -2186,7 +2289,11 @@ impl NotepadApp {
                     )
                 })
                 .collect(),
-            6 => vec![(MenuCommand::Settings, "Settings…".into(), "Ctrl+,")],
+            6 => vec![(
+                MenuCommand::Settings,
+                self.loc.get("menu.settings_item").to_string(),
+                "Ctrl+,",
+            )],
             10 => self
                 .plugins
                 .commands()
@@ -2202,15 +2309,27 @@ impl NotepadApp {
             8 => vec![
                 (
                     MenuCommand::MacroRecord,
-                    "Start / Stop Recording".into(),
+                    self.loc.get("menu.macro_record").to_string(),
                     "Ctrl+Shift+R",
                 ),
-                (MenuCommand::MacroPlay, "Play".into(), "Ctrl+Shift+P"),
+                (
+                    MenuCommand::MacroPlay,
+                    self.loc.get("menu.macro_play").to_string(),
+                    "Ctrl+Shift+P",
+                ),
             ],
-            _ => vec![(MenuCommand::Disabled, "(未実装)".into(), "")],
+            _ => vec![(
+                MenuCommand::Disabled,
+                self.loc.get("menu.not_implemented").to_string(),
+                "",
+            )],
         };
         let rows = if index == 7 {
-            vec![(MenuCommand::Compare, "Compare Documents…".into(), "Alt+D")]
+            vec![(
+                MenuCommand::Compare,
+                self.loc.get("menu.compare").to_string(),
+                "Alt+D",
+            )]
         } else {
             rows
         };
@@ -2287,12 +2406,17 @@ impl NotepadApp {
                     ""
                 };
                 let text = format!(
-                    "Ln {}, Col {}   |   Sel {}   |   {} chars   |   {} lines",
+                    "{} {}, {} {}   |   {} {}   |   {} {}   |   {} {}",
+                    self.loc.get("status.ln"),
                     line + 1,
+                    self.loc.get("status.col"),
                     col + 1,
+                    self.loc.get("status.sel"),
                     sel_end - sel_start,
                     state.char_len(),
-                    state.line_count()
+                    self.loc.get("status.chars"),
+                    state.line_count(),
+                    self.loc.get("status.lines")
                 );
                 (
                     text,
@@ -2542,9 +2666,9 @@ impl NotepadApp {
                             .text_base()
                             .child(self.loc.get("dialog.settings").to_string()),
                     )
-                    .child(settings_section("Indentation"))
+                    .child(settings_section(self.loc.get("section.indentation")))
                     .child(settings_row(
-                        "Tab width",
+                        self.loc.get("settings.tab_width"),
                         stepper(
                             tab_width.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -2562,7 +2686,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Replace by spaces",
+                        self.loc.get("settings.use_spaces"),
                         toggle_chip(
                             if use_spaces { "On" } else { "Off" },
                             "set-spaces",
@@ -2574,7 +2698,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Auto-indent",
+                        self.loc.get("settings.auto_indent"),
                         toggle_chip(
                             if auto_indent { "On" } else { "Off" },
                             "set-autoindent",
@@ -2585,9 +2709,9 @@ impl NotepadApp {
                             }),
                         ),
                     ))
-                    .child(settings_section("Display"))
+                    .child(settings_section(self.loc.get("section.display")))
                     .child(settings_row(
-                        "Show line numbers",
+                        self.loc.get("settings.show_line_numbers"),
                         toggle_chip(
                             if show_line_numbers { "On" } else { "Off" },
                             "set-linenum",
@@ -2600,7 +2724,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Word wrap",
+                        self.loc.get("settings.word_wrap"),
                         toggle_chip(
                             if word_wrap { "On" } else { "Off" },
                             "set-wrap",
@@ -2612,7 +2736,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Font family",
+                        self.loc.get("settings.font_family"),
                         div()
                             .w(px(240.0))
                             .h(px(text_input::INPUT_HEIGHT))
@@ -2623,7 +2747,7 @@ impl NotepadApp {
                             .child(self.settings_font_input.clone()),
                     ))
                     .child(settings_row(
-                        "Font size",
+                        self.loc.get("settings.font_size"),
                         stepper(
                             format!("{font_size:.0}"),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -2640,13 +2764,13 @@ impl NotepadApp {
                             "set-font-inc",
                         ),
                     ))
-                    .child(settings_section("New documents"))
+                    .child(settings_section(self.loc.get("section.new_docs")))
                     .child(settings_row(
-                        "Default EOL",
+                        self.loc.get("settings.default_eol"),
                         div().flex().items_center().gap(px(4.0)).children(eol_chips),
                     ))
                     .child(settings_row(
-                        "Default encoding",
+                        self.loc.get("settings.default_encoding"),
                         picker_button(
                             default_encoding.label().to_string(),
                             "set-enc-pick",
@@ -2657,7 +2781,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Default language",
+                        self.loc.get("settings.default_language"),
                         picker_button(
                             language_label,
                             "set-lang-pick",
@@ -2667,9 +2791,9 @@ impl NotepadApp {
                             }),
                         ),
                     ))
-                    .child(settings_section("Misc"))
+                    .child(settings_section(self.loc.get("section.misc")))
                     .child(settings_row(
-                        "Detect encoding on open",
+                        self.loc.get("settings.detect_encoding"),
                         toggle_chip(
                             if detect_encoding { "On" } else { "Off" },
                             "set-detect",
@@ -2682,7 +2806,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Auto-save (crash recovery)",
+                        self.loc.get("settings.auto_save"),
                         toggle_chip(
                             if auto_save { "On" } else { "Off" },
                             "set-autosave",
@@ -2694,7 +2818,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Auto-save interval (sec)",
+                        self.loc.get("settings.auto_save_interval"),
                         stepper(
                             auto_save_secs.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -2715,7 +2839,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Remember last session",
+                        self.loc.get("settings.remember_session"),
                         toggle_chip(
                             if remember_last_session { "On" } else { "Off" },
                             "set-session",
@@ -2728,7 +2852,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Max recent files",
+                        self.loc.get("settings.max_recent"),
                         stepper(
                             max_recent_files.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -3040,11 +3164,11 @@ impl NotepadApp {
                     .w(px(64.0))
                     .flex_shrink_0()
                     .text_right()
-                    .child("Find:"),
+                    .child(self.loc.get("find.label").to_string()),
             )
             .child(input_box(self.find_input.clone()))
             .child(panel_button(
-                "Find Next",
+                self.loc.get("find.next").to_string(),
                 "find-next",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     let forward = !this.backward;
@@ -3052,7 +3176,7 @@ impl NotepadApp {
                 }),
             ))
             .child(panel_button(
-                "Find Prev",
+                self.loc.get("find.prev").to_string(),
                 "find-prev",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     let forward = this.backward;
@@ -3060,14 +3184,14 @@ impl NotepadApp {
                 }),
             ))
             .child(panel_button(
-                "Count",
+                self.loc.get("find.count").to_string(),
                 "find-count",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.do_count(cx);
                 }),
             ))
             .child(panel_button(
-                "Close",
+                self.loc.get("find.close").to_string(),
                 "find-close",
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_close_panel(&ClosePanel, window, cx);
@@ -3083,18 +3207,18 @@ impl NotepadApp {
                     .w(px(64.0))
                     .flex_shrink_0()
                     .text_right()
-                    .child("Replace:"),
+                    .child(self.loc.get("find.replace_label").to_string()),
             )
             .child(input_box(self.replace_input.clone()))
             .child(panel_button(
-                "Replace",
+                self.loc.get("find.replace_one").to_string(),
                 "replace-one",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.do_replace(cx);
                 }),
             ))
             .child(panel_button(
-                "Replace All",
+                self.loc.get("find.replace_all").to_string(),
                 "replace-all",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.do_replace_all(cx);
@@ -3107,7 +3231,7 @@ impl NotepadApp {
             .gap(px(6.0))
             .child(div().w(px(64.0)).flex_shrink_0())
             .child(toggle_chip(
-                "Match case",
+                self.loc.get("opt.match_case").to_string(),
                 "opt-match-case",
                 self.match_case,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3118,7 +3242,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toggle_chip(
-                "Whole word",
+                self.loc.get("opt.whole_word").to_string(),
                 "opt-whole-word",
                 self.whole_word,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3129,7 +3253,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toggle_chip(
-                "Regex",
+                self.loc.get("opt.regex").to_string(),
                 "opt-regex",
                 self.regex,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3140,7 +3264,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toggle_chip(
-                "Wrap around",
+                self.loc.get("opt.wrap").to_string(),
                 "opt-wrap",
                 self.wrap_around,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3151,7 +3275,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toggle_chip(
-                "In selection",
+                self.loc.get("opt.in_selection").to_string(),
                 "opt-in-selection",
                 self.in_selection,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3162,7 +3286,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toggle_chip(
-                "Backward",
+                self.loc.get("opt.backward").to_string(),
                 "opt-backward",
                 self.backward,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -3212,7 +3336,7 @@ impl NotepadApp {
                     .border_color(rgb(theme::CHROME_BORDER))
                     .text_sm()
                     .text_color(rgb(theme::TEXT))
-                    .child("Go to line:")
+                    .child(self.loc.get("goto.label").to_string())
                     .child(
                         div()
                             .h(px(text_input::INPUT_HEIGHT))
@@ -3284,7 +3408,7 @@ impl NotepadApp {
                     .border_color(rgb(theme::CHROME_BORDER))
                     .text_sm()
                     .text_color(rgb(theme::TEXT))
-                    .child(format!("Save changes to \"{name}\" before closing?"))
+                    .child(format!("{} ({name})", self.loc.get("confirm.save_changes")))
                     .child(
                         div()
                             .flex()
@@ -3442,10 +3566,11 @@ fn dialog_button(
 }
 
 fn panel_button(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     div()
         .id(id)
         .px(px(10.0))
@@ -3461,11 +3586,12 @@ fn panel_button(
 }
 
 fn toggle_chip(
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     id: impl Into<gpui::ElementId>,
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let label = label.into();
     let border = if active {
         rgb(theme::ACCENT)
     } else {
