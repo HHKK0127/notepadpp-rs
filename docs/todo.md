@@ -2,13 +2,15 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: e819337233d60b2b09cad5bfd4e42cfaa6ec5058 -->
+<!-- hash: b9750497b6de98308ebe14525449f50a835465ef -->
 
 ## todo
 
 - [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
 - [ ] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
+  > この WSL 環境には Windows ツールチェーン（MSVC / windows-manifest ターゲット）が無く、Win32 バックエンドのビルド・実機検証は不可。コード側は x11 feature と同様に feature で切替可能。検証には Windows ホストかクロスツールチェーンが必要。
 - [ ] `#14.03` X11 バックエンドの実機検証
+  > X11 実機検証は libxkbcommon-x11-dev が未導入のため不可（pkg-config で not found、cargo build --features x11 はリンク失敗）。導入手順は README / docs に記載済み。sudo での apt install と X11 セッションが必要。
 - [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 
 ## done
