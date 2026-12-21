@@ -252,6 +252,8 @@ pub struct Lexer {
     ruby_doc: bool,
     /// Whether Perl POD blocks (`=pod … =cut`) are recognised.
     perl_pod: bool,
+    /// Whether D token strings (`q"(…)"`, `q"[…]") are recognised.
+    d_token_string: bool,
 }
 
 impl Lexer {
@@ -311,6 +313,7 @@ impl Lexer {
             d_nested_comment: language.name() == "d",
             ruby_doc: language.name() == "ruby",
             perl_pod: language.name() == "perl",
+            d_token_string: language.name() == "d",
         })
     }
 
@@ -359,6 +362,7 @@ impl Lexer {
             d_nested_comment: false,
             ruby_doc: false,
             perl_pod: false,
+            d_token_string: false,
         }
     }
 
@@ -780,6 +784,17 @@ impl Lexer {
                         state.raw_hashes = Some(hashes);
                         state.raw_triple = false;
                     }
+                    continue;
+                }
+                // D token strings (`q"(…)"`, `q"[…]")`).
+                if self.d_token_string
+                    && word == "q"
+                    && chars.get(j) == Some(&'"')
+                    && let Some(end) = scan_d_token_string(&chars, j + 1)
+                {
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
                     continue;
                 }
                 // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).
@@ -1584,6 +1599,44 @@ fn scan_swift_raw(chars: &[char], i: usize) -> Option<(usize, bool, u8, bool)> {
     }
 }
 
+/// Scan a D token string body starting at the delimiter char (just after
+/// `q"`). Returns the end index (past the closing `"`) when the string
+/// closes on this line. Bracket delimiters nest; alphabetic delimiters
+/// (the multi-line heredoc form) are not handled here.
+fn scan_d_token_string(chars: &[char], delim_at: usize) -> Option<usize> {
+    let n = chars.len();
+    let open = *chars.get(delim_at)?;
+    if open.is_alphanumeric() || open == '"' {
+        return None;
+    }
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        _ => open,
+    };
+    let nested = matches!(open, '(' | '[' | '{' | '<');
+    let mut k = delim_at + 1;
+    let mut depth = 1u32;
+    while k < n {
+        let c = chars[k];
+        if nested && c == open {
+            depth += 1;
+            k += 1;
+        } else if c == close {
+            depth -= 1;
+            k += 1;
+            if depth == 0 {
+                return (chars.get(k) == Some(&'"')).then_some(k + 1);
+            }
+        } else {
+            k += 1;
+        }
+    }
+    None
+}
+
 /// Whether `chars` begins with `word` followed by end-of-line or whitespace.
 fn starts_with_word(chars: &[char], at: usize, word: &str) -> bool {
     if !starts_with(chars, at, word) {
@@ -1985,6 +2038,28 @@ mod tests {
         let kinds = tokens_of(&lexer, "return /x/.test(s);");
         assert!(
             kinds.contains(&(TokenKind::Regex, "/x/".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn d_token_strings() {
+        let lexer = lexer("d");
+        let kinds = tokens_of(&lexer, r#"auto s = q"(foo)";"#);
+        assert!(
+            kinds.contains(&(TokenKind::String, "q\"(foo)\"".to_string())),
+            "{kinds:?}"
+        );
+        // Bracket delimiters nest.
+        let kinds = tokens_of(&lexer, r#"auto t = q"[a[b]c]";"#);
+        assert!(
+            kinds.contains(&(TokenKind::String, "q\"[a[b]c]\"".to_string())),
+            "{kinds:?}"
+        );
+        // A non-bracket delimiter closes at the next occurrence.
+        let kinds = tokens_of(&lexer, r#"auto u = q"/foo/";"#);
+        assert!(
+            kinds.contains(&(TokenKind::String, "q\"/foo/\"".to_string())),
             "{kinds:?}"
         );
     }
@@ -2409,6 +2484,7 @@ mod tests {
             d_nested_comment: false,
             ruby_doc: false,
             perl_pod: false,
+            d_token_string: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
