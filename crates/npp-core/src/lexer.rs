@@ -142,6 +142,16 @@ impl HeredocState {
     }
 }
 
+/// Embedded language inside markup (`<script>`, `<style>`, `<?php … ?>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Embedded {
+    #[default]
+    None,
+    Script,
+    Style,
+    Php,
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -153,6 +163,8 @@ pub struct LexState {
     pub in_triple: bool,
     /// Active heredoc (`<<EOF … EOF`), if any.
     pub heredoc: HeredocState,
+    /// Embedded language active in markup.
+    pub embedded: Embedded,
 }
 
 /// Which tokenizer family a language uses.
@@ -573,6 +585,39 @@ impl Lexer {
         let mut tokens = Vec::new();
         let mut i = 0;
         while i < n {
+            // Inside an embedded language: tokenize the code, then the closer.
+            if state.embedded != Embedded::None {
+                let marker: &str = match state.embedded {
+                    Embedded::Script => "</script",
+                    Embedded::Style => "</style",
+                    Embedded::Php => "?>",
+                    Embedded::None => unreachable!(),
+                };
+                let end = find_seq(&chars, i, marker).unwrap_or(n);
+                if end > i {
+                    self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens);
+                }
+                if end < n {
+                    let e = if state.embedded == Embedded::Php {
+                        end + 2
+                    } else {
+                        let mut j = end;
+                        while j < n && chars[j] != '>' {
+                            j += 1;
+                        }
+                        if j < n {
+                            j += 1;
+                        }
+                        j
+                    };
+                    tokens.push(Token::new(end, e, TokenKind::Keyword));
+                    state.embedded = Embedded::None;
+                    i = e;
+                } else {
+                    i = n;
+                }
+                continue;
+            }
             if state.in_block_comment {
                 match find_seq(&chars, i, "-->") {
                     Some(pos) => {
@@ -604,6 +649,25 @@ impl Lexer {
                 continue;
             }
             if chars[i] == '<' {
+                // PHP opening tag.
+                if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
+                    let e = i + if starts_with(&chars, i, "<?php") {
+                        5
+                    } else {
+                        2
+                    };
+                    tokens.push(Token::new(i, e, TokenKind::Keyword));
+                    state.embedded = Embedded::Php;
+                    i = e;
+                    continue;
+                }
+                let is_close = chars.get(i + 1) == Some(&'/');
+                let name_start = i + if is_close { 2 } else { 1 };
+                let mut k = name_start;
+                while k < n && chars[k].is_ascii_alphanumeric() {
+                    k += 1;
+                }
+                let name: String = chars[name_start..k].iter().collect();
                 let mut j = i + 1;
                 while j < n && chars[j] != '>' {
                     j += 1;
@@ -612,6 +676,13 @@ impl Lexer {
                     j += 1;
                 }
                 tokens.push(Token::new(i, j, TokenKind::Keyword));
+                if !is_close {
+                    match name.to_ascii_lowercase().as_str() {
+                        "script" => state.embedded = Embedded::Script,
+                        "style" => state.embedded = Embedded::Style,
+                        _ => {}
+                    }
+                }
                 i = j;
                 continue;
             }
@@ -624,6 +695,79 @@ impl Lexer {
             i += 1;
         }
         (tokens, state)
+    }
+
+    /// Tokenize embedded code (`<script>` / `<style>` / `<?php ?>`) with
+    /// comment / string / number rules; block comments carry across lines.
+    fn tokenize_embedded_code(
+        &self,
+        chars: &[char],
+        start: usize,
+        end: usize,
+        state: &mut LexState,
+        tokens: &mut Vec<Token>,
+    ) {
+        let embedded = state.embedded;
+        let seg = &chars[..end];
+        let mut i = start;
+        while i < end {
+            if state.in_block_comment {
+                match find_seq(seg, i, "*/") {
+                    Some(pos) => {
+                        tokens.push(Token::new(i, pos + 2, TokenKind::Comment));
+                        i = pos + 2;
+                        state.in_block_comment = false;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        i = end;
+                    }
+                }
+                continue;
+            }
+            let c = chars[i];
+            if c == '/' && i + 1 < end && chars[i + 1] == '*' {
+                match find_seq(seg, i + 2, "*/") {
+                    Some(pos) => {
+                        tokens.push(Token::new(i, pos + 2, TokenKind::Comment));
+                        i = pos + 2;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        state.in_block_comment = true;
+                        i = end;
+                    }
+                }
+                continue;
+            }
+            if c == '/'
+                && i + 1 < end
+                && chars[i + 1] == '/'
+                && matches!(embedded, Embedded::Script | Embedded::Php)
+            {
+                tokens.push(Token::new(i, end, TokenKind::CommentLine));
+                i = end;
+                continue;
+            }
+            if c == '#' && embedded == Embedded::Php {
+                tokens.push(Token::new(i, end, TokenKind::CommentLine));
+                i = end;
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                let (e, _) = self.scan_string(seg, i, c, false);
+                tokens.push(Token::new(i, e, TokenKind::String));
+                i = e;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                let e = scan_number(seg, i);
+                tokens.push(Token::new(i, e, TokenKind::Number));
+                i = e;
+                continue;
+            }
+            i += 1;
+        }
     }
 
     fn tokenize_markdown(&self, line: &str) -> (Vec<Token>, LexState) {
@@ -906,6 +1050,49 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn html_embeds_javascript_and_css() {
+        let lexer = lexer("html");
+        let (_, state) = lexer.tokenize_line("<script>", LexState::default());
+        assert_eq!(state.embedded, Embedded::Script);
+        let (tokens, state) = lexer.tokenize_line("  let x = \"a\"; // c", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::CommentLine),
+            "{tokens:?}"
+        );
+        let (tokens, state) = lexer.tokenize_line("</script>", state);
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Keyword),
+            "{tokens:?}"
+        );
+
+        let (_, state) = lexer.tokenize_line("<style>", LexState::default());
+        assert_eq!(state.embedded, Embedded::Style);
+        let (tokens, _) = lexer.tokenize_line("body { color: red; } /* c */", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Comment),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn html_embeds_php() {
+        let lexer = lexer("html");
+        let (tokens, state) = lexer.tokenize_line("<?php echo 1; // c", LexState::default());
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::CommentLine),
+            "{tokens:?}"
+        );
+        let (_, state) = lexer.tokenize_line("?>", state);
+        assert_eq!(state.embedded, Embedded::None);
     }
 
     #[test]
