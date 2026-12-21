@@ -178,6 +178,8 @@ pub struct LexState {
     /// Inside a multi-line C# verbatim string (`@"…"`), where `""` is an
     /// escaped quote and backslashes are literal.
     pub in_verbatim: bool,
+    /// Inside a multi-line Rust raw string; the number of `#` in the delimiter.
+    pub rust_raw: Option<u8>,
 }
 
 /// Which tokenizer family a language uses.
@@ -223,6 +225,10 @@ pub struct Lexer {
     sql_dollar: bool,
     /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
     rust_lifetime: bool,
+    /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
+    rust_raw_string: bool,
+    /// Whether Go backtick raw strings (`` `…` ``) are recognised (`go`).
+    go_raw: bool,
     /// Whether Ruby `%`-literals (`%w[…]`, `%q(…)`, `%r{…}`) are recognised.
     ruby_percent: bool,
     /// Whether Perl quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
@@ -275,6 +281,8 @@ impl Lexer {
             lua_long: language.name().starts_with("lua"),
             sql_dollar: language.name().starts_with("sql"),
             rust_lifetime: language.name() == "rust",
+            rust_raw_string: language.name() == "rust",
+            go_raw: language.name() == "go",
             ruby_percent: language.name() == "ruby",
             perl_quote: language.name() == "perl",
         })
@@ -316,6 +324,8 @@ impl Lexer {
             lua_long: false,
             sql_dollar: false,
             rust_lifetime: false,
+            rust_raw_string: false,
+            go_raw: false,
             ruby_percent: false,
             perl_quote: false,
         }
@@ -384,6 +394,21 @@ impl Lexer {
                     }
                     None => {
                         tokens.push(Token::new(i, n, TokenKind::Comment));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            // Continue a multi-line Rust raw string (`r#"…"#`).
+            if let Some(hashes) = state.rust_raw {
+                match find_rust_raw_close(&chars, 0, hashes) {
+                    Some(e) => {
+                        tokens.push(Token::new(0, e, TokenKind::String));
+                        i = e;
+                        state.rust_raw = None;
+                    }
+                    None => {
+                        tokens.push(Token::new(0, n, TokenKind::String));
                         i = n;
                     }
                 }
@@ -538,7 +563,8 @@ impl Lexer {
             }
 
             // Strings / chars / template literals.
-            let is_template = c == '`' && (self.slash_regex || self.kind == LexerKind::Hash);
+            let is_template =
+                c == '`' && (self.slash_regex || self.go_raw || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
@@ -630,6 +656,19 @@ impl Lexer {
                     tokens.push(Token::new(i, end, kind));
                     i = end;
                     prev_value = true;
+                    continue;
+                }
+                // Rust raw strings (`r"…"`, `r#"…"#`, `br#"…"#`).
+                if self.rust_raw_string
+                    && matches!(word.as_str(), "r" | "br")
+                    && let Some((end, closed, hashes)) = scan_rust_raw(&chars, j)
+                {
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
+                    if !closed {
+                        state.rust_raw = Some(hashes);
+                    }
                     continue;
                 }
                 // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).
@@ -1379,6 +1418,46 @@ fn scan_delimited(chars: &[char], start: usize, open: char) -> Option<usize> {
     None
 }
 
+/// Scan a Rust raw string opener at `start` (just after the `r`/`br` prefix).
+/// Returns `(end, closed, hashes)`; `hashes` is the number of `#` delimiters.
+fn scan_rust_raw(chars: &[char], start: usize) -> Option<(usize, bool, u8)> {
+    let n = chars.len();
+    let mut j = start;
+    let mut hashes = 0u8;
+    while j < n && chars[j] == '#' {
+        hashes = hashes.saturating_add(1);
+        j += 1;
+    }
+    if j >= n || chars[j] != '"' {
+        return None;
+    }
+    match find_rust_raw_close(chars, j + 1, hashes) {
+        Some(end) => Some((end, true, hashes)),
+        None => Some((n, false, hashes)),
+    }
+}
+
+/// Find the close of a Rust raw string (`"` + `hashes` `#`) from `start`.
+fn find_rust_raw_close(chars: &[char], start: usize, hashes: u8) -> Option<usize> {
+    let n = chars.len();
+    let mut k = start;
+    while k < n {
+        if chars[k] == '"' {
+            let mut m = k + 1;
+            let mut seen = 0u8;
+            while m < n && seen < hashes && chars[m] == '#' {
+                seen += 1;
+                m += 1;
+            }
+            if seen == hashes {
+                return Some(m);
+            }
+        }
+        k += 1;
+    }
+    None
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -1701,6 +1780,40 @@ mod tests {
     }
 
     #[test]
+    fn rust_raw_strings() {
+        let lexer = lexer("rust");
+        let kinds = tokens_of(&lexer, "let s = r\"\\d+\";");
+        assert!(
+            kinds.contains(&(TokenKind::String, "r\"\\d+\"".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "let s = r#\"a\"b\"#;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "r#\"a\"b\"#".to_string())),
+            "{kinds:?}"
+        );
+        // A raw string may span lines.
+        let (_, state) = lexer.tokenize_line("let s = r#\"line1", LexState::default());
+        assert_eq!(state.rust_raw, Some(1));
+        let (tokens, state) = lexer.tokenize_line("line2\"#;", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert_eq!(state.rust_raw, None);
+    }
+
+    #[test]
+    fn go_backtick_raw_string() {
+        let lexer = lexer("go");
+        let kinds = tokens_of(&lexer, "s := `raw \\n string`");
+        assert!(
+            kinds.contains(&(TokenKind::String, "`raw \\n string`".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn csharp_raw_interpolated_string() {
         let lexer = lexer("cs");
         let kinds = tokens_of(&lexer, "var s = $\"\"\"hello\"\"\";");
@@ -1949,6 +2062,8 @@ mod tests {
             lua_long: false,
             sql_dollar: false,
             rust_lifetime: false,
+            rust_raw_string: false,
+            go_raw: false,
             ruby_percent: false,
             perl_quote: false,
         };
