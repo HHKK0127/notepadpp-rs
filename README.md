@@ -87,7 +87,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）
-    - `npp-core::outline` が C 系 / Python / Shell の関数・クラスと Markdown 見出しを抽出
+    - `npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出（C 系 / JS・TS / Python / Rust / Go / Ruby / Perl / Lua / SQL / Pascal / Tcl / VB / Batch / INI / TeX / Shell / Markdown）
     - `version` / `language` でキャッシュし、クリックで該当行へ移動
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 行の長さを横棒で縮小表示し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）

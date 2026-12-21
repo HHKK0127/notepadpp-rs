@@ -32,21 +32,77 @@ enum OutlineKindSet {
     Python,
     Hash,
     Markdown,
+    Lua,
+    Ruby,
+    Perl,
+    Sql,
+    Pascal,
+    Tex,
+    Tcl,
+    Vb,
+    Batch,
+    Ini,
+    Rust,
+    Go,
+    JavaScript,
 }
 
 fn kind_set(language: Language) -> Option<OutlineKindSet> {
     match language.name() {
-        "c" | "cpp" | "cs" | "java" | "javascript" | "javascript.js" | "typescript" | "rust"
-        | "go" | "php" | "swift" | "d" | "css" | "json" => Some(OutlineKindSet::CLike),
-        "python" => Some(OutlineKindSet::Python),
-        "bash" | "makefile" | "cmake" => Some(OutlineKindSet::Hash),
-        "markdown" => Some(OutlineKindSet::Markdown),
+        "c" | "cpp" | "cs" | "java" | "css" | "json" | "php" | "swift" | "d" | "kotlin"
+        | "scala" | "groovy" | "objective-c" | "objc" => Some(OutlineKindSet::CLike),
+        "javascript" | "javascript.js" | "typescript" | "typescript.ts" | "jscript" => {
+            Some(OutlineKindSet::JavaScript)
+        }
+        "python" | "python.py" => Some(OutlineKindSet::Python),
+        "bash" | "makefile" | "cmake" | "shell" | "sh" => Some(OutlineKindSet::Hash),
+        "markdown" | "markdown.md" => Some(OutlineKindSet::Markdown),
+        "lua" => Some(OutlineKindSet::Lua),
+        "ruby" | "ruby.rb" => Some(OutlineKindSet::Ruby),
+        "perl" | "perl.pl" => Some(OutlineKindSet::Perl),
+        "sql" => Some(OutlineKindSet::Sql),
+        "pascal" => Some(OutlineKindSet::Pascal),
+        "tex" | "latex" => Some(OutlineKindSet::Tex),
+        "tcl" => Some(OutlineKindSet::Tcl),
+        "vb" | "vbscript" | "visualbasic" => Some(OutlineKindSet::Vb),
+        "batch" | "batchfile" => Some(OutlineKindSet::Batch),
+        "ini" | "properties" | "propertiesfile" => Some(OutlineKindSet::Ini),
+        "rust" | "rust.rs" => Some(OutlineKindSet::Rust),
+        "go" | "go.go" => Some(OutlineKindSet::Go),
         _ => match language.lexer() {
             "cpp" => Some(OutlineKindSet::CLike),
+            "javascript" => Some(OutlineKindSet::JavaScript),
             "python" => Some(OutlineKindSet::Python),
             "bash" | "makefile" => Some(OutlineKindSet::Hash),
+            "lua" => Some(OutlineKindSet::Lua),
+            "ruby" => Some(OutlineKindSet::Ruby),
+            "perl" => Some(OutlineKindSet::Perl),
+            "sql" => Some(OutlineKindSet::Sql),
+            "pascal" => Some(OutlineKindSet::Pascal),
+            "tex" => Some(OutlineKindSet::Tex),
+            "tcl" => Some(OutlineKindSet::Tcl),
+            "vb" => Some(OutlineKindSet::Vb),
+            "batch" => Some(OutlineKindSet::Batch),
+            "ini" => Some(OutlineKindSet::Ini),
+            "rust" => Some(OutlineKindSet::Rust),
+            "go" => Some(OutlineKindSet::Go),
             _ => None,
         },
+    }
+}
+
+/// Push `(name, kind)` for one line according to the rule set.
+fn push_entry(
+    entries: &mut Vec<OutlineEntry>,
+    name: Option<String>,
+    kind: OutlineKind,
+    line: usize,
+) -> bool {
+    if let Some(name) = name {
+        entries.push(OutlineEntry { name, line, kind });
+        true
+    } else {
+        false
     }
 }
 
@@ -59,51 +115,125 @@ pub fn outline(text: &str, language: Language) -> Vec<OutlineEntry> {
     for (i, line) in text.lines().enumerate() {
         match kind {
             OutlineKindSet::CLike => {
-                if let Some(name) = c_function_name(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Function,
-                    });
-                } else if let Some(name) = c_class_name(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Class,
-                    });
+                if !push_entry(
+                    &mut entries,
+                    c_function_name(line),
+                    OutlineKind::Function,
+                    i,
+                ) {
+                    push_entry(&mut entries, c_class_name(line), OutlineKind::Class, i);
+                }
+            }
+            OutlineKindSet::JavaScript => {
+                if !push_entry(
+                    &mut entries,
+                    c_function_name(line),
+                    OutlineKind::Function,
+                    i,
+                ) && !push_entry(&mut entries, c_class_name(line), OutlineKind::Class, i)
+                {
+                    push_entry(&mut entries, js_arrow_name(line), OutlineKind::Function, i);
                 }
             }
             OutlineKindSet::Python => {
-                if let Some(name) = py_def_name(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Function,
-                    });
-                } else if let Some(name) = py_class_name(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Class,
-                    });
+                if !push_entry(&mut entries, py_def_name(line), OutlineKind::Function, i) {
+                    push_entry(&mut entries, py_class_name(line), OutlineKind::Class, i);
                 }
             }
             OutlineKindSet::Hash => {
-                if let Some(name) = hash_function_name(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Function,
-                    });
-                }
+                push_entry(
+                    &mut entries,
+                    hash_function_name(line),
+                    OutlineKind::Function,
+                    i,
+                );
             }
             OutlineKindSet::Markdown => {
-                if let Some(name) = markdown_heading(line) {
-                    entries.push(OutlineEntry {
-                        name,
-                        line: i,
-                        kind: OutlineKind::Heading,
-                    });
+                push_entry(
+                    &mut entries,
+                    markdown_heading(line),
+                    OutlineKind::Heading,
+                    i,
+                );
+            }
+            OutlineKindSet::Lua => {
+                push_entry(
+                    &mut entries,
+                    lua_function_name(line),
+                    OutlineKind::Function,
+                    i,
+                );
+            }
+            OutlineKindSet::Ruby => {
+                if !push_entry(&mut entries, ruby_def_name(line), OutlineKind::Function, i) {
+                    push_entry(&mut entries, ruby_class_name(line), OutlineKind::Class, i);
+                }
+            }
+            OutlineKindSet::Perl => {
+                push_entry(&mut entries, perl_sub_name(line), OutlineKind::Function, i);
+            }
+            OutlineKindSet::Sql => {
+                push_entry(&mut entries, sql_object_name(line), OutlineKind::Class, i);
+            }
+            OutlineKindSet::Pascal => {
+                if !push_entry(
+                    &mut entries,
+                    pascal_routine_name(line),
+                    OutlineKind::Function,
+                    i,
+                ) {
+                    push_entry(&mut entries, pascal_type_name(line), OutlineKind::Class, i);
+                }
+            }
+            OutlineKindSet::Tex => {
+                push_entry(
+                    &mut entries,
+                    tex_section_name(line),
+                    OutlineKind::Heading,
+                    i,
+                );
+            }
+            OutlineKindSet::Tcl => {
+                push_entry(&mut entries, tcl_proc_name(line), OutlineKind::Function, i);
+            }
+            OutlineKindSet::Vb => {
+                push_entry(
+                    &mut entries,
+                    vb_routine_name(line),
+                    OutlineKind::Function,
+                    i,
+                );
+            }
+            OutlineKindSet::Batch => {
+                push_entry(
+                    &mut entries,
+                    batch_label_name(line),
+                    OutlineKind::Heading,
+                    i,
+                );
+            }
+            OutlineKindSet::Ini => {
+                push_entry(
+                    &mut entries,
+                    ini_section_name(line),
+                    OutlineKind::Heading,
+                    i,
+                );
+            }
+            OutlineKindSet::Rust => {
+                if !push_entry(
+                    &mut entries,
+                    c_function_name(line),
+                    OutlineKind::Function,
+                    i,
+                ) && !push_entry(&mut entries, c_class_name(line), OutlineKind::Class, i)
+                {
+                    push_entry(&mut entries, rust_impl_name(line), OutlineKind::Class, i);
+                }
+            }
+            OutlineKindSet::Go => {
+                if !push_entry(&mut entries, go_func_name(line), OutlineKind::Function, i) {
+                    push_entry(&mut entries, go_type_name(line), OutlineKind::Class, i);
                 }
             }
         }
@@ -188,6 +318,130 @@ fn markdown_heading(line: &str) -> Option<String> {
     }
 }
 
+fn js_arrow_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
+        )
+        .unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn lua_function_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\s*(?:local\s+)?function\s+([A-Za-z_][\w.:]*)\s*\(").unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn ruby_def_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*def\s+([A-Za-z_]\w*[!?=]?)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn ruby_class_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*(?:class|module)\s+([A-Za-z_]\w*)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn perl_sub_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*sub\s+([A-Za-z_]\w*)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn sql_object_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure|table|view|trigger|index)\s+(?:if\s+not\s+exists\s+)?[`"\[]?([\w.]+)"#,
+        )
+        .unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn pascal_routine_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?i)^\s*(?:function|procedure|constructor|destructor)\s+([A-Za-z_]\w*)")
+            .unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn pascal_type_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)^\s*(?:type|class)\s+([A-Za-z_]\w*)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn tex_section_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\s*\\(?:part|chapter|section|subsection|subsubsection)\*?\{([^}]*)\}")
+            .unwrap()
+    });
+    re.captures(line).map(|c| c[1].trim().to_string())
+}
+
+fn tcl_proc_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*proc\s+([A-Za-z_][\w:]*)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn vb_routine_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:public\s+|private\s+|protected\s+|friend\s+|shared\s+)*(?:sub|function)\s+([A-Za-z_]\w*)",
+        )
+        .unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn batch_label_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*:([A-Za-z_][\w-]*)").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn ini_section_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^\s*\[([^\]]+)\]").unwrap());
+    re.captures(line).map(|c| c[1].trim().to_string())
+}
+
+fn rust_impl_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:<>,*&\[\]\s]+?\s+for\s+)?([A-Za-z_]\w*)")
+            .unwrap()
+    });
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn go_func_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re =
+        RE.get_or_init(|| Regex::new(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\s*\(").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
+fn go_type_name(line: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE
+        .get_or_init(|| Regex::new(r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b").unwrap());
+    re.captures(line).map(|c| c[1].to_string())
+}
+
 fn is_c_keyword(name: &str) -> bool {
     matches!(
         name,
@@ -223,6 +477,42 @@ mod tests {
     #[test]
     fn plain_text_has_no_outline() {
         assert!(outline("hello\nworld\n", Language::plain()).is_empty());
+    }
+
+    #[test]
+    fn extra_language_rules() {
+        let lua = outline(
+            "local function f()\nend\nfunction M.g()\nend\n",
+            Language::from_name("lua"),
+        );
+        assert!(lua.iter().any(|e| e.name == "f"), "lua: {lua:?}");
+        assert!(lua.iter().any(|e| e.name == "M.g"), "lua: {lua:?}");
+
+        let ruby = outline(
+            "module M\n  def run\n  end\nend\nclass C\nend\n",
+            Language::from_name("ruby"),
+        );
+        assert!(ruby.iter().any(|e| e.name == "M"), "ruby: {ruby:?}");
+        assert!(ruby.iter().any(|e| e.name == "run"), "ruby: {ruby:?}");
+        assert!(ruby.iter().any(|e| e.name == "C"), "ruby: {ruby:?}");
+
+        let sql = outline("CREATE TABLE users (\n);\n", Language::from_name("sql"));
+        assert!(sql.iter().any(|e| e.name == "users"), "sql: {sql:?}");
+
+        let go = outline(
+            "func main() {\n}\nfunc (s *S) Run() {\n}\ntype Point struct {\n}\n",
+            Language::from_name("go"),
+        );
+        assert!(go.iter().any(|e| e.name == "main"), "go: {go:?}");
+        assert!(go.iter().any(|e| e.name == "Run"), "go: {go:?}");
+        assert!(go.iter().any(|e| e.name == "Point"), "go: {go:?}");
+
+        let rust = outline(
+            "impl Foo {\n}\nfn bar() {\n}\n",
+            Language::from_name("rust"),
+        );
+        assert!(rust.iter().any(|e| e.name == "Foo"), "rust: {rust:?}");
+        assert!(rust.iter().any(|e| e.name == "bar"), "rust: {rust:?}");
     }
 
     #[test]
