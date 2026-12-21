@@ -19,3 +19,8 @@ gpui_platform.workspace = true
 unicode-segmentation.workspace = true
 rfd.workspace = true
 anyhow = "1"
+
+[features]
+default = []
+# Enable the X11 backend (needs libxkbcommon-x11-dev). Wayland is always on.
+x11 = ["gpui/x11", "gpui_platform/x11"]

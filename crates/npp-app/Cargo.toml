@@ -11,3 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 npp-ui.workspace = true
+
+[features]
+default = []
+# Forward the X11 backend to the UI crate.
+x11 = ["npp-ui/x11"]
