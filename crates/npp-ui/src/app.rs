@@ -3446,6 +3446,7 @@ impl NotepadApp {
 
         let labels: Vec<&str> = MENU_KEYS.iter().map(|k| self.loc.get(k)).collect();
         div()
+            .id("menu-dropdown")
             .absolute()
             .top(px(28.0))
             .left(px(menu_x(index, &labels)))
@@ -3461,6 +3462,7 @@ impl NotepadApp {
             .border_color(rgb(theme::CHROME_BORDER))
             .text_sm()
             .text_color(rgb(theme::TEXT))
+            .occlude()
             .children(items)
     }
 
@@ -5892,9 +5894,35 @@ fn menu_x(index: usize, labels: &[&str]) -> f32 {
         if i == index {
             return x;
         }
-        x += label.chars().count() as f32 * 7.2 + 14.0;
+        x += menu_label_width(label) + 14.0;
     }
     x
+}
+
+/// Approximate advance width (px) of a menu label at the menu font size.
+fn menu_label_width(label: &str) -> f32 {
+    label
+        .chars()
+        .map(|c| if is_wide_char(c) { 14.4 } else { 7.2 })
+        .sum()
+}
+
+/// Whether `c` occupies a full-width cell (CJK, Hangul, full-width forms).
+fn is_wide_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+    )
 }
 
 fn settings_section(title: &str) -> gpui::Div {
@@ -6146,4 +6174,21 @@ pub fn run(files: Vec<PathBuf>) {
             })
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_x_accounts_for_wide_labels() {
+        // Latin labels advance ~7.2px per char; full-width (CJK) ~14.4px.
+        assert!((menu_label_width("File") - 4.0 * 7.2).abs() < 0.01);
+        assert!((menu_label_width("ファイル") - 4.0 * 14.4).abs() < 0.01);
+        // `menu_x` returns the offset before the requested menu.
+        let labels = ["File", "Edit", "Search"];
+        assert!((menu_x(0, &labels) - 8.0).abs() < 0.01);
+        let expected = 8.0 + menu_label_width("File") + 14.0;
+        assert!((menu_x(1, &labels) - expected).abs() < 0.01);
+    }
 }
