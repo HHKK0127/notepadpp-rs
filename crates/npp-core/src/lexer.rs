@@ -175,6 +175,9 @@ pub struct LexState {
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
     pub in_long_bracket: u8,
+    /// Inside a multi-line C# verbatim string (`@"…"`), where `""` is an
+    /// escaped quote and backslashes are literal.
+    pub in_verbatim: bool,
 }
 
 /// Which tokenizer family a language uses.
@@ -386,6 +389,17 @@ impl Lexer {
                 }
                 continue;
             }
+            // Continue a multi-line C# verbatim string.
+            if state.in_verbatim {
+                let (end, closed) = scan_verbatim_body(&chars, 0);
+                tokens.push(Token::new(0, end, TokenKind::String));
+                i = end;
+                prev_value = true;
+                if closed {
+                    state.in_verbatim = false;
+                }
+                continue;
+            }
             // Continue a multi-line string.
             if let Some(quote) = state.in_string {
                 let (end, closed) = self.scan_string(&chars, i, quote, state.in_triple);
@@ -446,13 +460,14 @@ impl Lexer {
                 while k < n && (chars[k] == '@' || chars[k] == '$') {
                     k += 1;
                 }
-                if k < n
-                    && chars[k] == '"'
-                    && let Some(end) = scan_verbatim(&chars, k)
-                {
+                if k < n && chars[k] == '"' {
+                    let (end, closed) = scan_verbatim_body(&chars, k + 1);
                     tokens.push(Token::new(i, end, TokenKind::String));
                     i = end;
                     prev_value = true;
+                    if !closed {
+                        state.in_verbatim = true;
+                    }
                     continue;
                 }
             }
@@ -567,14 +582,32 @@ impl Lexer {
                     continue;
                 }
                 // Perl quote-like literals (`q{…}`, `qq{…}`, `qw{…}`,
-                // `qr{…}`, `m{…}`).
+                // `qr{…}`, `m{…}`, and two-part `s///`, `tr///`, `y///`).
                 if self.perl_quote
-                    && matches!(word.as_str(), "q" | "qq" | "qw" | "qr" | "m")
+                    && matches!(
+                        word.as_str(),
+                        "q" | "qq" | "qw" | "qr" | "m" | "s" | "tr" | "y"
+                    )
                     && j < n
                     && !chars[j].is_alphanumeric()
                     && !chars[j].is_whitespace()
-                    && let Some(end) = scan_delimited(&chars, j + 1, chars[j])
+                    && let Some(mut end) = scan_delimited(&chars, j + 1, chars[j])
                 {
+                    if matches!(word.as_str(), "s" | "tr" | "y") && end < n {
+                        let open = chars[j];
+                        let nested = matches!(open, '(' | '[' | '{' | '<');
+                        let (s2, d2) = if nested
+                            && !chars[end].is_alphanumeric()
+                            && !chars[end].is_whitespace()
+                        {
+                            (end + 1, chars[end])
+                        } else {
+                            (end, open)
+                        };
+                        if let Some(e2) = scan_delimited(&chars, s2, d2) {
+                            end = e2;
+                        }
+                    }
                     let kind = if matches!(word.as_str(), "qr" | "m") {
                         TokenKind::Regex
                     } else {
@@ -1207,20 +1240,22 @@ fn scan_cpp_raw(chars: &[char], quote: usize) -> Option<usize> {
 /// Scan a C# verbatim string starting at the opening `"` (`""` is an escaped
 /// quote, backslashes are literal). Returns the end index, or `None` when the
 /// line ends before the closing quote.
-fn scan_verbatim(chars: &[char], quote: usize) -> Option<usize> {
+/// Scan a C# verbatim string body from `start` (just past the opening quote).
+/// `""` is an escaped quote; backslashes are literal. Returns `(end, closed)`.
+fn scan_verbatim_body(chars: &[char], start: usize) -> (usize, bool) {
     let n = chars.len();
-    let mut j = quote + 1;
+    let mut j = start;
     while j < n {
         if chars[j] == '"' {
             if j + 1 < n && chars[j + 1] == '"' {
                 j += 2;
                 continue;
             }
-            return Some(j + 1);
+            return (j + 1, true);
         }
         j += 1;
     }
-    None
+    (n, false)
 }
 
 /// Parse a Lua long-bracket opener at `i` (`[[`, `[=[`, `[==[`, …). Returns
@@ -1647,6 +1682,39 @@ mod tests {
         let kinds = tokens_of(&lexer, "return /x/.test(s);");
         assert!(
             kinds.contains(&(TokenKind::Regex, "/x/".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn csharp_verbatim_multiline() {
+        let lexer = lexer("cs");
+        let (_, state) = lexer.tokenize_line("var s = @\"line1", LexState::default());
+        assert!(state.in_verbatim, "verbatim string should carry over");
+        let (tokens, state) = lexer.tokenize_line("line2\";", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(!state.in_verbatim, "closing quote ends the string");
+    }
+
+    #[test]
+    fn perl_two_part_literals() {
+        let lexer = lexer("perl");
+        let kinds = tokens_of(&lexer, "$x =~ s/foo/bar/g;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "s/foo/bar/".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "tr/a-z/A-Z/;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "tr/a-z/A-Z/".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "s{a}{b}");
+        assert!(
+            kinds.contains(&(TokenKind::String, "s{a}{b}".to_string())),
             "{kinds:?}"
         );
     }
