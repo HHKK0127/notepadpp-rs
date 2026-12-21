@@ -121,14 +121,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
   - 自動保存・クラッシュ復旧（`npp-core::backup`）
     - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
-  - バックエンド（X11 対応）
-    - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
+  - バックエンド（X11 / Windows 対応）
+    - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
+    - `--features windows` で Windows バックエンドの manifest（`gpui/windows-manifest`）を有効化（Windows ホストでのビルド用。CI に best-effort ビルドジョブあり、実機未検証）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
-    - Win32 ビルド（未検証）
-    - X11 の実機検証
-    - 動的プラグイン読み込み
+    - Win32 の実機検証（`--features windows` と CI の best-effort ビルドは用意）
+    - X11 の実機検証（`--features x11` と CI の best-effort ビルドは用意）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -241,8 +241,8 @@ cargo deb
 - `.github/workflows/release.yml` は `v*` タグで tarball をビルドし、GitHub Release に添付します（`workflow_dispatch` でも実行可）。
 - `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
-- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。
-- Win32 ビルドは未検証です（GPUI の Windows バックエンドは `windows-manifest` feature を要します）。
+- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも best-effort で含みます。
+- Win32 は実機未検証です（`--features windows` でビルド設定は用意済み。CI の `windows-build` は best-effort）。
 
 ## 移植方針
 Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。

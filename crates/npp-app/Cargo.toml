@@ -16,6 +16,8 @@ npp-ui.workspace = true
 default = []
 # Forward the X11 backend to the UI crate.
 x11 = ["npp-ui/x11"]
+# Forward the Windows backend to the UI crate.
+windows = ["npp-ui/windows"]
 
 [package.metadata.deb]
 name = "notepadpp-rs"
