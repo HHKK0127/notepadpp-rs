@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: df071cbb79f2438bdde529599f473454e1467e05 -->
+<!-- hash: 506035be1fb6f7524d342e656a42d46bfa0dfe55 -->
 
 ## todo
 
@@ -12,11 +12,6 @@
 - [ ] `#17.06` 変更履歴マーク（未保存の変更行をガターに表示）
 - [ ] `#17.08` ファイルツリー（ワークスペースのフォルダを開いてファイルを開く）
 - [ ] `#17.09` スタイル設定 UI（stylers.model.xml の色・フォントを簡易編集）
-
-## in_progress
-
-- [ ] `#17.07` 全画面 / 集中モード と 常に手前（always on top）
-  > 常に手前（always on top）は GPUI 0.3.0 に API が無いため未実装。Full Screen（F11・window.toggle_fullscreen）と集中モード（メニュー/ツールバー/タブ/ステータス/パネルを隠す）は実装済み。
 
 ## done
 
@@ -196,4 +191,7 @@
   > 検索履歴を実装（config.find_history / replace_history に重複排除・20 件上限で保存。Find/Replace の▼ボタンで履歴ドロップダウンを表示し、クリックで入力欄へ反映。テスト1件追加 計 131） commit: 7cf4cbe
 - [x] `#17.05` スマートハイライト（選択語の出現を強調）
   > スマートハイライトを実装（単語選択時に全文の出現を強調。version と語でキャッシュ、2MB 超は無効。専用の色 SMART_HIGHLIGHT を追加） commit: e000521
+- [x] `#17.07` 全画面 / 集中モード と 常に手前（always on top）
+  > 常に手前（always on top）は GPUI 0.3.0 に API が無いため未実装。Full Screen（F11・window.toggle_fullscreen）と集中モード（メニュー/ツールバー/タブ/ステータス/パネルを隠す）は実装済み。
+  > 全画面（F11 / View メニュー、window.toggle_fullscreen）と集中モード（View メニュー、メニュー/ツールバー/タブ/ステータス/パネルを隠す）を実装。常に手前は GPUI に API が無く未実装（ノート参照） commit: 33848fd
 
