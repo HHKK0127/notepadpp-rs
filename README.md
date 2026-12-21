@@ -93,7 +93,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - `npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示
   - ローカライズ（`localization.cpp` 相当）
     - `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
-    - メニュー・ダイアログのタイトル / ボタンを配線（全文字列の網羅は段階的）
+    - メニュー項目・ダイアログ（設定 / カラム / 比較 / 確認 / 行へ移動）・検索パネル・設定項目・ステータスバーを配線（UI 文字列を網羅）
 - プラグインと仕上げ（M6、一部持ち越し）
   - プラグイン API（`npp-plugin`）
     - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
