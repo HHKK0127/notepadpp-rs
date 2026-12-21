@@ -461,6 +461,20 @@ impl Lexer {
                     k += 1;
                 }
                 if k < n && chars[k] == '"' {
+                    // C# raw string (`"""…"""`), optionally interpolated
+                    // (`$"""…"""`): the delimiter is three quotes and it may
+                    // span lines.
+                    if starts_with(&chars, k, "\"\"\"") {
+                        let (end, closed) = self.scan_triple(&chars, k + 3, '"');
+                        tokens.push(Token::new(i, end, TokenKind::String));
+                        i = end;
+                        prev_value = true;
+                        if !closed {
+                            state.in_string = Some('"');
+                            state.in_triple = true;
+                        }
+                        continue;
+                    }
                     let (end, closed) = scan_verbatim_body(&chars, k + 1);
                     tokens.push(Token::new(i, end, TokenKind::String));
                     i = end;
@@ -1684,6 +1698,29 @@ mod tests {
             kinds.contains(&(TokenKind::Regex, "/x/".to_string())),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn csharp_raw_interpolated_string() {
+        let lexer = lexer("cs");
+        let kinds = tokens_of(&lexer, "var s = $\"\"\"hello\"\"\";");
+        assert!(
+            kinds.contains(&(TokenKind::String, "$\"\"\"hello\"\"\"".to_string())),
+            "{kinds:?}"
+        );
+        // A raw string may span lines.
+        let (tokens, state) = lexer.tokenize_line("var t = $\"\"\"line1", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(state.in_triple);
+        let (tokens, state) = lexer.tokenize_line("line2\"\"\";", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(!state.in_triple);
     }
 
     #[test]
