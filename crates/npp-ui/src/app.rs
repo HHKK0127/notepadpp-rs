@@ -5708,7 +5708,6 @@ impl Render for NotepadApp {
             .bg(rgb(theme::CHROME_BG))
             .text_color(rgb(theme::TEXT))
             .children((!self.zen_mode).then(|| self.render_menu_bar(cx)))
-            .children(menu_dropdown)
             .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
             .child(
                 div()
@@ -5726,6 +5725,7 @@ impl Render for NotepadApp {
             .children((!self.zen_mode).then_some(find_panel).flatten())
             .children((!self.zen_mode).then(|| self.render_status_bar(cx)))
             .children(status_menu)
+            .children(menu_dropdown)
             .children(goto_dialog)
             .children(settings_dialog)
             .children(settings_picker)
