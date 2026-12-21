@@ -147,6 +147,15 @@ impl Lexer {
         })
     }
 
+    /// All words known to the lexer (keywords and type keywords), for
+    /// autocomplete.
+    pub fn words(&self) -> impl Iterator<Item = &str> {
+        self.keywords
+            .iter()
+            .chain(self.types.iter())
+            .map(String::as_str)
+    }
+
     /// Tokenize one line (without its newline). `state` is the state at the
     /// start of the line; the returned state applies to the next line.
     pub fn tokenize_line(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
@@ -586,6 +595,14 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn lexer_exposes_words_for_autocomplete() {
+        let lexer = lexer("cpp");
+        let words: Vec<&str> = lexer.words().collect();
+        assert!(words.contains(&"int"));
+        assert!(words.contains(&"return"));
     }
 
     #[test]

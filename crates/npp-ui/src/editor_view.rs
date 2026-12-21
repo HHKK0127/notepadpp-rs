@@ -7,9 +7,9 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId,
+    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
     ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
     Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
@@ -62,12 +62,15 @@ actions!(
         MoveLineUp,
         MoveLineDown,
         MatchBracket,
+        DismissCompletion,
     ]
 );
 
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
+/// Maximum number of rows shown in the autocomplete popup.
+const MAX_COMPLETION: usize = 12;
 pub const SCROLLBAR_WIDTH: f32 = 12.0;
 pub const PAGE_LINES: usize = 30;
 /// Extra lines shaped above/below the viewport to smooth scrolling.
@@ -107,6 +110,10 @@ pub struct EditorView {
     macro_steps: Vec<MacroStep>,
     /// Cached syntax state per line (invalidated on edit / language change).
     lex_cache: LexCache,
+    /// Autocomplete candidate words (invalidated on edit / language change).
+    word_cache: Option<WordCache>,
+    /// The open autocomplete popup, if any.
+    completion: Option<Completion>,
 }
 
 /// Visual rows for the current document version and wrap width.
@@ -127,6 +134,25 @@ struct LexCache {
     lexer: Option<Lexer>,
     /// `states[i]` is the lexer state at the start of line `i`.
     states: Vec<LexState>,
+}
+
+/// Candidate words for autocomplete, cached per document version and language.
+struct WordCache {
+    language: npp_core::Language,
+    version: u64,
+    words: Vec<String>,
+}
+
+/// An open autocomplete popup.
+struct Completion {
+    /// Character index where the typed word starts (replaced on accept).
+    word_start: usize,
+    /// The typed prefix.
+    prefix: String,
+    /// Filtered candidate words, sorted.
+    items: Vec<String>,
+    /// Index of the highlighted candidate.
+    selected: usize,
 }
 
 impl Default for LexCache {
@@ -166,6 +192,8 @@ impl EditorView {
             macro_playing: false,
             macro_steps: Vec::new(),
             lex_cache: LexCache::default(),
+            word_cache: None,
+            completion: None,
         }
     }
 
@@ -173,6 +201,167 @@ impl EditorView {
     fn record(&mut self, step: MacroStep) {
         if self.macro_recording && !self.macro_playing {
             self.macro_steps.push(step);
+        }
+    }
+
+    /// Ensure the autocomplete word list is current (per version/language).
+    fn ensure_words(&mut self) {
+        let language = self.state.language();
+        let version = self.state.version();
+        if let Some(c) = &self.word_cache
+            && c.language == language
+            && c.version == version
+        {
+            return;
+        }
+        let mut words: Vec<String> = Vec::new();
+        if let Some(lexer) = Lexer::for_language(language) {
+            words.extend(lexer.words().map(str::to_string));
+        }
+        let mut cur = String::new();
+        for ch in self.state.text().chars() {
+            if ch.is_alphanumeric() || ch == '_' {
+                cur.push(ch);
+            } else if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            words.push(cur);
+        }
+        words.sort();
+        words.dedup();
+        self.word_cache = Some(WordCache {
+            language,
+            version,
+            words,
+        });
+    }
+
+    /// The word being typed before the caret (its start index and text).
+    fn current_word(&self) -> (usize, String) {
+        let head = self.state.head();
+        let (line, _) = self.state.line_col_for_char(head);
+        let Some((line_start, _)) = self.state.line_char_range(line) else {
+            return (head, String::new());
+        };
+        let mut start = head;
+        while start > line_start {
+            let prev = self.state.text_in_char_range(start - 1, start);
+            match prev.chars().next() {
+                Some(c) if c.is_alphanumeric() || c == '_' => start -= 1,
+                _ => break,
+            }
+        }
+        (start, self.state.text_in_char_range(start, head))
+    }
+
+    /// Recompute the autocomplete popup from the word before the caret.
+    fn refresh_completion(&mut self, cx: &mut Context<Self>) {
+        self.ensure_words();
+        let (sel_start, sel_end) = self.state.selection();
+        if sel_start != sel_end {
+            self.completion = None;
+            cx.notify();
+            return;
+        }
+        let (word_start, prefix) = self.current_word();
+        if prefix.chars().count() < 2 {
+            self.completion = None;
+            cx.notify();
+            return;
+        }
+        let lower = prefix.to_lowercase();
+        let items: Vec<String> = self
+            .word_cache
+            .as_ref()
+            .map(|c| {
+                c.words
+                    .iter()
+                    .filter(|w| {
+                        w.to_lowercase().starts_with(&lower) && !w.eq_ignore_ascii_case(&prefix)
+                    })
+                    .take(MAX_COMPLETION)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.completion = if items.is_empty() {
+            None
+        } else {
+            Some(Completion {
+                word_start,
+                prefix,
+                items,
+                selected: 0,
+            })
+        };
+        cx.notify();
+    }
+
+    /// Accept the highlighted completion. Returns whether one was accepted.
+    fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.take() else {
+            return false;
+        };
+        let Some(item) = c.items.get(c.selected).cloned() else {
+            return false;
+        };
+        self.record(MacroStep::Insert(item.clone()));
+        let end = c.word_start + c.prefix.chars().count();
+        self.state.replace_chars(c.word_start, end, &item);
+        self.state
+            .set_cursor(c.word_start + item.chars().count(), false);
+        self.marked_range = None;
+        self.after_content_change(window, cx);
+        true
+    }
+
+    /// Move the highlighted completion by `delta` (wrapping).
+    fn completion_select(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.completion {
+            let n = c.items.len();
+            if n > 0 {
+                c.selected = ((c.selected as isize + delta).rem_euclid(n as isize)) as usize;
+                cx.notify();
+            }
+        }
+    }
+
+    /// Whether the autocomplete popup is open.
+    pub fn completion_open(&self) -> bool {
+        self.completion.is_some()
+    }
+
+    /// View-relative position (top-left) for the autocomplete popup, below the
+    /// caret.
+    fn completion_anchor(&self) -> Point<Pixels> {
+        let head = self.state.head();
+        let (line, col) = self.state.line_col_for_char(head);
+        let x = self.gutter_width() - self.scroll_x + self.last_char_width * col as f32;
+        let y = px(LINE_HEIGHT) * (line as f32 + 1.0) - self.scroll_y;
+        point(x, y)
+    }
+
+    /// Highlight the candidate at `index` and accept it (popup click).
+    fn accept_completion_index(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(c) = &mut self.completion
+            && index < c.items.len()
+        {
+            c.selected = index;
+        }
+        self.accept_completion(window, cx);
+    }
+
+    /// Close the autocomplete popup.
+    pub fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
+        if self.completion.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -452,6 +641,7 @@ impl EditorView {
     }
 
     fn after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.completion = None;
         self.ensure_cursor_visible();
         window.notify_text_input_changed(&self.focus_handle);
         window.notify_text_selection_changed(&self.focus_handle);
@@ -517,6 +707,7 @@ impl EditorView {
         self.state.backspace();
         self.marked_range = None;
         self.after_content_change(window, cx);
+        self.refresh_completion(cx);
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
@@ -527,6 +718,9 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_completion(window, cx) {
+            return;
+        }
         self.record(MacroStep::Enter);
         self.state.insert_newline_auto_indent();
         self.marked_range = None;
@@ -534,6 +728,9 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_completion(window, cx) {
+            return;
+        }
         self.record(MacroStep::Tab);
         self.state.insert_tab();
         self.marked_range = None;
@@ -588,6 +785,20 @@ impl EditorView {
         }
     }
 
+    fn on_dismiss_completion(
+        &mut self,
+        _: &DismissCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.completion.is_some() {
+            self.dismiss_completion(cx);
+        } else {
+            // Preserve the global "Escape closes the panel" behavior.
+            window.dispatch_action(Box::new(crate::app::ClosePanel), cx);
+        }
+    }
+
     fn move_to(
         &mut self,
         motion: Motion,
@@ -607,9 +818,17 @@ impl EditorView {
         self.move_to(Motion::Right, false, window, cx);
     }
     fn on_up(&mut self, _: &Up, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion.is_some() {
+            self.completion_select(-1, cx);
+            return;
+        }
         self.move_to(Motion::Up, false, window, cx);
     }
     fn on_down(&mut self, _: &Down, window: &mut Window, cx: &mut Context<Self>) {
+        if self.completion.is_some() {
+            self.completion_select(1, cx);
+            return;
+        }
         self.move_to(Motion::Down, false, window, cx);
     }
     fn on_home(&mut self, _: &Home, window: &mut Window, cx: &mut Context<Self>) {
@@ -1034,6 +1253,11 @@ impl EntityInputHandler for EditorView {
         }
         self.marked_range = None;
         self.after_content_change(window, cx);
+        if let Some(ch) = single
+            && (ch.is_alphanumeric() || ch == '_')
+        {
+            self.refresh_completion(cx);
+        }
     }
 
     fn replace_and_mark_text_in_range(
@@ -1117,10 +1341,26 @@ impl EntityInputHandler for EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let completion_popup = if let Some(c) = &self.completion {
+            let anchor = self.completion_anchor();
+            let items = c.items.clone();
+            let selected = c.selected;
+            Some(render_completion_popup(
+                items,
+                selected,
+                anchor,
+                self.viewport_width.as_f32(),
+                self.viewport_height.as_f32(),
+                cx,
+            ))
+        } else {
+            None
+        };
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)
+            .relative()
             .size_full()
             .overflow_hidden()
             .bg(rgb(theme::EDITOR_BG))
@@ -1134,6 +1374,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_move_line_up))
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_match_bracket))
+            .on_action(cx.listener(Self::on_dismiss_completion))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -1169,7 +1410,74 @@ impl Render for EditorView {
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(EditorElement { view: cx.entity() })
+            .children(completion_popup)
     }
+}
+
+// ---- autocomplete popup --------------------------------------------------
+
+/// Build the autocomplete popup, positioned at `anchor` (view-relative).
+fn render_completion_popup(
+    items: Vec<String>,
+    selected: usize,
+    anchor: Point<Pixels>,
+    viewport_w: f32,
+    viewport_h: f32,
+    cx: &mut Context<EditorView>,
+) -> gpui::AnyElement {
+    const ROW_H: f32 = 18.0;
+    const POPUP_W: f32 = 220.0;
+    let popup_h = ROW_H * items.len() as f32;
+    let x = anchor
+        .x
+        .as_f32()
+        .min((viewport_w - POPUP_W).max(0.0))
+        .max(0.0);
+    let y = anchor
+        .y
+        .as_f32()
+        .min((viewport_h - popup_h).max(0.0))
+        .max(0.0);
+    let rows: Vec<gpui::AnyElement> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let is_sel = i == selected;
+            let row = div()
+                .id(("completion-item", i))
+                .w_full()
+                .h(px(ROW_H))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0xE0ECFF)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.accept_completion_index(i, window, cx);
+                }))
+                .child(item.clone());
+            let row = if is_sel {
+                row.bg(rgba(theme::SELECTION))
+            } else {
+                row
+            };
+            row.into_any_element()
+        })
+        .collect();
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(POPUP_W))
+        .bg(rgb(theme::PANEL_BG))
+        .border_1()
+        .border_color(rgb(theme::CHROME_BORDER))
+        .rounded(px(3.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .children(rows)
+        .into_any_element()
 }
 
 // ---- custom element ------------------------------------------------------
