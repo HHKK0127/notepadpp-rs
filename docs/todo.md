@@ -2,13 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 629b26ef29b58fd73eee13aa1679137bf278804b -->
+<!-- hash: 8a15ba03ec8ed4f3129cd6626d95dffc39c2107d -->
 
 ## todo
 
 - [ ] `   #12` M11: 設定・文字コードの完成（preferenceDlg 全設定・コードページ・言語切替）
 - [ ] `#12.01` preferenceDlg 相当の全設定（印刷・バックアップ・自動補完・テーマ・マージン等）
-- [ ] `#12.02` OEM/DOS コードページの追加（437 / 850 / 852 等）
 - [ ] `#12.03` 最近使ったファイルメニュー（File メニュー）
 - [ ] `#12.04` ショートカット（キーバインド）設定 UI
 - [ ] `#12.05` ローカライズ言語の切替 UI
@@ -146,4 +145,6 @@
   > UDL を実装（npp-core::udl が userDefineLang.xml と udl/*.xml を解析。Lexer::for_udl でキーワード/コメントを反映、LexerStyle::from_udl でスタイル名を別名解決。EditorView に set_udl、app が拡張子一致で適用。パーサ/レクサ/スタイルのテスト計5件） commit: 13a6848
 - [x] `#11.04` 関数リストの全ルール（functionList.xml 相当）
   > 関数リストのルールを拡充（npp-core::outline に Lua/Ruby/Perl/SQL/Pascal/TeX/Tcl/VB/Batch/INI/Rust/Go/JS の言語別ルールを追加。impl/Go メソッド/JS アロー関数にも対応。テスト1件追加） commit: 781adcf
+- [x] `#12.02` OEM/DOS コードページの追加（437 / 850 / 852 等）
+  > OEM/DOS コードページを追加（npp-core::oem に 16 ページの表を Python コーデックから生成。decode/encode/can_encode/label/from_label を OEM 対応。エンコード/デコードメニューに追加。テスト3件） commit: 94515d3
 
