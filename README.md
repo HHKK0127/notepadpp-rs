@@ -100,6 +100,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン API（`npp-plugin`）: Rust ネイティブの `Plugin` トレイトと `PluginRegistry`。ドキュメント本文を変換するコマンドを公開し、Plugins メニューから実行。同梱プラグイン: Whitespace（トリム/タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（大文字/小文字/タイトル）、Line Tools（行番号付与/逆順/空行削除）
   - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元（設定「Remember last session」に連動）。未保存タブの本文も保持（上限付き）
   - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存の文書を一定間隔で `~/.config/notepadpp-rs/backup/` に退避し、クラッシュ後の起動時に復旧（保存・クリーンなタブのバックアップは削除）。設定で有効/無効・間隔を指定
+  - バックエンド: 既定は Wayland。`--features x11` で X11 も有効化（`libxkbcommon-x11-dev` が必要）。Win32 ビルドは未検証
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -178,8 +179,23 @@ Backward）はパネル上のチップで切り替えます。
 Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` /
 `xml`）、Markdown に対応します。
 
-## 移植方針
+## パッケージング
 
+```bash
+# リリースビルド（LTO・strip 済み）→ target/release/notepadpp-rs
+cargo build --release
+
+# Debian パッケージ（cargo-deb が必要）
+cargo install cargo-deb
+cargo deb
+
+# AppImage は linuxdeploy 等で target/release/notepadpp-rs をラップして作成
+```
+
+- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。
+- Win32 ビルドは未検証です（GPUI の Windows バックエンドは `windows-manifest` feature を要します）。
+
+## 移植方針
 Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。
 対応関係とロードマップは [docs/porting-plan.md](docs/porting-plan.md) にまとめています。
 
