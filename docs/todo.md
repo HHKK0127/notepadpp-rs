@@ -2,9 +2,9 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 1b537ec09e9be86ab1b528736b5a378bfbb361ac -->
+<!-- hash: 0e201296a05e623c75bc8911b45d1f685927986a -->
 
-## todo
+## in_progress
 
 - [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 
@@ -184,6 +184,8 @@
   > Lexilla 第9段: Ruby/Perl の正規表現リテラル（/…/i、直前が値なら除算）と SQL のドル引用文字列（$$…$$ / $tag$…$tag$）に対応。js_regex を slash_regex に改名。テスト2件追加（計 140） commit: 2234ddb
 - [x] `#15.10` M14 第10段: Rust ライフタイムと Ruby/Perl のパーセント/引用リテラル
   > Lexilla 第10段: Rust ライフタイム（'a / 'static を Type として字句解析し、文字リテラル 'x' と区別）と Ruby の %-リテラル（%w[] / %q() / %r{} / %i[]）、Perl の引用リテラル（q{} / qq{} / qw{} / qr{} / m{}）に対応。テスト3件追加（計 143） commit: 2ef82bc
+- [x] `#15.11` M14 第11段: Perl s///tr/// の2部構成と複数行 C# verbatim 文字列
+  > Lexilla 第11段: Perl の2部構成リテラル（s///, tr///, y///、同一/括弧区切りの両対応）と、複数行にまたがる C# verbatim 文字列（LexState に Copy な in_verbatim を追加し、"" エスケープを行またぎで保持）に対応。テスト2件追加（計 144） commit: 1a57a9c
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
 - [x] `   #17` M15: 未実装 UI 機能の実装（コンテキストメニュー・スクロールバー・検索履歴・Find in Files・スマートハイライト・変更履歴・全画面・常に手前・ファイルツリー・スタイル設定）
