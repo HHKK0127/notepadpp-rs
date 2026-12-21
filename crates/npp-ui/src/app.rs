@@ -48,6 +48,10 @@ actions!(
 pub struct Tab {
     pub view: gpui::Entity<EditorView>,
     pub untitled_id: usize,
+    /// Pinned tabs cannot be closed accidentally.
+    pub pinned: bool,
+    /// Index into `TAB_COLORS` for the tab's accent colour.
+    pub color: Option<u8>,
 }
 
 /// Which status bar dropdown is open.
@@ -115,6 +119,9 @@ const REBINDABLE_KEYS: &[(&str, &str, &str)] = &[
     ("find_prev", "menu.find_prev", "shift-f3"),
 ];
 
+/// Accent colours cycled by the "Tab Color" command.
+const TAB_COLORS: &[u32] = &[0x2F6FDE, 0x2FA84F, 0xE0A020, 0xD04040, 0x8040C0, 0x20A0A0];
+
 /// Top-level menu labels (order matters; index == menu id).
 const MENU_KEYS: [&str; 13] = [
     "menu.file",
@@ -174,6 +181,8 @@ enum MenuCommand {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    ToggleTabPin,
+    CycleTabColor,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -504,7 +513,12 @@ impl NotepadApp {
         });
         let udl = self.udl_for_view(&view, cx);
         let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
-        self.tabs.push(Tab { view, untitled_id });
+        self.tabs.push(Tab {
+            view,
+            untitled_id,
+            pinned: false,
+            color: None,
+        });
         self.active = self.tabs.len() - 1;
     }
 
@@ -815,11 +829,50 @@ impl NotepadApp {
         self.save_tab(active, force_dialog, cx);
     }
 
+    /// Pin/unpin the active tab.
+    fn toggle_tab_pin(&mut self, cx: &mut Context<Self>) {
+        let index = self.active_index();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.pinned = !tab.pinned;
+            let pinned = tab.pinned;
+            self.status_message = Some(if pinned {
+                "Tab pinned".to_string()
+            } else {
+                "Tab unpinned".to_string()
+            });
+        }
+        cx.notify();
+    }
+
+    /// Cycle the active tab's accent colour (then back to none).
+    fn cycle_tab_color(&mut self, cx: &mut Context<Self>) {
+        let index = self.active_index();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.color = match tab.color {
+                None => Some(0),
+                Some(c) => {
+                    let next = c as usize + 1;
+                    if next >= TAB_COLORS.len() {
+                        None
+                    } else {
+                        Some(next as u8)
+                    }
+                }
+            };
+        }
+        cx.notify();
+    }
+
     /// Close `index`, asking for confirmation first when it has unsaved changes.
     fn request_close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
+        if tab.pinned {
+            self.status_message = Some("Tab is pinned (unpin to close)".to_string());
+            cx.notify();
+            return;
+        }
         let dirty = tab.view.read(cx).state.is_dirty();
         if dirty {
             self.pending_close = Some(index);
@@ -1548,12 +1601,12 @@ impl NotepadApp {
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .h(px(30.0))
+            .min_h(px(30.0))
             .bg(rgb(theme::CHROME_BG))
             .border_b_1()
             .border_color(rgb(theme::CHROME_BORDER))
-            .overflow_hidden()
             .text_sm()
             .text_color(rgb(theme::TEXT));
 
@@ -1573,59 +1626,79 @@ impl NotepadApp {
             } else {
                 theme::TAB_INACTIVE_BG
             };
-            let title_text = if dirty { format!("{title} ●") } else { title };
-            row = row.child(
+            let pinned = self.tabs[i].pinned;
+            let color = self.tabs[i].color;
+            let mut title_text = title;
+            if pinned {
+                title_text = format!("◆ {title_text}");
+            }
+            if dirty {
+                title_text.push_str(" ●");
+            }
+            let mut container = div()
+                .relative()
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .bg(rgb(bg))
+                .border_r_1()
+                .border_color(rgb(theme::CHROME_BORDER));
+            if let Some(c) = color {
+                let accent = TAB_COLORS[(c as usize).min(TAB_COLORS.len() - 1)];
+                container = container.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(3.0))
+                        .bg(rgb(accent)),
+                );
+            }
+            let mut container = container.child(
                 div()
+                    .id(("tab", i))
                     .flex()
                     .items_center()
-                    .h_full()
-                    .bg(rgb(bg))
-                    .border_r_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
-                    .child(
-                        div()
-                            .id(("tab", i))
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .px(px(10.0))
-                            .cursor_pointer()
-                            .on_drag(
-                                TabDrag {
-                                    index: i,
-                                    title: title_text.clone(),
-                                },
-                                |drag, _offset, _window, cx| {
-                                    cx.new(|_| TabDragPreview {
-                                        title: drag.title.clone(),
-                                    })
-                                },
-                            )
-                            .on_drop::<TabDrag>(cx.listener(
-                                move |this, drag: &TabDrag, _window, cx| {
-                                    this.move_tab(drag.index, i, cx);
-                                },
-                            ))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.activate_tab(i, window, cx)
-                            }))
-                            .child(title_text),
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .cursor_pointer()
+                    .on_drag(
+                        TabDrag {
+                            index: i,
+                            title: title_text.clone(),
+                        },
+                        |drag, _offset, _window, cx| {
+                            cx.new(|_| TabDragPreview {
+                                title: drag.title.clone(),
+                            })
+                        },
                     )
-                    .child(
-                        div()
-                            .id(("tab-close", i))
-                            .flex()
-                            .items_center()
-                            .h_full()
-                            .px(px(6.0))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xE0E0E0)))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.request_close_tab(i, window, cx)
-                            }))
-                            .child("×"),
-                    ),
+                    .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _window, cx| {
+                        this.move_tab(drag.index, i, cx);
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate_tab(i, window, cx)
+                    }))
+                    .child(title_text),
             );
+            if !pinned {
+                container = container.child(
+                    div()
+                        .id(("tab-close", i))
+                        .flex()
+                        .items_center()
+                        .h(px(30.0))
+                        .px(px(6.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0xE0E0E0)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.request_close_tab(i, window, cx)
+                        }))
+                        .child("×"),
+                );
+            }
+            row = row.child(container);
         }
 
         row.child(
@@ -1633,7 +1706,7 @@ impl NotepadApp {
                 .id("tab-new")
                 .flex()
                 .items_center()
-                .h_full()
+                .h(px(30.0))
                 .px(px(10.0))
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(0xE0E0E0)))
@@ -2465,6 +2538,8 @@ impl NotepadApp {
             MenuCommand::ZoomIn => window.dispatch_action(Box::new(editor_view::ZoomIn), cx),
             MenuCommand::ZoomOut => window.dispatch_action(Box::new(editor_view::ZoomOut), cx),
             MenuCommand::ZoomReset => window.dispatch_action(Box::new(editor_view::ZoomReset), cx),
+            MenuCommand::ToggleTabPin => self.toggle_tab_pin(cx),
+            MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2713,6 +2788,16 @@ impl NotepadApp {
                     MenuCommand::ZoomReset,
                     self.loc.get("menu.zoom_reset").to_string(),
                     "Ctrl+0",
+                ),
+                (
+                    MenuCommand::ToggleTabPin,
+                    self.loc.get("menu.tab_pin").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::CycleTabColor,
+                    self.loc.get("menu.tab_color").to_string(),
+                    "",
                 ),
             ],
             4 => {

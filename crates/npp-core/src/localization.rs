@@ -91,6 +91,8 @@ impl Localization {
             ("menu.zoom_in", "Zoom In"),
             ("menu.zoom_out", "Zoom Out"),
             ("menu.zoom_reset", "Reset Zoom"),
+            ("menu.tab_pin", "Pin / Unpin Tab"),
+            ("menu.tab_color", "Cycle Tab Color"),
             ("menu.settings_item", "Settings…"),
             ("menu.ui_language", "UI Language…"),
             ("menu.key_bindings", "Key Bindings…"),

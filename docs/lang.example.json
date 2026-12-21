@@ -55,6 +55,8 @@
     "menu.zoom_in": "拡大",
     "menu.zoom_out": "縮小",
     "menu.zoom_reset": "ズームをリセット",
+    "menu.tab_pin": "タブのピン留め / 解除",
+    "menu.tab_color": "タブ色を変更",
     "menu.settings_item": "設定…",
     "menu.ui_language": "UI 言語…",
     "menu.key_bindings": "ショートカット…",
