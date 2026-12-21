@@ -183,6 +183,9 @@ pub struct LexState {
     pub raw_hashes: Option<u8>,
     /// Whether the raw string uses a `"""` delimiter (Swift).
     pub raw_triple: bool,
+    /// Nesting depth of an open nested block comment (`{- -}` / `/+ +/`),
+    /// 0 when not inside one.
+    pub comment_depth: u8,
 }
 
 /// Which tokenizer family a language uses.
@@ -239,6 +242,10 @@ pub struct Lexer {
     /// Whether Perl / Raku quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
     /// recognised (`perl` / `raku`).
     perl_quote: bool,
+    /// Whether Haskell nested block comments (`{- … -}`) are recognised.
+    haskell_comment: bool,
+    /// Whether D nested block comments (`/+ … +/`) are recognised.
+    d_nested_comment: bool,
 }
 
 impl Lexer {
@@ -294,6 +301,8 @@ impl Lexer {
             swift_raw: language.name() == "swift",
             ruby_percent: language.name() == "ruby",
             perl_quote: matches!(language.name(), "perl" | "raku"),
+            haskell_comment: language.name() == "haskell",
+            d_nested_comment: language.name() == "d",
         })
     }
 
@@ -338,6 +347,8 @@ impl Lexer {
             swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
+            haskell_comment: false,
+            d_nested_comment: false,
         }
     }
 
@@ -391,20 +402,44 @@ impl Lexer {
             }
             // Continue a block comment from a previous line.
             if state.in_block_comment {
-                match self
-                    .comment_end
-                    .as_deref()
-                    .and_then(|end| find_seq(&chars, i, end))
-                {
-                    Some(pos) => {
-                        let e = pos + self.comment_end.as_ref().unwrap().chars().count();
-                        tokens.push(Token::new(i, e, TokenKind::Comment));
-                        i = e;
-                        state.in_block_comment = false;
+                if state.comment_depth > 0 {
+                    // Nested block comment (`{- -}` / `/+ +/`).
+                    let (open, close) = if self.haskell_comment {
+                        ("{-", "-}")
+                    } else {
+                        ("/+", "+/")
+                    };
+                    let (closed_at, depth) =
+                        scan_nested_comment(&chars, i, open, close, state.comment_depth);
+                    match closed_at {
+                        Some(e) => {
+                            tokens.push(Token::new(i, e, TokenKind::Comment));
+                            i = e;
+                            state.in_block_comment = false;
+                            state.comment_depth = 0;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::Comment));
+                            i = n;
+                            state.comment_depth = depth;
+                        }
                     }
-                    None => {
-                        tokens.push(Token::new(i, n, TokenKind::Comment));
-                        i = n;
+                } else {
+                    match self
+                        .comment_end
+                        .as_deref()
+                        .and_then(|end| find_seq(&chars, i, end))
+                    {
+                        Some(pos) => {
+                            let e = pos + self.comment_end.as_ref().unwrap().chars().count();
+                            tokens.push(Token::new(i, e, TokenKind::Comment));
+                            i = e;
+                            state.in_block_comment = false;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::Comment));
+                            i = n;
+                        }
                     }
                 }
                 continue;
@@ -452,6 +487,32 @@ impl Lexer {
             let c = chars[i];
             if c == '\n' || c == '\r' {
                 i += 1;
+                continue;
+            }
+
+            // Nested block comments (Haskell `{- -}` / D `/+ +/`).
+            let nested_opener = if self.haskell_comment && starts_with(&chars, i, "{-") {
+                Some(("{-", "-}"))
+            } else if self.d_nested_comment && starts_with(&chars, i, "/+") {
+                Some(("/+", "+/"))
+            } else {
+                None
+            };
+            if let Some((open, close)) = nested_opener {
+                let e = i + open.chars().count();
+                let (closed_at, depth) = scan_nested_comment(&chars, e, open, close, 1);
+                match closed_at {
+                    Some(ee) => {
+                        tokens.push(Token::new(i, ee, TokenKind::Comment));
+                        i = ee;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        i = n;
+                        state.in_block_comment = true;
+                        state.comment_depth = depth;
+                    }
+                }
                 continue;
             }
 
@@ -1485,6 +1546,35 @@ fn scan_swift_raw(chars: &[char], i: usize) -> Option<(usize, bool, u8, bool)> {
     }
 }
 
+/// Scan a nested block comment body from `start` with `depth` open levels.
+/// Returns `(end_after_close, remaining_depth)`; `end_after_close` is `None`
+/// when the comment is still open at the end of the line.
+fn scan_nested_comment(
+    chars: &[char],
+    start: usize,
+    open: &str,
+    close: &str,
+    mut depth: u8,
+) -> (Option<usize>, u8) {
+    let n = chars.len();
+    let mut k = start;
+    while k < n {
+        if starts_with(chars, k, open) {
+            depth = depth.saturating_add(1);
+            k += open.chars().count();
+        } else if starts_with(chars, k, close) {
+            depth -= 1;
+            k += close.chars().count();
+            if depth == 0 {
+                return (Some(k), 0);
+            }
+        } else {
+            k += 1;
+        }
+    }
+    (None, depth)
+}
+
 /// Find the close of a raw string from `start`: `"` (or `"""` when
 /// `triple`) followed by `hashes` `#`.
 fn find_raw_close(chars: &[char], start: usize, hashes: u8, triple: bool) -> Option<usize> {
@@ -1838,6 +1928,44 @@ mod tests {
     }
 
     #[test]
+    fn haskell_nested_block_comments() {
+        let lexer = lexer("haskell");
+        let kinds = tokens_of(&lexer, "x = 1 {- a {- b -} c -} y");
+        assert!(
+            kinds.contains(&(TokenKind::Comment, "{- a {- b -} c -}".to_string())),
+            "{kinds:?}"
+        );
+        // Nesting depth carries across lines.
+        let (_, state) = lexer.tokenize_line("{- a {- b", LexState::default());
+        assert!(state.in_block_comment);
+        assert_eq!(state.comment_depth, 2);
+        let (tokens, state) = lexer.tokenize_line("c -}", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_block_comment);
+        assert_eq!(state.comment_depth, 1);
+        let (tokens, state) = lexer.tokenize_line("d -}", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(!state.in_block_comment);
+        assert_eq!(state.comment_depth, 0);
+    }
+
+    #[test]
+    fn d_nested_block_comments() {
+        let lexer = lexer("d");
+        let kinds = tokens_of(&lexer, "int x; /+ a /+ b +/ c +/ int y;");
+        assert!(
+            kinds.contains(&(TokenKind::Comment, "/+ a /+ b +/ c +/".to_string())),
+            "{kinds:?}"
+        );
+        // C-style `/* */` comments still close at the first `*/`.
+        let kinds = tokens_of(&lexer, "/* a /* b */ int y;");
+        assert!(
+            kinds.contains(&(TokenKind::Comment, "/* a /* b */".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn gdscript_and_nim_multiline_strings() {
         for name in ["gdscript", "nim"] {
             let lexer = lexer(name);
@@ -2174,6 +2302,8 @@ mod tests {
             swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
+            haskell_comment: false,
+            d_nested_comment: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
