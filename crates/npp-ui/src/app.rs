@@ -144,6 +144,8 @@ enum MenuCommand {
     SaveMacro,
     PlayMacro(usize),
     ManageMacros,
+    OpenRecent(usize),
+    ClearRecent,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -2375,6 +2377,17 @@ impl NotepadApp {
                 self.macro_manage_open = true;
                 cx.notify();
             }
+            MenuCommand::OpenRecent(index) => {
+                if let Some(path) = self.config.recent_files.get(index).cloned() {
+                    self.open_path(path, cx);
+                }
+            }
+            MenuCommand::ClearRecent => {
+                self.config.recent_files.clear();
+                let _ = self.config.save();
+                self.status_message = Some("Recent files cleared".to_string());
+                cx.notify();
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2400,38 +2413,60 @@ impl NotepadApp {
     ) -> impl IntoElement + use<> {
         type Row = (MenuCommand, String, &'static str);
         let rows: Vec<Row> = match index {
-            0 => vec![
-                (
-                    MenuCommand::New,
-                    self.loc.get("menu.new").to_string(),
-                    "Ctrl+N",
-                ),
-                (
-                    MenuCommand::Open,
-                    self.loc.get("menu.open").to_string(),
-                    "Ctrl+O",
-                ),
-                (
-                    MenuCommand::Save,
-                    self.loc.get("menu.save").to_string(),
-                    "Ctrl+S",
-                ),
-                (
-                    MenuCommand::SaveAs,
-                    self.loc.get("menu.save_as").to_string(),
-                    "Ctrl+Shift+S",
-                ),
-                (
-                    MenuCommand::CloseTab,
-                    self.loc.get("menu.close_tab").to_string(),
-                    "Ctrl+W",
-                ),
-                (
-                    MenuCommand::Quit,
-                    self.loc.get("menu.exit").to_string(),
-                    "Ctrl+Q",
-                ),
-            ],
+            0 => {
+                let mut items = vec![
+                    (
+                        MenuCommand::New,
+                        self.loc.get("menu.new").to_string(),
+                        "Ctrl+N",
+                    ),
+                    (
+                        MenuCommand::Open,
+                        self.loc.get("menu.open").to_string(),
+                        "Ctrl+O",
+                    ),
+                    (
+                        MenuCommand::Save,
+                        self.loc.get("menu.save").to_string(),
+                        "Ctrl+S",
+                    ),
+                    (
+                        MenuCommand::SaveAs,
+                        self.loc.get("menu.save_as").to_string(),
+                        "Ctrl+Shift+S",
+                    ),
+                    (
+                        MenuCommand::CloseTab,
+                        self.loc.get("menu.close_tab").to_string(),
+                        "Ctrl+W",
+                    ),
+                    (
+                        MenuCommand::Quit,
+                        self.loc.get("menu.exit").to_string(),
+                        "Ctrl+Q",
+                    ),
+                ];
+                if !self.config.recent_files.is_empty() {
+                    items.push((
+                        MenuCommand::Disabled,
+                        self.loc.get("menu.recent_files").to_string(),
+                        "",
+                    ));
+                    for (i, path) in self.config.recent_files.iter().enumerate() {
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string());
+                        items.push((MenuCommand::OpenRecent(i), name, ""));
+                    }
+                    items.push((
+                        MenuCommand::ClearRecent,
+                        self.loc.get("menu.clear_recent").to_string(),
+                        "",
+                    ));
+                }
+                items
+            }
             1 => vec![
                 (
                     MenuCommand::Undo,

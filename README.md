@@ -97,6 +97,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 名前付きマクロの保存・複数管理: 「マクロを保存…」で記録を名前付き保存し、Macro メニューから選択して再生。`~/.config/notepadpp-rs/macros.json` に永続化、「マクロの管理…」で再生・削除
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings）
     - クリックで開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生。他は未実装表示。Esc で閉じる
+    - File メニューに最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
   - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
   - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）
   - 文字列比較（Compare プラグイン相当、Alt+D / Tools メニュー）

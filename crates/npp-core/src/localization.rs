@@ -52,6 +52,8 @@ impl Localization {
             ("menu.help", "?"),
             ("menu.new", "New"),
             ("menu.open", "Open…"),
+            ("menu.recent_files", "Recent Files"),
+            ("menu.clear_recent", "Clear Recent Files"),
             ("menu.save", "Save"),
             ("menu.save_as", "Save As…"),
             ("menu.close_tab", "Close Tab"),

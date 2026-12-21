@@ -16,6 +16,8 @@
     "menu.help": "?",
     "menu.new": "新規",
     "menu.open": "開く…",
+    "menu.recent_files": "最近使ったファイル",
+    "menu.clear_recent": "最近使ったファイルを消去",
     "menu.save": "保存",
     "menu.save_as": "名前を付けて保存…",
     "menu.close_tab": "タブを閉じる",
