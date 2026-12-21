@@ -29,6 +29,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 大文字小文字の区別、単語単位、ループ（折り返し）、選択範囲内、後方検索
   - Find Next / Find Prev / Count / Replace / Replace All
   - インクリメンタル検索: 検索欄に入力すると、その場で次の一致へ移動してハイライト（入力のたびに更新）
+  - ブックマーク: 行のブックマーク（ガター左の青い印をクリック、または Ctrl+F2）。F2 / Shift+F2 で前後のブックマークへ移動、検索メニューから全解除
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
@@ -174,6 +175,8 @@ Ctrl+Alt+F      現在のブロックを折りたたみ / 展開
 Alt+0           すべて折りたたみ
 Alt+Shift+0     すべて展開
 Ctrl+Alt+↓ / ↑  下 / 上にキャレットを追加（マルチカーソル）
+Ctrl+F2         ブックマークの切替（ガター左の印クリックでも可）
+F2 / Shift+F2   次のブックマーク / 前のブックマーク
 Ctrl+クリック    任意の位置にキャレットを追加
 
 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z   Undo / Redo

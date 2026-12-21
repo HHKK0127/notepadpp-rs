@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +84,8 @@ pub struct EditorState {
     rectangular: bool,
     /// Secondary caret positions (character indices), sorted ascending.
     extra_carets: Vec<usize>,
+    /// Bookmarked line numbers.
+    bookmarks: BTreeSet<usize>,
 }
 
 impl EditorState {
@@ -107,6 +110,7 @@ impl EditorState {
             change_line: 0,
             rectangular: false,
             extra_carets: Vec::new(),
+            bookmarks: BTreeSet::new(),
         }
     }
 
@@ -1124,6 +1128,49 @@ impl EditorState {
         self.extra_carets = positions[..positions.len() - 1].to_vec();
     }
 
+    /// Bookmarked line numbers, ascending.
+    pub fn bookmark_lines(&self) -> Vec<usize> {
+        self.bookmarks.iter().copied().collect()
+    }
+
+    /// Whether `line` is bookmarked.
+    pub fn is_bookmarked(&self, line: usize) -> bool {
+        self.bookmarks.contains(&line)
+    }
+
+    /// Toggle the bookmark on `line`. Returns the new state.
+    pub fn toggle_bookmark(&mut self, line: usize) -> bool {
+        if self.bookmarks.remove(&line) {
+            false
+        } else {
+            self.bookmarks.insert(line);
+            true
+        }
+    }
+
+    /// Remove all bookmarks.
+    pub fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
+    }
+
+    /// First bookmark strictly after `line`, wrapping to the top.
+    pub fn next_bookmark(&self, line: usize) -> Option<usize> {
+        self.bookmarks
+            .range((line + 1)..)
+            .next()
+            .copied()
+            .or_else(|| self.bookmarks.iter().next().copied())
+    }
+
+    /// Last bookmark strictly before `line`, wrapping to the bottom.
+    pub fn prev_bookmark(&self, line: usize) -> Option<usize> {
+        self.bookmarks
+            .range(..line)
+            .next_back()
+            .copied()
+            .or_else(|| self.bookmarks.iter().next_back().copied())
+    }
+
     /// Move the selected text to `target` (a character index). Returns `false`
     /// when there is no selection. The moved text stays selected.
     pub fn move_selection_to(&mut self, target: usize) -> bool {
@@ -1875,6 +1922,21 @@ mod tests {
         // Moving the cursor clears the extra carets.
         ed.move_cursor(Motion::Left, false, 10);
         assert!(!ed.has_extra_carets());
+    }
+
+    #[test]
+    fn bookmarks_navigation() {
+        let mut ed = editor_with("a\nb\nc\nd");
+        assert!(ed.toggle_bookmark(0));
+        assert!(ed.toggle_bookmark(2));
+        assert!(ed.is_bookmarked(2));
+        assert_eq!(ed.bookmark_lines(), vec![0, 2]);
+        assert_eq!(ed.next_bookmark(0), Some(2));
+        assert_eq!(ed.next_bookmark(2), Some(0)); // wraps
+        assert_eq!(ed.prev_bookmark(0), Some(2)); // wraps
+        assert!(!ed.toggle_bookmark(2));
+        ed.clear_bookmarks();
+        assert!(ed.bookmark_lines().is_empty());
     }
 
     #[test]

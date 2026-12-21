@@ -68,6 +68,10 @@ actions!(
         UnfoldAll,
         AddCaretBelow,
         AddCaretAbove,
+        ToggleBookmark,
+        NextBookmark,
+        PrevBookmark,
+        ClearBookmarks,
     ]
 );
 
@@ -76,7 +80,9 @@ pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
 /// Maximum number of rows shown in the autocomplete popup.
 const MAX_COMPLETION: usize = 12;
-/// Width of the fold-marker strip at the left of the gutter.
+/// Width of the bookmark strip at the left of the gutter.
+const BOOKMARK_WIDTH: f32 = 12.0;
+/// Width of the fold-marker strip (after the bookmark strip).
 const FOLD_MARKER_WIDTH: f32 = 14.0;
 pub const SCROLLBAR_WIDTH: f32 = 12.0;
 pub const PAGE_LINES: usize = 30;
@@ -964,6 +970,49 @@ impl EditorView {
         }
     }
 
+    fn on_toggle_bookmark(
+        &mut self,
+        _: &ToggleBookmark,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (line, _) = self.state.line_col();
+        self.state.toggle_bookmark(line);
+        cx.notify();
+    }
+
+    fn on_next_bookmark(&mut self, _: &NextBookmark, window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.state.line_col();
+        if let Some(target) = self.state.next_bookmark(line) {
+            self.goto_line(target, window, cx);
+        }
+    }
+
+    fn on_prev_bookmark(&mut self, _: &PrevBookmark, window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.state.line_col();
+        if let Some(target) = self.state.prev_bookmark(line) {
+            self.goto_line(target, window, cx);
+        }
+    }
+
+    fn on_clear_bookmarks(
+        &mut self,
+        _: &ClearBookmarks,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_bookmarks();
+        cx.notify();
+    }
+
+    /// Move the caret to the start of `line` and reveal it.
+    fn goto_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((start, _)) = self.state.line_char_range(line) {
+            self.state.set_cursor(start, false);
+            self.after_edit(window, cx);
+        }
+    }
+
     fn move_to(
         &mut self,
         motion: Motion,
@@ -1152,10 +1201,15 @@ impl EditorView {
             && self.show_line_numbers
         {
             let rel_x = event.position.x - bounds.left();
-            if rel_x >= px(0.0) && rel_x < px(FOLD_MARKER_WIDTH) {
+            if rel_x >= px(0.0) && rel_x < px(BOOKMARK_WIDTH + FOLD_MARKER_WIDTH) {
                 let rel_y = event.position.y - bounds.top() + self.scroll_y;
                 let row = (rel_y / px(LINE_HEIGHT)).floor().max(0.0) as usize;
                 if let Some(line) = self.line_at_row(row) {
+                    if rel_x < px(BOOKMARK_WIDTH) {
+                        self.state.toggle_bookmark(line);
+                        cx.notify();
+                        return;
+                    }
                     if self.is_fold_start(line) {
                         self.toggle_fold(line, cx);
                         return;
@@ -1571,6 +1625,10 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_unfold_all))
             .on_action(cx.listener(Self::on_add_caret_below))
             .on_action(cx.listener(Self::on_add_caret_above))
+            .on_action(cx.listener(Self::on_toggle_bookmark))
+            .on_action(cx.listener(Self::on_next_bookmark))
+            .on_action(cx.listener(Self::on_prev_bookmark))
+            .on_action(cx.listener(Self::on_clear_bookmarks))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -1732,6 +1790,8 @@ struct PrepaintState {
     fold_markers: Vec<(usize, ShapedLine)>,
     /// Secondary caret quads.
     extra_carets: Vec<PaintQuad>,
+    /// Bookmark marker quads (painted in the gutter).
+    bookmarks: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -1852,6 +1912,7 @@ impl Element for EditorElement {
         let mut cursor = None;
         let mut active_line = None;
         let mut extra_carets = Vec::new();
+        let mut bookmarks = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
             .state
             .extra_carets()
@@ -1944,6 +2005,19 @@ impl Element for EditorElement {
             }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
+
+            if start == 0 && view.state.is_bookmarked(line) {
+                bookmarks.push(fill(
+                    Bounds::new(
+                        point(
+                            bounds.left() + px(3.0),
+                            row_top + px((LINE_HEIGHT - 8.0) / 2.0),
+                        ),
+                        size(px(8.0), px(8.0)),
+                    ),
+                    rgb(theme::ACCENT),
+                ));
+            }
 
             if line == cursor_line {
                 active_line = Some(fill(
@@ -2116,6 +2190,7 @@ impl Element for EditorElement {
             cursor,
             active_line,
             extra_carets,
+            bookmarks,
             char_width,
             focus_handle: view.focus_handle.clone(),
             scroll_y,
@@ -2195,13 +2270,16 @@ impl Element for EditorElement {
             for (row_index, marker) in &prepaint.fold_markers {
                 let top = bounds.top() + line_height * *row_index as f32 - scroll_y;
                 let _ = marker.paint(
-                    point(bounds.left() + px(3.0), top),
+                    point(bounds.left() + px(BOOKMARK_WIDTH + 2.0), top),
                     line_height,
                     TextAlign::Left,
                     None,
                     window,
                     cx,
                 );
+            }
+            for quad in prepaint.bookmarks.drain(..) {
+                window.paint_quad(quad);
             }
         }
 

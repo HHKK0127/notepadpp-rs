@@ -134,6 +134,10 @@ enum MenuCommand {
     FindNext,
     FindPrev,
     GoToLine,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
+    ClearBookmarks,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -2166,6 +2170,18 @@ impl NotepadApp {
             MenuCommand::FindNext => self.on_find_next(&FindNext, window, cx),
             MenuCommand::FindPrev => self.on_find_prev(&FindPrev, window, cx),
             MenuCommand::GoToLine => self.on_open_goto_line(&OpenGoToLine, window, cx),
+            MenuCommand::ToggleBookmark => {
+                window.dispatch_action(Box::new(editor_view::ToggleBookmark), cx)
+            }
+            MenuCommand::NextBookmark => {
+                window.dispatch_action(Box::new(editor_view::NextBookmark), cx)
+            }
+            MenuCommand::PrevBookmark => {
+                window.dispatch_action(Box::new(editor_view::PrevBookmark), cx)
+            }
+            MenuCommand::ClearBookmarks => {
+                window.dispatch_action(Box::new(editor_view::ClearBookmarks), cx)
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2330,6 +2346,26 @@ impl NotepadApp {
                     MenuCommand::GoToLine,
                     self.loc.get("menu.goto").to_string(),
                     "Ctrl+G",
+                ),
+                (
+                    MenuCommand::ToggleBookmark,
+                    self.loc.get("menu.toggle_bookmark").to_string(),
+                    "Ctrl+F2",
+                ),
+                (
+                    MenuCommand::NextBookmark,
+                    self.loc.get("menu.next_bookmark").to_string(),
+                    "F2",
+                ),
+                (
+                    MenuCommand::PrevBookmark,
+                    self.loc.get("menu.prev_bookmark").to_string(),
+                    "Shift+F2",
+                ),
+                (
+                    MenuCommand::ClearBookmarks,
+                    self.loc.get("menu.clear_bookmarks").to_string(),
+                    "",
                 ),
             ],
             3 => vec![
@@ -3943,6 +3979,9 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("alt-shift-0", editor_view::UnfoldAll, Some("Editor")),
         KeyBinding::new("ctrl-alt-down", editor_view::AddCaretBelow, Some("Editor")),
         KeyBinding::new("ctrl-alt-up", editor_view::AddCaretAbove, Some("Editor")),
+        KeyBinding::new("ctrl-f2", editor_view::ToggleBookmark, Some("Editor")),
+        KeyBinding::new("f2", editor_view::NextBookmark, Some("Editor")),
+        KeyBinding::new("shift-f2", editor_view::PrevBookmark, Some("Editor")),
         KeyBinding::new("left", editor_view::Left, Some("Editor")),
         KeyBinding::new("right", editor_view::Right, Some("Editor")),
         KeyBinding::new("up", editor_view::Up, Some("Editor")),
