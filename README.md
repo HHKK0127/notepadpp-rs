@@ -226,13 +226,19 @@ Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `c
 # リリースビルド（LTO・strip 済み）→ target/release/notepadpp-rs
 cargo build --release
 
-# Debian パッケージ（cargo-deb が必要）
+# 配布用 tarball（バイナリ + .desktop + アイコン + LICENSE + README）
+scripts/package-tarball.sh
+# → target/package/notepadpp-rs-<version>-x86_64-linux.tar.gz
+
+# Debian パッケージ（cargo-deb が必要。npp-app に [package.metadata.deb] を定義済み）
 cargo install cargo-deb
 cargo deb
 
 # AppImage は linuxdeploy 等で target/release/notepadpp-rs をラップして作成
 ```
 
+- `packaging/notepadpp-rs.desktop` と `packaging/notepadpp-rs.svg`（アイコン）を同梱します。
+- `.github/workflows/release.yml` は `v*` タグで tarball をビルドし、GitHub Release に添付します（`workflow_dispatch` でも実行可）。
 - `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
 - CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。

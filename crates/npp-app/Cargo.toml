@@ -16,3 +16,18 @@ npp-ui.workspace = true
 default = []
 # Forward the X11 backend to the UI crate.
 x11 = ["npp-ui/x11"]
+
+[package.metadata.deb]
+name = "notepadpp-rs"
+maintainer = "notepadpp-rs contributors"
+copyright = "2026, notepadpp-rs contributors"
+license-file = ["../LICENSE", "0"]
+section = "editors"
+priority = "optional"
+depends = "$auto"
+assets = [
+    ["target/release/notepadpp-rs", "usr/bin/", "755"],
+    ["../../packaging/notepadpp-rs.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/notepadpp-rs.svg", "usr/share/icons/hicolor/scalable/apps/notepadpp-rs.svg", "644"],
+    ["../../README.md", "usr/share/doc/notepadpp-rs/README.md", "644"],
+]
