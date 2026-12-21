@@ -2,11 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 85b13bab76bd674a31912b0bae7401f288b1993a -->
+<!-- hash: 629b26ef29b58fd73eee13aa1679137bf278804b -->
 
 ## todo
 
-- [ ] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
 - [ ] `   #12` M11: 設定・文字コードの完成（preferenceDlg 全設定・コードページ・言語切替）
 - [ ] `#12.01` preferenceDlg 相当の全設定（印刷・バックアップ・自動補完・テーマ・マージン等）
 - [ ] `#12.02` OEM/DOS コードページの追加（437 / 850 / 852 等）
@@ -23,6 +22,7 @@
 - [ ] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
 - [ ] `#14.03` X11 バックエンドの実機検証
 - [ ] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
+- [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 
 ## done
 
@@ -138,6 +138,8 @@
   > 名前付きマクロを実装（npp-ui::macros に NamedMacro と macros.json 永続化、MacroStep/Motion に serde。Macro メニューに保存・一覧・管理、名前入力ダイアログと管理ダイアログで再生・削除。serde round-trip テスト） commit: 37ab98a
 - [x] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
   > M10 完了（stylers フォント適用・関数リスト全ルール・UDL） commit: 13a6848
+  > 11.1（Lexilla レクサーの本格移植）は規模が大きく、M14（#015）として独立起票。M10 は 11.2（フォント適用）/ 11.3（UDL）/ 11.4（関数リスト全ルール）をもって完了。
+- [x] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
 - [x] `#11.02` stylers.model.xml の fontName / fontSize を適用
   > スタイルのフォントを適用（EditorView に font_family/font_size と行高の動的計算。言語ごとに stylers.model.xml の lexer DEFAULT → GlobalStyles default → 設定のグローバルフォントの順で解決。設定ダイアログのフォント変更を全タブへ反映。LINE_HEIGHT 依存を line_height() に置換） commit: 878e5ba
 - [x] `#11.03` User Defined Language（UDL）の読み込みと適用
