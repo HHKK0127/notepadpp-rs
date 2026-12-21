@@ -2,12 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: a73e9158936540d79174467a8e9675e54e2e3b46 -->
+<!-- hash: 674869dad436ad3935a0153e87c6ee2e746d3eae -->
 
 ## todo
 
-- [ ] `   #10` M9: 検索・ブックマーク・マクロの完成
-- [ ] `#10.04` マクロの保存・複数マクロ・マクロ名の管理
 - [ ] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
 - [ ] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
 - [ ] `#11.02` stylers.model.xml の fontName / fontSize を適用
@@ -132,10 +130,14 @@
   > 括弧対応を実装（npp-editor に matching_bracket / move_to_matching_bracket / insert_auto_close / skip_closer。UI は対応括弧をハイライト、Ctrl+B で移動、開き括弧入力で自動閉じ・閉じ括弧入力でスキップ。テスト1件） commit: 499f9c6
 - [x] ` #9.05` 折りたたみ（フォールディング）と折りたたみマージン
   > 折りたたみを実装（インデントから fold region を算出し可視行モデルで非表示化。ガター左のマーカー▾/▸クリックでトグル、Ctrl+Alt+F 現在ブロック、Alt+0 すべて折りたたみ、Alt+Shift+0 展開。region 算出のテスト2件） commit: 93d3783
+- [x] `   #10` M9: 検索・ブックマーク・マクロの完成
+  > M9 完了（インクリメンタル検索・ブックマーク・検索マーク・名前付きマクロ） commit: 37ab98a
 - [x] `#10.01` インクリメンタル検索（入力中に検索・ハイライト）
   > インクリメンタル検索を実装（find_input を observe し、入力のたびに現在位置をアンカーとして次の一致へ移動＋全一致ハイライト。空欄で解除、パネル開閉・Find Next でアンカー再取得） commit: d2e13cf
 - [x] `#10.02` ブックマーク（行マーク・前後移動・マーク一覧）
   > ブックマークを実装（npp-editor に BTreeSet の bookmarks と toggle/next/prev/clear。ガター左の青い印クリック・Ctrl+F2 で切替、F2/Shift+F2 で前後移動、検索メニューに4項目。テスト1件） commit: ffacd86
 - [x] `#10.03` 検索マーク（すべて検索してマーク・マーク解除）
   > 検索マークを実装（EditorView に mark_matches と set_marks/clear_marks。検索パネルに Mark All / Clear Marks ボタン、検索メニューにも項目。黄色で全一致をマーク、編集で自動解除） commit: e47ca3a
+- [x] `#10.04` マクロの保存・複数マクロ・マクロ名の管理
+  > 名前付きマクロを実装（npp-ui::macros に NamedMacro と macros.json 永続化、MacroStep/Motion に serde。Macro メニューに保存・一覧・管理、名前入力ダイアログと管理ダイアログで再生・削除。serde round-trip テスト） commit: 37ab98a
 
