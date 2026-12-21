@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 443a59b9a363e2ea3d424574dda663fc89cfd05b -->
+<!-- hash: c0727732452ce0d948ac7aa6acff4ed4969b987a -->
 
 ## in_progress
 
@@ -188,6 +188,8 @@
   > Lexilla 第11段: Perl の2部構成リテラル（s///, tr///, y///、同一/括弧区切りの両対応）と、複数行にまたがる C# verbatim 文字列（LexState に Copy な in_verbatim を追加し、"" エスケープを行またぎで保持）に対応。テスト2件追加（計 144） commit: 1a57a9c
 - [x] `#15.12` M14 第12段: C# の補間付き生文字列（$\"\"\"…\"\"\"）
   > Lexilla 第12段: C# の補間付き生文字列（$"""…"""、行をまたいで保持）に対応。 commit: f6226e6
+- [x] `#15.13` M14 第13段: Rust の raw 文字列（r#"…"#）と Go のバッククォート文字列
+  > Lexilla 第13段: Rust の raw 文字列（r"…" / r#"…"# / br#"…"#、行をまたいで保持。LexState に Copy な rust_raw: Option<u8> を追加）と Go のバッククォート文字列（複数行対応）に対応。テスト2件追加（計 147） commit: a3ae788
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
   > 計画書 docs/porting-plan.md に M15 として明記（全 13 トップメニューの項目整備・チェック表示・区切り線・Window タブ一覧・About ダイアログ）。
