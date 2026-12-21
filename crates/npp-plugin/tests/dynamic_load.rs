@@ -32,7 +32,10 @@ fn loads_example_plugin_from_target() {
         plugins.run("Example", "reverse", "abc").as_deref(),
         Some("cba")
     );
-    assert_eq!(plugins.run("Example", "upper", "abc").as_deref(), Some("ABC"));
+    assert_eq!(
+        plugins.run("Example", "upper", "abc").as_deref(),
+        Some("ABC")
+    );
     assert!(plugins.run("Example", "missing", "abc").is_none());
 
     let _ = std::fs::remove_dir_all(&dir);
