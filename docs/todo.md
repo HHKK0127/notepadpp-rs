@@ -2,15 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 8a6e082c996ba1d1395d21f33ff0c6a4cb5cca0f -->
-
-## todo
-
-- [ ] ` #7.05` パッケージング（リリースビルド、deb/AppImage、CI）
-
-## in_progress
-
-- [ ] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
+<!-- hash: f9cfe4db8b147e2627db06844f5ab28015c4610f -->
 
 ## done
 
@@ -80,6 +72,8 @@
   > タブのドラッグ&ドロップ実装（on_drag/on_drop。タブをドラッグして並べ替え、分割ビューのペインへドロップでそのペインに表示。active/secondary を追従） commit: a394331
 - [x] ` #6.09` 選択テキストのドラッグ移動（掴んで別位置へ移動）
   > 選択テキストのドラッグ移動を実装（選択範囲内でマウス押下→4px 超でドラッグ開始→ドロップ位置へ移動。npp-editor::move_selection_to にテスト追加。移動しないクリックは選択解除） commit: 57f76e8
+- [x] `   #07` M6: プラグイン・セッション・Windows 対応・パッケージング
+  > M6 完了（プラグイン API・セッション保存/復元・自動保存/クラッシュ復旧・X11 feature 化・パッケージング/CI）。Win32 ビルドと X11 実機検証は環境依存で未検証 commit: 3a6e6de
 - [x] ` #7.01` プラグイン API の設計と最小実装（Rust 向け ABI、プラグイン登録・読み込み・コマンド追加）
   > プラグイン API を実装（npp-plugin クレート: Plugin トレイト / PluginRegistry / PluginContext、同梱プラグイン Whitespace/Sort/Case/Line Tools、Plugins メニューから実行し本文を変換）。テスト5件 commit: 969e84d
 - [x] ` #7.02` セッション保存・復元（タブ・カーソル位置・分割ビュー・最近使ったファイル）
@@ -88,4 +82,6 @@
   > 自動保存・クラッシュ復旧を実装（npp-core::backup。未保存文書を一定間隔で backup/ に退避、起動時に復旧してセッションへ保存、保存/クリーンタブは削除。設定で有効/無効・間隔。テスト2件） commit: 5792722
 - [x] ` #7.04` Windows 対応（X11 バックエンド有効化、Win32 ビルド検証）
   > X11 バックエンドを feature 化（x11 = gpui/x11 + gpui_platform/x11、既定は Wayland のまま）。既定ビルドで起動確認、--features x11 は libxkbcommon-x11 未導入のため未検証。Win32 ビルドはこの環境では不可。README に手順追記 commit: ed1923e
+- [x] ` #7.05` パッケージング（リリースビルド、deb/AppImage、CI）
+  > パッケージングを整備（[profile.release] で LTO/strip、GitHub Actions CI で fmt/build/test、README に release/cargo-deb/AppImage 手順）。cargo build --release で 24.9MB のバイナリ生成と --version を確認 commit: 3a6e6de
 
