@@ -128,6 +128,8 @@ pub struct EditorView {
     smart_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// Open context menu: view-relative position and items.
     context_menu: Option<(Point<Pixels>, Vec<ContextAction>)>,
+    /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
+    scrollbar_drag: Option<f32>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
     /// Whether the caret's line is highlighted.
@@ -284,6 +286,7 @@ impl EditorView {
             smart_matches: Vec::new(),
             smart_cache: None,
             context_menu: None,
+            scrollbar_drag: None,
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
@@ -610,6 +613,28 @@ impl EditorView {
         } else {
             px(0.0)
         }
+    }
+
+    /// Vertical scrollbar geometry `(thumb_top, thumb_h, max_scroll)` in the
+    /// view's coordinate space, or `None` when there is nothing to scroll.
+    fn vscroll_geometry(&self) -> Option<(f32, f32, f32)> {
+        let vh = self.viewport_height.as_f32();
+        if vh <= 0.0 {
+            return None;
+        }
+        let content_h = self.line_height().as_f32() * self.total_rows().max(1) as f32;
+        if content_h <= vh {
+            return None;
+        }
+        let thumb_h = (vh * vh / content_h).max(24.0).min(vh);
+        let max_scroll = (content_h - vh).max(1.0);
+        let thumb_top = (self.scroll_y.as_f32() / max_scroll) * (vh - thumb_h);
+        Some((thumb_top, thumb_h, max_scroll))
+    }
+
+    /// Whether `pos` (view-relative) is on the vertical scrollbar.
+    fn on_scrollbar(&self, pos: Point<Pixels>) -> bool {
+        pos.x >= self.viewport_width - px(SCROLLBAR_WIDTH)
     }
 
     /// Line height for the current font size.
@@ -1636,6 +1661,28 @@ impl EditorView {
             cx.notify();
             return;
         }
+        // Vertical scrollbar: drag the thumb or jump on the track.
+        if let Some(origin) = self.last_bounds.map(|b| b.origin) {
+            let pos = event.position - origin;
+            if self.on_scrollbar(pos)
+                && let Some((thumb_top, thumb_h, max_scroll)) = self.vscroll_geometry()
+            {
+                let vh = self.viewport_height.as_f32();
+                let y = pos.y.as_f32();
+                let offset = if y >= thumb_top && y <= thumb_top + thumb_h {
+                    y - thumb_top
+                } else {
+                    // Jump so the pointer is at the thumb centre.
+                    let new_top = (y - thumb_h / 2.0).clamp(0.0, vh - thumb_h);
+                    self.scroll_y = px((new_top / (vh - thumb_h).max(1.0)) * max_scroll);
+                    self.clamp_scroll();
+                    thumb_h / 2.0
+                };
+                self.scrollbar_drag = Some(offset);
+                cx.notify();
+                return;
+            }
+        }
         // Clicking the fold marker in the gutter toggles the fold.
         if let Some(bounds) = self.last_bounds
             && self.show_line_numbers
@@ -1700,6 +1747,19 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(offset) = self.scrollbar_drag {
+            if let Some(origin) = self.last_bounds.map(|b| b.origin)
+                && let Some((_, thumb_h, max_scroll)) = self.vscroll_geometry()
+            {
+                let vh = self.viewport_height.as_f32();
+                let y = (event.position.y - origin.y).as_f32();
+                let thumb_top = (y - offset).clamp(0.0, (vh - thumb_h).max(0.0));
+                self.scroll_y = px((thumb_top / (vh - thumb_h).max(1.0)) * max_scroll);
+                self.clamp_scroll();
+                cx.notify();
+            }
+            return;
+        }
         if let Some(start) = self.drag_start {
             if !self.dragging_text {
                 let dx = (event.position.x - start.x).as_f32().abs();
@@ -1746,6 +1806,7 @@ impl EditorView {
         }
         self.is_selecting = false;
         self.rect_selecting = false;
+        self.scrollbar_drag = None;
     }
 
     fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
