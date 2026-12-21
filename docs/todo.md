@@ -2,13 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: cf9e4f793991d11ea46a7a54dc5433f270f0c61b -->
+<!-- hash: 85b13bab76bd674a31912b0bae7401f288b1993a -->
 
 ## todo
 
-- [ ] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
 - [ ] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
-- [ ] `#11.03` User Defined Language（UDL）の読み込みと適用
 - [ ] `   #12` M11: 設定・文字コードの完成（preferenceDlg 全設定・コードページ・言語切替）
 - [ ] `#12.01` preferenceDlg 相当の全設定（印刷・バックアップ・自動補完・テーマ・マージン等）
 - [ ] `#12.02` OEM/DOS コードページの追加（437 / 850 / 852 等）
@@ -138,8 +136,12 @@
   > 検索マークを実装（EditorView に mark_matches と set_marks/clear_marks。検索パネルに Mark All / Clear Marks ボタン、検索メニューにも項目。黄色で全一致をマーク、編集で自動解除） commit: e47ca3a
 - [x] `#10.04` マクロの保存・複数マクロ・マクロ名の管理
   > 名前付きマクロを実装（npp-ui::macros に NamedMacro と macros.json 永続化、MacroStep/Motion に serde。Macro メニューに保存・一覧・管理、名前入力ダイアログと管理ダイアログで再生・削除。serde round-trip テスト） commit: 37ab98a
+- [x] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
+  > M10 完了（stylers フォント適用・関数リスト全ルール・UDL） commit: 13a6848
 - [x] `#11.02` stylers.model.xml の fontName / fontSize を適用
   > スタイルのフォントを適用（EditorView に font_family/font_size と行高の動的計算。言語ごとに stylers.model.xml の lexer DEFAULT → GlobalStyles default → 設定のグローバルフォントの順で解決。設定ダイアログのフォント変更を全タブへ反映。LINE_HEIGHT 依存を line_height() に置換） commit: 878e5ba
+- [x] `#11.03` User Defined Language（UDL）の読み込みと適用
+  > UDL を実装（npp-core::udl が userDefineLang.xml と udl/*.xml を解析。Lexer::for_udl でキーワード/コメントを反映、LexerStyle::from_udl でスタイル名を別名解決。EditorView に set_udl、app が拡張子一致で適用。パーサ/レクサ/スタイルのテスト計5件） commit: 13a6848
 - [x] `#11.04` 関数リストの全ルール（functionList.xml 相当）
   > 関数リストのルールを拡充（npp-core::outline に Lua/Ruby/Perl/SQL/Pascal/TeX/Tcl/VB/Batch/INI/Rust/Go/JS の言語別ルールを追加。impl/Go メソッド/JS アロー関数にも対応。テスト1件追加） commit: 781adcf
 
