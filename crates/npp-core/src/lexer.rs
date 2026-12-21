@@ -195,6 +195,10 @@ pub struct Lexer {
     js_regex: bool,
     /// Whether `<<EOF … EOF` heredocs are recognised (Shell / Perl / Ruby).
     heredoc: bool,
+    /// Whether `"""…"""` is a text block (Python / Java / Kotlin / …).
+    triple_quote: bool,
+    /// Whether `R"(…)"` raw strings are recognised (C++).
+    cpp_raw_string: bool,
 }
 
 impl Lexer {
@@ -224,6 +228,16 @@ impl Lexer {
             js_regex: language.name().starts_with("javascript")
                 || language.name().starts_with("typescript"),
             heredoc: matches!(language.lexer(), "bash" | "perl" | "ruby"),
+            triple_quote: {
+                let name = language.name();
+                name.starts_with("python")
+                    || name.starts_with("java")
+                    || name.starts_with("kotlin")
+                    || name.starts_with("scala")
+                    || name.starts_with("groovy")
+                    || name.starts_with("cython")
+            },
+            cpp_raw_string: language.name() == "cpp",
         })
     }
 
@@ -256,6 +270,8 @@ impl Lexer {
             comment_end: udl.comment_end.clone(),
             js_regex: false,
             heredoc: false,
+            triple_quote: false,
+            cpp_raw_string: false,
         }
     }
 
@@ -368,9 +384,7 @@ impl Lexer {
             // Strings / chars / template literals.
             let is_template = c == '`' && (self.js_regex || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
-                if self.kind == LexerKind::Python
-                    && starts_with(&chars, i, &c.to_string().repeat(3))
-                {
+                if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
                     let (end, closed) = self.scan_triple(&chars, e, c);
                     tokens.push(Token::new(i, end, TokenKind::String));
@@ -413,6 +427,18 @@ impl Lexer {
                     j += 1;
                 }
                 let word: String = chars[i..j].iter().collect();
+                // C++ raw string literal `R"delim(… )delim"`.
+                if self.cpp_raw_string
+                    && word == "R"
+                    && j < n
+                    && chars[j] == '"'
+                    && let Some(end) = scan_cpp_raw(&chars, j)
+                {
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
+                    continue;
+                }
                 // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).
                 if self.kind == LexerKind::Python
                     && j < n
@@ -976,6 +1002,38 @@ fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
     Some((term, dash, j))
 }
 
+/// Scan a C++ raw string literal starting at the `"` after `R`. Returns the
+/// end index, or `None` when it is malformed or unterminated.
+fn scan_cpp_raw(chars: &[char], quote: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = quote + 1;
+    let delim_start = j;
+    while j < n && chars[j] != '(' {
+        j += 1;
+    }
+    if j >= n {
+        return None;
+    }
+    let delim: Vec<char> = chars[delim_start..j].to_vec();
+    if delim.len() > 16 || !delim.iter().all(|c| c.is_ascii_alphanumeric() || *c == '_') {
+        return None;
+    }
+    j += 1;
+    while j < n {
+        if chars[j] == ')' {
+            let after = j + 1;
+            if after + delim.len() < n
+                && chars[after..after + delim.len()] == delim[..]
+                && chars[after + delim.len()] == '"'
+            {
+                return Some(after + delim.len() + 1);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -1051,6 +1109,29 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn text_blocks_and_raw_strings() {
+        // Java text block `"""…"""` (state carries across lines).
+        let java = lexer("java");
+        let (tokens, state) = java.tokenize_line("String s = \"\"\"line1", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.in_triple);
+
+        // C++ raw string literal `R"(…)"`.
+        let cpp = lexer("cpp");
+        let kinds = tokens_of(&cpp, "auto s = R\"(a\\b)\";");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s.starts_with("R\"(")),
+            "{kinds:?}"
+        );
     }
 
     #[test]
@@ -1307,6 +1388,8 @@ mod tests {
             comment_end: None,
             js_regex: false,
             heredoc: false,
+            triple_quote: false,
+            cpp_raw_string: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
