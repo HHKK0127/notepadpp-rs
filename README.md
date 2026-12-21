@@ -80,7 +80,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）
     - `npp-core::outline` が C 系 / Python / Shell の関数・クラスと Markdown 見出しを抽出
-    - `version` / `language` でキャッシュし、クリックで該当行へ移動（ドキュメントマップは未実装）
+    - `version` / `language` でキャッシュし、クリックで該当行へ移動
+  - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 行の長さを横棒で縮小表示し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
