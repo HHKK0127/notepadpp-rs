@@ -255,6 +255,38 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Scroll so that `line` is at the top of the viewport.
+    pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let cpr = self.chars_per_row();
+        self.ensure_wrap(cpr);
+        let row = self
+            .wrap_cache
+            .as_ref()
+            .and_then(|c| c.line_start.get(line).copied())
+            .unwrap_or(line);
+        self.scroll_y = px(LINE_HEIGHT) * row as f32;
+        self.clamp_scroll();
+        cx.notify();
+    }
+
+    /// First visible visual row.
+    pub fn scroll_row(&self) -> usize {
+        (self.scroll_y / px(LINE_HEIGHT)).floor().max(0.0) as usize
+    }
+
+    /// Number of visual rows that fit in the viewport.
+    pub fn viewport_rows(&self) -> usize {
+        if self.viewport_height <= px(0.0) {
+            return 1;
+        }
+        (self.viewport_height / px(LINE_HEIGHT)).ceil() as usize
+    }
+
+    /// Total visual rows in the document.
+    pub fn total_row_count(&self) -> usize {
+        self.total_rows().max(1)
+    }
+
     /// Characters that fit on one visual row (`usize::MAX` when not wrapping).
     fn chars_per_row(&self) -> usize {
         if !self.word_wrap {

@@ -158,6 +158,7 @@ Ctrl+G          Go To Line
 Ctrl+,          設定ダイアログ
 Ctrl+\          分割ビュー切替
 Ctrl+Shift+O    関数リスト（アウトライン）パネル
+Ctrl+Shift+M    ドキュメントマップ（ミニマップ）
 Alt+C           カラムエディタ
 Ctrl+Shift+R    マクロ記録の開始 / 停止
 Ctrl+Shift+P    マクロ再生

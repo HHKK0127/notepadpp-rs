@@ -40,6 +40,7 @@ actions!(
         MacroRecord,
         MacroPlay,
         CompareFiles,
+        ToggleDocumentMap,
     ]
 );
 
@@ -135,6 +136,7 @@ enum MenuCommand {
     GoToLine,
     ToggleSplit,
     ToggleOutline,
+    ToggleDocumentMap,
     ColumnEditor,
     MacroRecord,
     MacroPlay,
@@ -196,6 +198,10 @@ pub struct NotepadApp {
     settings_picker: SettingsPicker,
     /// Whether the function-list side panel is shown.
     outline_open: bool,
+    /// Whether the document map (minimap) is shown.
+    document_map_open: bool,
+    /// Cached document-map bucket widths keyed by (version, line count).
+    map_cache: Option<(u64, usize, Vec<f32>)>,
     /// Cached outline keyed by (document version, language).
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
@@ -252,6 +258,8 @@ impl NotepadApp {
             settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
             settings_picker: SettingsPicker::None,
             outline_open: false,
+            document_map_open: false,
+            map_cache: None,
             outline_cache: None,
             menu_open: None,
             loc: load_localization(),
@@ -1755,6 +1763,129 @@ impl NotepadApp {
             )
     }
 
+    fn on_toggle_document_map(
+        &mut self,
+        _: &ToggleDocumentMap,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_map_open = !self.document_map_open;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// Bucket widths (0..1) for the document map, plus `(line_count, buckets)`.
+    fn document_buckets(&mut self, cx: &mut Context<Self>) -> (Vec<f32>, usize, usize) {
+        const BUCKETS: usize = 300;
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return (Vec::new(), 0, 0);
+        };
+        let (version, line_count) = {
+            let v = view.read(cx);
+            (v.state.version(), v.state.line_count().max(1))
+        };
+        if let Some((v, lc, widths)) = &self.map_cache
+            && *v == version
+            && *lc == line_count
+        {
+            return (widths.clone(), line_count, widths.len());
+        }
+        let buckets = BUCKETS.min(line_count).max(1);
+        let mut widths = vec![0f32; buckets];
+        {
+            let v = view.read(cx);
+            for line in 0..line_count {
+                let len = v
+                    .state
+                    .line_char_range(line)
+                    .map(|(s, e)| e.saturating_sub(s))
+                    .unwrap_or(0);
+                let b = (line * buckets) / line_count;
+                if b < buckets && len as f32 > widths[b] {
+                    widths[b] = len as f32;
+                }
+            }
+        }
+        let max = widths.iter().cloned().fold(0.0f32, f32::max).max(1.0);
+        for w in &mut widths {
+            *w /= max;
+        }
+        self.map_cache = Some((version, line_count, widths.clone()));
+        (widths, line_count, buckets)
+    }
+
+    fn render_document_map(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        const MAP_W: f32 = 110.0;
+        const ROW_H: f32 = 2.0;
+        let (widths, line_count, buckets) = self.document_buckets(cx);
+        let (scroll_row, viewport_rows, total_rows) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                (v.scroll_row(), v.viewport_rows(), v.total_row_count())
+            })
+            .unwrap_or((0, 1, 1));
+        let map_h = buckets as f32 * ROW_H;
+        let rows: Vec<gpui::AnyElement> = widths
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                let line = (i * line_count) / buckets.max(1);
+                let width = (w * (MAP_W - 8.0)).max(2.0);
+                div()
+                    .id(("map-row", i))
+                    .w_full()
+                    .h(px(ROW_H))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        if let Some(view) =
+                            this.tabs.get(this.active_index()).map(|t| t.view.clone())
+                        {
+                            let _ = view.update(cx, |v, cx| v.scroll_to_line(line, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(div().w(px(width)).h(px(ROW_H)).bg(rgb(theme::GUTTER_FG)))
+                    .into_any_element()
+            })
+            .collect();
+        let (ind_top, ind_h) = if total_rows > 0 {
+            let top = (scroll_row as f32 / total_rows as f32) * map_h;
+            let h = ((viewport_rows as f32 / total_rows as f32) * map_h).max(6.0);
+            (top, h)
+        } else {
+            (0.0, 6.0)
+        };
+        div()
+            .relative()
+            .w(px(MAP_W))
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(theme::PANEL_BG))
+            .border_l_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .flex()
+            .flex_col()
+            .children(rows)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .w_full()
+                    .top(px(ind_top))
+                    .h(px(ind_h))
+                    .bg(rgba(theme::SELECTION)),
+            )
+    }
+
     fn render_outline_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let entries = self.current_outline(cx);
         let items: Vec<gpui::AnyElement> = entries
@@ -1930,6 +2061,7 @@ impl NotepadApp {
             MenuCommand::GoToLine => self.on_open_goto_line(&OpenGoToLine, window, cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
+            MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
             MenuCommand::ColumnEditor => self.on_open_column_editor(&OpenColumnEditor, window, cx),
             MenuCommand::MacroRecord => self.macro_toggle_recording(cx),
             MenuCommand::MacroPlay => self.macro_play(window, cx),
@@ -2007,6 +2139,11 @@ impl NotepadApp {
                     MenuCommand::ToggleOutline,
                     "Function List".into(),
                     "Ctrl+Shift+O",
+                ),
+                (
+                    MenuCommand::ToggleDocumentMap,
+                    "Document Map".into(),
+                    "Ctrl+Shift+M",
                 ),
             ],
             4 => {
@@ -3215,6 +3352,7 @@ impl Render for NotepadApp {
         let settings_picker =
             (self.settings_picker != SettingsPicker::None).then(|| self.render_settings_picker(cx));
         let outline_panel = self.outline_open.then(|| self.render_outline_panel(cx));
+        let document_map = self.document_map_open.then(|| self.render_document_map(cx));
         let menu_dropdown = self.menu_open.map(|i| self.render_menu_dropdown(i, cx));
         let column_dialog = self.column_open.then(|| self.render_column_dialog(cx));
         let compare_dialog = self.compare_open.then(|| self.render_compare_dialog(cx));
@@ -3239,6 +3377,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
             .on_action(cx.listener(Self::on_toggle_outline))
+            .on_action(cx.listener(Self::on_toggle_document_map))
             .on_action(cx.listener(Self::on_open_column_editor))
             .on_action(cx.listener(Self::on_macro_record))
             .on_action(cx.listener(Self::on_macro_play))
@@ -3267,7 +3406,8 @@ impl Render for NotepadApp {
                     .flex_row()
                     .overflow_hidden()
                     .child(self.render_editor_area(cx))
-                    .children(outline_panel),
+                    .children(outline_panel)
+                    .children(document_map),
             )
             .children(find_panel)
             .child(self.render_status_bar(cx))
@@ -3525,6 +3665,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, None),
         KeyBinding::new("ctrl-\\", ToggleSplit, None),
         KeyBinding::new("ctrl-shift-o", ToggleOutline, None),
+        KeyBinding::new("ctrl-shift-m", ToggleDocumentMap, None),
         KeyBinding::new("alt-c", OpenColumnEditor, None),
         KeyBinding::new("ctrl-shift-r", MacroRecord, None),
         KeyBinding::new("ctrl-shift-p", MacroPlay, None),
