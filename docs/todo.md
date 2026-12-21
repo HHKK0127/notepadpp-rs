@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 31884ba1446f3eead55070329a01bfc3e1e8c9b2 -->
+<!-- hash: cccb71b7b5eee40439eb97db758e93c0830e6814 -->
 
 ## todo
 
@@ -170,6 +170,8 @@
   > Lexilla 第2段: Python の文字列プレフィックス（f/r/b/u/rb/br/fr/rf）を文字列トークンに統合し、C 系の #include <…> / #include "…" のヘッダ名を Preprocessor として扱う。テスト2件追加（計 123） commit: 6244d1e
 - [x] `#15.03` M14 第3段: ヒアドキュメント（Shell / Perl / Ruby）を文字列として扱う
   > Lexilla 第3段: Shell / Perl / Ruby のヒアドキュメント（<<EOF / <<-EOF / <<'EOF'）を終端行まで String として扱う。LexState に Copy な HeredocState（16 文字上限・タブ除去フラグ）を追加。テスト2件追加（計 125） commit: 607531f
+- [x] `#15.04` M14 第4段: 埋め込み言語（HTML の script/style・PHP）
+  > Lexilla 第4段: HTML/XML の埋め込み言語に対応（<script>→JS、<style>→CSS、<?php … ?>→PHP としてコメント/文字列/数値を字句解析。LexState に Copy な Embedded enum を追加し、ブロックコメントは行をまたいで保持）。テスト2件追加（計 127） commit: bf29b3d
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
 
