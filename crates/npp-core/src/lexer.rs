@@ -186,6 +186,8 @@ pub struct LexState {
     /// Nesting depth of an open nested block comment (`{- -}` / `/+ +/`),
     /// 0 when not inside one.
     pub comment_depth: u8,
+    /// Inside a Ruby `=begin … =end` or Perl POD (`=pod … =cut`) block.
+    pub in_doc_comment: bool,
 }
 
 /// Which tokenizer family a language uses.
@@ -246,6 +248,10 @@ pub struct Lexer {
     haskell_comment: bool,
     /// Whether D nested block comments (`/+ … +/`) are recognised.
     d_nested_comment: bool,
+    /// Whether Ruby `=begin … =end` embedded doc blocks are recognised.
+    ruby_doc: bool,
+    /// Whether Perl POD blocks (`=pod … =cut`) are recognised.
+    perl_pod: bool,
 }
 
 impl Lexer {
@@ -303,6 +309,8 @@ impl Lexer {
             perl_quote: matches!(language.name(), "perl" | "raku"),
             haskell_comment: language.name() == "haskell",
             d_nested_comment: language.name() == "d",
+            ruby_doc: language.name() == "ruby",
+            perl_pod: language.name() == "perl",
         })
     }
 
@@ -349,6 +357,8 @@ impl Lexer {
             perl_quote: false,
             haskell_comment: false,
             d_nested_comment: false,
+            ruby_doc: false,
+            perl_pod: false,
         }
     }
 
@@ -370,6 +380,34 @@ impl Lexer {
         // Whether the previous significant token ends a value (so `/` is
         // division, not a regex literal).
         let mut prev_value = false;
+
+        // Continue a Ruby `=begin … =end` / Perl POD (`=pod … =cut`) block:
+        // every line is a comment until the terminator line.
+        if state.in_doc_comment {
+            let ends = if self.ruby_doc {
+                is_marker_line(&chars, "=end")
+            } else {
+                is_marker_line(&chars, "=cut")
+            };
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::Comment));
+            }
+            if ends {
+                state.in_doc_comment = false;
+            }
+            return (tokens, state);
+        }
+        // Ruby `=begin` / Perl POD opener at the start of a line.
+        if i == 0
+            && ((self.ruby_doc && starts_with_word(&chars, 0, "=begin"))
+                || (self.perl_pod && is_pod_start(&chars)))
+        {
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::Comment));
+            }
+            state.in_doc_comment = true;
+            return (tokens, state);
+        }
 
         while i < n {
             // Continue a Lua long string (`[[…]]` / `[==[…]==]`).
@@ -1546,6 +1584,30 @@ fn scan_swift_raw(chars: &[char], i: usize) -> Option<(usize, bool, u8, bool)> {
     }
 }
 
+/// Whether `chars` begins with `word` followed by end-of-line or whitespace.
+fn starts_with_word(chars: &[char], at: usize, word: &str) -> bool {
+    if !starts_with(chars, at, word) {
+        return false;
+    }
+    match chars.get(at + word.chars().count()) {
+        None => true,
+        Some(c) => c.is_whitespace(),
+    }
+}
+
+/// Whether `chars` is the line `marker` followed only by whitespace.
+fn is_marker_line(chars: &[char], marker: &str) -> bool {
+    starts_with(chars, 0, marker)
+        && chars[marker.chars().count()..]
+            .iter()
+            .all(|c| c.is_whitespace())
+}
+
+/// Whether the line opens a Perl POD block (`=` + letter at column 0).
+fn is_pod_start(chars: &[char]) -> bool {
+    chars.first() == Some(&'=') && chars.get(1).is_some_and(|c| c.is_ascii_alphabetic())
+}
+
 /// Scan a nested block comment body from `start` with `depth` open levels.
 /// Returns `(end_after_close, remaining_depth)`; `end_after_close` is `None`
 /// when the comment is still open at the end of the line.
@@ -1928,6 +1990,47 @@ mod tests {
     }
 
     #[test]
+    fn ruby_embedded_doc_comments() {
+        let lexer = lexer("ruby");
+        let (tokens, state) = lexer.tokenize_line("=begin", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_doc_comment);
+        let (tokens, state) = lexer.tokenize_line("puts 1", state);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_doc_comment);
+        let (tokens, state) = lexer.tokenize_line("=end", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(!state.in_doc_comment);
+        // Code after `=end` is highlighted again.
+        let (tokens, _) = lexer.tokenize_line("puts 2", state);
+        assert!(!tokens.iter().all(|t| t.kind == TokenKind::Comment));
+        // A word starting with `=begin` is not a block opener.
+        let (_, state) = lexer.tokenize_line("=beginning", LexState::default());
+        assert!(!state.in_doc_comment);
+    }
+
+    #[test]
+    fn perl_pod_comments() {
+        let lexer = lexer("perl");
+        let (tokens, state) = lexer.tokenize_line("=pod", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_doc_comment);
+        let (tokens, state) = lexer.tokenize_line("=head1 NAME", state);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_doc_comment);
+        let (tokens, state) = lexer.tokenize_line("=cut", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(!state.in_doc_comment);
+        let (tokens, _) = lexer.tokenize_line("my $x = 1;", state);
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+        // `=` in the middle of a line does not open POD.
+        let (_, state) = lexer.tokenize_line("my $x = 1;", LexState::default());
+        assert!(!state.in_doc_comment);
+    }
+
+    #[test]
     fn haskell_nested_block_comments() {
         let lexer = lexer("haskell");
         let kinds = tokens_of(&lexer, "x = 1 {- a {- b -} c -} y");
@@ -2304,6 +2407,8 @@ mod tests {
             perl_quote: false,
             haskell_comment: false,
             d_nested_comment: false,
+            ruby_doc: false,
+            perl_pod: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
