@@ -2,7 +2,14 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: f9cfe4db8b147e2627db06844f5ab28015c4610f -->
+<!-- hash: 5131f56dc4f215d20425ac8b2f850c27100267d7 -->
+
+## todo
+
+- [ ] `   #08` M7: 持ち越し機能の実装（word wrap・ドキュメントマップ・レクサー拡充・ローカライズ網羅）
+- [ ] ` #8.02` ドキュメントマップ（ミニマップ）
+- [ ] ` #8.03` レクサー拡充（対応言語を増やす）
+- [ ] ` #8.04` ローカライズの全文字列網羅
 
 ## done
 
@@ -84,4 +91,6 @@
   > X11 バックエンドを feature 化（x11 = gpui/x11 + gpui_platform/x11、既定は Wayland のまま）。既定ビルドで起動確認、--features x11 は libxkbcommon-x11 未導入のため未検証。Win32 ビルドはこの環境では不可。README に手順追記 commit: ed1923e
 - [x] ` #7.05` パッケージング（リリースビルド、deb/AppImage、CI）
   > パッケージングを整備（[profile.release] で LTO/strip、GitHub Actions CI で fmt/build/test、README に release/cargo-deb/AppImage 手順）。cargo build --release で 24.9MB のバイナリ生成と --version を確認 commit: 3a6e6de
+- [x] ` #8.01` word wrap（折り返し表示。仮想化とスクロール・キャレット・マウス位置の対応）
+  > word wrap を実装（可視行=visual row モデルに統一。chars_per_row による折り返し、WrapCache で行→可視行をキャッシュ、スクロール/キャレット自動スクロール/マウス位置/選択/検索ハイライト/行番号に対応。設定ダイアログから切替） commit: 6dc3152
 
