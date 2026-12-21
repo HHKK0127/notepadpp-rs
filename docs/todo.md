@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: ff54ced5b34e74d913a0e75d03a3d3179d5e36df -->
+<!-- hash: 48f22b41d862b79fb121506a89e2b88c923d310f -->
 
 ## in_progress
 
@@ -219,4 +219,6 @@
   > ファイルツリーを実装（View メニューの Open Folder… でフォルダを選択し、左パネルにディレクトリ/ファイルをツリー表示。ディレクトリはクリックで開閉、ファイルはクリックで開く。深さ 8 まで・隠しファイル除外） commit: 53403ab
 - [x] `#17.09` スタイル設定 UI（stylers.model.xml の色・フォントを簡易編集）
   > スタイル設定 UI を実装（npp-core に StyleOverride/UserStyles と stylers.json の読み書き、LexerStyle::apply_overrides。Settings メニュー「Style Configurator…」でアクティブ言語のスタイル一覧から色(RRGGBB)・B/I を編集して保存、全タブへ反映。テスト1件追加 計 134） commit: 2f749fd
+- [x] `   #18` ウィンドウ操作（最小化・最大化/復元・閉じる）をボタンとメニューに追加
+  > ウィンドウ操作を実装: タイトルバー右に最小化(—)/最大化・復元(▢/▣)/閉じる(✕)ボタン（window.minimize_window / zoom_window / remove_window）、Window メニューにも最小化・最大化（is_maximized で復元に切替）・閉じるを追加。メニューのラベル・アイコンは最大化状態で切替。ローカライズキー menu.minimize/maximize/restore/close_window を追加。 commit: 92c4fb5
 
