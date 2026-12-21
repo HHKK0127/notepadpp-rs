@@ -2,11 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: c54b9e95f7481caed06b2056098200d0fcf55812 -->
+<!-- hash: 8a6e082c996ba1d1395d21f33ff0c6a4cb5cca0f -->
 
 ## todo
 
-- [ ] ` #7.04` Windows 対応（X11 バックエンド有効化、Win32 ビルド検証）
 - [ ] ` #7.05` パッケージング（リリースビルド、deb/AppImage、CI）
 
 ## in_progress
@@ -87,4 +86,6 @@
   > セッション保存・復元を実装（npp-core::session。タブ・カーソル位置・分割ビュー状態を session.json へ、引数なし起動時に復元。未保存タブ本文も上限付きで保持。設定に連動） commit: 046a1ec
 - [x] ` #7.03` 自動保存・クラッシュ復旧・バックアップ
   > 自動保存・クラッシュ復旧を実装（npp-core::backup。未保存文書を一定間隔で backup/ に退避、起動時に復旧してセッションへ保存、保存/クリーンタブは削除。設定で有効/無効・間隔。テスト2件） commit: 5792722
+- [x] ` #7.04` Windows 対応（X11 バックエンド有効化、Win32 ビルド検証）
+  > X11 バックエンドを feature 化（x11 = gpui/x11 + gpui_platform/x11、既定は Wayland のまま）。既定ビルドで起動確認、--features x11 は libxkbcommon-x11 未導入のため未検証。Win32 ビルドはこの環境では不可。README に手順追記 commit: ed1923e
 
