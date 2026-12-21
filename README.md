@@ -6,11 +6,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M6 プラグインと仕上げ）
+## 現在の状態（M0〜M13 完了 / M14 レクサー本格移植が残り）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
-  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run / Window / Help は未実装表示）
+  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。未実装は Run のみ）
   - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
@@ -90,7 +90,6 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）
     - `npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出（C 系 / JS・TS / Python / Rust / Go / Ruby / Perl / Lua / SQL / Pascal / Tcl / VB / Batch / INI / TeX / Shell / Markdown）
     - `version` / `language` でキャッシュし、クリックで該当行へ移動
-  - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 行の長さを横棒で縮小表示し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
   - 印刷（File メニュー / Ctrl+P）: 文書を A4 の PDF（Courier 10pt・自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）
