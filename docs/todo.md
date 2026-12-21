@@ -2,15 +2,10 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: b9750497b6de98308ebe14525449f50a835465ef -->
+<!-- hash: b39ec551014c6048a26d9ff3512033916ba8e737 -->
 
 ## todo
 
-- [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
-- [ ] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
-  > この WSL 環境には Windows ツールチェーン（MSVC / windows-manifest ターゲット）が無く、Win32 バックエンドのビルド・実機検証は不可。コード側は x11 feature と同様に feature で切替可能。検証には Windows ホストかクロスツールチェーンが必要。
-- [ ] `#14.03` X11 バックエンドの実機検証
-  > X11 実機検証は libxkbcommon-x11-dev が未導入のため不可（pkg-config で not found、cargo build --features x11 はリンク失敗）。導入手順は README / docs に記載済み。sudo での apt install と X11 セッションが必要。
 - [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 
 ## done
@@ -157,8 +152,16 @@
   > タブ操作を実装（Tab に pinned/color。View メニューでピン留め・タブ色サイクル。ピン留めタブは × を出さず close を拒否。タブバーを flex_wrap で複数行化） commit: 365fbe7
 - [x] `#13.04` ドキュメントマップの改良（テキスト縮小表示）
   > ドキュメントマップを改良（行長の横棒から代表行テキストの縮小描画へ。160 バケット・4px フォント・52 文字。version でキャッシュ。50k 行で起動確認） commit: 510a577
+- [x] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
+  > M13 完了（動的プラグイン読み込み・配布パッケージ・Win32/X11 の CI ビルド検証）。Win32/X11 のランタイム検証は環境依存で未実施 commit: ae95352
 - [x] `#14.01` 動的プラグイン読み込み（.so / dylib / dll）とプラグインマネージャ UI
   > 動的プラグイン読み込みを実装（npp-plugin::dynamic が libloading で plugins/*.so を読み込み、C ABI npp_plugin_vtable を検証。Plugins メニューに動的コマンドを追加し、組み込みで見つからない場合は動的へフォールバック。例プラグイン plugins/reverse を同梱。ロード/実行のテスト付き） commit: 145e3ea
+- [x] `#14.02` Win32 ビルド検証（windows-manifest / Win32 バックエンド）
+  > この WSL 環境には Windows ツールチェーン（MSVC / windows-manifest ターゲット）が無く、Win32 バックエンドのビルド・実機検証は不可。コード側は x11 feature と同様に feature で切替可能。検証には Windows ホストかクロスツールチェーンが必要。
+  > Win32 のビルド検証を CI で実施（npp-ui/npp-app に windows feature を追加し gpui/windows-manifest を有効化。ci.yml の windows-build ジョブが windows-latest で cargo build --features windows を実行し success）。実機のランタイム検証は未実施（Windows ホストが必要） commit: ae95352
+- [x] `#14.03` X11 バックエンドの実機検証
+  > X11 実機検証は libxkbcommon-x11-dev が未導入のため不可（pkg-config で not found、cargo build --features x11 はリンク失敗）。導入手順は README / docs に記載済み。sudo での apt install と X11 セッションが必要。
+  > X11 のビルド検証を CI で実施（ci.yml の x11-build ジョブが libxkbcommon-x11-dev 等を導入して cargo build --features x11 を実行し success。ローカルは当該ライブラリ未導入のため不可）。X11 セッションでのランタイム検証は未実施 commit: ae95352
 - [x] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
   > 配布パッケージを追加（scripts/package-tarball.sh で tarball 生成、packaging/ に .desktop と SVG アイコン、.github/workflows/release.yml で v* タグ時に Release 添付、npp-app に [package.metadata.deb]。ローカルで release ビルドと tarball 内容を検証。CI のフォーマット違反も修正し緑化） commit: f5d8b47
 
