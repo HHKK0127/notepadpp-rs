@@ -84,6 +84,8 @@ pub struct EditorView {
     drag_start: Option<Point<Pixels>>,
     /// Whether the pointer moved far enough to be a real text drag.
     dragging_text: bool,
+    /// Whether the current mouse selection is rectangular (Alt+drag).
+    rect_selecting: bool,
     scroll_y: Pixels,
     scroll_x: Pixels,
     viewport_height: Pixels,
@@ -149,6 +151,7 @@ impl EditorView {
             is_selecting: false,
             drag_start: None,
             dragging_text: false,
+            rect_selecting: false,
             scroll_y: px(0.0),
             scroll_x: px(0.0),
             viewport_height: px(0.0),
@@ -758,6 +761,17 @@ impl EditorView {
         };
         let (sel_start, sel_end) = self.state.selection();
         let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
+        if event.modifiers.alt {
+            // Alt+drag starts a rectangular (column-mode) selection.
+            self.state.set_rect_selection(idx, idx);
+            self.drag_start = None;
+            self.dragging_text = false;
+            self.is_selecting = true;
+            self.rect_selecting = true;
+            self.after_edit(window, cx);
+            return;
+        }
+        self.rect_selecting = false;
         if inside && !event.modifiers.shift {
             // Pressing inside the selection may start a drag-move.
             self.drag_start = Some(event.position);
@@ -792,8 +806,13 @@ impl EditorView {
             return;
         }
         if let Some(idx) = self.char_index_for_point(event.position, window) {
-            let anchor = self.state.anchor();
-            self.state.set_selection(anchor, idx);
+            if self.rect_selecting {
+                let anchor = self.state.anchor();
+                self.state.set_rect_selection(anchor, idx);
+            } else {
+                let anchor = self.state.anchor();
+                self.state.set_selection(anchor, idx);
+            }
             self.after_edit(window, cx);
         }
     }
@@ -818,6 +837,7 @@ impl EditorView {
             return;
         }
         self.is_selecting = false;
+        self.rect_selecting = false;
     }
 
     fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
@@ -1231,6 +1251,7 @@ impl Element for EditorElement {
         let gutter_active_color: Hsla = rgb(theme::GUTTER_ACTIVE_FG).into();
         let (sel_start, sel_end) = state.selection();
         let has_selection = sel_start != sel_end;
+        let rect = state.rect_bounds();
         let (cursor_line, cursor_col) = state.line_col();
         let marked = view.marked_range.clone();
         let gutter = view.gutter_width();
@@ -1371,7 +1392,33 @@ impl Element for EditorElement {
                 }
             }
 
-            if has_selection && sel_end > row_abs_start && sel_start <= row_abs_end {
+            // Rectangular (column-mode) selection.
+            if let Some((rl1, rc1, rl2, rc2)) = rect
+                && line >= rl1
+                && line <= rl2
+                && rc2 > rc1
+            {
+                let rel_cs = rc1.saturating_sub(start).min(row_len);
+                let rel_ce = rc2.saturating_sub(start).min(row_len).max(rel_cs);
+                let b1 = byte_index_of_char(&row_text, rel_cs);
+                let b2 = byte_index_of_char(&row_text, rel_ce);
+                let x1 = shaped.x_for_index(b1);
+                let x2 = shaped.x_for_index(b2).max(x1 + px(3.0));
+                let left = (text_origin_x + x1).max(text_left);
+                let right = text_origin_x + x2;
+                if right > left {
+                    selections.push(fill(
+                        Bounds::new(point(left, row_top), size(right - left, line_height)),
+                        rgba(theme::SELECTION),
+                    ));
+                }
+            }
+
+            if rect.is_none()
+                && has_selection
+                && sel_end > row_abs_start
+                && sel_start <= row_abs_end
+            {
                 let cs = sel_start.max(row_abs_start).min(row_abs_end);
                 let ce = sel_end.min(row_abs_end);
                 let b1 = byte_index_of_char(&row_text, cs - row_abs_start);

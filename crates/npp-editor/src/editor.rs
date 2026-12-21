@@ -79,6 +79,8 @@ pub struct EditorState {
     version: u64,
     /// Lowest line affected by the most recent change.
     change_line: usize,
+    /// Whether the current selection is rectangular (column mode).
+    rectangular: bool,
 }
 
 impl EditorState {
@@ -101,6 +103,7 @@ impl EditorState {
             auto_indent: true,
             version: 0,
             change_line: 0,
+            rectangular: false,
         }
     }
 
@@ -310,6 +313,18 @@ impl EditorState {
     }
 
     pub fn selected_text(&self) -> String {
+        if let Some((l1, c1, l2, c2)) = self.rect_bounds() {
+            let mut out = Vec::new();
+            for line in l1..=l2 {
+                if let Some((start, end)) = self.line_char_range(line) {
+                    let len = end - start;
+                    let a = start + c1.min(len);
+                    let b = start + c2.min(len);
+                    out.push(self.text_in_char_range(a, b));
+                }
+            }
+            return out.join("\n");
+        }
         let (start, end) = self.selection();
         self.text_in_char_range(start, end)
     }
@@ -362,6 +377,63 @@ impl EditorState {
         self.anchor = anchor.min(len);
         self.head = head.min(len);
         self.preferred_col = None;
+        self.rectangular = false;
+    }
+
+    /// Set a rectangular (column-mode) selection from `anchor` to `head`.
+    pub fn set_rect_selection(&mut self, anchor: usize, head: usize) {
+        let len = self.char_len();
+        self.anchor = anchor.min(len);
+        self.head = head.min(len);
+        self.preferred_col = None;
+        self.rectangular = true;
+    }
+
+    /// Whether the selection is rectangular (column mode).
+    pub fn is_rectangular(&self) -> bool {
+        self.rectangular
+    }
+
+    /// Rectangular selection bounds `(first_line, first_col, last_line, last_col)`.
+    pub fn rect_bounds(&self) -> Option<(usize, usize, usize, usize)> {
+        if !self.rectangular {
+            return None;
+        }
+        let (a_line, a_col) = self.line_col_for_char(self.anchor);
+        let (h_line, h_col) = self.line_col_for_char(self.head);
+        Some((
+            a_line.min(h_line),
+            a_col.min(h_col),
+            a_line.max(h_line),
+            a_col.max(h_col),
+        ))
+    }
+
+    /// Delete the rectangular selection, returning the first line/column.
+    fn delete_rect_selection(&mut self) -> Option<(usize, usize)> {
+        let (l1, c1, l2, c2) = self.rect_bounds()?;
+        if c1 == c2 {
+            return None;
+        }
+        for line in (l1..=l2).rev() {
+            let Some((start, end)) = self.line_char_range(line) else {
+                continue;
+            };
+            let len = end - start;
+            let a = start + c1.min(len);
+            let b = start + c2.min(len);
+            if b > a {
+                self.replace_chars(a, b, "");
+            }
+        }
+        let caret = self
+            .line_char_range(l1)
+            .map(|(s, e)| s + c1.min(e - s))
+            .unwrap_or(0);
+        self.anchor = caret;
+        self.head = caret;
+        self.rectangular = false;
+        Some((l1, c1))
     }
 
     /// Move the cursor to `char_idx`. With `extend`, keeps the anchor.
@@ -385,6 +457,26 @@ impl EditorState {
     pub fn insert_str(&mut self, text: &str) {
         let normalized = normalize_input(text);
         if normalized.is_empty() {
+            return;
+        }
+        if let Some((l1, c1, l2, c2)) = self.rect_bounds() {
+            // Replace the rectangular block with the text on every line.
+            for line in (l1..=l2).rev() {
+                if let Some((start, end)) = self.line_char_range(line) {
+                    let len = end - start;
+                    let a = start + c1.min(len);
+                    let b = start + c2.min(len);
+                    self.replace_chars(a, b, &normalized);
+                }
+            }
+            let caret = self
+                .line_char_range(l1)
+                .map(|(s, e)| s + c1.min(e - s))
+                .unwrap_or(0);
+            self.anchor = caret;
+            self.head = caret;
+            self.rectangular = false;
+            self.preferred_col = None;
             return;
         }
         let (start, end) = self.selection();
@@ -464,6 +556,9 @@ impl EditorState {
     }
 
     pub fn backspace(&mut self) {
+        if self.delete_rect_selection().is_some() {
+            return;
+        }
         let (start, end) = self.selection();
         if start != end {
             let new_head = self.replace_range_internal(start, end, "");
@@ -479,6 +574,9 @@ impl EditorState {
     }
 
     pub fn delete_forward(&mut self) {
+        if self.delete_rect_selection().is_some() {
+            return;
+        }
         let (start, end) = self.selection();
         if start != end {
             let new_head = self.replace_range_internal(start, end, "");
@@ -1442,6 +1540,29 @@ mod tests {
         let n = ed.insert_column("\\i-", Some(1), 1);
         assert_eq!(n, 3);
         assert_eq!(ed.text(), "a1-\nb2-b\nc3-cc");
+    }
+
+    #[test]
+    fn rectangular_selection_text_and_delete() {
+        let mut ed = editor_with("abcd\nefgh\nijkl");
+        // Select columns 1..3 across lines 0..=2.
+        let start = ed.line_char_range(0).unwrap().0 + 1;
+        let end = ed.line_char_range(2).unwrap().0 + 3;
+        ed.set_rect_selection(start, end);
+        assert_eq!(ed.selected_text(), "bc\nfg\njk");
+        ed.backspace();
+        assert_eq!(ed.text(), "ad\neh\nil");
+        assert!(!ed.is_rectangular());
+    }
+
+    #[test]
+    fn rectangular_insert_replaces_block_on_each_line() {
+        let mut ed = editor_with("1234\n5678");
+        let start = ed.line_char_range(0).unwrap().0 + 1;
+        let end = ed.line_char_range(1).unwrap().0 + 3;
+        ed.set_rect_selection(start, end);
+        ed.insert_str("X");
+        assert_eq!(ed.text(), "1X4\n5X8");
     }
 
     #[test]
