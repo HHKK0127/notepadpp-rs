@@ -41,7 +41,7 @@ pub struct StyleDef {
 }
 
 impl StyleDef {
-    fn empty(name: impl Into<String>, style_id: u32) -> Self {
+    pub(crate) fn empty(name: impl Into<String>, style_id: u32) -> Self {
         Self {
             name: name.into(),
             style_id,
@@ -98,6 +98,29 @@ impl LexerStyle {
     /// slightly different style names lexers use).
     pub fn first_of(&self, names: &[&str]) -> Option<&StyleDef> {
         names.iter().find_map(|name| self.style_by_name(name))
+    }
+
+    /// Build a lexer style from a User Defined Language's `<WordsStyle>` list.
+    pub fn from_udl(udl: &crate::udl::UdlDef) -> LexerStyle {
+        let mut styles = udl.styles.clone();
+        for (i, style) in styles.iter_mut().enumerate() {
+            style.style_id = i as u32;
+        }
+        let mut lexer = LexerStyle {
+            name: udl.name.clone(),
+            desc: udl.name.clone(),
+            styles,
+            by_id: HashMap::new(),
+            by_name: HashMap::new(),
+        };
+        for (i, style) in lexer.styles.iter().enumerate() {
+            lexer.by_id.entry(style.style_id).or_insert(i);
+            lexer.by_name.entry(style.name.clone()).or_insert(i);
+            for alias in udl_style_aliases(&style.name) {
+                lexer.by_name.entry(alias.to_string()).or_insert(i);
+            }
+        }
+        lexer
     }
 }
 
@@ -208,6 +231,22 @@ impl StyleTable {
     }
 }
 
+/// Aliases so the shared `TokenKind::style_names` lookup finds UDL style names
+/// (`KEYWORDS1`, `LINE COMMENTS`, `DELIMITERS1`, …).
+fn udl_style_aliases(name: &str) -> &'static [&'static str] {
+    match name {
+        "COMMENTS" => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
+        "LINE COMMENTS" => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
+        "NUMBERS" => &["NUMBER"],
+        "OPERATORS" => &["OPERATOR"],
+        "KEYWORDS1" | "KEYWORDS2" | "KEYWORDS3" | "KEYWORDS4" | "KEYWORDS5" | "KEYWORDS6"
+        | "KEYWORDS7" | "KEYWORDS8" => &["KEYWORDS", "KEYWORD"],
+        "DELIMITERS1" | "DELIMITERS2" | "DELIMITERS3" | "DELIMITERS4" | "DELIMITERS5"
+        | "DELIMITERS6" | "DELIMITERS7" | "DELIMITERS8" => &["STRING", "CHARACTER"],
+        _ => &[],
+    }
+}
+
 fn parse_style(e: &quick_xml::events::BytesStart<'_>) -> StyleDef {
     let mut style = StyleDef::empty("", 0);
     for attr in e.attributes().flatten() {
@@ -294,6 +333,24 @@ mod tests {
         assert!(!table.globals().is_empty());
         // The editor default style is present.
         assert!(table.globals().iter().any(|s| s.name == "Default Style"));
+    }
+
+    #[test]
+    fn udl_style_aliases_resolve() {
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <Styles>
+                <WordsStyle name="DEFAULT" fgColor="000000" fontStyle="0" />
+                <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="1" />
+                <WordsStyle name="LINE COMMENTS" fgColor="008000" fontStyle="0" />
+                <WordsStyle name="NUMBERS" fgColor="FF0000" fontStyle="0" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let defs = crate::udl::UdlDef::parse(xml);
+        let style = LexerStyle::from_udl(&defs[0]);
+        assert!(style.first_of(&["KEYWORDS"]).is_some());
+        assert!(style.first_of(&["COMMENT LINE"]).is_some());
+        assert!(style.first_of(&["NUMBER"]).is_some());
+        assert!(style.default_style().is_some());
     }
 
     #[test]

@@ -145,6 +145,12 @@ pub struct EditorView {
     font_size: f32,
     /// Language the font was resolved for.
     font_language: Option<npp_core::Language>,
+    /// UDL revision the font was resolved for.
+    font_udl_rev: u64,
+    /// Active User Defined Language, if any.
+    udl: Option<npp_core::udl::UdlDef>,
+    /// Bumped when the UDL changes (invalidates lexer/word caches).
+    udl_rev: u64,
 }
 
 /// Visual rows for the current document version and wrap width.
@@ -163,6 +169,7 @@ struct WrapCache {
 struct LexCache {
     language: npp_core::Language,
     version: u64,
+    udl_rev: u64,
     change_line: usize,
     lexer: Option<Lexer>,
     /// `states[i]` is the lexer state at the start of line `i`.
@@ -173,6 +180,7 @@ struct LexCache {
 struct WordCache {
     language: npp_core::Language,
     version: u64,
+    udl_rev: u64,
     words: Vec<String>,
 }
 
@@ -193,6 +201,7 @@ impl Default for LexCache {
         Self {
             language: npp_core::Language::plain(),
             version: u64::MAX,
+            udl_rev: u64::MAX,
             change_line: 0,
             lexer: None,
             states: Vec::new(),
@@ -234,6 +243,9 @@ impl EditorView {
             font_family: "monospace".to_string(),
             font_size: DEFAULT_FONT_SIZE,
             font_language: None,
+            font_udl_rev: u64::MAX,
+            udl: None,
+            udl_rev: 0,
         }
     }
 
@@ -248,14 +260,21 @@ impl EditorView {
     fn ensure_words(&mut self) {
         let language = self.state.language();
         let version = self.state.version();
+        let udl_rev = self.udl_rev;
         if let Some(c) = &self.word_cache
             && c.language == language
             && c.version == version
+            && c.udl_rev == udl_rev
         {
             return;
         }
         let mut words: Vec<String> = Vec::new();
-        if let Some(lexer) = Lexer::for_language(language) {
+        let lexer = self
+            .udl
+            .as_ref()
+            .map(Lexer::for_udl)
+            .or_else(|| Lexer::for_language(language));
+        if let Some(lexer) = lexer {
             words.extend(lexer.words().map(str::to_string));
         }
         let mut cur = String::new();
@@ -274,6 +293,7 @@ impl EditorView {
         self.word_cache = Some(WordCache {
             language,
             version,
+            udl_rev,
             words,
         });
     }
@@ -501,27 +521,55 @@ impl EditorView {
     /// changed (`fontName` / `fontSize`).
     fn refresh_font_if_needed(&mut self) {
         let language = self.state.language();
-        if self.font_language == Some(language) {
+        let udl_rev = self.udl_rev;
+        if self.font_language == Some(language) && self.font_udl_rev == udl_rev {
             return;
         }
         self.font_language = Some(language);
-        let table = StyleTable::embedded();
-        let lexer_default = table
-            .lexer(language.lexer())
-            .and_then(|lexer| lexer.default_style());
-        let global = table.global("default");
-        let name = lexer_default
-            .and_then(|s| s.font_name.clone())
-            .or_else(|| global.and_then(|s| s.font_name.clone()));
-        let size = lexer_default
-            .and_then(|s| s.font_size)
-            .or_else(|| global.and_then(|s| s.font_size));
+        self.font_udl_rev = udl_rev;
+        let (name, size) = if let Some(udl) = &self.udl {
+            let default = udl
+                .styles
+                .iter()
+                .find(|s| s.name.eq_ignore_ascii_case("DEFAULT"));
+            (
+                default.and_then(|s| s.font_name.clone()),
+                default.and_then(|s| s.font_size),
+            )
+        } else {
+            let table = StyleTable::embedded();
+            let lexer_default = table
+                .lexer(language.lexer())
+                .and_then(|lexer| lexer.default_style());
+            let global = table.global("default");
+            (
+                lexer_default
+                    .and_then(|s| s.font_name.clone())
+                    .or_else(|| global.and_then(|s| s.font_name.clone())),
+                lexer_default
+                    .and_then(|s| s.font_size)
+                    .or_else(|| global.and_then(|s| s.font_size)),
+            )
+        };
         if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
             self.font_family = name;
         }
         if let Some(size) = size.filter(|s| *s > 0.0) {
             self.font_size = size;
         }
+    }
+
+    /// Set (or clear) the active User Defined Language.
+    pub fn set_udl(&mut self, udl: Option<npp_core::udl::UdlDef>, cx: &mut Context<Self>) {
+        self.udl = udl;
+        self.udl_rev = self.udl_rev.wrapping_add(1);
+        self.lex_cache.version = u64::MAX;
+        self.lex_cache.udl_rev = u64::MAX;
+        self.lex_cache.states.clear();
+        self.word_cache = None;
+        self.font_language = None;
+        self.font_udl_rev = u64::MAX;
+        cx.notify();
     }
 
     /// Set the editor font explicitly (from the config / settings dialog).
@@ -761,15 +809,21 @@ impl EditorView {
         let language = self.state.language();
         let version = self.state.version();
         let change_line = self.state.change_line();
-        if self.lex_cache.language != language {
+        let udl_rev = self.udl_rev;
+        if self.lex_cache.language != language || self.lex_cache.udl_rev != udl_rev {
             self.lex_cache.language = language;
+            self.lex_cache.udl_rev = udl_rev;
             self.lex_cache.version = u64::MAX;
             self.lex_cache.states.clear();
         }
         if self.lex_cache.version != version {
             self.lex_cache.version = version;
             self.lex_cache.change_line = change_line;
-            self.lex_cache.lexer = Lexer::for_language(language);
+            self.lex_cache.lexer = self
+                .udl
+                .as_ref()
+                .map(Lexer::for_udl)
+                .or_else(|| Lexer::for_language(language));
             // States up to and including `change_line` are still valid.
             let keep = (change_line + 1).min(self.lex_cache.states.len());
             self.lex_cache.states.truncate(keep);
@@ -2010,6 +2064,8 @@ impl Element for EditorElement {
         let text_left = bounds.left() + gutter;
         let text_origin_x = text_left - scroll_x;
         let lexer_style = StyleTable::embedded().lexer(state.language().lexer());
+        let udl_style = view.udl.as_ref().map(LexerStyle::from_udl);
+        let lexer_style = udl_style.as_ref().or(lexer_style);
 
         let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;

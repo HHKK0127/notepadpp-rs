@@ -20,6 +20,7 @@ pub mod localization;
 pub mod outline;
 pub mod session;
 pub mod style;
+pub mod udl;
 
 pub use backup::{BackupEntry, BackupManager};
 pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};

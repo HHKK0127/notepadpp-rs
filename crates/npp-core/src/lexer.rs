@@ -156,6 +156,27 @@ impl Lexer {
             .map(String::as_str)
     }
 
+    /// Build a lexer from a User Defined Language (UDL) definition.
+    pub fn for_udl(udl: &crate::udl::UdlDef) -> Lexer {
+        let mut keywords = HashSet::new();
+        for (class, words) in &udl.keywords {
+            if class.to_ascii_lowercase().starts_with("keywords") {
+                for word in words.split_whitespace() {
+                    keywords.insert(word.to_string());
+                }
+            }
+        }
+        Lexer {
+            kind: LexerKind::CLike,
+            keywords,
+            types: HashSet::new(),
+            preprocessor: HashSet::new(),
+            comment_line: udl.comment_line.clone(),
+            comment_start: udl.comment_start.clone(),
+            comment_end: udl.comment_end.clone(),
+        }
+    }
+
     /// Tokenize one line (without its newline). `state` is the state at the
     /// start of the line; the returned state applies to the next line.
     pub fn tokenize_line(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
@@ -595,6 +616,25 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn udl_lexer_uses_custom_keywords_and_comments() {
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Keywords1">alpha beta</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let defs = crate::udl::UdlDef::parse(xml);
+        let lexer = Lexer::for_udl(&defs[0]);
+        let (tokens, _) = lexer.tokenize_line("alpha beta // note", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::CommentLine));
+        // Block comments from the UDL are honoured.
+        let (tokens, state) = lexer.tokenize_line("code /* open", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Comment));
+        assert!(state.in_block_comment);
     }
 
     #[test]

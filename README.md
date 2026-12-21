@@ -75,10 +75,10 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
     - 行頭 lexer 状態を `LexCache` にキャッシュ。`EditorState::version()` と `change_line()` を使い、編集時は変更行以降のみ再レキシング（ファイル全体の再レキシングを回避）
     - 現在行ハイライト・検索結果ハイライトと共存（背景クアッドを先に、テキストを後に描画）
+  - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
+  - User Defined Language（UDL）: `~/.config/notepadpp-rs/userDefineLang.xml` と `~/.config/notepadpp-rs/udl/*.xml` を読み込み、拡張子が一致する文書に UDL のキーワード・コメント・スタイルを適用（`npp-core::udl`）
   - 未対応（持ち越し）
     - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
-    - User Defined Language（`UserDefineDialog.cpp`）
-    - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
 
 - エディタ UI 拡張（M5、一部持ち越し）
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）

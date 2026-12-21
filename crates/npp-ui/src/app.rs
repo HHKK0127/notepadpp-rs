@@ -241,6 +241,8 @@ pub struct NotepadApp {
     macro_name_open: bool,
     macro_name_input: gpui::Entity<TextInput>,
     macro_manage_open: bool,
+    // ---- user defined languages -----------------------------------------
+    udl_table: npp_core::udl::UdlTable,
 }
 
 impl NotepadApp {
@@ -298,6 +300,7 @@ impl NotepadApp {
             macro_name_open: false,
             macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
             macro_manage_open: false,
+            udl_table: npp_core::udl::UdlTable::load(),
         };
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
@@ -446,8 +449,33 @@ impl NotepadApp {
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
         let _ = view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
+        let udl = self.udl_for_view(&view, cx);
+        let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
         self.tabs.push(Tab { view, untitled_id });
         self.active = self.tabs.len() - 1;
+    }
+
+    /// The UDL matching a view's file extension, if any.
+    fn udl_for_view(
+        &self,
+        view: &gpui::Entity<EditorView>,
+        cx: &Context<Self>,
+    ) -> Option<npp_core::udl::UdlDef> {
+        let ext = view
+            .read(cx)
+            .state
+            .path()
+            .and_then(|p| p.extension().map(|e| e.to_string_lossy().to_string()))?;
+        self.udl_table.by_extension(&ext).cloned()
+    }
+
+    /// Re-evaluate the UDL for a tab (e.g. after Save As).
+    fn refresh_udl(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) else {
+            return;
+        };
+        let udl = self.udl_for_view(&view, cx);
+        let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
@@ -715,6 +743,7 @@ impl NotepadApp {
                     let key = self.backup_key(tab, cx);
                     let _ = self.backups.remove(&key);
                 }
+                self.refresh_udl(index, cx);
                 cx.notify();
                 true
             }
