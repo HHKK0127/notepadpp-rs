@@ -2,13 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 37ca9d461bf0046dd8f44bb489087c6c8a595e16 -->
+<!-- hash: 68f62362fc6de718970b7ff6a6e045faf808ed5b -->
 
 ## todo
 
 - [ ] `   #12` M11: 設定・文字コードの完成（preferenceDlg 全設定・コードページ・言語切替）
 - [ ] `#12.01` preferenceDlg 相当の全設定（印刷・バックアップ・自動補完・テーマ・マージン等）
-- [ ] `#12.04` ショートカット（キーバインド）設定 UI
 - [ ] `   #13` M12: 出力・UI の完成（印刷・ズーム・タブ操作・マップ改良）
 - [ ] `#13.01` 印刷 / 印刷プレビュー
 - [ ] `#13.02` ズーム（Ctrl+ホイール / 表示メニュー）
@@ -147,6 +146,8 @@
   > OEM/DOS コードページを追加（npp-core::oem に 16 ページの表を Python コーデックから生成。decode/encode/can_encode/label/from_label を OEM 対応。エンコード/デコードメニューに追加。テスト3件） commit: 94515d3
 - [x] `#12.03` 最近使ったファイルメニュー（File メニュー）
   > 最近使ったファイルメニューを追加（File メニューに config.recent_files を一覧表示、クリックで開く。OpenRecent/ClearRecent コマンドとローカライズキー） commit: 1321848
+- [x] `#12.04` ショートカット（キーバインド）設定 UI
+  > ショートカット設定 UI を実装（config.keybindings で上書き、register_key_bindings が起動時に適用・不正キーは既定へフォールバック。Settings メニュー「Key Bindings…」で一覧・選択・設定/リセット。テストで不正/正常の両方を起動確認） commit: 77de164
 - [x] `#12.05` ローカライズ言語の切替 UI
   > UI 言語切替を実装（config.lang に保存、Localization::load_named と available_languages で lang/*.json を列挙。Settings メニュー「UI Language…」のダイアログで選択、即時反映。テスト1件追加） commit: 1a19564
 
