@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: b39ec551014c6048a26d9ff3512033916ba8e737 -->
+<!-- hash: 1a4fa020464529aa83e226c9ef0439b105ac5495 -->
 
 ## todo
 
@@ -164,4 +164,6 @@
   > X11 のビルド検証を CI で実施（ci.yml の x11-build ジョブが libxkbcommon-x11-dev 等を導入して cargo build --features x11 を実行し success。ローカルは当該ライブラリ未導入のため不可）。X11 セッションでのランタイム検証は未実施 commit: ae95352
 - [x] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
   > 配布パッケージを追加（scripts/package-tarball.sh で tarball 生成、packaging/ に .desktop と SVG アイコン、.github/workflows/release.yml で v* タグ時に Release 添付、npp-app に [package.metadata.deb]。ローカルで release ビルドと tarball 内容を検証。CI のフォーマット違反も修正し緑化） commit: f5d8b47
+- [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
+  > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
 
