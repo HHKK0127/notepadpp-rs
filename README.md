@@ -46,6 +46,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - `encoding_rs`（WHATWG エンコーディング集合）で全コードページに対応
   - UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI（Windows-1252）/ 任意コードページ
   - 対応: Windows-1250〜1258、ISO-8859 系、Shift_JIS、GB2312/GBK、Big5、EUC-KR、TIS-620、KOI8-R/U、Macintosh など
+  - OEM/DOS コードページ（437 / 720 / 737 / 775 / 850 / 852 / 855 / 857 / 858 / 860 / 861 / 862 / 863 / 864 / 865 / 869）は `npp-core::oem` の表で decode/encode（`encoding_rs` は WHATWG 集合のみのため）
   - 表現できない文字は保存時に `?` へ置換。ただしコードページで表現できない文字を含む文書は、データ消失を避けて UTF-8 で保存
 - 言語定義（`npp-core::language`）
   - 上流 `langs.model.xml`（96 言語）を同梱し、`quick-xml` で遅延解析

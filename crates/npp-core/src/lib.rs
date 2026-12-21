@@ -17,6 +17,7 @@ pub mod find;
 pub mod language;
 pub mod lexer;
 pub mod localization;
+pub mod oem;
 pub mod outline;
 pub mod session;
 pub mod style;

@@ -7,10 +7,13 @@
 //!
 //! Differences from Notepad++ (Boost/Windows code pages) are documented below:
 //! the OEM/DOS code pages that the WHATWG set does not define (437, 720, 737,
-//! 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 865, 869) are not
-//! available; `IBM866` is. `windows-949` is treated as `EUC-KR` (as in WHATWG).
+//! 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 869) are decoded
+//! and encoded with the tables in [`crate::oem`]; `IBM866` is provided by
+//! `encoding_rs`. `windows-949` is treated as `EUC-KR` (as in WHATWG).
 
 use encoding_rs::{EncoderResult, Encoding as RsEncoding};
+
+use crate::oem::{OEM_PAGES, OemPage};
 
 /// Encoding of a document.
 ///
@@ -109,6 +112,7 @@ impl Encoding {
             Encoding::Ansi => "ANSI",
             Encoding::CodePage(cp) => code_page_info(cp)
                 .map(|info| info.label)
+                .or_else(|| oem_page(cp).map(|page| page.label))
                 .unwrap_or("Unknown code page"),
         }
     }
@@ -124,7 +128,13 @@ impl Encoding {
             _ => CODE_PAGES
                 .iter()
                 .find(|info| info.label == label)
-                .map(|info| Encoding::CodePage(info.code_page)),
+                .map(|info| Encoding::CodePage(info.code_page))
+                .or_else(|| {
+                    OEM_PAGES
+                        .iter()
+                        .find(|page| page.label == label)
+                        .map(|page| Encoding::CodePage(page.code_page))
+                }),
         }
     }
 
@@ -152,10 +162,61 @@ impl Encoding {
     pub fn is_code_page(self) -> bool {
         matches!(self, Encoding::Ansi | Encoding::CodePage(_))
     }
+
+    /// The OEM/DOS page backing this encoding, if any.
+    pub fn oem_page(self) -> Option<&'static OemPage> {
+        match self {
+            Encoding::CodePage(cp) => oem_page(cp),
+            _ => None,
+        }
+    }
 }
 
 fn code_page_info(code_page: u16) -> Option<&'static CodePageInfo> {
     CODE_PAGES.iter().find(|info| info.code_page == code_page)
+}
+
+fn oem_page(code_page: u16) -> Option<&'static OemPage> {
+    OEM_PAGES.iter().find(|page| page.code_page == code_page)
+}
+
+/// Decode single-byte OEM text: bytes `0x00..0x7F` are ASCII, the rest come
+/// from the page's high table.
+fn decode_oem(bytes: &[u8], page: &OemPage) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                page.high[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
+
+/// Encode text with a single-byte OEM page, returning `(bytes, all_mapped)`.
+/// Unmappable characters become `?`.
+fn encode_oem(text: &str, page: &OemPage) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(text.len());
+    let mut all = true;
+    for c in text.chars() {
+        if (c as u32) < 0x80 {
+            out.push(c as u8);
+        } else if c != '\u{FFFD}' {
+            match page.high.iter().position(|&h| h == c) {
+                Some(idx) => out.push(0x80 + idx as u8),
+                None => {
+                    out.push(b'?');
+                    all = false;
+                }
+            }
+        } else {
+            out.push(b'?');
+            all = false;
+        }
+    }
+    (out, all)
 }
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -187,6 +248,9 @@ pub fn decode(bytes: &[u8], encoding: Encoding) -> String {
         Encoding::Utf16Le => decode_utf16(strip_prefix(bytes, UTF16LE_BOM), u16::from_le_bytes),
         Encoding::Utf16Be => decode_utf16(strip_prefix(bytes, UTF16BE_BOM), u16::from_be_bytes),
         Encoding::Ansi | Encoding::CodePage(_) => {
+            if let Some(page) = encoding.oem_page() {
+                return decode_oem(bytes, page);
+            }
             let Some(rs) = encoding.rs_encoding() else {
                 // Unknown code page: fall back to Latin-1.
                 return bytes.iter().map(|&b| b as char).collect();
@@ -213,13 +277,18 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
         }
         Encoding::Utf16Le => encode_utf16(text, UTF16LE_BOM, u16::to_le_bytes),
         Encoding::Utf16Be => encode_utf16(text, UTF16BE_BOM, u16::to_be_bytes),
-        Encoding::Ansi | Encoding::CodePage(_) => match encoding.rs_encoding() {
-            Some(rs) => encode_code_page(text, rs),
-            None => text
-                .chars()
-                .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
-                .collect(),
-        },
+        Encoding::Ansi | Encoding::CodePage(_) => {
+            if let Some(page) = encoding.oem_page() {
+                return encode_oem(text, page).0;
+            }
+            match encoding.rs_encoding() {
+                Some(rs) => encode_code_page(text, rs),
+                None => text
+                    .chars()
+                    .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                    .collect(),
+            }
+        }
     }
 }
 
@@ -227,10 +296,15 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
 pub fn can_encode(text: &str, encoding: Encoding) -> bool {
     match encoding {
         Encoding::Utf8 | Encoding::Utf8Bom | Encoding::Utf16Le | Encoding::Utf16Be => true,
-        Encoding::Ansi | Encoding::CodePage(_) => match encoding.rs_encoding() {
-            Some(rs) => encode_code_page_lossy(text, rs).1,
-            None => text.chars().all(|c| (c as u32) <= 0xFF),
-        },
+        Encoding::Ansi | Encoding::CodePage(_) => {
+            if let Some(page) = encoding.oem_page() {
+                return encode_oem(text, page).1;
+            }
+            match encoding.rs_encoding() {
+                Some(rs) => encode_code_page_lossy(text, rs).1,
+                None => text.chars().all(|c| (c as u32) <= 0xFF),
+            }
+        }
     }
 }
 
@@ -321,6 +395,49 @@ mod tests {
     #[test]
     fn detects_ansi_for_invalid_utf8() {
         assert_eq!(detect_encoding(&[0x82, 0xA0]), Encoding::Ansi);
+    }
+
+    #[test]
+    fn oem_code_page_round_trip() {
+        let enc = Encoding::CodePage(437);
+        // CP437 0x9B = '¢', 0xE1 = 'ß'.
+        let bytes = [0x9B, 0xE1, 0x41];
+        let text = decode(&bytes, enc);
+        assert_eq!(text, "¢ßA");
+        assert_eq!(encode(&text, enc), bytes);
+        assert!(can_encode(&text, enc));
+        assert_eq!(enc.label(), "OEM 437");
+        assert_eq!(Encoding::from_label("OEM 437"), Some(enc));
+        assert!(enc.oem_page().is_some());
+    }
+
+    #[test]
+    fn oem_unmappable_becomes_question_mark() {
+        let enc = Encoding::CodePage(437);
+        assert!(!can_encode("日本", enc));
+        assert_eq!(encode("日", enc), vec![b'?']);
+    }
+
+    #[test]
+    fn oem_pages_round_trip_mapped_bytes() {
+        // Every mapped high byte round-trips through decode/encode.
+        for page in crate::oem::OEM_PAGES {
+            let enc = Encoding::CodePage(page.code_page);
+            for b in 0x80u8..=0xFF {
+                let text = decode(&[b], enc);
+                let ch = text.chars().next().unwrap();
+                if ch == '\u{FFFD}' {
+                    continue; // unmapped in this page
+                }
+                assert_eq!(
+                    encode(&text, enc),
+                    vec![b],
+                    "OEM {} byte {:#04X} did not round-trip",
+                    page.code_page,
+                    b
+                );
+            }
+        }
     }
 
     #[test]

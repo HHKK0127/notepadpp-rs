@@ -2615,6 +2615,13 @@ impl NotepadApp {
                         "",
                     )
                 }));
+                v.extend(npp_core::oem::OEM_PAGES.iter().map(|page| {
+                    (
+                        MenuCommand::Encoding(Encoding::CodePage(page.code_page)),
+                        page.label.to_string(),
+                        "",
+                    )
+                }));
                 v
             }
             5 => LanguageTable::embedded()
@@ -3279,6 +3286,11 @@ impl NotepadApp {
                         .iter()
                         .map(|info| Encoding::CodePage(info.code_page)),
                 );
+                options.extend(
+                    npp_core::oem::OEM_PAGES
+                        .iter()
+                        .map(|page| Encoding::CodePage(page.code_page)),
+                );
                 let items = options
                     .iter()
                     .enumerate()
@@ -3423,6 +3435,11 @@ impl NotepadApp {
                     npp_core::CODE_PAGES
                         .iter()
                         .map(|info| Encoding::CodePage(info.code_page)),
+                );
+                options.extend(
+                    npp_core::oem::OEM_PAGES
+                        .iter()
+                        .map(|page| Encoding::CodePage(page.code_page)),
                 );
                 let items: Vec<gpui::AnyElement> = options
                     .iter()
