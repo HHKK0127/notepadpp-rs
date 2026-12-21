@@ -95,12 +95,14 @@ pub struct HeredocState {
     len: u8,
     /// `<<-EOF`: leading tabs are stripped when matching the terminator.
     dash: bool,
+    /// PHP heredoc: the terminator may be followed by `;`.
+    semicolon: bool,
     active: bool,
 }
 
 impl HeredocState {
     /// Start a heredoc with `term` (`None` when it is too long to store).
-    pub fn new(term: &str, dash: bool) -> Option<Self> {
+    pub fn new(term: &str, dash: bool, semicolon: bool) -> Option<Self> {
         let mut chars = ['\0'; 16];
         let mut len = 0usize;
         for c in term.chars() {
@@ -117,6 +119,7 @@ impl HeredocState {
             term: chars,
             len: len as u8,
             dash,
+            semicolon,
             active: true,
         })
     }
@@ -128,6 +131,11 @@ impl HeredocState {
     /// Whether `line` is the terminator (optionally tab-stripped).
     pub fn is_terminator(self, line: &str) -> bool {
         let line = line.trim_end_matches(['\r', '\n']);
+        let line = if self.semicolon {
+            line.trim_end().trim_end_matches(';')
+        } else {
+            line.trim_end()
+        };
         let candidate = if self.dash {
             line.trim_start_matches('\t').trim_end()
         } else {
@@ -199,6 +207,10 @@ pub struct Lexer {
     triple_quote: bool,
     /// Whether `R"(…)"` raw strings are recognised (C++).
     cpp_raw_string: bool,
+    /// Whether C# verbatim / interpolated strings are recognised (`cs`).
+    csharp_strings: bool,
+    /// Whether PHP heredocs (`<<<EOT`) are recognised (`php`).
+    php_heredoc: bool,
 }
 
 impl Lexer {
@@ -238,6 +250,8 @@ impl Lexer {
                     || name.starts_with("cython")
             },
             cpp_raw_string: language.name() == "cpp",
+            csharp_strings: language.name() == "cs",
+            php_heredoc: language.name() == "php",
         })
     }
 
@@ -272,6 +286,8 @@ impl Lexer {
             heredoc: false,
             triple_quote: false,
             cpp_raw_string: false,
+            csharp_strings: false,
+            php_heredoc: false,
         }
     }
 
@@ -379,6 +395,23 @@ impl Lexer {
                 tokens.push(Token::new(i, n, TokenKind::CommentLine));
                 i = n;
                 continue;
+            }
+
+            // C# verbatim / interpolated strings (`@"…"`, `$"…"`, `$@"…"`).
+            if self.csharp_strings && (c == '@' || c == '$') {
+                let mut k = i;
+                while k < n && (chars[k] == '@' || chars[k] == '$') {
+                    k += 1;
+                }
+                if k < n
+                    && chars[k] == '"'
+                    && let Some(end) = scan_verbatim(&chars, k)
+                {
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
+                    continue;
+                }
             }
 
             // Strings / chars / template literals.
@@ -525,12 +558,13 @@ impl Lexer {
                 continue;
             }
 
-            // Heredoc opener (`<<EOF`, `<<-EOF`, `<<'EOF'`).
-            if self.heredoc
+            // Heredoc opener (`<<EOF`, `<<-EOF`, `<<'EOF'`, PHP `<<<EOT`).
+            let heredoc_ok = (self.heredoc && chars.get(i + 1) == Some(&'<'))
+                || (self.php_heredoc && starts_with(&chars, i, "<<<"));
+            if heredoc_ok
                 && c == '<'
-                && chars.get(i + 1) == Some(&'<')
                 && let Some((term, dash, end)) = scan_heredoc(&chars, i)
-                && let Some(heredoc) = HeredocState::new(&term, dash)
+                && let Some(heredoc) = HeredocState::new(&term, dash, self.php_heredoc)
             {
                 tokens.push(Token::new(i, end, TokenKind::Operator));
                 state.heredoc = heredoc;
@@ -974,6 +1008,9 @@ fn is_py_string_prefix(word: &str) -> bool {
 fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
     let n = chars.len();
     let mut j = i + 2;
+    if chars.get(j) == Some(&'<') {
+        j += 1;
+    }
     let mut dash = false;
     if j < n && chars[j] == '-' {
         dash = true;
@@ -1028,6 +1065,25 @@ fn scan_cpp_raw(chars: &[char], quote: usize) -> Option<usize> {
             {
                 return Some(after + delim.len() + 1);
             }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scan a C# verbatim string starting at the opening `"` (`""` is an escaped
+/// quote, backslashes are literal). Returns the end index, or `None` when the
+/// line ends before the closing quote.
+fn scan_verbatim(chars: &[char], quote: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = quote + 1;
+    while j < n {
+        if chars[j] == '"' {
+            if j + 1 < n && chars[j + 1] == '"' {
+                j += 2;
+                continue;
+            }
+            return Some(j + 1);
         }
         j += 1;
     }
@@ -1200,6 +1256,44 @@ mod tests {
         );
         let (_, state) = lexer.tokenize_line("?>", state);
         assert_eq!(state.embedded, Embedded::None);
+    }
+
+    #[test]
+    fn csharp_verbatim_and_interpolated_strings() {
+        let lexer = lexer("cs");
+        let kinds = tokens_of(&lexer, "var p = @\"C:\\dir\\file\";");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s.starts_with("@\"")),
+            "{kinds:?}"
+        );
+        // `""` is an escaped quote inside a verbatim string.
+        let kinds = tokens_of(&lexer, "var q = @\"a\"\"b\";");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s == "@\"a\"\"b\""),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "var r = $\"{x}\";");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s.starts_with("$\"")),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn php_heredoc() {
+        let lexer = lexer("php");
+        let (_, state) = lexer.tokenize_line("$s = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active(), "php heredoc should be active");
+        let (tokens, state) = lexer.tokenize_line("  hello $name", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        let (_, state) = lexer.tokenize_line("EOT;", state);
+        assert!(!state.heredoc.is_active(), "terminator with ; ends it");
     }
 
     #[test]
@@ -1390,6 +1484,8 @@ mod tests {
             heredoc: false,
             triple_quote: false,
             cpp_raw_string: false,
+            csharp_strings: false,
+            php_heredoc: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
