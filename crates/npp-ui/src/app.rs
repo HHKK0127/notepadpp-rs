@@ -1219,6 +1219,7 @@ impl NotepadApp {
                         .child(label)
                 }),
             ))
+            .child(window_drag_handle())
             .child(
                 div()
                     .flex()
@@ -1359,6 +1360,7 @@ impl NotepadApp {
                 }))
                 .child("+"),
         )
+        .child(window_drag_handle())
     }
 
     /// Outline of the focused document (cached by version + language).
@@ -3668,6 +3670,20 @@ fn menu_item(
 fn load_localization() -> npp_core::Localization {
     let path = npp_core::Config::config_dir().join("lang.json");
     npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
+}
+
+/// A draggable area that moves the window (works without OS decorations).
+fn window_drag_handle() -> gpui::Div {
+    div()
+        .flex_1()
+        .h_full()
+        .cursor(gpui::CursorStyle::OpenHand)
+        .on_mouse_down(
+            MouseButton::Left,
+            |_: &MouseDownEvent, window: &mut Window, _cx: &mut App| {
+                window.start_window_move();
+            },
+        )
 }
 
 /// Approximate left offset (px) of a top-level menu label.
