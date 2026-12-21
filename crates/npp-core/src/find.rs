@@ -98,6 +98,97 @@ fn clamp_range(haystack: &str, range: Option<(usize, usize)>) -> (usize, usize) 
 }
 
 /// All non-overlapping matches, optionally restricted to a byte `range`.
+/// A match found by [`find_in_files`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileMatch {
+    pub path: std::path::PathBuf,
+    /// 0-based line index within the file.
+    pub line: usize,
+    /// The matching line's text (truncated for display).
+    pub text: String,
+}
+
+/// Search every text file under `root` (recursively) for `pattern`.
+///
+/// `max_files` and `max_results` bound the work; hidden entries and files with
+/// NUL bytes (binary) or larger than 5 MB are skipped. Results are ordered by
+/// path then line.
+pub fn find_in_files(
+    root: &std::path::Path,
+    pattern: &str,
+    opts: &SearchOptions,
+    max_files: usize,
+    max_results: usize,
+) -> Vec<FileMatch> {
+    let mut out = Vec::new();
+    let mut files = 0usize;
+    if pattern.is_empty() {
+        return out;
+    }
+    walk_files(root, &mut |path| {
+        if out.len() >= max_results || files >= max_files {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return true;
+        };
+        if meta.len() > 5 * 1024 * 1024 {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return true;
+        };
+        if bytes.contains(&0) {
+            return true;
+        }
+        files += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        for (i, line) in text.lines().enumerate() {
+            if let Ok(matches) = find_all(line, pattern, opts, None)
+                && !matches.is_empty()
+            {
+                out.push(FileMatch {
+                    path: path.to_path_buf(),
+                    line: i,
+                    text: line.trim_end().chars().take(200).collect(),
+                });
+                if out.len() >= max_results {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    out
+}
+
+/// Depth-first walk of `dir`, calling `visit` for each file. `visit` returns
+/// `false` to stop the walk. Hidden entries are skipped.
+fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    let mut paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if !walk_files(&path, visit) {
+                return false;
+            }
+        } else if !visit(&path) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn find_all(
     haystack: &str,
     pattern: &str,
@@ -277,5 +368,23 @@ mod tests {
             find_all("abc", "(", &o, None),
             Err(FindError::InvalidRegex(_))
         ));
+    }
+
+    #[test]
+    fn find_in_files_walks_directory() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "HELLO\n").unwrap();
+        std::fs::write(dir.join("bin.dat"), [0u8, 1, 2]).unwrap();
+        let opts = SearchOptions::default();
+        let matches = find_in_files(&dir, "hello", &opts, 100, 100);
+        assert_eq!(matches.len(), 2, "{matches:?}");
+        assert!(
+            matches
+                .iter()
+                .all(|m| m.path.to_string_lossy().ends_with(".txt"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

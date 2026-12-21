@@ -30,7 +30,7 @@ pub use config::Config;
 pub use document::Document;
 pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
-pub use find::{Direction, FindError, Match, SearchOptions};
+pub use find::{Direction, FileMatch, FindError, Match, SearchOptions, find_in_files};
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};
 pub use localization::{Localization, available_languages};

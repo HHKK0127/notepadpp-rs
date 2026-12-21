@@ -35,6 +35,7 @@ actions!(
         ConfirmGoToLine,
         ConfirmSaveMacro,
         ToggleFullScreen,
+        OpenFindInFiles,
         ClosePanel,
         OpenSettings,
         ToggleSplit,
@@ -201,6 +202,8 @@ enum MenuCommand {
     FullScreen,
     /// Toggle distraction-free mode.
     DistractionFree,
+    /// Open the Find in Files panel.
+    FindInFiles,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -317,6 +320,12 @@ pub struct NotepadApp {
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
     zen_mode: bool,
+    // ---- find in files ---------------------------------------------------
+    fif_open: bool,
+    fif_pattern_input: gpui::Entity<TextInput>,
+    fif_dir_input: gpui::Entity<TextInput>,
+    fif_results: Vec<npp_core::FileMatch>,
+    fif_status: String,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -394,6 +403,11 @@ impl NotepadApp {
             ui_lang_open: false,
             history_menu: None,
             zen_mode: false,
+            fif_open: false,
+            fif_pattern_input: cx.new(|cx| TextInput::new("Find what", cx)),
+            fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
+            fif_results: Vec::new(),
+            fif_status: String::new(),
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -1576,6 +1590,16 @@ impl NotepadApp {
         self.confirm_goto(window, cx);
     }
 
+    fn on_open_find_in_files(
+        &mut self,
+        _: &OpenFindInFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_menu_command(MenuCommand::FindInFiles, window, cx);
+        window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
+    }
+
     fn on_toggle_full_screen(
         &mut self,
         _: &ToggleFullScreen,
@@ -1595,7 +1619,11 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu_open.is_some() {
+        if self.fif_open {
+            self.fif_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.menu_open.is_some() {
             self.menu_open = None;
             cx.notify();
         } else if self.macro_name_open {
@@ -2720,6 +2748,24 @@ impl NotepadApp {
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
+            MenuCommand::FindInFiles => {
+                self.fif_open = true;
+                self.fif_results.clear();
+                self.fif_status.clear();
+                let dir = self
+                    .tabs
+                    .get(self.active_index())
+                    .and_then(|tab| tab.view.read(cx).state.path().map(|p| p.to_path_buf()))
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .map(|d| d.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !dir.is_empty() {
+                    let _ = self
+                        .fif_dir_input
+                        .update(cx, |input, cx| input.set_value(dir, cx));
+                }
+                cx.notify();
+            }
             MenuCommand::FullScreen => window.toggle_fullscreen(),
             MenuCommand::DistractionFree => {
                 self.zen_mode = !self.zen_mode;
@@ -2983,6 +3029,11 @@ impl NotepadApp {
                     "Shift+F3",
                 ),
                 (MenuCommand::Separator, String::new(), ""),
+                (
+                    MenuCommand::FindInFiles,
+                    self.loc.get("menu.find_in_files").to_string(),
+                    "Ctrl+Shift+F",
+                ),
                 (
                     MenuCommand::GoToLine,
                     self.loc.get("menu.goto").to_string(),
@@ -4176,6 +4227,167 @@ impl NotepadApp {
             .child(body)
     }
 
+    /// Open `path` (or activate its tab) and move the caret to `line`.
+    fn open_at_line(&mut self, path: std::path::PathBuf, line: usize, cx: &mut Context<Self>) {
+        let existing = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
+        let index = match existing {
+            Some(i) => {
+                self.active = i;
+                i
+            }
+            None => {
+                if !self.open_path_inner(path, cx) {
+                    return;
+                }
+                self.tabs.len() - 1
+            }
+        };
+        if let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) {
+            let _ = view.update(cx, |v, cx| {
+                if let Some((start, _)) = v.state.line_char_range(line) {
+                    v.state.set_cursor(start, false);
+                }
+                v.reveal_cursor(cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Run Find in Files over the entered folder.
+    fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.fif_pattern_input.read(cx).value().trim().to_string();
+        let dir = self.fif_dir_input.read(cx).value().trim().to_string();
+        if pattern.is_empty() || dir.is_empty() {
+            self.fif_status = "Enter a pattern and a folder".to_string();
+            cx.notify();
+            return;
+        }
+        let opts = self.current_options(Direction::Forward);
+        let matches =
+            npp_core::find_in_files(std::path::Path::new(&dir), &pattern, &opts, 2000, 500);
+        self.fif_status = format!("{} match(es)", matches.len());
+        self.fif_results = matches;
+        self.config.push_find_history(&pattern);
+        let _ = self.config.save();
+        cx.notify();
+    }
+
+    fn render_fif_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let input_box = |input: gpui::Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::CHROME_BORDER))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+        let row = |label: &str, control: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child(label.to_string()),
+                )
+                .child(control)
+        };
+        let results: Vec<gpui::AnyElement> = self
+            .fif_results
+            .iter()
+            .take(200)
+            .enumerate()
+            .map(|(i, m)| {
+                let path = m.path.clone();
+                let line = m.line;
+                let label = format!(
+                    "{}:{}: {}",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default(),
+                    line + 1,
+                    m.text
+                );
+                div()
+                    .id(("fif-row", i))
+                    .w_full()
+                    .px(px(8.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_at_line(path.clone(), line, cx);
+                        this.fif_open = false;
+                        this.focus_active(window, cx);
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect();
+        let status = self.fif_status.clone();
+        div()
+            .key_context("FindInFilesPanel")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(rgb(theme::PANEL_BG))
+            .border_t_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(row(
+                &self.loc.get("find.label"),
+                input_box(self.fif_pattern_input.clone()).into_any_element(),
+            ))
+            .child(row(
+                &self.loc.get("fif.folder"),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(input_box(self.fif_dir_input.clone()))
+                    .child(panel_button(
+                        self.loc.get("fif.find_all").to_string(),
+                        "fif-run",
+                        cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.do_find_in_files(cx);
+                        }),
+                    ))
+                    .child(panel_button(
+                        self.loc.get("find.close").to_string(),
+                        "fif-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.fif_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            ))
+            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(status))
+            .child(
+                div()
+                    .id("fif-results")
+                    .max_h(px(180.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(results),
+            )
+    }
+
     fn render_find_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let input_box = |input: gpui::Entity<TextInput>| {
             div()
@@ -5065,6 +5277,7 @@ impl Render for NotepadApp {
             .pending_close
             .map(|index| self.render_confirm_dialog(index, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
+        let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
         let status_menu = self
             .status_menu
@@ -5109,6 +5322,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_confirm_goto_line))
             .on_action(cx.listener(Self::on_confirm_save_macro))
             .on_action(cx.listener(Self::on_toggle_full_screen))
+            .on_action(cx.listener(Self::on_open_find_in_files))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -5145,6 +5359,7 @@ impl Render for NotepadApp {
                     .children(outline_panel)
                     .children(document_map),
             )
+            .children((!self.zen_mode).then_some(fif_panel).flatten())
             .children((!self.zen_mode).then_some(find_panel).flatten())
             .children((!self.zen_mode).then(|| self.render_status_bar(cx)))
             .children(status_menu)
@@ -5453,6 +5668,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
         KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
         KeyBinding::new("f11", ToggleFullScreen, None),
+        KeyBinding::new("ctrl-shift-f", OpenFindInFiles, None),
         // Text inputs in the find / replace / go-to-line panels
         KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
         KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),
