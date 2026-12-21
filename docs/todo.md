@@ -2,12 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 00e8b9a69d1873bbad86c3b35982e3200b0a8a22 -->
+<!-- hash: a73e9158936540d79174467a8e9675e54e2e3b46 -->
 
 ## todo
 
 - [ ] `   #10` M9: 検索・ブックマーク・マクロの完成
-- [ ] `#10.03` 検索マーク（すべて検索してマーク・マーク解除）
 - [ ] `#10.04` マクロの保存・複数マクロ・マクロ名の管理
 - [ ] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
 - [ ] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
@@ -137,4 +136,6 @@
   > インクリメンタル検索を実装（find_input を observe し、入力のたびに現在位置をアンカーとして次の一致へ移動＋全一致ハイライト。空欄で解除、パネル開閉・Find Next でアンカー再取得） commit: d2e13cf
 - [x] `#10.02` ブックマーク（行マーク・前後移動・マーク一覧）
   > ブックマークを実装（npp-editor に BTreeSet の bookmarks と toggle/next/prev/clear。ガター左の青い印クリック・Ctrl+F2 で切替、F2/Shift+F2 で前後移動、検索メニューに4項目。テスト1件） commit: ffacd86
+- [x] `#10.03` 検索マーク（すべて検索してマーク・マーク解除）
+  > 検索マークを実装（EditorView に mark_matches と set_marks/clear_marks。検索パネルに Mark All / Clear Marks ボタン、検索メニューにも項目。黄色で全一致をマーク、編集で自動解除） commit: e47ca3a
 
