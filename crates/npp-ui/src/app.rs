@@ -3838,6 +3838,7 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-l", editor_view::DeleteLine, Some("Editor")),
         KeyBinding::new("ctrl-shift-up", editor_view::MoveLineUp, Some("Editor")),
         KeyBinding::new("ctrl-shift-down", editor_view::MoveLineDown, Some("Editor")),
+        KeyBinding::new("ctrl-b", editor_view::MatchBracket, Some("Editor")),
         KeyBinding::new("left", editor_view::Left, Some("Editor")),
         KeyBinding::new("right", editor_view::Right, Some("Editor")),
         KeyBinding::new("up", editor_view::Up, Some("Editor")),

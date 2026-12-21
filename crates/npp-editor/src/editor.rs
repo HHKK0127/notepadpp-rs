@@ -878,6 +878,115 @@ impl EditorState {
         changed
     }
 
+    /// The bracket at/next to the caret and its match, as `(open, close)` char
+    /// indices.
+    pub fn matching_bracket(&self) -> Option<(usize, usize)> {
+        let len = self.char_len();
+        for pos in [self.head.checked_sub(1), Some(self.head)] {
+            let Some(pos) = pos else { continue };
+            if pos >= len {
+                continue;
+            }
+            let c = self.rope.char(pos);
+            if let Some(close) = opener_for(c)
+                && let Some(m) = self.find_bracket_match(pos, c, close, true)
+            {
+                return Some((pos, m));
+            }
+            if let Some(open) = closer_for(c)
+                && let Some(m) = self.find_bracket_match(pos, open, c, false)
+            {
+                return Some((m, pos));
+            }
+        }
+        None
+    }
+
+    fn find_bracket_match(
+        &self,
+        pos: usize,
+        open: char,
+        close: char,
+        forward: bool,
+    ) -> Option<usize> {
+        let len = self.char_len();
+        let mut depth = 0i32;
+        if forward {
+            for i in pos..len {
+                let c = self.rope.char(i);
+                if c == open {
+                    depth += 1;
+                } else if c == close {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+            }
+        } else {
+            for i in (0..=pos).rev() {
+                let c = self.rope.char(i);
+                if c == close {
+                    depth += 1;
+                } else if c == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Move the caret to the matching bracket. Returns whether it moved.
+    pub fn move_to_matching_bracket(&mut self) -> bool {
+        if let Some((_, m)) = self.matching_bracket() {
+            self.set_cursor(m, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Insert an opening bracket together with its closing pair, leaving the
+    /// caret between them. Returns `false` when `ch` is not an opener or there
+    /// is a selection.
+    pub fn insert_auto_close(&mut self, ch: char) -> bool {
+        let (start, end) = self.selection();
+        if start != end {
+            return false;
+        }
+        let Some(close) = opener_for(ch) else {
+            return false;
+        };
+        let text = format!("{ch}{close}");
+        let new_head = self.replace_range_internal(start, end, &text);
+        let caret = new_head - 1;
+        self.anchor = caret;
+        self.head = caret;
+        self.preferred_col = None;
+        true
+    }
+
+    /// If the character after the caret is `ch`, step over it instead of
+    /// inserting. Returns whether it skipped.
+    pub fn skip_closer(&mut self, ch: char) -> bool {
+        if closer_for(ch).is_none() {
+            return false;
+        }
+        let (start, end) = self.selection();
+        if start != end {
+            return false;
+        }
+        if self.head < self.char_len() && self.rope.char(self.head) == ch {
+            self.set_cursor(self.head + 1, false);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Move the selected text to `target` (a character index). Returns `false`
     /// when there is no selection. The moved text stays selected.
     pub fn move_selection_to(&mut self, target: usize) -> bool {
@@ -1229,6 +1338,25 @@ fn normalize_input(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Bracket pairs used for matching and auto-close.
+const BRACKET_PAIRS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
+
+/// The closing bracket for an opening one.
+fn opener_for(c: char) -> Option<char> {
+    BRACKET_PAIRS
+        .iter()
+        .find(|(o, _)| *o == c)
+        .map(|(_, cl)| *cl)
+}
+
+/// The opening bracket for a closing one.
+fn closer_for(c: char) -> Option<char> {
+    BRACKET_PAIRS
+        .iter()
+        .find(|(_, cl)| *cl == c)
+        .map(|(o, _)| *o)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1563,6 +1691,25 @@ mod tests {
         ed.set_rect_selection(start, end);
         ed.insert_str("X");
         assert_eq!(ed.text(), "1X4\n5X8");
+    }
+
+    #[test]
+    fn bracket_matching_and_auto_close() {
+        let mut ed = editor_with("f(a[b]c)");
+        // Caret right after '(' at index 1.
+        ed.set_cursor(2, false);
+        assert_eq!(ed.matching_bracket(), Some((1, 7)));
+        assert!(ed.move_to_matching_bracket());
+        assert_eq!(ed.head(), 7);
+        // Auto-close inserts the pair and leaves the caret inside.
+        let mut ed = editor_with("");
+        assert!(ed.insert_auto_close('('));
+        assert_eq!(ed.text(), "()");
+        assert_eq!(ed.head(), 1);
+        // Skip over a closing bracket the user types.
+        assert!(ed.skip_closer(')'));
+        assert_eq!(ed.head(), 2);
+        assert!(!ed.insert_auto_close('x'));
     }
 
     #[test]

@@ -61,6 +61,7 @@ actions!(
         DeleteLine,
         MoveLineUp,
         MoveLineDown,
+        MatchBracket,
     ]
 );
 
@@ -581,6 +582,12 @@ impl EditorView {
         }
     }
 
+    fn on_match_bracket(&mut self, _: &MatchBracket, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.move_to_matching_bracket() {
+            self.after_edit(window, cx);
+        }
+    }
+
     fn move_to(
         &mut self,
         motion: Motion,
@@ -996,6 +1003,28 @@ impl EntityInputHandler for EditorView {
         cx: &mut Context<Self>,
     ) {
         self.record(MacroStep::Insert(new_text.to_string()));
+        // Auto-close brackets / skip over a closer for single-character input.
+        let single = {
+            let mut it = new_text.chars();
+            match (it.next(), it.next()) {
+                (Some(c), None) => Some(c),
+                _ => None,
+            }
+        };
+        if let Some(ch) = single {
+            let (start, end) = match range_utf16.clone() {
+                Some(r) => (
+                    self.state.utf16_to_char(r.start),
+                    self.state.utf16_to_char(r.end),
+                ),
+                None => self.state.selection(),
+            };
+            if start == end && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch)) {
+                self.marked_range = None;
+                self.after_content_change(window, cx);
+                return;
+            }
+        }
         if let Some(range) = range_utf16 {
             let start = self.state.utf16_to_char(range.start);
             let end = self.state.utf16_to_char(range.end);
@@ -1104,6 +1133,7 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_delete_line))
             .on_action(cx.listener(Self::on_move_line_up))
             .on_action(cx.listener(Self::on_move_line_down))
+            .on_action(cx.listener(Self::on_match_bracket))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -1252,6 +1282,7 @@ impl Element for EditorElement {
         let (sel_start, sel_end) = state.selection();
         let has_selection = sel_start != sel_end;
         let rect = state.rect_bounds();
+        let brackets = state.matching_bracket();
         let (cursor_line, cursor_col) = state.line_col();
         let marked = view.marked_range.clone();
         let gutter = view.gutter_width();
@@ -1446,6 +1477,21 @@ impl Element for EditorElement {
                     Bounds::new(point(x, row_top), size(px(2.0), line_height)),
                     rgb(theme::CURSOR),
                 ));
+            }
+
+            // Bracket-match highlight.
+            if let Some((b1, b2)) = brackets {
+                for pos in [b1, b2] {
+                    if pos >= row_abs_start && pos < row_abs_end {
+                        let rel = pos - row_abs_start;
+                        let byte = byte_index_of_char(&row_text, rel);
+                        let x = text_origin_x + shaped.x_for_index(byte);
+                        selections.push(fill(
+                            Bounds::new(point(x, row_top), size(px(3.0), line_height)),
+                            rgba(0x33CC33AA),
+                        ));
+                    }
+                }
             }
 
             lines.push(shaped);
