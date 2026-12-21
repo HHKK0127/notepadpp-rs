@@ -94,12 +94,26 @@ pub struct EditorView {
     search_current: Option<usize>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
+    /// Whether long lines wrap to the viewport width.
+    word_wrap: bool,
+    /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
+    wrap_cache: Option<WrapCache>,
     /// Macro recording state.
     macro_recording: bool,
     macro_playing: bool,
     macro_steps: Vec<MacroStep>,
     /// Cached syntax state per line (invalidated on edit / language change).
     lex_cache: LexCache,
+}
+
+/// Visual rows for the current document version and wrap width.
+struct WrapCache {
+    version: u64,
+    cpr: usize,
+    /// `(line, start_char, end_char)` per visual row.
+    rows: Vec<(usize, usize, usize)>,
+    /// `line_start[line]` is the first row index of `line` (length = lines + 1).
+    line_start: Vec<usize>,
 }
 
 /// Line-start lexer states for the current document version.
@@ -142,6 +156,8 @@ impl EditorView {
             search_matches: Vec::new(),
             search_current: None,
             show_line_numbers: true,
+            word_wrap: false,
+            wrap_cache: None,
             macro_recording: false,
             macro_playing: false,
             macro_steps: Vec::new(),
@@ -229,6 +245,96 @@ impl EditorView {
     pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_line_numbers = show;
         cx.notify();
+    }
+
+    /// Turn word wrap on or off.
+    pub fn set_word_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.word_wrap = on;
+        self.scroll_x = px(0.0);
+        self.wrap_cache = None;
+        cx.notify();
+    }
+
+    /// Characters that fit on one visual row (`usize::MAX` when not wrapping).
+    fn chars_per_row(&self) -> usize {
+        if !self.word_wrap {
+            return usize::MAX;
+        }
+        let visible = (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH))
+            .max(px(1.0))
+            .as_f32();
+        let cw = self.last_char_width.max(px(1.0)).as_f32();
+        ((visible / cw).floor() as usize).max(1)
+    }
+
+    /// Rows used by line `line`.
+    fn rows_for_line(&self, line: usize, cpr: usize) -> usize {
+        if cpr == usize::MAX {
+            return 1;
+        }
+        let len = self
+            .state
+            .line_char_range(line)
+            .map(|(s, e)| e.saturating_sub(s))
+            .unwrap_or(0);
+        if len == 0 { 1 } else { len.div_ceil(cpr) }
+    }
+
+    /// Rebuild the visual-row cache when needed.
+    fn ensure_wrap(&mut self, cpr: usize) {
+        let version = self.state.version();
+        if let Some(cache) = &self.wrap_cache
+            && cache.version == version
+            && cache.cpr == cpr
+        {
+            return;
+        }
+        let line_count = self.state.line_count();
+        let mut rows = Vec::new();
+        let mut line_start = Vec::with_capacity(line_count + 1);
+        for line in 0..line_count {
+            line_start.push(rows.len());
+            let count = self.rows_for_line(line, cpr);
+            for r in 0..count {
+                let start = r * cpr;
+                let end = if cpr == usize::MAX {
+                    usize::MAX
+                } else {
+                    ((r + 1) * cpr).min(start + cpr)
+                };
+                rows.push((line, start, end));
+            }
+        }
+        line_start.push(rows.len());
+        self.wrap_cache = Some(WrapCache {
+            version,
+            cpr,
+            rows,
+            line_start,
+        });
+    }
+
+    /// Visual row index of the cursor.
+    fn cursor_row(&self, cpr: usize) -> usize {
+        let (line, col) = self.state.line_col();
+        let base = self
+            .wrap_cache
+            .as_ref()
+            .and_then(|c| c.line_start.get(line).copied())
+            .unwrap_or(line);
+        if cpr == usize::MAX {
+            base
+        } else {
+            base + col / cpr
+        }
+    }
+
+    /// Total number of visual rows (uses the cache; call `ensure_wrap` first).
+    fn total_rows(&self) -> usize {
+        self.wrap_cache
+            .as_ref()
+            .map(|c| c.rows.len())
+            .unwrap_or_else(|| self.state.line_count().max(1))
     }
 
     /// Tokenize lines `first..=last` (inclusive), using the cached line states.
@@ -325,33 +431,44 @@ impl EditorView {
 
     fn clamp_scroll(&mut self) {
         let line_height = px(LINE_HEIGHT);
-        let total = line_height * self.state.line_count().max(1) as f32;
+        let cpr = self.chars_per_row();
+        self.ensure_wrap(cpr);
+        let total = line_height * self.total_rows().max(1) as f32;
         let max_y = (total - self.viewport_height).max(px(0.0));
         self.scroll_y = self.scroll_y.clamp(px(0.0), max_y);
-        self.scroll_x = self.scroll_x.max(px(0.0));
+        self.scroll_x = if self.word_wrap {
+            px(0.0)
+        } else {
+            self.scroll_x.max(px(0.0))
+        };
     }
 
     /// Keep the caret line/column inside the visible viewport.
     fn ensure_cursor_visible(&mut self) {
         let line_height = px(LINE_HEIGHT);
-        let (line, col) = self.state.line_col();
-        let line_top = line_height * line as f32;
-        let line_bottom = line_top + line_height;
+        let cpr = self.chars_per_row();
+        self.ensure_wrap(cpr);
+        let row = self.cursor_row(cpr);
+        let row_top = line_height * row as f32;
+        let row_bottom = row_top + line_height;
         let vh = self.viewport_height;
         if vh > px(0.0) {
-            if line_top < self.scroll_y {
-                self.scroll_y = line_top;
-            } else if line_bottom > self.scroll_y + vh {
-                self.scroll_y = line_bottom - vh;
+            if row_top < self.scroll_y {
+                self.scroll_y = row_top;
+            } else if row_bottom > self.scroll_y + vh {
+                self.scroll_y = row_bottom - vh;
             }
-            let char_w = self.last_char_width;
-            let caret_x = char_w * col as f32;
-            let visible_w =
-                (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
-            if caret_x < self.scroll_x {
-                self.scroll_x = caret_x;
-            } else if caret_x + char_w > self.scroll_x + visible_w && visible_w > px(0.0) {
-                self.scroll_x = caret_x + char_w - visible_w;
+            if !self.word_wrap {
+                let char_w = self.last_char_width;
+                let (_, col) = self.state.line_col();
+                let caret_x = char_w * col as f32;
+                let visible_w =
+                    (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
+                if caret_x < self.scroll_x {
+                    self.scroll_x = caret_x;
+                } else if caret_x + char_w > self.scroll_x + visible_w && visible_w > px(0.0) {
+                    self.scroll_x = caret_x + char_w - visible_w;
+                }
             }
         }
         self.clamp_scroll();
@@ -675,32 +792,50 @@ impl EditorView {
         let bounds = self.last_bounds?;
         let line_height = px(LINE_HEIGHT);
         let rel_y = position.y - bounds.top() + self.scroll_y;
-        let line_count = self.state.line_count().max(1);
-        let line = if rel_y <= px(0.0) {
+        let total_rows = self.total_rows().max(1);
+        let row = if rel_y <= px(0.0) {
             0
         } else {
-            ((rel_y / line_height).floor() as usize).min(line_count - 1)
+            ((rel_y / line_height).floor() as usize).min(total_rows - 1)
         };
+        let (line, row_start, row_end) = self
+            .wrap_cache
+            .as_ref()
+            .and_then(|c| c.rows.get(row).copied())
+            .unwrap_or((0, 0, usize::MAX));
         let (line_start, line_end) = self.state.line_char_range(line)?;
         let line_text = self.state.line(line).unwrap_or_default();
+        let line_char_len = line_text.chars().count();
+        let start = row_start.min(line_char_len);
+        let end = if row_end == usize::MAX {
+            line_char_len
+        } else {
+            row_end.min(line_char_len)
+        };
+        let row_text: String = line_text
+            .chars()
+            .skip(start)
+            .take(end.saturating_sub(start))
+            .collect();
         let rel_x = position.x - bounds.left() - self.gutter_width() + self.scroll_x;
-        let char_col = if line_text.is_empty() || rel_x <= px(0.0) {
+        let char_col = if row_text.is_empty() || rel_x <= px(0.0) {
             0
         } else {
             let shaped = shape_line(
-                &line_text,
+                &row_text,
                 &[],
                 window,
                 font("monospace"),
                 rgb(theme::EDITOR_FG).into(),
             );
             let byte_idx = shaped.closest_index_for_x(rel_x);
-            line_text
-                .get(..byte_idx.min(line_text.len()))
+            row_text
+                .get(..byte_idx.min(row_text.len()))
                 .map(|s| s.chars().count())
                 .unwrap_or(0)
         };
-        Some(line_start + char_col.min(line_end - line_start))
+        let _ = line_end;
+        Some(line_start + (start + char_col).min(line_char_len))
     }
 }
 
@@ -963,8 +1098,8 @@ struct EditorElement {
 
 struct PrepaintState {
     lines: Vec<ShapedLine>,
-    numbers: Vec<ShapedLine>,
-    first_line: usize,
+    numbers: Vec<Option<ShapedLine>>,
+    first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
@@ -1020,22 +1155,40 @@ impl Element for EditorElement {
         let viewport_height = bounds.size.height;
         let viewport_width = bounds.size.width;
 
-        // Geometry and visible range (short-lived read borrow).
-        let (line_count, view_scroll_y, view_scroll_x) = {
+        // Geometry and visible row range.
+        let (view_scroll_y, view_scroll_x, cpr) = {
             let view = self.view.read(cx);
-            (view.state.line_count().max(1), view.scroll_y, view.scroll_x)
+            (view.scroll_y, view.scroll_x, view.chars_per_row())
         };
-        let content_height = line_height * line_count as f32;
-        let max_scroll_y = (content_height - viewport_height).max(px(0.0));
-        let scroll_y = view_scroll_y.clamp(px(0.0), max_scroll_y);
-        let scroll_x = view_scroll_x.max(px(0.0));
-        let first_visible = ((scroll_y / line_height).floor() as usize).min(line_count - 1);
-        let last_visible =
-            (((scroll_y + viewport_height) / line_height).ceil() as usize).min(line_count - 1);
-        let first_line = first_visible.saturating_sub(OVERSCAN_LINES);
-        let last_line = (last_visible + OVERSCAN_LINES).min(line_count - 1);
+        let (total_rows, first_row, scroll_y, rows) = self.view.update(cx, |view, _cx| {
+            view.ensure_wrap(cpr);
+            let total = view.total_rows().max(1);
+            let content_h = line_height * total as f32;
+            let max_scroll_y = (content_h - viewport_height).max(px(0.0));
+            let sy = view_scroll_y.clamp(px(0.0), max_scroll_y);
+            let first_visible = ((sy / line_height).floor() as usize).min(total - 1);
+            let last_visible =
+                (((sy + viewport_height) / line_height).ceil() as usize).min(total - 1);
+            let first = first_visible.saturating_sub(OVERSCAN_LINES);
+            let last = (last_visible + OVERSCAN_LINES).min(total - 1);
+            let slice = view
+                .wrap_cache
+                .as_ref()
+                .map(|c| c.rows[first..=last].to_vec())
+                .unwrap_or_default();
+            (total, first, sy, slice)
+        });
+        let content_height = line_height * total_rows as f32;
+        let word_wrap = cpr != usize::MAX;
+        let scroll_x = if word_wrap {
+            px(0.0)
+        } else {
+            view_scroll_x.max(px(0.0))
+        };
 
-        // Tokenize the visible lines (mutates the syntax cache).
+        // Tokenize the lines covered by the visible rows (mutates the syntax cache).
+        let first_line = rows.first().map(|r| r.0).unwrap_or(0);
+        let last_line = rows.last().map(|r| r.0).unwrap_or(0);
         let tokens_per_line = self
             .view
             .update(cx, |view, _cx| view.lex_lines(first_line, last_line));
@@ -1046,8 +1199,7 @@ impl Element for EditorElement {
         let gutter_active_color: Hsla = rgb(theme::GUTTER_ACTIVE_FG).into();
         let (sel_start, sel_end) = state.selection();
         let has_selection = sel_start != sel_end;
-        let cursor_char = state.head();
-        let (cursor_line, _) = state.line_col();
+        let (cursor_line, cursor_col) = state.line_col();
         let marked = view.marked_range.clone();
         let gutter = view.gutter_width();
         let text_left = bounds.left() + gutter;
@@ -1057,47 +1209,91 @@ impl Element for EditorElement {
         let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;
 
-        let mut lines = Vec::with_capacity(last_line - first_line + 1);
-        let mut numbers = Vec::with_capacity(last_line - first_line + 1);
+        let mut lines = Vec::with_capacity(rows.len());
+        let mut numbers = Vec::with_capacity(rows.len());
         let mut selections = Vec::new();
         let mut search_highlights = Vec::new();
         let mut cursor = None;
         let mut active_line = None;
 
-        for i in first_line..=last_line {
-            let line_text = state.line(i).unwrap_or_default();
-            let (line_start_char, line_end_char) = state.line_char_range(i).unwrap_or((0, 0));
+        for (k, &(line, row_start, row_end)) in rows.iter().enumerate() {
+            let row_index = first_row + k;
+            let line_text = state.line(line).unwrap_or_default();
+            let (line_start_char, line_end_char) = state.line_char_range(line).unwrap_or((0, 0));
             let line_char_len = line_text.chars().count();
+            let start = row_start.min(line_char_len);
+            let end = if row_end == usize::MAX {
+                line_char_len
+            } else {
+                row_end.min(line_char_len)
+            };
+            let row_text: String = line_text
+                .chars()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect();
+            let row_len = row_text.chars().count();
+            let row_abs_start = line_start_char + start;
+            let row_abs_end = line_start_char + end;
+            let at_line_end = end >= line_char_len;
+            let has_newline = line_end_char < state.char_len();
+
+            // Tokens for this row, shifted to row-relative indices.
             let tokens = tokens_per_line
-                .get(i - first_line)
+                .get(line - first_line)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
+            let row_tokens: Vec<Token> = tokens
+                .iter()
+                .filter_map(|t| {
+                    let ts = t.start.max(start);
+                    let te = t.end.min(end);
+                    if te > ts {
+                        Some(Token {
+                            start: ts - start,
+                            end: te - start,
+                            kind: t.kind,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             let runs = build_line_runs(
-                &line_text,
-                tokens,
+                &row_text,
+                &row_tokens,
                 lexer_style,
                 marked.as_ref(),
-                line_start_char,
+                row_abs_start,
                 &editor_font,
                 text_color,
             );
-            let shaped = shape_line(&line_text, &runs, window, editor_font.clone(), text_color);
+            let shaped = shape_line(&row_text, &runs, window, editor_font.clone(), text_color);
 
-            let number_text = (i + 1).to_string();
-            let number_color = if i == cursor_line {
-                gutter_active_color
+            let number_shaped = if start == 0 {
+                let number_text = (line + 1).to_string();
+                let number_color = if line == cursor_line {
+                    gutter_active_color
+                } else {
+                    gutter_color
+                };
+                Some(shape_line(
+                    &number_text,
+                    &[],
+                    window,
+                    editor_font.clone(),
+                    number_color,
+                ))
             } else {
-                gutter_color
+                None
             };
-            let number_shaped =
-                shape_line(&number_text, &[], window, editor_font.clone(), number_color);
 
-            let line_top = bounds.top() + line_height * i as f32 - scroll_y;
+            let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
 
-            if i == cursor_line {
+            if line == cursor_line {
                 active_line = Some(fill(
                     Bounds::new(
-                        point(text_left, line_top),
+                        point(text_left, row_top),
                         size((bounds.size.width - gutter).max(px(0.0)), line_height),
                     ),
                     rgba(theme::ACTIVE_LINE),
@@ -1106,26 +1302,25 @@ impl Element for EditorElement {
 
             // Search match highlights (all matches; current one in orange).
             if !view.search_matches.is_empty() {
-                let has_newline = line_end_char < state.char_len();
                 let first_match = view
                     .search_matches
-                    .partition_point(|m| m.1 <= line_start_char);
+                    .partition_point(|m| m.1 <= row_abs_start);
                 for (mi, &(m_start, m_end)) in
                     view.search_matches.iter().enumerate().skip(first_match)
                 {
-                    if m_start > line_end_char || m_start >= m_end {
-                        if m_start > line_end_char {
-                            break;
-                        }
+                    if m_start >= row_abs_end {
+                        break;
+                    }
+                    if m_start >= m_end {
                         continue;
                     }
-                    let content_start = m_start.max(line_start_char).min(line_end_char);
-                    let content_end = m_end.min(line_end_char).max(content_start);
-                    let b1 = byte_index_of_char(&line_text, content_start - line_start_char);
-                    let b2 = byte_index_of_char(&line_text, content_end - line_start_char);
+                    let cs = m_start.max(row_abs_start).min(row_abs_end);
+                    let ce = m_end.min(row_abs_end).max(cs);
+                    let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                    let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
                     let x1 = shaped.x_for_index(b1);
                     let mut x2 = shaped.x_for_index(b2);
-                    if m_end > line_end_char && has_newline {
+                    if m_end > row_abs_end && at_line_end && has_newline {
                         x2 = x2.max(x1 + px(4.0));
                     }
                     let left = (text_origin_x + x1).max(text_left);
@@ -1137,42 +1332,39 @@ impl Element for EditorElement {
                             rgba(theme::SEARCH_MATCH)
                         };
                         search_highlights.push(fill(
-                            Bounds::new(point(left, line_top), size(right - left, line_height)),
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
                             color,
                         ));
                     }
                 }
             }
 
-            if has_selection && sel_end > line_start_char && sel_start <= line_end_char {
-                let content_start = sel_start.max(line_start_char).min(line_end_char);
-                let content_end = sel_end.min(line_end_char);
-                let b1 = byte_index_of_char(&line_text, content_start - line_start_char);
-                let b2 = byte_index_of_char(&line_text, content_end - line_start_char);
+            if has_selection && sel_end > row_abs_start && sel_start <= row_abs_end {
+                let cs = sel_start.max(row_abs_start).min(row_abs_end);
+                let ce = sel_end.min(row_abs_end);
+                let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
                 let x1 = shaped.x_for_index(b1);
                 let mut x2 = shaped.x_for_index(b2);
-                let has_newline = line_end_char < state.char_len();
-                if sel_end > line_end_char && has_newline {
+                if sel_end > row_abs_end && at_line_end && has_newline {
                     x2 = x2.max(x1 + px(4.0));
                 }
                 let left = (text_origin_x + x1).max(text_left);
                 let right = text_origin_x + x2;
                 if right > left {
                     selections.push(fill(
-                        Bounds::new(point(left, line_top), size(right - left, line_height)),
+                        Bounds::new(point(left, row_top), size(right - left, line_height)),
                         rgba(theme::SELECTION),
                     ));
                 }
             }
 
-            if !has_selection && i == cursor_line {
-                let rel = cursor_char
-                    .saturating_sub(line_start_char)
-                    .min(line_char_len);
-                let byte = byte_index_of_char(&line_text, rel);
+            if !has_selection && line == cursor_line && cursor_col >= start && cursor_col <= end {
+                let rel = cursor_col.saturating_sub(start).min(row_len);
+                let byte = byte_index_of_char(&row_text, rel);
                 let x = text_origin_x + shaped.x_for_index(byte);
                 cursor = Some(fill(
-                    Bounds::new(point(x, line_top), size(px(2.0), line_height)),
+                    Bounds::new(point(x, row_top), size(px(2.0), line_height)),
                     rgb(theme::CURSOR),
                 ));
             }
@@ -1209,7 +1401,7 @@ impl Element for EditorElement {
         PrepaintState {
             lines,
             numbers,
-            first_line,
+            first_row,
             selections,
             search_highlights,
             cursor,
@@ -1256,8 +1448,8 @@ impl Element for EditorElement {
         let text_left = bounds.left() + prepaint.gutter - prepaint.scroll_x;
         let scroll_y = prepaint.scroll_y;
         for (i, line) in prepaint.lines.iter().enumerate() {
-            let line_idx = prepaint.first_line + i;
-            let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
+            let row_index = prepaint.first_row + i;
+            let top = bounds.top() + line_height * row_index as f32 - scroll_y;
             let _ = line.paint(
                 point(text_left, top),
                 line_height,
@@ -1276,8 +1468,11 @@ impl Element for EditorElement {
                 rgb(theme::GUTTER_BG),
             ));
             for (i, number) in prepaint.numbers.iter().enumerate() {
-                let line_idx = prepaint.first_line + i;
-                let top = bounds.top() + line_height * line_idx as f32 - scroll_y;
+                let Some(number) = number else {
+                    continue;
+                };
+                let row_index = prepaint.first_row + i;
+                let top = bounds.top() + line_height * row_index as f32 - scroll_y;
                 let _ = number.paint(
                     point(bounds.left(), top),
                     line_height,

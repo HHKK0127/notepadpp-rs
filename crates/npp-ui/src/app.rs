@@ -403,6 +403,8 @@ impl NotepadApp {
     ) {
         let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
         self.subscriptions.push(subscription);
+        let word_wrap = self.config.word_wrap;
+        let _ = view.update(cx, |v, cx| v.set_word_wrap(word_wrap, cx));
         self.tabs.push(Tab { view, untitled_id });
         self.active = self.tabs.len() - 1;
     }
@@ -2269,12 +2271,14 @@ impl NotepadApp {
         let use_spaces = self.config.use_spaces;
         let auto_indent = self.config.auto_indent;
         let show_line_numbers = self.config.show_line_numbers;
+        let word_wrap = self.config.word_wrap;
         for tab in &self.tabs {
             let _ = tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);
                 view.state.set_auto_indent(auto_indent);
                 view.set_show_line_numbers(show_line_numbers, cx);
+                view.set_word_wrap(word_wrap, cx);
             });
         }
     }
@@ -2459,7 +2463,7 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
-                        "Word wrap (stored, not applied yet)",
+                        "Word wrap",
                         toggle_chip(
                             if word_wrap { "On" } else { "Off" },
                             "set-wrap",
