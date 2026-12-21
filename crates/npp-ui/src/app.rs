@@ -215,6 +215,13 @@ enum MenuCommand {
     Plugin(String, String),
 }
 
+/// Which find-panel history dropdown is open.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryKind {
+    Find,
+    Replace,
+}
+
 /// Nested picker inside the settings dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsPicker {
@@ -301,6 +308,8 @@ pub struct NotepadApp {
     udl_table: npp_core::udl::UdlTable,
     /// Whether the UI-language picker is open.
     ui_lang_open: bool,
+    /// Open find/replace history dropdown.
+    history_menu: Option<HistoryKind>,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -376,6 +385,7 @@ impl NotepadApp {
             macro_manage_open: false,
             udl_table: npp_core::udl::UdlTable::load(),
             ui_lang_open: false,
+            history_menu: None,
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -1097,6 +1107,10 @@ impl NotepadApp {
     fn do_find(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.incr_anchor = None;
         let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
         if pattern.is_empty() {
             self.find_open = true;
             self.status_message = Some("Find: enter a search pattern".to_string());
@@ -1249,6 +1263,10 @@ impl NotepadApp {
 
     fn do_count(&mut self, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
         if pattern.is_empty() {
             self.find_open = true;
             self.status_message = Some("Count: enter a search pattern".to_string());
@@ -1285,6 +1303,10 @@ impl NotepadApp {
     /// Highlight all matches of the current pattern (persistent marks).
     fn do_mark_all(&mut self, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
         let Some(view) = self
             .tabs
             .get(self.active_index())
@@ -1333,6 +1355,14 @@ impl NotepadApp {
 
     fn do_replace(&mut self, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let replacement = self.replacement(cx);
+            if !replacement.is_empty() {
+                self.config.push_replace_history(&replacement);
+            }
+            let _ = self.config.save();
+        }
         if pattern.is_empty() {
             self.find_open = true;
             self.status_message = Some("Replace: enter a search pattern".to_string());
@@ -1398,6 +1428,14 @@ impl NotepadApp {
 
     fn do_replace_all(&mut self, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let replacement = self.replacement(cx);
+            if !replacement.is_empty() {
+                self.config.push_replace_history(&replacement);
+            }
+            let _ = self.config.save();
+        }
         if pattern.is_empty() {
             self.find_open = true;
             self.status_message = Some("Replace: enter a search pattern".to_string());
@@ -4132,6 +4170,18 @@ impl NotepadApp {
             )
             .child(input_box(self.find_input.clone()))
             .child(panel_button(
+                "▼".to_string(),
+                "find-history",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.history_menu = if this.history_menu == Some(HistoryKind::Find) {
+                        None
+                    } else {
+                        Some(HistoryKind::Find)
+                    };
+                    cx.notify();
+                }),
+            ))
+            .child(panel_button(
                 self.loc.get("find.next").to_string(),
                 "find-next",
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
@@ -4188,6 +4238,18 @@ impl NotepadApp {
                     .child(self.loc.get("find.replace_label").to_string()),
             )
             .child(input_box(self.replace_input.clone()))
+            .child(panel_button(
+                "▼".to_string(),
+                "replace-history",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.history_menu = if this.history_menu == Some(HistoryKind::Replace) {
+                        None
+                    } else {
+                        Some(HistoryKind::Replace)
+                    };
+                    cx.notify();
+                }),
+            ))
             .child(panel_button(
                 self.loc.get("find.replace_one").to_string(),
                 "replace-one",
@@ -4273,6 +4335,46 @@ impl NotepadApp {
                 }),
             ));
 
+        let history_row = self.history_menu.map(|kind| {
+            let entries = match kind {
+                HistoryKind::Find => self.config.find_history.clone(),
+                HistoryKind::Replace => self.config.replace_history.clone(),
+            };
+            let items: Vec<gpui::AnyElement> = entries
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, entry)| {
+                    let label = entry.clone();
+                    let entry = entry.clone();
+                    div()
+                        .id(("hist-item", i))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(0xE0ECFF)))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            let input = match kind {
+                                HistoryKind::Find => this.find_input.clone(),
+                                HistoryKind::Replace => this.replace_input.clone(),
+                            };
+                            let _ =
+                                input.update(cx, |input, cx| input.set_value(entry.clone(), cx));
+                            this.history_menu = None;
+                            cx.notify();
+                        }))
+                        .child(label)
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .px(px(72.0))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .children(items)
+        });
+
         div()
             .key_context("FindPanel")
             .flex()
@@ -4287,6 +4389,7 @@ impl NotepadApp {
             .text_color(rgb(theme::TEXT))
             .child(find_row)
             .children(self.replace_mode.then_some(replace_row))
+            .children(history_row)
             .child(options_row)
     }
 

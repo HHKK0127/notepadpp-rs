@@ -77,6 +77,12 @@ pub struct Config {
     /// Selected UI language file name (`lang/<name>.json`; empty = English).
     #[serde(default)]
     pub lang: String,
+    /// Recent find patterns, most recent first.
+    #[serde(default)]
+    pub find_history: Vec<String>,
+    /// Recent replacement strings, most recent first.
+    #[serde(default)]
+    pub replace_history: Vec<String>,
     /// Key-binding overrides: command id → keystroke string (e.g. `"save"` →
     /// `"ctrl-shift-s"`). Empty = built-in defaults.
     #[serde(default)]
@@ -107,6 +113,8 @@ impl Default for Config {
             recent_files: Vec::new(),
             max_recent_files: 10,
             lang: String::new(),
+            find_history: Vec::new(),
+            replace_history: Vec::new(),
             keybindings: std::collections::HashMap::new(),
         }
     }
@@ -155,6 +163,16 @@ impl Config {
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         fs::write(path, text)
+    }
+
+    /// Record a find pattern (deduplicated, most recent first, capped).
+    pub fn push_find_history(&mut self, pattern: &str) {
+        push_history(&mut self.find_history, pattern);
+    }
+
+    /// Record a replacement string (deduplicated, most recent first, capped).
+    pub fn push_replace_history(&mut self, text: &str) {
+        push_history(&mut self.replace_history, text);
     }
 
     /// Record `path` at the front of the recent list (deduplicated, capped).
@@ -336,6 +354,17 @@ fn default_true() -> bool {
     true
 }
 
+/// Push `value` to the front of a history list (deduplicated, capped at 20).
+fn push_history(list: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    list.retain(|v| v != value);
+    list.insert(0, value.to_string());
+    list.truncate(20);
+}
+
 fn parse_bool(value: &str, default: bool) -> bool {
     match value.trim().to_ascii_lowercase().as_str() {
         "yes" | "true" | "1" | "show" => true,
@@ -387,6 +416,20 @@ mod tests {
         assert!(!c.use_spaces);
         assert_eq!(c.max_recent_files, 10);
         assert_eq!(c.lang, "");
+    }
+
+    #[test]
+    fn history_dedupes_and_caps() {
+        let mut c = Config::default();
+        c.push_find_history("a");
+        c.push_find_history("b");
+        c.push_find_history("a");
+        assert_eq!(c.find_history, vec!["a", "b"]);
+        for i in 0..30 {
+            c.push_find_history(&format!("p{i}"));
+        }
+        assert_eq!(c.find_history.len(), 20);
+        assert_eq!(c.find_history[0], "p29");
     }
 
     #[test]
