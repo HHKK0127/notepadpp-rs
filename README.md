@@ -91,6 +91,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - `npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出（C 系 / JS・TS / Python / Rust / Go / Ruby / Perl / Lua / SQL / Pascal / Tcl / VB / Batch / INI / TeX / Shell / Markdown）
     - `version` / `language` でキャッシュし、クリックで該当行へ移動
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 行の長さを横棒で縮小表示し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
+  - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
@@ -180,6 +181,7 @@ Ctrl+Alt+F      現在のブロックを折りたたみ / 展開
 Alt+0           すべて折りたたみ
 Alt+Shift+0     すべて展開
 Ctrl+Alt+↓ / ↑  下 / 上にキャレットを追加（マルチカーソル）
+Ctrl+= / Ctrl+- / Ctrl+0   ズームイン / アウト / リセット（Ctrl+ホイールでも可）
 Ctrl+F2         ブックマークの切替（ガター左の印クリックでも可）
 F2 / Shift+F2   次のブックマーク / 前のブックマーク
 Ctrl+クリック    任意の位置にキャレットを追加

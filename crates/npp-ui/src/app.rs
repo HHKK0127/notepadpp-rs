@@ -171,6 +171,9 @@ enum MenuCommand {
     ClearRecent,
     UiLanguage,
     KeyBindings,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -2459,6 +2462,9 @@ impl NotepadApp {
                 self.keys_selected = None;
                 cx.notify();
             }
+            MenuCommand::ZoomIn => window.dispatch_action(Box::new(editor_view::ZoomIn), cx),
+            MenuCommand::ZoomOut => window.dispatch_action(Box::new(editor_view::ZoomOut), cx),
+            MenuCommand::ZoomReset => window.dispatch_action(Box::new(editor_view::ZoomReset), cx),
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -2692,6 +2698,21 @@ impl NotepadApp {
                     MenuCommand::ToggleDocumentMap,
                     self.loc.get("menu.document_map").to_string(),
                     "Ctrl+Shift+M",
+                ),
+                (
+                    MenuCommand::ZoomIn,
+                    self.loc.get("menu.zoom_in").to_string(),
+                    "Ctrl+=",
+                ),
+                (
+                    MenuCommand::ZoomOut,
+                    self.loc.get("menu.zoom_out").to_string(),
+                    "Ctrl+-",
+                ),
+                (
+                    MenuCommand::ZoomReset,
+                    self.loc.get("menu.zoom_reset").to_string(),
+                    "Ctrl+0",
                 ),
             ],
             4 => {
@@ -4840,6 +4861,9 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new("ctrl-f2", editor_view::ToggleBookmark, Some("Editor")),
         KeyBinding::new("f2", editor_view::NextBookmark, Some("Editor")),
         KeyBinding::new("shift-f2", editor_view::PrevBookmark, Some("Editor")),
+        KeyBinding::new("ctrl-=", editor_view::ZoomIn, Some("Editor")),
+        KeyBinding::new("ctrl--", editor_view::ZoomOut, Some("Editor")),
+        KeyBinding::new("ctrl-0", editor_view::ZoomReset, Some("Editor")),
         KeyBinding::new("left", editor_view::Left, Some("Editor")),
         KeyBinding::new("right", editor_view::Right, Some("Editor")),
         KeyBinding::new("up", editor_view::Up, Some("Editor")),

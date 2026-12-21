@@ -72,6 +72,9 @@ actions!(
         NextBookmark,
         PrevBookmark,
         ClearBookmarks,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
     ]
 );
 
@@ -147,6 +150,8 @@ pub struct EditorView {
     font_family: String,
     /// Editor font size in px.
     font_size: f32,
+    /// Zoom multiplier applied to the font size (1.0 = 100%).
+    zoom: f32,
     /// Language the font was resolved for.
     font_language: Option<npp_core::Language>,
     /// UDL revision the font was resolved for.
@@ -248,6 +253,7 @@ impl EditorView {
             fold_rev: 0,
             font_family: "monospace".to_string(),
             font_size: DEFAULT_FONT_SIZE,
+            zoom: 1.0,
             font_language: None,
             font_udl_rev: u64::MAX,
             udl: None,
@@ -524,7 +530,34 @@ impl EditorView {
 
     /// Line height for the current font size.
     fn line_height(&self) -> Pixels {
-        px(self.font_size * LINE_RATIO)
+        px(self.font_size * self.zoom * LINE_RATIO)
+    }
+
+    /// Current zoom multiplier (1.0 = 100%).
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Set the zoom multiplier (clamped to 0.4–4.0) and repaint.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.zoom = zoom.clamp(0.4, 4.0);
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    /// Zoom in one step.
+    pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(self.zoom * 1.1, cx);
+    }
+
+    /// Zoom out one step.
+    pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(self.zoom / 1.1, cx);
+    }
+
+    /// Reset the zoom to 100%.
+    pub fn zoom_reset(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(1.0, cx);
     }
 
     /// Resolve the editor font from `stylers.model.xml` when the language
@@ -1184,6 +1217,18 @@ impl EditorView {
         cx.notify();
     }
 
+    fn on_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_in(cx);
+    }
+
+    fn on_zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_out(cx);
+    }
+
+    fn on_zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_reset(cx);
+    }
+
     /// Move the caret to the start of `line` and reveal it.
     fn goto_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((start, _)) = self.state.line_char_range(line) {
@@ -1352,6 +1397,18 @@ impl EditorView {
     // ---- scrolling -------------------------------------------------------
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.modifiers.control {
+            let step = match event.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => p.y.as_f32(),
+            };
+            if step > 0.0 {
+                self.zoom_in(cx);
+            } else if step < 0.0 {
+                self.zoom_out(cx);
+            }
+            return;
+        }
         let (mut dx, mut dy) = match event.delta {
             ScrollDelta::Lines(p) => {
                 let lh = self.line_height().as_f32();
@@ -1811,6 +1868,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_next_bookmark))
             .on_action(cx.listener(Self::on_prev_bookmark))
             .on_action(cx.listener(Self::on_clear_bookmarks))
+            .on_action(cx.listener(Self::on_zoom_in))
+            .on_action(cx.listener(Self::on_zoom_out))
+            .on_action(cx.listener(Self::on_zoom_reset))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
