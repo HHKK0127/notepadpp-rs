@@ -81,6 +81,8 @@ pub struct EditorState {
     change_line: usize,
     /// Whether the current selection is rectangular (column mode).
     rectangular: bool,
+    /// Secondary caret positions (character indices), sorted ascending.
+    extra_carets: Vec<usize>,
 }
 
 impl EditorState {
@@ -104,6 +106,7 @@ impl EditorState {
             version: 0,
             change_line: 0,
             rectangular: false,
+            extra_carets: Vec::new(),
         }
     }
 
@@ -378,6 +381,7 @@ impl EditorState {
         self.head = head.min(len);
         self.preferred_col = None;
         self.rectangular = false;
+        self.extra_carets.clear();
     }
 
     /// Set a rectangular (column-mode) selection from `anchor` to `head`.
@@ -387,6 +391,7 @@ impl EditorState {
         self.head = head.min(len);
         self.preferred_col = None;
         self.rectangular = true;
+        self.extra_carets.clear();
     }
 
     /// Whether the selection is rectangular (column mode).
@@ -445,12 +450,14 @@ impl EditorState {
             self.anchor = idx;
         }
         self.preferred_col = None;
+        self.extra_carets.clear();
     }
 
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.head = self.char_len();
         self.preferred_col = None;
+        self.extra_carets.clear();
     }
 
     /// Insert `text` at the cursor, replacing the selection.
@@ -987,6 +994,136 @@ impl EditorState {
         }
     }
 
+    /// Secondary caret positions (character indices).
+    pub fn extra_carets(&self) -> &[usize] {
+        &self.extra_carets
+    }
+
+    /// Whether any secondary caret exists.
+    pub fn has_extra_carets(&self) -> bool {
+        !self.extra_carets.is_empty()
+    }
+
+    /// All caret positions (primary head plus secondary), sorted and deduped.
+    fn all_carets(&self) -> Vec<usize> {
+        let mut v = self.extra_carets.clone();
+        v.push(self.head);
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Add a caret on the line below (`below = true`) or above the outermost
+    /// caret, keeping the column. Returns whether one was added.
+    pub fn add_caret(&mut self, below: bool) -> bool {
+        let all = self.all_carets();
+        let base = if below { *all.last().unwrap() } else { all[0] };
+        let (line, col) = self.line_col_for_char(base);
+        let target = if below {
+            line + 1
+        } else {
+            match line.checked_sub(1) {
+                Some(l) => l,
+                None => return false,
+            }
+        };
+        let Some((ls, le)) = self.line_char_range(target) else {
+            return false;
+        };
+        let idx = ls + col.min(le - ls);
+        self.add_caret_at(idx)
+    }
+
+    /// Add a secondary caret at `idx`. Returns whether it was added.
+    pub fn add_caret_at(&mut self, idx: usize) -> bool {
+        let idx = idx.min(self.char_len());
+        if idx == self.head || self.extra_carets.contains(&idx) {
+            return false;
+        }
+        self.extra_carets.push(idx);
+        self.extra_carets.sort_unstable();
+        true
+    }
+
+    /// Remove all secondary carets.
+    pub fn clear_extra_carets(&mut self) {
+        self.extra_carets.clear();
+    }
+
+    /// Insert `text` at every caret (multi-cursor typing).
+    pub fn insert_str_multi(&mut self, text: &str) {
+        if self.extra_carets.is_empty() {
+            self.insert_str(text);
+            return;
+        }
+        let normalized = normalize_input(text);
+        if normalized.is_empty() {
+            return;
+        }
+        let added = normalized.chars().count();
+        let carets = self.all_carets();
+        let mut shift = 0usize;
+        let mut positions = Vec::with_capacity(carets.len());
+        for &pos in carets.iter() {
+            let cur = pos + shift;
+            self.replace_range_internal(cur, cur, &normalized);
+            shift += added;
+            positions.push(cur + added);
+        }
+        self.finish_multi(positions);
+    }
+
+    /// Backspace at every caret (multi-cursor).
+    pub fn backspace_multi(&mut self) {
+        if self.extra_carets.is_empty() {
+            self.backspace();
+            return;
+        }
+        let carets = self.all_carets();
+        let mut shift = 0usize;
+        let mut positions = Vec::with_capacity(carets.len());
+        for &pos in carets.iter() {
+            let cur = pos.saturating_sub(shift);
+            if cur > 0 {
+                self.replace_range_internal(cur - 1, cur, "");
+                shift += 1;
+                positions.push(cur - 1);
+            } else {
+                positions.push(0);
+            }
+        }
+        self.finish_multi(positions);
+    }
+
+    /// Delete forward at every caret (multi-cursor).
+    pub fn delete_forward_multi(&mut self) {
+        if self.extra_carets.is_empty() {
+            self.delete_forward();
+            return;
+        }
+        let carets = self.all_carets();
+        let mut shift = 0usize;
+        let mut positions = Vec::with_capacity(carets.len());
+        for &pos in carets.iter() {
+            let cur = pos.saturating_sub(shift);
+            if cur < self.char_len() {
+                self.replace_range_internal(cur, cur + 1, "");
+                shift += 1;
+            }
+            positions.push(cur);
+        }
+        self.finish_multi(positions);
+    }
+
+    /// Store the sorted caret `positions`, keeping the last as the primary.
+    fn finish_multi(&mut self, mut positions: Vec<usize>) {
+        positions.sort_unstable();
+        self.head = *positions.last().unwrap();
+        self.anchor = self.head;
+        self.preferred_col = None;
+        self.extra_carets = positions[..positions.len() - 1].to_vec();
+    }
+
     /// Move the selected text to `target` (a character index). Returns `false`
     /// when there is no selection. The moved text stays selected.
     pub fn move_selection_to(&mut self, target: usize) -> bool {
@@ -1232,6 +1369,7 @@ impl EditorState {
     /// Move the cursor. `page_lines` is how many lines PageUp/PageDown jump.
     pub fn move_cursor(&mut self, motion: Motion, extend: bool, page_lines: usize) {
         let len = self.char_len();
+        self.extra_carets.clear();
         let (sel_start, sel_end) = self.selection();
 
         // Collapse selection for horizontal movement when not extending.
@@ -1710,6 +1848,33 @@ mod tests {
         assert!(ed.skip_closer(')'));
         assert_eq!(ed.head(), 2);
         assert!(!ed.insert_auto_close('x'));
+    }
+
+    #[test]
+    fn multi_caret_insert_and_backspace() {
+        let mut ed = editor_with("aa\nbb\ncc");
+        ed.set_cursor(2, false);
+        assert!(ed.add_caret_at(5));
+        ed.insert_str_multi("X");
+        assert_eq!(ed.text(), "aaX\nbbX\ncc");
+        assert_eq!(ed.head(), 7);
+        assert_eq!(ed.extra_carets(), &[3]);
+        ed.backspace_multi();
+        assert_eq!(ed.text(), "aa\nbb\ncc");
+        assert!(!ed.has_extra_carets() || ed.extra_carets().len() == 1);
+    }
+
+    #[test]
+    fn add_caret_below_follows_column() {
+        let mut ed = editor_with("abcd\nef\nghij");
+        ed.set_cursor(2, false);
+        assert!(ed.add_caret(true));
+        assert_eq!(ed.extra_carets(), &[7]);
+        assert!(ed.add_caret(true));
+        assert_eq!(ed.extra_carets(), &[7, 10]);
+        // Moving the cursor clears the extra carets.
+        ed.move_cursor(Motion::Left, false, 10);
+        assert!(!ed.has_extra_carets());
     }
 
     #[test]

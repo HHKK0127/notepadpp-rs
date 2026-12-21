@@ -3843,6 +3843,8 @@ fn register_key_bindings(cx: &mut App) {
         KeyBinding::new("ctrl-alt-f", editor_view::ToggleFold, Some("Editor")),
         KeyBinding::new("alt-0", editor_view::FoldAll, Some("Editor")),
         KeyBinding::new("alt-shift-0", editor_view::UnfoldAll, Some("Editor")),
+        KeyBinding::new("ctrl-alt-down", editor_view::AddCaretBelow, Some("Editor")),
+        KeyBinding::new("ctrl-alt-up", editor_view::AddCaretAbove, Some("Editor")),
         KeyBinding::new("left", editor_view::Left, Some("Editor")),
         KeyBinding::new("right", editor_view::Right, Some("Editor")),
         KeyBinding::new("up", editor_view::Up, Some("Editor")),

@@ -66,6 +66,8 @@ actions!(
         ToggleFold,
         FoldAll,
         UnfoldAll,
+        AddCaretBelow,
+        AddCaretAbove,
     ]
 );
 
@@ -810,7 +812,7 @@ impl EditorView {
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
         self.record(MacroStep::Backspace);
-        self.state.backspace();
+        self.state.backspace_multi();
         self.marked_range = None;
         self.after_content_change(window, cx);
         self.refresh_completion(cx);
@@ -818,7 +820,7 @@ impl EditorView {
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
         self.record(MacroStep::Delete);
-        self.state.delete_forward();
+        self.state.delete_forward_multi();
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
@@ -827,6 +829,7 @@ impl EditorView {
         if self.accept_completion(window, cx) {
             return;
         }
+        self.state.clear_extra_carets();
         self.record(MacroStep::Enter);
         self.state.insert_newline_auto_indent();
         self.marked_range = None;
@@ -837,6 +840,7 @@ impl EditorView {
         if self.accept_completion(window, cx) {
             return;
         }
+        self.state.clear_extra_carets();
         self.record(MacroStep::Tab);
         self.state.insert_tab();
         self.marked_range = None;
@@ -936,6 +940,28 @@ impl EditorView {
         self.fold_rev += 1;
         self.wrap_cache = None;
         cx.notify();
+    }
+
+    fn on_add_caret_below(
+        &mut self,
+        _: &AddCaretBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.add_caret(true) {
+            self.after_edit(window, cx);
+        }
+    }
+
+    fn on_add_caret_above(
+        &mut self,
+        _: &AddCaretAbove,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.add_caret(false) {
+            self.after_edit(window, cx);
+        }
     }
 
     fn move_to(
@@ -1089,7 +1115,7 @@ impl EditorView {
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.state.insert_str(&text);
+            self.state.insert_str_multi(&text);
             self.marked_range = None;
             self.after_content_change(window, cx);
         }
@@ -1140,6 +1166,13 @@ impl EditorView {
         let Some(idx) = self.char_index_for_point(event.position, window) else {
             return;
         };
+        if event.modifiers.control && !event.modifiers.alt {
+            // Ctrl+click adds a secondary caret.
+            if self.state.add_caret_at(idx) {
+                self.after_edit(window, cx);
+            }
+            return;
+        }
         let (sel_start, sel_end) = self.state.selection();
         let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
         if event.modifiers.alt {
@@ -1393,7 +1426,10 @@ impl EntityInputHandler for EditorView {
                 ),
                 None => self.state.selection(),
             };
-            if start == end && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch)) {
+            if start == end
+                && !self.state.has_extra_carets()
+                && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch))
+            {
                 self.marked_range = None;
                 self.after_content_change(window, cx);
                 return;
@@ -1404,7 +1440,7 @@ impl EntityInputHandler for EditorView {
             let end = self.state.utf16_to_char(range.end);
             self.state.replace_chars(start, end, new_text);
         } else {
-            self.state.insert_str(new_text);
+            self.state.insert_str_multi(new_text);
         }
         self.marked_range = None;
         self.after_content_change(window, cx);
@@ -1533,6 +1569,8 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_toggle_fold))
             .on_action(cx.listener(Self::on_fold_all))
             .on_action(cx.listener(Self::on_unfold_all))
+            .on_action(cx.listener(Self::on_add_caret_below))
+            .on_action(cx.listener(Self::on_add_caret_above))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -1692,6 +1730,8 @@ struct PrepaintState {
     numbers: Vec<Option<ShapedLine>>,
     /// Fold markers as `(row_index, shaped "▾"/"▸")`.
     fold_markers: Vec<(usize, ShapedLine)>,
+    /// Secondary caret quads.
+    extra_carets: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -1811,6 +1851,13 @@ impl Element for EditorElement {
         let mut search_highlights = Vec::new();
         let mut cursor = None;
         let mut active_line = None;
+        let mut extra_carets = Vec::new();
+        let extra_caret_pos: Vec<(usize, usize)> = view
+            .state
+            .extra_carets()
+            .iter()
+            .map(|&i| state.line_col_for_char(i))
+            .collect();
 
         for (k, &(line, row_start, row_end)) in rows.iter().enumerate() {
             let row_index = first_row + k;
@@ -2003,6 +2050,18 @@ impl Element for EditorElement {
                 ));
             }
 
+            for &(cl, cc) in &extra_caret_pos {
+                if cl == line && cc >= start && cc <= end {
+                    let rel = cc.saturating_sub(start).min(row_len);
+                    let byte = byte_index_of_char(&row_text, rel);
+                    let x = text_origin_x + shaped.x_for_index(byte);
+                    extra_carets.push(fill(
+                        Bounds::new(point(x, row_top), size(px(2.0), line_height)),
+                        rgb(theme::CURSOR),
+                    ));
+                }
+            }
+
             // Bracket-match highlight.
             if let Some((b1, b2)) = brackets {
                 for pos in [b1, b2] {
@@ -2056,6 +2115,7 @@ impl Element for EditorElement {
             search_highlights,
             cursor,
             active_line,
+            extra_carets,
             char_width,
             focus_handle: view.focus_handle.clone(),
             scroll_y,
@@ -2148,6 +2208,9 @@ impl Element for EditorElement {
         if prepaint.focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
+            }
+            for quad in prepaint.extra_carets.drain(..) {
+                window.paint_quad(quad);
             }
         }
         for quad in prepaint.scrollbars.drain(..) {
