@@ -2,14 +2,13 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: f5740f744ecce3aec3fd6229c3bec6a8dd40ef81 -->
+<!-- hash: cf9e4f793991d11ea46a7a54dc5433f270f0c61b -->
 
 ## todo
 
 - [ ] `   #11` M10: レクサー・スタイルの本格移植（Lexilla・UDL・フォント適用）
 - [ ] `#11.01` Lexilla レクサーの Rust 移植（優先度順）または tree-sitter 併用
 - [ ] `#11.03` User Defined Language（UDL）の読み込みと適用
-- [ ] `#11.04` 関数リストの全ルール（functionList.xml 相当）
 - [ ] `   #12` M11: 設定・文字コードの完成（preferenceDlg 全設定・コードページ・言語切替）
 - [ ] `#12.01` preferenceDlg 相当の全設定（印刷・バックアップ・自動補完・テーマ・マージン等）
 - [ ] `#12.02` OEM/DOS コードページの追加（437 / 850 / 852 等）
@@ -141,4 +140,6 @@
   > 名前付きマクロを実装（npp-ui::macros に NamedMacro と macros.json 永続化、MacroStep/Motion に serde。Macro メニューに保存・一覧・管理、名前入力ダイアログと管理ダイアログで再生・削除。serde round-trip テスト） commit: 37ab98a
 - [x] `#11.02` stylers.model.xml の fontName / fontSize を適用
   > スタイルのフォントを適用（EditorView に font_family/font_size と行高の動的計算。言語ごとに stylers.model.xml の lexer DEFAULT → GlobalStyles default → 設定のグローバルフォントの順で解決。設定ダイアログのフォント変更を全タブへ反映。LINE_HEIGHT 依存を line_height() に置換） commit: 878e5ba
+- [x] `#11.04` 関数リストの全ルール（functionList.xml 相当）
+  > 関数リストのルールを拡充（npp-core::outline に Lua/Ruby/Perl/SQL/Pascal/TeX/Tcl/VB/Batch/INI/Rust/Go/JS の言語別ルールを追加。impl/Go メソッド/JS アロー関数にも対応。テスト1件追加） commit: 781adcf
 
