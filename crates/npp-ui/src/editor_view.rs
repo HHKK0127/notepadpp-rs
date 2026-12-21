@@ -126,6 +126,8 @@ pub struct EditorView {
     smart_matches: Vec<(usize, usize)>,
     /// Cache for `smart_matches`, keyed by `(version, word)`.
     smart_cache: Option<(u64, String, Vec<(usize, usize)>)>,
+    /// Open context menu: view-relative position and items.
+    context_menu: Option<(Point<Pixels>, Vec<ContextAction>)>,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
     /// Whether the caret's line is highlighted.
@@ -199,6 +201,41 @@ struct WordCache {
     words: Vec<String>,
 }
 
+/// An item in the editor's right-click context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    DuplicateLine,
+    DeleteLine,
+    MoveLineUp,
+    MoveLineDown,
+    ToggleBookmark,
+}
+
+impl ContextAction {
+    /// Localization key for the menu label.
+    fn label_key(self) -> &'static str {
+        match self {
+            ContextAction::Undo => "menu.undo",
+            ContextAction::Redo => "menu.redo",
+            ContextAction::Cut => "menu.cut",
+            ContextAction::Copy => "menu.copy",
+            ContextAction::Paste => "menu.paste",
+            ContextAction::SelectAll => "menu.select_all",
+            ContextAction::DuplicateLine => "menu.duplicate_line",
+            ContextAction::DeleteLine => "menu.delete_line",
+            ContextAction::MoveLineUp => "menu.move_line_up",
+            ContextAction::MoveLineDown => "menu.move_line_down",
+            ContextAction::ToggleBookmark => "menu.toggle_bookmark",
+        }
+    }
+}
+
 /// An open autocomplete popup.
 struct Completion {
     /// Character index where the typed word starts (replaced on accept).
@@ -246,6 +283,7 @@ impl EditorView {
             smart_word: None,
             smart_matches: Vec::new(),
             smart_cache: None,
+            context_menu: None,
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
@@ -1170,13 +1208,115 @@ impl EditorView {
         }
     }
 
+    fn on_right_click(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = self.char_index_for_point(event.position, window) {
+            let (s, e) = self.state.selection();
+            if !(s != e && idx >= s && idx <= e) {
+                self.state.set_cursor(idx, false);
+            }
+        }
+        let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
+        let pos = event.position - origin;
+        self.context_menu = Some((
+            pos,
+            vec![
+                ContextAction::Undo,
+                ContextAction::Redo,
+                ContextAction::Cut,
+                ContextAction::Copy,
+                ContextAction::Paste,
+                ContextAction::SelectAll,
+                ContextAction::DuplicateLine,
+                ContextAction::DeleteLine,
+                ContextAction::MoveLineUp,
+                ContextAction::MoveLineDown,
+                ContextAction::ToggleBookmark,
+            ],
+        ));
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn run_context_action(
+        &mut self,
+        action: ContextAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        match action {
+            ContextAction::Undo => self.on_undo(&Undo, window, cx),
+            ContextAction::Redo => self.on_redo(&Redo, window, cx),
+            ContextAction::Cut => self.on_cut(&Cut, window, cx),
+            ContextAction::Copy => self.on_copy(&Copy, window, cx),
+            ContextAction::Paste => self.on_paste(&Paste, window, cx),
+            ContextAction::SelectAll => self.on_select_all(&SelectAll, window, cx),
+            ContextAction::DuplicateLine => self.on_duplicate_line(&DuplicateLine, window, cx),
+            ContextAction::DeleteLine => self.on_delete_line(&DeleteLine, window, cx),
+            ContextAction::MoveLineUp => self.on_move_line_up(&MoveLineUp, window, cx),
+            ContextAction::MoveLineDown => self.on_move_line_down(&MoveLineDown, window, cx),
+            ContextAction::ToggleBookmark => self.on_toggle_bookmark(&ToggleBookmark, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (pos, items) = self.context_menu.clone()?;
+        let loc = npp_core::Localization::english();
+        let rows: Vec<gpui::AnyElement> = items
+            .into_iter()
+            .map(|action| {
+                div()
+                    .id(gpui::SharedString::from(format!(
+                        "ctx-{}",
+                        action.label_key()
+                    )))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.run_context_action(action, window, cx);
+                    }))
+                    .child(loc.get(action.label_key()).to_string())
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            div()
+                .absolute()
+                .left(pos.x)
+                .top(pos.y)
+                .w(px(200.0))
+                .py(px(4.0))
+                .bg(rgb(theme::PANEL_BG))
+                .border_1()
+                .border_color(rgb(theme::CHROME_BORDER))
+                .rounded(px(4.0))
+                .flex()
+                .flex_col()
+                .text_sm()
+                .text_color(rgb(theme::TEXT))
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn on_dismiss_completion(
         &mut self,
         _: &DismissCompletion,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.completion.is_some() {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        } else if self.completion.is_some() {
             self.dismiss_completion(cx);
         } else {
             // Preserve the global "Escape closes the panel" behavior.
@@ -1492,6 +1632,10 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        if self.context_menu.take().is_some() {
+            cx.notify();
+            return;
+        }
         // Clicking the fold marker in the gutter toggles the fold.
         if let Some(bounds) = self.last_bounds
             && self.show_line_numbers
@@ -1960,10 +2104,12 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_paste))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(EditorElement { view: cx.entity() })
             .children(completion_popup)
+            .children(self.render_context_menu(cx))
     }
 }
 
