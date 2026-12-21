@@ -2,12 +2,11 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 45790584814da376e14df6bf204a34005c72b357 -->
+<!-- hash: 6a009c0bebc3664ce1871e321a358947ec3e0e1b -->
 
 ## todo
 
 - [ ] `   #09` M8: 編集の高度化（矩形選択・複数キャレット・自動補完・括弧対応・折りたたみ）
-- [ ] ` #9.02` 複数キャレット / マルチカーソル編集
 - [ ] `   #10` M9: 検索・ブックマーク・マクロの完成
 - [ ] `#10.01` インクリメンタル検索（入力中に検索・ハイライト）
 - [ ] `#10.02` ブックマーク（行マーク・前後移動・マーク一覧）
@@ -127,6 +126,8 @@
   > ローカライズを網羅（メニュー項目・各種ダイアログ・検索パネル・設定項目・ステータスバーを loc 参照に。localization に約 80 キー追加、docs/lang.example.json を ja で拡充、キー網羅テスト追加）。ja lang.json で起動確認 commit: 99d3ef4
 - [x] ` #9.01` 矩形選択（カラムモード）と矩形編集
   > 矩形選択を実装（npp-editor に rectangular フラグと rect_bounds / 矩形の selected_text・削除・置換。UI は Alt+ドラッグで作成し列範囲をハイライト。テスト2件） commit: 4a4b3c1
+- [x] ` #9.02` 複数キャレット / マルチカーソル編集
+  > 複数キャレットを実装（npp-editor に extra_carets と add_caret/add_caret_at/insert_str_multi/backspace_multi/delete_forward_multi。Ctrl+Alt+↑↓ と Ctrl+クリックで追加、入力・Backspace・Delete・貼り付けが全キャレットに適用、カーソル移動で解除。複数キャレットを描画。テスト2件） commit: fe611fd
 - [x] ` #9.03` 自動補完（キーワード）と呼び出しヒント
   > 自動補完を実装（Lexer::words で語彙取得、2文字以上の接頭辞で候補ポップアップ。Tab/Enter で確定、上下で選択、Esc で閉じ、クリック確定。言語キーワードと文書内単語を version でキャッシュ。npp-core に words のテスト追加） commit: d4e77a0
 - [x] ` #9.04` 括弧の対応表示・自動閉じ・対応括弧へ移動
