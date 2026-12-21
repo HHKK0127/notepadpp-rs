@@ -111,7 +111,6 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - X11 の実機検証
     - 動的プラグイン読み込み
     - ドキュメントマップ（`functionList` の一部）
-    - word wrap 本体（設定項目のみで未適用）
     - ローカライズの全文字列網羅
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
