@@ -78,7 +78,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 未対応（持ち越し）
     - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
     - User Defined Language（`UserDefineDialog.cpp`）
-    - `stylers.model.xml` の `fontName` / `fontSize` は未適用（エディタは monospace 固定。グローバルフォント適用は将来）
+    - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
 
 - エディタ UI 拡張（M5、一部持ち越し）
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）

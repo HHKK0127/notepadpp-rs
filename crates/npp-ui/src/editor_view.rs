@@ -78,6 +78,10 @@ actions!(
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
+/// Default editor font size (used when `stylers.model.xml` has none).
+const DEFAULT_FONT_SIZE: f32 = 14.0;
+/// Line height as a multiple of the font size.
+const LINE_RATIO: f32 = LINE_HEIGHT / DEFAULT_FONT_SIZE;
 /// Maximum number of rows shown in the autocomplete popup.
 const MAX_COMPLETION: usize = 12;
 /// Width of the bookmark strip at the left of the gutter.
@@ -135,6 +139,12 @@ pub struct EditorView {
     fold_cache: Option<(u64, Vec<(usize, usize)>)>,
     /// Bumped when folds change (invalidates the visual-row cache).
     fold_rev: u64,
+    /// Editor font family (from `stylers.model.xml` or a fallback).
+    font_family: String,
+    /// Editor font size in px.
+    font_size: f32,
+    /// Language the font was resolved for.
+    font_language: Option<npp_core::Language>,
 }
 
 /// Visual rows for the current document version and wrap width.
@@ -221,6 +231,9 @@ impl EditorView {
             collapsed: std::collections::BTreeSet::new(),
             fold_cache: None,
             fold_rev: 0,
+            font_family: "monospace".to_string(),
+            font_size: DEFAULT_FONT_SIZE,
+            font_language: None,
         }
     }
 
@@ -366,7 +379,7 @@ impl EditorView {
         let head = self.state.head();
         let (line, col) = self.state.line_col_for_char(head);
         let x = self.gutter_width() - self.scroll_x + self.last_char_width * col as f32;
-        let y = px(LINE_HEIGHT) * (line as f32 + 1.0) - self.scroll_y;
+        let y = self.line_height() * (line as f32 + 1.0) - self.scroll_y;
         point(x, y)
     }
 
@@ -479,6 +492,51 @@ impl EditorView {
         }
     }
 
+    /// Line height for the current font size.
+    fn line_height(&self) -> Pixels {
+        px(self.font_size * LINE_RATIO)
+    }
+
+    /// Resolve the editor font from `stylers.model.xml` when the language
+    /// changed (`fontName` / `fontSize`).
+    fn refresh_font_if_needed(&mut self) {
+        let language = self.state.language();
+        if self.font_language == Some(language) {
+            return;
+        }
+        self.font_language = Some(language);
+        let table = StyleTable::embedded();
+        let lexer_default = table
+            .lexer(language.lexer())
+            .and_then(|lexer| lexer.default_style());
+        let global = table.global("default");
+        let name = lexer_default
+            .and_then(|s| s.font_name.clone())
+            .or_else(|| global.and_then(|s| s.font_name.clone()));
+        let size = lexer_default
+            .and_then(|s| s.font_size)
+            .or_else(|| global.and_then(|s| s.font_size));
+        if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+            self.font_family = name;
+        }
+        if let Some(size) = size.filter(|s| *s > 0.0) {
+            self.font_size = size;
+        }
+    }
+
+    /// Set the editor font explicitly (from the config / settings dialog).
+    pub fn set_font(&mut self, family: &str, size: f32, cx: &mut Context<Self>) {
+        self.font_family = if family.trim().is_empty() {
+            "monospace".to_string()
+        } else {
+            family.to_string()
+        };
+        self.font_size = if size > 0.0 { size } else { DEFAULT_FONT_SIZE };
+        // Keep stylers from overriding the explicit choice for this language.
+        self.font_language = Some(self.state.language());
+        cx.notify();
+    }
+
     /// Show or hide the line-number gutter.
     pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_line_numbers = show;
@@ -502,14 +560,14 @@ impl EditorView {
             .as_ref()
             .and_then(|c| c.line_start.get(line).copied())
             .unwrap_or(line);
-        self.scroll_y = px(LINE_HEIGHT) * row as f32;
+        self.scroll_y = self.line_height() * row as f32;
         self.clamp_scroll();
         cx.notify();
     }
 
     /// First visible visual row.
     pub fn scroll_row(&self) -> usize {
-        (self.scroll_y / px(LINE_HEIGHT)).floor().max(0.0) as usize
+        (self.scroll_y / self.line_height()).floor().max(0.0) as usize
     }
 
     /// Number of visual rows that fit in the viewport.
@@ -517,7 +575,7 @@ impl EditorView {
         if self.viewport_height <= px(0.0) {
             return 1;
         }
-        (self.viewport_height / px(LINE_HEIGHT)).ceil() as usize
+        (self.viewport_height / self.line_height()).ceil() as usize
     }
 
     /// Total visual rows in the document.
@@ -812,7 +870,7 @@ impl EditorView {
     }
 
     fn clamp_scroll(&mut self) {
-        let line_height = px(LINE_HEIGHT);
+        let line_height = self.line_height();
         let cpr = self.chars_per_row();
         self.ensure_wrap(cpr);
         let total = line_height * self.total_rows().max(1) as f32;
@@ -827,7 +885,7 @@ impl EditorView {
 
     /// Keep the caret line/column inside the visible viewport.
     fn ensure_cursor_visible(&mut self) {
-        let line_height = px(LINE_HEIGHT);
+        let line_height = self.line_height();
         let cpr = self.chars_per_row();
         self.ensure_wrap(cpr);
         let row = self.cursor_row(cpr);
@@ -1216,7 +1274,10 @@ impl EditorView {
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let (mut dx, mut dy) = match event.delta {
-            ScrollDelta::Lines(p) => (p.x * LINE_HEIGHT, p.y * LINE_HEIGHT),
+            ScrollDelta::Lines(p) => {
+                let lh = self.line_height().as_f32();
+                (p.x * lh, p.y * lh)
+            }
             ScrollDelta::Pixels(p) => (p.x.as_f32(), p.y.as_f32()),
         };
         if event.modifiers.shift && dx == 0.0 {
@@ -1245,7 +1306,7 @@ impl EditorView {
             let rel_x = event.position.x - bounds.left();
             if rel_x >= px(0.0) && rel_x < px(BOOKMARK_WIDTH + FOLD_MARKER_WIDTH) {
                 let rel_y = event.position.y - bounds.top() + self.scroll_y;
-                let row = (rel_y / px(LINE_HEIGHT)).floor().max(0.0) as usize;
+                let row = (rel_y / self.line_height()).floor().max(0.0) as usize;
                 if let Some(line) = self.line_at_row(row) {
                     if rel_x < px(BOOKMARK_WIDTH) {
                         self.state.toggle_bookmark(line);
@@ -1352,7 +1413,7 @@ impl EditorView {
 
     fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
         let bounds = self.last_bounds?;
-        let line_height = px(LINE_HEIGHT);
+        let line_height = self.line_height();
         let rel_y = position.y - bounds.top() + self.scroll_y;
         let total_rows = self.total_rows().max(1);
         let row = if rel_y <= px(0.0) {
@@ -1593,12 +1654,12 @@ impl EntityInputHandler for EditorView {
         let (line, col) = self.state.line_col_for_char(start);
         let x = last_bounds.left() + self.gutter_width() - self.scroll_x
             + self.last_char_width * col as f32;
-        let y = last_bounds.top() + px(LINE_HEIGHT) * line as f32 - self.scroll_y;
+        let y = last_bounds.top() + self.line_height() * line as f32 - self.scroll_y;
         Some(Bounds::new(
             point(x, y),
             size(
                 self.last_char_width * end.saturating_sub(start) as f32,
-                px(LINE_HEIGHT),
+                self.line_height(),
             ),
         ))
     }
@@ -1842,6 +1903,8 @@ struct PrepaintState {
     cursor: Option<PaintQuad>,
     active_line: Option<PaintQuad>,
     char_width: Pixels,
+    /// Line height used for this frame.
+    line_height: Pixels,
     focus_handle: FocusHandle,
     scroll_y: Pixels,
     scroll_x: Pixels,
@@ -1886,8 +1949,6 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let editor_font = font("monospace");
-        let line_height = px(LINE_HEIGHT);
         let text_color: Hsla = rgb(theme::EDITOR_FG).into();
         let viewport_height = bounds.size.height;
         let viewport_width = bounds.size.width;
@@ -1898,6 +1959,8 @@ impl Element for EditorElement {
             (view.scroll_y, view.scroll_x, view.chars_per_row())
         };
         let (total_rows, first_row, scroll_y, rows) = self.view.update(cx, |view, _cx| {
+            view.refresh_font_if_needed();
+            let line_height = view.line_height();
             view.ensure_wrap(cpr);
             let total = view.total_rows().max(1);
             let content_h = line_height * total as f32;
@@ -1915,6 +1978,9 @@ impl Element for EditorElement {
                 .unwrap_or_default();
             (total, first, sy, slice)
         });
+        let view = self.view.read(cx);
+        let line_height = view.line_height();
+        let editor_font = font(&view.font_family);
         let content_height = line_height * total_rows as f32;
         let word_wrap = cpr != usize::MAX;
         let scroll_x = if word_wrap {
@@ -2056,7 +2122,7 @@ impl Element for EditorElement {
                     Bounds::new(
                         point(
                             bounds.left() + px(3.0),
-                            row_top + px((LINE_HEIGHT - 8.0) / 2.0),
+                            row_top + (line_height - px(8.0)) / 2.0,
                         ),
                         size(px(8.0), px(8.0)),
                     ),
@@ -2268,6 +2334,7 @@ impl Element for EditorElement {
             bookmarks,
             marks,
             char_width,
+            line_height,
             focus_handle: view.focus_handle.clone(),
             scroll_y,
             scroll_x,
@@ -2308,7 +2375,7 @@ impl Element for EditorElement {
             window.paint_quad(quad);
         }
 
-        let line_height = px(LINE_HEIGHT);
+        let line_height = prepaint.line_height;
         let text_left = bounds.left() + prepaint.gutter - prepaint.scroll_x;
         let scroll_y = prepaint.scroll_y;
         for (i, line) in prepaint.lines.iter().enumerate() {
