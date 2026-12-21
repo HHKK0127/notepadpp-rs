@@ -230,14 +230,14 @@ pub struct Lexer {
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
     rust_raw_string: bool,
-    /// Whether Go backtick raw strings (`` `…` ``) are recognised (`go`).
-    go_raw: bool,
+    /// Whether backtick raw strings (`` `…` ``) are recognised (Go / D).
+    backtick_raw: bool,
     /// Whether Swift raw strings (`#"…"#`, `#"""…"""#`) are recognised.
     swift_raw: bool,
     /// Whether Ruby `%`-literals (`%w[…]`, `%q(…)`, `%r{…}`) are recognised.
     ruby_percent: bool,
-    /// Whether Perl quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
-    /// recognised (`perl`).
+    /// Whether Perl / Raku quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
+    /// recognised (`perl` / `raku`).
     perl_quote: bool,
 }
 
@@ -280,6 +280,8 @@ impl Lexer {
                     || name.starts_with("cython")
                     || name.starts_with("cs")
                     || name.starts_with("swift")
+                    || name.starts_with("gdscript")
+                    || name.starts_with("nim")
             },
             cpp_raw_string: language.name() == "cpp",
             csharp_strings: language.name() == "cs",
@@ -288,10 +290,10 @@ impl Lexer {
             sql_dollar: language.name().starts_with("sql"),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
-            go_raw: language.name() == "go",
+            backtick_raw: matches!(language.name(), "go" | "d"),
             swift_raw: language.name() == "swift",
             ruby_percent: language.name() == "ruby",
-            perl_quote: language.name() == "perl",
+            perl_quote: matches!(language.name(), "perl" | "raku"),
         })
     }
 
@@ -332,7 +334,7 @@ impl Lexer {
             sql_dollar: false,
             rust_lifetime: false,
             rust_raw_string: false,
-            go_raw: false,
+            backtick_raw: false,
             swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
@@ -573,7 +575,7 @@ impl Lexer {
 
             // Strings / chars / template literals.
             let is_template =
-                c == '`' && (self.slash_regex || self.go_raw || self.kind == LexerKind::Hash);
+                c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
@@ -1836,6 +1838,31 @@ mod tests {
     }
 
     #[test]
+    fn gdscript_and_nim_multiline_strings() {
+        for name in ["gdscript", "nim"] {
+            let lexer = lexer(name);
+            let (_, state) = lexer.tokenize_line("var s = \"\"\"line1", LexState::default());
+            assert!(state.in_triple, "{name}: triple string should carry over");
+        }
+    }
+
+    #[test]
+    fn d_backtick_and_raku_quote_literals() {
+        let d = lexer("d");
+        let kinds = tokens_of(&d, "auto s = `raw \\n string`;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "`raw \\n string`".to_string())),
+            "{kinds:?}"
+        );
+        let raku = lexer("raku");
+        let kinds = tokens_of(&raku, "my $x = q{hi};");
+        assert!(
+            kinds.contains(&(TokenKind::String, "q{hi}".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn swift_multiline_and_raw_strings() {
         let lexer = lexer("swift");
         // A `"""` multi-line string carries over.
@@ -2143,7 +2170,7 @@ mod tests {
             sql_dollar: false,
             rust_lifetime: false,
             rust_raw_string: false,
-            go_raw: false,
+            backtick_raw: false,
             swift_raw: false,
             ruby_percent: false,
             perl_quote: false,
