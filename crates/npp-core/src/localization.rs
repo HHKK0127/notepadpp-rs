@@ -105,6 +105,8 @@ impl Localization {
             ("menu.word_wrap", "Word Wrap"),
             ("menu.line_numbers", "Line Numbers"),
             ("menu.full_screen", "Full Screen"),
+            ("menu.open_folder", "Open Folder…"),
+            ("menu.folder_panel", "Folder Panel"),
             ("menu.distraction_free", "Distraction Free Mode"),
             ("menu.porting_plan", "Porting Plan (docs/porting-plan.md)"),
             ("menu.compare", "Compare Documents…"),

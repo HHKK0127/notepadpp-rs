@@ -204,6 +204,10 @@ enum MenuCommand {
     DistractionFree,
     /// Open the Find in Files panel.
     FindInFiles,
+    /// Open a folder in the tree panel.
+    OpenFolder,
+    /// Toggle the folder tree panel.
+    ToggleFolderPanel,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -326,6 +330,10 @@ pub struct NotepadApp {
     fif_dir_input: gpui::Entity<TextInput>,
     fif_results: Vec<npp_core::FileMatch>,
     fif_status: String,
+    // ---- folder tree -----------------------------------------------------
+    folder_root: Option<PathBuf>,
+    folder_expanded: std::collections::BTreeSet<PathBuf>,
+    folder_open: bool,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -408,6 +416,9 @@ impl NotepadApp {
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
+            folder_root: None,
+            folder_expanded: std::collections::BTreeSet::new(),
+            folder_open: false,
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -2748,6 +2759,19 @@ impl NotepadApp {
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
+            MenuCommand::OpenFolder => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.folder_expanded.clear();
+                    self.folder_expanded.insert(dir.clone());
+                    self.folder_root = Some(dir);
+                    self.folder_open = true;
+                }
+                cx.notify();
+            }
+            MenuCommand::ToggleFolderPanel => {
+                self.folder_open = !self.folder_open;
+                cx.notify();
+            }
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
                 self.fif_results.clear();
@@ -3071,6 +3095,17 @@ impl NotepadApp {
                 ),
             ],
             3 => vec![
+                (
+                    MenuCommand::OpenFolder,
+                    self.loc.get("menu.open_folder").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleFolderPanel,
+                    self.loc.get("menu.folder_panel").to_string(),
+                    "",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
                 (
                     MenuCommand::FullScreen,
                     self.loc.get("menu.full_screen").to_string(),
@@ -4275,6 +4310,109 @@ impl NotepadApp {
         cx.notify();
     }
 
+    /// Append the rows of `dir` to `out` (recursive, depth-limited).
+    fn folder_rows(
+        &self,
+        dir: &std::path::Path,
+        depth: usize,
+        out: &mut Vec<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort_by(|a, b| {
+            let key = |p: &PathBuf| {
+                (
+                    !p.is_dir(),
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = path.is_dir();
+            let expanded = self.folder_expanded.contains(&path);
+            let marker = if is_dir {
+                if expanded { "▾ " } else { "▸ " }
+            } else {
+                "   "
+            };
+            let p = path.clone();
+            out.push(
+                div()
+                    .id(gpui::SharedString::from(format!("ft-{}", path.display())))
+                    .flex()
+                    .items_center()
+                    .pl(px(4.0 + depth as f32 * 12.0))
+                    .pr(px(6.0))
+                    .py(px(1.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if p.is_dir() {
+                            if !this.folder_expanded.remove(&p) {
+                                this.folder_expanded.insert(p.clone());
+                            }
+                            cx.notify();
+                        } else {
+                            this.open_path(p.clone(), cx);
+                            this.focus_active(window, cx);
+                        }
+                    }))
+                    .child(format!("{marker}{name}"))
+                    .into_any_element(),
+            );
+            if is_dir && expanded {
+                self.folder_rows(&path, depth + 1, out, cx);
+            }
+        }
+    }
+
+    fn render_folder_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(root) = self.folder_root.clone() {
+            let title = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.display().to_string());
+            rows.push(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(title)
+                    .into_any_element(),
+            );
+            self.folder_rows(&root, 0, &mut rows, cx);
+        }
+        div()
+            .w(px(240.0))
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(theme::PANEL_BG))
+            .border_r_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .flex()
+            .flex_col()
+            .children(rows)
+    }
+
     fn render_fif_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let input_box = |input: gpui::Entity<TextInput>| {
             div()
@@ -5278,6 +5416,8 @@ impl Render for NotepadApp {
             .map(|index| self.render_confirm_dialog(index, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
         let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
+        let folder_panel = (self.folder_open && self.folder_root.is_some() && !self.zen_mode)
+            .then(|| self.render_folder_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
         let status_menu = self
             .status_menu
@@ -5355,6 +5495,7 @@ impl Render for NotepadApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
+                    .children(folder_panel)
                     .child(self.render_editor_area(cx))
                     .children(outline_panel)
                     .children(document_map),
