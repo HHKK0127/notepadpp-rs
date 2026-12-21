@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 203fb93c74bbdae76cbf031bb7e2844654e07fb3 -->
+<!-- hash: 68620c0668a44c010a76e1e2e87b234ef613bd67 -->
 
 ## in_progress
 
@@ -196,6 +196,8 @@
   > Lexilla 第15段: GDScript/Nim の複数行文字列（"""…"""）、D のバッククォート文字列、Raku の引用リテラル（q{}/qq{}/m{} 等）に対応。go_raw を backtick_raw へ改名し Go/D で共用。テスト2件追加（計 151） commit: 581d7ba
 - [x] `#15.16` M14 第16段: Haskell/D のネストしたブロックコメント（{- -} / /+ +/）
   > Lexilla 第16段: Haskell のネストしたブロックコメント（{- … -}）と D の /+ … +/ に対応。LexState に comment_depth を追加して入れ子の深さを複数行で保持、scan_nested_comment で開閉を走査。テスト2件追加（計 153）。 commit: 902a35b
+- [x] `#15.17` M14 第17段: Ruby の =begin/=end と Perl の POD（=pod … =cut）ブロックコメント
+  > Lexilla 第17段: Ruby の =begin/=end と Perl の POD（=pod … =cut）ブロックコメントに対応。LexState に in_doc_comment を追加し、行頭 = で始まる文書ブロックを終端行までコメントとして保持。テスト2件追加（計 155）。 commit: 2be22af
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
   > 計画書 docs/porting-plan.md に M15 として明記（全 13 トップメニューの項目整備・チェック表示・区切り線・Window タブ一覧・About ダイアログ）。
