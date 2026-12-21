@@ -365,8 +365,9 @@ impl Lexer {
                 continue;
             }
 
-            // Strings / chars.
-            if c == '"' || c == '\'' {
+            // Strings / chars / template literals.
+            let is_template = c == '`' && (self.js_regex || self.kind == LexerKind::Hash);
+            if c == '"' || c == '\'' || is_template {
                 if self.kind == LexerKind::Python
                     && starts_with(&chars, i, &c.to_string().repeat(3))
                 {
@@ -1050,6 +1051,31 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn template_literals() {
+        let js = lexer("javascript");
+        let kinds = tokens_of(&js, "const s = `hi ${name}!`;");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s.starts_with('`')),
+            "{kinds:?}"
+        );
+        // Multi-line template literals keep the string state.
+        let (_, state) = js.tokenize_line("let t = `line1", LexState::default());
+        assert_eq!(state.in_string, Some('`'));
+
+        // Shell command substitution uses backticks too.
+        let sh = lexer("bash");
+        let kinds = tokens_of(&sh, "echo `date`");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s == "`date`"),
+            "{kinds:?}"
+        );
     }
 
     #[test]
