@@ -173,6 +173,8 @@ pub struct LexState {
     pub heredoc: HeredocState,
     /// Embedded language active in markup.
     pub embedded: Embedded,
+    /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
+    pub in_long_bracket: u8,
 }
 
 /// Which tokenizer family a language uses.
@@ -211,6 +213,8 @@ pub struct Lexer {
     csharp_strings: bool,
     /// Whether PHP heredocs (`<<<EOT`) are recognised (`php`).
     php_heredoc: bool,
+    /// Whether Lua long strings (`[[…]]`) are recognised (`lua`).
+    lua_long: bool,
 }
 
 impl Lexer {
@@ -248,10 +252,12 @@ impl Lexer {
                     || name.starts_with("scala")
                     || name.starts_with("groovy")
                     || name.starts_with("cython")
+                    || name.starts_with("cs")
             },
             cpp_raw_string: language.name() == "cpp",
             csharp_strings: language.name() == "cs",
             php_heredoc: language.name() == "php",
+            lua_long: language.name().starts_with("lua"),
         })
     }
 
@@ -288,6 +294,7 @@ impl Lexer {
             cpp_raw_string: false,
             csharp_strings: false,
             php_heredoc: false,
+            lua_long: false,
         }
     }
 
@@ -311,6 +318,22 @@ impl Lexer {
         let mut prev_value = false;
 
         while i < n {
+            // Continue a Lua long string (`[[…]]` / `[==[…]==]`).
+            if state.in_long_bracket > 0 {
+                let level = state.in_long_bracket;
+                match find_long_bracket_close(&chars, i, level) {
+                    Some(e) => {
+                        tokens.push(Token::new(i, e, TokenKind::String));
+                        i = e;
+                        state.in_long_bracket = 0;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::String));
+                        i = n;
+                    }
+                }
+                continue;
+            }
             // Continue a heredoc from a previous line: the whole line is a
             // string until the terminator line.
             if state.heredoc.is_active() {
@@ -555,6 +578,26 @@ impl Lexer {
                 tokens.push(Token::new(i, end, TokenKind::Regex));
                 i = end;
                 prev_value = true;
+                continue;
+            }
+
+            // Lua long string / long bracket (`[[…]]`, `[==[…]==]`).
+            if self.lua_long
+                && c == '['
+                && let Some((level, body_start)) = scan_long_bracket_open(&chars, i)
+            {
+                match find_long_bracket_close(&chars, body_start, level) {
+                    Some(e) => {
+                        tokens.push(Token::new(i, e, TokenKind::String));
+                        i = e;
+                        prev_value = true;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::String));
+                        state.in_long_bracket = level;
+                        i = n;
+                    }
+                }
                 continue;
             }
 
@@ -1090,6 +1133,48 @@ fn scan_verbatim(chars: &[char], quote: usize) -> Option<usize> {
     None
 }
 
+/// Parse a Lua long-bracket opener at `i` (`[[`, `[=[`, `[==[`, …). Returns
+/// `(level, body_start)` where level is the number of `=` signs plus one.
+fn scan_long_bracket_open(chars: &[char], i: usize) -> Option<(u8, usize)> {
+    let n = chars.len();
+    let mut j = i + 1;
+    let mut eq = 0u8;
+    while j < n && chars[j] == '=' {
+        eq = eq.saturating_add(1);
+        if eq > 32 {
+            return None;
+        }
+        j += 1;
+    }
+    if j < n && chars[j] == '[' {
+        Some((eq + 1, j + 1))
+    } else {
+        None
+    }
+}
+
+/// Find the close of a Lua long string (`]` + (level-1) `=` + `]`) from `from`.
+fn find_long_bracket_close(chars: &[char], from: usize, level: u8) -> Option<usize> {
+    let n = chars.len();
+    let eq = (level - 1) as usize;
+    let mut j = from;
+    while j < n {
+        if chars[j] == ']' {
+            let mut k = j + 1;
+            let mut seen = 0usize;
+            while k < n && chars[k] == '=' && seen < eq {
+                seen += 1;
+                k += 1;
+            }
+            if seen == eq && k < n && chars[k] == ']' {
+                return Some(k + 1);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -1256,6 +1341,38 @@ mod tests {
         );
         let (_, state) = lexer.tokenize_line("?>", state);
         assert_eq!(state.embedded, Embedded::None);
+    }
+
+    #[test]
+    fn csharp_raw_string() {
+        let lexer = lexer("cs");
+        let (tokens, state) = lexer.tokenize_line("var s = \"\"\"line1", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(state.in_triple);
+    }
+
+    #[test]
+    fn lua_long_strings() {
+        let lexer = lexer("lua");
+        let kinds = tokens_of(&lexer, "local s = [[a ]]");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s == "[[a ]]"),
+            "{kinds:?}"
+        );
+        // `[==[` opens a level-3 long string that carries across lines.
+        let (_, state) = lexer.tokenize_line("local t = [==[open", LexState::default());
+        assert_eq!(state.in_long_bracket, 3);
+        let (tokens, state) = lexer.tokenize_line("body ]==] done", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_long_bracket, 0);
     }
 
     #[test]
@@ -1486,6 +1603,7 @@ mod tests {
             cpp_raw_string: false,
             csharp_strings: false,
             php_heredoc: false,
+            lua_long: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
