@@ -63,6 +63,9 @@ actions!(
         MoveLineDown,
         MatchBracket,
         DismissCompletion,
+        ToggleFold,
+        FoldAll,
+        UnfoldAll,
     ]
 );
 
@@ -71,6 +74,8 @@ pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
 /// Maximum number of rows shown in the autocomplete popup.
 const MAX_COMPLETION: usize = 12;
+/// Width of the fold-marker strip at the left of the gutter.
+const FOLD_MARKER_WIDTH: f32 = 14.0;
 pub const SCROLLBAR_WIDTH: f32 = 12.0;
 pub const PAGE_LINES: usize = 30;
 /// Extra lines shaped above/below the viewport to smooth scrolling.
@@ -114,12 +119,20 @@ pub struct EditorView {
     word_cache: Option<WordCache>,
     /// The open autocomplete popup, if any.
     completion: Option<Completion>,
+    /// Folded region start lines.
+    collapsed: std::collections::BTreeSet<usize>,
+    /// Cached fold regions `(start_line, end_line)` per document version.
+    fold_cache: Option<(u64, Vec<(usize, usize)>)>,
+    /// Bumped when folds change (invalidates the visual-row cache).
+    fold_rev: u64,
 }
 
 /// Visual rows for the current document version and wrap width.
 struct WrapCache {
     version: u64,
     cpr: usize,
+    /// Fold revision (bumped when folds change).
+    fold_rev: u64,
     /// `(line, start_char, end_char)` per visual row.
     rows: Vec<(usize, usize, usize)>,
     /// `line_start[line]` is the first row index of `line` (length = lines + 1).
@@ -194,6 +207,9 @@ impl EditorView {
             lex_cache: LexCache::default(),
             word_cache: None,
             completion: None,
+            collapsed: std::collections::BTreeSet::new(),
+            fold_cache: None,
+            fold_rev: 0,
         }
     }
 
@@ -508,17 +524,24 @@ impl EditorView {
     /// Rebuild the visual-row cache when needed.
     fn ensure_wrap(&mut self, cpr: usize) {
         let version = self.state.version();
+        let fold_rev = self.fold_rev;
         if let Some(cache) = &self.wrap_cache
             && cache.version == version
             && cache.cpr == cpr
+            && cache.fold_rev == fold_rev
         {
             return;
         }
         let line_count = self.state.line_count();
+        self.ensure_folds();
+        let hidden = self.hidden_lines(line_count);
         let mut rows = Vec::new();
         let mut line_start = Vec::with_capacity(line_count + 1);
         for line in 0..line_count {
             line_start.push(rows.len());
+            if hidden[line] {
+                continue;
+            }
             let count = self.rows_for_line(line, cpr);
             for r in 0..count {
                 let start = r * cpr;
@@ -534,9 +557,92 @@ impl EditorView {
         self.wrap_cache = Some(WrapCache {
             version,
             cpr,
+            fold_rev,
             rows,
             line_start,
         });
+    }
+
+    /// Recompute the foldable regions (indentation based) for the current
+    /// document version.
+    fn ensure_folds(&mut self) {
+        let version = self.state.version();
+        if let Some((v, _)) = &self.fold_cache
+            && *v == version
+        {
+            return;
+        }
+        let n = self.state.line_count();
+        let texts: Vec<String> = (0..n)
+            .map(|line| self.state.line(line).unwrap_or_default())
+            .collect();
+        let regions = compute_fold_regions(&texts);
+        self.fold_cache = Some((version, regions));
+    }
+
+    /// Fold regions for the current document.
+    fn fold_regions(&self) -> &[(usize, usize)] {
+        self.fold_cache
+            .as_ref()
+            .map(|(_, r)| r.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Whether `line` starts a foldable region.
+    fn is_fold_start(&self, line: usize) -> bool {
+        self.fold_regions().iter().any(|(s, _)| *s == line)
+    }
+
+    /// End line of the region starting at `line`, if any.
+    fn fold_end(&self, line: usize) -> Option<usize> {
+        self.fold_regions()
+            .iter()
+            .find(|(s, _)| *s == line)
+            .map(|(_, e)| *e)
+    }
+
+    /// Per-line hidden flags from the collapsed regions.
+    fn hidden_lines(&self, n: usize) -> Vec<bool> {
+        let mut hidden = vec![false; n];
+        for &start in &self.collapsed {
+            if let Some(end) = self.fold_end(start) {
+                for h in hidden.iter_mut().take((end + 1).min(n)).skip(start + 1) {
+                    *h = true;
+                }
+            }
+        }
+        hidden
+    }
+
+    /// Toggle the fold that starts at `line`.
+    pub fn toggle_fold(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.ensure_folds();
+        if self.fold_end(line).is_none() {
+            return;
+        }
+        if self.collapsed.contains(&line) {
+            self.collapsed.remove(&line);
+        } else {
+            self.collapsed.insert(line);
+            // Move the caret out of the now-hidden region.
+            let (caret_line, _) = self.state.line_col();
+            if caret_line > line && caret_line <= self.fold_end(line).unwrap_or(line) {
+                if let Some((_, end)) = self.state.line_char_range(line) {
+                    self.state.set_cursor(end, false);
+                }
+            }
+        }
+        self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    /// Document line shown at visual row `row`.
+    fn line_at_row(&self, row: usize) -> Option<usize> {
+        self.wrap_cache
+            .as_ref()
+            .and_then(|c| c.rows.get(row).map(|r| r.0))
     }
 
     /// Visual row index of the cursor.
@@ -799,6 +905,39 @@ impl EditorView {
         }
     }
 
+    fn on_toggle_fold(&mut self, _: &ToggleFold, _window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.state.line_col();
+        // Prefer the innermost region starting at or above the caret line.
+        self.ensure_folds();
+        let target = self
+            .fold_regions()
+            .iter()
+            .filter(|(s, e)| *s <= line && line <= *e)
+            .map(|(s, _)| *s)
+            .max()
+            .or(Some(line));
+        if let Some(target) = target {
+            self.toggle_fold(target, cx);
+        }
+    }
+
+    fn on_fold_all(&mut self, _: &FoldAll, _window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_folds();
+        let starts: Vec<usize> = self.fold_regions().iter().map(|(s, _)| *s).collect();
+        self.collapsed = starts.into_iter().collect();
+        self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.ensure_cursor_visible();
+        cx.notify();
+    }
+
+    fn on_unfold_all(&mut self, _: &UnfoldAll, _window: &mut Window, cx: &mut Context<Self>) {
+        self.collapsed.clear();
+        self.fold_rev += 1;
+        self.wrap_cache = None;
+        cx.notify();
+    }
+
     fn move_to(
         &mut self,
         motion: Motion,
@@ -982,6 +1121,22 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        // Clicking the fold marker in the gutter toggles the fold.
+        if let Some(bounds) = self.last_bounds
+            && self.show_line_numbers
+        {
+            let rel_x = event.position.x - bounds.left();
+            if rel_x >= px(0.0) && rel_x < px(FOLD_MARKER_WIDTH) {
+                let rel_y = event.position.y - bounds.top() + self.scroll_y;
+                let row = (rel_y / px(LINE_HEIGHT)).floor().max(0.0) as usize;
+                if let Some(line) = self.line_at_row(row) {
+                    if self.is_fold_start(line) {
+                        self.toggle_fold(line, cx);
+                        return;
+                    }
+                }
+            }
+        }
         let Some(idx) = self.char_index_for_point(event.position, window) else {
             return;
         };
@@ -1375,6 +1530,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_match_bracket))
             .on_action(cx.listener(Self::on_dismiss_completion))
+            .on_action(cx.listener(Self::on_toggle_fold))
+            .on_action(cx.listener(Self::on_fold_all))
+            .on_action(cx.listener(Self::on_unfold_all))
             .on_action(cx.listener(Self::on_left))
             .on_action(cx.listener(Self::on_right))
             .on_action(cx.listener(Self::on_up))
@@ -1412,6 +1570,49 @@ impl Render for EditorView {
             .child(EditorElement { view: cx.entity() })
             .children(completion_popup)
     }
+}
+
+// ---- folding -------------------------------------------------------------
+
+/// Foldable regions `(start_line, end_line)` derived from indentation. A line
+/// starts a region when the next non-blank line is more indented; the region
+/// ends at the last following line that is still more indented than it.
+fn compute_fold_regions(lines: &[String]) -> Vec<(usize, usize)> {
+    let n = lines.len();
+    let indents: Vec<Option<usize>> = lines
+        .iter()
+        .map(|text| {
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+            }
+        })
+        .collect();
+    let mut regions = Vec::new();
+    for i in 0..n {
+        let Some(base) = indents[i] else { continue };
+        let mut j = i + 1;
+        while j < n && indents[j].is_none() {
+            j += 1;
+        }
+        let Some(next) = indents.get(j).copied().flatten() else {
+            continue;
+        };
+        if next <= base {
+            continue;
+        }
+        let mut end = j;
+        for (k, ind) in indents.iter().enumerate().skip(j) {
+            match ind {
+                Some(v) if *v > base => end = k,
+                Some(_) => break,
+                None => {}
+            }
+        }
+        regions.push((i, end));
+    }
+    regions
 }
 
 // ---- autocomplete popup --------------------------------------------------
@@ -1489,6 +1690,8 @@ struct EditorElement {
 struct PrepaintState {
     lines: Vec<ShapedLine>,
     numbers: Vec<Option<ShapedLine>>,
+    /// Fold markers as `(row_index, shaped "▾"/"▸")`.
+    fold_markers: Vec<(usize, ShapedLine)>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -1603,6 +1806,7 @@ impl Element for EditorElement {
 
         let mut lines = Vec::with_capacity(rows.len());
         let mut numbers = Vec::with_capacity(rows.len());
+        let mut fold_markers = Vec::new();
         let mut selections = Vec::new();
         let mut search_highlights = Vec::new();
         let mut cursor = None;
@@ -1679,6 +1883,18 @@ impl Element for EditorElement {
             } else {
                 None
             };
+
+            if start == 0 && view.is_fold_start(line) {
+                let marker = if view.collapsed.contains(&line) {
+                    "▸"
+                } else {
+                    "▾"
+                };
+                fold_markers.push((
+                    row_index,
+                    shape_line(marker, &[], window, editor_font.clone(), gutter_color),
+                ));
+            }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
 
@@ -1834,6 +2050,7 @@ impl Element for EditorElement {
         PrepaintState {
             lines,
             numbers,
+            fold_markers,
             first_row,
             selections,
             search_highlights,
@@ -1911,6 +2128,17 @@ impl Element for EditorElement {
                     line_height,
                     TextAlign::Right,
                     Some(px(GUTTER_WIDTH - 8.0)),
+                    window,
+                    cx,
+                );
+            }
+            for (row_index, marker) in &prepaint.fold_markers {
+                let top = bounds.top() + line_height * *row_index as f32 - scroll_y;
+                let _ = marker.paint(
+                    point(bounds.left() + px(3.0), top),
+                    line_height,
+                    TextAlign::Left,
+                    None,
                     window,
                     cx,
                 );
@@ -2114,4 +2342,33 @@ fn utf16_offset_to_char(text: &str, utf16_idx: usize) -> usize {
         utf16 += ch.len_utf16();
     }
     text.chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(text: &str) -> Vec<String> {
+        text.split('\n').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn fold_regions_from_indentation() {
+        let doc =
+            lines("fn main() {\n    let x = 1;\n    if x {\n        y();\n    }\n}\nafter();");
+        let regions = compute_fold_regions(&doc);
+        // Line 0 (fn main) covers through the last more-indented line (4).
+        assert!(regions.contains(&(0, 4)));
+        // Line 2 (if x) covers through line 3.
+        assert!(regions.contains(&(2, 3)));
+        // Line 6 has no deeper following line.
+        assert!(!regions.iter().any(|(s, _)| *s == 6));
+    }
+
+    #[test]
+    fn fold_regions_ignore_blank_lines() {
+        let doc = lines("a:\n    b\n\n    c\nd:");
+        let regions = compute_fold_regions(&doc);
+        assert!(regions.contains(&(0, 3)));
+    }
 }
