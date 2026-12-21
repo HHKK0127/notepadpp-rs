@@ -86,6 +86,62 @@ impl Token {
     }
 }
 
+/// Heredoc terminator carried across lines (`<<EOF … EOF`).
+///
+/// Stored inline (fixed capacity) so `LexState` stays `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HeredocState {
+    term: [char; 16],
+    len: u8,
+    /// `<<-EOF`: leading tabs are stripped when matching the terminator.
+    dash: bool,
+    active: bool,
+}
+
+impl HeredocState {
+    /// Start a heredoc with `term` (`None` when it is too long to store).
+    pub fn new(term: &str, dash: bool) -> Option<Self> {
+        let mut chars = ['\0'; 16];
+        let mut len = 0usize;
+        for c in term.chars() {
+            if len >= chars.len() {
+                return None;
+            }
+            chars[len] = c;
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        Some(Self {
+            term: chars,
+            len: len as u8,
+            dash,
+            active: true,
+        })
+    }
+
+    pub fn is_active(self) -> bool {
+        self.active
+    }
+
+    /// Whether `line` is the terminator (optionally tab-stripped).
+    pub fn is_terminator(self, line: &str) -> bool {
+        let line = line.trim_end_matches(['\r', '\n']);
+        let candidate = if self.dash {
+            line.trim_start_matches('\t').trim_end()
+        } else {
+            line.trim_end()
+        };
+        candidate.chars().count() == self.len as usize
+            && candidate
+                .chars()
+                .zip(self.term.iter())
+                .take(self.len as usize)
+                .all(|(a, b)| a == *b)
+    }
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -95,6 +151,8 @@ pub struct LexState {
     pub in_string: Option<char>,
     /// The multi-line string uses a triple-quote delimiter (Python).
     pub in_triple: bool,
+    /// Active heredoc (`<<EOF … EOF`), if any.
+    pub heredoc: HeredocState,
 }
 
 /// Which tokenizer family a language uses.
@@ -123,6 +181,8 @@ pub struct Lexer {
     comment_end: Option<String>,
     /// Whether `/…/` is a regular-expression literal (JavaScript / TypeScript).
     js_regex: bool,
+    /// Whether `<<EOF … EOF` heredocs are recognised (Shell / Perl / Ruby).
+    heredoc: bool,
 }
 
 impl Lexer {
@@ -151,6 +211,7 @@ impl Lexer {
             comment_end: language.comment_end().map(str::to_string),
             js_regex: language.name().starts_with("javascript")
                 || language.name().starts_with("typescript"),
+            heredoc: matches!(language.lexer(), "bash" | "perl" | "ruby"),
         })
     }
 
@@ -182,6 +243,7 @@ impl Lexer {
             comment_start: udl.comment_start.clone(),
             comment_end: udl.comment_end.clone(),
             js_regex: false,
+            heredoc: false,
         }
     }
 
@@ -205,6 +267,18 @@ impl Lexer {
         let mut prev_value = false;
 
         while i < n {
+            // Continue a heredoc from a previous line: the whole line is a
+            // string until the terminator line.
+            if state.heredoc.is_active() {
+                let terminated = state.heredoc.is_terminator(line);
+                if n > 0 {
+                    tokens.push(Token::new(0, n, TokenKind::String));
+                }
+                if terminated {
+                    state.heredoc = HeredocState::default();
+                }
+                return (tokens, state);
+            }
             // Continue a block comment from a previous line.
             if state.in_block_comment {
                 match self
@@ -409,6 +483,20 @@ impl Lexer {
                 tokens.push(Token::new(i, end, TokenKind::Regex));
                 i = end;
                 prev_value = true;
+                continue;
+            }
+
+            // Heredoc opener (`<<EOF`, `<<-EOF`, `<<'EOF'`).
+            if self.heredoc
+                && c == '<'
+                && chars.get(i + 1) == Some(&'<')
+                && let Some((term, dash, end)) = scan_heredoc(&chars, i)
+                && let Some(heredoc) = HeredocState::new(&term, dash)
+            {
+                tokens.push(Token::new(i, end, TokenKind::Operator));
+                state.heredoc = heredoc;
+                prev_value = false;
+                i = end;
                 continue;
             }
 
@@ -710,6 +798,39 @@ fn is_py_string_prefix(word: &str) -> bool {
     )
 }
 
+/// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`).
+/// Returns `(terminator, dash, end)`.
+fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
+    let n = chars.len();
+    let mut j = i + 2;
+    let mut dash = false;
+    if j < n && chars[j] == '-' {
+        dash = true;
+        j += 1;
+    }
+    let quote = match chars.get(j) {
+        Some(&q @ ('\'' | '"' | '`')) => {
+            j += 1;
+            Some(q)
+        }
+        _ => None,
+    };
+    let start = j;
+    while j < n && is_ident_continue(chars[j]) {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    let term: String = chars[start..j].iter().collect();
+    if let Some(q) = quote {
+        if chars.get(j) == Some(&q) {
+            j += 1;
+        }
+    }
+    Some((term, dash, j))
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -785,6 +906,32 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn shell_heredoc_is_a_string() {
+        let lexer = lexer("bash");
+        let (tokens, state) = lexer.tokenize_line("cat <<EOF", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Operator));
+        assert!(state.heredoc.is_active(), "heredoc should be active");
+        let (tokens, state) = lexer.tokenize_line("hello $world", state);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = lexer.tokenize_line("EOF", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert!(!state.heredoc.is_active(), "terminator ends the heredoc");
+    }
+
+    #[test]
+    fn shell_heredoc_dash_strips_tabs() {
+        let lexer = lexer("bash");
+        let (_, state) = lexer.tokenize_line("cat <<-'EOF'", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (_, state) = lexer.tokenize_line("body", state);
+        assert!(state.heredoc.is_active());
+        let (_, state) = lexer.tokenize_line("\tEOF", state);
+        assert!(!state.heredoc.is_active());
     }
 
     #[test]
@@ -946,6 +1093,7 @@ mod tests {
             comment_start: None,
             comment_end: None,
             js_regex: false,
+            heredoc: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
