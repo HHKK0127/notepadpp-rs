@@ -326,6 +326,24 @@ impl Lexer {
                     j += 1;
                 }
                 let word: String = chars[i..j].iter().collect();
+                // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).
+                if self.kind == LexerKind::Python
+                    && j < n
+                    && (chars[j] == '"' || chars[j] == '\'')
+                    && is_py_string_prefix(&word)
+                {
+                    let q = chars[j];
+                    let triple = starts_with(&chars, j, &q.to_string().repeat(3));
+                    let (end, closed) = self.scan_string(&chars, j, q, triple);
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
+                    if !closed {
+                        state.in_string = Some(q);
+                        state.in_triple = triple;
+                    }
+                    continue;
+                }
                 let kind = if self.keywords.contains(&word) {
                     TokenKind::Keyword
                 } else if self.types.contains(&word) {
@@ -354,7 +372,31 @@ impl Lexer {
                     j += 1;
                 }
                 tokens.push(Token::new(i, j, TokenKind::Preprocessor));
+                let directive: String = chars[i + 1..j].iter().collect();
+                prev_value = false;
                 i = j;
+                // Header name in `#include <…>` / `#include "…"`.
+                if directive == "include" || directive == "include_next" {
+                    let mut k = j;
+                    while k < n && chars[k] == ' ' {
+                        k += 1;
+                    }
+                    if k < n && chars[k] == '<' {
+                        let mut e = k + 1;
+                        while e < n && chars[e] != '>' {
+                            e += 1;
+                        }
+                        if e < n {
+                            e += 1;
+                        }
+                        tokens.push(Token::new(k, e, TokenKind::Preprocessor));
+                        i = e;
+                    } else if k < n && chars[k] == '"' {
+                        let (e, _) = self.scan_string(&chars, k, '"', false);
+                        tokens.push(Token::new(k, e, TokenKind::Preprocessor));
+                        i = e;
+                    }
+                }
                 continue;
             }
 
@@ -659,6 +701,15 @@ fn is_value_keyword(word: &str) -> bool {
     )
 }
 
+/// Python string prefixes (`r`, `u`, `b`, `f` and the valid two-letter
+/// combinations, case-insensitive).
+fn is_py_string_prefix(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "r" | "u" | "b" | "f" | "rb" | "br" | "fr" | "rf"
+    )
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -734,6 +785,40 @@ mod tests {
     #[test]
     fn plain_text_has_no_lexer() {
         assert!(Lexer::for_language(Language::plain()).is_none());
+    }
+
+    #[test]
+    fn python_string_prefixes() {
+        let lexer = lexer("python");
+        let kinds = tokens_of(&lexer, r#"x = f"{a} text" + r'\d' + b"bytes""#);
+        let strings: Vec<String> = kinds
+            .iter()
+            .filter(|(k, _)| *k == TokenKind::String)
+            .map(|(_, s)| s.clone())
+            .collect();
+        assert!(strings.iter().any(|s| s.starts_with("f\"")), "{strings:?}");
+        assert!(strings.iter().any(|s| s.starts_with("r'")), "{strings:?}");
+        assert!(strings.iter().any(|s| s.starts_with("b\"")), "{strings:?}");
+    }
+
+    #[test]
+    fn c_include_header_is_preprocessor() {
+        let lexer = lexer("cpp");
+        let kinds = tokens_of(&lexer, "#include <stdio.h>");
+        assert_eq!(kinds[0], (TokenKind::Preprocessor, "#include".to_string()));
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Preprocessor && s == "<stdio.h>"),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "#include \"local.h\"");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Preprocessor && s == "\"local.h\""),
+            "{kinds:?}"
+        );
     }
 
     #[test]
