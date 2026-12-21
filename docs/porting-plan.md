@@ -83,7 +83,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / Markdown）
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
-- 未対応（持ち越し）: Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全。M14 で本格移植を予定）
+- 未対応（持ち越し）: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等を段階的に拡充中。残るのは言語ごとの細部）
 
 ### M5: エディタ UI の拡張（完了、一部持ち越し）
 - 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
@@ -150,9 +150,21 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 配布: `scripts/package-tarball.sh` で tarball を生成、`packaging/` に `.desktop` と SVG アイコン、`.github/workflows/release.yml` で `v*` タグ時に Release へ添付、`npp-app` に `[package.metadata.deb]`
 - Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証（実機のランタイム検証は持ち越し）
 
-### M14: Lexilla 相当のレクサー本格移植（未着手）
+### M14: Lexilla 相当のレクサー本格移植（進行中）
 - 簡易トークナイザを本格的なレクサーへ置き換える（優先度の高い言語から段階的、または tree-sitter 併用）
 - 正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメントなどの不完全さを解消
+- 実装済み（行単位トークナイザ `npp-core::lexer` の拡充。すべて行頭状態を次行へ持ち越す）:
+  1. JS/TS の正規表現リテラル `/…/flags` と数値リテラル（16/2/8 進・指数・接尾辞）
+  2. Python の文字列プレフィックス（`f"…"` / `rb"…"` 等）、C 系の `#include <…>` ヘッダ名
+  3. ヒアドキュメント（Shell / Perl / Ruby の `<<EOF` / `<<-EOF` / `<<'EOF'`）
+  4. 埋め込み言語（HTML の `<script>` / `<style>`、PHP）
+  5. テンプレート文字列（JS/TS の `` `…` ``、Shell のバッククォート）
+  6. テキストブロック（Java / Kotlin / Scala / Groovy / Python / C# の `"""…"""`）、C++ raw 文字列 `R"(…)"`
+  7. C# の verbatim / 補間文字列（`@"…"` / `$"…"`、`""` エスケープ）、PHP ヒアドキュメント `<<<EOT`
+  8. C# の生文字列（`"""…"""`）、Lua の長文字列（`[[…]]` / `[==[…]==]`）
+  9. Ruby / Perl の正規表現リテラル、SQL のドル引用文字列（`$$…$$` / `$tag$…$tag$`）
+  10. Rust のライフタイム（`'a` / `'static`）、Ruby の `%`-リテラル、Perl の引用リテラル（`q{…}` 等）
+- 未対応: 言語ごとの細部（`s///` の 2 部構成、複数行 C# verbatim、C# 補間付き生文字列の厳密な扱い等）
 
 ### 追加整備（マイルストーン外）
 - メニューの作り込み: 全 13 トップメニューの項目整備、`✓` チェック表示、区切り線、Window のタブ一覧、Help の About ダイアログ
