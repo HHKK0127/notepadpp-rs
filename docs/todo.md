@@ -2,13 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: efaf1beb7d200651b31c41d40de1dde4d9c85057 -->
+<!-- hash: 69b9c60fd3d4f464bddaff0902b267c1eedddb21 -->
 
 ## todo
 
 - [ ] `   #13` M12: 出力・UI の完成（印刷・ズーム・タブ操作・マップ改良）
 - [ ] `#13.01` 印刷 / 印刷プレビュー
-- [ ] `#13.02` ズーム（Ctrl+ホイール / 表示メニュー）
 - [ ] `#13.03` タブのピン留め・タブ色・複数行タブ
 - [ ] `#13.04` ドキュメントマップの改良（テキスト縮小表示）
 - [ ] `   #14` M13: プラグイン・配布の完成（動的読込・Win32・X11・パッケージ）
@@ -152,4 +151,6 @@
   > ショートカット設定 UI を実装（config.keybindings で上書き、register_key_bindings が起動時に適用・不正キーは既定へフォールバック。Settings メニュー「Key Bindings…」で一覧・選択・設定/リセット。テストで不正/正常の両方を起動確認） commit: 77de164
 - [x] `#12.05` ローカライズ言語の切替 UI
   > UI 言語切替を実装（config.lang に保存、Localization::load_named と available_languages で lang/*.json を列挙。Settings メニュー「UI Language…」のダイアログで選択、即時反映。テスト1件追加） commit: 1a19564
+- [x] `#13.02` ズーム（Ctrl+ホイール / 表示メニュー）
+  > ズームを実装（EditorView に zoom 倍率、set_zoom/zoom_in/zoom_out/zoom_reset。行高に反映。Ctrl+ホイールと Ctrl+=/-/0、View メニューに項目。40%〜400% でクランプ） commit: e4dd1e0
 
