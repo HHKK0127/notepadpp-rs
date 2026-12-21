@@ -218,6 +218,13 @@ pub struct Lexer {
     /// Whether SQL dollar-quoted strings (`$$…$$`, `$tag$…$tag$`) are
     /// recognised (`sql`).
     sql_dollar: bool,
+    /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
+    rust_lifetime: bool,
+    /// Whether Ruby `%`-literals (`%w[…]`, `%q(…)`, `%r{…}`) are recognised.
+    ruby_percent: bool,
+    /// Whether Perl quote-like literals (`q{…}`, `qq{…}`, `m{…}`) are
+    /// recognised (`perl`).
+    perl_quote: bool,
 }
 
 impl Lexer {
@@ -264,6 +271,9 @@ impl Lexer {
             php_heredoc: language.name() == "php",
             lua_long: language.name().starts_with("lua"),
             sql_dollar: language.name().starts_with("sql"),
+            rust_lifetime: language.name() == "rust",
+            ruby_percent: language.name() == "ruby",
+            perl_quote: language.name() == "perl",
         })
     }
 
@@ -302,6 +312,9 @@ impl Lexer {
             php_heredoc: false,
             lua_long: false,
             sql_dollar: false,
+            rust_lifetime: false,
+            ruby_percent: false,
+            perl_quote: false,
         }
     }
 
@@ -455,6 +468,46 @@ impl Lexer {
                 continue;
             }
 
+            // Rust lifetime (`'a`, `'static`): a quote followed by an
+            // identifier that is not closed by another quote.
+            if self.rust_lifetime
+                && c == '\''
+                && chars.get(i + 1).copied().is_some_and(is_ident_start)
+                && chars.get(i + 2) != Some(&'\'')
+            {
+                let mut j = i + 1;
+                while j < n && is_ident_continue(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Type));
+                i = j;
+                prev_value = true;
+                continue;
+            }
+
+            // Ruby `%`-literal (`%w[…]`, `%q(…)`, `%r{…}`, `%i[…]`).
+            if self.ruby_percent
+                && c == '%'
+                && i + 2 < n
+                && matches!(
+                    chars[i + 1],
+                    'q' | 'Q' | 'w' | 'W' | 'i' | 'I' | 'r' | 's' | 'x'
+                )
+                && !chars[i + 2].is_alphanumeric()
+                && !chars[i + 2].is_whitespace()
+                && let Some(end) = scan_delimited(&chars, i + 3, chars[i + 2])
+            {
+                let kind = if chars[i + 1] == 'r' {
+                    TokenKind::Regex
+                } else {
+                    TokenKind::String
+                };
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                prev_value = true;
+                continue;
+            }
+
             // Strings / chars / template literals.
             let is_template = c == '`' && (self.slash_regex || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
@@ -509,6 +562,25 @@ impl Lexer {
                     && let Some(end) = scan_cpp_raw(&chars, j)
                 {
                     tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    prev_value = true;
+                    continue;
+                }
+                // Perl quote-like literals (`q{…}`, `qq{…}`, `qw{…}`,
+                // `qr{…}`, `m{…}`).
+                if self.perl_quote
+                    && matches!(word.as_str(), "q" | "qq" | "qw" | "qr" | "m")
+                    && j < n
+                    && !chars[j].is_alphanumeric()
+                    && !chars[j].is_whitespace()
+                    && let Some(end) = scan_delimited(&chars, j + 1, chars[j])
+                {
+                    let kind = if matches!(word.as_str(), "qr" | "m") {
+                        TokenKind::Regex
+                    } else {
+                        TokenKind::String
+                    };
+                    tokens.push(Token::new(i, end, kind));
                     i = end;
                     prev_value = true;
                     continue;
@@ -1216,6 +1288,48 @@ fn scan_dollar_quote(chars: &[char], i: usize) -> Option<usize> {
     None
 }
 
+/// Scan a delimited literal body starting at `start` (just past the opening
+/// delimiter `open`). Bracket delimiters nest; other delimiters match
+/// themselves. Returns the index just past the closing delimiter, or `None`
+/// when it is unterminated on this line.
+fn scan_delimited(chars: &[char], start: usize, open: char) -> Option<usize> {
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        c => c,
+    };
+    let nested = matches!(open, '(' | '[' | '{' | '<');
+    let n = chars.len();
+    let mut depth = 1usize;
+    let mut j = start;
+    let mut escaped = false;
+    while j < n {
+        let c = chars[j];
+        if escaped {
+            escaped = false;
+            j += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            j += 1;
+            continue;
+        }
+        if nested && c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j + 1);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
 fn is_ident_start(c: char) -> bool {
     c.is_alphabetic() || c == '_'
 }
@@ -1538,6 +1652,58 @@ mod tests {
     }
 
     #[test]
+    fn rust_lifetimes_are_not_strings() {
+        let lexer = lexer("rust");
+        let kinds = tokens_of(&lexer, "fn f<'a>(x: &'a str) {}");
+        assert!(
+            kinds.contains(&(TokenKind::Type, "'a".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(k, _)| *k == TokenKind::String || *k == TokenKind::Char),
+            "{kinds:?}"
+        );
+        // A real character literal is still a `Char`.
+        let kinds = tokens_of(&lexer, "let c = 'x';");
+        assert!(
+            kinds.contains(&(TokenKind::Char, "'x'".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn ruby_percent_literals() {
+        let lexer = lexer("ruby");
+        let kinds = tokens_of(&lexer, "w = %w[a b c]");
+        assert!(
+            kinds.contains(&(TokenKind::String, "%w[a b c]".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "re = %r{ab}");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "%r{ab}".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn perl_quote_like_literals() {
+        let lexer = lexer("perl");
+        let kinds = tokens_of(&lexer, "my $x = q{hello};");
+        assert!(
+            kinds.contains(&(TokenKind::String, "q{hello}".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "if ($s =~ m{foo}) { }");
+        assert!(
+            kinds.contains(&(TokenKind::Regex, "m{foo}".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn ruby_perl_regex_literals() {
         let ruby = lexer("ruby");
         let kinds = tokens_of(&ruby, "re = /ab[/]c/i");
@@ -1677,6 +1843,9 @@ mod tests {
             php_heredoc: false,
             lua_long: false,
             sql_dollar: false,
+            rust_lifetime: false,
+            ruby_percent: false,
+            perl_quote: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
