@@ -10,3 +10,4 @@ name = "npp_plugin"
 path = "src/lib.rs"
 
 [dependencies]
+libloading.workspace = true

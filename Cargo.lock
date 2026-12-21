@@ -3193,6 +3193,16 @@ dependencies = [
 [[package]]
 name = "npp-plugin"
 version = "0.1.0"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
+name = "npp-plugin-reverse"
+version = "0.1.0"
+dependencies = [
+ "npp-plugin",
+]
 
 [[package]]
 name = "npp-ui"

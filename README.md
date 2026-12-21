@@ -115,7 +115,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン API（`npp-plugin`）
     - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
     - コマンドは Plugins メニューから実行し、本文を変換する。同梱プラグイン: Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）
-    - 動的 `.so` 読み込みは未対応（リンク同梱）
+    - 動的プラグイン: `~/.config/notepadpp-rs/plugins/*.so`（`.dylib` / `.dll` も可）を起動時に読み込み、C ABI（`npp_plugin_vtable`）経由で実行。同梱の例は `plugins/reverse`（reverse / upper）
+    - 動的プラグインのビルド: `cargo build -p npp-plugin-reverse --release` → `target/release/libnpp_plugin_reverse.so` を `plugins/` へコピー
   - セッション保存・復元（`npp-core::session`）
     - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
   - 自動保存・クラッシュ復旧（`npp-core::backup`）

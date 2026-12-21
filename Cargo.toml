@@ -6,6 +6,7 @@ members = [
     "crates/npp-plugin",
     "crates/npp-ui",
     "crates/npp-app",
+    "plugins/reverse",
 ]
 
 [workspace.package]
@@ -29,6 +30,7 @@ quick-xml = "0.41"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smol = "2"
+libloading = "0.8"
 
 [profile.dev]
 opt-level = 1

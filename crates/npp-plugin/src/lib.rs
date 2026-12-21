@@ -6,8 +6,47 @@
 //! that receive a [`PluginContext`] with the current document text and may
 //! transform it.
 //!
-//! Dynamic (`.so`) loading is intentionally out of scope for now; plugins are
-//! linked into the application (see [`builtin_plugins`]).
+//! Dynamic (`.so` / `.dylib` / `.dll`) plugins are supported through a small C
+//! ABI (see [`dynamic`] and [`NppPluginVtable`]); they are loaded from the
+//! `plugins` directory next to the config file.
+
+pub mod dynamic;
+
+/// ABI version for dynamic plugins; the host rejects mismatches.
+pub const NPP_PLUGIN_ABI_VERSION: u32 = 1;
+
+/// Symbol a dynamic plugin exports: `extern "C" fn() -> *const NppPluginVtable`.
+pub const NPP_PLUGIN_ENTRY: &[u8] = b"npp_plugin_vtable\0";
+
+/// C ABI vtable exported by a dynamic plugin.
+///
+/// `run` receives the command id and the input text; when `out_ptr` is null (or
+/// `out_cap` is 0) it must return the required output length, otherwise it
+/// writes up to `out_cap` bytes and returns the number written (`< 0` on error).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NppPluginVtable {
+    pub abi_version: u32,
+    /// Plugin name (NUL-terminated UTF-8).
+    pub name: *const std::os::raw::c_char,
+    pub command_count: u32,
+    /// Command id at `index` (NUL-terminated UTF-8).
+    pub command_id: unsafe extern "C" fn(u32) -> *const std::os::raw::c_char,
+    /// Command label at `index` (NUL-terminated UTF-8).
+    pub command_label: unsafe extern "C" fn(u32) -> *const std::os::raw::c_char,
+    /// Transform the input text.
+    pub run: unsafe extern "C" fn(
+        *const std::os::raw::c_char,
+        *const u8,
+        usize,
+        *mut u8,
+        usize,
+    ) -> isize,
+}
+
+// The vtable is immutable data (function pointers and static strings); sharing
+// it across threads is sound.
+unsafe impl Sync for NppPluginVtable {}
 
 /// A plugin command shown in the Plugins menu.
 #[derive(Debug, Clone, PartialEq, Eq)]

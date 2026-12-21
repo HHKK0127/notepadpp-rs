@@ -267,6 +267,7 @@ pub struct NotepadApp {
     loc: npp_core::Localization,
     /// Registered plugins.
     plugins: npp_plugin::PluginRegistry,
+    dynamic_plugins: npp_plugin::dynamic::DynamicPlugins,
     /// Crash-recovery backup manager.
     backups: npp_core::BackupManager,
     // ---- column editor ---------------------------------------------------
@@ -343,6 +344,9 @@ impl NotepadApp {
             menu_open: None,
             loc,
             plugins: npp_plugin::registry_with_builtins(),
+            dynamic_plugins: npp_plugin::dynamic::DynamicPlugins::load_dir(
+                &Config::config_dir().join("plugins"),
+            ),
             backups: npp_core::BackupManager::new_default(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
@@ -1996,16 +2000,23 @@ impl NotepadApp {
                 v.state.language().name().to_string(),
             )
         };
-        let mut pctx = npp_plugin::PluginContext {
-            text: &mut text,
-            file_name,
-            language,
-            selection: None,
+        let builtin_ok = {
+            let mut pctx = npp_plugin::PluginContext {
+                text: &mut text,
+                file_name,
+                language,
+                selection: None,
+            };
+            self.plugins.run(plugin, command, &mut pctx).is_ok()
         };
-        let result = self.plugins.run(plugin, command, &mut pctx);
-        match result {
-            Ok(()) => {
-                let new_text = text;
+        let new_text = if builtin_ok {
+            Some(text)
+        } else {
+            // Fall back to a dynamically loaded plugin.
+            self.dynamic_plugins.run(plugin, command, &text)
+        };
+        match new_text {
+            Some(new_text) => {
                 let _ = view.update(cx, |v, cx| {
                     let len = v.state.char_len();
                     v.state.replace_chars(0, len, &new_text);
@@ -2013,7 +2024,7 @@ impl NotepadApp {
                 });
                 self.status_message = Some(format!("Plugin {plugin}: {command}"));
             }
-            Err(err) => self.status_message = Some(format!("Plugin error: {err}")),
+            None => self.status_message = Some(format!("Plugin not found: {plugin}")),
         }
         cx.notify();
     }
@@ -2966,18 +2977,37 @@ impl NotepadApp {
                     "",
                 ),
             ],
-            10 => self
-                .plugins
-                .commands()
-                .into_iter()
-                .map(|(plugin, command, label)| {
-                    (
-                        MenuCommand::Plugin(plugin.clone(), command),
-                        format!("{plugin}: {label}"),
+            10 => {
+                let mut items: Vec<Row> = self
+                    .plugins
+                    .commands()
+                    .into_iter()
+                    .map(|(plugin, command, label)| {
+                        (
+                            MenuCommand::Plugin(plugin.clone(), command),
+                            format!("{plugin}: {label}"),
+                            "",
+                        )
+                    })
+                    .collect();
+                items.extend(self.dynamic_plugins.commands().into_iter().map(
+                    |(plugin, command, label)| {
+                        (
+                            MenuCommand::Plugin(plugin.clone(), command),
+                            format!("{plugin}: {label}"),
+                            "",
+                        )
+                    },
+                ));
+                if items.is_empty() {
+                    items.push((
+                        MenuCommand::Disabled,
+                        self.loc.get("menu.not_implemented").to_string(),
                         "",
-                    )
-                })
-                .collect(),
+                    ));
+                }
+                items
+            }
             8 => {
                 let mut items = vec![
                     (
