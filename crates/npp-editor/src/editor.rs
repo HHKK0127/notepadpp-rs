@@ -279,6 +279,39 @@ impl EditorState {
         self.rope.len_chars()
     }
 
+    /// Number of words (whitespace-separated runs of non-space characters).
+    pub fn word_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut in_word = false;
+        for chunk in self.rope.chunks() {
+            for c in chunk.chars() {
+                if c.is_whitespace() {
+                    in_word = false;
+                } else if !in_word {
+                    count += 1;
+                    in_word = true;
+                }
+            }
+        }
+        count
+    }
+
+    /// Number of paragraphs (runs of non-blank lines).
+    pub fn paragraph_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut in_para = false;
+        for line in self.rope.lines() {
+            let blank = line.chars().all(|c| c.is_whitespace());
+            if blank {
+                in_para = false;
+            } else if !in_para {
+                count += 1;
+                in_para = true;
+            }
+        }
+        count
+    }
+
     pub fn line_count(&self) -> usize {
         self.rope.len_lines()
     }
@@ -2070,6 +2103,32 @@ mod tests {
         assert_eq!(ed.changed_lines(), vec![0]);
         ed.clear_changed_lines();
         assert!(ed.changed_lines().is_empty());
+    }
+
+    #[test]
+    fn word_and_paragraph_counts() {
+        let ed = editor_with("hello world\n\nfoo bar baz\n");
+        assert_eq!(ed.word_count(), 5);
+        assert_eq!(ed.paragraph_count(), 2);
+        let ed = editor_with("   \n\n  \n");
+        assert_eq!(ed.word_count(), 0);
+        assert_eq!(ed.paragraph_count(), 0);
+    }
+
+    #[test]
+    fn changed_line_navigation_wraps() {
+        let mut ed = editor_with("a\nb\nc\nd\ne");
+        ed.replace_chars(0, 0, "x"); // line 0 changed
+        ed.replace_chars(4, 4, "y"); // line 2 changed
+        let changed = ed.changed_lines();
+        assert!(changed.len() >= 2, "{changed:?}");
+        let first = changed[0];
+        let last = *changed.last().unwrap();
+        // Forward from the first goes to the second; backward wraps to last.
+        assert_eq!(ed.next_changed_line(first), Some(changed[1]));
+        assert_eq!(ed.prev_changed_line(first), Some(last));
+        // Backward from the last goes to the second-to-last.
+        assert_eq!(ed.prev_changed_line(last), Some(changed[changed.len() - 2]));
     }
 
     #[test]

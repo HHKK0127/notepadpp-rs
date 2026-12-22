@@ -194,6 +194,8 @@ enum MenuCommand {
     NextChange,
     PrevChange,
     ClearChangeHistory,
+    /// Open the document statistics dialog.
+    DocStatistics,
     MarkAll,
     ClearMarks,
     SaveMacro,
@@ -377,6 +379,8 @@ pub struct NotepadApp {
     udl_keywords_input: gpui::Entity<TextInput>,
     /// Status message inside the UDL dialog.
     udl_status: String,
+    /// Whether the document statistics dialog is open.
+    stats_open: bool,
     /// Whether the UI-language picker is open.
     ui_lang_open: bool,
     /// Print settings dialog.
@@ -495,6 +499,7 @@ impl NotepadApp {
             udl_ext_input: cx.new(|cx| TextInput::new("ext1 ext2", cx)),
             udl_keywords_input: cx.new(|cx| TextInput::new("keyword words", cx)),
             udl_status: String::new(),
+            stats_open: false,
             ui_lang_open: false,
             print_settings_open: false,
             print_settings_draft: npp_core::pdf::PrintSettings::default(),
@@ -3139,6 +3144,10 @@ impl NotepadApp {
             MenuCommand::ClearChangeHistory => {
                 window.dispatch_action(Box::new(editor_view::ClearChangeHistory), cx)
             }
+            MenuCommand::DocStatistics => {
+                self.stats_open = true;
+                cx.notify();
+            }
             MenuCommand::MarkAll => self.do_mark_all(cx),
             MenuCommand::ClearMarks => self.do_clear_marks(cx),
             MenuCommand::SaveMacro => self.on_open_save_macro(window, cx),
@@ -3741,6 +3750,12 @@ impl NotepadApp {
                 (
                     MenuCommand::StyleConfigurator,
                     self.loc.get("menu.style_configurator").to_string(),
+                    "",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
+                (
+                    MenuCommand::DocStatistics,
+                    self.loc.get("menu.doc_statistics").to_string(),
                     "",
                 ),
             ],
@@ -6435,6 +6450,90 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn render_stats_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let stats = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                let state = &v.state;
+                let (sel_start, sel_end) = state.selection();
+                [
+                    ("stats.lines", state.line_count()),
+                    ("stats.words", state.word_count()),
+                    ("stats.chars", state.char_len()),
+                    ("stats.paragraphs", state.paragraph_count()),
+                    ("stats.selection", sel_end.saturating_sub(sel_start)),
+                ]
+            })
+            .unwrap_or([("stats.lines", 0); 5]);
+        let rows: Vec<gpui::AnyElement> = stats
+            .iter()
+            .map(|(key, value)| {
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap(px(24.0))
+                    .px(px(4.0))
+                    .child(self.loc.get(key).to_string())
+                    .child(
+                        div()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(format!("{value}")),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .id("stats-backdrop")
+            .key_context("DocStatistics")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(320.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("dialog.doc_statistics").to_string()),
+                    )
+                    .children(rows)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "stats-close",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.stats_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_udl_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let udls: Vec<(String, String)> = self
             .udl_table
@@ -7107,6 +7206,7 @@ impl Render for NotepadApp {
             .then(|| self.render_macro_manage_dialog(cx));
         let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
         let udl_dialog = self.udl_manager_open.then(|| self.render_udl_dialog(cx));
+        let stats_dialog = self.stats_open.then(|| self.render_stats_dialog(cx));
         let run_dialog = self.run_open.then(|| self.render_run_dialog(cx));
         let keys_dialog = self.keys_open.then(|| self.render_keys_dialog(cx));
         let print_preview = self
@@ -7187,6 +7287,7 @@ impl Render for NotepadApp {
             .children(macro_manage_dialog)
             .children(ui_lang_dialog)
             .children(udl_dialog)
+            .children(stats_dialog)
             .children(run_dialog)
             .children(keys_dialog)
             .children(print_preview)

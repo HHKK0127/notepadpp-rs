@@ -191,6 +191,13 @@
     "udl.keywords": "キーワード",
     "menu.next_change": "次の変更へ",
     "menu.prev_change": "前の変更へ",
-    "menu.clear_change_history": "変更履歴をクリア"
+    "menu.clear_change_history": "変更履歴をクリア",
+    "menu.doc_statistics": "文書の統計...",
+    "dialog.doc_statistics": "文書の統計",
+    "stats.lines": "行数",
+    "stats.words": "単語数",
+    "stats.chars": "文字数",
+    "stats.paragraphs": "段落数",
+    "stats.selection": "選択範囲"
   }
 }
