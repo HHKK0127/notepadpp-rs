@@ -412,6 +412,11 @@ impl Lexer {
             state.in_doc_comment = true;
             return (tokens, state);
         }
+        // Shebang line (`#!/usr/bin/env python`) at the very first line.
+        if i == 0 && n >= 2 && chars[0] == '#' && chars[1] == '!' {
+            tokens.push(Token::new(0, n, TokenKind::CommentLine));
+            return (tokens, state);
+        }
 
         while i < n {
             // Continue a Lua long string (`[[…]]` / `[==[…]==]`).
@@ -2092,6 +2097,22 @@ mod tests {
 
     #[test]
     #[test]
+    #[test]
+    fn shebang_line_as_comment() {
+        let l = lexer("python");
+        let kinds = tokens_of(&l, "#!/usr/bin/env python3");
+        assert!(
+            kinds.iter().any(|(k, _)| *k == TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+        let l2 = lexer("bash");
+        let kinds = tokens_of(&l2, "#!/bin/bash");
+        assert!(
+            kinds.iter().any(|(k, _)| *k == TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+    }
+
     fn number_digit_separators_and_udl() {
         let l = lexer("cpp");
         // C++14 digit separator

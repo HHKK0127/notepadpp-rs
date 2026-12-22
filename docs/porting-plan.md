@@ -173,6 +173,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   17. Ruby の `=begin … =end`、Perl の POD（`=pod … =cut`）ブロックコメント
   18. D のトークン文字列（`q"(…)"` / `q"[…］"`）
   19. C++14 の `'` 桁区切り（`1'000'000`）、C++ ユーザー定義リテラル（`42_km` / `"hello"_s`）
+  20. Shebang 行（`#!/usr/bin/env python`）をコメントとして扱う
 - 未対応: 言語ごとの細部（言語別の演算子・型の色分け、レクサー固有の細かな字句等）
 
 ### M15: メニューの作り込み（完了）
