@@ -116,6 +116,9 @@ pub struct Config {
     /// UI colour theme (light / dark / follow system).
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Underline misspelled words in the editor.
+    #[serde(default)]
+    pub spell_check: bool,
 }
 
 impl Default for Config {
@@ -146,6 +149,7 @@ impl Default for Config {
             replace_history: Vec::new(),
             keybindings: std::collections::HashMap::new(),
             theme: ThemeMode::Light,
+            spell_check: false,
         }
     }
 }
@@ -466,6 +470,7 @@ mod tests {
         assert_eq!(c.max_recent_files, 10);
         assert_eq!(c.lang, "");
         assert_eq!(c.theme, ThemeMode::Light);
+        assert!(!c.spell_check);
     }
 
     #[test]

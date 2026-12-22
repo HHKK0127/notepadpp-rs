@@ -161,6 +161,10 @@ pub struct EditorView {
     smart_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// Open context menu: view-relative position and items.
     context_menu: Option<(Point<Pixels>, Vec<ContextAction>)>,
+    /// Spelling suggestions shown at the top of the context menu.
+    context_suggestions: Vec<ContextSuggestion>,
+    /// Whether misspelled words are underlined.
+    spell_check: bool,
     /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
     scrollbar_drag: Option<f32>,
     /// User style overrides (Style Configurator).
@@ -275,6 +279,15 @@ impl ContextAction {
     }
 }
 
+/// A spelling replacement offered in the context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContextSuggestion {
+    /// Absolute character range of the misspelled word.
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
 /// An open autocomplete popup.
 struct Completion {
     /// Character index where the typed word starts (replaced on accept).
@@ -323,6 +336,8 @@ impl EditorView {
             smart_matches: Vec::new(),
             smart_cache: None,
             context_menu: None,
+            context_suggestions: Vec::new(),
+            spell_check: false,
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
@@ -824,6 +839,12 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Enable/disable misspelled-word underlining.
+    pub fn set_spell_check(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.spell_check = on;
+        cx.notify();
+    }
+
     /// Turn word wrap on or off.
     pub fn set_word_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
         self.word_wrap = on;
@@ -1302,6 +1323,11 @@ impl EditorView {
                 self.state.set_cursor(idx, false);
             }
         }
+        self.context_suggestions = if self.spell_check {
+            self.spell_suggestions_at_cursor()
+        } else {
+            Vec::new()
+        };
         let origin = self.last_bounds.map(|b| b.origin).unwrap_or_default();
         let pos = event.position - origin;
         self.context_menu = Some((
@@ -1324,6 +1350,51 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Suggestions for the misspelled word under the caret (if any).
+    fn spell_suggestions_at_cursor(&self) -> Vec<ContextSuggestion> {
+        let (line, col) = self.state.line_col();
+        let Some(text) = self.state.line(line) else {
+            return Vec::new();
+        };
+        let Some((cs, ce, word)) = npp_core::spell::word_at(&text, col) else {
+            return Vec::new();
+        };
+        let dict = npp_core::spell::default_dictionary();
+        if word.chars().count() < 2 || dict.is_correct(word) {
+            return Vec::new();
+        }
+        let Some((line_start, _)) = self.state.line_char_range(line) else {
+            return Vec::new();
+        };
+        dict.suggest(word, 6)
+            .into_iter()
+            .map(|replacement| ContextSuggestion {
+                start: line_start + cs,
+                end: line_start + ce,
+                replacement,
+            })
+            .collect()
+    }
+
+    /// Replace a misspelled word with the chosen suggestion.
+    fn apply_spell_suggestion(
+        &mut self,
+        suggestion: ContextSuggestion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.context_suggestions.clear();
+        self.state
+            .replace_chars(suggestion.start, suggestion.end, &suggestion.replacement);
+        self.state.set_cursor(
+            suggestion.start + suggestion.replacement.chars().count(),
+            false,
+        );
+        self.after_content_change(window, cx);
+        cx.notify();
+    }
+
     fn run_context_action(
         &mut self,
         action: ContextAction,
@@ -1331,6 +1402,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
+        self.context_suggestions.clear();
         match action {
             ContextAction::Undo => self.on_undo(&Undo, window, cx),
             ContextAction::Redo => self.on_redo(&Redo, window, cx),
@@ -1350,26 +1422,52 @@ impl EditorView {
     fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (pos, items) = self.context_menu.clone()?;
         let loc = npp_core::Localization::english();
-        let rows: Vec<gpui::AnyElement> = items
-            .into_iter()
-            .map(|action| {
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if !self.context_suggestions.is_empty() {
+            for (i, suggestion) in self.context_suggestions.iter().enumerate() {
+                let suggestion = suggestion.clone();
+                let label = suggestion.replacement.clone();
+                rows.push(
+                    div()
+                        .id(("ctx-suggest", i))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(3.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.apply_spell_suggestion(suggestion.clone(), window, cx);
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+            rows.push(
                 div()
-                    .id(gpui::SharedString::from(format!(
-                        "ctx-{}",
-                        action.label_key()
-                    )))
                     .w_full()
-                    .px(px(10.0))
-                    .py(px(3.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::hover_bg())))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.run_context_action(action, window, cx);
-                    }))
-                    .child(loc.get(action.label_key()).to_string())
-                    .into_any_element()
-            })
-            .collect();
+                    .h(px(1.0))
+                    .my(px(2.0))
+                    .bg(rgb(theme::chrome_border()))
+                    .into_any_element(),
+            );
+        }
+        rows.extend(items.into_iter().map(|action| {
+            div()
+                .id(gpui::SharedString::from(format!(
+                    "ctx-{}",
+                    action.label_key()
+                )))
+                .w_full()
+                .px(px(10.0))
+                .py(px(3.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::hover_bg())))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.run_context_action(action, window, cx);
+                }))
+                .child(loc.get(action.label_key()).to_string())
+                .into_any_element()
+        }));
         Some(
             div()
                 .absolute()
@@ -1397,6 +1495,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         if self.context_menu.take().is_some() {
+            self.context_suggestions.clear();
             cx.notify();
         } else if self.completion.is_some() {
             self.dismiss_completion(cx);
@@ -1725,6 +1824,7 @@ impl EditorView {
     ) {
         window.focus(&self.focus_handle, cx);
         if self.context_menu.take().is_some() {
+            self.context_suggestions.clear();
             cx.notify();
             return;
         }
@@ -2405,6 +2505,8 @@ struct PrepaintState {
     marks: Vec<PaintQuad>,
     /// Smart-highlight quads.
     smart_highlights: Vec<PaintQuad>,
+    /// Misspelled-word underline quads.
+    spell_underlines: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -2551,6 +2653,7 @@ impl Element for EditorElement {
         let mut changed = Vec::new();
         let mut marks = Vec::new();
         let mut smart_highlights = Vec::new();
+        let mut spell_underlines = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
             .state
             .extra_carets()
@@ -2643,6 +2746,25 @@ impl Element for EditorElement {
             }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
+
+            if view.spell_check {
+                let dict = npp_core::spell::default_dictionary();
+                for (b1, b2) in dict.misspelled(&row_text) {
+                    let x1 = shaped.x_for_index(b1);
+                    let x2 = shaped.x_for_index(b2);
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        spell_underlines.push(fill(
+                            Bounds::new(
+                                point(left, row_top + line_height - px(3.0)),
+                                size(right - left, px(2.0)),
+                            ),
+                            rgb(theme::spell_error()),
+                        ));
+                    }
+                }
+            }
 
             if start == 0 && view.state.is_changed(line) {
                 changed.push(fill(
@@ -2899,6 +3021,7 @@ impl Element for EditorElement {
             changed,
             marks,
             smart_highlights,
+            spell_underlines,
             char_width,
             line_height,
             focus_handle: view.focus_handle.clone(),
@@ -2958,6 +3081,9 @@ impl Element for EditorElement {
                 window,
                 cx,
             );
+        }
+        for quad in prepaint.spell_underlines.drain(..) {
+            window.paint_quad(quad);
         }
 
         // Gutter is painted after the text so horizontally scrolled text

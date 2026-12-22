@@ -169,6 +169,7 @@
     "settings.theme": "テーマ",
     "theme.light": "ライト",
     "theme.dark": "ダーク",
-    "theme.system": "システムに従う"
+    "theme.system": "システムに従う",
+    "settings.spell_check": "スペルチェック"
   }
 }

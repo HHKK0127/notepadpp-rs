@@ -612,9 +612,11 @@ impl NotepadApp {
         let highlight_active_line = self.config.highlight_active_line;
         let auto_completion = self.config.auto_completion;
         let backspace_unindent = self.config.backspace_unindent;
+        let spell_check = self.config.spell_check;
         view.update(cx, |v, cx| {
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_auto_completion(auto_completion, cx);
+            v.set_spell_check(spell_check, cx);
             v.state.set_backspace_unindent(backspace_unindent);
         });
         let udl = self.udl_for_view(&view, cx);
@@ -3862,6 +3864,7 @@ impl NotepadApp {
         let highlight_active_line = self.config.highlight_active_line;
         let auto_completion = self.config.auto_completion;
         let backspace_unindent = self.config.backspace_unindent;
+        let spell_check = self.config.spell_check;
         for tab in &self.tabs {
             tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
@@ -3873,6 +3876,7 @@ impl NotepadApp {
                 view.set_font(&font_name, font_size, cx);
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_auto_completion(auto_completion, cx);
+                view.set_spell_check(spell_check, cx);
             });
         }
     }
@@ -3941,6 +3945,7 @@ impl NotepadApp {
         let show_line_numbers = self.settings_draft.show_line_numbers;
         let highlight_active_line = self.settings_draft.highlight_active_line;
         let auto_completion = self.settings_draft.auto_completion;
+        let spell_check = self.settings_draft.spell_check;
         let word_wrap = self.settings_draft.word_wrap;
         let font_size = self.settings_draft.font_size;
         let theme_mode = self.settings_draft.theme;
@@ -4243,6 +4248,19 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.auto_save =
                                             !this.settings_draft.auto_save;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.spell_check"),
+                                toggle_chip(
+                                    if spell_check { "On" } else { "Off" },
+                                    "set-spellcheck",
+                                    spell_check,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.spell_check =
+                                            !this.settings_draft.spell_check;
                                         cx.notify();
                                     }),
                                 ),

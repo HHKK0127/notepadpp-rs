@@ -41,6 +41,7 @@ pub struct Palette {
     pub diff_insert_bg: u32,
     pub diff_delete_bg: u32,
     pub danger_bg: u32,
+    pub spell_error: u32,
 }
 
 /// Classic light palette (Notepad++ default).
@@ -74,6 +75,7 @@ pub const LIGHT: Palette = Palette {
     diff_insert_bg: 0xE7F7E7,
     diff_delete_bg: 0xFBE7E7,
     danger_bg: 0xFFE0E0,
+    spell_error: 0xD03030,
 };
 
 /// Dark palette (approximates Notepad++'s dark mode).
@@ -107,6 +109,7 @@ pub const DARK: Palette = Palette {
     diff_insert_bg: 0x203A20,
     diff_delete_bg: 0x3A2020,
     danger_bg: 0x5A2A2A,
+    spell_error: 0xFF6B6B,
 };
 
 static DARK_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -243,6 +246,9 @@ pub fn diff_delete_bg() -> u32 {
 }
 pub fn danger_bg() -> u32 {
     palette().danger_bg
+}
+pub fn spell_error() -> u32 {
+    palette().spell_error
 }
 
 #[cfg(test)]
