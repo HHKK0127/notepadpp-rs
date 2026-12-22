@@ -708,6 +708,7 @@ impl NotepadApp {
             v.set_auto_completion(auto_completion, cx);
             v.set_spell_check(spell_check, cx);
             v.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
+            v.set_auto_close(self.config.auto_close_brackets);
             v.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
             v.set_edge_column(self.config.edge_column, cx);
             v.state.set_backspace_unindent(backspace_unindent);
@@ -4258,6 +4259,7 @@ impl NotepadApp {
                 view.set_auto_completion(auto_completion, cx);
                 view.set_spell_check(spell_check, cx);
                 view.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
+                view.set_auto_close(self.config.auto_close_brackets);
                 view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
                 view.set_edge_column(self.config.edge_column, cx);
             });
@@ -5466,6 +5468,23 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.spell_check =
                                             !this.settings_draft.spell_check;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_close"),
+                                toggle_chip(
+                                    if self.settings_draft.auto_close_brackets {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    },
+                                    "set-autoclose",
+                                    self.settings_draft.auto_close_brackets,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_close_brackets =
+                                            !this.settings_draft.auto_close_brackets;
                                         cx.notify();
                                     }),
                                 ),

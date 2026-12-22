@@ -128,6 +128,9 @@ pub struct Config {
     /// Show end-of-line markers (¶).
     #[serde(default)]
     pub show_eol: bool,
+    /// Auto-close brackets and quotes while typing.
+    #[serde(default = "default_true")]
+    pub auto_close_brackets: bool,
     /// Column where a right-edge indicator is drawn (0 = disabled).
     #[serde(default)]
     pub edge_column: usize,
@@ -180,6 +183,7 @@ impl Default for Config {
             spell_check: false,
             show_whitespace: false,
             show_eol: false,
+            auto_close_brackets: true,
             edge_column: 80,
             scroll_beyond_last_line: false,
             multi_line_tab: false,

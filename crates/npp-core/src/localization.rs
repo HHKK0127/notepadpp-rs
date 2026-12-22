@@ -207,6 +207,7 @@ impl Localization {
             ("theme.dark", "Dark"),
             ("theme.system", "System"),
             ("settings.spell_check", "Spell check"),
+            ("settings.auto_close", "Auto-close brackets"),
             ("settings.edge_column", "Edge column"),
             (
                 "settings.scroll_beyond_last_line",

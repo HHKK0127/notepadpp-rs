@@ -172,6 +172,8 @@ pub struct EditorView {
     show_whitespace: bool,
     /// Show end-of-line markers (¶).
     show_eol: bool,
+    /// Auto-close brackets and quotes while typing.
+    auto_close: bool,
     /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
     scrollbar_drag: Option<f32>,
     /// User style overrides (Style Configurator).
@@ -353,6 +355,7 @@ impl EditorView {
             spell_check: false,
             show_whitespace: false,
             show_eol: false,
+            auto_close: true,
             scroll_beyond_last_line: false,
             edge_column: 80,
             scrollbar_drag: None,
@@ -880,6 +883,11 @@ impl EditorView {
         self.show_whitespace = whitespace;
         self.show_eol = eol;
         cx.notify();
+    }
+
+    /// Enable/disable auto-closing of brackets and quotes.
+    pub fn set_auto_close(&mut self, on: bool) {
+        self.auto_close = on;
     }
 
     /// Set whether scrolling past the last line is allowed.
@@ -2247,6 +2255,7 @@ impl EntityInputHandler for EditorView {
             };
             if start == end
                 && !self.state.has_extra_carets()
+                && self.auto_close
                 && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch))
             {
                 self.marked_range = None;
