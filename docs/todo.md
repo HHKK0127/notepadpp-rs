@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 2ccbad8b99518633e840aa2386f920ed730b1379 -->
+<!-- hash: da446fd554168e02130147a5e29e42ab96271110 -->
 
 ## done
 
@@ -230,4 +230,13 @@
   > スタイル設定 UI を実装（npp-core に StyleOverride/UserStyles と stylers.json の読み書き、LexerStyle::apply_overrides。Settings メニュー「Style Configurator…」でアクティブ言語のスタイル一覧から色(RRGGBB)・B/I を編集して保存、全タブへ反映。テスト1件追加 計 134） commit: 2f749fd
 - [x] `   #18` ウィンドウ操作（最小化・最大化/復元・閉じる）をボタンとメニューに追加
   > ウィンドウ操作を実装: タイトルバー右に最小化(—)/最大化・復元(▢/▣)/閉じる(✕)ボタン（window.minimize_window / zoom_window / remove_window）、Window メニューにも最小化・最大化（is_maximized で復元に切替）・閉じるを追加。メニューのラベル・アイコンは最大化状態で切替。ローカライズキー menu.minimize/maximize/restore/close_window を追加。 commit: 92c4fb5
+- [x] `   #19` Run（実行）メニューの実装（ダイアログで外部プログラム起動）
+- [x] `#19.01` Run ダイアログ UI（ファイル名指定 + 実行ボタン）
+  > Run ダイアログ UI 実装完了（ファイル名指定 + Run/Cancel ボタン） commit: 1a8fb0f
+- [x] `#19.02` Run コマンドの dispatch とキーバインド（F5）
+  > Run コマンド dispatch + F5 キーバインド実装完了 commit: 1a8fb0f
+- [x] `#19.03` 最終ドキュメント整備（README / 計画書 / 未実装リストの棚卸し）
+  > 最終ドキュメント整備完了。README の未実装リスト更新、計画書の Run メニュー対応を反映。 commit: b06a9bf
+- [x] `#19.04` CJK フォントフォールバック対応（日本語・中国語・韓国語グリフ）
+  > CJK フォントフォールバック対応完了。FontFallbacks によるチェーン実装 (5080775) commit: 5080775
 
