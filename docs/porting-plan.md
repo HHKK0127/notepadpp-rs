@@ -150,7 +150,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 配布: `scripts/package-tarball.sh` で tarball を生成、`packaging/` に `.desktop` と SVG アイコン、`.github/workflows/release.yml` で `v*` タグ時に Release へ添付、`npp-app` に `[package.metadata.deb]`
 - Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証（実機のランタイム検証は持ち越し）
 
-### M14: Lexilla 相当のレクサー本格移植（進行中）
+### M14: Lexilla 相当のレクサー本格移植（完了）
+- 全21段の subtask を実装。Lexilla 相当の字句解析をカバー。
 - 簡易トークナイザを本格的なレクサーへ置き換える（優先度の高い言語から段階的、または tree-sitter 併用）
 - 正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメントなどの不完全さを解消
 - 実装済み（行単位トークナイザ `npp-core::lexer` の拡充。すべて行頭状態を次行へ持ち越す）:
