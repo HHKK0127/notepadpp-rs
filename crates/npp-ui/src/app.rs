@@ -2204,12 +2204,18 @@ impl NotepadApp {
         else {
             return;
         };
-        let (mut text, file_name, language) = {
+        let (mut text, file_name, language, selection) = {
             let v = view.read(cx);
+            let sel = if v.state.has_selection() {
+                Some(v.state.selected_text())
+            } else {
+                None
+            };
             (
                 v.state.text(),
                 v.state.file_name(),
                 v.state.language().name().to_string(),
+                sel,
             )
         };
         let builtin_ok = {
@@ -2217,7 +2223,7 @@ impl NotepadApp {
                 text: &mut text,
                 file_name,
                 language,
-                selection: None,
+                selection,
             };
             self.plugins.run(plugin, command, &mut pctx).is_ok()
         };
@@ -3461,27 +3467,51 @@ impl NotepadApp {
                 "F5",
             )],
             10 => {
-                let mut items: Vec<Row> = self
-                    .plugins
-                    .commands()
-                    .into_iter()
-                    .map(|(plugin, command, label)| {
-                        (
-                            MenuCommand::Plugin(plugin.clone(), command),
-                            format!("{plugin}: {label}"),
+                let mut items: Vec<Row> = Vec::new();
+                // Group built-in plugins by name
+                let mut by_plugin: std::collections::BTreeMap<String, Vec<(String, String)>> =
+                    std::collections::BTreeMap::new();
+                for (plugin, command, label) in self.plugins.commands() {
+                    by_plugin
+                        .entry(plugin.clone())
+                        .or_default()
+                        .push((command, label));
+                }
+                for (i, (plugin, cmds)) in by_plugin.iter().enumerate() {
+                    if i > 0 {
+                        items.push((MenuCommand::Separator, String::new(), ""));
+                    }
+                    items.push((MenuCommand::Disabled, plugin.clone(), ""));
+                    for (cmd, label) in cmds {
+                        items.push((
+                            MenuCommand::Plugin(plugin.clone(), cmd.clone()),
+                            format!("  {label}"),
                             "",
-                        )
-                    })
-                    .collect();
-                items.extend(self.dynamic_plugins.commands().into_iter().map(
-                    |(plugin, command, label)| {
-                        (
-                            MenuCommand::Plugin(plugin.clone(), command),
-                            format!("{plugin}: {label}"),
+                        ));
+                    }
+                }
+                // Dynamic plugins
+                let mut dyn_by_plugin: std::collections::BTreeMap<String, Vec<(String, String)>> =
+                    std::collections::BTreeMap::new();
+                for (plugin, command, label) in self.dynamic_plugins.commands() {
+                    dyn_by_plugin
+                        .entry(plugin)
+                        .or_default()
+                        .push((command, label));
+                }
+                if !by_plugin.is_empty() && !dyn_by_plugin.is_empty() {
+                    items.push((MenuCommand::Separator, String::new(), ""));
+                }
+                for (plugin, cmds) in &dyn_by_plugin {
+                    items.push((MenuCommand::Disabled, plugin.clone(), ""));
+                    for (cmd, label) in cmds {
+                        items.push((
+                            MenuCommand::Plugin(plugin.clone(), cmd.clone()),
+                            format!("  {label}"),
                             "",
-                        )
-                    },
-                ));
+                        ));
+                    }
+                }
                 if items.is_empty() {
                     items.push((
                         MenuCommand::Disabled,

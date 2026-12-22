@@ -156,6 +156,9 @@ pub fn builtin_plugins() -> Vec<Box<dyn Plugin>> {
         Box::new(SortLinesPlugin),
         Box::new(CasePlugin),
         Box::new(LineToolsPlugin),
+        Box::new(StatisticsPlugin),
+        Box::new(EncodePlugin),
+        Box::new(JoinSplitPlugin),
     ]
 }
 
@@ -331,6 +334,272 @@ impl Plugin for LineToolsPlugin {
     }
 }
 
+/// Document statistics (word/char count, line stats).
+pub struct StatisticsPlugin;
+
+impl Plugin for StatisticsPlugin {
+    fn name(&self) -> &str {
+        "Statistics"
+    }
+
+    fn description(&self) -> &str {
+        "Character, word and line statistics"
+    }
+
+    fn commands(&self) -> Vec<PluginCommand> {
+        vec![
+            PluginCommand::new("word_count", "Word Count"),
+            PluginCommand::new("char_count", "Character Count"),
+            PluginCommand::new("line_stats", "Line Statistics"),
+        ]
+    }
+
+    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+        match command_id {
+            "word_count" => {
+                let words = ctx.text.split_whitespace().count();
+                let chars = ctx.text.chars().count();
+                let lines = ctx.text.lines().count();
+                *ctx.text = format!(
+                    "Words: {}\nCharacters: {}\nLines: {}\nSelection: {}",
+                    words,
+                    chars,
+                    lines,
+                    ctx.selection.as_ref().map_or(0, |s| s.chars().count())
+                );
+            }
+            "char_count" => {
+                let total = ctx.text.chars().count();
+                let non_space = ctx.text.chars().filter(|c| !c.is_whitespace()).count();
+                let sel_chars = ctx.selection.as_ref().map_or(0, |s| s.chars().count());
+                *ctx.text = format!(
+                    "Total characters: {}\nNon-whitespace: {}\nSelection: {} chars",
+                    total, non_space, sel_chars
+                );
+            }
+            "line_stats" => {
+                let lines: Vec<&str> = ctx.text.lines().collect();
+                let total = lines.len();
+                let empty = lines.iter().filter(|l| l.trim().is_empty()).count();
+                let non_empty = total - empty;
+                let max_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
+                *ctx.text = format!(
+                    "Total lines: {}\nNon-empty: {}\nEmpty: {}\nMax line width: {}",
+                    total, non_empty, empty, max_len
+                );
+            }
+            other => return Err(format!("unknown command: {other}")),
+        }
+        Ok(())
+    }
+}
+
+/// Encode/Decode utilities (Base64 and URL).
+pub struct EncodePlugin;
+
+impl Plugin for EncodePlugin {
+    fn name(&self) -> &str {
+        "Encode/Decode"
+    }
+
+    fn description(&self) -> &str {
+        "Base64 and URL encoding/decoding"
+    }
+
+    fn commands(&self) -> Vec<PluginCommand> {
+        vec![
+            PluginCommand::new("base64_encode", "Base64 Encode"),
+            PluginCommand::new("base64_decode", "Base64 Decode"),
+            PluginCommand::new("url_encode", "URL Encode"),
+            PluginCommand::new("url_decode", "URL Decode"),
+        ]
+    }
+
+    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+        let input = ctx.selection.as_ref().unwrap_or(ctx.text);
+        match command_id {
+            "base64_encode" => {
+                *ctx.text = base64_encode(input);
+            }
+            "base64_decode" => {
+                let decoded =
+                    base64_decode(input).map_err(|e| format!("Base64 decode error: {e}"))?;
+                *ctx.text = decoded;
+            }
+            "url_encode" => {
+                *ctx.text = url_encode(input);
+            }
+            "url_decode" => {
+                let decoded = url_decode(input).map_err(|e| format!("URL decode error: {e}"))?;
+                *ctx.text = decoded;
+            }
+            other => return Err(format!("unknown command: {other}")),
+        }
+        Ok(())
+    }
+}
+
+fn base64_encode(input: &str) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    for i in (0..bytes.len()).step_by(3) {
+        let b0 = bytes[i] as u32;
+        let b1 = bytes.get(i + 1).copied().unwrap_or(0) as u32;
+        let b2 = bytes.get(i + 2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
+        if i + 1 < bytes.len() {
+            out.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < bytes.len() {
+            out.push(CHARS[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<String, String> {
+    let clean = input.trim();
+    let bytes: Vec<u8> = clean.bytes().collect();
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for &b in &bytes {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            _ if b.is_ascii_whitespace() => continue,
+            _ => return Err(format!("invalid Base64 character: {:?}", b as char)),
+        } as u32;
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after Base64 decode: {e}"))
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        match b {
+            b'-' | b'_' | b'.' | b'~' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn url_decode(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_val(bytes[i + 1])?;
+            let lo = hex_val(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after URL decode: {e}"))
+}
+
+fn hex_val(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(format!("invalid hex digit: {:?}", b as char)),
+    }
+}
+
+/// Join and split lines.
+pub struct JoinSplitPlugin;
+
+impl Plugin for JoinSplitPlugin {
+    fn name(&self) -> &str {
+        "Join/Split"
+    }
+
+    fn description(&self) -> &str {
+        "Join, split and reflow lines"
+    }
+
+    fn commands(&self) -> Vec<PluginCommand> {
+        vec![
+            PluginCommand::new("join", "Join Lines"),
+            PluginCommand::new("split_csv", "Split CSV/TSV into Columns"),
+        ]
+    }
+
+    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+        let had_trailing = ctx.text.ends_with('\n');
+        match command_id {
+            "join" => {
+                let lines: Vec<&str> = ctx.text.lines().collect();
+                let joined = lines.join(" ");
+                *ctx.text = if had_trailing { joined + "\n" } else { joined };
+            }
+            "split_csv" => {
+                // Convert TSV to aligned columns (tab-separated input).
+                let rows: Vec<Vec<&str>> =
+                    ctx.text.lines().map(|l| l.split('\t').collect()).collect();
+                if rows.is_empty() {
+                    return Ok(());
+                }
+                let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+                let mut widths = vec![0usize; col_count];
+                for row in &rows {
+                    for (i, cell) in row.iter().enumerate() {
+                        widths[i] = widths[i].max(cell.len());
+                    }
+                }
+                let mut out = String::new();
+                for row in &rows {
+                    for (i, cell) in row.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(" | ");
+                        }
+                        out.push_str(cell);
+                        if i < col_count - 1 {
+                            let pad = widths[i].saturating_sub(cell.len());
+                            for _ in 0..pad {
+                                out.push(' ');
+                            }
+                        }
+                    }
+                    out.push('\n');
+                }
+                *ctx.text = out;
+            }
+            other => return Err(format!("unknown command: {other}")),
+        }
+        Ok(())
+    }
+}
 fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
     let had_trailing = text.ends_with('\n');
     let mut out = text.lines().map(&f).collect::<Vec<_>>().join("\n");
@@ -375,7 +644,11 @@ mod tests {
     #[test]
     fn registry_lists_builtin_commands() {
         let registry = registry_with_builtins();
-        assert!(registry.len() >= 4);
+        assert!(
+            registry.len() >= 7,
+            "expected at least 7 plugins, got {}",
+            registry.len()
+        );
         let commands = registry.commands();
         assert!(
             commands
