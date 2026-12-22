@@ -373,6 +373,8 @@ pub struct NotepadApp {
     fif_dir_input: gpui::Entity<TextInput>,
     fif_results: Vec<npp_core::FileMatch>,
     fif_status: String,
+    /// Search match count from the last Count action.
+    match_count: Option<usize>,
     // ---- folder tree -----------------------------------------------------
     // ---- style configurator ---------------------------------------------
     style_overrides: npp_core::UserStyles,
@@ -475,6 +477,7 @@ impl NotepadApp {
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
+            match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
             style_selected: None,
@@ -1312,6 +1315,7 @@ impl NotepadApp {
 
     fn do_find(&mut self, forward: bool, cx: &mut Context<Self>) {
         self.incr_anchor = None;
+        self.match_count = None;
         let pattern = self.pattern(cx);
         if !pattern.is_empty() {
             self.config.push_find_history(&pattern);
@@ -1496,6 +1500,7 @@ impl NotepadApp {
         match result {
             Ok(matches) => {
                 let count = matches.len();
+                self.match_count = Some(count);
                 view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
                 self.status_message = Some(format!("Count: {count} match(es) for \"{pattern}\""));
             }
@@ -5787,6 +5792,17 @@ impl NotepadApp {
                     this.do_count(cx);
                 }),
             ))
+            .child(
+                div()
+                    .min_w(px(48.0))
+                    .text_xs()
+                    .text_color(rgb(theme::text_muted()))
+                    .child(
+                        self.match_count
+                            .map(|n| format!("{}", n))
+                            .unwrap_or_default(),
+                    ),
+            )
             .child(panel_button(
                 self.loc.get("find.mark_all").to_string(),
                 "find-mark-all",
