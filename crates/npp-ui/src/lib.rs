@@ -3,6 +3,7 @@
 pub mod app;
 pub mod editor_view;
 pub mod macros;
+pub mod markdown_preview;
 pub mod text_input;
 pub mod theme;
 

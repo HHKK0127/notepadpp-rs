@@ -653,6 +653,11 @@
             <Keywords name="instre2"></Keywords>
             <Keywords name="type1"></Keywords>
         </Language>
+        <Language name="markdown" ext="md mdown markdown" commentLine="">
+            <Keywords name="instre1"># ## ### #### ##### ######</Keywords>
+            <Keywords name="instre2">* ** *** _ __ ___</Keywords>
+            <Keywords name="type1"></Keywords>
+        </Language>
     </Languages>
 </NotepadPlus>
 

@@ -424,6 +424,13 @@ mod tests {
     }
 
     #[test]
+    fn detects_markdown() {
+        let lang = detect_language(Some(Path::new("test.md")));
+        assert_eq!(lang.name(), "markdown");
+        assert_eq!(lang.short_name(), "Markdown");
+    }
+
+    #[test]
     fn unknown_extension_is_plain() {
         assert_eq!(
             detect_language(Some(Path::new("file.unknownext"))).name(),

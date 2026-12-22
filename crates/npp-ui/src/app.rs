@@ -6307,6 +6307,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new("ctrl-c", editor_view::Copy, Some("Editor")),
         KeyBinding::new("ctrl-x", editor_view::Cut, Some("Editor")),
         KeyBinding::new("ctrl-v", editor_view::Paste, Some("Editor")),
+        KeyBinding::new("alt-p", editor_view::TogglePreview, Some("Editor")),
     ]);
 }
 

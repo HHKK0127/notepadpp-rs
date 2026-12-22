@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
@@ -76,6 +76,7 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        TogglePreview,
     ]
 );
 
@@ -161,6 +162,8 @@ pub struct EditorView {
     auto_completion: bool,
     /// Whether long lines wrap to the viewport width.
     word_wrap: bool,
+    /// Whether the Markdown split-pane preview is shown.
+    show_markdown_preview: bool,
     /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
     wrap_cache: Option<WrapCache>,
     /// Macro recording state.
@@ -315,6 +318,7 @@ impl EditorView {
             highlight_active_line: true,
             auto_completion: true,
             word_wrap: false,
+            show_markdown_preview: false,
             wrap_cache: None,
             macro_recording: false,
             macro_playing: false,
@@ -1482,6 +1486,16 @@ impl EditorView {
         self.zoom_reset(cx);
     }
 
+    fn on_toggle_preview(
+        &mut self,
+        _: &TogglePreview,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_markdown_preview = !self.show_markdown_preview;
+        cx.notify();
+    }
+
     /// Move the caret to the start of `line` and reveal it.
     fn goto_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((start, _)) = self.state.line_char_range(line) {
@@ -2194,14 +2208,39 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_toggle_preview))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .child(EditorElement { view: cx.entity() })
+            .child(if self.show_markdown_preview {
+                div()
+                    .flex()
+                    .flex_row()
+                    .size_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(EditorElement { view: cx.entity() }),
+                    )
+                    .child(div().w(px(1.0)).bg(rgb(theme::CHROME_BORDER)))
+                    .child(div().flex_1().min_w_0().child(self.render_preview(cx)))
+            } else {
+                div().size_full().child(EditorElement { view: cx.entity() })
+            })
             .children(completion_popup)
             .children(self.render_context_menu(cx))
+    }
+}
+
+// ---- markdown preview ----------------------------------------------------
+
+impl EditorView {
+    fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
+        let text = self.state.text();
+        crate::markdown_preview::render_markdown(&text)
     }
 }
 

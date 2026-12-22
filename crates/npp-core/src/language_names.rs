@@ -193,4 +193,5 @@ pub const LANG_NAMES: &[(&str, &str, &str, &str)] = &[
         "fcST",
     ),
     ("ext", "External", "External", "null"),
+    ("markdown", "Markdown", "Markdown file", "markdown"),
 ];
