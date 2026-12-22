@@ -3,14 +3,15 @@
 //! A lightweight dictionary backed by a built-in list of common English words
 //! plus optional external word lists. External dictionaries are loaded from:
 //!
-//! - `<config>/spell/*.dic` / `*.txt`
+//! - `<config>/spell/*.dic` / `*.txt` (+ matching `*.aff`)
 //! - `<config>/spell.txt`
 //! - `/usr/share/dict/words`, `/usr/share/dict/american-english`
 //! - `/usr/share/hunspell/en_US.dic`, `/usr/share/myspell/dicts/en_US.dic`
 //!
-//! Hunspell `.dic` files are read as one word per line (the leading count line
-//! and `/affix` flags are ignored); affix expansion from `.aff` is not
-//! implemented.
+//! Hunspell `.dic` files are read as one word per line; a leading count line
+//! is ignored. When a matching `.aff` file is found, its `SFX`/`PFX` rules are
+//! applied to expand inflected forms (a practical subset of the Hunspell
+//! affix syntax: literal, `.`, `[...]` and `[^...]` conditions).
 
 use std::collections::HashSet;
 use std::fs;
@@ -272,6 +273,184 @@ pub struct Dictionary {
     words: HashSet<String>,
 }
 
+/// One Hunspell affix rule (`SFX`/`PFX` line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffixRule {
+    /// Flag character(s) that trigger this rule (usually one char).
+    pub flag: String,
+    /// `true` for `PFX`, `false` for `SFX`.
+    pub is_prefix: bool,
+    /// Suffix/prefix to remove before appending (`""` for `0`).
+    pub strip: String,
+    /// Suffix/prefix to append (`""` for `0`).
+    pub add: String,
+    /// Condition matched against the stem (`.` = any).
+    pub condition: String,
+}
+
+/// The affix rules parsed from a Hunspell `.aff` file.
+#[derive(Debug, Clone, Default)]
+pub struct AffixRules {
+    rules: Vec<AffixRule>,
+}
+
+impl AffixRules {
+    /// Parse `SFX`/`PFX` rules from a Hunspell `.aff` document.
+    pub fn parse(text: &str) -> Self {
+        let mut rules = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            let mut parts = line.split_whitespace();
+            let kind = match parts.next() {
+                Some("SFX") => false,
+                Some("PFX") => true,
+                _ => continue,
+            };
+            let flag = match parts.next() {
+                Some(f) => f.to_string(),
+                None => continue,
+            };
+            let rest: Vec<&str> = parts.collect();
+            // Header line: `SFX flag Y count` (third field is Y/N).
+            if matches!(rest.first().copied(), Some("Y") | Some("N")) {
+                continue;
+            }
+            // Rule line: `SFX flag strip add condition`.
+            let strip = rest.first().copied().unwrap_or("0");
+            let add = rest.get(1).copied().unwrap_or("0");
+            let condition = rest.get(2).copied().unwrap_or(".");
+            let strip = if strip == "0" { "" } else { strip };
+            let add = if add == "0" { "" } else { add };
+            rules.push(AffixRule {
+                flag,
+                is_prefix: kind,
+                strip: strip.to_string(),
+                add: add.to_string(),
+                condition: condition.to_string(),
+            });
+        }
+        Self { rules }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Expand `stem` using the rules whose flag appears in `flags`.
+    pub fn expand(&self, stem: &str, flags: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for rule in &self.rules {
+            if !flags.contains(&rule.flag) {
+                continue;
+            }
+            if let Some(form) = rule.apply(stem) {
+                out.push(form);
+            }
+        }
+        out
+    }
+}
+
+impl AffixRule {
+    /// Apply this rule to `stem`, returning the derived form if it matches.
+    fn apply(&self, stem: &str) -> Option<String> {
+        if self.is_prefix {
+            if !self.condition_matches(stem, true) {
+                return None;
+            }
+            let rest = stem.strip_prefix(&self.strip)?;
+            Some(format!("{}{}", self.add, rest))
+        } else {
+            if !self.condition_matches(stem, false) {
+                return None;
+            }
+            let rest = stem.strip_suffix(&self.strip)?;
+            Some(format!("{}{}", rest, self.add))
+        }
+    }
+
+    /// Whether the condition matches the start (`at_start`) or end of `stem`.
+    fn condition_matches(&self, stem: &str, at_start: bool) -> bool {
+        let cond = self.condition.as_str();
+        if cond == "." || cond.is_empty() {
+            return true;
+        }
+        if at_start {
+            match_condition_at(cond, stem, 0, true)
+        } else {
+            let chars: Vec<char> = stem.chars().collect();
+            let cond_len = condition_width(cond);
+            if chars.len() < cond_len {
+                return false;
+            }
+            match_condition_at(cond, stem, chars.len() - cond_len, false)
+        }
+    }
+}
+
+/// Number of characters a condition pattern consumes (approximate).
+fn condition_width(cond: &str) -> usize {
+    let mut n = 0;
+    let mut chars = cond.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            n += 1;
+            for c in chars.by_ref() {
+                if c == ']' {
+                    break;
+                }
+            }
+        } else {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Match `cond` starting at character index `start` in `text` (forward).
+fn match_condition_at(cond: &str, text: &str, start: usize, _at_start: bool) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ti = start;
+    let mut ci = cond.chars().peekable();
+    while let Some(c) = ci.next() {
+        if ti >= chars.len() {
+            return false;
+        }
+        match c {
+            '.' => ti += 1,
+            '[' => {
+                let negate = ci.peek() == Some(&'^');
+                if negate {
+                    ci.next();
+                }
+                let mut set = Vec::new();
+                for c in ci.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                    set.push(c);
+                }
+                let in_set = set.contains(&chars[ti]);
+                if in_set == negate {
+                    return false;
+                }
+                ti += 1;
+            }
+            other => {
+                if chars[ti] != other {
+                    return false;
+                }
+                ti += 1;
+            }
+        }
+    }
+    true
+}
+
 impl Dictionary {
     /// An empty dictionary (no words).
     pub fn empty() -> Self {
@@ -360,10 +539,56 @@ impl Dictionary {
     }
 
     /// Load a plain word list or a Hunspell `.dic` file into this dictionary.
+    /// For `.dic` files, a sibling `.aff` file (same stem) is used to expand
+    /// inflected forms when present.
     pub fn load_file(&mut self, path: &Path) -> std::io::Result<()> {
         let text = fs::read_to_string(path)?;
-        self.load_words(&text);
+        let is_dic = path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("dic"))
+            .unwrap_or(false);
+        if is_dic {
+            let aff_path = path.with_extension("aff");
+            let rules = fs::read_to_string(&aff_path)
+                .map(|t| AffixRules::parse(&t))
+                .unwrap_or_default();
+            self.load_dic(&text, &rules);
+        } else {
+            self.load_words(&text);
+        }
         Ok(())
+    }
+
+    /// Parse a Hunspell `.dic` document, expanding affixed forms with `rules`.
+    pub fn load_dic(&mut self, text: &str, rules: &AffixRules) {
+        for (index, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // Hunspell dictionaries start with the number of entries.
+            if index == 0 && line.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let (word, flags) = match line.split_once('/') {
+                Some((w, f)) => (w.trim(), f.trim()),
+                None => (line.split(['\t', ' ']).next().unwrap_or(""), ""),
+            };
+            if word.is_empty()
+                || !word
+                    .chars()
+                    .all(|c| c.is_alphabetic() || c == '\'' || c == '-')
+            {
+                continue;
+            }
+            let stem = word.replace('’', "'").to_lowercase();
+            self.words.insert(stem.clone());
+            if !flags.is_empty() && !rules.is_empty() {
+                for form in rules.expand(&stem, flags) {
+                    self.words.insert(form);
+                }
+            }
+        }
     }
 
     /// Parse word-list text (plain list or Hunspell `.dic` format).
@@ -669,5 +894,48 @@ mod tests {
         assert!(d.is_correct("colour"));
         assert!(d.is_correct("colourful"));
         assert_eq!(d.len(), 2);
+    }
+
+    #[test]
+    fn affix_rules_expand_suffixes() {
+        // A trimmed-down Hunspell .aff with suffix rules (en_US style).
+        let aff = "\
+SFX D Y 4
+SFX D 0 d e
+SFX D y ied [^aeiou]y
+SFX D 0 ed [^ey]
+SFX D 0 ed [aeiou]y
+";
+        let rules = AffixRules::parse(aff);
+        assert_eq!(rules.len(), 4);
+        let mut d = Dictionary::empty();
+        // `play` -> played; `try` -> tried; `love` -> loved.
+        d.load_dic("3\nplay/D\ntry/D\nlove/D\n", &rules);
+        assert!(d.is_correct("play"), "stem");
+        assert!(d.is_correct("played"), "play+ed");
+        assert!(d.is_correct("tried"), "try->ied");
+        assert!(d.is_correct("loved"), "love+d");
+    }
+
+    #[test]
+    fn affix_rules_expand_prefixes() {
+        let aff = "\
+PFX R Y 1
+PFX R 0 re .
+";
+        let rules = AffixRules::parse(aff);
+        let mut d = Dictionary::empty();
+        d.load_dic("1\nbuild/R\n", &rules);
+        assert!(d.is_correct("build"));
+        assert!(d.is_correct("rebuild"));
+    }
+
+    #[test]
+    fn affix_condition_negation() {
+        // `[^aeiou]y` must not match a vowel before y (e.g. `play`).
+        let aff = "SFX D Y 1\nSFX D y ied [^aeiou]y\n";
+        let rules = AffixRules::parse(aff);
+        assert_eq!(rules.expand("try", "D"), vec!["tried"]);
+        assert!(rules.expand("play", "D").is_empty());
     }
 }
