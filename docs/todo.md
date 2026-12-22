@@ -2,11 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 97f3b60712a855bb8f73deb2bfb39360cff36ce6 -->
-
-## in_progress
-
-- [ ] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
+<!-- hash: 2ccbad8b99518633e840aa2386f920ed730b1379 -->
 
 ## done
 
@@ -164,6 +160,7 @@
   > X11 のビルド検証を CI で実施（ci.yml の x11-build ジョブが libxkbcommon-x11-dev 等を導入して cargo build --features x11 を実行し success。ローカルは当該ライブラリ未導入のため不可）。X11 セッションでのランタイム検証は未実施 commit: ae95352
 - [x] `#14.04` 配布パッケージ（deb / AppImage / リリース CI）
   > 配布パッケージを追加（scripts/package-tarball.sh で tarball 生成、packaging/ に .desktop と SVG アイコン、.github/workflows/release.yml で v* タグ時に Release 添付、npp-app に [package.metadata.deb]。ローカルで release ビルドと tarball 内容を検証。CI のフォーマット違反も修正し緑化） commit: f5d8b47
+- [x] `   #15` M14: Lexilla 相当のレクサー本格移植（優先度順 / tree-sitter 併用可）
 - [x] `#15.01` M14 第1段: JS/TS の正規表現リテラルと数値リテラルの字句を改善
   > Lexilla 第1段: JS/TS の正規表現リテラル（/…/flags、直前が値なら除算）を TokenKind::Regex として追加し、stylers の REGEX スタイルを適用。数値スキャンを 16/2/8 進・指数・接尾辞対応に改善。JS/TS ファイルが専用レクサーを使うよう LANG_NAMES の cpp プレースホルダを上書き。テスト3件追加（計 121） commit: cfff043
 - [x] `#15.02` M14 第2段: 言語別の字句（Python f-string / C 系プリプロセッサ行 / 文字列エスケープ）
