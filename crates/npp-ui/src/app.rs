@@ -390,6 +390,15 @@ pub struct NotepadApp {
     clipboard_history: Vec<String>,
     char_panel_open: bool,
     remote_open: bool,
+    /// Active FTP session and its directory listing.
+    remote_session: Option<npp_core::remote::FtpSession>,
+    remote_files: Vec<npp_core::remote::RemoteFile>,
+    remote_status: String,
+    /// Quick-connect form inputs.
+    remote_host_input: gpui::Entity<TextInput>,
+    remote_user_input: gpui::Entity<TextInput>,
+    remote_pass_input: gpui::Entity<TextInput>,
+    remote_name_input: gpui::Entity<TextInput>,
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
     zen_mode: bool,
@@ -506,6 +515,13 @@ impl NotepadApp {
             clipboard_history: Vec::new(),
             char_panel_open: false,
             remote_open: false,
+            remote_session: None,
+            remote_files: Vec::new(),
+            remote_status: String::new(),
+            remote_host_input: cx.new(|cx| TextInput::new("host", cx)),
+            remote_user_input: cx.new(|cx| TextInput::new("user", cx)),
+            remote_pass_input: cx.new(|cx| TextInput::new("password", cx)),
+            remote_name_input: cx.new(|cx| TextInput::new("name", cx)),
             history_menu: None,
             zen_mode: false,
             fif_open: false,
@@ -4415,8 +4431,167 @@ impl NotepadApp {
             )
     }
     #[allow(dead_code)]
+    /// Connect to `conn` and refresh the listing.
+    fn remote_connect(
+        &mut self,
+        conn: &npp_core::remote::RemoteConnection,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_status = format!("Connecting to {}...", conn.host);
+        match npp_core::remote::FtpSession::connect(conn) {
+            Ok(mut session) => {
+                let files = session.list().unwrap_or_default();
+                self.remote_status = format!("Connected: {} entries", files.len());
+                self.remote_files = files;
+                self.remote_session = Some(session);
+            }
+            Err(e) => {
+                self.remote_status = format!("FTP error: {e}");
+                self.remote_session = None;
+                self.remote_files.clear();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reload the current remote directory listing.
+    fn remote_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.remote_session.as_mut() {
+            match session.list() {
+                Ok(files) => {
+                    self.remote_status = format!("{} entries", files.len());
+                    self.remote_files = files;
+                }
+                Err(e) => self.remote_status = format!("List failed: {e}"),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Enter a subdirectory (or go up when `name` is `".."`).
+    fn remote_cd(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.remote_session.as_mut() {
+            let target = if name == ".." {
+                let mut parts: Vec<&str> =
+                    session.pwd.split('/').filter(|s| !s.is_empty()).collect();
+                parts.pop();
+                format!("/{}", parts.join("/"))
+            } else if name.starts_with('/') {
+                name.to_string()
+            } else {
+                format!("{}/{}", session.pwd.trim_end_matches('/'), name)
+            };
+            match session.cwd(&target) {
+                Ok(()) => {
+                    let files = session.list().unwrap_or_default();
+                    self.remote_status = format!("{} entries in {}", files.len(), session.pwd);
+                    self.remote_files = files;
+                }
+                Err(e) => self.remote_status = format!("cd failed: {e}"),
+            }
+        }
+        cx.notify();
+    }
+
+    /// Download a remote file and open it in a new tab.
+    fn remote_open_file(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(session) = self.remote_session.as_mut() else {
+            return;
+        };
+        let path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+        match session.retrieve(&path) {
+            Ok(bytes) => {
+                // Write to a temp file and open it.
+                let dir = std::env::temp_dir().join("notepadpp-rs-remote");
+                let _ = std::fs::create_dir_all(&dir);
+                let local = dir.join(name);
+                match std::fs::write(&local, &bytes) {
+                    Ok(()) => {
+                        self.open_path(local, cx);
+                        self.remote_status = format!("Downloaded {name} ({} bytes)", bytes.len());
+                    }
+                    Err(e) => self.remote_status = format!("Write failed: {e}"),
+                }
+            }
+            Err(e) => self.remote_status = format!("Download failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    /// Upload the active document to the current remote directory.
+    fn remote_upload_active(&mut self, cx: &mut Context<Self>) {
+        // Read the active document first (avoids borrowing `self` twice).
+        let payload = self.tabs.get(self.active_index()).map(|tab| {
+            let v = tab.view.read(cx);
+            (
+                v.state.text(),
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| "untitled.txt".to_string()),
+            )
+        });
+        let Some((text, name)) = payload else {
+            return;
+        };
+        let Some(session) = self.remote_session.as_mut() else {
+            self.remote_status = "Not connected".to_string();
+            cx.notify();
+            return;
+        };
+        let remote_path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+        match session.store(&remote_path, text.as_bytes()) {
+            Ok(()) => self.remote_status = format!("Uploaded {name}"),
+            Err(e) => self.remote_status = format!("Upload failed: {e}"),
+        }
+        self.remote_refresh(cx);
+    }
+
+    /// Delete a remote file by name.
+    fn remote_delete(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Some(session) = self.remote_session.as_mut() {
+            let path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+            match session.delete(&path) {
+                Ok(()) => self.remote_status = format!("Deleted {name}"),
+                Err(e) => self.remote_status = format!("Delete failed: {e}"),
+            }
+        }
+        self.remote_refresh(cx);
+    }
+
+    /// Save the quick-connect form as a connection profile.
+    fn remote_save_connection(&mut self, cx: &mut Context<Self>) {
+        let host = self.remote_host_input.read(cx).value().trim().to_string();
+        if host.is_empty() {
+            self.remote_status = "Enter a host".to_string();
+            cx.notify();
+            return;
+        }
+        let name = self.remote_name_input.read(cx).value().trim().to_string();
+        let name = if name.is_empty() { host.clone() } else { name };
+        let conn = npp_core::remote::RemoteConnection {
+            name,
+            host,
+            port: 21,
+            username: self.remote_user_input.read(cx).value().trim().to_string(),
+            password: self.remote_pass_input.read(cx).value().to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            passive: true,
+        };
+        let mut conns = npp_core::remote::load_connections();
+        conns.retain(|c| c.name != conn.name);
+        conns.push(conn.clone());
+        match npp_core::remote::save_connections(&conns) {
+            Ok(()) => {
+                self.remote_status = format!("Saved connection '{}'", conn.name);
+                self.remote_connect(&conn, cx);
+            }
+            Err(e) => self.remote_status = format!("Save failed: {e}"),
+        }
+        cx.notify();
+    }
+
     fn render_remote_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        // Load saved connections.
         let connections = npp_core::remote::load_connections();
         let conn_items: Vec<gpui::AnyElement> = connections
             .iter()
@@ -4426,6 +4601,7 @@ impl NotepadApp {
                 let host = conn.host.clone();
                 let port = conn.port;
                 let label = format!("{name} ({host}:{port})");
+                let conn_clone = conn.clone();
                 div()
                     .id(gpui::SharedString::from(format!("remote-{i}")))
                     .px(px(6.0))
@@ -4433,32 +4609,96 @@ impl NotepadApp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                        let conns = npp_core::remote::load_connections();
-                        let c = conns.into_iter().find(|x| x.name == name);
-                        if let Some(conn) = c {
-                            this.status_message = Some(format!("Connecting to {}...", conn.host));
-                            match npp_core::remote::FtpSession::connect(&conn) {
-                                Ok(mut session) => {
-                                    let n = session.list().ok().map(|f| f.len()).unwrap_or(0);
-                                    session.quit();
-                                    this.status_message =
-                                        Some(format!("Connected: {n} files in {}", conn.host));
-                                }
-                                Err(e) => {
-                                    this.status_message = Some(format!("FTP error: {e}"));
-                                }
-                            }
-                        } else {
-                            this.status_message = Some(format!("Connection '{name}' not found"));
-                        }
-                        cx.notify();
+                        this.remote_connect(&conn_clone, cx);
                     }))
                     .child(label)
                     .into_any_element()
             })
             .collect();
 
-        // Inline: add new connection form (simplified).
+        let connected = self.remote_session.is_some();
+        let pwd = self
+            .remote_session
+            .as_ref()
+            .map(|s| s.pwd.clone())
+            .unwrap_or_default();
+
+        // File listing rows (directories first).
+        let mut entries: Vec<(bool, String, u64)> = self
+            .remote_files
+            .iter()
+            .map(|f| (f.is_dir, f.name.clone(), f.size))
+            .collect();
+        entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let file_rows: Vec<gpui::AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, (is_dir, name, size))| {
+                let is_dir = *is_dir;
+                let name = name.clone();
+                let name_del = name.clone();
+                let label = if is_dir {
+                    format!("[dir] {name}")
+                } else {
+                    format!("{name}  ({size} B)")
+                };
+                let mut row = div()
+                    .id(("rf", i))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::hover_bg())));
+                let name_open = name.clone();
+                row = row.child(
+                    div()
+                        .id(("rf-open", i))
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            if is_dir {
+                                this.remote_cd(&name_open, cx);
+                            } else {
+                                this.remote_open_file(&name_open, cx);
+                            }
+                        }))
+                        .child(label),
+                );
+                if !is_dir {
+                    row = row.child(
+                        div()
+                            .id(("rf-del", i))
+                            .px(px(6.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::danger_bg())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.remote_delete(&name_del, cx);
+                            }))
+                            .child("✕"),
+                    );
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        let input_box = |input: gpui::Entity<TextInput>, id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::chrome_border()))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+
         div()
             .id("remote-panel")
             .key_context("RemotePanel")
@@ -4473,9 +4713,11 @@ impl NotepadApp {
             .occlude()
             .child(
                 div()
-                    .w(px(400.0))
+                    .w(px(560.0))
+                    .max_h(relative(0.85))
                     .flex()
                     .flex_col()
+                    .gap(px(6.0))
                     .p(px(12.0))
                     .rounded_md()
                     .bg(rgb(theme::surface()))
@@ -4486,21 +4728,125 @@ impl NotepadApp {
                     .child(
                         div()
                             .text_base()
-                            .mb(px(4.0))
                             .child(self.loc.get("remote.connections").to_string()),
                     )
                     .children(conn_items)
+                    .child(div().h(px(1.0)).bg(rgb(theme::chrome_border())))
+                    // Quick-connect form.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.name").to_string()),
+                            )
+                            .child(input_box(self.remote_name_input.clone(), "rname"))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.host").to_string()),
+                            )
+                            .child(input_box(self.remote_host_input.clone(), "rhost")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.user").to_string()),
+                            )
+                            .child(input_box(self.remote_user_input.clone(), "ruser"))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.pass").to_string()),
+                            )
+                            .child(input_box(self.remote_pass_input.clone(), "rpass"))
+                            .child(dialog_button(
+                                self.loc.get("remote.connect").to_string(),
+                                "remote-connect",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_save_connection(cx);
+                                }),
+                            )),
+                    )
+                    // Remote directory listing.
+                    .when(connected, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .child(div().text_xs().child(pwd.clone()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.0))
+                                        .child(dialog_button(
+                                            self.loc.get("remote.up").to_string(),
+                                            "remote-up",
+                                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                                this.remote_cd("..", cx);
+                                            }),
+                                        ))
+                                        .child(dialog_button(
+                                            self.loc.get("remote.upload").to_string(),
+                                            "remote-upload",
+                                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                                this.remote_upload_active(cx);
+                                            }),
+                                        ))
+                                        .child(dialog_button(
+                                            self.loc.get("remote.refresh").to_string(),
+                                            "remote-refresh",
+                                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                                this.remote_refresh(cx);
+                                            }),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("remote-files")
+                                .h(px(220.0))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .border_1()
+                                .border_color(rgb(theme::chrome_border()))
+                                .rounded_md()
+                                .children(file_rows),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(self.remote_status.clone()),
+                    )
                     .child(
                         div()
                             .flex()
                             .justify_end()
-                            .pt(px(8.0))
+                            .pt(px(6.0))
                             .border_t_1()
                             .border_color(rgb(theme::chrome_border()))
                             .child(dialog_button(
                                 self.loc.get("button.close").to_string(),
                                 "remote-close",
                                 cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    if let Some(session) = this.remote_session.as_mut() {
+                                        session.quit();
+                                    }
+                                    this.remote_session = None;
+                                    this.remote_files.clear();
                                     this.remote_open = false;
                                     cx.notify();
                                 }),

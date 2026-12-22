@@ -198,6 +198,14 @@
     "stats.words": "単語数",
     "stats.chars": "文字数",
     "stats.paragraphs": "段落数",
-    "stats.selection": "選択範囲"
+    "stats.selection": "選択範囲",
+    "remote.name": "名前",
+    "remote.host": "ホスト",
+    "remote.user": "ユーザー",
+    "remote.pass": "パスワード",
+    "remote.connect": "接続",
+    "remote.up": "上へ",
+    "remote.upload": "アップロード",
+    "remote.refresh": "更新"
   }
 }
