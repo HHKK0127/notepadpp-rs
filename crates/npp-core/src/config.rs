@@ -138,6 +138,9 @@ pub struct Config {
     /// instance: files open in the running window).
     #[serde(default)]
     pub multi_instance: bool,
+    /// Recently opened workspace files, most recent first.
+    #[serde(default)]
+    pub recent_workspaces: Vec<String>,
 }
 
 impl Default for Config {
@@ -175,6 +178,7 @@ impl Default for Config {
             show_wrap_marker: true,
             show_markdown_preview: true,
             multi_instance: false,
+            recent_workspaces: Vec::new(),
         }
     }
 }
@@ -241,6 +245,14 @@ impl Config {
         self.recent_files.insert(0, path);
         let max = self.max_recent_files.max(1);
         self.recent_files.truncate(max);
+    }
+
+    /// Add a workspace path to the recent workspaces list.
+    pub fn push_recent_workspace(&mut self, path: &str) {
+        self.recent_workspaces.retain(|p| p != path);
+        self.recent_workspaces.insert(0, path.to_string());
+        let max = self.max_recent_files.max(1);
+        self.recent_workspaces.truncate(max);
     }
 
     /// Apply the settings that live in [`crate::document::Document`] to a new

@@ -179,6 +179,8 @@
     "print.paper": "用紙サイズ",
     "print.font_size": "フォントサイズ",
     "print.margin": "余白",
-    "print.header": "ヘッダー"
+    "print.header": "ヘッダー",
+    "menu.open_workspace": "ワークスペースを開く",
+    "menu.save_workspace": "ワークスペースを保存"
   }
 }

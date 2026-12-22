@@ -65,6 +65,8 @@ impl Localization {
             ("menu.save_as", "Save As…"),
             ("menu.print", "Print…"),
             ("menu.print_preview", "Print Preview"),
+            ("menu.open_workspace", "Open Workspace"),
+            ("menu.save_workspace", "Save Workspace"),
             ("menu.close_tab", "Close Tab"),
             ("menu.exit", "Exit"),
             ("menu.undo", "Undo"),

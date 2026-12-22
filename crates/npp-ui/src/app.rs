@@ -53,6 +53,8 @@ actions!(
         MacroPlay,
         CompareFiles,
         ToggleDocumentMap,
+        OpenWorkspace,
+        SaveWorkspace,
     ]
 );
 
@@ -242,6 +244,10 @@ enum MenuCommand {
     /// A horizontal separator line.
     Separator,
     /// A plugin command `(plugin_name, command_id)`.
+    /// Open a workspace file.
+    OpenWorkspace,
+    /// Save the current session as a workspace.
+    SaveWorkspace,
     Plugin(String, String),
     /// Open the Run dialog.
     Run,
@@ -768,6 +774,12 @@ impl NotepadApp {
         if !self.config.remember_last_session {
             return;
         }
+        let session = self.current_session(cx);
+        let _ = session.save();
+    }
+
+    /// Build a session from the current tabs (shared by save_session and save_workspace).
+    fn current_session(&self, cx: &Context<Self>) -> npp_core::Session {
         let mut session = npp_core::Session {
             tabs: Vec::new(),
             active: self.active,
@@ -793,7 +805,7 @@ impl NotepadApp {
             };
             session.tabs.push(saved);
         }
-        let _ = session.save();
+        session
     }
 
     /// Index of the tab shown by the focused pane.
@@ -1131,6 +1143,71 @@ impl NotepadApp {
 
     fn on_save_file_as(&mut self, _: &SaveFileAs, _window: &mut Window, cx: &mut Context<Self>) {
         self.save_active(true, cx);
+    }
+
+    fn on_open_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let path = rfd::FileDialog::new()
+            .add_filter("Notepad++ Workspace", &["npp-work"])
+            .pick_file();
+        if let Some(path) = path {
+            self.load_workspace(path, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_save_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.save_workspace(cx);
+    }
+
+    fn load_workspace(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let ws = match npp_core::workspace::Workspace::load_from(&path) {
+            Ok(ws) => ws,
+            Err(e) => {
+                self.status_message = Some(format!("Failed to load workspace: {e}"));
+                return;
+            }
+        };
+        // Close existing tabs and load workspace files.
+        self.tabs.clear();
+        for tab in &ws.tabs {
+            if let Some(p) = &tab.path {
+                self.open_path(std::path::PathBuf::from(p), cx);
+            }
+        }
+        // Add at least one untitled tab if none loaded.
+        if self.tabs.is_empty() {
+            let view = cx
+                .new(|cx| crate::editor_view::EditorView::new(npp_editor::EditorState::new(), cx));
+            self.push_tab(view, self.next_untitled, cx);
+            self.next_untitled += 1;
+        }
+        self.active = ws.active.min(self.tabs.len().max(1) - 1);
+        self.save_session(cx);
+        self.status_message = Some(format!("Loaded workspace: {}", path.display()));
+        cx.notify();
+    }
+
+    fn save_workspace(&mut self, cx: &mut Context<Self>) {
+        // Build session from current app state
+        let session = self.current_session(cx);
+        let suggested_name = self
+            .tabs
+            .get(self.active_index())
+            .and_then(|t| t.view.read(cx).state.file_name())
+            .unwrap_or_else(|| "untitled".to_string());
+        let path = rfd::FileDialog::new()
+            .set_file_name(format!("{}.npp-work", suggested_name))
+            .add_filter("Notepad++ Workspace", &["npp-work"])
+            .save_file();
+        if let Some(path) = path {
+            let ws = npp_core::workspace::Workspace::from_session(&session, &suggested_name);
+            if let Err(e) = ws.save_to(&path) {
+                self.status_message = Some(format!("Failed to save workspace: {e}"));
+            } else {
+                self.status_message = Some(format!("Saved workspace: {}", path.display()));
+            }
+        }
+        cx.notify();
     }
 
     fn on_print(&mut self, _: &Print, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2988,6 +3065,8 @@ impl NotepadApp {
             MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
+            MenuCommand::OpenWorkspace => self.on_open_workspace(window, cx),
+            MenuCommand::SaveWorkspace => self.on_save_workspace(window, cx),
             MenuCommand::Run => {
                 self.run_open = true;
                 window.focus(&self.run_command.focus_handle(cx), cx);
@@ -3166,6 +3245,17 @@ impl NotepadApp {
                     (
                         MenuCommand::PrintPreview,
                         self.loc.get("menu.print_preview").to_string(),
+                        "",
+                    ),
+                    (MenuCommand::Separator, String::new(), ""),
+                    (
+                        MenuCommand::OpenWorkspace,
+                        self.loc.get("menu.open_workspace").to_string(),
+                        "",
+                    ),
+                    (
+                        MenuCommand::SaveWorkspace,
+                        self.loc.get("menu.save_workspace").to_string(),
                         "",
                     ),
                     (

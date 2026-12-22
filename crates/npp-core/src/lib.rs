@@ -25,6 +25,7 @@ pub mod session;
 pub mod spell;
 pub mod style;
 pub mod udl;
+pub mod workspace;
 
 pub use backup::{BackupEntry, BackupManager};
 pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};
