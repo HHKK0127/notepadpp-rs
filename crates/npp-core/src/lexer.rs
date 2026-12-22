@@ -698,6 +698,12 @@ impl Lexer {
                 } else {
                     TokenKind::String
                 };
+                // C++ user-defined literal suffix (`"hello"_s`).
+                let end = if kind == TokenKind::String && self.kind == LexerKind::CLike && closed {
+                    scan_udl_suffix(&chars, end)
+                } else {
+                    end
+                };
                 tokens.push(Token::new(i, end, kind));
                 i = end;
                 prev_value = true;
@@ -1269,24 +1275,52 @@ fn lexer_kind(language: Language) -> Option<LexerKind> {
 
 /// Scan a numeric literal starting at `i` (decimal / hex / binary / octal,
 /// exponent, and common numeric suffixes like `f32` / `u64` / `L`).
+/// Whether `chars[j]` is a `'` digit separator (C++14 / C# 7) sitting between
+/// alphanumeric characters, as in `1'000'000`.
+fn is_digit_sep(chars: &[char], j: usize) -> bool {
+    chars[j] == '\'' && chars.get(j + 1).is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Whether `chars[j]` continues the integer/fraction part of a number.
+fn is_num_digit(chars: &[char], j: usize) -> bool {
+    chars[j].is_ascii_digit() || is_digit_sep(chars, j)
+}
+
 fn scan_number(chars: &[char], i: usize) -> usize {
     let n = chars.len();
     let mut j = i;
     let radix = |c: char| matches!(c, 'x' | 'X' | 'b' | 'B' | 'o' | 'O');
     if chars[j] == '0' && j + 1 < n && radix(chars[j + 1]) {
         j += 2;
-        while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        while j < n
+            && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || is_digit_sep(chars, j))
+        {
             j += 1;
         }
-        return j;
+        return scan_udl_suffix(chars, j);
     }
-    while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+    while j < n && is_num_digit(chars, j) {
         j += 1;
+    }
+    // Underscore digit separators (`1_000`). Stop if followed by a letter
+    // (potential UDL suffix like `42_km`).
+    while j < n && chars[j] == '_' && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+        j += 1;
+        while j < n && is_num_digit(chars, j) {
+            j += 1;
+        }
     }
     if j < n && chars[j] == '.' && !(j + 1 < n && chars[j + 1] == '.') {
         j += 1;
-        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+        while j < n && is_num_digit(chars, j) {
             j += 1;
+        }
+        // Underscore after decimal fraction.
+        while j < n && chars[j] == '_' && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+            j += 1;
+            while j < n && is_num_digit(chars, j) {
+                j += 1;
+            }
         }
     }
     if j < n && (chars[j] == 'e' || chars[j] == 'E') {
@@ -1296,7 +1330,7 @@ fn scan_number(chars: &[char], i: usize) -> usize {
         }
         if k < n && chars[k].is_ascii_digit() {
             j = k;
-            while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            while j < n && is_num_digit(chars, j) {
                 j += 1;
             }
         }
@@ -1309,7 +1343,21 @@ fn scan_number(chars: &[char], i: usize) -> usize {
     {
         j += 1;
     }
-    j
+    scan_udl_suffix(chars, j)
+}
+
+/// Extend `j` over a C++ user-defined literal suffix (`_km`, `_s`, …) if one
+/// starts there.
+fn scan_udl_suffix(chars: &[char], j: usize) -> usize {
+    let n = chars.len();
+    if chars.get(j) != Some(&'_') || !chars.get(j + 1).is_some_and(|c| is_ident_continue(*c)) {
+        return j;
+    }
+    let mut k = j + 1;
+    while k < n && is_ident_continue(chars[k]) {
+        k += 1;
+    }
+    k
 }
 
 /// Scan a `/…/flags` regular-expression literal. Returns the end index, or
@@ -2043,6 +2091,29 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn number_digit_separators_and_udl() {
+        let l = lexer("cpp");
+        // C++14 digit separator
+        let kinds = tokens_of(&l, "auto x = 1\'000\'000;");
+        assert!(
+            kinds.contains(&(TokenKind::Number, "1\'000\'000".to_string())),
+            "{kinds:?}"
+        );
+        // UDL suffix on integer
+        let kinds = tokens_of(&l, "auto y = 42_km;");
+        assert!(
+            kinds.contains(&(TokenKind::Number, "42_km".to_string())),
+            "{kinds:?}"
+        );
+        // UDL suffix on string
+        let kinds = tokens_of(&l, "auto s = \"hello\"_s;");
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"hello\"_s".to_string())),
+            "{kinds:?}"
+        );
+    }
+
     fn d_token_strings() {
         let lexer = lexer("d");
         let kinds = tokens_of(&lexer, r#"auto s = q"(foo)";"#);
