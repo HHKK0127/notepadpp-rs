@@ -1760,80 +1760,52 @@ impl NotepadApp {
             .border_color(rgb(theme::CHROME_BORDER))
             .text_sm()
             .text_color(rgb(theme::TEXT))
-            .child(div().flex().items_center().gap(px(2.0)).children(
-                MENU_KEYS.iter().enumerate().map(|(i, key)| {
-                    let label = self.loc.get(key).to_string();
-                    let bg = if self.menu_open == Some(i) {
-                        rgb(0xE0ECFF)
-                    } else {
-                        rgb(theme::CHROME_BG)
-                    };
-                    div()
-                        .id(("menu", i))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded_md()
-                        .bg(bg)
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0xE0ECFF)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
-                            this.menu_open = if this.menu_open == Some(i) {
-                                None
-                            } else {
-                                Some(i)
-                            };
-                            cx.notify();
-                        }))
-                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
-                            if this.menu_open.is_some() && this.menu_open != Some(i) {
-                                this.menu_open = Some(i);
-                                cx.notify();
-                            }
-                        }))
-                        .child(label)
-                }),
-            ))
-            .child(window_drag_handle())
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(MENU_KEYS.iter().enumerate().map(|(i, key)| {
+                        let label = self.loc.get(key).to_string();
+                        let bg = if self.menu_open == Some(i) {
+                            rgb(0xE0ECFF)
+                        } else {
+                            rgb(theme::CHROME_BG)
+                        };
+                        div()
+                            .id(("menu", i))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(bg)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(0xE0ECFF)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.menu_open = if this.menu_open == Some(i) {
+                                    None
+                                } else {
+                                    Some(i)
+                                };
+                                cx.notify();
+                            }))
+                            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                                if this.menu_open.is_some() && this.menu_open != Some(i) {
+                                    this.menu_open = Some(i);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(window_drag_handle())
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
                     .gap(px(4.0))
-                    .child(toolbar_button(
-                        "New",
-                        "tb-new",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.on_new_tab(&NewTab, window, cx)
-                        }),
-                    ))
-                    .child(toolbar_button(
-                        "Open",
-                        "tb-open",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.on_open_file(&OpenFile, window, cx)
-                        }),
-                    ))
-                    .child(toolbar_button(
-                        "Save",
-                        "tb-save",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.on_save_file(&SaveFile, window, cx)
-                        }),
-                    ))
-                    .child(toolbar_button(
-                        "Save As",
-                        "tb-save-as",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.on_save_file_as(&SaveFileAs, window, cx)
-                        }),
-                    ))
-                    .child(toolbar_button(
-                        "Settings",
-                        "tb-settings",
-                        cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.on_open_settings(&OpenSettings, window, cx)
-                        }),
-                    ))
                     .child(window_control_button(
                         "—".to_string(),
                         "wc-minimize",
@@ -1860,6 +1832,55 @@ impl NotepadApp {
                         }),
                     )),
             )
+    }
+
+    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(30.0))
+            .px(px(8.0))
+            .bg(rgb(theme::CHROME_BG))
+            .border_b_1()
+            .border_color(rgb(theme::CHROME_BORDER))
+            .text_sm()
+            .text_color(rgb(theme::TEXT))
+            .child(toolbar_button(
+                "New",
+                "tb-new",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_new_tab(&NewTab, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Open",
+                "tb-open",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_open_file(&OpenFile, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Save",
+                "tb-save",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_save_file(&SaveFile, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Save As",
+                "tb-save-as",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_save_file_as(&SaveFileAs, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Settings",
+                "tb-settings",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_open_settings(&OpenSettings, window, cx)
+                }),
+            ))
     }
 
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5875,6 +5896,7 @@ impl Render for NotepadApp {
             .bg(rgb(theme::CHROME_BG))
             .text_color(rgb(theme::TEXT))
             .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
+            .children((!self.zen_mode).then(|| self.render_toolbar(cx)))
             .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
             .child(
                 div()
@@ -6173,6 +6195,7 @@ fn window_control_button(
 ) -> impl IntoElement {
     div()
         .id(id)
+        .flex_shrink_0()
         .w(px(28.0))
         .h(px(20.0))
         .flex()
