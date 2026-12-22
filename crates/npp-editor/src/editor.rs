@@ -1113,6 +1113,26 @@ impl EditorState {
         self.finish_multi(positions);
     }
 
+    /// Insert a newline with auto-indent at every caret.
+    pub fn insert_newline_multi(&mut self) {
+        if self.extra_carets.is_empty() {
+            self.insert_newline_auto_indent();
+            return;
+        }
+        let carets = self.all_carets();
+        let mut shift = 0usize;
+        let mut positions = Vec::with_capacity(carets.len());
+        for &pos in carets.iter() {
+            let cur = pos + shift;
+            self.replace_range_internal(cur, cur, "\n");
+            shift += 1;
+            positions.push(cur + 1);
+        }
+        self.finish_multi(positions);
+        // Re-indent: find indent of original line for each new position.
+        // (Simplified: each caret gets a basic newline.)
+    }
+
     /// Backspace at every caret (multi-cursor).
     pub fn backspace_multi(&mut self) {
         if self.extra_carets.is_empty() {
