@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: 6a990588b975d6fe2e518b4b3aac797601163fc5 -->
+<!-- hash: 64f4c88a1d2cb2d74a5ce7d5f6fa726c8ceb3c5d -->
 
 ## in_progress
 
@@ -200,6 +200,8 @@
   > Lexilla 第17段: Ruby の =begin/=end と Perl の POD（=pod … =cut）ブロックコメントに対応。LexState に in_doc_comment を追加し、行頭 = で始まる文書ブロックを終端行までコメントとして保持。テスト2件追加（計 155）。 commit: 2be22af
 - [x] `#15.18` M14 第18段: D のトークン文字列 q"(…)" / q"[…］" 等の区切り文字列
   > Lexilla 第18段: D のトークン文字列（q"(…)" / q"[…]") に対応。括弧区切りはネストを数え、非括弧の1文字区切りは次の同文字で閉じる。テスト1件追加（計 156）。 commit: 213fac7
+- [x] `#15.19` M14 第19段: 数値の桁区切り（1'000'000）と C++ ユーザー定義リテラル（_km / "…"_s）
+  > Lexilla 第19段: C++14 の ' 桁区切り（1'000'000）とユーザー定義リテラル（42_km / "hello"_s）に対応。scan_number を is_num_digit/is_digit_sep に分割し UDL suffix を scan_udl_suffix で処理。テスト1件追加（計 157）。 commit: 105c014
 - [x] `   #16` M15: メニューの作り込み（全トップメニューの項目整備・チェック表示・About ダイアログ）
   > メニューを作り込み（Separator と ✓ チェック表示を追加。全トップメニューに区切り線。Window メニューにタブ一覧・次/前/閉じる、Help に About ダイアログ、View に折り返し/行番号トグル。loc キー追加。fmt/build/test 通過、起動確認） commit: ba1c6d2
   > 計画書 docs/porting-plan.md に M15 として明記（全 13 トップメニューの項目整備・チェック表示・区切り線・Window タブ一覧・About ダイアログ）。
