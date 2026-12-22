@@ -344,6 +344,9 @@ pub struct NotepadApp {
     udl_table: npp_core::udl::UdlTable,
     /// Whether the UI-language picker is open.
     ui_lang_open: bool,
+    /// Print settings dialog.
+    print_settings_open: bool,
+    print_settings_draft: npp_core::pdf::PrintSettings,
     /// Open find/replace history dropdown.
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
@@ -443,6 +446,8 @@ impl NotepadApp {
             run_command: cx.new(|cx| TextInput::new("Run command", cx)),
             udl_table: npp_core::udl::UdlTable::load(),
             ui_lang_open: false,
+            print_settings_open: false,
+            print_settings_draft: npp_core::pdf::PrintSettings::default(),
             history_menu: None,
             zen_mode: false,
             fif_open: false,
@@ -954,6 +959,30 @@ impl NotepadApp {
         else {
             return;
         };
+        self.print_active_inner(view, npp_core::pdf::PrintSettings::default(), cx);
+    }
+
+    fn print_active_with_settings(
+        &mut self,
+        settings: npp_core::pdf::PrintSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        self.print_active_inner(view, settings, cx);
+    }
+
+    fn print_active_inner(
+        &mut self,
+        view: gpui::Entity<EditorView>,
+        settings: npp_core::pdf::PrintSettings,
+        cx: &mut Context<Self>,
+    ) {
         let (text, name) = {
             let v = view.read(cx);
             (
@@ -963,7 +992,7 @@ impl NotepadApp {
                     .unwrap_or_else(|| "untitled.txt".to_string()),
             )
         };
-        let pdf = npp_core::pdf::text_to_pdf(&text, &name);
+        let pdf = npp_core::pdf::text_to_pdf(&text, &name, Some(&settings));
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
         if let Err(err) = std::fs::create_dir_all(&dir) {
             self.status_message = Some(format!("Print failed: {err}"));
@@ -992,7 +1021,7 @@ impl NotepadApp {
             return;
         };
         let text = view.read(cx).state.text();
-        let lines = npp_core::pdf::wrap_lines(&text);
+        let lines = npp_core::pdf::wrap_lines(&text, npp_core::pdf::chars_per_line());
         let per_page = npp_core::pdf::lines_per_page();
         let total = lines.len();
         let shown: Vec<String> = lines.into_iter().take(per_page).collect();
@@ -1105,7 +1134,9 @@ impl NotepadApp {
     }
 
     fn on_print(&mut self, _: &Print, _window: &mut Window, cx: &mut Context<Self>) {
-        self.print_active(cx);
+        self.print_settings_draft = npp_core::pdf::PrintSettings::default();
+        self.print_settings_open = true;
+        cx.notify();
     }
 
     fn on_close_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
@@ -3981,6 +4012,149 @@ impl NotepadApp {
         cx.notify();
     }
 
+    #[allow(dead_code)]
+    fn render_print_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let ps = &self.print_settings_draft;
+        div()
+            .id("print-settings-backdrop")
+            .key_context("PrintSettings")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .gap(px(8.0))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("print.title").to_string()),
+                    )
+                    .child(settings_row(
+                        self.loc.get("print.paper"),
+                        div().flex().gap(px(4.0)).children(
+                            npp_core::pdf::PaperSize::all()
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| {
+                                    toggle_chip(
+                                        p.label().to_string(),
+                                        ("set-paper", i),
+                                        *p == ps.paper,
+                                        cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.print_settings_draft.paper =
+                                                npp_core::pdf::PaperSize::all()[i];
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.font_size"),
+                        stepper(
+                            format!("{}", ps.font_size),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.font_size =
+                                    (this.print_settings_draft.font_size - 1).max(6);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.font_size =
+                                    (this.print_settings_draft.font_size + 1).min(24);
+                                cx.notify();
+                            }),
+                            "set-print-font-dec",
+                            "set-print-font-inc",
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.margin"),
+                        stepper(
+                            format!("{}", ps.margin_top),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.margin_top =
+                                    (this.print_settings_draft.margin_top - 5).max(10);
+                                this.print_settings_draft.margin_bottom =
+                                    this.print_settings_draft.margin_top;
+                                this.print_settings_draft.margin_left =
+                                    this.print_settings_draft.margin_top;
+                                this.print_settings_draft.margin_right =
+                                    this.print_settings_draft.margin_top;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.margin_top =
+                                    (this.print_settings_draft.margin_top + 5).min(150);
+                                this.print_settings_draft.margin_bottom =
+                                    this.print_settings_draft.margin_top;
+                                this.print_settings_draft.margin_left =
+                                    this.print_settings_draft.margin_top;
+                                this.print_settings_draft.margin_right =
+                                    this.print_settings_draft.margin_top;
+                                cx.notify();
+                            }),
+                            "set-print-margin-dec",
+                            "set-print-margin-inc",
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header"),
+                        toggle_chip(
+                            if ps.header { "On" } else { "Off" },
+                            "set-print-header",
+                            ps.header,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.header =
+                                    !this.print_settings_draft.header;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "print-cancel",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.print_settings_open = false;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.apply").to_string(),
+                                "print-ok",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.print_settings_open = false;
+                                    let settings = this.print_settings_draft;
+                                    this.print_active_with_settings(settings, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
     fn render_settings_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let tab_width = self.settings_draft.tab_width;
         let use_spaces = self.settings_draft.use_spaces;

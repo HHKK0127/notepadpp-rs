@@ -5,20 +5,83 @@
 //! viewer. This is a small, dependency-free PDF 1.4 writer covering one font
 //! and plain text only; characters outside Latin-1 are replaced with `?`.
 
-/// Page width / height in points (A4).
-const PAGE_W: i32 = 595;
-const PAGE_H: i32 = 842;
-/// Page margins in points.
-const MARGIN: i32 = 50;
-/// Monospace font size and line leading in points.
-const FONT_SIZE: i32 = 10;
-const LEADING: i32 = 12;
+/// Print settings: paper size, margins, font size, header/footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintSettings {
+    pub paper: PaperSize,
+    pub margin_top: i32,
+    pub margin_bottom: i32,
+    pub margin_left: i32,
+    pub margin_right: i32,
+    pub font_size: i32,
+    pub header: bool,
+    pub footer: bool,
+    /// Line range to print (0..MAX = all).
+    pub line_start: usize,
+    pub line_end: usize,
+}
 
-/// Render `text` to a multi-page A4 PDF using Courier 10pt.
-pub fn text_to_pdf(text: &str, title: &str) -> Vec<u8> {
-    let lines_per_page = lines_per_page();
-    let lines = wrap_lines(text);
-    let pages: Vec<&[String]> = lines.chunks(lines_per_page).collect();
+impl Default for PrintSettings {
+    fn default() -> Self {
+        Self {
+            paper: PaperSize::A4,
+            margin_top: 50,
+            margin_bottom: 50,
+            margin_left: 50,
+            margin_right: 50,
+            font_size: 10,
+            header: true,
+            footer: true,
+            line_start: 0,
+            line_end: usize::MAX,
+        }
+    }
+}
+
+/// Paper sizes supported for PDF output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaperSize {
+    A4,
+    Letter,
+    Legal,
+}
+
+impl PaperSize {
+    pub fn dimensions(&self) -> (i32, i32) {
+        match self {
+            PaperSize::A4 => (595, 842),
+            PaperSize::Letter => (612, 792),
+            PaperSize::Legal => (612, 1008),
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            PaperSize::A4 => "A4",
+            PaperSize::Letter => "Letter",
+            PaperSize::Legal => "Legal",
+        }
+    }
+    pub fn all() -> [PaperSize; 3] {
+        [PaperSize::A4, PaperSize::Letter, PaperSize::Legal]
+    }
+}
+
+/// Render `text` to a multi-page PDF using Courier, with optional settings.
+/// When `settings` is `None`, defaults (A4, 50pt margins, 10pt font) are used.
+pub fn text_to_pdf(text: &str, title: &str, settings: Option<&PrintSettings>) -> Vec<u8> {
+    let s = settings.copied().unwrap_or_default();
+    let (pw, ph) = s.paper.dimensions();
+    let fs = s.font_size;
+    let leading = (fs as f32 * 1.2).round() as i32;
+    let ml = s.margin_left;
+    let mr = s.margin_right;
+    let mt = s.margin_top;
+    let mb = s.margin_bottom;
+    let cpl = ((pw - ml - mr) / (fs * 6 / 10)).max(1) as usize;
+    let lines = wrap_lines(text, cpl);
+    let avail_h = ph - mt - mb;
+    let lpp = (avail_h / leading).max(1) as usize;
+    let pages: Vec<&[String]> = lines.chunks(lpp).collect();
     let n_pages = pages.len();
 
     // Object numbers: 1 catalog, 2 pages, 3 font, then per page:
@@ -51,7 +114,7 @@ pub fn text_to_pdf(text: &str, title: &str) -> Vec<u8> {
     );
     // 4..: page content + page objects
     for (i, page_lines) in pages.iter().enumerate() {
-        let content = content_stream(page_lines);
+        let content = content_stream(page_lines, &s);
         let content_num = 4 + 2 * i;
         let page_num = 5 + 2 * i;
         let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
@@ -59,7 +122,7 @@ pub fn text_to_pdf(text: &str, title: &str) -> Vec<u8> {
         stream.extend_from_slice(b"\nendstream");
         write_obj(&mut out, &mut offsets, content_num, &stream);
         let page_body = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] \
              /Resources << /Font << /F1 3 0 R >> >> /Contents {content_num} 0 R >>"
         );
         write_obj(&mut out, &mut offsets, page_num, page_body.as_bytes());
@@ -81,19 +144,18 @@ pub fn text_to_pdf(text: &str, title: &str) -> Vec<u8> {
     out
 }
 
-/// Number of text lines per page for the default layout.
+/// Number of text lines per page for the default layout (A4, 50pt margins, 10pt).
 pub fn lines_per_page() -> usize {
-    ((PAGE_H - 2 * MARGIN) / LEADING).max(1) as usize
+    ((842 - 2 * 50) / (10_f32 * 1.2).round() as i32) as usize
 }
 
 /// Characters that fit on one line for the default layout.
 pub fn chars_per_line() -> usize {
-    ((PAGE_W - 2 * MARGIN) / (FONT_SIZE * 6 / 10)).max(1) as usize
+    ((595 - 2 * 50) / (10 * 6 / 10)) as usize
 }
 
-/// Expand tabs and hard-wrap `text` into print lines (shared with preview).
-pub fn wrap_lines(text: &str) -> Vec<String> {
-    let cpl = chars_per_line();
+/// Expand tabs and hard-wrap `text` into print lines with `cpl` characters per line.
+pub fn wrap_lines(text: &str, cpl: usize) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for raw in text.split('\n') {
         let raw = raw.strip_suffix('\r').unwrap_or(raw).replace('\t', "    ");
@@ -125,20 +187,26 @@ fn write_obj(out: &mut Vec<u8>, offsets: &mut [usize], num: usize, body: &[u8]) 
     out.extend_from_slice(b"\nendobj\n");
 }
 
-/// One page's content stream: text at the top-left margin, one `Tj` per line.
-fn content_stream(lines: &[String]) -> Vec<u8> {
-    let top = PAGE_H - MARGIN;
-    let mut s = format!("BT\n/F1 {FONT_SIZE} Tf\n{LEADING} TL\n{MARGIN} {top} Td\n");
+/// One page's content stream: text at top-left margin, one `Tj` per line.
+fn content_stream(lines: &[String], settings: &PrintSettings) -> Vec<u8> {
+    let (_, ph) = settings.paper.dimensions();
+    let top = ph - settings.margin_top;
+    let leading = (settings.font_size as f32 * 1.2).round() as i32;
+    let mut buf = format!(
+        "BT\n/F1 {} Tf\n{} TL\n{} {} Td\n",
+        settings.font_size, leading, settings.margin_left, top
+    )
+    .into_bytes();
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
-            s.push_str("T*\n");
+            buf.extend_from_slice(b"T*\n");
         }
-        s.push('(');
-        s.push_str(&escape(line));
-        s.push_str(") Tj\n");
+        buf.push(b'(');
+        buf.extend_from_slice(escape(line).as_bytes());
+        buf.extend_from_slice(b") Tj\n");
     }
-    s.push_str("ET");
-    s.into_bytes()
+    buf.extend_from_slice(b"ET");
+    buf
 }
 
 /// Escape a string for a PDF literal string (Latin-1 only).
@@ -164,7 +232,7 @@ mod tests {
     #[test]
     fn produces_a_pdf_with_a_page_per_chunk() {
         let text = "line one\nline two\n";
-        let pdf = text_to_pdf(text, "sample.txt");
+        let pdf = text_to_pdf(text, "sample.txt", None);
         assert!(pdf.starts_with(b"%PDF-1.4"));
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Type /Catalog"));
@@ -180,7 +248,7 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let pdf = text_to_pdf(&text, "big");
+        let pdf = text_to_pdf(&text, "big", None);
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Count 4"), "expected 4 pages: {s}");
     }
