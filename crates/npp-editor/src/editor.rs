@@ -838,16 +838,81 @@ impl EditorState {
             return;
         }
         let (line, col) = self.line_col();
-        let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
+        let (line_start, line_end) = self.line_char_range(line).unwrap_or((0, 0));
         let before = self.text_in_char_range(line_start, line_start + col);
         let indent: String = before
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
-        let mut text = String::with_capacity(indent.len() + 1);
+        // Increase the indent when the line opens a block (brace or, for
+        // Python, a trailing colon).
+        let last = before.trim_end().chars().last();
+        let is_python = self.language.lexer() == "python";
+        let opens =
+            matches!(last, Some('{') | Some('[') | Some('(')) || (is_python && last == Some(':'));
+        let unit = self.indent_unit();
+        // When a matching closer follows the caret (`{|}`), split the braces
+        // onto their own lines and leave the caret on the indented middle line.
+        let after = self.text_in_char_range(line_start + col, line_end);
+        let matching_close = match last {
+            Some('{') => Some('}'),
+            Some('[') => Some(']'),
+            Some('(') => Some(')'),
+            _ => None,
+        };
+        if !is_python && opens && after.chars().next() == matching_close {
+            let start = self.head;
+            let text = format!("\n{indent}{unit}\n{indent}");
+            self.insert_str(&text);
+            let caret = start + 1 + indent.chars().count() + unit.chars().count();
+            self.set_cursor(caret, false);
+            return;
+        }
+        let mut text = String::with_capacity(indent.len() + unit.len() + 1);
         text.push('\n');
         text.push_str(&indent);
+        if opens {
+            text.push_str(&unit);
+        }
         self.insert_str(&text);
+    }
+
+    /// One indent unit: a tab, or `tab_width` spaces when "use spaces" is on.
+    pub fn indent_unit(&self) -> String {
+        if self.use_spaces {
+            " ".repeat(self.tab_width.max(1))
+        } else {
+            "\t".to_string()
+        }
+    }
+
+    /// Remove one indent unit from the current line when a closing brace is
+    /// typed on a line that otherwise contains only whitespace. Returns whether
+    /// anything changed.
+    pub fn dedent_for_closing(&mut self) -> bool {
+        if !self.auto_indent {
+            return false;
+        }
+        let (line, col) = self.line_col();
+        let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
+        let before = self.text_in_char_range(line_start, line_start + col);
+        // Only dedent when the line so far is whitespace only.
+        if !before.chars().all(|c| c == ' ' || c == '\t') || before.is_empty() {
+            return false;
+        }
+        let unit = self.indent_unit();
+        if let Some(stripped) = before.strip_suffix(&unit) {
+            let new_len = stripped.chars().count();
+            let start = line_start + new_len;
+            self.replace_chars(start, line_start + before.chars().count(), "");
+            true
+        } else if before.ends_with('\t') {
+            let start = line_start + before.chars().count() - 1;
+            self.replace_chars(start, line_start + before.chars().count(), "");
+            true
+        } else {
+            false
+        }
     }
 
     /// Number of spaces needed to reach the next tab stop from `col`.
@@ -1692,6 +1757,40 @@ mod tests {
 
     fn editor_with(text: &str) -> EditorState {
         EditorState::from_document(Document::from_text(text))
+    }
+
+    #[test]
+    fn auto_indent_after_opening_brace() {
+        let mut ed = editor_with("fn f() {");
+        ed.set_use_spaces(true);
+        ed.set_tab_width(4);
+        ed.set_cursor(8, false); // end of line
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "fn f() {\n    ");
+    }
+
+    #[test]
+    fn enter_between_braces_splits_lines() {
+        let mut ed = editor_with("{}");
+        ed.set_use_spaces(true);
+        ed.set_tab_width(4);
+        ed.set_cursor(1, false); // between { and }
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "{\n    \n}");
+        // Caret sits at the end of the indented middle line.
+        assert_eq!(ed.line_col(), (1, 4));
+    }
+
+    #[test]
+    fn closing_brace_dedents() {
+        let mut ed = editor_with("if x {");
+        ed.set_use_spaces(true);
+        ed.set_tab_width(4);
+        ed.set_cursor(6, false);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "if x {\n    ");
+        assert!(ed.dedent_for_closing());
+        assert_eq!(ed.text(), "if x {\n");
     }
 
     #[test]

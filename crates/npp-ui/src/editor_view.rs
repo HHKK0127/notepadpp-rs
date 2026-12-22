@@ -2259,6 +2259,13 @@ impl EntityInputHandler for EditorView {
             let end = self.state.utf16_to_char(range.end);
             self.state.replace_chars(start, end, new_text);
         } else {
+            // Dedent a whitespace-only line before typing a closing brace.
+            if let Some(ch) = single
+                && matches!(ch, '}' | ']' | ')')
+                && !self.state.has_extra_carets()
+            {
+                self.state.dedent_for_closing();
+            }
             self.state.insert_str_multi(new_text);
         }
         self.marked_range = None;
