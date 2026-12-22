@@ -59,6 +59,8 @@ actions!(
         ToggleDocumentMap,
         OpenWorkspace,
         SaveWorkspace,
+        NavigateBack,
+        NavigateForward,
     ]
 );
 
@@ -335,6 +337,7 @@ pub struct NotepadApp {
     dynamic_plugins: npp_plugin::dynamic::DynamicPlugins,
     /// Crash-recovery backup manager.
     backups: npp_core::BackupManager,
+    file_watcher: npp_core::filewatch::FileWatcher,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -349,6 +352,9 @@ pub struct NotepadApp {
     macros: Vec<crate::macros::NamedMacro>,
     macro_name_open: bool,
     macro_name_input: gpui::Entity<TextInput>,
+    /// Navigation history (cursor positions) for Alt+Left/Right.
+    nav_history: Vec<(usize, usize)>,
+    nav_history_index: usize,
     macro_manage_open: bool,
     // ---- run dialog --------------------------------------------------------
     run_open: bool,
@@ -449,6 +455,7 @@ impl NotepadApp {
                 &Config::config_dir().join("plugins"),
             ),
             backups: npp_core::BackupManager::new_default(),
+            file_watcher: npp_core::filewatch::FileWatcher::new(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -460,6 +467,8 @@ impl NotepadApp {
             macros: crate::macros::load(),
             macro_name_open: false,
             macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
+            nav_history: Vec::new(),
+            nav_history_index: 0,
             macro_manage_open: false,
             run_open: false,
             run_command: cx.new(|cx| TextInput::new("Run command", cx)),
@@ -637,6 +646,10 @@ impl NotepadApp {
         let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
         self.subscriptions.push(subscription);
         let word_wrap = self.config.word_wrap;
+        // Watch the file for external changes.
+        if let Some(path) = view.read(cx).state.path() {
+            self.file_watcher.watch(path);
+        }
         view.update(cx, |v, cx| v.set_word_wrap(word_wrap, cx));
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
@@ -1064,6 +1077,52 @@ impl NotepadApp {
     }
 
     /// Pin/unpin the active tab.
+    fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        if self.nav_history_index > 0 {
+            self.nav_history_index -= 1;
+            let (line, col) = self.nav_history[self.nav_history_index];
+            self.go_to_line_col(line, col, cx);
+        }
+        cx.notify();
+    }
+
+    fn navigate_forward(&mut self, cx: &mut Context<Self>) {
+        if self.nav_history_index + 1 < self.nav_history.len() {
+            self.nav_history_index += 1;
+            let (line, col) = self.nav_history[self.nav_history_index];
+            self.go_to_line_col(line, col, cx);
+        }
+        cx.notify();
+    }
+
+    /// Record a navigation point when the cursor moves.
+    fn record_nav(&mut self, cx: &Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+            let (line, col) = view.read(cx).state.line_col();
+            let pos = (line, col);
+            if self.nav_history.last() != Some(&pos) {
+                self.nav_history.truncate(self.nav_history_index + 1);
+                self.nav_history.push(pos);
+                self.nav_history_index = self.nav_history.len() - 1;
+                if self.nav_history.len() > 50 {
+                    self.nav_history.remove(0);
+                    self.nav_history_index = self.nav_history.len() - 1;
+                }
+            }
+        }
+    }
+
+    /// Move cursor to (line, col).
+    fn go_to_line_col(&mut self, line: usize, col: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+            view.update(cx, |v, cx| {
+                let char_idx = v.state.line_char_range(line).map(|(s, _)| s).unwrap_or(0);
+                v.state.set_cursor(char_idx + col, false);
+                cx.notify();
+            });
+        }
+    }
+
     fn toggle_tab_pin(&mut self, cx: &mut Context<Self>) {
         let index = self.active_index();
         if let Some(tab) = self.tabs.get_mut(index) {
@@ -5517,6 +5576,7 @@ impl NotepadApp {
     }
 
     /// Append the rows of `dir` to `out` (recursive, depth-limited).
+    #[allow(clippy::only_used_in_recursion)]
     fn folder_rows(
         &self,
         dir: &std::path::Path,
@@ -6635,6 +6695,13 @@ impl Render for NotepadApp {
                 self.open_path(path, cx);
             }
         }
+        // Check for external file changes.
+        if !self.file_watcher.is_empty() {
+            for changed in self.file_watcher.changed() {
+                self.status_message =
+                    Some(format!("File changed externally: {}", changed.display()));
+            }
+        }
         if let Some(tab) = self.tabs.get(self.active_index()) {
             let v = tab.view.read(cx);
             let name = v
@@ -7108,6 +7175,8 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new(kb("split", "ctrl-\\"), ToggleSplit, None),
         KeyBinding::new(kb("outline", "ctrl-shift-o"), ToggleOutline, None),
         KeyBinding::new(kb("document_map", "ctrl-shift-m"), ToggleDocumentMap, None),
+        KeyBinding::new(kb("navigate_back", "alt-left"), NavigateBack, None),
+        KeyBinding::new(kb("navigate_forward", "alt-right"), NavigateForward, None),
         KeyBinding::new(kb("column_editor", "alt-c"), OpenColumnEditor, None),
         KeyBinding::new(kb("macro_record", "ctrl-shift-r"), MacroRecord, None),
         KeyBinding::new(kb("macro_play", "ctrl-shift-p"), MacroPlay, None),
