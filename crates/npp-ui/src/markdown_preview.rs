@@ -1,197 +1,294 @@
-//! Markdown preview renderer using `pulldown-cmark`.
+//! Markdown preview renderer built on `pulldown-cmark`.
 //!
-//! Converts a Markdown string into a GPUI element tree for a split-pane preview.
+//! Upstream reference: Mark Text (`marktext`) renders CommonMark/GFM documents
+//! in a read-only pane beside the source. This module converts the parser's
+//! event stream into a GPUI element tree for that split-pane preview.
 
-use gpui::{Div, Hsla, ParentElement, Pixels, Styled, div, px, rgb};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use gpui::{
+    Div, Font, FontFallbacks, FontStyle, FontWeight, Hsla, ParentElement, Pixels, SharedString,
+    StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle, div, px, rgb,
+};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::theme;
 
 /// Render a Markdown document into a GPUI element tree.
-pub fn render_markdown(text: &str) -> Div {
-    let mut options = Options::all();
-    options.remove(pulldown_cmark::Options::ENABLE_TABLES);
-    let parser = Parser::new_ext(text, options);
-
-    let mut ctx = RenderCtx::new();
-
-    for event in parser {
-        ctx.push_event(event);
-    }
-    ctx.flush_code_block();
-    ctx.flush_paragraph();
+///
+/// `font_family` is the editor's configured font, reused so the preview has the
+/// same glyph coverage (including the CJK fallback chain).
+pub fn render_markdown(text: &str, font_family: &str) -> Div {
+    let blocks = parse_markdown(text);
+    let family = font_family.to_string();
+    let fallbacks = crate::editor_view::fallback_fonts();
 
     let mut root = div().flex().flex_col().p(px(16.0));
-
-    for el in ctx.elements {
-        root = root.child(el.render());
+    for block in blocks {
+        root = root.child(render_block(&block, &family, &fallbacks));
     }
     root
 }
 
 // ---------------------------------------------------------------------------
-// Internal element types
+// Document model
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-enum MdBlock {
-    Heading { level: u8, content: String },
-    Paragraph(String),
-    CodeBlock { text: String },
-    CodeInline(String),
-    BulletItem { depth: usize, content: String },
-    ThematicBreak,
-    BlockQuote(String),
-    Html(String),
+/// Inline formatting flags accumulated from the parser's tag stack.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    link: bool,
 }
 
-impl MdBlock {
-    fn render(&self) -> Div {
-        let fg = hsl(0x1A1A1A);
-        let bg = hsl(0xF0F0F0);
-        match self {
-            MdBlock::Heading { level, content } => {
-                let sz = heading_px(*level);
-                div()
-                    .mt(px(8.0))
-                    .mb(px(4.0))
-                    .text_size(sz)
-                    .text_color(fg)
-                    .child(content.clone())
-            }
-            MdBlock::Paragraph(s) => div()
-                .mb(px(4.0))
-                .text_size(px(14.0))
-                .text_color(fg)
-                .child(s.clone()),
-            MdBlock::CodeBlock { text } => div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .my(px(4.0))
-                .font_family("monospace")
-                .text_size(px(13.0))
-                .text_color(fg)
-                .bg(bg)
-                .child(text.clone()),
-            MdBlock::CodeInline(text) => div()
-                .px(px(2.0))
-                .font_family("monospace")
-                .text_size(px(13.0))
-                .bg(bg)
-                .child(text.clone()),
-            MdBlock::BulletItem { depth, content } => {
-                let indent = px(16.0 + 12.0 * *depth as f32);
-                div()
-                    .flex()
-                    .flex_row()
-                    .child(div().w(indent).child("•"))
-                    .child(div().flex_1().text_color(fg).child(content.clone()))
-            }
-            MdBlock::BlockQuote(s) => div()
-                .flex()
-                .flex_row()
-                .child(div().w(px(4.0)).mr(px(8.0)).bg(hsl(0xCCCCCC)))
-                .child(div().flex_1().text_color(hsl(0x555555)).child(s.clone())),
-            MdBlock::ThematicBreak => div().w_full().h(px(1.0)).my(px(8.0)).bg(hsl(0xCCCCCC)),
-            MdBlock::Html(text) => div()
-                .px(px(8.0))
-                .py(px(4.0))
-                .font_family("monospace")
-                .text_size(px(12.0))
-                .text_color(hsl(0x888888))
-                .child(text.clone()),
+/// A contiguous run of text sharing one inline style.
+#[derive(Clone, Debug)]
+struct Run {
+    text: String,
+    style: InlineStyle,
+}
+
+impl Run {
+    fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: InlineStyle::default(),
+        }
+    }
+
+    fn styled(text: impl Into<String>, style: InlineStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
         }
     }
 }
 
-fn heading_px(level: u8) -> Pixels {
-    px(match level {
-        1 => 22.0,
-        2 => 18.0,
-        3 => 16.0,
-        4 => 15.0,
-        _ => 14.0,
-    })
+/// A block-level element produced from the Markdown event stream.
+#[derive(Clone, Debug)]
+enum MdBlock {
+    Heading {
+        level: u8,
+        runs: Vec<Run>,
+    },
+    Paragraph(Vec<Run>),
+    CodeBlock {
+        lang: Option<String>,
+        text: String,
+    },
+    ListItem {
+        depth: usize,
+        marker: String,
+        runs: Vec<Run>,
+    },
+    Quote(Vec<Vec<Run>>),
+    Table(Vec<TableRow>),
+    Rule,
 }
 
-fn hsl(c: u32) -> Hsla {
-    Hsla::from(rgb(c))
+/// One table row; `header` rows are rendered bold.
+#[derive(Clone, Debug)]
+struct TableRow {
+    header: bool,
+    cells: Vec<Vec<Run>>,
 }
 
 // ---------------------------------------------------------------------------
 // Parser
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ListState {
+    ordered: bool,
+    next: u64,
+}
+
+struct TableState {
+    rows: Vec<TableRow>,
+    current_row: Vec<Vec<Run>>,
+    current_cell: Vec<Run>,
+    in_cell: bool,
+    header: bool,
+}
+
+impl TableState {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            current_row: Vec::new(),
+            current_cell: Vec::new(),
+            in_cell: false,
+            header: false,
+        }
+    }
+}
+
+#[derive(Default)]
 struct RenderCtx {
-    elements: Vec<MdBlock>,
-    list_depth: usize,
+    blocks: Vec<MdBlock>,
+    inline: Vec<Run>,
+    style: InlineStyle,
+    heading_level: Option<u8>,
+    list_stack: Vec<ListState>,
+    item_marker: Option<String>,
     in_code_block: bool,
     code_block_text: String,
-    paragraph_buf: String,
+    code_block_lang: Option<String>,
     in_blockquote: bool,
+    quote_paragraphs: Vec<Vec<Run>>,
+    table: Option<TableState>,
+    in_image: bool,
+    image_alt: String,
+    image_url: String,
+}
+
+fn parse_markdown(text: &str) -> Vec<MdBlock> {
+    let mut options = Options::all();
+    options.remove(Options::ENABLE_SMART_PUNCTUATION);
+    let mut ctx = RenderCtx::default();
+    for event in Parser::new_ext(text, options) {
+        ctx.push_event(event);
+    }
+    ctx.flush_inline();
+    ctx.flush_code_block();
+    ctx.blocks
 }
 
 impl RenderCtx {
-    fn new() -> Self {
-        Self {
-            elements: Vec::new(),
-            list_depth: 0,
-            in_code_block: false,
-            code_block_text: String::new(),
-            paragraph_buf: String::new(),
-            in_blockquote: false,
-        }
-    }
-
     fn push_event(&mut self, event: Event<'_>) {
         match event {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag_end) => self.end_tag(tag_end),
             Event::Text(t) => self.text(&t),
-            Event::Code(t) => {
-                self.flush_paragraph();
-                self.elements.push(MdBlock::CodeInline(t.to_string()));
-            }
+            Event::Code(t) => self.push_inline(
+                &t,
+                InlineStyle {
+                    code: true,
+                    ..self.style
+                },
+            ),
+            Event::InlineHtml(t) => self.push_inline(&t, self.style),
             Event::Html(t) => {
-                self.flush_paragraph();
-                self.elements.push(MdBlock::Html(t.to_string()));
+                self.flush_inline();
+                self.blocks
+                    .push(MdBlock::Paragraph(vec![Run::plain(t.to_string())]));
             }
+            Event::InlineMath(t) => self.push_inline(
+                &format!("${t}$"),
+                InlineStyle {
+                    code: true,
+                    ..self.style
+                },
+            ),
+            Event::DisplayMath(t) => {
+                self.flush_inline();
+                self.blocks.push(MdBlock::CodeBlock {
+                    lang: None,
+                    text: t.to_string(),
+                });
+            }
+            Event::SoftBreak => self.push_inline(" ", self.style),
+            Event::HardBreak => self.push_inline("\n", self.style),
             Event::Rule => {
-                self.flush_paragraph();
-                self.elements.push(MdBlock::ThematicBreak);
+                self.flush_inline();
+                self.blocks.push(MdBlock::Rule);
             }
-            _ => {}
+            Event::TaskListMarker(checked) => {
+                if let Some(marker) = &mut self.item_marker {
+                    let box_mark = if checked { "[x] " } else { "[ ] " };
+                    *marker = format!("{box_mark}{marker}");
+                }
+            }
+            Event::FootnoteReference(name) => {
+                self.push_inline(
+                    &format!("[^{name}]"),
+                    InlineStyle {
+                        link: true,
+                        ..self.style
+                    },
+                );
+            }
         }
     }
 
     fn start_tag(&mut self, tag: Tag<'_>) {
         match tag {
+            Tag::Paragraph => self.flush_inline(),
             Tag::Heading { level, .. } => {
-                self.flush_paragraph();
-                let lvl = match level {
-                    pulldown_cmark::HeadingLevel::H1 => 1,
-                    pulldown_cmark::HeadingLevel::H2 => 2,
-                    pulldown_cmark::HeadingLevel::H3 => 3,
-                    pulldown_cmark::HeadingLevel::H4 => 4,
-                    pulldown_cmark::HeadingLevel::H5 => 5,
-                    pulldown_cmark::HeadingLevel::H6 => 6,
-                };
-                self.paragraph_buf = format!("H{} ", lvl);
-            }
-            Tag::Paragraph => {
-                self.flush_paragraph();
-            }
-            Tag::List(_) => {
-                self.flush_paragraph();
-                self.list_depth += 1;
-            }
-            Tag::Item => {}
-            Tag::CodeBlock(_kind) => {
-                self.flush_paragraph();
-                self.in_code_block = true;
-                self.code_block_text.clear();
+                self.flush_inline();
+                self.heading_level = Some(heading_level(level));
             }
             Tag::BlockQuote(_) => {
-                self.flush_paragraph();
+                self.flush_inline();
                 self.in_blockquote = true;
+            }
+            Tag::List(start) => {
+                self.flush_inline();
+                self.list_stack.push(ListState {
+                    ordered: start.is_some(),
+                    next: start.unwrap_or(1),
+                });
+            }
+            Tag::Item => {
+                self.flush_inline();
+                let marker = match self.list_stack.last_mut() {
+                    Some(list) if list.ordered => {
+                        let n = list.next;
+                        list.next += 1;
+                        format!("{n}.")
+                    }
+                    Some(_) => match self.list_stack.len() {
+                        1 => "•".to_string(),
+                        2 => "◦".to_string(),
+                        _ => "▪".to_string(),
+                    },
+                    None => "•".to_string(),
+                };
+                self.item_marker = Some(marker);
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush_inline();
+                self.in_code_block = true;
+                self.code_block_text.clear();
+                self.code_block_lang = match kind {
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_string)
+                        .filter(|s| !s.is_empty()),
+                    CodeBlockKind::Indented => None,
+                };
+            }
+            Tag::Table(_) => {
+                self.flush_inline();
+                self.table = Some(TableState::new());
+            }
+            Tag::TableHead => {
+                if let Some(t) = &mut self.table {
+                    t.header = true;
+                    t.current_row.clear();
+                }
+            }
+            Tag::TableRow => {
+                if let Some(t) = &mut self.table {
+                    t.current_row.clear();
+                }
+            }
+            Tag::TableCell => {
+                if let Some(t) = &mut self.table {
+                    t.current_cell.clear();
+                    t.in_cell = true;
+                }
+            }
+            Tag::Emphasis => self.style.italic = true,
+            Tag::Strong => self.style.bold = true,
+            Tag::Strikethrough => self.style.strike = true,
+            Tag::Link { .. } => self.style.link = true,
+            Tag::Image { dest_url, .. } => {
+                self.in_image = true;
+                self.image_alt.clear();
+                self.image_url = dest_url.to_string();
             }
             _ => {}
         }
@@ -199,87 +296,140 @@ impl RenderCtx {
 
     fn end_tag(&mut self, tag: TagEnd) {
         match tag {
+            TagEnd::Paragraph => self.flush_inline(),
             TagEnd::Heading(_) => {
-                let content = self.paragraph_buf.clone();
-                self.paragraph_buf.clear();
-                let level = if content.starts_with("H") {
-                    content
-                        .chars()
-                        .nth(1)
-                        .and_then(|c| c.to_digit(10))
-                        .unwrap_or(1) as u8
-                } else {
-                    1
-                };
-                let text = content
-                    .strip_prefix(&format!("H{} ", level))
-                    .unwrap_or(&content)
-                    .to_string();
-                self.elements.push(MdBlock::Heading {
-                    level,
-                    content: text,
-                });
-            }
-            TagEnd::Paragraph => {
-                self.flush_paragraph();
-            }
-            TagEnd::List(_) => {
-                if self.list_depth > 0 {
-                    self.list_depth -= 1;
-                }
-            }
-            TagEnd::CodeBlock => {
-                self.flush_code_block();
+                self.flush_inline();
+                self.heading_level = None;
             }
             TagEnd::BlockQuote(_) => {
-                if self.in_blockquote {
-                    let content = self.paragraph_buf.clone();
-                    self.paragraph_buf.clear();
-                    if !content.is_empty() {
-                        self.elements.push(MdBlock::BlockQuote(content));
-                    }
-                    self.in_blockquote = false;
+                self.flush_inline();
+                self.in_blockquote = false;
+                let paragraphs = std::mem::take(&mut self.quote_paragraphs);
+                if !paragraphs.is_empty() {
+                    self.blocks.push(MdBlock::Quote(paragraphs));
                 }
             }
-            TagEnd::Item if self.list_depth > 0 => {
-                let content = self.paragraph_buf.clone();
-                self.paragraph_buf.clear();
-                if !content.is_empty() {
-                    self.elements.push(MdBlock::BulletItem {
-                        depth: self.list_depth,
-                        content,
-                    });
+            TagEnd::List(_) => {
+                self.list_stack.pop();
+            }
+            TagEnd::Item => {
+                self.flush_inline();
+                self.item_marker = None;
+            }
+            TagEnd::CodeBlock => self.flush_code_block(),
+            TagEnd::TableHead => {
+                self.flush_table_row();
+                if let Some(t) = &mut self.table {
+                    t.header = false;
                 }
+            }
+            TagEnd::TableRow => self.flush_table_row(),
+            TagEnd::TableCell => {
+                self.flush_inline();
+                if let Some(t) = &mut self.table {
+                    let cell = std::mem::take(&mut t.current_cell);
+                    t.current_row.push(cell);
+                    t.in_cell = false;
+                }
+            }
+            TagEnd::Table => {
+                if let Some(t) = self.table.take()
+                    && !t.rows.is_empty()
+                {
+                    self.blocks.push(MdBlock::Table(t.rows));
+                }
+            }
+            TagEnd::Emphasis => self.style.italic = false,
+            TagEnd::Strong => self.style.bold = false,
+            TagEnd::Strikethrough => self.style.strike = false,
+            TagEnd::Link => self.style.link = false,
+            TagEnd::Image => {
+                self.in_image = false;
+                let alt = self.image_alt.trim().to_string();
+                let label = if alt.is_empty() {
+                    "[image]".to_string()
+                } else {
+                    format!("[image: {alt}]")
+                };
+                let mut runs = vec![Run::styled(
+                    label,
+                    InlineStyle {
+                        link: true,
+                        ..InlineStyle::default()
+                    },
+                )];
+                if !self.image_url.is_empty() {
+                    runs.push(Run::plain(format!(" {}", self.image_url)));
+                }
+                self.blocks.push(MdBlock::Paragraph(runs));
             }
             _ => {}
         }
     }
 
-    fn text(&mut self, s: &str) {
-        if self.in_code_block {
-            self.code_block_text.push_str(s);
-        } else {
-            self.paragraph_buf.push_str(s);
+    fn flush_table_row(&mut self) {
+        if let Some(t) = &mut self.table {
+            let cells = std::mem::take(&mut t.current_row);
+            if !cells.is_empty() {
+                t.rows.push(TableRow {
+                    header: t.header,
+                    cells,
+                });
+            }
         }
     }
 
-    fn flush_paragraph(&mut self) {
-        if !self.paragraph_buf.is_empty() {
-            let s = self.paragraph_buf.trim().to_string();
-            self.paragraph_buf.clear();
-            if !s.is_empty() {
-                if self.in_blockquote {
-                    self.elements.push(MdBlock::BlockQuote(s));
-                } else if self.list_depth > 0 {
-                    self.elements.push(MdBlock::BulletItem {
-                        depth: self.list_depth,
-                        content: s,
-                    });
-                } else {
-                    self.elements.push(MdBlock::Paragraph(s));
-                }
-            }
+    fn text(&mut self, s: &str) {
+        if self.in_image {
+            self.image_alt.push_str(s);
+        } else if self.in_code_block {
+            self.code_block_text.push_str(s);
+        } else {
+            self.push_inline(s, self.style);
         }
+    }
+
+    fn push_inline(&mut self, text: &str, style: InlineStyle) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(last) = self.inline.last_mut()
+            && last.style == style
+        {
+            last.text.push_str(text);
+            return;
+        }
+        self.inline.push(Run::styled(text, style));
+    }
+
+    fn flush_inline(&mut self) {
+        let runs = std::mem::take(&mut self.inline);
+        if runs.is_empty() {
+            return;
+        }
+        if let Some(table) = &mut self.table
+            && table.in_cell
+        {
+            table.current_cell = runs;
+            return;
+        }
+        if let Some(level) = self.heading_level {
+            self.blocks.push(MdBlock::Heading { level, runs });
+            return;
+        }
+        if self.in_blockquote {
+            self.quote_paragraphs.push(runs);
+            return;
+        }
+        if let Some(marker) = self.item_marker.clone() {
+            self.blocks.push(MdBlock::ListItem {
+                depth: self.list_stack.len().saturating_sub(1),
+                marker,
+                runs,
+            });
+            return;
+        }
+        self.blocks.push(MdBlock::Paragraph(runs));
     }
 
     fn flush_code_block(&mut self) {
@@ -287,8 +437,374 @@ impl RenderCtx {
             return;
         }
         self.in_code_block = false;
-        let text = self.code_block_text.clone();
-        self.code_block_text.clear();
-        self.elements.push(MdBlock::CodeBlock { text });
+        let text = std::mem::take(&mut self.code_block_text);
+        let lang = self.code_block_lang.take();
+        self.blocks.push(MdBlock::CodeBlock { lang, text });
+    }
+}
+
+fn heading_level(level: HeadingLevel) -> u8 {
+    match level {
+        HeadingLevel::H1 => 1,
+        HeadingLevel::H2 => 2,
+        HeadingLevel::H3 => 3,
+        HeadingLevel::H4 => 4,
+        HeadingLevel::H5 => 5,
+        HeadingLevel::H6 => 6,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------
+
+fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div {
+    let fg = color(theme::TEXT);
+    let muted = color(theme::TEXT_MUTED);
+    match block {
+        MdBlock::Heading { level, runs } => div()
+            .mt(px(12.0))
+            .mb(px(6.0))
+            .text_size(heading_px(*level))
+            .child(styled_text(runs, family, fallbacks, fg, true)),
+        MdBlock::Paragraph(runs) => div()
+            .mb(px(6.0))
+            .text_size(px(14.0))
+            .child(styled_text(runs, family, fallbacks, fg, false)),
+        MdBlock::CodeBlock { lang, text } => {
+            let code = div()
+                .px(px(12.0))
+                .py(px(8.0))
+                .bg(color(theme::PANEL_BG))
+                .text_size(px(13.0))
+                .child(styled_text(
+                    &[Run::styled(
+                        text.trim_end(),
+                        InlineStyle {
+                            code: true,
+                            ..InlineStyle::default()
+                        },
+                    )],
+                    family,
+                    fallbacks,
+                    fg,
+                    false,
+                ));
+            div()
+                .flex()
+                .flex_col()
+                .my(px(6.0))
+                .children(lang.iter().map(|name| {
+                    div()
+                        .px(px(12.0))
+                        .py(px(2.0))
+                        .bg(color(theme::GUTTER_BG))
+                        .text_size(px(11.0))
+                        .text_color(muted)
+                        .child(name.clone())
+                }))
+                .child(code)
+        }
+        MdBlock::ListItem {
+            depth,
+            marker,
+            runs,
+        } => div()
+            .flex()
+            .flex_row()
+            .mb(px(2.0))
+            .pl(px(8.0 + 16.0 * *depth as f32))
+            .text_size(px(14.0))
+            .child(
+                div()
+                    .w(px(22.0))
+                    .flex_none()
+                    .text_color(muted)
+                    .child(marker.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(styled_text(runs, family, fallbacks, fg, false)),
+            ),
+        MdBlock::Quote(paragraphs) => div()
+            .flex()
+            .flex_row()
+            .my(px(6.0))
+            .child(
+                div()
+                    .w(px(3.0))
+                    .mr(px(10.0))
+                    .flex_none()
+                    .bg(color(theme::CHROME_BORDER)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(14.0))
+                    .children(paragraphs.iter().map(|runs| {
+                        div()
+                            .mb(px(2.0))
+                            .child(styled_text(runs, family, fallbacks, muted, false))
+                    })),
+            ),
+        MdBlock::Table(rows) => {
+            let mut column = div().flex().flex_col().my(px(8.0)).text_size(px(13.0));
+            for row in rows {
+                column = column.child(div().flex().flex_row().w_full().children(
+                    row.cells.iter().map(|cell| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .child(styled_text(cell, family, fallbacks, fg, row.header))
+                    }),
+                ));
+                column = column.child(div().w_full().h(px(1.0)).bg(color(theme::CHROME_BORDER)));
+            }
+            column
+        }
+        MdBlock::Rule => div()
+            .w_full()
+            .h(px(1.0))
+            .my(px(10.0))
+            .bg(color(theme::CHROME_BORDER)),
+    }
+}
+
+fn styled_text(
+    runs: &[Run],
+    family: &str,
+    fallbacks: &FontFallbacks,
+    color: Hsla,
+    force_bold: bool,
+) -> StyledText {
+    let mut text = String::new();
+    let mut text_runs = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        let family_name: SharedString = if run.style.code {
+            "monospace".into()
+        } else {
+            family.to_string().into()
+        };
+        let weight = if run.style.bold || force_bold {
+            FontWeight::BOLD
+        } else {
+            FontWeight::NORMAL
+        };
+        let style = if run.style.italic {
+            FontStyle::Italic
+        } else {
+            FontStyle::Normal
+        };
+        let run_color = if run.style.link {
+            color_of(theme::ACCENT)
+        } else {
+            color
+        };
+        text_runs.push(TextRun {
+            len: run.text.len(),
+            font: Font {
+                family: family_name,
+                features: Default::default(),
+                fallbacks: Some(fallbacks.clone()),
+                weight,
+                style,
+            },
+            color: run_color,
+            background_color: run.style.code.then(|| color_of(theme::PANEL_BG)),
+            underline: run.style.link.then(|| UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(color_of(theme::ACCENT)),
+                wavy: false,
+            }),
+            strikethrough: run.style.strike.then(|| StrikethroughStyle {
+                thickness: px(1.0),
+                color: Some(run_color),
+            }),
+        });
+        text.push_str(&run.text);
+    }
+    if text.is_empty() {
+        text.push(' ');
+        text_runs.push(TextRun {
+            len: 1,
+            font: Font {
+                family: family.to_string().into(),
+                features: Default::default(),
+                fallbacks: Some(fallbacks.clone()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    StyledText::new(text).with_runs(text_runs)
+}
+
+fn heading_px(level: u8) -> Pixels {
+    px(match level {
+        1 => 24.0,
+        2 => 20.0,
+        3 => 17.0,
+        4 => 15.0,
+        _ => 14.0,
+    })
+}
+
+fn color(c: u32) -> Hsla {
+    Hsla::from(rgb(c))
+}
+
+fn color_of(c: u32) -> Hsla {
+    color(c)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heading_level_of(block: &MdBlock) -> Option<(u8, String)> {
+        match block {
+            MdBlock::Heading { level, runs } => {
+                Some((*level, runs.iter().map(|r| r.text.as_str()).collect()))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn parses_headings_and_paragraphs() {
+        let blocks = parse_markdown("# Title\n\nHello world.\n");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(heading_level_of(&blocks[0]), Some((1, "Title".to_string())));
+        match &blocks[1] {
+            MdBlock::Paragraph(runs) => {
+                let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+                assert_eq!(text, "Hello world.");
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn marks_bold_italic_and_code_inline() {
+        let blocks = parse_markdown("a **b** *c* `d` ~~e~~\n");
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let find = |needle: &str| {
+            runs.iter()
+                .find(|r| r.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing run {needle}"))
+        };
+        assert!(find("b").style.bold);
+        assert!(find("c").style.italic);
+        assert!(find("d").style.code);
+        assert!(find("e").style.strike);
+    }
+
+    #[test]
+    fn parses_fenced_code_block_with_language() {
+        let blocks = parse_markdown("```rust\nfn main() {}\n```\n");
+        match &blocks[0] {
+            MdBlock::CodeBlock { lang, text } => {
+                assert_eq!(lang.as_deref(), Some("rust"));
+                assert_eq!(text.trim_end(), "fn main() {}");
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn numbers_ordered_list_items() {
+        let blocks = parse_markdown("1. one\n2. two\n3. three\n");
+        let markers: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { marker, .. } => Some(marker.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers, vec!["1.", "2.", "3."]);
+    }
+
+    #[test]
+    fn parses_task_list_markers() {
+        let blocks = parse_markdown("- [ ] todo\n- [x] done\n");
+        let markers: Vec<String> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { marker, .. } => Some(marker.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers, vec!["[ ] •", "[x] •"]);
+    }
+
+    #[test]
+    fn groups_block_quote_paragraphs() {
+        let blocks = parse_markdown("> first\n>\n> second\n");
+        match &blocks[0] {
+            MdBlock::Quote(paragraphs) => assert_eq!(paragraphs.len(), 2),
+            other => panic!("expected quote, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_links_and_images() {
+        let blocks = parse_markdown("[site](https://example.com)\n\n![logo](img.png)\n");
+        match &blocks[0] {
+            MdBlock::Paragraph(runs) => {
+                assert!(runs.iter().any(|r| r.text == "site" && r.style.link));
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        match &blocks[1] {
+            MdBlock::Paragraph(runs) => {
+                assert!(runs[0].text.contains("logo"));
+                assert!(runs.iter().any(|r| r.text.contains("img.png")));
+            }
+            other => panic!("expected image paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_tables() {
+        let blocks = parse_markdown("| A | B |\n|---|---|\n| 1 | 2 |\n");
+        match &blocks[0] {
+            MdBlock::Table(rows) => {
+                assert_eq!(rows.len(), 2);
+                assert!(rows[0].header);
+                assert_eq!(rows[0].cells.len(), 2);
+                assert!(!rows[1].header);
+                let cell_text =
+                    |cell: &[Run]| -> String { cell.iter().map(|r| r.text.as_str()).collect() };
+                assert_eq!(cell_text(&rows[0].cells[0]), "A");
+                assert_eq!(cell_text(&rows[1].cells[1]), "2");
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_thematic_break() {
+        let blocks = parse_markdown("a\n\n---\n\nb\n");
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Rule)));
     }
 }

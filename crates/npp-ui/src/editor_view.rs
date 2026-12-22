@@ -83,6 +83,16 @@ actions!(
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
+/// Fallback font chain shared by the editor and the Markdown preview.
+pub(crate) fn fallback_fonts() -> FontFallbacks {
+    let list = CJK_FALLBACKS
+        .iter()
+        .chain(FONT_FALLBACKS.iter())
+        .map(|s| (*s).to_string())
+        .collect::<Vec<_>>();
+    FontFallbacks(std::sync::Arc::new(list))
+}
+
 // CJK fallback font families, tried when the primary font lacks glyphs.
 const CJK_FALLBACKS: &[&str] = &[
     "Noto Sans Mono CJK JP",
@@ -779,6 +789,17 @@ impl EditorView {
     /// Whether the line-number gutter is shown.
     pub fn show_line_numbers(&self) -> bool {
         self.show_line_numbers
+    }
+
+    /// Whether the split-pane Markdown preview is visible.
+    pub fn markdown_preview(&self) -> bool {
+        self.show_markdown_preview
+    }
+
+    /// Show or hide the split-pane Markdown preview.
+    pub fn set_markdown_preview(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_markdown_preview = on;
+        cx.notify();
     }
 
     /// Replace the user style overrides (Style Configurator).
@@ -2226,7 +2247,16 @@ impl Render for EditorView {
                             .child(EditorElement { view: cx.entity() }),
                     )
                     .child(div().w(px(1.0)).bg(rgb(theme::CHROME_BORDER)))
-                    .child(div().flex_1().min_w_0().child(self.render_preview(cx)))
+                    .child(
+                        div()
+                            .id("markdown-preview-pane")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_y_scroll()
+                            .bg(rgb(theme::EDITOR_BG))
+                            .child(self.render_preview(cx)),
+                    )
             } else {
                 div().size_full().child(EditorElement { view: cx.entity() })
             })
@@ -2240,7 +2270,7 @@ impl Render for EditorView {
 impl EditorView {
     fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
         let text = self.state.text();
-        crate::markdown_preview::render_markdown(&text)
+        crate::markdown_preview::render_markdown(&text, &self.font_family)
     }
 }
 
@@ -2457,17 +2487,12 @@ impl Element for EditorElement {
         });
         let view = self.view.read(cx);
         let line_height = view.line_height();
-        let fallback_list = CJK_FALLBACKS
-            .iter()
-            .chain(FONT_FALLBACKS.iter())
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>();
         let editor_font = Font {
             family: view.font_family.clone().into(),
             features: gpui::FontFeatures::default(),
             weight: gpui::FontWeight::default(),
             style: gpui::FontStyle::default(),
-            fallbacks: Some(FontFallbacks(std::sync::Arc::new(fallback_list))),
+            fallbacks: Some(fallback_fonts()),
         };
         let content_height = line_height * total_rows as f32;
         let word_wrap = cpr != usize::MAX;

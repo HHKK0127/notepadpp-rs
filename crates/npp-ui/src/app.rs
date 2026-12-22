@@ -199,6 +199,8 @@ enum MenuCommand {
     ToggleWordWrap,
     /// Toggle the line-number gutter for the active document.
     ToggleLineNumbers,
+    /// Toggle the split-pane Markdown preview.
+    ToggleMarkdownPreview,
     /// Toggle OS full screen.
     FullScreen,
     /// Toggle distraction-free mode.
@@ -2965,6 +2967,12 @@ impl NotepadApp {
                     let _ = self.config.save();
                 }
             }
+            MenuCommand::ToggleMarkdownPreview => {
+                if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+                    let on = !view.read(cx).markdown_preview();
+                    view.update(cx, |v, cx| v.set_markdown_preview(on, cx));
+                }
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -3009,6 +3017,13 @@ impl NotepadApp {
                     .tabs
                     .get(self.active_index())
                     .map(|t| t.view.read(cx).show_line_numbers())
+                    .unwrap_or(false);
+            }
+            MenuCommand::ToggleMarkdownPreview => {
+                return self
+                    .tabs
+                    .get(self.active_index())
+                    .map(|t| t.view.read(cx).markdown_preview())
                     .unwrap_or(false);
             }
             _ => {}
@@ -3278,6 +3293,11 @@ impl NotepadApp {
                     MenuCommand::ToggleLineNumbers,
                     self.loc.get("menu.line_numbers").to_string(),
                     "",
+                ),
+                (
+                    MenuCommand::ToggleMarkdownPreview,
+                    self.loc.get("menu.markdown_preview").to_string(),
+                    "Alt+P",
                 ),
                 (MenuCommand::Separator, String::new(), ""),
                 (

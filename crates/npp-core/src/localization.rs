@@ -112,6 +112,7 @@ impl Localization {
             ("menu.about", "About notepadpp-rs"),
             ("menu.word_wrap", "Word Wrap"),
             ("menu.line_numbers", "Line Numbers"),
+            ("menu.markdown_preview", "Markdown Preview"),
             ("menu.full_screen", "Full Screen"),
             ("menu.open_folder", "Open Folder…"),
             ("menu.folder_panel", "Folder Panel"),
