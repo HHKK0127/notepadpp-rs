@@ -237,6 +237,8 @@ enum MenuCommand {
     StyleConfigurator,
     CharPanel,
     RemotePanel,
+    /// Open the User Defined Language manager.
+    UdlManager,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -364,6 +366,14 @@ pub struct NotepadApp {
     run_command: gpui::Entity<TextInput>,
     // ---- user defined languages -----------------------------------------
     udl_table: npp_core::udl::UdlTable,
+    /// Whether the UDL manager dialog is open.
+    udl_manager_open: bool,
+    /// UDL editor form inputs.
+    udl_name_input: gpui::Entity<TextInput>,
+    udl_ext_input: gpui::Entity<TextInput>,
+    udl_keywords_input: gpui::Entity<TextInput>,
+    /// Status message inside the UDL dialog.
+    udl_status: String,
     /// Whether the UI-language picker is open.
     ui_lang_open: bool,
     /// Print settings dialog.
@@ -477,6 +487,11 @@ impl NotepadApp {
             run_open: false,
             run_command: cx.new(|cx| TextInput::new("Run command", cx)),
             udl_table: npp_core::udl::UdlTable::load(),
+            udl_manager_open: false,
+            udl_name_input: cx.new(|cx| TextInput::new("My Language", cx)),
+            udl_ext_input: cx.new(|cx| TextInput::new("ext1 ext2", cx)),
+            udl_keywords_input: cx.new(|cx| TextInput::new("keyword words", cx)),
+            udl_status: String::new(),
             ui_lang_open: false,
             print_settings_open: false,
             print_settings_draft: npp_core::pdf::PrintSettings::default(),
@@ -3176,6 +3191,12 @@ impl NotepadApp {
                 self.remote_open = !self.remote_open;
                 cx.notify();
             }
+            MenuCommand::UdlManager => {
+                self.udl_manager_open = true;
+                self.udl_status.clear();
+                self.reload_udl_table(cx);
+                cx.notify();
+            }
             MenuCommand::CharPanel => {
                 self.char_panel_open = !self.char_panel_open;
                 if self.char_panel_open {
@@ -3652,17 +3673,26 @@ impl NotepadApp {
                 }));
                 v
             }
-            5 => LanguageTable::embedded()
-                .all()
-                .iter()
-                .map(|def| {
-                    (
-                        MenuCommand::Language(Language::from_name(&def.name)),
-                        def.short_name.clone(),
-                        "",
-                    )
-                })
-                .collect(),
+            5 => {
+                let mut v: Vec<Row> = LanguageTable::embedded()
+                    .all()
+                    .iter()
+                    .map(|def| {
+                        (
+                            MenuCommand::Language(Language::from_name(&def.name)),
+                            def.short_name.clone(),
+                            "",
+                        )
+                    })
+                    .collect();
+                v.push((MenuCommand::Separator, String::new(), ""));
+                v.push((
+                    MenuCommand::UdlManager,
+                    self.loc.get("menu.define_language").to_string(),
+                    "",
+                ));
+                v
+            }
             6 => vec![
                 (
                     MenuCommand::Settings,
@@ -6322,6 +6352,242 @@ impl NotepadApp {
             )
     }
 
+    /// Reload the UDL table from disk and re-apply it to every tab.
+    fn reload_udl_table(&mut self, cx: &mut Context<Self>) {
+        self.udl_table = npp_core::udl::UdlTable::load();
+        let views: Vec<gpui::Entity<EditorView>> =
+            self.tabs.iter().map(|t| t.view.clone()).collect();
+        for view in views {
+            let udl = self.udl_for_view(&view, cx);
+            view.update(cx, |v, cx| v.set_udl(udl, cx));
+        }
+    }
+
+    /// Save the UDL currently described by the dialog form.
+    fn save_udl_from_form(&mut self, cx: &mut Context<Self>) {
+        let name = self.udl_name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.udl_status = "Enter a language name".to_string();
+            cx.notify();
+            return;
+        }
+        let ext_raw = self.udl_ext_input.read(cx).value().to_string();
+        let extensions: Vec<String> = ext_raw
+            .split_whitespace()
+            .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let keywords = self.udl_keywords_input.read(cx).value().to_string();
+        let mut def = npp_core::udl::UdlDef {
+            name,
+            extensions,
+            keywords: Vec::new(),
+            comment_line: None,
+            comment_start: None,
+            comment_end: None,
+            styles: Vec::new(),
+            case_ignored: true,
+        };
+        if !keywords.trim().is_empty() {
+            def.keywords
+                .push(("Keywords1".to_string(), keywords.trim().to_string()));
+        }
+        match npp_core::udl::UdlTable::save_udl(&def) {
+            Ok(path) => {
+                self.udl_status = format!("Saved {}", path.display());
+                self.reload_udl_table(cx);
+                // Clear the form.
+                self.udl_name_input.update(cx, |i, cx| i.set_value("", cx));
+                self.udl_ext_input.update(cx, |i, cx| i.set_value("", cx));
+                self.udl_keywords_input
+                    .update(cx, |i, cx| i.set_value("", cx));
+            }
+            Err(e) => self.udl_status = format!("Save failed: {e}"),
+        }
+        cx.notify();
+    }
+
+    fn render_udl_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let udls: Vec<(String, String)> = self
+            .udl_table
+            .all()
+            .iter()
+            .map(|d| (d.name.clone(), d.extensions.join(" ")))
+            .collect();
+        let rows: Vec<gpui::AnyElement> = udls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, ext))| {
+                let name_del = name.clone();
+                let label = if ext.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}  ({ext})")
+                };
+                div()
+                    .id(("udl-row", i))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .child(div().flex_1().min_w_0().child(label))
+                    .child(
+                        div()
+                            .id(("udl-del", i))
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme::danger_bg())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                match npp_core::udl::UdlTable::delete_udl(&name_del) {
+                                    Ok(()) => {
+                                        this.udl_status = format!("Deleted {name_del}");
+                                        this.reload_udl_table(cx);
+                                    }
+                                    Err(e) => this.udl_status = format!("Delete failed: {e}"),
+                                }
+                                cx.notify();
+                            }))
+                            .child(self.loc.get("button.delete").to_string()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let input_box = |input: gpui::Entity<TextInput>, id: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::chrome_border()))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+
+        div()
+            .key_context("UdlManager")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .w(px(480.0))
+                    .max_h(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("dialog.define_language").to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(self.loc.get("udl.installed").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("udl-list")
+                            .max_h(px(160.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .children(rows),
+                    )
+                    .child(div().h(px(1.0)).bg(rgb(theme::chrome_border())))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(self.loc.get("udl.new").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(70.0))
+                                    .child(self.loc.get("udl.name").to_string()),
+                            )
+                            .child(input_box(self.udl_name_input.clone(), "udl-name")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(70.0))
+                                    .child(self.loc.get("udl.extensions").to_string()),
+                            )
+                            .child(input_box(self.udl_ext_input.clone(), "udl-ext")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(70.0))
+                                    .child(self.loc.get("udl.keywords").to_string()),
+                            )
+                            .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(self.udl_status.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.save").to_string(),
+                                "udl-save",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.save_udl_from_form(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "udl-close",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.udl_manager_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     fn render_ui_lang_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let langs = npp_core::available_languages();
         let current = self.config.lang.clone();
@@ -6812,6 +7078,7 @@ impl Render for NotepadApp {
             .macro_manage_open
             .then(|| self.render_macro_manage_dialog(cx));
         let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
+        let udl_dialog = self.udl_manager_open.then(|| self.render_udl_dialog(cx));
         let run_dialog = self.run_open.then(|| self.render_run_dialog(cx));
         let keys_dialog = self.keys_open.then(|| self.render_keys_dialog(cx));
         let print_preview = self
@@ -6891,6 +7158,7 @@ impl Render for NotepadApp {
             .children(macro_name_dialog)
             .children(macro_manage_dialog)
             .children(ui_lang_dialog)
+            .children(udl_dialog)
             .children(run_dialog)
             .children(keys_dialog)
             .children(print_preview)

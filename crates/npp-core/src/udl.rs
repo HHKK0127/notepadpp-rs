@@ -130,6 +130,62 @@ impl UdlDef {
             .find(|(name, _)| name.eq_ignore_ascii_case(class))
             .map(|(_, words)| words.as_str())
     }
+
+    /// Serialize this definition to Notepad++ `userDefineLang.xml` format so it
+    /// can be written back and re-parsed (round-trip).
+    pub fn to_xml(&self) -> String {
+        let ext = self.extensions.join(" ");
+        let mut out = String::new();
+        out.push_str(&format!(
+            "<NotepadPlus>\n  <UserLang name=\"{}\" ext=\"{}\" udlVersion=\"2.1\">\n",
+            xml_escape(&self.name),
+            xml_escape(&ext)
+        ));
+        // Comments: `00<line> 01<end> 02<blockstart> 03<blockend>`.
+        let mut comments = String::new();
+        if let Some(line) = &self.comment_line {
+            comments.push_str(&format!("00{line}"));
+        }
+        if let Some(start) = &self.comment_start {
+            comments.push_str(&format!(" 02{start}"));
+        }
+        if let Some(end) = &self.comment_end {
+            comments.push_str(&format!(" 03{end}"));
+        }
+        out.push_str(&format!(
+            "    <Settings>\n      <Global caseIgnored=\"{}\" />\n",
+            if self.case_ignored { "yes" } else { "no" }
+        ));
+        out.push_str(&format!(
+            "      <Keywords name=\"Comments\">{}</Keywords>\n",
+            xml_escape(&comments)
+        ));
+        for (class, words) in &self.keywords {
+            out.push_str(&format!(
+                "      <Keywords name=\"{}\">{}</Keywords>\n",
+                xml_escape(class),
+                xml_escape(words)
+            ));
+        }
+        out.push_str("    </Settings>\n  </UserLang>\n</NotepadPlus>\n");
+        out
+    }
+}
+
+/// Escape XML special characters for attribute/text content.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// All loaded UDL definitions.
@@ -184,6 +240,50 @@ impl UdlTable {
     /// First UDL handling the given extension.
     pub fn by_extension(&self, ext: &str) -> Option<&UdlDef> {
         self.langs.iter().find(|udl| udl.matches_extension(ext))
+    }
+
+    /// Directory holding individual UDL files (`<config>/udl`).
+    pub fn udl_dir() -> PathBuf {
+        Config::config_dir().join("udl")
+    }
+
+    /// Write `def` to `<config>/udl/<name>.xml` (sanitized file name).
+    pub fn save_udl(def: &UdlDef) -> std::io::Result<PathBuf> {
+        let dir = Self::udl_dir();
+        std::fs::create_dir_all(&dir)?;
+        let file = format!("{}.xml", sanitize_file_name(&def.name));
+        let path = dir.join(file);
+        std::fs::write(&path, def.to_xml())?;
+        Ok(path)
+    }
+
+    /// Delete the UDL file for `name` from the `udl` directory.
+    pub fn delete_udl(name: &str) -> std::io::Result<()> {
+        let path = Self::udl_dir().join(format!("{}.xml", sanitize_file_name(name)));
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Replace characters that are unsafe in a file name.
+fn sanitize_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "userlang".to_string()
+    } else {
+        trimmed
     }
 }
 
@@ -323,5 +423,29 @@ mod tests {
         let table = UdlTable::from_defs(UdlDef::parse(SAMPLE));
         assert!(table.by_extension("mn").is_some());
         assert!(table.by_extension("rs").is_none());
+    }
+
+    #[test]
+    fn xml_roundtrip_preserves_fields() {
+        let defs = UdlDef::parse(SAMPLE);
+        let udl = &defs[0];
+        let xml = udl.to_xml();
+        let reparsed = UdlDef::parse(&xml);
+        assert_eq!(reparsed.len(), 1);
+        let r = &reparsed[0];
+        assert_eq!(r.name, "Mini");
+        assert_eq!(r.extensions, vec!["mini", "mn"]);
+        assert_eq!(r.comment_line.as_deref(), Some("//"));
+        assert_eq!(r.comment_start.as_deref(), Some("/*"));
+        assert_eq!(r.comment_end.as_deref(), Some("*/"));
+        assert_eq!(r.keyword_class("Keywords1"), Some("alpha beta gamma"));
+        assert_eq!(r.keyword_class("Keywords2"), Some("delta"));
+    }
+
+    #[test]
+    fn sanitize_replaces_unsafe_characters() {
+        assert_eq!(sanitize_file_name("My Lang!"), "My_Lang");
+        assert_eq!(sanitize_file_name("a/b\\c"), "a_b_c");
+        assert_eq!(sanitize_file_name("***"), "userlang");
     }
 }

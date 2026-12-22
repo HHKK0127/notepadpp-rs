@@ -181,6 +181,13 @@
     "print.margin": "余白",
     "print.header": "ヘッダー",
     "menu.open_workspace": "ワークスペースを開く",
-    "menu.save_workspace": "ワークスペースを保存"
+    "menu.save_workspace": "ワークスペースを保存",
+    "menu.define_language": "ユーザー定義言語...",
+    "dialog.define_language": "ユーザー定義言語",
+    "udl.installed": "インストール済み言語",
+    "udl.new": "新しい言語",
+    "udl.name": "名前",
+    "udl.extensions": "拡張子",
+    "udl.keywords": "キーワード"
   }
 }
