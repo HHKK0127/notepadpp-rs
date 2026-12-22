@@ -338,6 +338,8 @@ pub struct NotepadApp {
     /// Crash-recovery backup manager.
     backups: npp_core::BackupManager,
     file_watcher: npp_core::filewatch::FileWatcher,
+    /// Last time the file watcher was polled (throttles metadata syscalls).
+    last_watch_check: std::time::Instant,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -456,6 +458,7 @@ impl NotepadApp {
             ),
             backups: npp_core::BackupManager::new_default(),
             file_watcher: npp_core::filewatch::FileWatcher::new(),
+            last_watch_check: std::time::Instant::now(),
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -6695,8 +6698,12 @@ impl Render for NotepadApp {
                 self.open_path(path, cx);
             }
         }
-        // Check for external file changes.
-        if !self.file_watcher.is_empty() {
+        // Check for external file changes (throttled: metadata syscalls are
+        // expensive, so poll at most every 500 ms instead of every frame).
+        if !self.file_watcher.is_empty()
+            && self.last_watch_check.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            self.last_watch_check = std::time::Instant::now();
             for changed in self.file_watcher.changed() {
                 self.status_message =
                     Some(format!("File changed externally: {}", changed.display()));

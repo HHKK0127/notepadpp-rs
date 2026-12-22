@@ -993,11 +993,8 @@ impl EditorView {
         {
             return;
         }
-        let n = self.state.line_count();
-        let texts: Vec<String> = (0..n)
-            .map(|line| self.state.line(line).unwrap_or_default())
-            .collect();
-        let regions = compute_fold_regions(&texts);
+        let indents = self.state.line_indents();
+        let regions = compute_fold_regions(&indents);
         self.fold_cache = Some((version, regions));
     }
 
@@ -1120,19 +1117,29 @@ impl EditorView {
         let Some(lexer) = lexer.as_ref() else {
             return vec![Vec::new(); last.saturating_sub(first) + 1];
         };
-        // Ensure `states[0..=last+1]` exists.
+        // Ensure `states[0..=last]` exists, keeping tokens for the visible
+        // range so each line is tokenized only once.
+        let mut fresh: Vec<Option<Vec<Token>>> = vec![None; last.saturating_sub(first) + 1];
         while states.len() <= last {
             let line_idx = states.len();
             let line = self.state.line(line_idx).unwrap_or_default();
             let state = states.last().copied().unwrap_or_default();
-            let (_tokens, next) = lexer.tokenize_line(&line, state);
+            let (tokens, next) = lexer.tokenize_line(&line, state);
+            if line_idx >= first {
+                fresh[line_idx - first] = Some(tokens);
+            }
             states.push(next);
         }
-        (first..=last)
-            .map(|i| {
-                let line = self.state.line(i).unwrap_or_default();
-                let state = states.get(i).copied().unwrap_or_default();
-                lexer.tokenize_line(&line, state).0
+        fresh
+            .into_iter()
+            .enumerate()
+            .map(|(offset, cached)| {
+                let i = first + offset;
+                cached.unwrap_or_else(|| {
+                    let line = self.state.line(i).unwrap_or_default();
+                    let state = states.get(i).copied().unwrap_or_default();
+                    lexer.tokenize_line(&line, state).0
+                })
             })
             .collect()
     }
@@ -2430,41 +2437,55 @@ impl EditorView {
 /// Foldable regions `(start_line, end_line)` derived from indentation. A line
 /// starts a region when the next non-blank line is more indented; the region
 /// ends at the last following line that is still more indented than it.
-fn compute_fold_regions(lines: &[String]) -> Vec<(usize, usize)> {
-    let n = lines.len();
-    let indents: Vec<Option<usize>> = lines
-        .iter()
-        .map(|text| {
-            if text.trim().is_empty() {
-                None
-            } else {
-                Some(text.chars().take_while(|c| *c == ' ' || *c == '\t').count())
-            }
-        })
-        .collect();
+/// Compute fold regions from per-line indentation (O(n)).
+///
+/// A region starts at a non-blank line `i` with indent `base` and ends at the
+/// last non-blank line whose indent is `> base` before a line with indent
+/// `<= base` (or the end of the document).
+fn compute_fold_regions(indents: &[Option<usize>]) -> Vec<(usize, usize)> {
+    let n = indents.len();
     let mut regions = Vec::new();
-    for i in 0..n {
-        let Some(base) = indents[i] else { continue };
-        let mut j = i + 1;
-        while j < n && indents[j].is_none() {
-            j += 1;
+    // Stack of (start_line, indent) for regions still open.
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+
+    let last_non_blank = |from: usize| -> Option<usize> {
+        let mut e = from;
+        loop {
+            if indents.get(e).copied().flatten().is_some() {
+                return Some(e);
+            }
+            if e == 0 {
+                return None;
+            }
+            e -= 1;
         }
-        let Some(next) = indents.get(j).copied().flatten() else {
-            continue;
-        };
-        if next <= base {
-            continue;
-        }
-        let mut end = j;
-        for (k, ind) in indents.iter().enumerate().skip(j) {
-            match ind {
-                Some(v) if *v > base => end = k,
-                Some(_) => break,
-                None => {}
+    };
+
+    for (i, ind) in indents.iter().enumerate() {
+        let Some(ind) = *ind else { continue };
+        while let Some(&(start, base)) = stack.last() {
+            if ind <= base {
+                stack.pop();
+                if let Some(end) = last_non_blank(i.saturating_sub(1))
+                    && end > start
+                {
+                    regions.push((start, end));
+                }
+            } else {
+                break;
             }
         }
-        regions.push((i, end));
+        stack.push((i, ind));
     }
+    // Close regions still open at the end of the document.
+    for (start, _) in stack.into_iter().rev() {
+        if let Some(end) = last_non_blank(n.saturating_sub(1))
+            && end > start
+        {
+            regions.push((start, end));
+        }
+    }
+    regions.sort_unstable();
     regions
 }
 
@@ -2722,11 +2743,16 @@ impl Element for EditorElement {
             } else {
                 row_end.min(line_char_len)
             };
-            let row_text: String = line_text
-                .chars()
-                .skip(start)
-                .take(end.saturating_sub(start))
-                .collect();
+            // Fast path: a whole unwrapped line needs no re-collection.
+            let row_text: String = if start == 0 && end >= line_char_len {
+                line_text
+            } else {
+                line_text
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect()
+            };
             let row_len = row_text.chars().count();
             let row_abs_start = line_start_char + start;
             let row_abs_end = line_start_char + end;
@@ -3399,8 +3425,83 @@ fn utf16_offset_to_char(text: &str, utf16_idx: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn lines(text: &str) -> Vec<String> {
-        text.split('\n').map(str::to_string).collect()
+    fn lines(text: &str) -> Vec<Option<usize>> {
+        text.split('\n')
+            .map(|l| {
+                if l.trim().is_empty() {
+                    None
+                } else {
+                    Some(l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+                }
+            })
+            .collect()
+    }
+
+    /// Reference (O(n²)) implementation used to validate the fast fold scan.
+    fn fold_regions_reference(lines: &[String]) -> Vec<(usize, usize)> {
+        let n = lines.len();
+        let indents: Vec<Option<usize>> = lines
+            .iter()
+            .map(|text| {
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+                }
+            })
+            .collect();
+        let mut regions = Vec::new();
+        for i in 0..n {
+            let Some(base) = indents[i] else { continue };
+            let mut j = i + 1;
+            while j < n && indents[j].is_none() {
+                j += 1;
+            }
+            let Some(next) = indents.get(j).copied().flatten() else {
+                continue;
+            };
+            if next <= base {
+                continue;
+            }
+            let mut end = j;
+            for (k, ind) in indents.iter().enumerate().skip(j) {
+                match ind {
+                    Some(v) if *v > base => end = k,
+                    Some(_) => break,
+                    None => {}
+                }
+            }
+            regions.push((i, end));
+        }
+        regions.sort_unstable();
+        regions
+    }
+
+    #[test]
+    fn fold_matches_reference_implementation() {
+        let samples = [
+            "fn main() {\n    let x = 1;\n    if x {\n        y();\n    }\n}\nafter();",
+            "a:\n    b\n\n    c\nd:",
+            "a\n  b\n    c\n  d\ne",
+            "\n\n  x\n    y\n",
+            "no indent at all",
+        ];
+        for sample in samples {
+            let raw: Vec<String> = sample.split('\n').map(str::to_string).collect();
+            let indents: Vec<Option<usize>> = raw
+                .iter()
+                .map(|l| {
+                    if l.trim().is_empty() {
+                        None
+                    } else {
+                        Some(l.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+                    }
+                })
+                .collect();
+            let fast = compute_fold_regions(&indents);
+            let reference = fold_regions_reference(&raw);
+            assert_eq!(fast, reference, "mismatch for {sample:?}");
+        }
     }
 
     #[test]

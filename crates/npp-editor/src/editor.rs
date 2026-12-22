@@ -296,6 +296,31 @@ impl EditorState {
         Some(text)
     }
 
+    /// Leading-whitespace width of `line`, or `None` when the line is blank
+    /// (only whitespace). Avoids allocating the line text (used by fold
+    /// computation, which runs over every line).
+    pub fn line_indent(&self, line: usize) -> Option<usize> {
+        if line >= self.rope.len_lines() {
+            return None;
+        }
+        let mut indent = 0usize;
+        for c in self.rope.line(line).chars() {
+            match c {
+                ' ' | '\t' => indent += 1,
+                '\n' | '\r' => return None, // blank line
+                _ => return Some(indent),
+            }
+        }
+        // Line with no trailing newline and only whitespace.
+        None
+    }
+
+    /// Indentation width of every line (bounded allocation, no per-line text).
+    pub fn line_indents(&self) -> Vec<Option<usize>> {
+        let n = self.rope.len_lines();
+        (0..n).map(|i| self.line_indent(i)).collect()
+    }
+
     /// Character range of line `line` excluding the newline character.
     pub fn line_char_range(&self, line: usize) -> Option<(usize, usize)> {
         if line >= self.rope.len_lines() {
