@@ -91,7 +91,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 関数リスト / アウトライン（`functionList`）: Ctrl+Shift+O。`npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出し、`version` / `language` でキャッシュ。クリックで該当行へ移動（M10 で 17 種の言語ルールへ拡充）
 - カラムエディタ: Alt+C。`npp-editor::insert_column` で選択行の同一カラムに文字列を挿入し、`\i` で連番（開始値・増分を指定）
 - マクロ記録・再生: Ctrl+Shift+R / Ctrl+Shift+P。`npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生
-- メニューバーのドロップダウン: File / Edit / Search / View / Encoding / Language / Settings を開閉し既存アクションを実行。Tools に Compare、Macro に記録 / 再生（M15 で全トップメニューを整備）
+- メニューバーのドロップダウン: 全 13 メニュー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）を開閉し既存アクションを実行。Run（F5）は外部プログラム起動ダイアログ
 - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
 - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）
 - 文字列比較（Compare プラグイン）: Alt+D / Tools メニュー。`npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示

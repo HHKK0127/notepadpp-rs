@@ -10,7 +10,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
-  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。未実装は Run のみ）
+  - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run（F5 / Run メニュー））
   - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
