@@ -8,11 +8,12 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId,
-    Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba, size,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
 use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
 use npp_editor::{EditorState, MacroStep, Motion};
@@ -81,7 +82,26 @@ actions!(
 pub const FONT_SIZE: f32 = 14.0;
 pub const LINE_HEIGHT: f32 = 20.0;
 pub const GUTTER_WIDTH: f32 = 56.0;
-/// Default editor font size (used when `stylers.model.xml` has none).
+// CJK fallback font families, tried when the primary font lacks glyphs.
+const CJK_FALLBACKS: &[&str] = &[
+    "Noto Sans Mono CJK JP",
+    "Noto Sans Mono CJK SC",
+    "Noto Sans CJK JP",
+    "Noto Sans CJK SC",
+    "IPAGothic",
+    "IPAPGothic",
+    "Meiryo",
+    "Yu Gothic",
+    "MS Gothic",
+    "Malgun Gothic",
+    "Hiragino Kaku Gothic ProN",
+    "Apple SD Gothic Neo",
+];
+
+/// Fallback font families for any script, tried after CJK.
+const FONT_FALLBACKS: &[&str] = &["Noto Sans", "DejaVu Sans", "Segoe UI", "Arial"];
+
+// Default editor font size (used when `stylers.model.xml` has none).
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 /// Line height as a multiple of the font size.
 const LINE_RATIO: f32 = LINE_HEIGHT / DEFAULT_FONT_SIZE;
@@ -2398,7 +2418,18 @@ impl Element for EditorElement {
         });
         let view = self.view.read(cx);
         let line_height = view.line_height();
-        let editor_font = font(&view.font_family);
+        let fallback_list = CJK_FALLBACKS
+            .iter()
+            .chain(FONT_FALLBACKS.iter())
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>();
+        let editor_font = Font {
+            family: view.font_family.clone().into(),
+            features: gpui::FontFeatures::default(),
+            weight: gpui::FontWeight::default(),
+            style: gpui::FontStyle::default(),
+            fallbacks: Some(FontFallbacks(std::sync::Arc::new(fallback_list))),
+        };
         let content_height = line_height * total_rows as f32;
         let word_wrap = cpr != usize::MAX;
         let scroll_x = if word_wrap {
