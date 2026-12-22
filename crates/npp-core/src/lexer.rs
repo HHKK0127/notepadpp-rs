@@ -2127,9 +2127,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
-    #[test]
-    #[test]
     fn doc_comments() {
         // Rust `///` → CommentDoc
         let l = lexer("rust");
@@ -2160,6 +2157,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn shebang_line_as_comment() {
         let l = lexer("python");
         let kinds = tokens_of(&l, "#!/usr/bin/env python3");
@@ -2175,6 +2173,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn number_digit_separators_and_udl() {
         let l = lexer("cpp");
         // C++14 digit separator
@@ -2197,6 +2196,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn d_token_strings() {
         let lexer = lexer("d");
         let kinds = tokens_of(&lexer, r#"auto s = q"(foo)";"#);
