@@ -1,0 +1,105 @@
+# notepadpp-rs — AI Agent Guide
+
+This file defines conventions and rules for AI agents working on this project.
+
+## Project Structure
+
+```
+notepadpp-rs/
+├── crates/
+│   ├── npp-core/       # Core types: config, language, lexer, PDF, session, workspace, IPC
+│   ├── npp-editor/     # EditorState: text buffer, undo, editing operations
+│   ├── npp-plugin/     # Plugin API (built-in + dynamic C ABI)
+│   └── npp-ui/         # GPUI application: app, editor_view, text_input, theme, fonts
+├── src/ (npp-app)      # Binary entry point (main.rs)
+├── docs/               # Documentation, porting plan, localization examples
+├── scripts/            # Packaging helpers
+└── assets/             # Embedded XML data (langs/stylers model)
+```
+
+## Language & Communication
+
+- **Responses**: Japanese (説明・計画・設計判断・タスク分解は日本語)
+- **Code**: English (identifiers, comments, commit messages)
+- **README**: 英日併記（英語を上・日本語を下）
+- **Commit messages**: Conventional Commits (`feat:`, `fix:`, `docs:`, etc.)
+
+## Code Conventions
+
+### Naming
+- Rust: `snake_case` for functions/variables, `PascalCase` for types
+- Files/dirs: `kebab-case`
+- Config keys: `snake_case` (JSON) / `PascalCase` (XML)
+- One concept, one spelling (not `orgId` + `organizationId`)
+
+### Style
+- Run `cargo fmt --all` before committing
+- Enable `cargo clippy --all-targets -- -D warnings` — fix all warnings
+- Edition 2024: let-chains are available
+- Edition 2024: `use<>` syntax for higher-ranked closure bounds
+
+### GPUI (0.3.0)
+- `default-features = false, features = ["wayland"]` on Linux
+- `text_size(px(n))` for font size, not `font_size`
+- `.occlude()` + `.id()` on modal backdrops
+- `.id(...)` required before `.overflow_y_scroll()`
+- `KeyBinding::new` / `Keystroke::parse` takes `&'static str`
+- `cx.listener` is `Fn` — captured values must be `Clone` or used by move
+- `WindowHandle::update(cx, |app, window, cx| { ... })` — 3 args
+- `cx.refresh_windows()` for full re-render
+
+### Testing
+- `cargo test -p npp-core` / `cargo test -p npp-editor` / `cargo test -p npp-ui`
+- Each crate tests independently
+- Integration tests in `tests/` directories
+
+## Important Precedents
+
+### Config System
+- `npp-core::Config` uses serde JSON (`config.json`) with XML round-trip (`config.xml`)
+- `ThemeMode: Light/Dark/System` — adapt_syntax_color for dark mode
+- IPC via Unix domain socket at `<config>/notepadpp-rs.sock`
+
+### Lexer Architecture
+- 5 tokenizer families: CLike / Python / Hash / Markup / Markdown
+- Language-specific overrides in `npp-core::lexer::langs.rs`
+- 85/97 languages covered
+
+### Plugin System
+- Built-in: Whitespace, Sort, Case, Line Tools, Statistics, Encode/Decode, Join/Split
+- Dynamic: C ABI via `libloading` + `NppPluginVtable`
+- Menu grouped by plugin name
+
+### Print
+- PDF generation in `npp-core::pdf` (no external deps)
+- PrintSettings: PaperSize, margins, font_size
+
+## Tooling
+
+```shell
+# Build & test
+cargo build
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all
+
+# Run (WSLg)
+XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir \
+  WAYLAND_DISPLAY=wayland-0 \
+  XDG_CONFIG_HOME=/tmp/opencode/cfg \
+  ./target/debug/notepadpp-rs [FILE...]
+
+# Release build
+cargo build --release
+scripts/package-tarball.sh
+```
+
+## MCP Server (planned)
+
+The `npp-mcp` crate will provide an MCP-over-stdio server that exposes:
+- `open_file(path)` — Open a file in the editor
+- `get_cursor()` — Current cursor position
+- `insert_text(text, pos?)` — Insert at position
+- `replace_text(start, end, text)` — Replace range
+- `search(query)` — Find in document
+- `get_text()` — Full document text

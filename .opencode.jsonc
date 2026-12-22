@@ -1,0 +1,42 @@
+{
+  // OpenCode configuration for notepadpp-rs
+  "$schema": "https://raw.githubusercontent.com/opencode-ai/opencode/main/config.schema.json",
+
+  // Custom commands
+  "commands": {
+    // Build & test in one step
+    "build": {
+      "description": "Build all crates",
+      "command": "cargo build 2>&1"
+    },
+    "test": {
+      "description": "Run all tests",
+      "command": "cargo test 2>&1"
+    },
+    "lint": {
+      "description": "Lint with clippy (all targets, deny warnings)",
+      "command": "cargo clippy --all-targets -- -D warnings 2>&1"
+    },
+    "fmt": {
+      "description": "Format all Rust code",
+      "command": "cargo fmt --all"
+    },
+    "check": {
+      "description": "Full pre-commit check (fmt + clippy + test)",
+      "command": "cargo fmt --all -- --check 2>&1 && cargo clippy --all-targets -- -D warnings 2>&1 && cargo test 2>&1"
+    },
+    "run": {
+      "description": "Run the editor (WSLg)",
+      "command": "XDG_RUNTIME_DIR=/mnt/wslg/runtime-dir WAYLAND_DISPLAY=wayland-0 XDG_CONFIG_HOME=/tmp/opencode/cfg ./target/debug/notepadpp-rs ${@:1}"
+    }
+  },
+
+  // Agent rules — also see AGENTS.md
+  "rules": [
+    "Run `cargo fmt --all` before any commit",
+    "Keep `cargo clippy --all-targets -- -D warnings` clean",
+    "Commit messages in English (Conventional Commits)",
+    "Responses and documentation in Japanese",
+    "Add SPDX license header to new files"
+  ]
+}

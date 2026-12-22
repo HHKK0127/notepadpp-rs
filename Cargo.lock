@@ -3201,6 +3201,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "npp-mcp"
+version = "0.1.0"
+dependencies = [
+ "npp-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "npp-plugin"
 version = "0.1.0"
 dependencies = [

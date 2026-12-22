@@ -1,0 +1,15 @@
+[package]
+name = "npp-mcp"
+description = "MCP-over-stdio server for notepadpp-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+npp-core.workspace = true
+
+[[bin]]
+name = "npp-mcp"
+path = "src/main.rs"
