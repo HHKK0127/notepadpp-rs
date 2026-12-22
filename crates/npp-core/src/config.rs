@@ -119,6 +119,18 @@ pub struct Config {
     /// Underline misspelled words in the editor.
     #[serde(default)]
     pub spell_check: bool,
+    /// Column where a right-edge indicator is drawn (0 = disabled).
+    #[serde(default)]
+    pub edge_column: usize,
+    /// Whether the user can scroll the view past the last line.
+    #[serde(default)]
+    pub scroll_beyond_last_line: bool,
+    /// Whether the tab bar wraps to multiple lines (single-line scrolls).
+    #[serde(default)]
+    pub multi_line_tab: bool,
+    /// Whether wrapped lines show a continuation marker in the gutter.
+    #[serde(default = "default_true")]
+    pub show_wrap_marker: bool,
 }
 
 impl Default for Config {
@@ -150,6 +162,10 @@ impl Default for Config {
             keybindings: std::collections::HashMap::new(),
             theme: ThemeMode::Light,
             spell_check: false,
+            edge_column: 80,
+            scroll_beyond_last_line: false,
+            multi_line_tab: false,
+            show_wrap_marker: true,
         }
     }
 }
@@ -471,6 +487,8 @@ mod tests {
         assert_eq!(c.lang, "");
         assert_eq!(c.theme, ThemeMode::Light);
         assert!(!c.spell_check);
+        assert_eq!(c.edge_column, 80);
+        assert!(!c.scroll_beyond_last_line);
     }
 
     #[test]

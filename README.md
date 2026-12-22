@@ -91,6 +91,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
     - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`config.xml` の `<GUIConfig name="DarkMode">` とも相互変換）
     - スペルチェック（Settings → Spell check）: 誤った単語に赤い下線を表示し、右クリックのコンテキストメニューに修正候補を表示。内蔵の英語基本辞書に加え、`~/.config/notepadpp-rs/spell/*.dic` / `spell.txt` と `/usr/share/dict/words`・Hunspell `en_US.dic` を読み込む（`.aff` による派生語展開は未対応）
+    - 右端マージン線（Display → Edge column）: 指定した桁に縦線を表示（既定 80、0 で非表示）
+    - 最終行以降スクロール（Display → Scroll beyond last line）: 編集領域の最終行より下方向へ余裕をもってスクロール
+    - 複数行タブ（Display → Multi-line tab bar）: タブ数が多いときにタブバーを複数行に折り返す。オフ時は 1 行に収めスクロール
+    - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
+    - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、上流 `config.xml` の `<GUIConfig name="Edge" column="80">` とも相互変換
   - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）

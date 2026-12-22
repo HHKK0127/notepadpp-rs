@@ -617,6 +617,8 @@ impl NotepadApp {
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_auto_completion(auto_completion, cx);
             v.set_spell_check(spell_check, cx);
+            v.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
+            v.set_edge_column(self.config.edge_column, cx);
             v.state.set_backspace_unindent(backspace_unindent);
         });
         let udl = self.udl_for_view(&view, cx);
@@ -1889,9 +1891,10 @@ impl NotepadApp {
     }
 
     fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wrap = self.config.multi_line_tab;
         let mut row = div()
             .flex()
-            .flex_wrap()
+            .when(wrap, |d| d.flex_wrap())
             .items_center()
             .min_h(px(30.0))
             .bg(rgb(theme::chrome_bg()))
@@ -3877,6 +3880,8 @@ impl NotepadApp {
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_auto_completion(auto_completion, cx);
                 view.set_spell_check(spell_check, cx);
+                view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
+                view.set_edge_column(self.config.edge_column, cx);
             });
         }
     }
@@ -3946,6 +3951,10 @@ impl NotepadApp {
         let highlight_active_line = self.settings_draft.highlight_active_line;
         let auto_completion = self.settings_draft.auto_completion;
         let spell_check = self.settings_draft.spell_check;
+        let edge_column = self.settings_draft.edge_column;
+        let scroll_bl = self.settings_draft.scroll_beyond_last_line;
+        let multi_line_tab = self.settings_draft.multi_line_tab;
+        let show_wrap_marker = self.settings_draft.show_wrap_marker;
         let word_wrap = self.settings_draft.word_wrap;
         let font_size = self.settings_draft.font_size;
         let theme_mode = self.settings_draft.theme;
@@ -4197,6 +4206,66 @@ impl NotepadApp {
                                             cx.notify();
                                         }),
                                     )),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.edge_column"),
+                                stepper(
+                                    edge_column.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.edge_column = this
+                                            .settings_draft
+                                            .edge_column
+                                            .saturating_sub(5)
+                                            .min(1000);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.edge_column =
+                                            (this.settings_draft.edge_column + 5).min(1000);
+                                        cx.notify();
+                                    }),
+                                    "set-edge-dec",
+                                    "set-edge-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.scroll_beyond_last_line"),
+                                toggle_chip(
+                                    if scroll_bl { "On" } else { "Off" },
+                                    "set-scroll-bl",
+                                    scroll_bl,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.scroll_beyond_last_line =
+                                            !this.settings_draft.scroll_beyond_last_line;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.multi_line_tab"),
+                                toggle_chip(
+                                    if multi_line_tab { "On" } else { "Off" },
+                                    "set-mlt-line-tab",
+                                    multi_line_tab,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.multi_line_tab =
+                                            !this.settings_draft.multi_line_tab;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.show_wrap_marker"),
+                                toggle_chip(
+                                    if show_wrap_marker { "On" } else { "Off" },
+                                    "set-wrap-marker",
+                                    show_wrap_marker,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_wrap_marker =
+                                            !this.settings_draft.show_wrap_marker;
+                                        cx.notify();
+                                    }),
+                                ),
                             ))
                             .child(settings_section(self.loc.get("section.new_docs")))
                             .child(settings_row(

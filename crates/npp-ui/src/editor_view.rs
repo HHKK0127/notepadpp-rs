@@ -175,6 +175,10 @@ pub struct EditorView {
     highlight_active_line: bool,
     /// Whether the autocomplete popup is enabled.
     auto_completion: bool,
+    /// Allow scrolling past the last line.
+    scroll_beyond_last_line: bool,
+    /// Column number for the edge/print-margin indicator (0 = disabled).
+    edge_column: usize,
     /// Whether long lines wrap to the viewport width.
     word_wrap: bool,
     /// Whether the Markdown split-pane preview is shown.
@@ -338,6 +342,8 @@ impl EditorView {
             context_menu: None,
             context_suggestions: Vec::new(),
             spell_check: false,
+            scroll_beyond_last_line: false,
+            edge_column: 80,
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
@@ -845,6 +851,17 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Set whether scrolling past the last line is allowed.
+    pub fn set_scroll_beyond_last_line(&mut self, on: bool) {
+        self.scroll_beyond_last_line = on;
+    }
+
+    /// Set the edge/print-margin column (0 = disabled).
+    pub fn set_edge_column(&mut self, col: usize, cx: &mut Context<Self>) {
+        self.edge_column = col;
+        cx.notify();
+    }
+
     /// Turn word wrap on or off.
     pub fn set_word_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
         self.word_wrap = on;
@@ -1183,7 +1200,10 @@ impl EditorView {
         let line_height = self.line_height();
         let cpr = self.chars_per_row();
         self.ensure_wrap(cpr);
-        let total = line_height * self.total_rows().max(1) as f32;
+        let mut total = line_height * self.total_rows().max(1) as f32;
+        if self.scroll_beyond_last_line {
+            total += line_height * 3.0;
+        }
         let max_y = (total - self.viewport_height).max(px(0.0));
         self.scroll_y = self.scroll_y.clamp(px(0.0), max_y);
         self.scroll_x = if self.word_wrap {
@@ -3053,6 +3073,20 @@ impl Element for EditorElement {
 
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
+        }
+        if self.view.read(cx).edge_column > 0 {
+            let char_w = prepaint.char_width;
+            let ec = self.view.read(cx).edge_column;
+            let x = bounds.left() + prepaint.gutter + ec as f32 * char_w - prepaint.scroll_x;
+            if x > bounds.left() + prepaint.gutter {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(x, bounds.top()),
+                        size(px(1.0), bounds.bottom() - bounds.top()),
+                    ),
+                    rgba(0x80808060),
+                ));
+            }
         }
         for quad in prepaint.smart_highlights.drain(..) {
             window.paint_quad(quad);

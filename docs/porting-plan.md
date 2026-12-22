@@ -260,3 +260,4 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### M19: 上流機能の追補（進行中）
 - **テーマ切替**: `npp-ui::theme` を `Palette`（ライト / ダーク）と実行時アクセサへ再構成し、設定「テーマ」でライト・ダーク・システム追従を選択（`npp-core::config::ThemeMode`、`config.json` の `theme`、`config.xml` の `DarkMode` と相互変換）。ダーク時は UI クローム・ダイアログ・エディタ背景を切り替え、明るすぎる/暗すぎる構文色は可読性のため自動調整する。
 - **スペルチェック**: `npp-core::spell` に内蔵英語辞書（基本語彙 + ソースコードキーワード）と外部辞書ローダ（`spell/*.dic` / `spell.txt` / `/usr/share/dict` / Hunspell `.dic`）を追加。編集画面は可視行の誤りを赤下線で示し、右クリックメニューに編集距離 2 以内の修正候補を表示してクリックで置換する。設定「Spell check」で有効化（既定オフ、`config.json` の `spell_check`）。
+- **設定ダイアログ拡充**: 表示（Display）セクションに右端マージン（edge_column）、最終行以降スクロール（scroll_beyond_last_line）、複数行タブ（multi_line_tab）、折り返しマーカー（show_wrap_marker）の 4 項目を追加。各項目は `config.json` で永続化し、`config.xml` の `<GUIConfig name="Edge">` と相互変換。設定ドラフトはダイアログの Apply で反映される。
