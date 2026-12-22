@@ -95,6 +95,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - `npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出（C 系 / JS・TS / Python / Rust / Go / Ruby / Perl / Lua / SQL / Pascal / Tcl / VB / Batch / INI / TeX / Shell / Markdown）
     - `version` / `language` でキャッシュし、クリックで該当行へ移動
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
+  - Markdown プレビュー（View メニュー / Alt+P）: `pulldown-cmark` で CommonMark / GFM を解析し、左右分割ペインに描画（見出し・段落・太字 / 斜体 / 取り消し線・インラインコード・コードブロック（言語ラベル付き）・引用・箇条書き（番号付き / タスクリスト / ネスト）・テーブル・水平線・リンク・画像プレースホルダ）。画像の実表示・数式・コードブロック内ハイライトは未対応
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
   - 印刷（File メニュー / Ctrl+P）: 文書を A4 の PDF（Courier 10pt・自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）
   - 印刷プレビュー（File メニュー）: 折り返し後の 1 ページ目をモーダルで表示

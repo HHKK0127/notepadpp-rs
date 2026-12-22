@@ -190,6 +190,16 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - スタイル設定 UI（`stylers.json` の色・フォント上書き）
 - 未対応: 常に手前（always on top）は GPUI 0.3.0 に API が無いため未実装
 
+### M17: Run メニュー（完了）
+- Run ダイアログ（F5 / Run メニュー）でコマンドを入力し、`sh -c` で外部プログラムを起動
+
+### M18: Markdown プレビュー（完了）
+- `langs.model.xml` に `markdown`（拡張子 `md` / `mdown` / `markdown`）を独自登録（上流モデルに無い）
+- `pulldown-cmark` 0.12 で CommonMark / GFM を解析し、イベント列を `MdBlock` へ変換して GPUI 要素で描画
+- 見出し・段落・太字 / 斜体 / 取り消し線・インラインコード・コードブロック（言語ラベル付き）・引用・箇条書き（番号付き / タスクリスト / ネスト）・テーブル・水平線・リンク・画像プレースホルダに対応
+- View メニュー / Alt+P で分割ペインのプレビューをトグル（フォントはエディタ設定と CJK フォールバックを共有）
+- 未対応: 画像の実表示、数式レンダリング、コードブロック内のシンタックスハイライト
+
 ## 設計上の判断メモ
 
 - **テキスト内部表現**: LF 正規化した UTF-8 を `ropey::Rope` に保持し、行ごとの EOL を `line_endings` に別持ちする。
@@ -244,4 +254,5 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   `release.yml` が `v*` タグで Release へ添付する。`--features x11` / `--features windows`
   （`gpui/windows-manifest`）で各バックエンドを有効化し、CI の `x11-build` / `windows-build` が
   コンパイルを検証する（実機のランタイム検証は持ち越し）。
+- **Markdown プレビュー**: 上流 Notepad++ に Markdown プレビューは無いため、`marktext` の分割ペインレビューを参考にした独自機能。本文は `pulldown-cmark` のイベント列を `npp-ui::markdown_preview` の `MdBlock` / `Run`（インライン書式は `TextRun` のフォントウェイト・斜体・下線・背景色）へ変換し、GPUI 要素として描画する。WYSIWYG ではなく、ソースを編集する左ペインと読み取り専用の右ペインの分割表示。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
