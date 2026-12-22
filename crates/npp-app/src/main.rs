@@ -19,5 +19,15 @@ fn main() {
         }
     }
     let files: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
+    let config = npp_core::Config::load();
+
+    // Single-instance IPC: if another instance is already running and
+    // multi-instance is off, send files to it and exit.
+    if !config.multi_instance
+        && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &files)
+    {
+        return;
+    }
+
     npp_ui::run(files);
 }

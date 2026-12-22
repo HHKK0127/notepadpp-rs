@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription,
-    TaskExt, Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px,
-    relative, rgb, rgba, size,
+    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use gpui_platform::application;
 use npp_core::config::ThemeMode;
@@ -17,6 +17,10 @@ use crate::editor_view::{self, EditorView};
 use crate::fonts;
 use crate::text_input::{self, TextInput};
 use crate::theme;
+
+/// IPC queue: file paths received from secondary instances.
+static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 actions!(
     notepad,
@@ -1085,6 +1089,11 @@ impl NotepadApp {
             self.focus_active(window, cx);
         }
         cx.notify();
+    }
+
+    /// Open a file from an absolute path (used by IPC and CLI).
+    pub fn open_file_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_path(path, cx);
     }
 
     fn on_save_file(&mut self, _: &SaveFile, _window: &mut Window, cx: &mut Context<Self>) {
@@ -6075,6 +6084,13 @@ impl Focusable for NotepadApp {
 impl Render for NotepadApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(cx);
+        // Drain IPC queue (files from secondary instances).
+        {
+            let mut q = IPC_QUEUE.lock().unwrap();
+            for path in q.drain(..) {
+                self.open_path(path, cx);
+            }
+        }
         if let Some(tab) = self.tabs.get(self.active_index()) {
             let v = tab.view.read(cx);
             let name = v
@@ -6643,6 +6659,20 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
 }
 
 pub fn run(files: Vec<PathBuf>) {
+    // IPC: start listening for files from secondary instances.
+    {
+        let config = Config::load();
+        if !config.multi_instance {
+            npp_core::ipc::start_server(
+                &npp_core::Config::config_dir(),
+                Box::new(move |paths| {
+                    let mut q = IPC_QUEUE.lock().unwrap();
+                    q.extend(paths);
+                }),
+            );
+        }
+    }
+
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -6675,7 +6705,6 @@ pub fn run(files: Vec<PathBuf>) {
             .detach_and_log_err(cx);
         });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

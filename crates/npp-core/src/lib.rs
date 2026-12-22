@@ -14,6 +14,7 @@ pub mod document;
 pub mod encoding;
 pub mod eol;
 pub mod find;
+pub mod ipc;
 pub mod language;
 pub mod lexer;
 pub mod localization;

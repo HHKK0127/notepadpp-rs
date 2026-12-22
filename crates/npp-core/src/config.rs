@@ -116,6 +116,9 @@ pub struct Config {
     /// UI colour theme (light / dark / follow system).
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Whether the Markdown split-pane preview is shown.
+    #[serde(default = "default_true")]
+    pub show_markdown_preview: bool,
     /// Underline misspelled words in the editor.
     #[serde(default)]
     pub spell_check: bool,
@@ -131,6 +134,10 @@ pub struct Config {
     /// Whether wrapped lines show a continuation marker in the gutter.
     #[serde(default = "default_true")]
     pub show_wrap_marker: bool,
+    /// Allow multiple instances (no IPC socket). Off by default (single
+    /// instance: files open in the running window).
+    #[serde(default)]
+    pub multi_instance: bool,
 }
 
 impl Default for Config {
@@ -166,6 +173,8 @@ impl Default for Config {
             scroll_beyond_last_line: false,
             multi_line_tab: false,
             show_wrap_marker: true,
+            show_markdown_preview: true,
+            multi_instance: false,
         }
     }
 }

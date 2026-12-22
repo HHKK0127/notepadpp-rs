@@ -10,6 +10,7 @@ name = "notepadpp-rs"
 path = "src/main.rs"
 
 [dependencies]
+npp-core.workspace = true
 npp-ui.workspace = true
 
 [features]

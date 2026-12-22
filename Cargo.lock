@@ -3176,6 +3176,7 @@ dependencies = [
 name = "npp-app"
 version = "0.1.0"
 dependencies = [
+ "npp-core",
  "npp-ui",
 ]
 
