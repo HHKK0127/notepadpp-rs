@@ -181,11 +181,16 @@ impl Localization {
             ("dialog.macro_name", "Macro name"),
             ("dialog.macro_manage", "Manage Macros"),
             ("dialog.ui_language", "UI Language"),
+            ("dialog.cancel", "Cancel"),
             ("dialog.key_bindings", "Key Bindings"),
             ("dialog.style", "Style Configurator"),
             ("style.color", "Color (RRGGBB)"),
             ("dialog.print_preview", "Print Preview (page 1)"),
             ("about.port", "A Notepad++ (GPL-3.0) port to Rust + GPUI."),
+            (
+                "about.upstream",
+                "Upstream: github.com/notepad-plus-plus/notepad-plus-plus",
+            ),
             ("about.license", "License: GPL-3.0-or-later"),
             (
                 "about.upstream",
