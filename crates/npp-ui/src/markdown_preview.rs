@@ -18,7 +18,7 @@ use crate::theme;
 /// same glyph coverage (including the CJK fallback chain).
 pub fn render_markdown(text: &str, font_family: &str) -> Div {
     let blocks = parse_markdown(text);
-    let family = font_family.to_string();
+    let family = crate::fonts::resolve_family(font_family).to_string();
     let fallbacks = crate::editor_view::fallback_fonts();
 
     let mut root = div().flex().flex_col().p(px(16.0));
@@ -591,7 +591,7 @@ fn styled_text(
             continue;
         }
         let family_name: SharedString = if run.style.code {
-            "monospace".into()
+            crate::fonts::resolve_family("monospace")
         } else {
             family.to_string().into()
         };

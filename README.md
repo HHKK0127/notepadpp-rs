@@ -162,6 +162,7 @@ sudo apt install build-essential pkg-config libfontconfig-dev \
   X11 も使う場合は `sudo apt install libxkbcommon-x11-dev` のうえ `cargo build --features x11` でビルドします。
 - Open / Save As ダイアログに `rfd`（GTK3 バックエンド）を使用します。
 - Vulkan ドライバ（実 GPU または Mesa の lavapipe）が必要です。
+- 日本語などの CJK 表示にはシステムの CJK フォント（例: `fonts-noto-cjk`）が必要です。WSL2 では fontconfig が Windows フォントを認識しないため、起動時に `/mnt/c/Windows/Fonts` の Meiryo / Malgun Gothic / Microsoft YaHei を自動登録し、UI・エディタ・Markdown プレビュー共通のフォールバックとして使います。
 
 ### ビルド
 

@@ -12,6 +12,7 @@ use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, Search
 use npp_editor::EditorState;
 
 use crate::editor_view::{self, EditorView};
+use crate::fonts;
 use crate::text_input::{self, TextInput};
 use crate::theme;
 
@@ -5831,6 +5832,7 @@ impl Render for NotepadApp {
 
         div()
             .key_context("NotepadApp")
+            .font(fonts::ui_font())
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::on_new_tab))
             .on_action(cx.listener(Self::on_open_file))
@@ -6336,6 +6338,8 @@ pub fn run(files: Vec<PathBuf>) {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let config = Config::load();
+            let text_system = cx.text_system();
+            fonts::init_fonts(text_system);
             register_key_bindings(cx, &config.keybindings);
             cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
 

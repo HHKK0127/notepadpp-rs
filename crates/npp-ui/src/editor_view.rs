@@ -12,8 +12,7 @@ use gpui::{
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
     ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, font, point, prelude::*, px, relative, rgb, rgba,
-    size,
+    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
 use npp_editor::{EditorState, MacroStep, Motion};
@@ -105,6 +104,8 @@ const CJK_FALLBACKS: &[&str] = &[
     "Yu Gothic",
     "MS Gothic",
     "Malgun Gothic",
+    "Microsoft YaHei",
+    "SimSun",
     "Hiragino Kaku Gothic ProN",
     "Apple SD Gothic Neo",
 ];
@@ -1912,7 +1913,7 @@ impl EditorView {
                 &row_text,
                 &[],
                 window,
-                font("monospace"),
+                crate::fonts::mono_font(),
                 rgb(theme::EDITOR_FG).into(),
             );
             let byte_idx = shaped.closest_index_for_x(rel_x);
@@ -2488,7 +2489,7 @@ impl Element for EditorElement {
         let view = self.view.read(cx);
         let line_height = view.line_height();
         let editor_font = Font {
-            family: view.font_family.clone().into(),
+            family: crate::fonts::resolve_family(&view.font_family),
             features: gpui::FontFeatures::default(),
             weight: gpui::FontWeight::default(),
             style: gpui::FontStyle::default(),

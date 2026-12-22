@@ -8,7 +8,7 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, PaintQuad, ParentElement, Pixels, Point, Render,
     ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection, Window, actions,
-    div, fill, font, point, prelude::*, px, relative, rgb, size,
+    div, fill, point, prelude::*, px, relative, rgb, size,
 };
 
 use crate::theme;
@@ -399,7 +399,7 @@ impl Element for InputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
-        let editor_font: Font = font("monospace");
+        let editor_font: Font = crate::fonts::mono_font();
         let measure = shape_input("MMMMMMMMMM", &editor_font, rgb(theme::TEXT).into(), window);
         let char_width = measure.width() / 10.0;
         let text_color: Hsla = rgb(theme::TEXT).into();
