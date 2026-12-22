@@ -153,7 +153,9 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Win32 の実機検証（CI の `windows-build` でコンパイルは検証済み）
     - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
-    - スペルチェック / FTP・クラウド / プロジェクト管理: 未実装（上流でも巨大な別機能）
+    - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
+    - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
+    - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
