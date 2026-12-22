@@ -1222,6 +1222,24 @@ impl EditorState {
         self.changed_lines.contains(&line)
     }
 
+    /// Next changed line strictly after `line`, wrapping to the top.
+    pub fn next_changed_line(&self, line: usize) -> Option<usize> {
+        self.changed_lines
+            .range((line + 1)..)
+            .next()
+            .copied()
+            .or_else(|| self.changed_lines.iter().next().copied())
+    }
+
+    /// Previous changed line strictly before `line`, wrapping to the bottom.
+    pub fn prev_changed_line(&self, line: usize) -> Option<usize> {
+        self.changed_lines
+            .range(..line)
+            .next_back()
+            .copied()
+            .or_else(|| self.changed_lines.iter().next_back().copied())
+    }
+
     /// Clear the change-history marks (called after a successful save).
     pub fn clear_changed_lines(&mut self) {
         self.changed_lines.clear();

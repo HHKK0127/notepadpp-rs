@@ -72,6 +72,9 @@ actions!(
         NextBookmark,
         PrevBookmark,
         ClearBookmarks,
+        NextChange,
+        PrevChange,
+        ClearChangeHistory,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -1627,6 +1630,30 @@ impl EditorView {
         }
     }
 
+    fn on_next_change(&mut self, _: &NextChange, window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.state.line_col();
+        if let Some(target) = self.state.next_changed_line(line) {
+            self.goto_line(target, window, cx);
+        }
+    }
+
+    fn on_prev_change(&mut self, _: &PrevChange, window: &mut Window, cx: &mut Context<Self>) {
+        let (line, _) = self.state.line_col();
+        if let Some(target) = self.state.prev_changed_line(line) {
+            self.goto_line(target, window, cx);
+        }
+    }
+
+    fn on_clear_change_history(
+        &mut self,
+        _: &ClearChangeHistory,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.clear_changed_lines();
+        cx.notify();
+    }
+
     fn on_clear_bookmarks(
         &mut self,
         _: &ClearBookmarks,
@@ -2354,6 +2381,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_next_bookmark))
             .on_action(cx.listener(Self::on_prev_bookmark))
             .on_action(cx.listener(Self::on_clear_bookmarks))
+            .on_action(cx.listener(Self::on_next_change))
+            .on_action(cx.listener(Self::on_prev_change))
+            .on_action(cx.listener(Self::on_clear_change_history))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))

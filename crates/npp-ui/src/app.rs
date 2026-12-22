@@ -191,6 +191,9 @@ enum MenuCommand {
     NextBookmark,
     PrevBookmark,
     ClearBookmarks,
+    NextChange,
+    PrevChange,
+    ClearChangeHistory,
     MarkAll,
     ClearMarks,
     SaveMacro,
@@ -3127,6 +3130,15 @@ impl NotepadApp {
             MenuCommand::ClearBookmarks => {
                 window.dispatch_action(Box::new(editor_view::ClearBookmarks), cx)
             }
+            MenuCommand::NextChange => {
+                window.dispatch_action(Box::new(editor_view::NextChange), cx)
+            }
+            MenuCommand::PrevChange => {
+                window.dispatch_action(Box::new(editor_view::PrevChange), cx)
+            }
+            MenuCommand::ClearChangeHistory => {
+                window.dispatch_action(Box::new(editor_view::ClearChangeHistory), cx)
+            }
             MenuCommand::MarkAll => self.do_mark_all(cx),
             MenuCommand::ClearMarks => self.do_clear_marks(cx),
             MenuCommand::SaveMacro => self.on_open_save_macro(window, cx),
@@ -3542,6 +3554,22 @@ impl NotepadApp {
                 (
                     MenuCommand::ClearBookmarks,
                     self.loc.get("menu.clear_bookmarks").to_string(),
+                    "",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
+                (
+                    MenuCommand::NextChange,
+                    self.loc.get("menu.next_change").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::PrevChange,
+                    self.loc.get("menu.prev_change").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ClearChangeHistory,
+                    self.loc.get("menu.clear_change_history").to_string(),
                     "",
                 ),
                 (
@@ -7554,6 +7582,8 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new("ctrl-f2", editor_view::ToggleBookmark, Some("Editor")),
         KeyBinding::new("f2", editor_view::NextBookmark, Some("Editor")),
         KeyBinding::new("shift-f2", editor_view::PrevBookmark, Some("Editor")),
+        KeyBinding::new("alt-down", editor_view::NextChange, Some("Editor")),
+        KeyBinding::new("alt-up", editor_view::PrevChange, Some("Editor")),
         KeyBinding::new("ctrl-=", editor_view::ZoomIn, Some("Editor")),
         KeyBinding::new("ctrl--", editor_view::ZoomOut, Some("Editor")),
         KeyBinding::new("ctrl-0", editor_view::ZoomReset, Some("Editor")),

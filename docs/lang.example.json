@@ -188,6 +188,9 @@
     "udl.new": "新しい言語",
     "udl.name": "名前",
     "udl.extensions": "拡張子",
-    "udl.keywords": "キーワード"
+    "udl.keywords": "キーワード",
+    "menu.next_change": "次の変更へ",
+    "menu.prev_change": "前の変更へ",
+    "menu.clear_change_history": "変更履歴をクリア"
   }
 }
