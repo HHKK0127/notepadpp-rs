@@ -158,6 +158,7 @@ const MENU_KEYS: [&str; 13] = [
 
 /// A command runnable from a menu.
 #[derive(Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 enum MenuCommand {
     New,
     Open,
@@ -395,6 +396,7 @@ pub struct NotepadApp {
     about_open: bool,
 }
 
+#[allow(dead_code)]
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>) -> Self {
         let config = Config::load();
@@ -4152,7 +4154,7 @@ impl NotepadApp {
                         else {
                             return;
                         };
-                        let _ = view.update(cx, |v, cx| {
+                        view.update(cx, |v, cx| {
                             v.state.insert_str_multi(&t);
                             cx.notify();
                         });
@@ -4242,7 +4244,7 @@ impl NotepadApp {
                                             else {
                                                 return;
                                             };
-                                            let _ = view.update(cx, |v, cx| {
+                                            view.update(cx, |v, cx| {
                                                 v.state.insert_str_multi(&ch);
                                                 cx.notify();
                                             });
@@ -4272,7 +4274,6 @@ impl NotepadApp {
             )
     }
     #[allow(dead_code)]
-
     fn render_remote_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         // Load saved connections.
         let connections = npp_core::remote::load_connections();

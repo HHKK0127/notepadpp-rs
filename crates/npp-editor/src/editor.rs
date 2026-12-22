@@ -1120,12 +1120,10 @@ impl EditorState {
             return;
         }
         let carets = self.all_carets();
-        let mut shift = 0usize;
         let mut positions = Vec::with_capacity(carets.len());
-        for &pos in carets.iter() {
-            let cur = pos + shift;
+        for (i, &pos) in carets.iter().enumerate() {
+            let cur = pos + i;
             self.replace_range_internal(cur, cur, "\n");
-            shift += 1;
             positions.push(cur + 1);
         }
         self.finish_multi(positions);
