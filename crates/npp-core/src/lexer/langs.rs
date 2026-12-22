@@ -1,0 +1,80 @@
+//! Language-specific lexer kind assignments and feature overrides.
+//!
+//! Maps each language name to a [`LexerKind`] and optional feature flags,
+//! refining the generic heuristic from `mod.rs`.
+
+use crate::lexer::LexerKind;
+
+/// Languages that use `#`-style line comments but should be treated as CLike
+/// for numeric/string tokenization (they share the CLike tokenizer
+/// behaviour).
+const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "lua", "mssql", "sql"];
+
+/// Languages that have no comment syntax but should still get basic
+/// highlighting (strings, numbers, identifiers).
+const NO_COMMENT_BUT_HIGHLIGHT: &[&str] = &["diff", "nfo"];
+
+/// Languages whose `lexer_kind` overrides the heuristic.
+const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
+    ("python", LexerKind::Python),
+    ("cython", LexerKind::Python),
+    ("markdown", LexerKind::Markdown),
+];
+
+/// Get the explicit [`LexerKind`] for `language`, if one is defined
+/// (bypassing the heuristic).
+pub fn explicit_kind(name: &str) -> Option<LexerKind> {
+    for &(n, k) in KIND_OVERRIDES {
+        if n == name {
+            return Some(k);
+        }
+    }
+    None
+}
+
+/// Whether a language name should be treated as CLike despite having
+/// non-`//` line comments.
+pub fn is_cl_like_override(name: &str) -> bool {
+    CL_LIKE_OVERRIDES.contains(&name)
+}
+
+/// Whether a comment-less language name should still get basic CLike
+/// highlighting.
+pub fn is_no_comment_but_highlight(name: &str) -> bool {
+    NO_COMMENT_BUT_HIGHLIGHT.contains(&name)
+}
+
+/// Get comment syntax for a language where `langs.model.xml` has empty
+/// comment attributes but we know the actual syntax.
+pub fn known_comments(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    // Some languages have comment attributes empty in the model but
+    // we can provide them here.
+    match name {
+        "diff" => Some(("", "", "")),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cl_like_overrides_include_major_languages() {
+        for name in ["ada", "haskell", "lua", "sql"] {
+            assert!(is_cl_like_override(name), "{name} should be CLike override");
+        }
+    }
+
+    #[test]
+    fn no_comment_languages_get_highlighting() {
+        assert!(is_no_comment_but_highlight("diff"));
+    }
+
+    #[test]
+    fn explicit_kind_checks() {
+        assert_eq!(explicit_kind("python"), Some(LexerKind::Python));
+        assert_eq!(explicit_kind("markdown"), Some(LexerKind::Markdown));
+        assert_eq!(explicit_kind("cpp"), None);
+    }
+}

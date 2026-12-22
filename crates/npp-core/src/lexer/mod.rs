@@ -14,6 +14,7 @@
 use std::collections::HashSet;
 
 use crate::language::Language;
+pub mod langs;
 
 /// Kind of a token, used to pick a colour from the style table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,7 +193,7 @@ pub struct LexState {
 
 /// Which tokenizer family a language uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LexerKind {
+pub enum LexerKind {
     /// C / C++ / Java / JS / Rust / Go / JSON / CSS / …: `//`, `/* */`.
     CLike,
     /// Python: `#`, triple-quoted strings.
@@ -254,6 +255,8 @@ pub struct Lexer {
     perl_pod: bool,
     /// Whether D token strings (`q"(…)"`, `q"[…]") are recognised.
     d_token_string: bool,
+    #[allow(dead_code)]
+    css_properties: bool,
 }
 
 impl Lexer {
@@ -305,7 +308,10 @@ impl Lexer {
             sql_dollar: language.name().starts_with("sql"),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
-            backtick_raw: matches!(language.name(), "go" | "d"),
+            backtick_raw: matches!(
+                language.name(),
+                "go" | "d" | "javascript" | "typescript" | "javascript.js"
+            ),
             swift_raw: language.name() == "swift",
             ruby_percent: language.name() == "ruby",
             perl_quote: matches!(language.name(), "perl" | "raku"),
@@ -314,6 +320,7 @@ impl Lexer {
             ruby_doc: language.name() == "ruby",
             perl_pod: language.name() == "perl",
             d_token_string: language.name() == "d",
+            css_properties: language.name() == "css",
         })
     }
 
@@ -363,6 +370,7 @@ impl Lexer {
             ruby_doc: false,
             perl_pod: false,
             d_token_string: false,
+            css_properties: false,
         }
     }
 
@@ -1272,17 +1280,14 @@ impl Lexer {
     }
 }
 
-/// Pick a tokenizer family from the language's comment syntax.
-///
-/// `langs.model.xml` gives every language its comment delimiters, so this
-/// covers most languages without hardcoding each one: `<!-- -->` → markup,
-/// `//` or `/* */` → C-like, any other line comment → hash, and a few
+/// Determine the tokenizer kind for `language`. Returns `None` (no
+/// highlighting) for languages without comments and without registered
 /// special cases (Python, Markdown, comment-less data formats).
 fn lexer_kind(language: Language) -> Option<LexerKind> {
-    match language.name() {
-        "python" | "cython" => return Some(LexerKind::Python),
-        "markdown" => return Some(LexerKind::Markdown),
-        _ => {}
+    let name = language.name();
+    // Language-specific overrides take priority.
+    if let Some(kind) = langs::explicit_kind(name) {
+        return Some(kind);
     }
     if let Some(start) = language.comment_start() {
         if start.starts_with("<!--") {
@@ -1296,17 +1301,23 @@ fn lexer_kind(language: Language) -> Option<LexerKind> {
         }
     }
     if let Some(line) = language.comment_line() {
-        return Some(if line.starts_with("//") {
-            LexerKind::CLike
-        } else {
-            LexerKind::Hash
-        });
+        if line.starts_with("//") {
+            return Some(LexerKind::CLike);
+        }
+        // Non-`//` line comments: use CLike for languages whose
+        // string/number conventions match C-like.
+        if langs::is_cl_like_override(name) {
+            return Some(LexerKind::CLike);
+        }
+        return Some(LexerKind::Hash);
     }
-    // No comment syntax: still tokenize strings/numbers for data formats.
-    match language.name() {
-        "json" | "json5" | "xml" | "html" => Some(LexerKind::CLike),
-        _ => None,
+    // No comment syntax: still tokenize for known data formats and
+    // registered comment-less languages.
+    if langs::is_no_comment_but_highlight(name) || matches!(name, "json" | "json5" | "xml" | "html")
+    {
+        return Some(LexerKind::CLike);
     }
+    None
 }
 
 /// Scan a numeric literal starting at `i` (decimal / hex / binary / octal,
@@ -2639,6 +2650,7 @@ mod tests {
             ruby_doc: false,
             perl_pod: false,
             d_token_string: false,
+            css_properties: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);

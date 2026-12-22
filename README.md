@@ -95,6 +95,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 最終行以降スクロール（Display → Scroll beyond last line）: 編集領域の最終行より下方向へ余裕をもってスクロール
     - 複数行タブ（Display → Multi-line tab bar）: タブ数が多いときにタブバーを複数行に折り返す。オフ時は 1 行に収めスクロール
     - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
+    - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hashi（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`ada`/`haskell`/`lua`/`sql` 等の `--` コメント言語を CLike グループへ統合、`diff`/`nfo` 等のコメント無し言語も CLike トークナイザで字句解析。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
     - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、上流 `config.xml` の `<GUIConfig name="Edge" column="80">` とも相互変換
   - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
