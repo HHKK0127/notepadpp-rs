@@ -122,6 +122,12 @@ pub struct Config {
     /// Underline misspelled words in the editor.
     #[serde(default)]
     pub spell_check: bool,
+    /// Show spaces and tabs as visible symbols.
+    #[serde(default)]
+    pub show_whitespace: bool,
+    /// Show end-of-line markers (¶).
+    #[serde(default)]
+    pub show_eol: bool,
     /// Column where a right-edge indicator is drawn (0 = disabled).
     #[serde(default)]
     pub edge_column: usize,
@@ -172,6 +178,8 @@ impl Default for Config {
             keybindings: std::collections::HashMap::new(),
             theme: ThemeMode::Light,
             spell_check: false,
+            show_whitespace: false,
+            show_eol: false,
             edge_column: 80,
             scroll_beyond_last_line: false,
             multi_line_tab: false,

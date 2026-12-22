@@ -206,6 +206,8 @@
     "remote.connect": "接続",
     "remote.up": "上へ",
     "remote.upload": "アップロード",
-    "remote.refresh": "更新"
+    "remote.refresh": "更新",
+    "menu.show_whitespace": "空白を表示",
+    "menu.show_eol": "行末を表示"
   }
 }

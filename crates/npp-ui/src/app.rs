@@ -220,6 +220,8 @@ enum MenuCommand {
     ToggleWordWrap,
     /// Toggle the line-number gutter for the active document.
     ToggleLineNumbers,
+    ToggleShowWhitespace,
+    ToggleShowEol,
     /// Toggle the split-pane Markdown preview.
     ToggleMarkdownPreview,
     /// Toggle OS full screen.
@@ -705,6 +707,7 @@ impl NotepadApp {
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_auto_completion(auto_completion, cx);
             v.set_spell_check(spell_check, cx);
+            v.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
             v.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
             v.set_edge_column(self.config.edge_column, cx);
             v.state.set_backspace_unindent(backspace_unindent);
@@ -3292,6 +3295,24 @@ impl NotepadApp {
                     view.update(cx, |v, cx| v.set_markdown_preview(on, cx));
                 }
             }
+            MenuCommand::ToggleShowWhitespace => {
+                self.config.show_whitespace = !self.config.show_whitespace;
+                let (ws, eol) = (self.config.show_whitespace, self.config.show_eol);
+                let views: Vec<_> = self.tabs.iter().map(|t| t.view.clone()).collect();
+                for view in views {
+                    view.update(cx, |v, cx| v.set_show_whitespace(ws, eol, cx));
+                }
+                let _ = self.config.save();
+            }
+            MenuCommand::ToggleShowEol => {
+                self.config.show_eol = !self.config.show_eol;
+                let (ws, eol) = (self.config.show_whitespace, self.config.show_eol);
+                let views: Vec<_> = self.tabs.iter().map(|t| t.view.clone()).collect();
+                for view in views {
+                    view.update(cx, |v, cx| v.set_show_whitespace(ws, eol, cx));
+                }
+                let _ = self.config.save();
+            }
             MenuCommand::ToggleSplit => self.toggle_split(window, cx),
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
@@ -3339,6 +3360,8 @@ impl NotepadApp {
                     .map(|t| t.view.read(cx).show_line_numbers())
                     .unwrap_or(false);
             }
+            MenuCommand::ToggleShowWhitespace => return self.config.show_whitespace,
+            MenuCommand::ToggleShowEol => return self.config.show_eol,
             MenuCommand::ToggleMarkdownPreview => {
                 return self
                     .tabs
@@ -3639,6 +3662,16 @@ impl NotepadApp {
                 (
                     MenuCommand::ToggleLineNumbers,
                     self.loc.get("menu.line_numbers").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleShowWhitespace,
+                    self.loc.get("menu.show_whitespace").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleShowEol,
+                    self.loc.get("menu.show_eol").to_string(),
                     "",
                 ),
                 (
@@ -4224,6 +4257,7 @@ impl NotepadApp {
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_auto_completion(auto_completion, cx);
                 view.set_spell_check(spell_check, cx);
+                view.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
                 view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
                 view.set_edge_column(self.config.edge_column, cx);
             });
@@ -5155,6 +5189,40 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_line_numbers =
                                             !this.settings_draft.show_line_numbers;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("menu.show_whitespace"),
+                                toggle_chip(
+                                    if self.settings_draft.show_whitespace {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    },
+                                    "set-ws",
+                                    self.settings_draft.show_whitespace,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_whitespace =
+                                            !this.settings_draft.show_whitespace;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("menu.show_eol"),
+                                toggle_chip(
+                                    if self.settings_draft.show_eol {
+                                        "On"
+                                    } else {
+                                        "Off"
+                                    },
+                                    "set-eol-sym",
+                                    self.settings_draft.show_eol,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_eol =
+                                            !this.settings_draft.show_eol;
                                         cx.notify();
                                     }),
                                 ),

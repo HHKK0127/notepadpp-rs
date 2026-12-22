@@ -168,6 +168,10 @@ pub struct EditorView {
     context_suggestions: Vec<ContextSuggestion>,
     /// Whether misspelled words are underlined.
     spell_check: bool,
+    /// Show spaces/tabs as visible symbols.
+    show_whitespace: bool,
+    /// Show end-of-line markers (¶).
+    show_eol: bool,
     /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
     scrollbar_drag: Option<f32>,
     /// User style overrides (Style Configurator).
@@ -347,6 +351,8 @@ impl EditorView {
             context_menu: None,
             context_suggestions: Vec::new(),
             spell_check: false,
+            show_whitespace: false,
+            show_eol: false,
             scroll_beyond_last_line: false,
             edge_column: 80,
             scrollbar_drag: None,
@@ -866,6 +872,13 @@ impl EditorView {
     /// Enable/disable misspelled-word underlining.
     pub fn set_spell_check(&mut self, on: bool, cx: &mut Context<Self>) {
         self.spell_check = on;
+        cx.notify();
+    }
+
+    /// Show spaces/tabs and end-of-line markers.
+    pub fn set_show_whitespace(&mut self, whitespace: bool, eol: bool, cx: &mut Context<Self>) {
+        self.show_whitespace = whitespace;
+        self.show_eol = eol;
         cx.notify();
     }
 
@@ -2596,6 +2609,8 @@ struct PrepaintState {
     numbers: Vec<Option<ShapedLine>>,
     /// Fold markers as `(row_index, shaped "▾"/"▸")`.
     fold_markers: Vec<(usize, ShapedLine)>,
+    /// Whitespace / EOL symbols with their absolute positions.
+    ws_marks: Vec<(gpui::Point<Pixels>, ShapedLine)>,
     /// Secondary caret quads.
     extra_carets: Vec<PaintQuad>,
     /// Bookmark marker quads (painted in the gutter).
@@ -2741,10 +2756,22 @@ impl Element for EditorElement {
 
         let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
         let char_width = measure.width() / 10.0;
+        // Symbols for whitespace / EOL display (shaped once per frame).
+        let ws_symbols = if view.show_whitespace || view.show_eol {
+            let ws_color: Hsla = rgb(theme::text_muted()).into();
+            Some((
+                shape_line("·", &[], window, editor_font.clone(), ws_color),
+                shape_line("→", &[], window, editor_font.clone(), ws_color),
+                shape_line("¶", &[], window, editor_font.clone(), ws_color),
+            ))
+        } else {
+            None
+        };
 
         let mut lines = Vec::with_capacity(rows.len());
         let mut numbers = Vec::with_capacity(rows.len());
         let mut fold_markers = Vec::new();
+        let mut ws_marks: Vec<(gpui::Point<Pixels>, ShapedLine)> = Vec::new();
         let mut selections = Vec::new();
         let mut search_highlights = Vec::new();
         let mut cursor = None;
@@ -2852,6 +2879,24 @@ impl Element for EditorElement {
             }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
+
+            if let Some((dot, arrow, pilcrow)) = &ws_symbols {
+                if view.show_whitespace {
+                    for (byte, ch) in row_text.char_indices() {
+                        let sym = match ch {
+                            ' ' => dot,
+                            '\t' => arrow,
+                            _ => continue,
+                        };
+                        let x = text_origin_x + shaped.x_for_index(byte);
+                        ws_marks.push((point(x, row_top), sym.clone()));
+                    }
+                }
+                if view.show_eol && at_line_end && has_newline {
+                    let x = text_origin_x + shaped.x_for_index(row_text.len());
+                    ws_marks.push((point(x, row_top), pilcrow.clone()));
+                }
+            }
 
             if view.spell_check {
                 let dict = npp_core::spell::default_dictionary();
@@ -3117,6 +3162,7 @@ impl Element for EditorElement {
             lines,
             numbers,
             fold_markers,
+            ws_marks,
             first_row,
             selections,
             search_highlights,
@@ -3238,6 +3284,9 @@ impl Element for EditorElement {
                     window,
                     cx,
                 );
+            }
+            for (pos, mark) in &prepaint.ws_marks {
+                let _ = mark.paint(*pos, line_height, TextAlign::Left, None, window, cx);
             }
             for quad in prepaint.bookmarks.drain(..) {
                 window.paint_quad(quad);
