@@ -275,6 +275,7 @@ enum SettingsPicker {
     None,
     Encoding,
     Language,
+    Font,
 }
 
 pub struct NotepadApp {
@@ -4781,13 +4782,27 @@ impl NotepadApp {
                             .child(settings_row(
                                 self.loc.get("settings.font_family"),
                                 div()
-                                    .w(px(240.0))
-                                    .h(px(text_input::INPUT_HEIGHT))
-                                    .border_1()
-                                    .border_color(rgb(theme::chrome_border()))
-                                    .rounded_md()
-                                    .overflow_hidden()
-                                    .child(self.settings_font_input.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w(px(200.0))
+                                            .h(px(text_input::INPUT_HEIGHT))
+                                            .border_1()
+                                            .border_color(rgb(theme::chrome_border()))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .child(self.settings_font_input.clone()),
+                                    )
+                                    .child(panel_button(
+                                        "▾".to_string(),
+                                        "set-font-pick",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_picker = SettingsPicker::Font;
+                                            cx.notify();
+                                        }),
+                                    )),
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.font_size"),
@@ -5136,13 +5151,48 @@ impl NotepadApp {
                     .collect();
                 ("Default language", items)
             }
+            SettingsPicker::Font => {
+                let current = self.settings_font_input.read(cx).value().to_string();
+                let families = crate::fonts::available_families();
+                let items = families
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let family = name.clone();
+                        let selected = family.eq_ignore_ascii_case(&current);
+                        let family_for_input = family.clone();
+                        let family_for_draft = family.clone();
+                        let row = menu_item(
+                            family.clone(),
+                            selected,
+                            ("set-font-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_font_input.update(cx, |input, cx| {
+                                    input.set_value(family_for_input.clone(), cx);
+                                });
+                                this.settings_draft.font_name = family_for_draft.clone();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        );
+                        // Preview each family name in its own typeface.
+                        row.w_full()
+                            .font(gpui::Font {
+                                family: gpui::SharedString::from(name.clone()),
+                                ..gpui::Font::default()
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                ("Font family", items)
+            }
             SettingsPicker::None => ("", Vec::new()),
         };
 
-        let picker_width = if self.settings_picker == SettingsPicker::Language {
-            780.0
-        } else {
-            320.0
+        let picker_width = match self.settings_picker {
+            SettingsPicker::Language => 780.0,
+            SettingsPicker::Font => 420.0,
+            _ => 320.0,
         };
         div()
             .id("settings-picker-backdrop")
@@ -5183,14 +5233,22 @@ impl NotepadApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
-                            .child(
+                            .child(if self.settings_picker == SettingsPicker::Font {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .children(items)
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(2.0))
                                     .w_full()
-                                    .children(items),
-                            ),
+                                    .children(items)
+                                    .into_any_element()
+                            }),
                     ),
             )
     }

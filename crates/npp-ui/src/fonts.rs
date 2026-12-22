@@ -114,6 +114,17 @@ pub fn mono_font() -> Font {
     }
 }
 
+/// All installed font families, sorted (case-insensitive) and de-duplicated.
+/// Empty until [`init_fonts`] has run.
+pub fn available_families() -> Vec<String> {
+    let Some(set) = AVAILABLE_FAMILIES.get() else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = set.iter().cloned().collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names
+}
+
 /// Font for chrome UI text: an installed primary family plus the shared CJK
 /// fallback chain.
 pub fn ui_font() -> Font {
