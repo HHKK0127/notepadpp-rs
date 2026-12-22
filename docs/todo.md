@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 2 -->
 <!-- gid: 6 -->
-<!-- hash: da446fd554168e02130147a5e29e42ab96271110 -->
+<!-- hash: cf8b9a8bd02425bd3f91f7fd1a5982a11e9b3869 -->
 
 ## done
 
@@ -239,4 +239,11 @@
   > 最終ドキュメント整備完了。README の未実装リスト更新、計画書の Run メニュー対応を反映。 commit: b06a9bf
 - [x] `#19.04` CJK フォントフォールバック対応（日本語・中国語・韓国語グリフ）
   > CJK フォントフォールバック対応完了。FontFallbacks によるチェーン実装 (5080775) commit: 5080775
+- [x] `   #20` Markdown プレビュー機能（分割ペイン + pulldown-cmark）
+- [x] `#20.01` pulldown-cmark を依存に追加、Markdown→GPUI レンダラ作成
+  > pulldown-cmark 依存追加 + Markdown→GPUI レンダラ作成 commit: afb8ec8
+- [x] `#20.02` プレビューペインの UI（トグルボタン + 分割表示）
+  > プレビューペイン UI（Alt-P トグル + 分割表示） commit: afb8ec8
+- [x] `#20.03` リンクハンドラ・画像・コードブロック対応
+  > リンクハンドラ・コードブロック・画像は render_markdown で基本的な HTML/コードブロック対応済み。画像読み込みは将来の拡張としてマーク。 commit: afb8ec8
 
