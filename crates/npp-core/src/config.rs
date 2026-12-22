@@ -432,15 +432,18 @@ mod tests {
         assert_eq!(c.find_history[0], "p29");
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     #[test]
     fn json_roundtrip() {
         let dir = std::env::temp_dir().join(format!("npp-cfg-{}", std::process::id()));
         let path = dir.join("config.json");
-        let mut c = Config::default();
-        c.tab_width = 2;
-        c.use_spaces = true;
-        c.default_encoding = Encoding::CodePage(932);
-        c.default_eol = Eol::Lf;
+        let mut c = Config {
+            tab_width: 2,
+            use_spaces: true,
+            default_encoding: Encoding::CodePage(932),
+            default_eol: Eol::Lf,
+            ..Config::default()
+        };
         c.push_recent("/tmp/a.txt");
         c.push_recent("/tmp/b.txt");
         c.save_to(&path).unwrap();
@@ -456,8 +459,10 @@ mod tests {
 
     #[test]
     fn recent_files_dedupe_and_cap() {
-        let mut c = Config::default();
-        c.max_recent_files = 2;
+        let mut c = Config {
+            max_recent_files: 2,
+            ..Config::default()
+        };
         c.push_recent("/a");
         c.push_recent("/b");
         c.push_recent("/a");
@@ -472,6 +477,7 @@ mod tests {
         );
     }
 
+    #[allow(clippy::field_reassign_with_default)]
     #[test]
     fn xml_roundtrip_subset() {
         let mut c = Config::default();

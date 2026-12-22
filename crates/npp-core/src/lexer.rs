@@ -1476,9 +1476,10 @@ fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
     }
     let term: String = chars[start..j].iter().collect();
     if let Some(q) = quote
-        && chars.get(j) == Some(&q) {
-            j += 1;
-        }
+        && chars.get(j) == Some(&q)
+    {
+        j += 1;
+    }
     Some((term, dash, j))
 }
 

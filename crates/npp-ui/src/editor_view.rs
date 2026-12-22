@@ -125,6 +125,7 @@ pub struct EditorView {
     /// Occurrences of `smart_word`, character ranges.
     smart_matches: Vec<(usize, usize)>,
     /// Cache for `smart_matches`, keyed by `(version, word)`.
+    #[allow(clippy::type_complexity)]
     smart_cache: Option<(u64, String, Vec<(usize, usize)>)>,
     /// Open context menu: view-relative position and items.
     context_menu: Option<(Point<Pixels>, Vec<ContextAction>)>,
@@ -858,12 +859,12 @@ impl EditorView {
         let hidden = self.hidden_lines(line_count);
         let mut rows = Vec::new();
         let mut line_start = Vec::with_capacity(line_count + 1);
-        for line in 0..line_count {
+        for (ln, is_hidden) in hidden.iter().enumerate() {
             line_start.push(rows.len());
-            if hidden[line] {
+            if *is_hidden {
                 continue;
             }
-            let count = self.rows_for_line(line, cpr);
+            let count = self.rows_for_line(ln, cpr);
             for r in 0..count {
                 let start = r * cpr;
                 let end = if cpr == usize::MAX {
@@ -871,7 +872,7 @@ impl EditorView {
                 } else {
                     ((r + 1) * cpr).min(start + cpr)
                 };
-                rows.push((line, start, end));
+                rows.push((ln, start, end));
             }
         }
         line_start.push(rows.len());
@@ -947,10 +948,11 @@ impl EditorView {
             self.collapsed.insert(line);
             // Move the caret out of the now-hidden region.
             let (caret_line, _) = self.state.line_col();
-            if caret_line > line && caret_line <= self.fold_end(line).unwrap_or(line) {
-                if let Some((_, end)) = self.state.line_char_range(line) {
-                    self.state.set_cursor(end, false);
-                }
+            if caret_line > line
+                && caret_line <= self.fold_end(line).unwrap_or(line)
+                && let Some((_, end)) = self.state.line_char_range(line)
+            {
+                self.state.set_cursor(end, false);
             }
         }
         self.fold_rev += 1;
@@ -3033,16 +3035,15 @@ fn build_line_runs(
     // Merge adjacent pieces that share colour and font attributes.
     let mut merged: Vec<RunSeg> = Vec::new();
     for seg in pieces {
-        if let Some(last) = merged.last_mut() {
-            if last.color == seg.color
-                && last.bold == seg.bold
-                && last.italic == seg.italic
-                && last.underline == seg.underline
-                && last.end == seg.start
-            {
-                last.end = seg.end;
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && last.color == seg.color
+            && last.bold == seg.bold
+            && last.italic == seg.italic
+            && last.underline == seg.underline
+            && last.end == seg.start
+        {
+            last.end = seg.end;
+            continue;
         }
         merged.push(seg);
     }

@@ -297,6 +297,7 @@ pub struct NotepadApp {
     /// Whether the document map (minimap) is shown.
     document_map_open: bool,
     /// Cached document-map bucket widths keyed by (version, line count).
+    #[allow(clippy::type_complexity)]
     map_cache: Option<(u64, usize, Vec<(usize, String)>)>,
     /// Cached outline keyed by (document version, language).
     outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
@@ -552,7 +553,7 @@ impl NotepadApp {
                 .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
             if let Some(index) = existing {
                 let view = self.tabs[index].view.clone();
-                let _ = view.update(cx, |v, _cx| {
+                view.update(cx, |v, _cx| {
                     let len = v.state.char_len();
                     v.state.replace_chars(0, len, &text);
                 });
@@ -590,22 +591,22 @@ impl NotepadApp {
         let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
         self.subscriptions.push(subscription);
         let word_wrap = self.config.word_wrap;
-        let _ = view.update(cx, |v, cx| v.set_word_wrap(word_wrap, cx));
+        view.update(cx, |v, cx| v.set_word_wrap(word_wrap, cx));
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
-        let _ = view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
+        view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
         let highlight_active_line = self.config.highlight_active_line;
         let auto_completion = self.config.auto_completion;
         let backspace_unindent = self.config.backspace_unindent;
-        let _ = view.update(cx, |v, cx| {
+        view.update(cx, |v, cx| {
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_auto_completion(auto_completion, cx);
             v.state.set_backspace_unindent(backspace_unindent);
         });
         let udl = self.udl_for_view(&view, cx);
-        let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
+        view.update(cx, |v, cx| v.set_udl(udl, cx));
         let overrides = self.style_overrides.clone();
-        let _ = view.update(cx, |v, cx| v.set_style_overrides(overrides, cx));
+        view.update(cx, |v, cx| v.set_style_overrides(overrides, cx));
         self.tabs.push(Tab {
             view,
             untitled_id,
@@ -635,7 +636,7 @@ impl NotepadApp {
             return;
         };
         let udl = self.udl_for_view(&view, cx);
-        let _ = view.update(cx, |v, cx| v.set_udl(udl, cx));
+        view.update(cx, |v, cx| v.set_udl(udl, cx));
     }
 
     fn new_tab(&mut self, cx: &mut Context<Self>) {
@@ -717,7 +718,7 @@ impl NotepadApp {
                 let view = tab.view.clone();
                 let line = saved.cursor_line;
                 let col = saved.cursor_col;
-                let _ = view.update(cx, |v, _cx| {
+                view.update(cx, |v, _cx| {
                     if let Some((start, end)) = v.state.line_char_range(line) {
                         let idx = (start + col).min(end);
                         v.state.set_cursor(idx, false);
@@ -895,7 +896,7 @@ impl NotepadApp {
             return false;
         };
         let mut result: std::io::Result<()> = Ok(());
-        let _ = view.update(cx, |view, _cx| {
+        view.update(cx, |view, _cx| {
             result = view.state.save_as(&target);
         });
         match result {
@@ -1198,14 +1199,14 @@ impl NotepadApp {
             Ok(matches) => matches,
             Err(err) => {
                 self.status_message = Some(format!("Find failed: {err}"));
-                let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
             }
         };
         if matches.is_empty() {
             self.status_message = Some(format!("No matches found for \"{pattern}\""));
-            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
             cx.notify();
             return;
         }
@@ -1222,7 +1223,7 @@ impl NotepadApp {
         };
         let (match_start, match_end) = matches[index];
         let total = matches.len();
-        let _ = view.update(cx, |v, cx| {
+        view.update(cx, |v, cx| {
             v.state.set_selection(match_start, match_end);
             v.set_search_highlights(matches, Some(index), cx);
             v.reveal_cursor(cx);
@@ -1263,7 +1264,7 @@ impl NotepadApp {
             return;
         };
         if pattern.is_empty() {
-            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
             self.status_message = None;
             cx.notify();
             return;
@@ -1287,14 +1288,14 @@ impl NotepadApp {
             Ok(matches) => matches,
             Err(err) => {
                 self.status_message = Some(format!("Find failed: {err}"));
-                let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
             }
         };
         if matches.is_empty() {
             self.status_message = Some(format!("No matches found for \"{pattern}\""));
-            let _ = view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
             cx.notify();
             return;
         }
@@ -1304,7 +1305,7 @@ impl NotepadApp {
             .unwrap_or(0);
         let (match_start, match_end) = matches[index];
         let total = matches.len();
-        let _ = view.update(cx, |v, cx| {
+        view.update(cx, |v, cx| {
             v.state.set_selection(match_start, match_end);
             v.set_search_highlights(matches, Some(index), cx);
             v.reveal_cursor(cx);
@@ -1346,7 +1347,7 @@ impl NotepadApp {
         match result {
             Ok(matches) => {
                 let count = matches.len();
-                let _ = view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
+                view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
                 self.status_message = Some(format!("Count: {count} match(es) for \"{pattern}\""));
             }
             Err(err) => {
@@ -1386,7 +1387,7 @@ impl NotepadApp {
         {
             Ok(matches) => {
                 let count = matches.len();
-                let _ = view.update(cx, |v, cx| v.set_marks(matches, cx));
+                view.update(cx, |v, cx| v.set_marks(matches, cx));
                 self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
             }
             Err(err) => {
@@ -1403,7 +1404,7 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            let _ = view.update(cx, |v, cx| v.clear_marks(cx));
+            view.update(cx, |v, cx| v.clear_marks(cx));
         }
         self.status_message = Some("Marks cleared".to_string());
         cx.notify();
@@ -1467,7 +1468,7 @@ impl NotepadApp {
         if let Some(new_text) = matched {
             let old_len = selection.1 - selection.0;
             let new_len = new_text.chars().count();
-            let _ = view.update(cx, |v, cx| v.replace_selection(&new_text, cx));
+            view.update(cx, |v, cx| v.replace_selection(&new_text, cx));
             if let Some((scope_start, scope_end)) = self.search_scope {
                 let adjusted = (scope_end as isize + new_len as isize - old_len as isize)
                     .max(scope_start as isize) as usize;
@@ -1563,7 +1564,7 @@ impl NotepadApp {
             .line_char_range(line - 1)
             .map(|(s, _)| s);
         if let Some(char_idx) = target {
-            let _ = view.update(cx, |v, cx| {
+            view.update(cx, |v, cx| {
                 v.state.set_cursor(char_idx, false);
                 v.reveal_cursor(cx);
             });
@@ -1600,7 +1601,7 @@ impl NotepadApp {
 
     fn on_open_goto_line(&mut self, _: &OpenGoToLine, window: &mut Window, cx: &mut Context<Self>) {
         self.goto_open = true;
-        let _ = self.goto_input.update(cx, |input, cx| input.clear(cx));
+        self.goto_input.update(cx, |input, cx| input.clear(cx));
         window.focus(&self.goto_input.focus_handle(cx), cx);
         cx.notify();
     }
@@ -1720,7 +1721,7 @@ impl NotepadApp {
                 .get(self.active_index())
                 .map(|tab| tab.view.clone())
             {
-                let _ = view.update(cx, |v, cx| v.clear_search_highlights(cx));
+                view.update(cx, |v, cx| v.clear_search_highlights(cx));
             }
             self.focus_active(window, cx);
             cx.notify();
@@ -2000,7 +2001,7 @@ impl NotepadApp {
                 .line_char_range(line)
                 .map(|(start, _)| start);
             if let Some(char_idx) = target {
-                let _ = view.update(cx, |v, cx| {
+                view.update(cx, |v, cx| {
                     v.state.set_cursor(char_idx, false);
                     v.reveal_cursor(cx);
                 });
@@ -2047,7 +2048,7 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            let _ = view.update(cx, |v, cx| v.toggle_macro_recording(cx));
+            view.update(cx, |v, cx| v.toggle_macro_recording(cx));
             let (recording, len) = {
                 let v = view.read(cx);
                 (v.is_macro_recording(), v.macro_len())
@@ -2071,7 +2072,7 @@ impl NotepadApp {
             if len == 0 {
                 self.status_message = Some("No macro recorded".to_string());
             } else {
-                let _ = view.update(cx, |v, cx| v.play_macro(window, cx));
+                view.update(cx, |v, cx| v.play_macro(window, cx));
                 self.status_message = Some(format!("Played macro ({len} steps)"));
             }
         }
@@ -2081,8 +2082,7 @@ impl NotepadApp {
     /// Open the "save macro" dialog.
     fn on_open_save_macro(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.macro_name_open = true;
-        let _ = self
-            .macro_name_input
+        self.macro_name_input
             .update(cx, |input, cx| input.clear(cx));
         window.focus(&self.macro_name_input.focus_handle(cx), cx);
         cx.notify();
@@ -2135,7 +2135,7 @@ impl NotepadApp {
         else {
             return;
         };
-        let _ = view.update(cx, |v, cx| v.play_steps(&mac.steps, window, cx));
+        view.update(cx, |v, cx| v.play_steps(&mac.steps, window, cx));
         self.status_message = Some(format!("Played macro \"{}\"", mac.name));
         cx.notify();
     }
@@ -2183,7 +2183,7 @@ impl NotepadApp {
         };
         match new_text {
             Some(new_text) => {
-                let _ = view.update(cx, |v, cx| {
+                view.update(cx, |v, cx| {
                     let len = v.state.char_len();
                     v.state.replace_chars(0, len, &new_text);
                     v.reveal_cursor(cx);
@@ -2546,7 +2546,7 @@ impl NotepadApp {
                         if let Some(view) =
                             this.tabs.get(this.active_index()).map(|t| t.view.clone())
                         {
-                            let _ = view.update(cx, |v, cx| v.scroll_to_line(line, cx));
+                            view.update(cx, |v, cx| v.scroll_to_line(line, cx));
                         }
                         cx.notify();
                     }))
@@ -2842,8 +2842,7 @@ impl NotepadApp {
                     .map(|d| d.to_string_lossy().to_string())
                     .unwrap_or_default();
                 if !dir.is_empty() {
-                    let _ = self
-                        .fif_dir_input
+                    self.fif_dir_input
                         .update(cx, |input, cx| input.set_value(dir, cx));
                 }
                 cx.notify();
@@ -2862,7 +2861,7 @@ impl NotepadApp {
             MenuCommand::ToggleWordWrap => {
                 if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
                     let on = !view.read(cx).word_wrap();
-                    let _ = view.update(cx, |v, cx| v.set_word_wrap(on, cx));
+                    view.update(cx, |v, cx| v.set_word_wrap(on, cx));
                     self.config.word_wrap = on;
                     let _ = self.config.save();
                 }
@@ -2870,7 +2869,7 @@ impl NotepadApp {
             MenuCommand::ToggleLineNumbers => {
                 if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
                     let on = !view.read(cx).show_line_numbers();
-                    let _ = view.update(cx, |v, cx| v.set_show_line_numbers(on, cx));
+                    view.update(cx, |v, cx| v.set_show_line_numbers(on, cx));
                     self.config.show_line_numbers = on;
                     let _ = self.config.save();
                 }
@@ -3613,12 +3612,10 @@ impl NotepadApp {
     fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_draft = self.config.clone();
         let font = self.settings_draft.font_name.clone();
-        let _ = self
-            .settings_font_input
+        self.settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
         let dir = self.settings_draft.default_dir.clone();
-        let _ = self
-            .settings_dir_input
+        self.settings_dir_input
             .update(cx, |input, cx| input.set_value(dir, cx));
         self.settings_picker = SettingsPicker::None;
         self.settings_open = true;
@@ -3636,11 +3633,9 @@ impl NotepadApp {
     fn reset_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_draft = Config::default();
         let font = self.settings_draft.font_name.clone();
-        let _ = self
-            .settings_font_input
+        self.settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
-        let _ = self
-            .settings_dir_input
+        self.settings_dir_input
             .update(cx, |input, cx| input.set_value(String::new(), cx));
         cx.notify();
     }
@@ -3673,7 +3668,7 @@ impl NotepadApp {
         let auto_completion = self.config.auto_completion;
         let backspace_unindent = self.config.backspace_unindent;
         for tab in &self.tabs {
-            let _ = tab.view.update(cx, |view, cx| {
+            tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);
                 view.state.set_auto_indent(auto_indent);
@@ -3701,7 +3696,7 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            let _ = view.update(cx, |view, cx| {
+            view.update(cx, |view, cx| {
                 view.state.set_eol(eol);
                 view.reveal_cursor(cx);
             });
@@ -3717,7 +3712,7 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            let _ = view.update(cx, |view, cx| {
+            view.update(cx, |view, cx| {
                 view.state.set_encoding(encoding);
                 cx.notify();
             });
@@ -3733,7 +3728,7 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            let _ = view.update(cx, |view, cx| {
+            view.update(cx, |view, cx| {
                 view.state.set_language(language);
                 cx.notify();
             });
@@ -4373,8 +4368,7 @@ impl NotepadApp {
                 .fg_color
                 .map(|c| format!("{c:06X}"))
                 .unwrap_or_default();
-            let _ = self
-                .style_color_input
+            self.style_color_input
                 .update(cx, |input, cx| input.set_value(hex, cx));
             self.style_bold = style.is_bold();
             self.style_italic = style.is_italic();
@@ -4411,8 +4405,7 @@ impl NotepadApp {
         let _ = npp_core::save_user_styles(&self.style_overrides);
         let overrides = self.style_overrides.clone();
         for tab in &self.tabs {
-            let _ = tab
-                .view
+            tab.view
                 .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
         }
         self.status_message = Some(format!("Style \"{}\" updated", style.name));
@@ -4557,7 +4550,7 @@ impl NotepadApp {
             }
         };
         if let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) {
-            let _ = view.update(cx, |v, cx| {
+            view.update(cx, |v, cx| {
                 if let Some((start, _)) = v.state.line_char_range(line) {
                     v.state.set_cursor(start, false);
                 }
@@ -4761,11 +4754,11 @@ impl NotepadApp {
             .text_sm()
             .text_color(rgb(theme::TEXT))
             .child(row(
-                &self.loc.get("find.label"),
+                self.loc.get("find.label"),
                 input_box(self.fif_pattern_input.clone()).into_any_element(),
             ))
             .child(row(
-                &self.loc.get("fif.folder"),
+                self.loc.get("fif.folder"),
                 div()
                     .flex()
                     .flex_1()
@@ -5016,8 +5009,7 @@ impl NotepadApp {
                                 HistoryKind::Find => this.find_input.clone(),
                                 HistoryKind::Replace => this.replace_input.clone(),
                             };
-                            let _ =
-                                input.update(cx, |input, cx| input.set_value(entry.clone(), cx));
+                            input.update(cx, |input, cx| input.set_value(entry.clone(), cx));
                             this.history_menu = None;
                             cx.notify();
                         }))
@@ -5351,8 +5343,7 @@ impl NotepadApp {
         self.keys_selected = Some(index);
         if let Some((id, _, default)) = REBINDABLE_KEYS.get(index) {
             let key = self.current_key(id, default);
-            let _ = self
-                .keys_input
+            self.keys_input
                 .update(cx, |input, cx| input.set_value(key, cx));
         }
         cx.notify();
@@ -5394,8 +5385,7 @@ impl NotepadApp {
         };
         self.config.keybindings.remove(*id);
         let _ = self.config.save();
-        let _ = self
-            .keys_input
+        self.keys_input
             .update(cx, |input, cx| input.set_value(default.to_string(), cx));
         self.status_message = Some(format!("Reset \"{id}\" to {default}"));
         cx.notify();

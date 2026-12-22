@@ -505,22 +505,22 @@ impl EditorState {
         let (start, end) = self.selection();
         if start == end {
             // Coalesce consecutive single-line typing into one undo step.
-            if !normalized.contains('\n') {
-                if let Some(last) = self.undo_stack.last_mut() {
-                    let last_len = last.inserted.chars().count();
-                    if last.removed.is_empty()
-                        && !last.inserted.contains('\n')
-                        && last.start + last_len == self.head
-                    {
-                        self.rope.insert(self.head, &normalized);
-                        last.inserted.push_str(&normalized);
-                        self.head += normalized.chars().count();
-                        self.anchor = self.head;
-                        self.redo_stack.clear();
-                        self.dirty = true;
-                        self.preferred_col = None;
-                        return;
-                    }
+            if !normalized.contains('\n')
+                && let Some(last) = self.undo_stack.last_mut()
+            {
+                let last_len = last.inserted.chars().count();
+                if last.removed.is_empty()
+                    && !last.inserted.contains('\n')
+                    && last.start + last_len == self.head
+                {
+                    self.rope.insert(self.head, &normalized);
+                    last.inserted.push_str(&normalized);
+                    self.head += normalized.chars().count();
+                    self.anchor = self.head;
+                    self.redo_stack.clear();
+                    self.dirty = true;
+                    self.preferred_col = None;
+                    return;
                 }
             }
         }
@@ -1486,11 +1486,10 @@ impl EditorState {
         }
 
         let (line, col) = self.line_col();
-        let new_head: usize;
 
-        match motion {
-            Motion::Left => new_head = self.head.saturating_sub(1),
-            Motion::Right => new_head = (self.head + 1).min(len),
+        let new_head: usize = match motion {
+            Motion::Left => self.head.saturating_sub(1),
+            Motion::Right => (self.head + 1).min(len),
             Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => {
                 let preferred = self.preferred_col.unwrap_or(col);
                 let line_count = self.line_count();
@@ -1503,18 +1502,18 @@ impl EditorState {
                 };
                 let (line_start, line_end) = self.line_char_range(target_line).unwrap_or((0, 0));
                 let line_len = line_end - line_start;
-                new_head = line_start + preferred.min(line_len);
+                line_start + preferred.min(line_len)
             }
             Motion::Home => {
                 let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
-                new_head = line_start;
+                line_start
             }
             Motion::End => {
                 let (_, line_end) = self.line_char_range(line).unwrap_or((0, 0));
-                new_head = line_end;
+                line_end
             }
-            Motion::DocStart => new_head = 0,
-            Motion::DocEnd => new_head = len,
+            Motion::DocStart => 0,
+            Motion::DocEnd => len,
             Motion::WordLeft => {
                 let mut idx = self.head;
                 while idx > 0 && !is_word_char(self.rope.char(idx - 1)) {
@@ -1523,7 +1522,7 @@ impl EditorState {
                 while idx > 0 && is_word_char(self.rope.char(idx - 1)) {
                     idx -= 1;
                 }
-                new_head = idx;
+                idx
             }
             Motion::WordRight => {
                 let mut idx = self.head;
@@ -1533,9 +1532,9 @@ impl EditorState {
                 while idx < len && is_word_char(self.rope.char(idx)) {
                     idx += 1;
                 }
-                new_head = idx;
+                idx
             }
-        }
+        };
 
         self.head = new_head.min(len);
         if !extend {
@@ -1822,8 +1821,10 @@ mod tests {
         assert!(ed.undo());
         assert_eq!(ed.text(), "foo bar foo\nbaz foo");
         // Regex + unicode (char index vs byte offset).
-        let mut re = SearchOptions::default();
-        re.regex = true;
+        let re = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
         let ed2 = editor_with("日本語123テスト");
         let m = ed2.find_next(r"\d+", &re).unwrap().unwrap();
         assert_eq!(m, (3, 6));
@@ -1843,8 +1844,10 @@ mod tests {
         assert_eq!(ed.text(), "foo x x");
         assert!(ed.undo());
         assert_eq!(ed.text(), "foo foo foo");
-        let mut backward = SearchOptions::default();
-        backward.direction = npp_core::Direction::Backward;
+        let backward = SearchOptions {
+            direction: npp_core::Direction::Backward,
+            ..SearchOptions::default()
+        };
         let m = ed
             .find_next_from("foo", &backward, 8, None)
             .unwrap()
