@@ -563,6 +563,37 @@ impl Lexer {
                 continue;
             }
 
+            // Documentation comment (line form: `///` / `//!` / `##` / `###`).
+            if let Some(cl) = &self.comment_line {
+                let doc_marker = cl.clone() + &cl.chars().last().unwrap().to_string();
+                if starts_with(&chars, i, &doc_marker) {
+                    tokens.push(Token::new(i, n, TokenKind::CommentDoc));
+                    i = n;
+                    continue;
+                }
+            }
+            // Documentation comment (block form: `/** */`).
+            if let Some(cs) = &self.comment_start
+                && let Some(ce) = &self.comment_end
+                && cs == "/*"
+                && ce == "*/"
+                && starts_with(&chars, i, "/**")
+            {
+                let e = i + 3;
+                match find_seq(&chars, e, "*/") {
+                    Some(pos) => {
+                        let ee = pos + 2;
+                        tokens.push(Token::new(i, ee, TokenKind::CommentDoc));
+                        i = ee;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::CommentDoc));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+
             // Block comment start (checked before the line comment so a
             // longer opener like Lua's `--[[` wins over `--`).
             if let Some(cs) = &self.comment_start
@@ -2098,6 +2129,37 @@ mod tests {
     #[test]
     #[test]
     #[test]
+    #[test]
+    fn doc_comments() {
+        // Rust `///` → CommentDoc
+        let l = lexer("rust");
+        let kinds = tokens_of(&l, "/// foo");
+        assert!(
+            kinds.iter().any(|(k, _)| *k == TokenKind::CommentDoc),
+            "{kinds:?}"
+        );
+        // Python/Ruby `##` → CommentDoc
+        let l2 = lexer("python");
+        let kinds = tokens_of(&l2, "## bar");
+        assert!(
+            kinds.iter().any(|(k, _)| *k == TokenKind::CommentDoc),
+            "{kinds:?}"
+        );
+        // C `/** */` → CommentDoc
+        let l3 = lexer("cpp");
+        let kinds = tokens_of(&l3, "/** doc */");
+        assert!(
+            kinds.iter().any(|(k, _)| *k == TokenKind::CommentDoc),
+            "{kinds:?}"
+        );
+        // Regular `#` is still CommentLine.
+        let kinds2 = tokens_of(&l2, "# not doc");
+        assert!(
+            kinds2.iter().any(|(k, _)| *k == TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+    }
+
     fn shebang_line_as_comment() {
         let l = lexer("python");
         let kinds = tokens_of(&l, "#!/usr/bin/env python3");
