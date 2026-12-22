@@ -233,6 +233,7 @@ enum MenuCommand {
     /// Open the Style Configurator.
     StyleConfigurator,
     CharPanel,
+    RemotePanel,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -361,6 +362,7 @@ pub struct NotepadApp {
     /// Open find/replace history dropdown.
     clipboard_history: Vec<String>,
     char_panel_open: bool,
+    remote_open: bool,
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
     zen_mode: bool,
@@ -463,6 +465,7 @@ impl NotepadApp {
             print_settings_draft: npp_core::pdf::PrintSettings::default(),
             clipboard_history: Vec::new(),
             char_panel_open: false,
+            remote_open: false,
             history_menu: None,
             zen_mode: false,
             fif_open: false,
@@ -3099,6 +3102,10 @@ impl NotepadApp {
                 self.folder_open = !self.folder_open;
                 cx.notify();
             }
+            MenuCommand::RemotePanel => {
+                self.remote_open = !self.remote_open;
+                cx.notify();
+            }
             MenuCommand::CharPanel => {
                 self.char_panel_open = !self.char_panel_open;
                 if self.char_panel_open {
@@ -4265,6 +4272,100 @@ impl NotepadApp {
             )
     }
     #[allow(dead_code)]
+
+    fn render_remote_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        // Load saved connections.
+        let connections = npp_core::remote::load_connections();
+        let conn_items: Vec<gpui::AnyElement> = connections
+            .iter()
+            .enumerate()
+            .map(|(i, conn)| {
+                let name = conn.name.clone();
+                let host = conn.host.clone();
+                let port = conn.port;
+                let label = format!("{name} ({host}:{port})");
+                div()
+                    .id(gpui::SharedString::from(format!("remote-{i}")))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        let conns = npp_core::remote::load_connections();
+                        let c = conns.into_iter().find(|x| x.name == name);
+                        if let Some(conn) = c {
+                            this.status_message = Some(format!("Connecting to {}...", conn.host));
+                            match npp_core::remote::FtpSession::connect(&conn) {
+                                Ok(mut session) => {
+                                    let n = session.list().ok().map(|f| f.len()).unwrap_or(0);
+                                    session.quit();
+                                    this.status_message =
+                                        Some(format!("Connected: {n} files in {}", conn.host));
+                                }
+                                Err(e) => {
+                                    this.status_message = Some(format!("FTP error: {e}"));
+                                }
+                            }
+                        } else {
+                            this.status_message = Some(format!("Connection '{name}' not found"));
+                        }
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect();
+
+        // Inline: add new connection form (simplified).
+        div()
+            .id("remote-panel")
+            .key_context("RemotePanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .occlude()
+            .child(
+                div()
+                    .w(px(400.0))
+                    .flex()
+                    .flex_col()
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .mb(px(4.0))
+                            .child(self.loc.get("remote.connections").to_string()),
+                    )
+                    .children(conn_items)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "remote-close",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
     fn render_print_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ps = &self.print_settings_draft;
         div()
@@ -6537,6 +6638,8 @@ impl Render for NotepadApp {
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
         let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
         let style_dialog = self.style_dialog_open.then(|| self.render_style_dialog(cx));
+        let remote_dialog = self.remote_open.then(|| self.render_remote_panel(cx));
+        let char_dialog = self.char_panel_open.then(|| self.render_char_panel(cx));
         let folder_panel = (self.folder_open && self.folder_root.is_some() && !self.zen_mode)
             .then(|| self.render_folder_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
@@ -6644,6 +6747,8 @@ impl Render for NotepadApp {
             .children(print_preview)
             .children(about_dialog)
             .children(style_dialog)
+            .children(remote_dialog)
+            .children(char_dialog)
             .children(dialog)
     }
 }

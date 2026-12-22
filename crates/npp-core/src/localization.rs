@@ -66,6 +66,8 @@ impl Localization {
             ("menu.print", "Print…"),
             ("menu.print_preview", "Print Preview"),
             ("menu.char_panel", "Character Panel"),
+            ("menu.remote_panel", "Remote Files"),
+            ("remote.connections", "Connections"),
             ("menu.open_workspace", "Open Workspace"),
             ("menu.save_workspace", "Save Workspace"),
             ("menu.close_tab", "Close Tab"),
