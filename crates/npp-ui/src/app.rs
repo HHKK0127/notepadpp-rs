@@ -36,6 +36,7 @@ actions!(
         ConfirmSaveMacro,
         ToggleFullScreen,
         OpenFindInFiles,
+        RunCommand,
         ClosePanel,
         OpenSettings,
         ToggleSplit,
@@ -233,6 +234,8 @@ enum MenuCommand {
     Separator,
     /// A plugin command `(plugin_name, command_id)`.
     Plugin(String, String),
+    /// Open the Run dialog.
+    Run,
 }
 
 /// Which find-panel history dropdown is open.
@@ -325,6 +328,9 @@ pub struct NotepadApp {
     macro_name_open: bool,
     macro_name_input: gpui::Entity<TextInput>,
     macro_manage_open: bool,
+    // ---- run dialog --------------------------------------------------------
+    run_open: bool,
+    run_command: gpui::Entity<TextInput>,
     // ---- user defined languages -----------------------------------------
     udl_table: npp_core::udl::UdlTable,
     /// Whether the UI-language picker is open.
@@ -423,6 +429,8 @@ impl NotepadApp {
             macro_name_open: false,
             macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
             macro_manage_open: false,
+            run_open: false,
+            run_command: cx.new(|cx| TextInput::new("Run command", cx)),
             udl_table: npp_core::udl::UdlTable::load(),
             ui_lang_open: false,
             history_menu: None,
@@ -1635,6 +1643,12 @@ impl NotepadApp {
         window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
     }
 
+    fn on_run_command(&mut self, _: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_open = true;
+        window.focus(&self.run_command.focus_handle(cx), cx);
+        cx.notify();
+    }
+
     fn on_toggle_full_screen(
         &mut self,
         _: &ToggleFullScreen,
@@ -2448,6 +2462,79 @@ impl NotepadApp {
             )
     }
 
+    fn render_run_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let run_title = self.loc.get("run.title").to_string();
+        let run_execute = self.loc.get("run.execute").to_string();
+        let cancel = self.loc.get("dialog.cancel").to_string();
+        let input = self.run_command.clone();
+        div()
+            .key_context("RunDialog")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000066))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, window, cx| {
+                    this.run_open = false;
+                    this.focus_active(window, cx);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("run-dialog")
+                    .absolute()
+                    .top(px(200.0))
+                    .left(px(200.0))
+                    .w(px(400.0))
+                    .bg(rgb(0xFFFFFF))
+                    .border_1()
+                    .border_color(rgb(theme::CHROME_BORDER))
+                    .rounded_md()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(div().mb(px(8.0)).child(run_title))
+                            .child(div().mb(px(8.0)).child(input))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(dialog_button(
+                                        run_execute,
+                                        "run-execute",
+                                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            let cmd = this.run_command.read(cx).value().to_string();
+                                            if !cmd.is_empty() {
+                                                let _ = std::process::Command::new("sh")
+                                                    .arg("-c")
+                                                    .arg(&cmd)
+                                                    .spawn();
+                                                this.run_open = false;
+                                                this.focus_active(window, cx);
+                                                cx.notify();
+                                            }
+                                        }),
+                                    ))
+                                    .child(dialog_button(
+                                        cancel,
+                                        "run-cancel",
+                                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                                            this.run_open = false;
+                                            this.focus_active(window, cx);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_ev, _window, _cx| {}),
+            )
+    }
+
     fn on_toggle_document_map(
         &mut self,
         _: &ToggleDocumentMap,
@@ -2811,6 +2898,10 @@ impl NotepadApp {
             MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
             MenuCommand::Print => self.print_active(cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
+            MenuCommand::Run => {
+                self.run_open = true;
+                window.focus(&self.run_command.focus_handle(cx), cx);
+            }
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
             MenuCommand::StyleConfigurator => {
                 self.style_dialog_open = true;
@@ -3302,6 +3393,11 @@ impl NotepadApp {
                     "",
                 ),
             ],
+            9 => vec![(
+                MenuCommand::Run,
+                self.loc.get("menu.run_item").to_string(),
+                "F5",
+            )],
             10 => {
                 let mut items: Vec<Row> = self
                     .plugins
@@ -5706,6 +5802,7 @@ impl Render for NotepadApp {
             .macro_manage_open
             .then(|| self.render_macro_manage_dialog(cx));
         let ui_lang_dialog = self.ui_lang_open.then(|| self.render_ui_lang_dialog(cx));
+        let run_dialog = self.run_open.then(|| self.render_run_dialog(cx));
         let keys_dialog = self.keys_open.then(|| self.render_keys_dialog(cx));
         let print_preview = self
             .print_preview_open
@@ -5732,6 +5829,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_confirm_save_macro))
             .on_action(cx.listener(Self::on_toggle_full_screen))
             .on_action(cx.listener(Self::on_open_find_in_files))
+            .on_action(cx.listener(Self::on_run_command))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -5781,6 +5879,7 @@ impl Render for NotepadApp {
             .children(macro_name_dialog)
             .children(macro_manage_dialog)
             .children(ui_lang_dialog)
+            .children(run_dialog)
             .children(keys_dialog)
             .children(print_preview)
             .children(about_dialog)
@@ -6123,6 +6222,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new(kb("close_panel", "escape"), ClosePanel, None),
         KeyBinding::new("enter", FindNext, Some("FindPanel")),
         KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
+        KeyBinding::new("f5", RunCommand, None),
         KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
         KeyBinding::new("f11", ToggleFullScreen, None),
         KeyBinding::new("ctrl-shift-f", OpenFindInFiles, None),
