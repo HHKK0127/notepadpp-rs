@@ -329,8 +329,8 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0xFFFFFF))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::surface()))
+            .text_color(rgb(theme::text()))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_left))
@@ -400,10 +400,15 @@ impl Element for InputElement {
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
         let editor_font: Font = crate::fonts::mono_font();
-        let measure = shape_input("MMMMMMMMMM", &editor_font, rgb(theme::TEXT).into(), window);
+        let measure = shape_input(
+            "MMMMMMMMMM",
+            &editor_font,
+            rgb(theme::text()).into(),
+            window,
+        );
         let char_width = measure.width() / 10.0;
-        let text_color: Hsla = rgb(theme::TEXT).into();
-        let placeholder_color: Hsla = rgb(theme::TEXT_MUTED).into();
+        let text_color: Hsla = rgb(theme::text()).into();
+        let placeholder_color: Hsla = rgb(theme::text_muted()).into();
 
         let (start, end) = view.selection();
         let value_len = view.value.chars().count();
@@ -428,7 +433,7 @@ impl Element for InputElement {
                     point(x1, bounds.top() + px(2.0)),
                     size(x2 - x1, bounds.size.height - px(4.0)),
                 ),
-                gpui::rgba(theme::SELECTION),
+                gpui::rgba(theme::selection()),
             ));
         }
         let cursor_quad = if view.focus_handle.is_focused(window) {
@@ -439,7 +444,7 @@ impl Element for InputElement {
                     point(x, bounds.top() + px(2.0)),
                     size(px(1.5), bounds.size.height - px(4.0)),
                 ),
-                rgb(theme::CURSOR),
+                rgb(theme::cursor()),
             ))
         } else {
             None

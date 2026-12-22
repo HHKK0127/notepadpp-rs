@@ -256,3 +256,6 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   コンパイルを検証する（実機のランタイム検証は持ち越し）。
 - **Markdown プレビュー**: 上流 Notepad++ に Markdown プレビューは無いため、`marktext` の分割ペインレビューを参考にした独自機能。本文は `pulldown-cmark` のイベント列を `npp-ui::markdown_preview` の `MdBlock` / `Run`（インライン書式は `TextRun` のフォントウェイト・斜体・下線・背景色）へ変換し、GPUI 要素として描画する。WYSIWYG ではなく、ソースを編集する左ペインと読み取り専用の右ペインの分割表示。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
+
+### M19: 上流機能の追補（進行中）
+- **テーマ切替**: `npp-ui::theme` を `Palette`（ライト / ダーク）と実行時アクセサへ再構成し、設定「テーマ」でライト・ダーク・システム追従を選択（`npp-core::config::ThemeMode`、`config.json` の `theme`、`config.xml` の `DarkMode` と相互変換）。ダーク時は UI クローム・ダイアログ・エディタ背景を切り替え、明るすぎる/暗すぎる構文色は可読性のため自動調整する。

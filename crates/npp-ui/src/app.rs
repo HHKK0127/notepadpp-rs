@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription,
-    TaskExt, Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative, rgb,
-    rgba, size,
+    TaskExt, Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use gpui_platform::application;
+use npp_core::config::ThemeMode;
 use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, SearchOptions};
 use npp_editor::EditorState;
 
@@ -93,11 +94,11 @@ impl Render for TabDragPreview {
             .px(px(10.0))
             .py(px(3.0))
             .rounded_md()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(theme::surface()))
             .border_1()
-            .border_color(rgb(theme::ACCENT))
+            .border_color(rgb(theme::accent()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(self.title.clone())
     }
 }
@@ -375,6 +376,7 @@ pub struct NotepadApp {
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>) -> Self {
         let config = Config::load();
+        theme::apply(config.theme, system_is_dark(cx));
         let loc = load_localization(&config);
         let mut app = Self {
             tabs: Vec::new(),
@@ -1756,11 +1758,11 @@ impl NotepadApp {
             .justify_between()
             .h(px(28.0))
             .px(px(8.0))
-            .bg(rgb(theme::CHROME_BG))
+            .bg(rgb(theme::chrome_bg()))
             .border_b_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(
                 div()
                     .flex()
@@ -1771,9 +1773,9 @@ impl NotepadApp {
                     .children(MENU_KEYS.iter().enumerate().map(|(i, key)| {
                         let label = self.loc.get(key).to_string();
                         let bg = if self.menu_open == Some(i) {
-                            rgb(0xE0ECFF)
+                            rgb(theme::hover_bg())
                         } else {
-                            rgb(theme::CHROME_BG)
+                            rgb(theme::chrome_bg())
                         };
                         div()
                             .id(("menu", i))
@@ -1782,7 +1784,7 @@ impl NotepadApp {
                             .rounded_md()
                             .bg(bg)
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xE0ECFF)))
+                            .hover(|style| style.bg(rgb(theme::hover_bg())))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                 this.menu_open = if this.menu_open == Some(i) {
                                     None
@@ -1842,11 +1844,11 @@ impl NotepadApp {
             .gap(px(4.0))
             .h(px(30.0))
             .px(px(8.0))
-            .bg(rgb(theme::CHROME_BG))
+            .bg(rgb(theme::chrome_bg()))
             .border_b_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(toolbar_button(
                 "New",
                 "tb-new",
@@ -1890,11 +1892,11 @@ impl NotepadApp {
             .flex_wrap()
             .items_center()
             .min_h(px(30.0))
-            .bg(rgb(theme::CHROME_BG))
+            .bg(rgb(theme::chrome_bg()))
             .border_b_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT));
+            .text_color(rgb(theme::text()));
 
         for i in 0..self.tabs.len() {
             let (title, dirty) = {
@@ -1908,9 +1910,9 @@ impl NotepadApp {
             };
             let is_active = i == self.active || (self.split_open && i == self.secondary);
             let bg = if is_active {
-                theme::TAB_ACTIVE_BG
+                theme::tab_active_bg()
             } else {
-                theme::TAB_INACTIVE_BG
+                theme::tab_inactive_bg()
             };
             let pinned = self.tabs[i].pinned;
             let color = self.tabs[i].color;
@@ -1928,7 +1930,7 @@ impl NotepadApp {
                 .h(px(30.0))
                 .bg(rgb(bg))
                 .border_r_1()
-                .border_color(rgb(theme::CHROME_BORDER));
+                .border_color(rgb(theme::chrome_border()));
             if let Some(c) = color {
                 let accent = TAB_COLORS[(c as usize).min(TAB_COLORS.len() - 1)];
                 container = container.child(
@@ -1977,7 +1979,7 @@ impl NotepadApp {
                         .h(px(30.0))
                         .px(px(6.0))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0xE0E0E0)))
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.request_close_tab(i, window, cx)
                         }))
@@ -1995,7 +1997,7 @@ impl NotepadApp {
                 .h(px(30.0))
                 .px(px(10.0))
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0xE0E0E0)))
+                .hover(|style| style.bg(rgb(theme::hover_bg())))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_new_tab(&NewTab, window, cx)
                 }))
@@ -2281,9 +2283,19 @@ impl NotepadApp {
             .enumerate()
             .map(|(i, line)| {
                 let (bg, prefix, num) = match line.kind {
-                    npp_core::DiffKind::Equal => (rgb(0xFFFFFF), " ", line.a_line.map(|l| l + 1)),
-                    npp_core::DiffKind::Insert => (rgb(0xE7F7E7), "+", line.b_line.map(|l| l + 1)),
-                    npp_core::DiffKind::Delete => (rgb(0xFBE7E7), "-", line.a_line.map(|l| l + 1)),
+                    npp_core::DiffKind::Equal => {
+                        (rgb(theme::surface()), " ", line.a_line.map(|l| l + 1))
+                    }
+                    npp_core::DiffKind::Insert => (
+                        rgb(theme::diff_insert_bg()),
+                        "+",
+                        line.b_line.map(|l| l + 1),
+                    ),
+                    npp_core::DiffKind::Delete => (
+                        rgb(theme::diff_delete_bg()),
+                        "-",
+                        line.a_line.map(|l| l + 1),
+                    ),
                 };
                 div()
                     .id(("cmp", i))
@@ -2298,7 +2310,7 @@ impl NotepadApp {
                         div()
                             .w(px(44.0))
                             .flex_shrink_0()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(num.map(|n| n.to_string()).unwrap_or_default()),
                     )
                     .child(div().w(px(10.0)).flex_shrink_0().child(prefix))
@@ -2326,11 +2338,11 @@ impl NotepadApp {
                     .gap(px(6.0))
                     .p(px(12.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(div().text_base().child(self.compare_title.clone()))
                     .child(
                         div()
@@ -2398,11 +2410,11 @@ impl NotepadApp {
                     .gap(px(8.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(
                         div()
                             .text_base()
@@ -2414,7 +2426,7 @@ impl NotepadApp {
                             .w(px(220.0))
                             .h(px(text_input::INPUT_HEIGHT))
                             .border_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
+                            .border_color(rgb(theme::chrome_border()))
                             .rounded_md()
                             .overflow_hidden()
                             .child(self.column_text_input.clone()),
@@ -2516,9 +2528,9 @@ impl NotepadApp {
                     .top(px(200.0))
                     .left(px(200.0))
                     .w(px(400.0))
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .rounded_md()
                     .shadow_lg()
                     .child(
@@ -2655,7 +2667,7 @@ impl NotepadApp {
                     .h(px(ROW_H))
                     .overflow_hidden()
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                         if let Some(view) =
                             this.tabs.get(this.active_index()).map(|t| t.view.clone())
@@ -2665,7 +2677,7 @@ impl NotepadApp {
                         cx.notify();
                     }))
                     .text_size(px(ROW_H))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(text)
                     .into_any_element()
             })
@@ -2682,9 +2694,9 @@ impl NotepadApp {
             .w(px(MAP_W))
             .h_full()
             .overflow_hidden()
-            .bg(rgb(theme::PANEL_BG))
+            .bg(rgb(theme::panel_bg()))
             .border_l_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .flex()
             .flex_col()
             .children(rows)
@@ -2695,7 +2707,7 @@ impl NotepadApp {
                     .w_full()
                     .top(px(ind_top))
                     .h(px(ind_h))
-                    .bg(rgba(theme::SELECTION)),
+                    .bg(rgba(theme::selection())),
             )
     }
 
@@ -2717,7 +2729,7 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(2.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.goto_line(line, window, cx);
                     }))
@@ -2730,16 +2742,16 @@ impl NotepadApp {
             .h_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::PANEL_BG))
+            .bg(rgb(theme::panel_bg()))
             .border_l_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(
                 div()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(format!(
                         "{} ({})",
                         self.loc.get("panel.function_list"),
@@ -2784,9 +2796,9 @@ impl NotepadApp {
                     .overflow_hidden()
                     .border_2()
                     .border_color(rgb(if primary_focused {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::CHROME_BG
+                        theme::chrome_bg()
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -2806,7 +2818,7 @@ impl NotepadApp {
                     }))
                     .children(primary),
             )
-            .child(div().w(px(1.0)).h_full().bg(rgb(theme::CHROME_BORDER)))
+            .child(div().w(px(1.0)).h_full().bg(rgb(theme::chrome_border())))
             .child(
                 div()
                     .flex_1()
@@ -2815,9 +2827,9 @@ impl NotepadApp {
                     .overflow_hidden()
                     .border_2()
                     .border_color(rgb(if secondary_focused {
-                        theme::ACCENT
+                        theme::accent()
                     } else {
-                        theme::CHROME_BG
+                        theme::chrome_bg()
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3594,15 +3606,15 @@ impl NotepadApp {
                         .w_full()
                         .h(px(1.0))
                         .my(px(3.0))
-                        .bg(rgb(theme::CHROME_BORDER))
+                        .bg(rgb(theme::chrome_border()))
                         .into_any_element();
                 }
                 let disabled = cmd == MenuCommand::Disabled;
                 let checked = self.menu_checked(&cmd, cx);
                 let fg = if disabled {
-                    rgb(theme::TEXT_MUTED)
+                    rgb(theme::text_muted())
                 } else {
-                    rgb(theme::TEXT)
+                    rgb(theme::text())
                 };
                 div()
                     .id(("menu-item", index * 100 + i))
@@ -3615,7 +3627,7 @@ impl NotepadApp {
                     .rounded_md()
                     .text_color(fg)
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if cmd != MenuCommand::Disabled {
                             this.run_menu_command(cmd.clone(), window, cx);
@@ -3630,7 +3642,7 @@ impl NotepadApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(shortcut.to_string()),
                     )
                     .into_any_element()
@@ -3650,11 +3662,11 @@ impl NotepadApp {
             .flex_col()
             .p(px(4.0))
             .rounded_md()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(theme::surface()))
             .border_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .occlude()
             .children(items)
     }
@@ -3700,18 +3712,18 @@ impl NotepadApp {
             .justify_between()
             .h(px(24.0))
             .px(px(8.0))
-            .bg(rgb(theme::STATUS_BG))
+            .bg(rgb(theme::status_bg()))
             .border_t_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_xs()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(div().child(text))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(message))
+                    .child(div().text_color(rgb(theme::text_muted())).child(message))
                     .child(status_chip(
                         eol_label,
                         "status-eol",
@@ -3786,7 +3798,9 @@ impl NotepadApp {
         self.settings_draft.default_dir = self.settings_dir_input.read(cx).value().to_string();
         self.config = self.settings_draft.clone();
         let saved = self.config.save();
+        self.sync_theme(cx);
         self.apply_config_to_all_tabs(cx);
+        self.notify_theme_dependents(cx);
         self.settings_open = false;
         self.settings_picker = SettingsPicker::None;
         self.status_message = Some(match saved {
@@ -3794,7 +3808,47 @@ impl NotepadApp {
             Err(err) => format!("Settings applied but not saved: {err}"),
         });
         self.focus_active(window, cx);
+        cx.refresh_windows();
         cx.notify();
+    }
+
+    /// Resolve the configured theme against the current OS appearance.
+    fn sync_theme(&self, cx: &Context<Self>) {
+        theme::apply(self.config.theme, system_is_dark(cx));
+    }
+
+    /// Re-render child entities that read the global palette directly.
+    fn notify_theme_dependents(&mut self, cx: &mut Context<Self>) {
+        let inputs = [
+            self.find_input.clone(),
+            self.replace_input.clone(),
+            self.goto_input.clone(),
+            self.settings_font_input.clone(),
+            self.settings_dir_input.clone(),
+            self.column_text_input.clone(),
+            self.macro_name_input.clone(),
+            self.run_command.clone(),
+            self.fif_pattern_input.clone(),
+            self.fif_dir_input.clone(),
+            self.keys_input.clone(),
+            self.style_color_input.clone(),
+        ];
+        for input in inputs {
+            input.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Re-apply the theme when the OS switches between light and dark while
+    /// the `System` theme is selected.
+    fn observe_system_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.observe_window_appearance(window, |this, _window, cx| {
+            if this.config.theme == ThemeMode::System {
+                this.sync_theme(cx);
+                cx.refresh_windows();
+                cx.notify();
+            }
+        });
+        self.subscriptions.push(sub);
     }
 
     fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
@@ -3889,6 +3943,7 @@ impl NotepadApp {
         let auto_completion = self.settings_draft.auto_completion;
         let word_wrap = self.settings_draft.word_wrap;
         let font_size = self.settings_draft.font_size;
+        let theme_mode = self.settings_draft.theme;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
@@ -3939,11 +3994,11 @@ impl NotepadApp {
                     .flex()
                     .flex_col()
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -4081,7 +4136,7 @@ impl NotepadApp {
                                     .w(px(240.0))
                                     .h(px(text_input::INPUT_HEIGHT))
                                     .border_1()
-                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .border_color(rgb(theme::chrome_border()))
                                     .rounded_md()
                                     .overflow_hidden()
                                     .child(self.settings_font_input.clone()),
@@ -4103,6 +4158,40 @@ impl NotepadApp {
                                     "set-font-dec",
                                     "set-font-inc",
                                 ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.theme"),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.light").to_string(),
+                                        "set-theme-light",
+                                        theme_mode == ThemeMode::Light,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::Light;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.dark").to_string(),
+                                        "set-theme-dark",
+                                        theme_mode == ThemeMode::Dark,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::Dark;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.system").to_string(),
+                                        "set-theme-system",
+                                        theme_mode == ThemeMode::System,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::System;
+                                            cx.notify();
+                                        }),
+                                    )),
                             ))
                             .child(settings_section(self.loc.get("section.new_docs")))
                             .child(settings_row(
@@ -4220,7 +4309,7 @@ impl NotepadApp {
                                     .w(px(240.0))
                                     .h(px(text_input::INPUT_HEIGHT))
                                     .border_1()
-                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .border_color(rgb(theme::chrome_border()))
                                     .rounded_md()
                                     .overflow_hidden()
                                     .child(self.settings_dir_input.clone()),
@@ -4235,7 +4324,7 @@ impl NotepadApp {
                             .px(px(16.0))
                             .py(px(12.0))
                             .border_t_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
+                            .border_color(rgb(theme::chrome_border()))
                             .child(dialog_button(
                                 self.loc.get("button.reset").to_string(),
                                 "set-reset",
@@ -4356,15 +4445,15 @@ impl NotepadApp {
                     .gap(px(4.0))
                     .p(px(10.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_color(rgb(theme::TEXT_MUTED))
+                            .text_color(rgb(theme::text_muted()))
                             .child(title),
                     )
                     .child(
@@ -4518,12 +4607,12 @@ impl NotepadApp {
             .gap(px(4.0))
             .p(px(8.0))
             .rounded_md()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(theme::surface()))
             .border_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
-            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(title))
+            .text_color(rgb(theme::text()))
+            .child(div().text_color(rgb(theme::text_muted())).child(title))
             .child(body)
     }
 
@@ -4618,12 +4707,16 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(1.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.select_style(i, cx);
                     }))
                     .child(label);
-                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                let row = if selected {
+                    row.bg(rgb(theme::hover_bg()))
+                } else {
+                    row
+                };
                 row.into_any_element()
             })
             .collect();
@@ -4647,11 +4740,11 @@ impl NotepadApp {
                     .gap(px(8.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(format!("{} ({lexer})", self.loc.get("dialog.style")))
                     .child(
                         div()
@@ -4673,7 +4766,7 @@ impl NotepadApp {
                                     .w(px(120.0))
                                     .h(px(text_input::INPUT_HEIGHT))
                                     .border_1()
-                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .border_color(rgb(theme::chrome_border()))
                                     .rounded_md()
                                     .overflow_hidden()
                                     .child(self.style_color_input.clone()),
@@ -4815,7 +4908,7 @@ impl NotepadApp {
                     .pr(px(6.0))
                     .py(px(1.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if p.is_dir() {
                             if !this.folder_expanded.remove(&p) {
@@ -4847,7 +4940,7 @@ impl NotepadApp {
                 div()
                     .px(px(6.0))
                     .py(px(2.0))
-                    .text_color(rgb(theme::TEXT_MUTED))
+                    .text_color(rgb(theme::text_muted()))
                     .child(title)
                     .into_any_element(),
             );
@@ -4857,11 +4950,11 @@ impl NotepadApp {
             .w(px(240.0))
             .h_full()
             .overflow_hidden()
-            .bg(rgb(theme::PANEL_BG))
+            .bg(rgb(theme::panel_bg()))
             .border_r_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .flex()
             .flex_col()
             .children(rows)
@@ -4874,7 +4967,7 @@ impl NotepadApp {
                 .min_w_0()
                 .h(px(text_input::INPUT_HEIGHT))
                 .border_1()
-                .border_color(rgb(theme::CHROME_BORDER))
+                .border_color(rgb(theme::chrome_border()))
                 .rounded_md()
                 .overflow_hidden()
                 .child(input)
@@ -4914,7 +5007,7 @@ impl NotepadApp {
                     .w_full()
                     .px(px(8.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.open_at_line(path.clone(), line, cx);
                         this.fif_open = false;
@@ -4933,11 +5026,11 @@ impl NotepadApp {
             .gap(px(6.0))
             .px(px(8.0))
             .py(px(6.0))
-            .bg(rgb(theme::PANEL_BG))
+            .bg(rgb(theme::panel_bg()))
             .border_t_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(row(
                 self.loc.get("find.label"),
                 input_box(self.fif_pattern_input.clone()).into_any_element(),
@@ -4968,7 +5061,7 @@ impl NotepadApp {
                     ))
                     .into_any_element(),
             ))
-            .child(div().text_color(rgb(theme::TEXT_MUTED)).child(status))
+            .child(div().text_color(rgb(theme::text_muted())).child(status))
             .child(
                 div()
                     .id("fif-results")
@@ -4987,7 +5080,7 @@ impl NotepadApp {
                 .min_w_0()
                 .h(px(text_input::INPUT_HEIGHT))
                 .border_1()
-                .border_color(rgb(theme::CHROME_BORDER))
+                .border_color(rgb(theme::chrome_border()))
                 .rounded_md()
                 .overflow_hidden()
                 .child(input)
@@ -5188,7 +5281,7 @@ impl NotepadApp {
                         .px(px(8.0))
                         .py(px(2.0))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgb(0xE0ECFF)))
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             let input = match kind {
                                 HistoryKind::Find => this.find_input.clone(),
@@ -5206,7 +5299,7 @@ impl NotepadApp {
                 .flex()
                 .flex_col()
                 .px(px(72.0))
-                .text_color(rgb(theme::TEXT_MUTED))
+                .text_color(rgb(theme::text_muted()))
                 .children(items)
         });
 
@@ -5217,11 +5310,11 @@ impl NotepadApp {
             .gap(px(6.0))
             .px(px(8.0))
             .py(px(6.0))
-            .bg(rgb(theme::PANEL_BG))
+            .bg(rgb(theme::panel_bg()))
             .border_t_1()
-            .border_color(rgb(theme::CHROME_BORDER))
+            .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::TEXT))
+            .text_color(rgb(theme::text()))
             .child(find_row)
             .children(self.replace_mode.then_some(replace_row))
             .children(history_row)
@@ -5248,17 +5341,17 @@ impl NotepadApp {
                     .gap(px(12.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.loc.get("goto.label").to_string())
                     .child(
                         div()
                             .h(px(text_input::INPUT_HEIGHT))
                             .border_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
+                            .border_color(rgb(theme::chrome_border()))
                             .rounded_md()
                             .overflow_hidden()
                             .child(self.goto_input.clone()),
@@ -5308,17 +5401,17 @@ impl NotepadApp {
                     .gap(px(12.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.loc.get("dialog.macro_name").to_string())
                     .child(
                         div()
                             .h(px(text_input::INPUT_HEIGHT))
                             .border_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
+                            .border_color(rgb(theme::chrome_border()))
                             .rounded_md()
                             .overflow_hidden()
                             .child(self.macro_name_input.clone()),
@@ -5371,10 +5464,10 @@ impl NotepadApp {
                             .py(px(1.0))
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
-                            .bg(rgb(0xFFFFFF))
+                            .border_color(rgb(theme::chrome_border()))
+                            .bg(rgb(theme::surface()))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xE0ECFF)))
+                            .hover(|style| style.bg(rgb(theme::hover_bg())))
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.play_named_macro(i, window, cx);
                             }))
@@ -5387,10 +5480,10 @@ impl NotepadApp {
                             .py(px(1.0))
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(theme::CHROME_BORDER))
-                            .bg(rgb(0xFFFFFF))
+                            .border_color(rgb(theme::chrome_border()))
+                            .bg(rgb(theme::surface()))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgb(0xFFE0E0)))
+                            .hover(|style| style.bg(rgb(theme::danger_bg())))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                 this.delete_macro(i, cx);
                             }))
@@ -5419,11 +5512,11 @@ impl NotepadApp {
                     .gap(px(8.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.loc.get("dialog.macro_manage").to_string())
                     .children(rows)
                     .child(div().flex().justify_end().child(dialog_button(
@@ -5458,12 +5551,16 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(3.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.set_ui_language(&name, window, cx);
                     }))
                     .child(label);
-                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                let row = if selected {
+                    row.bg(rgb(theme::hover_bg()))
+                } else {
+                    row
+                };
                 row.into_any_element()
             })
             .collect();
@@ -5487,11 +5584,11 @@ impl NotepadApp {
                     .gap(px(6.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.loc.get("dialog.ui_language").to_string())
                     .children(rows)
                     .child(div().flex().justify_end().child(dialog_button(
@@ -5597,13 +5694,17 @@ impl NotepadApp {
                     .items_center()
                     .gap(px(8.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.select_key_binding(i, cx);
                     }))
                     .child(div().flex_1().min_w_0().child(label))
-                    .child(div().text_color(rgb(theme::TEXT_MUTED)).child(key));
-                let row = if selected { row.bg(rgb(0xE0ECFF)) } else { row };
+                    .child(div().text_color(rgb(theme::text_muted())).child(key));
+                let row = if selected {
+                    row.bg(rgb(theme::hover_bg()))
+                } else {
+                    row
+                };
                 row.into_any_element()
             })
             .collect();
@@ -5627,11 +5728,11 @@ impl NotepadApp {
                     .gap(px(8.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(self.loc.get("dialog.key_bindings").to_string())
                     .children(rows)
                     .child(
@@ -5645,7 +5746,7 @@ impl NotepadApp {
                                     .min_w_0()
                                     .h(px(text_input::INPUT_HEIGHT))
                                     .border_1()
-                                    .border_color(rgb(theme::CHROME_BORDER))
+                                    .border_color(rgb(theme::chrome_border()))
                                     .rounded_md()
                                     .overflow_hidden()
                                     .child(self.keys_input.clone()),
@@ -5703,10 +5804,10 @@ impl NotepadApp {
                     .gap(px(8.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
-                    .text_color(rgb(theme::TEXT))
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_color(rgb(theme::text()))
                     .text_size(px(11.0))
                     .child(self.loc.get("dialog.print_preview").to_string())
                     .child(
@@ -5758,11 +5859,11 @@ impl NotepadApp {
                     .gap(px(6.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .children(lines.into_iter().map(|line| div().child(line)))
                     .child(div().flex().justify_end().pt(px(6.0)).child(dialog_button(
                         self.loc.get("button.close").to_string(),
@@ -5809,11 +5910,11 @@ impl NotepadApp {
                     .gap(px(14.0))
                     .p(px(16.0))
                     .rounded_md()
-                    .bg(rgb(0xFFFFFF))
+                    .bg(rgb(theme::surface()))
                     .border_1()
-                    .border_color(rgb(theme::CHROME_BORDER))
+                    .border_color(rgb(theme::chrome_border()))
                     .text_sm()
-                    .text_color(rgb(theme::TEXT))
+                    .text_color(rgb(theme::text()))
                     .child(format!("{} ({name})", self.loc.get("confirm.save_changes")))
                     .child(
                         div()
@@ -5856,6 +5957,7 @@ impl Focusable for NotepadApp {
 
 impl Render for NotepadApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_theme(cx);
         if let Some(tab) = self.tabs.get(self.active_index()) {
             let v = tab.view.read(cx);
             let name = v
@@ -5948,8 +6050,8 @@ impl Render for NotepadApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(theme::CHROME_BG))
-            .text_color(rgb(theme::TEXT))
+            .bg(rgb(theme::chrome_bg()))
+            .text_color(rgb(theme::text()))
             .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
             .children((!self.zen_mode).then(|| self.render_toolbar(cx)))
             .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
@@ -5987,6 +6089,14 @@ impl Render for NotepadApp {
     }
 }
 
+/// Whether the OS window appearance is currently dark.
+fn system_is_dark(cx: &App) -> bool {
+    matches!(
+        cx.window_appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
 fn dialog_button(
     label: impl Into<gpui::SharedString>,
     id: &'static str,
@@ -5999,10 +6109,10 @@ fn dialog_button(
         .py(px(4.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .bg(rgb(0xF7F7F7))
+        .border_color(rgb(theme::chrome_border()))
+        .bg(rgb(theme::surface_alt()))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6019,10 +6129,10 @@ fn panel_button(
         .py(px(2.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .bg(rgb(0xFFFFFF))
+        .border_color(rgb(theme::chrome_border()))
+        .bg(rgb(theme::surface()))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6035,15 +6145,19 @@ fn toggle_chip(
 ) -> impl IntoElement {
     let label = label.into();
     let border = if active {
-        rgb(theme::ACCENT)
+        rgb(theme::accent())
     } else {
-        rgb(theme::CHROME_BORDER)
+        rgb(theme::chrome_border())
     };
-    let bg = if active { rgb(0xDCE8FF) } else { rgb(0xFFFFFF) };
-    let fg = if active {
-        rgb(theme::ACCENT)
+    let bg = if active {
+        rgb(theme::chip_active_bg())
     } else {
-        rgb(theme::TEXT)
+        rgb(theme::surface())
+    };
+    let fg = if active {
+        rgb(theme::accent())
+    } else {
+        rgb(theme::text())
     };
     div()
         .id(id)
@@ -6055,7 +6169,7 @@ fn toggle_chip(
         .bg(bg)
         .text_color(fg)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE8F0FF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6067,9 +6181,9 @@ fn status_chip(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgb(0xDCE8FF)
+        rgb(theme::chip_active_bg())
     } else {
-        rgb(theme::STATUS_BG)
+        rgb(theme::status_bg())
     };
     div()
         .id(id)
@@ -6077,10 +6191,10 @@ fn status_chip(
         .py(px(1.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
+        .border_color(rgb(theme::chrome_border()))
         .bg(bg)
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6100,7 +6214,7 @@ fn menu_item(
         .py(px(3.0))
         .rounded_md()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(div().w(px(12.0)).child(if selected { "✓" } else { "" }))
         .child(label)
@@ -6172,8 +6286,8 @@ fn settings_section(title: &str) -> gpui::Div {
     div()
         .pt(px(6.0))
         .border_t_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .text_color(rgb(theme::TEXT_MUTED))
+        .border_color(rgb(theme::chrome_border()))
+        .text_color(rgb(theme::text_muted()))
         .child(title.to_string())
 }
 
@@ -6214,10 +6328,10 @@ fn small_button(
         .py(px(1.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .bg(rgb(0xFFFFFF))
+        .border_color(rgb(theme::chrome_border()))
+        .bg(rgb(theme::surface()))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6234,10 +6348,10 @@ fn picker_button(
         .py(px(2.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .bg(rgb(0xFFFFFF))
+        .border_color(rgb(theme::chrome_border()))
+        .bg(rgb(theme::surface()))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6258,7 +6372,7 @@ fn window_control_button(
         .justify_center()
         .rounded_md()
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6274,10 +6388,10 @@ fn toolbar_button(
         .py(px(2.0))
         .rounded_md()
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
-        .bg(rgb(0xFFFFFF))
+        .border_color(rgb(theme::chrome_border()))
+        .bg(rgb(theme::surface()))
         .cursor_pointer()
-        .hover(|style| style.bg(rgb(0xE0ECFF)))
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
         .child(label)
 }
@@ -6435,6 +6549,7 @@ pub fn run(files: Vec<PathBuf>) {
                 cx.update(|cx| {
                     let _ = window.update(cx, |app, window, cx| {
                         app.focus_active(window, cx);
+                        app.observe_system_appearance(window, cx);
                     });
                     cx.activate(true);
                 });

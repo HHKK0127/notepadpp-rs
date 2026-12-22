@@ -89,6 +89,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）
     - タブ幅・スペース・自動インデント・Backspace アンインデント・行番号表示・現在行ハイライト・自動補完・折り返し・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・自動保存（間隔）・セッション記憶・最近使ったファイル数・既定ディレクトリを編集し `npp-core::config` へ保存
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
+    - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`config.xml` の `<GUIConfig name="DarkMode">` とも相互変換）
   - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）

@@ -459,8 +459,8 @@ fn heading_level(level: HeadingLevel) -> u8 {
 // ---------------------------------------------------------------------------
 
 fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div {
-    let fg = color(theme::TEXT);
-    let muted = color(theme::TEXT_MUTED);
+    let fg = color(theme::text());
+    let muted = color(theme::text_muted());
     match block {
         MdBlock::Heading { level, runs } => div()
             .mt(px(12.0))
@@ -475,7 +475,7 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
             let code = div()
                 .px(px(12.0))
                 .py(px(8.0))
-                .bg(color(theme::PANEL_BG))
+                .bg(color(theme::panel_bg()))
                 .text_size(px(13.0))
                 .child(styled_text(
                     &[Run::styled(
@@ -498,7 +498,7 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
                     div()
                         .px(px(12.0))
                         .py(px(2.0))
-                        .bg(color(theme::GUTTER_BG))
+                        .bg(color(theme::gutter_bg()))
                         .text_size(px(11.0))
                         .text_color(muted)
                         .child(name.clone())
@@ -537,7 +537,7 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
                     .w(px(3.0))
                     .mr(px(10.0))
                     .flex_none()
-                    .bg(color(theme::CHROME_BORDER)),
+                    .bg(color(theme::chrome_border())),
             )
             .child(
                 div()
@@ -565,7 +565,7 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
                             .child(styled_text(cell, family, fallbacks, fg, row.header))
                     }),
                 ));
-                column = column.child(div().w_full().h(px(1.0)).bg(color(theme::CHROME_BORDER)));
+                column = column.child(div().w_full().h(px(1.0)).bg(color(theme::chrome_border())));
             }
             column
         }
@@ -573,7 +573,7 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
             .w_full()
             .h(px(1.0))
             .my(px(10.0))
-            .bg(color(theme::CHROME_BORDER)),
+            .bg(color(theme::chrome_border())),
     }
 }
 
@@ -606,7 +606,7 @@ fn styled_text(
             FontStyle::Normal
         };
         let run_color = if run.style.link {
-            color_of(theme::ACCENT)
+            color_of(theme::accent())
         } else {
             color
         };
@@ -620,10 +620,10 @@ fn styled_text(
                 style,
             },
             color: run_color,
-            background_color: run.style.code.then(|| color_of(theme::PANEL_BG)),
+            background_color: run.style.code.then(|| color_of(theme::panel_bg())),
             underline: run.style.link.then(|| UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(color_of(theme::ACCENT)),
+                color: Some(color_of(theme::accent())),
                 wavy: false,
             }),
             strikethrough: run.style.strike.then(|| StrikethroughStyle {

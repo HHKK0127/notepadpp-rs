@@ -12,6 +12,7 @@
 //! <GUIConfig name="ScintillaPrimaryView">  word_wrap, show_line_numbers
 //! <GUIConfig name="DetectEncoding">        detect_encoding
 //! <GUIConfig name="MRU">                   remember_last_session
+//! <GUIConfig name="DarkMode">              theme
 //! ```
 //!
 //! The editor font lives in `stylers.xml` (`<GlobalStyles>`) in Notepad++, so
@@ -27,6 +28,31 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::Encoding;
 use crate::eol::Eol;
+
+/// UI colour theme selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    /// Light palette (default, matches classic Notepad++).
+    #[default]
+    Light,
+    /// Dark palette.
+    Dark,
+    /// Follow the operating system's window appearance.
+    System,
+}
+
+impl ThemeMode {
+    /// Parse a stored/config.xml value (`light`, `dark`, `system`).
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "light" | "no" | "false" | "0" => Some(Self::Light),
+            "dark" | "yes" | "true" | "1" => Some(Self::Dark),
+            "system" | "auto" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
 
 /// User settings. New fields fall back to [`Config::default`] thanks to
 /// `#[serde(default)]`, so older config files keep loading.
@@ -87,6 +113,9 @@ pub struct Config {
     /// `"ctrl-shift-s"`). Empty = built-in defaults.
     #[serde(default)]
     pub keybindings: std::collections::HashMap<String, String>,
+    /// UI colour theme (light / dark / follow system).
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 
 impl Default for Config {
@@ -116,6 +145,7 @@ impl Default for Config {
             find_history: Vec::new(),
             replace_history: Vec::new(),
             keybindings: std::collections::HashMap::new(),
+            theme: ThemeMode::Light,
         }
     }
 }
@@ -271,6 +301,15 @@ impl Config {
             "    <GUIConfig name=\"MRU\">{}</GUIConfig>\n",
             yesno(self.remember_last_session)
         ));
+        out.push_str(&format!(
+            "    <GUIConfig name=\"DarkMode\" enable=\"{}\">{}</GUIConfig>\n",
+            yesno(self.theme == ThemeMode::Dark),
+            match self.theme {
+                ThemeMode::Light => "light",
+                ThemeMode::Dark => "dark",
+                ThemeMode::System => "system",
+            }
+        ));
         out.push_str("</NotepadPlus>\n");
         out
     }
@@ -311,6 +350,11 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 config.show_line_numbers = v;
             }
         }
+        "DarkMode" => {
+            if let Some(v) = xml_bool(e, b"enable") {
+                config.theme = if v { ThemeMode::Dark } else { ThemeMode::Light };
+            }
+        }
         _ => {}
     }
 }
@@ -319,6 +363,11 @@ fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
     match name {
         "DetectEncoding" => config.detect_encoding = parse_bool(text, config.detect_encoding),
         "MRU" => config.remember_last_session = parse_bool(text, config.remember_last_session),
+        "DarkMode" => {
+            if let Some(mode) = ThemeMode::from_str_loose(text) {
+                config.theme = mode;
+            }
+        }
         _ => {}
     }
 }
@@ -416,6 +465,25 @@ mod tests {
         assert!(!c.use_spaces);
         assert_eq!(c.max_recent_files, 10);
         assert_eq!(c.lang, "");
+        assert_eq!(c.theme, ThemeMode::Light);
+    }
+
+    #[test]
+    fn theme_json_and_xml_roundtrip() {
+        let json = r#"{"theme":"dark"}"#;
+        let c: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(c.theme, ThemeMode::Dark);
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::System).unwrap(),
+            "\"system\""
+        );
+        let xml = c.to_xml();
+        assert!(xml.contains("name=\"DarkMode\" enable=\"yes\""));
+        assert_eq!(Config::from_xml(&xml).theme, ThemeMode::Dark);
+        assert_eq!(
+            Config::from_xml("<NotepadPlus><GUIConfig name=\"DarkMode\" enable=\"no\">system</GUIConfig></NotepadPlus>").theme,
+            ThemeMode::System
+        );
     }
 
     #[test]

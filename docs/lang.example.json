@@ -165,6 +165,10 @@
     "button.go": "移動",
     "panel.function_list": "関数リスト",
     "status.no_macro": "マクロが記録されていません",
-    "status.need_two_tabs": "比較には 2 つ以上のタブが必要です"
+    "status.need_two_tabs": "比較には 2 つ以上のタブが必要です",
+    "settings.theme": "テーマ",
+    "theme.light": "ライト",
+    "theme.dark": "ダーク",
+    "theme.system": "システムに従う"
   }
 }

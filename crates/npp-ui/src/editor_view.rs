@@ -1362,7 +1362,7 @@ impl EditorView {
                     .px(px(10.0))
                     .py(px(3.0))
                     .cursor_pointer()
-                    .hover(|style| style.bg(rgb(0xE0ECFF)))
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.run_context_action(action, window, cx);
                     }))
@@ -1377,14 +1377,14 @@ impl EditorView {
                 .top(pos.y)
                 .w(px(200.0))
                 .py(px(4.0))
-                .bg(rgb(theme::PANEL_BG))
+                .bg(rgb(theme::panel_bg()))
                 .border_1()
-                .border_color(rgb(theme::CHROME_BORDER))
+                .border_color(rgb(theme::chrome_border()))
                 .rounded(px(4.0))
                 .flex()
                 .flex_col()
                 .text_sm()
-                .text_color(rgb(theme::TEXT))
+                .text_color(rgb(theme::text()))
                 .children(rows)
                 .into_any_element(),
         )
@@ -1914,7 +1914,7 @@ impl EditorView {
                 &[],
                 window,
                 crate::fonts::mono_font(),
-                rgb(theme::EDITOR_FG).into(),
+                rgb(theme::editor_fg()).into(),
             );
             let byte_idx = shaped.closest_index_for_x(rel_x);
             row_text
@@ -2176,7 +2176,7 @@ impl Render for EditorView {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(theme::EDITOR_BG))
+            .bg(rgb(theme::editor_bg()))
             .on_action(cx.listener(Self::on_backspace))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_enter))
@@ -2247,7 +2247,7 @@ impl Render for EditorView {
                             .min_w_0()
                             .child(EditorElement { view: cx.entity() }),
                     )
-                    .child(div().w(px(1.0)).bg(rgb(theme::CHROME_BORDER)))
+                    .child(div().w(px(1.0)).bg(rgb(theme::chrome_border())))
                     .child(
                         div()
                             .id("markdown-preview-pane")
@@ -2255,7 +2255,7 @@ impl Render for EditorView {
                             .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
-                            .bg(rgb(theme::EDITOR_BG))
+                            .bg(rgb(theme::editor_bg()))
                             .child(self.render_preview(cx)),
                     )
             } else {
@@ -2355,13 +2355,13 @@ fn render_completion_popup(
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0xE0ECFF)))
+                .hover(|s| s.bg(rgb(theme::hover_bg())))
                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                     this.accept_completion_index(i, window, cx);
                 }))
                 .child(item.clone());
             let row = if is_sel {
-                row.bg(rgba(theme::SELECTION))
+                row.bg(rgba(theme::selection()))
             } else {
                 row
             };
@@ -2373,9 +2373,9 @@ fn render_completion_popup(
         .left(px(x))
         .top(px(y))
         .w(px(POPUP_W))
-        .bg(rgb(theme::PANEL_BG))
+        .bg(rgb(theme::panel_bg()))
         .border_1()
-        .border_color(rgb(theme::CHROME_BORDER))
+        .border_color(rgb(theme::chrome_border()))
         .rounded(px(3.0))
         .overflow_hidden()
         .flex()
@@ -2457,7 +2457,7 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let text_color: Hsla = rgb(theme::EDITOR_FG).into();
+        let text_color: Hsla = rgb(theme::editor_fg()).into();
         let viewport_height = bounds.size.height;
         let viewport_width = bounds.size.width;
 
@@ -2512,8 +2512,8 @@ impl Element for EditorElement {
 
         let view = self.view.read(cx);
         let state = &view.state;
-        let gutter_color: Hsla = rgb(theme::GUTTER_FG).into();
-        let gutter_active_color: Hsla = rgb(theme::GUTTER_ACTIVE_FG).into();
+        let gutter_color: Hsla = rgb(theme::gutter_fg()).into();
+        let gutter_active_color: Hsla = rgb(theme::gutter_active_fg()).into();
         let (sel_start, sel_end) = state.selection();
         let has_selection = sel_start != sel_end;
         let rect = state.rect_bounds();
@@ -2650,7 +2650,7 @@ impl Element for EditorElement {
                         point(bounds.left() + gutter - px(3.0), row_top),
                         size(px(3.0), line_height),
                     ),
-                    rgb(theme::CHANGE_MARK),
+                    rgb(theme::change_mark()),
                 ));
             }
 
@@ -2663,7 +2663,7 @@ impl Element for EditorElement {
                         ),
                         size(px(8.0), px(8.0)),
                     ),
-                    rgb(theme::ACCENT),
+                    rgb(theme::accent()),
                 ));
             }
 
@@ -2673,7 +2673,7 @@ impl Element for EditorElement {
                         point(text_left, row_top),
                         size((bounds.size.width - gutter).max(px(0.0)), line_height),
                     ),
-                    rgba(theme::ACTIVE_LINE),
+                    rgba(theme::active_line()),
                 ));
             }
 
@@ -2704,9 +2704,9 @@ impl Element for EditorElement {
                     let right = text_origin_x + x2;
                     if right > left {
                         let color = if view.search_current == Some(mi) {
-                            rgba(theme::SEARCH_CURRENT)
+                            rgba(theme::search_current())
                         } else {
-                            rgba(theme::SEARCH_MATCH)
+                            rgba(theme::search_match())
                         };
                         search_highlights.push(fill(
                             Bounds::new(point(left, row_top), size(right - left, line_height)),
@@ -2740,7 +2740,7 @@ impl Element for EditorElement {
                     if right > left {
                         marks.push(fill(
                             Bounds::new(point(left, row_top), size(right - left, line_height)),
-                            rgba(theme::MARK),
+                            rgba(theme::mark()),
                         ));
                     }
                 }
@@ -2767,7 +2767,7 @@ impl Element for EditorElement {
                     if right > left {
                         smart_highlights.push(fill(
                             Bounds::new(point(left, row_top), size(right - left, line_height)),
-                            rgba(theme::SMART_HIGHLIGHT),
+                            rgba(theme::smart_highlight()),
                         ));
                     }
                 }
@@ -2790,7 +2790,7 @@ impl Element for EditorElement {
                 if right > left {
                     selections.push(fill(
                         Bounds::new(point(left, row_top), size(right - left, line_height)),
-                        rgba(theme::SELECTION),
+                        rgba(theme::selection()),
                     ));
                 }
             }
@@ -2814,7 +2814,7 @@ impl Element for EditorElement {
                 if right > left {
                     selections.push(fill(
                         Bounds::new(point(left, row_top), size(right - left, line_height)),
-                        rgba(theme::SELECTION),
+                        rgba(theme::selection()),
                     ));
                 }
             }
@@ -2825,7 +2825,7 @@ impl Element for EditorElement {
                 let x = text_origin_x + shaped.x_for_index(byte);
                 cursor = Some(fill(
                     Bounds::new(point(x, row_top), size(px(2.0), line_height)),
-                    rgb(theme::CURSOR),
+                    rgb(theme::cursor()),
                 ));
             }
 
@@ -2836,7 +2836,7 @@ impl Element for EditorElement {
                     let x = text_origin_x + shaped.x_for_index(byte);
                     extra_carets.push(fill(
                         Bounds::new(point(x, row_top), size(px(2.0), line_height)),
-                        rgb(theme::CURSOR),
+                        rgb(theme::cursor()),
                     ));
                 }
             }
@@ -2965,7 +2965,7 @@ impl Element for EditorElement {
         if prepaint.show_line_numbers {
             window.paint_quad(fill(
                 Bounds::new(bounds.origin, size(prepaint.gutter, bounds.size.height)),
-                rgb(theme::GUTTER_BG),
+                rgb(theme::gutter_bg()),
             ));
             for (i, number) in prepaint.numbers.iter().enumerate() {
                 let Some(number) = number else {
@@ -3054,7 +3054,7 @@ fn build_line_runs(
         return Vec::new();
     }
     let n = text.chars().count();
-    let default_rgb = theme::EDITOR_FG;
+    let default_rgb = theme::editor_fg();
 
     // Turn tokens into coloured segments, filling gaps with the default colour.
     let mut segs: Vec<RunSeg> = Vec::new();
@@ -3077,7 +3077,10 @@ fn build_line_runs(
             segs.push(RunSeg {
                 start: s,
                 end: e,
-                color: style.and_then(|st| st.fg_color).unwrap_or(default_rgb),
+                color: style
+                    .and_then(|st| st.fg_color)
+                    .map(theme::adapt_syntax_color)
+                    .unwrap_or(default_rgb),
                 bold: style.map(|st| st.is_bold()).unwrap_or(false),
                 italic: style.map(|st| st.is_italic()).unwrap_or(false),
                 underline: false,
