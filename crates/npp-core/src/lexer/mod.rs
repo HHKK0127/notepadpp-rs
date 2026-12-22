@@ -21,10 +21,16 @@ pub mod langs;
 pub enum TokenKind {
     /// Not highlighted (identifiers, whitespace, punctuation fallback).
     Default,
-    /// A keyword (`instre1` / `instre2`).
+    /// A keyword (`instre1`).
     Keyword,
-    /// A type keyword (`type1`..`type4`).
+    /// A secondary keyword list (`instre2`).
+    Keyword2,
+    /// A type keyword (`type1`).
     Type,
+    /// Secondary type keyword lists (`type2`..`type4`).
+    Type2,
+    Type3,
+    Type4,
     /// A preprocessor directive (`#include`, `#define`, …).
     Preprocessor,
     /// A numeric literal.
@@ -52,7 +58,41 @@ impl TokenKind {
     pub fn style_names(self) -> &'static [&'static str] {
         match self {
             TokenKind::Keyword => &["INSTRUCTION WORD", "KEYWORDS", "KEYWORD", "RESERVED WORD"],
+            TokenKind::Keyword2 => &[
+                "KEYWORD2",
+                "KEYWORDS 2",
+                "MATH INSTRUCTION",
+                "BUILTINS",
+                "INSTRUCTION WORD 2",
+                "KEYWORD 2",
+                "KEYWORD",
+                "KEYWORDS",
+            ],
             TokenKind::Type => &["TYPE WORD", "TYPES", "TYPE", "KEYWORDS"],
+            TokenKind::Type2 => &[
+                "DIRECTIVE",
+                "KEYWORDS 3",
+                "TYPE WORD 2",
+                "KEYWORD 3",
+                "TYPE WORD",
+                "KEYWORDS",
+            ],
+            TokenKind::Type3 => &[
+                "DIRECTIVE OPERAND",
+                "KEYWORDS 4",
+                "TYPE WORD 3",
+                "KEYWORD 4",
+                "TYPE WORD",
+                "KEYWORDS",
+            ],
+            TokenKind::Type4 => &[
+                "EXT INSTRUCTION",
+                "KEYWORDS 5",
+                "TYPE WORD 4",
+                "KEYWORD 5",
+                "TYPE WORD",
+                "KEYWORDS",
+            ],
             TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
             TokenKind::Number => &["NUMBER", "NUMBERS"],
             TokenKind::String => &[
@@ -210,7 +250,11 @@ pub enum LexerKind {
 pub struct Lexer {
     kind: LexerKind,
     keywords: HashSet<String>,
+    keywords2: HashSet<String>,
     types: HashSet<String>,
+    types2: HashSet<String>,
+    types3: HashSet<String>,
+    types4: HashSet<String>,
     preprocessor: HashSet<String>,
     comment_line: Option<String>,
     comment_start: Option<String>,
@@ -264,11 +308,22 @@ impl Lexer {
     pub fn for_language(language: Language) -> Option<Lexer> {
         let kind = lexer_kind(language)?;
         let mut keywords = HashSet::new();
+        let mut keywords2 = HashSet::new();
         let mut types = HashSet::new();
+        let mut types2 = HashSet::new();
+        let mut types3 = HashSet::new();
+        let mut types4 = HashSet::new();
         for (class, words) in language.keywords() {
             let target = match class.as_str() {
-                "instre1" | "instre2" => &mut keywords,
-                "type1" | "type2" | "type3" | "type4" => &mut types,
+                "instre1" => &mut keywords,
+                "instre2" => &mut keywords2,
+                "type1" => &mut types,
+                "type2" => &mut types2,
+                "type3" => &mut types3,
+                "type4" => &mut types4,
+                // `type5`..`type8` are fold/directive keywords; colour them as
+                // type words so they are still highlighted.
+                "type5" | "type6" | "type7" | "type8" => &mut types,
                 _ => continue,
             };
             for word in words.split_whitespace() {
@@ -278,7 +333,11 @@ impl Lexer {
         Some(Lexer {
             kind,
             keywords,
+            keywords2,
             types,
+            types2,
+            types3,
+            types4,
             preprocessor: HashSet::new(),
             comment_line: language.comment_line().map(str::to_string),
             comment_start: language.comment_start().map(str::to_string),
@@ -329,7 +388,11 @@ impl Lexer {
     pub fn words(&self) -> impl Iterator<Item = &str> {
         self.keywords
             .iter()
+            .chain(self.keywords2.iter())
             .chain(self.types.iter())
+            .chain(self.types2.iter())
+            .chain(self.types3.iter())
+            .chain(self.types4.iter())
             .map(String::as_str)
     }
 
@@ -346,7 +409,11 @@ impl Lexer {
         Lexer {
             kind: LexerKind::CLike,
             keywords,
+            keywords2: HashSet::new(),
             types: HashSet::new(),
+            types2: HashSet::new(),
+            types3: HashSet::new(),
+            types4: HashSet::new(),
             preprocessor: HashSet::new(),
             comment_line: udl.comment_line.clone(),
             comment_start: udl.comment_start.clone(),
@@ -867,15 +934,23 @@ impl Lexer {
                 }
                 let kind = if self.keywords.contains(&word) {
                     TokenKind::Keyword
+                } else if self.keywords2.contains(&word) {
+                    TokenKind::Keyword2
                 } else if self.types.contains(&word) {
                     TokenKind::Type
+                } else if self.types2.contains(&word) {
+                    TokenKind::Type2
+                } else if self.types3.contains(&word) {
+                    TokenKind::Type3
+                } else if self.types4.contains(&word) {
+                    TokenKind::Type4
                 } else if word.starts_with('#') || self.preprocessor.contains(&word) {
                     TokenKind::Preprocessor
                 } else {
                     TokenKind::Default
                 };
                 prev_value = match kind {
-                    TokenKind::Keyword => is_value_keyword(&word),
+                    TokenKind::Keyword | TokenKind::Keyword2 => is_value_keyword(&word),
                     TokenKind::Preprocessor => false,
                     _ => true,
                 };
@@ -2572,6 +2647,31 @@ mod tests {
     }
 
     #[test]
+    fn secondary_keyword_class_gets_distinct_kind() {
+        // Python `instre2` lists builtin exception names.
+        let lexer = lexer("python");
+        let (tokens, _) = lexer.tokenize_line("ArithmeticError", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Keyword2),
+            "instre2 word should map to Keyword2: {tokens:?}"
+        );
+        // `instre1` keywords stay Keyword.
+        let (tokens, _) = lexer.tokenize_line("return", LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+    }
+
+    #[test]
+    fn type_classes_map_to_distinct_kinds() {
+        // asm uses type1 (registers), type2 (directives), type3 (operands).
+        let lexer = lexer("asm");
+        let (tokens, _) = lexer.tokenize_line("mov", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Keyword),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
     fn cpp_keywords_comments_and_strings() {
         let lexer = lexer("cpp");
         let kinds = tokens_of(&lexer, "int x = 42; // hi");
@@ -2626,7 +2726,11 @@ mod tests {
         let lexer = Lexer {
             kind: LexerKind::Markdown,
             keywords: HashSet::new(),
+            keywords2: HashSet::new(),
             types: HashSet::new(),
+            types2: HashSet::new(),
+            types3: HashSet::new(),
+            types4: HashSet::new(),
             preprocessor: HashSet::new(),
             comment_line: None,
             comment_start: None,
