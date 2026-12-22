@@ -19,6 +19,10 @@ use crate::text_input::{self, TextInput};
 use crate::theme;
 
 /// IPC queue: file paths received from secondary instances.
+/// Global clipboard history (max 30 entries).
+pub(crate) static CLIP_HISTORY: std::sync::Mutex<std::collections::VecDeque<String>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
 static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
@@ -228,6 +232,7 @@ enum MenuCommand {
     ToggleFolderPanel,
     /// Open the Style Configurator.
     StyleConfigurator,
+    CharPanel,
     ToggleSplit,
     ToggleOutline,
     ToggleDocumentMap,
@@ -354,6 +359,8 @@ pub struct NotepadApp {
     print_settings_open: bool,
     print_settings_draft: npp_core::pdf::PrintSettings,
     /// Open find/replace history dropdown.
+    clipboard_history: Vec<String>,
+    char_panel_open: bool,
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
     zen_mode: bool,
@@ -454,6 +461,8 @@ impl NotepadApp {
             ui_lang_open: false,
             print_settings_open: false,
             print_settings_draft: npp_core::pdf::PrintSettings::default(),
+            clipboard_history: Vec::new(),
+            char_panel_open: false,
             history_menu: None,
             zen_mode: false,
             fif_open: false,
@@ -3090,6 +3099,14 @@ impl NotepadApp {
                 self.folder_open = !self.folder_open;
                 cx.notify();
             }
+            MenuCommand::CharPanel => {
+                self.char_panel_open = !self.char_panel_open;
+                if self.char_panel_open {
+                    let h = CLIP_HISTORY.lock().unwrap();
+                    self.clipboard_history = h.iter().cloned().collect();
+                }
+                cx.notify();
+            }
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
                 self.fif_results.clear();
@@ -3165,6 +3182,7 @@ impl NotepadApp {
             MenuCommand::ToggleOutline => return self.outline_open,
             MenuCommand::ToggleDocumentMap => return self.document_map_open,
             MenuCommand::ToggleSplit => return self.split_open,
+            MenuCommand::CharPanel => return self.char_panel_open,
             MenuCommand::ToggleTabPin => {
                 return self
                     .tabs
@@ -4102,6 +4120,150 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn render_char_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let clip_items: Vec<gpui::AnyElement> = self
+            .clipboard_history
+            .iter()
+            .rev()
+            .take(20)
+            .map(|text| {
+                let t = text.clone();
+                let label = if t.len() > 40 {
+                    format!("{}...", &t[..40])
+                } else {
+                    t.clone()
+                };
+                let id = gpui::SharedString::from(label.clone());
+                div()
+                    .id(id)
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        let Some(view) = this.tabs.get(this.active_index()).map(|t| t.view.clone())
+                        else {
+                            return;
+                        };
+                        let _ = view.update(cx, |v, cx| {
+                            v.state.insert_str_multi(&t);
+                            cx.notify();
+                        });
+                    }))
+                    .child(label)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("char-panel")
+            .key_context("CharPanel")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .occlude()
+            .child(
+                div()
+                    .w(px(380.0))
+                    .max_h(relative(0.8))
+                    .flex()
+                    .flex_col()
+                    .p(px(12.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .mb(px(4.0))
+                            .child(self.loc.get("char.clipboard").to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .max_h(px(200.0))
+                            .children(clip_items),
+                    )
+                    .child(div().h(px(1.0)).my(px(6.0)).bg(rgb(theme::chrome_border())))
+                    .child(
+                        div()
+                            .text_base()
+                            .mb(px(4.0))
+                            .child(self.loc.get("char.panel").to_string()),
+                    )
+                    .child(
+                        div().flex().flex_wrap().gap(px(2.0)).children(
+                            [
+                                "\u{2190}", "\u{2191}", "\u{2192}", "\u{2193}", "\u{2194}",
+                                "\u{2195}", "\u{00B1}", "\u{00D7}", "\u{00F7}", "\u{221A}",
+                                "\u{221E}", "\u{2248}", "\u{2013}", "\u{2014}", "\u{2022}",
+                                "\u{00B7}", "\u{2026}", "\u{2032}", "$", "\u{00A2}", "\u{00A3}",
+                                "\u{00A5}", "\u{20AC}", "\u{20B1}", "\u{03B1}", "\u{03B2}",
+                                "\u{03B3}", "\u{03B4}", "\u{03B5}", "\u{03C0}", "\u{300C}",
+                                "\u{300D}", "\u{300E}", "\u{300F}", "\u{3010}", "\u{3011}",
+                            ]
+                            .iter()
+                            .map(|ch_str| {
+                                let ch = ch_str.to_string();
+                                let ch_display = ch.clone();
+                                let id = gpui::SharedString::from(format!("ch-{ch}"));
+                                div()
+                                    .id(id)
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::hover_bg())))
+                                    .rounded_sm()
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _window, cx| {
+                                            let Some(view) = this
+                                                .tabs
+                                                .get(this.active_index())
+                                                .map(|t| t.view.clone())
+                                            else {
+                                                return;
+                                            };
+                                            let _ = view.update(cx, |v, cx| {
+                                                v.state.insert_str_multi(&ch);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ))
+                                    .child(ch_display)
+                                    .into_any_element()
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .child(dialog_button(
+                                self.loc.get("button.close").to_string(),
+                                "char-close",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.char_panel_open = false;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
     #[allow(dead_code)]
     fn render_print_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let ps = &self.print_settings_draft;

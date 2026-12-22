@@ -167,10 +167,7 @@ fn handle_request(req: &Request) -> Response {
                 .and_then(|p| p.get("name"))
                 .and_then(|n| n.as_str())
                 .unwrap_or("");
-            let _arguments = req
-                .params
-                .as_ref()
-                .and_then(|p| p.get("arguments"));
+            let _arguments = req.params.as_ref().and_then(|p| p.get("arguments"));
 
             match tool_name {
                 "open_file" => {

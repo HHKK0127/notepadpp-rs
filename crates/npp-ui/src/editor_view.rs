@@ -1796,7 +1796,13 @@ impl EditorView {
     fn on_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
         let text = self.state.selected_text();
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            // Track clipboard history.
+            let mut h = crate::app::CLIP_HISTORY.lock().unwrap();
+            h.push_back(text);
+            while h.len() > 30 {
+                h.pop_front();
+            }
             self.record(MacroStep::Copy);
         }
     }
@@ -1804,7 +1810,13 @@ impl EditorView {
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.state.selected_text();
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            // Track clipboard history.
+            let mut h = crate::app::CLIP_HISTORY.lock().unwrap();
+            h.push_back(text);
+            while h.len() > 30 {
+                h.pop_front();
+            }
             self.record(MacroStep::Cut);
             self.state.backspace();
             self.after_content_change(window, cx);
