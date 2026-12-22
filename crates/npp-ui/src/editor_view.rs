@@ -183,6 +183,8 @@ pub struct EditorView {
     word_wrap: bool,
     /// Whether the Markdown split-pane preview is shown.
     show_markdown_preview: bool,
+    /// Clipboard storage for macro Cut/Copy/Paste playback.
+    clipboard: Option<String>,
     /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
     wrap_cache: Option<WrapCache>,
     /// Macro recording state.
@@ -351,6 +353,7 @@ impl EditorView {
             auto_completion: true,
             word_wrap: false,
             show_markdown_preview: false,
+            clipboard: None,
             wrap_cache: None,
             macro_recording: false,
             macro_playing: false,
@@ -650,18 +653,30 @@ impl EditorView {
             MacroStep::Motion(motion, extend) => self.state.move_cursor(motion, extend, PAGE_LINES),
             MacroStep::SelectAll => self.state.select_all(),
             MacroStep::Undo => {
-                self.state.undo();
+                let _ = self.state.undo();
             }
             MacroStep::Redo => {
-                self.state.redo();
+                let _ = self.state.redo();
             }
             MacroStep::DuplicateLine => self.state.duplicate_line(),
             MacroStep::DeleteLine => self.state.delete_line(),
             MacroStep::MoveLineUp => {
-                self.state.move_lines(true);
+                let _ = self.state.move_lines(true);
             }
             MacroStep::MoveLineDown => {
-                self.state.move_lines(false);
+                let _ = self.state.move_lines(false);
+            }
+            MacroStep::Cut => {
+                let (start, end) = self.state.selection();
+                let selected = self.state.selected_text();
+                self.state.replace_chars(start, end, "");
+                self.clipboard = Some(selected);
+            }
+            MacroStep::Copy => {
+                self.clipboard = Some(self.state.selected_text());
+            }
+            MacroStep::Paste(text) => {
+                self.state.insert_str(&text);
             }
         }
     }
@@ -1782,6 +1797,7 @@ impl EditorView {
         let text = self.state.selected_text();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.record(MacroStep::Copy);
         }
     }
 
@@ -1789,6 +1805,7 @@ impl EditorView {
         let text = self.state.selected_text();
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.record(MacroStep::Cut);
             self.state.backspace();
             self.after_content_change(window, cx);
         }
@@ -1796,6 +1813,7 @@ impl EditorView {
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.record(MacroStep::Paste(text.clone()));
             self.state.insert_str_multi(&text);
             self.marked_range = None;
             self.after_content_change(window, cx);

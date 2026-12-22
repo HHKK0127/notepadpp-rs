@@ -43,6 +43,10 @@ pub enum MacroStep {
     DeleteLine,
     MoveLineUp,
     MoveLineDown,
+    /// Clipboard operations.
+    Cut,
+    Copy,
+    Paste(String),
 }
 
 #[derive(Debug, Clone)]
