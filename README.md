@@ -165,7 +165,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - フォルダツリー（View メニュー「フォルダを開く…」）: 左パネルにフォルダ内容をツリー表示し、ディレクトリは開閉、ファイルはクリックで開く
   - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）
-    - 全トップメニューに項目を整備し、区切り線でグループ化。状態を持つ項目（折り返し・行番号・アウトライン・ドキュメントマップ・分割・タブのピン・EOL / 文字コード / 言語・マクロ記録）は `✓` を表示
+    - 全トップメニューに項目を整備し、区切り線でグループ化。ショートカットはキーキャップ表示。状態を持つ項目（折り返し・行番号・アウトライン・ドキュメントマップ・分割・タブのピン・EOL / 文字コード / 言語・マクロ記録）は `✓` を表示
     - File に最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
     - Window に次のタブ / 前のタブ / タブを閉じると、開いているタブの一覧（クリックでアクティブ化、ピン `◆` と未保存 `●` を表示）
     - Help に「About notepadpp-rs」（バージョン・ライセンス・上流の表記）と移植計画への項目。Esc で閉じる
@@ -388,7 +388,7 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
   `crates/npp-plugin/src/lib.rs` の自然順ソート比較子は
   [zed](https://github.com/zed-industries/zed)（Apache-2.0 License,
   Copyright 2022-2025 Zed Industries, Inc.）から移植しました。
-- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator` / `Callout` / `Chip` / `Button` / `Switch`）は
+- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator` / `Callout` / `Chip` / `Button` / `Switch` / `KeybindingHint`）は
   [zed](https://github.com/zed-industries/zed) の `ui` クレート
   （GPL-3.0-or-later License, Copyright 2022-2025 Zed Industries, Inc.）から、
   gpui 0.3.0 と当プロジェクトのテーマ向けに移植しました。

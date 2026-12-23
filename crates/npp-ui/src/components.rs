@@ -17,6 +17,7 @@
 //! * [`Chip`] — `crates/ui/src/components/chip.rs`
 //! * [`Button`] — `crates/ui/src/components/button/button.rs` and `button_like.rs`
 //! * [`Switch`] — `crates/ui/src/components/toggle.rs` (`Switch` part)
+//! * [`KeybindingHint`] — `crates/ui/src/components/keybinding_hint.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1412,6 +1413,71 @@ impl RenderOnce for Switch {
     }
 }
 
+/// A keyboard-shortcut hint rendered as a small keycap.
+///
+/// Ported from zed's `KeybindingHint`; takes a preformatted shortcut string
+/// (for example `"Ctrl+Shift+S"`) instead of a `KeyBinding` because gpui
+/// 0.3.0 has no keybinding display support.
+#[derive(gpui::IntoElement)]
+pub struct KeybindingHint {
+    shortcut: SharedString,
+    prefix: Option<SharedString>,
+    suffix: Option<SharedString>,
+    size: Option<Pixels>,
+}
+
+impl KeybindingHint {
+    pub fn new(shortcut: impl Into<SharedString>) -> Self {
+        Self {
+            shortcut: shortcut.into(),
+            prefix: None,
+            suffix: None,
+            size: None,
+        }
+    }
+
+    pub fn prefix(mut self, prefix: impl Into<SharedString>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    pub fn suffix(mut self, suffix: impl Into<SharedString>) -> Self {
+        self.suffix = Some(suffix.into());
+        self
+    }
+
+    /// Font size of the keycap text (defaults to 11px).
+    pub fn size(mut self, size: Pixels) -> Self {
+        self.size = Some(size);
+        self
+    }
+}
+
+impl RenderOnce for KeybindingHint {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let keycap = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .px(px(4.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(color(theme::chrome_border()))
+            .bg(color(theme::surface_alt()))
+            .font(crate::fonts::mono_font())
+            .text_size(self.size.unwrap_or(px(11.0)))
+            .text_color(color(theme::text_muted()))
+            .child(self.shortcut);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(self.prefix)
+            .child(keycap)
+            .children(self.suffix)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1426,6 +1492,19 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn keybinding_hint_builders_set_fields() {
+        let hint = KeybindingHint::new("Ctrl+S")
+            .prefix("Save:")
+            .suffix("file")
+            .size(px(12.0));
+        assert_eq!(hint.shortcut.as_ref(), "Ctrl+S");
+        assert_eq!(hint.prefix.as_deref(), Some("Save:"));
+        assert_eq!(hint.suffix.as_deref(), Some("file"));
+        assert_eq!(hint.size, Some(px(12.0)));
+        assert!(KeybindingHint::new("Esc").prefix.is_none());
     }
 
     #[test]

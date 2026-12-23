@@ -4097,11 +4097,9 @@ impl NotepadApp {
                         ""
                     }))
                     .child(div().flex_1().min_w_0().child(label))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(theme::text_muted()))
-                            .child(shortcut.to_string()),
+                    .children(
+                        (!shortcut.is_empty())
+                            .then(|| crate::components::KeybindingHint::new(shortcut)),
                     )
                     .into_any_element()
             })
