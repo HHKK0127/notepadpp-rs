@@ -12,6 +12,7 @@
 //! * [`Disclosure`] — `crates/ui/src/components/disclosure.rs`
 //! * [`Divider`] — `crates/ui/src/components/divider.rs`
 //! * [`Banner`] / [`Severity`] — `crates/ui/src/components/banner.rs`
+//! * [`Indicator`] — `crates/ui/src/components/indicator.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -575,6 +576,71 @@ impl Severity {
     }
 }
 
+/// Shape of an [`Indicator`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum IndicatorKind {
+    Dot,
+    Bar,
+}
+
+/// A small status indicator: a dot or a top bar.
+///
+/// Ported from zed's `Indicator` (the icon variant is omitted because this
+/// project has no icon asset set).
+#[derive(gpui::IntoElement)]
+pub struct Indicator {
+    kind: IndicatorKind,
+    color: u32,
+    border_color: Option<u32>,
+}
+
+impl Indicator {
+    /// A 6px circular dot, accent-coloured by default.
+    pub fn dot() -> Self {
+        Self {
+            kind: IndicatorKind::Dot,
+            color: theme::accent(),
+            border_color: None,
+        }
+    }
+
+    /// A full-width 6px bar, accent-coloured by default.
+    pub fn bar() -> Self {
+        Self {
+            kind: IndicatorKind::Bar,
+            color: theme::accent(),
+            border_color: None,
+        }
+    }
+
+    /// Set the fill colour (`0xRRGGBB`).
+    pub fn color(mut self, rgb: u32) -> Self {
+        self.color = rgb;
+        self
+    }
+
+    /// Draw a 1px border around the indicator.
+    pub fn border_color(mut self, rgb: u32) -> Self {
+        self.border_color = Some(rgb);
+        self
+    }
+}
+
+impl RenderOnce for Indicator {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let base = div().flex_none();
+        let base = match self.kind {
+            IndicatorKind::Dot => base.w(px(6.0)).h(px(6.0)).rounded_full(),
+            IndicatorKind::Bar => base.w_full().h(px(6.0)).rounded(px(2.0)),
+        };
+        let base = base.bg(color(self.color));
+        match self.border_color {
+            Some(border) => base.border_1().border_color(color(border)),
+            None => base,
+        }
+    }
+}
+
 /// A non-blocking, severity-aware message strip.
 #[derive(gpui::IntoElement)]
 pub struct Banner {
@@ -678,6 +744,17 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn indicator_defaults_to_accent() {
+        assert_eq!(Indicator::dot().color, theme::accent());
+        assert_eq!(Indicator::bar().color, theme::accent());
+        assert!(Indicator::dot().border_color.is_none());
+        let bordered = Indicator::dot().color(0x112233).border_color(0x445566);
+        assert_eq!(bordered.color, 0x112233);
+        assert_eq!(bordered.border_color, Some(0x445566));
+        assert_eq!(bordered.kind, IndicatorKind::Dot);
     }
 
     #[test]

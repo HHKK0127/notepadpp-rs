@@ -2219,9 +2219,11 @@ impl NotepadApp {
             if pinned {
                 title_text = format!("◆ {title_text}");
             }
-            if dirty {
-                title_text.push_str(" ●");
-            }
+            let drag_title = if dirty {
+                format!("{title_text} ●")
+            } else {
+                title_text.clone()
+            };
             let mut container = div()
                 .relative()
                 .flex()
@@ -2253,7 +2255,7 @@ impl NotepadApp {
                     .on_drag(
                         TabDrag {
                             index: i,
-                            title: title_text.clone(),
+                            title: drag_title,
                         },
                         |drag, _offset, _window, cx| {
                             cx.new(|_| TabDragPreview {
@@ -2267,7 +2269,16 @@ impl NotepadApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.activate_tab(i, window, cx)
                     }))
-                    .child(title_text),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(title_text)
+                            .children(dirty.then(|| {
+                                crate::components::Indicator::dot().color(theme::change_mark())
+                            })),
+                    ),
             );
             if !pinned {
                 container = container.child(
