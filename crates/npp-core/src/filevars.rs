@@ -379,7 +379,11 @@ fn parse_vim_modeline(text: &str, fv: &mut FileVariables) {
 
 /// Case-insensitive `strip_prefix`.
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    // Compare bytes rather than slicing `s`, which would panic when the prefix
+    // length falls inside a multibyte character (e.g. `vim: 設定 ...`).
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -642,6 +646,13 @@ mod tests {
         // `avim:` must not be treated as a modeline marker.
         let fv = parse(b"xavim: ts=4\n");
         assert!(fv.is_empty());
+    }
+
+    #[test]
+    fn vim_modeline_with_multibyte_body_does_not_panic() {
+        // The `set ` prefix check must not slice inside a multibyte character.
+        let fv = parse("vim: abc設定 ts=4\n".as_bytes());
+        assert_eq!(fv.tab_width, Some(4));
     }
 
     #[test]

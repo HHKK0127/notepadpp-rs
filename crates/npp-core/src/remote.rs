@@ -83,7 +83,9 @@ pub fn save_connections(connections: &[RemoteConnection]) -> io::Result<()> {
 
 /// An active FTP connection.
 pub struct FtpSession {
-    control: TcpStream,
+    /// Buffered control connection. A single reader is kept for the session so
+    /// that bytes read ahead are not lost between responses.
+    reader: BufReader<TcpStream>,
     /// Whether logged in.
     authenticated: bool,
     passive: bool,
@@ -99,9 +101,13 @@ impl FtpSession {
             .to_socket_addrs()
             .map_err(|e| format!("DNS resolution failed: {e}"))?
             .collect::<Vec<_>>();
-        let stream = TcpStream::connect(addrs[0]).map_err(|e| format!("Connection failed: {e}"))?;
+        let target = addrs
+            .first()
+            .copied()
+            .ok_or_else(|| format!("No address found for {addr}"))?;
+        let stream = TcpStream::connect(target).map_err(|e| format!("Connection failed: {e}"))?;
         let mut session = FtpSession {
-            control: stream,
+            reader: BufReader::new(stream),
             authenticated: false,
             passive: conn.passive,
             pwd: "/".to_string(),
@@ -230,39 +236,54 @@ impl FtpSession {
 
     fn send_command(&mut self, cmd: &str) -> Result<(), String> {
         let line = format!("{}\r\n", cmd);
-        self.control
+        self.reader
+            .get_mut()
             .write_all(line.as_bytes())
             .map_err(|e| format!("Send failed: {e}"))
     }
 
+    /// Read one response. FTP responses may be multi-line: a line whose fourth
+    /// byte is `-` (`NNN-…`) is followed by continuation lines until one
+    /// repeats the code with a space (`NNN …`). Reads use the session's single
+    /// buffered reader, so nothing read ahead is discarded.
     fn read_response(&mut self) -> Result<String, String> {
-        let mut reader = BufReader::new(&self.control);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
+        let mut text = String::new();
+        self.read_line(&mut text)?;
+        if text.len() >= 4 && text.as_bytes()[3] == b'-' {
+            let code = text[..3].to_string();
+            loop {
+                let mut cont = String::new();
+                self.read_line(&mut cont)?;
+                text.push('\n');
+                text.push_str(&cont);
+                if cont.starts_with(&code) && cont.as_bytes().get(3) == Some(&b' ') {
+                    break;
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    /// Read one line (without its CRLF/LF) into `out`. Errors on EOF.
+    fn read_line(&mut self, out: &mut String) -> Result<(), String> {
+        out.clear();
+        let n = self
+            .reader
+            .read_line(out)
             .map_err(|e| format!("Read failed: {e}"))?;
-        Ok(line.trim().to_string())
+        if n == 0 {
+            return Err("Connection closed by server".to_string());
+        }
+        let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
+        *out = trimmed;
+        Ok(())
     }
 
     fn get_data_address(&mut self) -> Result<String, String> {
         if self.passive {
             self.send_command("PASV")?;
             let resp = self.read_response()?;
-            // PASV response: 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).
-            let pasv_addr = resp.find('(').and_then(|paren| {
-                resp.find(')').and_then(|close| {
-                    let nums: Vec<&str> = resp[paren + 1..close].split(',').collect();
-                    if nums.len() == 6 {
-                        let host = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
-                        let port = nums[4].parse::<u16>().unwrap_or(0) * 256
-                            + nums[5].parse::<u16>().unwrap_or(0);
-                        Some(format!("{}:{}", host, port))
-                    } else {
-                        None
-                    }
-                })
-            });
-            if let Some(addr) = pasv_addr {
+            if let Some(addr) = parse_pasv_response(&resp) {
                 return Ok(addr);
             }
             Err(format!("PASV parse failed: {resp}"))
@@ -271,6 +292,28 @@ impl FtpSession {
             Err("Active mode not supported".to_string())
         }
     }
+}
+
+/// Parse a PASV reply (`227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).`) into
+/// `host:port`. The `)` is looked up after the `(` so a stray `)` earlier in
+/// the line cannot invert the slice, and the port halves are range-checked
+/// before the `p1 * 256 + p2` arithmetic.
+fn parse_pasv_response(resp: &str) -> Option<String> {
+    let paren = resp.find('(')?;
+    let rest = &resp[paren + 1..];
+    let rel = rest.find(')')?;
+    let close = paren + 1 + rel;
+    let nums: Vec<&str> = resp[paren + 1..close].split(',').collect();
+    if nums.len() != 6 {
+        return None;
+    }
+    let p1 = nums[4].trim().parse::<u32>().ok()?;
+    let p2 = nums[5].trim().parse::<u32>().ok()?;
+    if p1 > 255 || p2 > 255 {
+        return None;
+    }
+    let host = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
+    Some(format!("{}:{}", host, p1 * 256 + p2))
 }
 
 /// Parse a Unix-style `ls -l` listing into structured entries.
@@ -325,6 +368,73 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_a_normal_pasv_reply() {
+        assert_eq!(
+            parse_pasv_response("227 Entering Passive Mode (192,168,0,1,10,20).").as_deref(),
+            Some("192.168.0.1:2580")
+        );
+    }
+
+    #[test]
+    fn pasv_reply_with_a_stray_close_paren_before_open_does_not_panic() {
+        // `resp.find(')')` used to find this early `)`, making the slice start
+        // after its end.
+        assert_eq!(
+            parse_pasv_response("227 )bad(1,2,3,4,5,6)").as_deref(),
+            Some("1.2.3.4:1286")
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_or_malformed_pasv_replies() {
+        // p1 > 255 must not overflow the port arithmetic.
+        assert_eq!(parse_pasv_response("227 (1,2,3,4,300,1)"), None);
+        assert_eq!(parse_pasv_response("227 (1,2,3)"), None);
+        assert_eq!(parse_pasv_response("227 no parentheses"), None);
+        assert_eq!(parse_pasv_response("227 (1,2,3,4,x,6)"), None);
+    }
+
+    /// A session connected to a local server that sends `payload` once, then
+    /// closes. Returns the session and the server thread handle.
+    fn session_with(payload: &'static [u8]) -> (FtpSession, std::thread::JoinHandle<()>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.write_all(payload);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        // Guard against a regression hanging the suite.
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let session = FtpSession {
+            reader: BufReader::new(stream),
+            authenticated: false,
+            passive: true,
+            pwd: "/".to_string(),
+        };
+        (session, handle)
+    }
+
+    #[test]
+    fn reads_a_multiline_response() {
+        let (mut session, handle) = session_with(b"220-Welcome\r\n220 Ready\r\n");
+        assert_eq!(session.read_response().unwrap(), "220-Welcome\n220 Ready");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn consecutive_responses_are_not_lost() {
+        // Both lines arrive in one write; the second must still be readable.
+        let (mut session, handle) = session_with(b"220 first\r\n331 second\r\n");
+        assert_eq!(session.read_response().unwrap(), "220 first");
+        assert_eq!(session.read_response().unwrap(), "331 second");
+        handle.join().unwrap();
+    }
 
     #[test]
     fn parse_unix_list_output() {

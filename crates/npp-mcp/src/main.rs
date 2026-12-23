@@ -566,6 +566,9 @@ fn call_search(id: u64, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
+    if query.is_empty() {
+        return tool_error(id, "query must not be empty");
+    }
     let use_regex = arg_bool(args, "regex");
     let content = match read_text(&path) {
         Ok(t) => t,
