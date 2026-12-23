@@ -1,6 +1,7 @@
 //! GPUI user interface for the Notepad++ Rust port.
 
 pub mod app;
+pub mod components;
 pub mod editor_view;
 pub mod fonts;
 pub mod macros;

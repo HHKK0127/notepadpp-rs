@@ -412,6 +412,8 @@ pub struct NotepadApp {
     fif_dir_input: gpui::Entity<TextInput>,
     fif_results: Vec<npp_core::FileMatch>,
     fif_status: String,
+    /// Whether a Find in Files search is running in the background.
+    fif_running: bool,
     /// Search match count from the last Count action.
     match_count: Option<usize>,
     // ---- folder tree -----------------------------------------------------
@@ -534,6 +536,7 @@ impl NotepadApp {
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
+            fif_running: false,
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
@@ -6156,7 +6159,8 @@ impl NotepadApp {
         cx.notify();
     }
 
-    /// Run Find in Files over the entered folder.
+    /// Run Find in Files over the entered folder, in the background so the UI
+    /// stays responsive (a spinner is shown while it runs).
     fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
         let pattern = self.fif_pattern_input.read(cx).value().trim().to_string();
         let dir = self.fif_dir_input.read(cx).value().trim().to_string();
@@ -6165,14 +6169,29 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let opts = self.current_options(Direction::Forward);
-        let matches =
-            npp_core::find_in_files(std::path::Path::new(&dir), &pattern, &opts, 2000, 500);
-        self.fif_status = format!("{} match(es)", matches.len());
-        self.fif_results = matches;
         self.config.push_find_history(&pattern);
         let _ = self.config.save();
+        let opts = self.current_options(Direction::Forward);
+        self.fif_running = true;
+        self.fif_status = "Searching…".to_string();
+        self.fif_results.clear();
         cx.notify();
+        cx.spawn(async move |this, cx| {
+            let matches = cx
+                .background_executor()
+                .spawn(async move {
+                    npp_core::find_in_files(std::path::Path::new(&dir), &pattern, &opts, 2000, 500)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.fif_status = format!("{} match(es)", matches.len());
+                this.fif_results = matches;
+                this.fif_running = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Append the rows of `dir` to `out` (recursive, depth-limited).
@@ -6380,7 +6399,17 @@ impl NotepadApp {
                     ))
                     .into_any_element(),
             ))
-            .child(div().text_color(rgb(theme::text_muted())).child(status))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(rgb(theme::text_muted()))
+                    .when(self.fif_running, |el| {
+                        el.child(crate::components::Spinner::new(px(12.0)))
+                    })
+                    .child(status),
+            )
             .child(
                 div()
                     .id("fif-results")
@@ -6455,13 +6484,11 @@ impl NotepadApp {
             .child(
                 div()
                     .min_w(px(48.0))
-                    .text_xs()
-                    .text_color(rgb(theme::text_muted()))
-                    .child(
-                        self.match_count
-                            .map(|n| format!("{}", n))
-                            .unwrap_or_default(),
-                    ),
+                    .flex()
+                    .items_center()
+                    .when_some(self.match_count, |el, n| {
+                        el.child(crate::components::CountBadge::new(n))
+                    }),
             )
             .child(panel_button(
                 self.loc.get("find.mark_all").to_string(),
