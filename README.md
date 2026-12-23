@@ -158,6 +158,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - コンテキストメニュー: エディタ上で右クリック（Undo/Redo/Cut/Copy/Paste/Select All/行複製・削除・上下移動/ブックマーク切替。左クリックまたは Esc で閉じる）
   - スマートハイライト: 単語を選択するとその語の出現を強調（`version` と語でキャッシュ、2MB 超は無効）
   - 変更履歴マーク: 未保存の変更行をガター右端にオレンジのバーで表示（保存でクリア）
+  - 外部変更の検知: 開いているファイルが別プログラムから変更されると、タブバー下に警告の Callout（「File changed externally」・パス・Dismiss）を表示（保存すると自動で消える）
   - スクロールバーのドラッグ: 縦スクロールバーのつまみをドラッグ、トラックのクリックでその位置へジャンプ
   - 全画面（F11 / View メニュー）と集中モード（メニュー・ツールバー・タブ・ステータス・パネルを隠す）
   - ウィンドウ操作: タイトルバー右の最小化（—）/ 最大化・復元（▢ / ▣）/ 閉じる（✕）ボタン、および Window メニューの最小化・最大化・閉じる
@@ -387,7 +388,7 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
   `crates/npp-plugin/src/lib.rs` の自然順ソート比較子は
   [zed](https://github.com/zed-industries/zed)（Apache-2.0 License,
   Copyright 2022-2025 Zed Industries, Inc.）から移植しました。
-- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator`）は
+- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator` / `Callout`）は
   [zed](https://github.com/zed-industries/zed) の `ui` クレート
   （GPL-3.0-or-later License, Copyright 2022-2025 Zed Industries, Inc.）から、
   gpui 0.3.0 と当プロジェクトのテーマ向けに移植しました。
