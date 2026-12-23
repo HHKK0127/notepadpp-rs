@@ -14,6 +14,7 @@
 //! * [`Banner`] / [`Severity`] — `crates/ui/src/components/banner.rs`
 //! * [`Indicator`] — `crates/ui/src/components/indicator.rs`
 //! * [`Callout`] — `crates/ui/src/components/callout.rs`
+//! * [`Chip`] — `crates/ui/src/components/chip.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -731,6 +732,144 @@ impl RenderOnce for Banner {
     }
 }
 
+/// Shared boxed tooltip builder type for [`Chip`].
+type ChipTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+
+/// Shared boxed click handler type for [`Chip`].
+type ChipClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A compact bordered label container for tags, statuses and toggles.
+///
+/// Ported from zed's `Chip` (without `Icon`); this version also accepts a
+/// click handler so the project's toggles and status chips share one widget.
+#[derive(gpui::IntoElement)]
+pub struct Chip {
+    id: ElementId,
+    label: SharedString,
+    label_color: Option<u32>,
+    bg_color: Option<u32>,
+    border_color: Option<u32>,
+    height: Option<Pixels>,
+    truncate: bool,
+    tooltip: Option<ChipTooltip>,
+    on_click: Option<ChipClickHandler>,
+}
+
+impl Chip {
+    /// Create a chip. `label` is used as the element id unless [`Chip::id`]
+    /// overrides it (needed when two chips share the same text).
+    pub fn new(label: impl Into<SharedString>) -> Self {
+        let label = label.into();
+        Self {
+            id: ElementId::from(label.clone()),
+            label,
+            label_color: None,
+            bg_color: None,
+            border_color: None,
+            height: None,
+            truncate: false,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
+    /// Override the element id.
+    pub fn id(mut self, id: impl Into<ElementId>) -> Self {
+        self.id = id.into();
+        self
+    }
+
+    /// Set the text colour (`0xRRGGBB`).
+    pub fn label_color(mut self, rgb: u32) -> Self {
+        self.label_color = Some(rgb);
+        self
+    }
+
+    /// Set the background colour (`0xRRGGBB`); defaults to `surface_alt`.
+    pub fn bg_color(mut self, rgb: u32) -> Self {
+        self.bg_color = Some(rgb);
+        self
+    }
+
+    /// Set the border colour (`0xRRGGBB`); defaults to `chrome_border`.
+    pub fn border_color(mut self, rgb: u32) -> Self {
+        self.border_color = Some(rgb);
+        self
+    }
+
+    /// Set a custom height.
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    /// Allow the chip to shrink and truncate when space is limited.
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+
+    /// Attach a tooltip builder (for example [`Tooltip::text`]).
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    /// Make the chip interactive with a click handler and hover highlight.
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Chip {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let bg = self.bg_color.unwrap_or_else(theme::surface_alt);
+        let border = self.border_color.unwrap_or_else(theme::chrome_border);
+        let fg = self.label_color.unwrap_or_else(theme::text);
+        let mut el = div()
+            .id(self.id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.0))
+            .px(px(8.0))
+            .py(px(2.0))
+            .border_1()
+            .rounded_sm()
+            .border_color(color(border))
+            .bg(color(bg))
+            .text_color(color(fg))
+            .overflow_hidden();
+        if let Some(height) = self.height {
+            el = el.h(height);
+        }
+        if self.truncate {
+            el = el.min_w_0();
+        }
+        if self.on_click.is_some() {
+            el = el
+                .cursor_pointer()
+                .hover(|style| style.bg(color(theme::hover_bg())));
+        }
+        if let Some(on_click) = self.on_click {
+            el = el.on_click(on_click);
+        }
+        if let Some(tooltip) = self.tooltip {
+            el = el.tooltip(tooltip);
+        }
+        let label = if self.truncate {
+            div().min_w_0().truncate().child(self.label)
+        } else {
+            div().child(self.label)
+        };
+        el.child(label)
+    }
+}
+
 /// Where the border of a [`Callout`] is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum CalloutBorderPosition {
@@ -917,6 +1056,24 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn chip_builders_override_defaults() {
+        let chip = Chip::new("Active")
+            .id("chip-1")
+            .label_color(0x111111)
+            .bg_color(0x222222)
+            .border_color(0x333333)
+            .height(px(20.0))
+            .truncate();
+        assert_eq!(chip.label.as_ref(), "Active");
+        assert_eq!(chip.label_color, Some(0x111111));
+        assert_eq!(chip.bg_color, Some(0x222222));
+        assert_eq!(chip.border_color, Some(0x333333));
+        assert_eq!(chip.height, Some(px(20.0)));
+        assert!(chip.truncate);
+        assert!(Chip::new("x").label_color.is_none());
     }
 
     #[test]

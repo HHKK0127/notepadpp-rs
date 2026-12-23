@@ -7948,35 +7948,17 @@ fn toggle_chip(
     active: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label = label.into();
-    let border = if active {
-        rgb(theme::accent())
+    let (fg, bg, border) = if active {
+        (theme::accent(), theme::chip_active_bg(), theme::accent())
     } else {
-        rgb(theme::chrome_border())
+        (theme::text(), theme::surface(), theme::chrome_border())
     };
-    let bg = if active {
-        rgb(theme::chip_active_bg())
-    } else {
-        rgb(theme::surface())
-    };
-    let fg = if active {
-        rgb(theme::accent())
-    } else {
-        rgb(theme::text())
-    };
-    div()
+    crate::components::Chip::new(label)
         .id(id)
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_md()
-        .border_1()
+        .label_color(fg)
+        .bg_color(bg)
         .border_color(border)
-        .bg(bg)
-        .text_color(fg)
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
         .on_click(on_click)
-        .child(label)
 }
 
 fn status_chip(
@@ -7987,23 +7969,21 @@ fn status_chip(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
-        rgb(theme::chip_active_bg())
+        theme::chip_active_bg()
     } else {
-        rgb(theme::status_bg())
+        theme::status_bg()
     };
-    div()
+    crate::components::Chip::new(label)
         .id(id)
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(bg)
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+        .label_color(if active {
+            theme::accent()
+        } else {
+            theme::text()
+        })
+        .bg_color(bg)
+        .border_color(theme::chrome_border())
         .tooltip(crate::components::Tooltip::text(tooltip))
         .on_click(on_click)
-        .child(label)
 }
 
 fn menu_item(

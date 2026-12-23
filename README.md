@@ -388,7 +388,7 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
   `crates/npp-plugin/src/lib.rs` の自然順ソート比較子は
   [zed](https://github.com/zed-industries/zed)（Apache-2.0 License,
   Copyright 2022-2025 Zed Industries, Inc.）から移植しました。
-- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator` / `Callout`）は
+- `crates/npp-ui/src/components.rs`（`CountBadge` / `ProgressBar` / `Spinner` / `Tooltip` / `Disclosure` / `Divider` / `Banner` / `Indicator` / `Callout` / `Chip`）は
   [zed](https://github.com/zed-industries/zed) の `ui` クレート
   （GPL-3.0-or-later License, Copyright 2022-2025 Zed Industries, Inc.）から、
   gpui 0.3.0 と当プロジェクトのテーマ向けに移植しました。
