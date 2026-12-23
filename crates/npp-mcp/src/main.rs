@@ -1,13 +1,17 @@
 //! MCP-over-stdio server for notepadpp-rs.
 //!
-//! Implements the Model Context Protocol (MCP) over stdin/stdout.
-//! Tools expose editor file operations to AI agents.
+//! Implements the Model Context Protocol (MCP) over stdin/stdout. Unlike a
+//! shell + Python string-replacement workflow, arguments travel as JSON, so
+//! backticks, quotes and backslashes need no escaping. Tools operate directly
+//! on files, so they work with or without the GUI running.
 //!
 //! # Protocol
-//! Each line on stdin is a JSON-RPC request. The server responds on stdout
-//! with a JSON-RPC response.
+//! Each line on stdin is a JSON-RPC request; the response is one JSON line.
+//! Supported methods: `initialize`, `tools/list`, `tools/call`.
 
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -41,9 +45,6 @@ fn main() {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
 
-    // Announce server capabilities via initialize result.
-    // (Simplified — real MCP uses a multi-step handshake.)
-
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
@@ -76,6 +77,28 @@ fn main() {
     }
 }
 
+/// A successful MCP `tools/call` result carrying one text block.
+fn tool_text(id: u64, text: impl Into<String>) -> Response {
+    ok(
+        id,
+        serde_json::json!({
+            "content": [{ "type": "text", "text": text.into() }],
+            "isError": false,
+        }),
+    )
+}
+
+/// A failed MCP `tools/call` result (reported in-band, not as a JSON-RPC error).
+fn tool_error(id: u64, message: impl Into<String>) -> Response {
+    ok(
+        id,
+        serde_json::json!({
+            "content": [{ "type": "text", "text": message.into() }],
+            "isError": true,
+        }),
+    )
+}
+
 fn handle_request(req: &Request) -> Response {
     match req.method.as_str() {
         "initialize" => Response {
@@ -87,117 +110,528 @@ fn handle_request(req: &Request) -> Response {
                     "version": env!("CARGO_PKG_VERSION"),
                 },
                 "capabilities": {
-                    "tools": {
-                        "listChanged": false,
-                    },
-                    "resources": {},
+                    "tools": { "listChanged": false },
                 },
             })),
             error: None,
         },
+        "notifications/initialized" => Response {
+            id: req.id,
+            result: Some(serde_json::json!({})),
+            error: None,
+        },
         "tools/list" => Response {
             id: req.id,
-            result: Some(serde_json::json!({
-                "tools": [
-                    {
-                        "name": "open_file",
-                        "description": "Open a file in the editor",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "path": {
-                                    "type": "string",
-                                    "description": "Absolute path to the file"
-                                }
-                            },
-                            "required": ["path"]
-                        }
-                    },
-                    {
-                        "name": "get_text",
-                        "description": "Get the full text of the active document",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "get_cursor",
-                        "description": "Get the current cursor position (line, column)",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {}
-                        }
-                    },
-                    {
-                        "name": "search",
-                        "description": "Search for text in the active document",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "query": {
-                                    "type": "string",
-                                    "description": "Text to search for"
-                                }
-                            },
-                            "required": ["query"]
-                        }
-                    },
-                    {
-                        "name": "replace",
-                        "description": "Replace text in the active document",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "start": { "type": "integer" },
-                                "end": { "type": "integer" },
-                                "text": { "type": "string" }
-                            },
-                            "required": ["start", "end", "text"]
-                        }
-                    }
-                ]
-            })),
+            result: Some(serde_json::json!({ "tools": tool_definitions() })),
             error: None,
         },
         "tools/call" => {
-            let tool_name = req
+            let name = req
                 .params
                 .as_ref()
                 .and_then(|p| p.get("name"))
                 .and_then(|n| n.as_str())
                 .unwrap_or("");
-            let _arguments = req.params.as_ref().and_then(|p| p.get("arguments"));
-
-            match tool_name {
-                "open_file" => {
-                    let path = _arguments
-                        .and_then(|a| a.get("path"))
-                        .and_then(|p| p.as_str())
-                        .unwrap_or("");
-                    // Open the file via IPC to the running instance.
-                    let config_dir = npp_core::Config::config_dir();
-                    let sent = npp_core::ipc::try_send_files(
-                        &config_dir,
-                        &[std::path::PathBuf::from(path)],
-                    );
-                    if sent {
-                        ok(req.id, serde_json::json!({ "status": "opened" }))
-                    } else {
-                        err(req.id, -1, "No running editor instance found")
-                    }
-                }
-                _ => err(req.id, -32601, format!("Unknown tool: {tool_name}")),
+            let args = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            match name {
+                "read_file" => call_read_file(req.id, &args),
+                "write_file" => call_write_file(req.id, &args),
+                "replace_string" => call_replace_string(req.id, &args),
+                "replace_lines" => call_replace_lines(req.id, &args),
+                "replace_range" => call_replace_range(req.id, &args),
+                "insert_at" => call_insert_at(req.id, &args),
+                "search" => call_search(req.id, &args),
+                "list_dir" => call_list_dir(req.id, &args),
+                "open_file" => call_open_file(req.id, &args),
+                other => tool_error(req.id, format!("Unknown tool: {other}")),
             }
         }
-        _ => Response {
+        other => Response {
             id: req.id,
             result: None,
             error: Some(RpcError {
                 code: -32601,
-                message: format!("Unknown method: {}", req.method),
+                message: format!("Unknown method: {other}"),
             }),
         },
+    }
+}
+
+/// The tool catalog advertised to clients.
+fn tool_definitions() -> Value {
+    serde_json::json!([
+        {
+            "name": "read_file",
+            "description": "Read a file as UTF-8 text. Set line_numbers=true to prefix each line with its 1-based number.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line_numbers": { "type": "boolean" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "write_file",
+            "description": "Overwrite a file with the given text (UTF-8).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "text": { "type": "string" }
+                },
+                "required": ["path", "text"]
+            }
+        },
+        {
+            "name": "replace_string",
+            "description": "Replace every exact occurrence of `old` with `new`. No regex, no escaping. Returns the number of replacements.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old": { "type": "string" },
+                    "new": { "type": "string" },
+                    "count": { "type": "integer", "description": "Max replacements (default: all)" }
+                },
+                "required": ["path", "old", "new"]
+            }
+        },
+        {
+            "name": "replace_lines",
+            "description": "Replace lines start_line..=end_line (1-based, inclusive) with `text`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start_line": { "type": "integer" },
+                    "end_line": { "type": "integer" },
+                    "text": { "type": "string" }
+                },
+                "required": ["path", "start_line", "end_line", "text"]
+            }
+        },
+        {
+            "name": "replace_range",
+            "description": "Replace the character range [start, end) (0-based character offsets) with `text`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start": { "type": "integer" },
+                    "end": { "type": "integer" },
+                    "text": { "type": "string" }
+                },
+                "required": ["path", "start", "end", "text"]
+            }
+        },
+        {
+            "name": "insert_at",
+            "description": "Insert `text` at line/column (line is 1-based, column is 0-based).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "line": { "type": "integer" },
+                    "column": { "type": "integer" },
+                    "text": { "type": "string" }
+                },
+                "required": ["path", "line", "column", "text"]
+            }
+        },
+        {
+            "name": "search",
+            "description": "Find `query` in a file. regex=true treats it as a regex. Returns matches as line:column: text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "query": { "type": "string" },
+                    "regex": { "type": "boolean" }
+                },
+                "required": ["path", "query"]
+            }
+        },
+        {
+            "name": "list_dir",
+            "description": "List directory entries (name, is_dir, size).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "open_file",
+            "description": "Open a file in the running GUI editor via IPC.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    ])
+}
+
+// ---- argument helpers ----
+
+fn arg_str(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing string argument '{key}'"))
+}
+
+fn arg_usize(args: &Value, key: &str) -> Result<usize, String> {
+    args.get(key)
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .ok_or_else(|| format!("missing integer argument '{key}'"))
+}
+
+fn arg_bool(args: &Value, key: &str) -> bool {
+    args.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn read_text(path: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("read {path} failed: {e}"))
+}
+
+/// Convert a 0-based character offset to a `(line, column)` pair (both 0-based).
+#[cfg(test)]
+fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col = 0usize;
+    for (i, c) in text.chars().enumerate() {
+        if i == offset {
+            return (line, col);
+        }
+        if c == '\n' {
+            line += 1;
+            col = 0;
+        } else {
+            col += 1;
+        }
+    }
+    (line, col)
+}
+
+// ---- tool implementations ----
+
+fn call_read_file(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let text = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    if arg_bool(args, "line_numbers") {
+        let mut out = String::new();
+        for (i, line) in text.lines().enumerate() {
+            out.push_str(&format!("{:>6}\t{}\n", i + 1, line));
+        }
+        tool_text(id, out)
+    } else {
+        tool_text(id, text)
+    }
+}
+
+fn call_write_file(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let text = match arg_str(args, "text") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    match fs::write(&path, text.as_bytes()) {
+        Ok(()) => tool_text(id, format!("Wrote {} bytes to {path}", text.len())),
+        Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_replace_string(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let old = match arg_str(args, "old") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let new = match arg_str(args, "new") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    if old.is_empty() {
+        return tool_error(id, "'old' must not be empty");
+    }
+    let text = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let limit = args
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(usize::MAX);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    let mut count = 0usize;
+    while count < limit {
+        match rest.find(&old) {
+            Some(pos) => {
+                out.push_str(&rest[..pos]);
+                out.push_str(&new);
+                rest = &rest[pos + old.len()..];
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    if count == 0 {
+        return tool_text(id, "No matches; file unchanged");
+    }
+    match fs::write(&path, out.as_bytes()) {
+        Ok(()) => tool_text(id, format!("Replaced {count} occurrence(s) in {path}")),
+        Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_replace_lines(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let start = match arg_usize(args, "start_line") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let end = match arg_usize(args, "end_line") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let text = match arg_str(args, "text") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    if start == 0 || end < start {
+        return tool_error(id, "require 1 <= start_line <= end_line");
+    }
+    let content = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    if start > lines.len() {
+        return tool_error(
+            id,
+            format!("start_line {start} beyond EOF ({} lines)", lines.len()),
+        );
+    }
+    let end = end.min(lines.len());
+    let mut out = String::new();
+    for line in &lines[..start - 1] {
+        out.push_str(line);
+    }
+    out.push_str(&text);
+    if !text.ends_with('\n') && end < lines.len() {
+        out.push('\n');
+    }
+    for line in &lines[end..] {
+        out.push_str(line);
+    }
+    match fs::write(&path, out.as_bytes()) {
+        Ok(()) => tool_text(id, format!("Replaced lines {start}..={end} in {path}")),
+        Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_replace_range(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let start = match arg_usize(args, "start") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let end = match arg_usize(args, "end") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let text = match arg_str(args, "text") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let content = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let chars: Vec<char> = content.chars().collect();
+    if end > chars.len() || start > end {
+        return tool_error(
+            id,
+            format!("invalid range {start}..{end} (len {})", chars.len()),
+        );
+    }
+    let mut out: String = chars[..start].iter().collect();
+    out.push_str(&text);
+    out.extend(chars[end..].iter());
+    match fs::write(&path, out.as_bytes()) {
+        Ok(()) => tool_text(id, format!("Replaced chars {start}..{end} in {path}")),
+        Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_insert_at(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let line = match arg_usize(args, "line") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let col = match arg_usize(args, "column") {
+        Ok(n) => n,
+        Err(e) => return tool_error(id, e),
+    };
+    let text = match arg_str(args, "text") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    if line == 0 {
+        return tool_error(id, "line is 1-based; use line >= 1");
+    }
+    let content = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let mut out = String::new();
+    for (i, raw) in content.split_inclusive('\n').enumerate() {
+        if i == line - 1 {
+            let has_nl = raw.ends_with('\n');
+            let body = raw.strip_suffix('\n').unwrap_or(raw);
+            let chars: Vec<char> = body.chars().collect();
+            let c = col.min(chars.len());
+            out.extend(chars[..c].iter());
+            out.push_str(&text);
+            out.extend(chars[c..].iter());
+            if has_nl {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(raw);
+        }
+    }
+    match fs::write(&path, out.as_bytes()) {
+        Ok(()) => tool_text(id, format!("Inserted at {line}:{col} in {path}")),
+        Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_search(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let query = match arg_str(args, "query") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let use_regex = arg_bool(args, "regex");
+    let content = match read_text(&path) {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+
+    let mut out = String::new();
+    let mut count = 0usize;
+    if use_regex {
+        let re = match regex::Regex::new(&query) {
+            Ok(r) => r,
+            Err(e) => return tool_error(id, format!("invalid regex: {e}")),
+        };
+        for (i, line) in content.lines().enumerate() {
+            for m in re.find_iter(line) {
+                count += 1;
+                out.push_str(&format!("{}:{}: {}\n", i + 1, m.start() + 1, line));
+            }
+        }
+    } else {
+        for (i, line) in content.lines().enumerate() {
+            let mut from = 0usize;
+            while let Some(pos) = line[from..].find(&query) {
+                let at = from + pos;
+                count += 1;
+                out.push_str(&format!("{}:{}: {}\n", i + 1, at + 1, line));
+                from = at + query.len().max(1);
+            }
+        }
+    }
+    if count == 0 {
+        tool_text(id, "No matches")
+    } else {
+        tool_text(id, format!("{count} match(es):\n{out}"))
+    }
+}
+
+fn call_list_dir(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let entries = match fs::read_dir(&path) {
+        Ok(e) => e,
+        Err(e) => return tool_error(id, format!("read_dir {path} failed: {e}")),
+    };
+    let mut rows: Vec<(bool, u64, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let p: PathBuf = entry.path();
+        let is_dir = p.is_dir();
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        rows.push((is_dir, size, name));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+    let mut out = String::new();
+    for (is_dir, size, name) in rows {
+        if is_dir {
+            out.push_str(&format!("[dir]  {name}\n"));
+        } else {
+            out.push_str(&format!("{size:>10}  {name}\n"));
+        }
+    }
+    tool_text(id, out)
+}
+
+fn call_open_file(id: u64, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let config_dir = npp_core::Config::config_dir();
+    if npp_core::ipc::try_send_files(&config_dir, &[Path::new(&path).to_path_buf()]) {
+        tool_text(id, format!("Opened {path} in the running editor"))
+    } else {
+        tool_error(
+            id,
+            "No running editor instance found (start notepadpp-rs first)",
+        )
     }
 }
 
@@ -209,13 +643,94 @@ fn ok(id: u64, result: Value) -> Response {
     }
 }
 
-fn err(id: u64, code: i32, message: impl Into<String>) -> Response {
-    Response {
-        id,
-        result: None,
-        error: Some(RpcError {
-            code,
-            message: message.into(),
-        }),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offset_to_line_col_basic() {
+        let text = "ab\ncde\n";
+        assert_eq!(offset_to_line_col(text, 0), (0, 0));
+        assert_eq!(offset_to_line_col(text, 2), (0, 2));
+        assert_eq!(offset_to_line_col(text, 3), (1, 0));
+        // Offset 6 is the position just before the trailing newline.
+        assert_eq!(offset_to_line_col(text, 6), (1, 3));
+        // One past the end is the start of the next (empty) line.
+        assert_eq!(offset_to_line_col(text, 7), (2, 0));
+    }
+
+    #[test]
+    fn replace_string_handles_backticks_and_quotes() {
+        // The exact characters that break shell/Python heredocs.
+        let dir = std::env::temp_dir().join(format!("npp-mcp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "let x = '`';").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "old": "'`'",
+            "new": "\"backtick\""
+        });
+        let resp = call_replace_string(1, &args);
+        assert!(resp.result.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "let x = \"backtick\";");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_lines_is_one_based_inclusive() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp2-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "a\nb\nc\nd\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "start_line": 2,
+            "end_line": 3,
+            "text": "B\nC\n"
+        });
+        let _ = call_replace_lines(1, &args);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nB\nC\nd\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_range_uses_char_offsets() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp3-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "hello world").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "start": 6,
+            "end": 11,
+            "text": "rust"
+        });
+        let _ = call_replace_range(1, &args);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "hello rust");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tools_list_has_editing_tools() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect();
+        for expected in [
+            "read_file",
+            "write_file",
+            "replace_string",
+            "replace_lines",
+            "replace_range",
+            "insert_at",
+            "search",
+            "list_dir",
+        ] {
+            assert!(names.contains(&expected), "missing {expected}");
+        }
     }
 }

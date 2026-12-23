@@ -94,12 +94,40 @@ cargo build --release
 scripts/package-tarball.sh
 ```
 
-## MCP Server (planned)
+## MCP Server (`npp-mcp`)
 
-The `npp-mcp` crate will provide an MCP-over-stdio server that exposes:
-- `open_file(path)` — Open a file in the editor
-- `get_cursor()` — Current cursor position
-- `insert_text(text, pos?)` — Insert at position
-- `replace_text(start, end, text)` — Replace range
-- `search(query)` — Find in document
-- `get_text()` — Full document text
+A JSON-RPC/stdio MCP server that edits files directly. Arguments travel as
+JSON, so backticks, quotes and backslashes need **no shell escaping** — use it
+instead of `python3 - <<'PY' ... s.replace(...)` when a string would be awkward
+to pass through a shell.
+
+Build and run:
+
+```shell
+cargo build -p npp-mcp
+./target/debug/npp-mcp        # speaks JSON-RPC on stdin/stdout, one line per request
+```
+
+Tools (all operate on files, with or without the GUI running):
+
+| Tool | Purpose |
+|------|---------|
+| `read_file` | Read UTF-8 text (`line_numbers: true` to prefix line numbers) |
+| `write_file` | Overwrite a file |
+| `replace_string` | Exact substring replace (no regex, no escaping); returns count |
+| `replace_lines` | Replace 1-based inclusive line range `start_line..=end_line` |
+| `replace_range` | Replace 0-based character range `[start, end)` |
+| `insert_at` | Insert at 1-based `line` / 0-based `column` |
+| `search` | Find text (`regex: true` for regex); returns `line:col: text` |
+| `list_dir` | List directory entries |
+| `open_file` | Open a file in the running GUI editor via IPC |
+
+Example (replacing a backtick-containing token without escaping pain):
+
+```shell
+echo '{"id":1,"method":"tools/call","params":{"name":"replace_string","arguments":{"path":"src/lib.rs","old":"'\''`'\''","new":"\"tick\""}}}' | ./target/debug/npp-mcp
+```
+
+When an `edit`-style tool fails on whitespace/unicode mismatches, use
+`read_file` with `line_numbers: true` to see the exact current content, then
+`replace_lines` / `replace_string` to make the change.
