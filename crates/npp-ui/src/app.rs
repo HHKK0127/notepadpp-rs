@@ -298,6 +298,8 @@ pub struct NotepadApp {
     subscriptions: Vec<Subscription>,
     focus_handle: FocusHandle,
     status_message: Option<String>,
+    /// File reported as modified by another program since the last save.
+    external_change: Option<PathBuf>,
     /// Tab index waiting for the "save changes?" confirmation.
     pending_close: Option<usize>,
     // ---- search / replace / go-to-line state ----------------------------
@@ -455,6 +457,7 @@ impl NotepadApp {
             subscriptions: Vec::new(),
             focus_handle: cx.focus_handle(),
             status_message: None,
+            external_change: None,
             pending_close: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
             replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
@@ -1030,6 +1033,9 @@ impl NotepadApp {
         match result {
             Ok(()) => {
                 self.status_message = Some(format!("Saved {}", target.display()));
+                if self.external_change.as_deref() == Some(target.as_path()) {
+                    self.external_change = None;
+                }
                 if let Some(tab) = self.tabs.get(index) {
                     let key = self.backup_key(tab, cx);
                     let _ = self.backups.remove(&key);
@@ -7728,6 +7734,7 @@ impl Render for NotepadApp {
             for changed in self.file_watcher.changed() {
                 self.status_message =
                     Some(format!("File changed externally: {}", changed.display()));
+                self.external_change = Some(changed);
             }
         }
         if let Some(tab) = self.tabs.get(self.active_index()) {
@@ -7783,6 +7790,23 @@ impl Render for NotepadApp {
             .print_preview_open
             .then(|| self.render_print_preview(cx));
         let about_dialog = self.about_open.then(|| self.render_about_dialog(cx));
+        let external_change_callout = self.external_change.clone().map(|path| {
+            crate::components::Callout::new()
+                .severity(crate::components::Severity::Warning)
+                .title("File changed externally")
+                .description(format!(
+                    "{} was modified by another program. Saving will overwrite those changes.",
+                    path.display()
+                ))
+                .dismiss_action(dialog_button(
+                    "Dismiss",
+                    "external-change-dismiss",
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.external_change = None;
+                        cx.notify();
+                    }),
+                ))
+        });
 
         div()
             .key_context("NotepadApp")
@@ -7831,6 +7855,7 @@ impl Render for NotepadApp {
             .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
             .children((!self.zen_mode).then(|| self.render_toolbar(cx)))
             .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
+            .children(external_change_callout)
             .child(
                 div()
                     .flex_1()

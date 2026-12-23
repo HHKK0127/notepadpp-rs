@@ -13,6 +13,7 @@
 //! * [`Divider`] — `crates/ui/src/components/divider.rs`
 //! * [`Banner`] / [`Severity`] — `crates/ui/src/components/banner.rs`
 //! * [`Indicator`] — `crates/ui/src/components/indicator.rs`
+//! * [`Callout`] — `crates/ui/src/components/callout.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -730,6 +731,178 @@ impl RenderOnce for Banner {
     }
 }
 
+/// Where the border of a [`Callout`] is drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CalloutBorderPosition {
+    #[default]
+    Top,
+    Bottom,
+}
+
+/// A prominent, severity-aware information panel with optional title,
+/// description and action slots.
+///
+/// Ported from zed's `Callout`. The leading icon is the same severity glyph
+/// as [`Banner`], so no icon asset set is required.
+#[derive(gpui::IntoElement)]
+pub struct Callout {
+    severity: Severity,
+    title: Option<SharedString>,
+    description: Option<SharedString>,
+    description_slot: Option<AnyElement>,
+    actions_slot: Option<AnyElement>,
+    dismiss_action: Option<AnyElement>,
+    border_position: CalloutBorderPosition,
+    scrollable_description: bool,
+}
+
+impl Default for Callout {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Callout {
+    pub fn new() -> Self {
+        Self {
+            severity: Severity::Info,
+            title: None,
+            description: None,
+            description_slot: None,
+            actions_slot: None,
+            dismiss_action: None,
+            border_position: CalloutBorderPosition::Top,
+            scrollable_description: true,
+        }
+    }
+
+    pub fn severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    pub fn title(mut self, title: impl Into<SharedString>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Richer description content; wins over [`Callout::description`].
+    pub fn description_slot(mut self, description: impl IntoElement) -> Self {
+        self.description_slot = Some(description.into_any_element());
+        self
+    }
+
+    pub fn actions_slot(mut self, action: impl IntoElement) -> Self {
+        self.actions_slot = Some(action.into_any_element());
+        self
+    }
+
+    /// A trailing control rendered to the far right of the actions slot.
+    pub fn dismiss_action(mut self, action: impl IntoElement) -> Self {
+        self.dismiss_action = Some(action.into_any_element());
+        self
+    }
+
+    pub fn border_position(mut self, border_position: CalloutBorderPosition) -> Self {
+        self.border_position = border_position;
+        self
+    }
+
+    pub fn scrollable_description(mut self, scrollable: bool) -> Self {
+        self.scrollable_description = scrollable;
+        self
+    }
+}
+
+impl RenderOnce for Callout {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let accent = color(self.severity.accent_rgb());
+        let bg = accent.opacity(match self.severity {
+            Severity::Info => 0.10,
+            Severity::Success => 0.10,
+            Severity::Warning => 0.16,
+            Severity::Error => 0.08,
+        });
+        let has_actions = self.actions_slot.is_some() || self.dismiss_action.is_some();
+
+        let base = div()
+            .flex()
+            .min_w_0()
+            .w_full()
+            .p(px(8.0))
+            .gap(px(8.0))
+            .items_start()
+            .border_color(color(theme::chrome_border()))
+            .bg(bg)
+            .overflow_x_hidden();
+        let base = match self.border_position {
+            CalloutBorderPosition::Top => base.border_t_1(),
+            CalloutBorderPosition::Bottom => base.border_b_1(),
+        };
+
+        let mut title_row = div()
+            .flex()
+            .items_center()
+            .min_h(px(20.0))
+            .w_full()
+            .gap(px(4.0))
+            .justify_between()
+            .flex_wrap();
+        if let Some(title) = self.title {
+            title_row = title_row.child(div().min_w_0().flex_1().child(title));
+        }
+        if has_actions {
+            title_row = title_row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(self.actions_slot)
+                    .children(self.dismiss_action),
+            );
+        }
+
+        let desc_container = div()
+            .id("callout-description-slot")
+            .w_full()
+            .when(self.scrollable_description, |this| {
+                this.max_h(px(128.0)).flex_1().overflow_y_scroll()
+            });
+        let content = if let Some(slot) = self.description_slot {
+            desc_container.child(slot)
+        } else if let Some(description) = self.description {
+            desc_container
+                .text_color(color(theme::text_muted()))
+                .child(description)
+        } else {
+            desc_container
+        };
+
+        base.child(
+            div()
+                .flex_shrink_0()
+                .text_color(accent)
+                .child(self.severity.glyph()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .min_h_0()
+                .w_full()
+                .gap(px(2.0))
+                .child(title_row)
+                .child(content),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,6 +917,25 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn callout_builders_set_fields() {
+        let c = Callout::new()
+            .severity(Severity::Error)
+            .title("Title")
+            .description("Details")
+            .border_position(CalloutBorderPosition::Bottom)
+            .scrollable_description(false);
+        assert_eq!(c.severity, Severity::Error);
+        assert_eq!(c.title.as_deref(), Some("Title"));
+        assert_eq!(c.description.as_deref(), Some("Details"));
+        assert_eq!(c.border_position, CalloutBorderPosition::Bottom);
+        assert!(!c.scrollable_description);
+        assert_eq!(
+            Callout::default().border_position,
+            CalloutBorderPosition::Top
+        );
     }
 
     #[test]
