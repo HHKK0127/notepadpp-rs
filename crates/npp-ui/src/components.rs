@@ -23,6 +23,7 @@
 //! * [`ListItem`] — `crates/ui/src/components/list/list_item.rs`
 //! * [`GradientFade`] — `crates/ui/src/components/gradient_fade.rs`
 //! * [`Popover`] — `crates/ui/src/components/popover.rs`
+//! * [`DiffStat`] — `crates/ui/src/components/diff_stat.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -2214,9 +2215,87 @@ impl RenderOnce for Popover {
     }
 }
 
+/// Format a non-negative integer with comma separators (e.g. `1234` → `"1,234"`).
+fn format_number_with_commas(n: u128) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A compact diff summary showing added (+) and removed (−) counts.
+///
+/// Ported from zed's `DiffStat`.
+#[derive(gpui::IntoElement)]
+pub struct DiffStat {
+    id: ElementId,
+    added: usize,
+    removed: usize,
+    tooltip: Option<SharedString>,
+}
+
+impl DiffStat {
+    pub fn new(id: impl Into<ElementId>, added: usize, removed: usize) -> Self {
+        Self {
+            id: id.into(),
+            added,
+            removed,
+            tooltip: None,
+        }
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+}
+
+impl RenderOnce for DiffStat {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let added = format_number_with_commas(self.added as u128);
+        let removed = format_number_with_commas(self.removed as u128);
+        let mut row = div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .text_color(color(0x2EA043)) // diff inserted (GitHub green)
+                    .child(format!("+\u{2009}{added}")),
+            )
+            .child(
+                div()
+                    .text_color(color(0xF85149)) // diff deleted (GitHub red)
+                    .child(format!("\u{2012}\u{2009}{removed}")),
+            );
+        if let Some(tooltip) = self.tooltip {
+            row = row.tooltip(Tooltip::text(tooltip));
+        }
+        row
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_stat_builders_set_fields() {
+        let ds = DiffStat::new("diff", 1234, 5678).tooltip("+1,234 / −5,678");
+        assert_eq!(ds.added, 1234);
+        assert_eq!(ds.removed, 5678);
+        assert_eq!(ds.tooltip.as_deref(), Some("+1,234 / −5,678"));
+        assert_eq!(format_number_with_commas(0), "0");
+        assert_eq!(format_number_with_commas(999), "999");
+        assert_eq!(format_number_with_commas(1000), "1,000");
+        assert_eq!(format_number_with_commas(123456789), "123,456,789");
+    }
 
     #[test]
     fn popover_default_is_empty() {
