@@ -15,6 +15,7 @@
 //! * [`Indicator`] — `crates/ui/src/components/indicator.rs`
 //! * [`Callout`] — `crates/ui/src/components/callout.rs`
 //! * [`Chip`] — `crates/ui/src/components/chip.rs`
+//! * [`Button`] — `crates/ui/src/components/button/button.rs` and `button_like.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1042,6 +1043,215 @@ impl RenderOnce for Callout {
     }
 }
 
+/// Semantic tint for [`ButtonStyle::Tinted`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TintColor {
+    #[default]
+    Accent,
+    Error,
+    Warning,
+    Success,
+}
+
+impl TintColor {
+    fn rgb(self) -> u32 {
+        match self {
+            TintColor::Accent => theme::accent(),
+            TintColor::Error => theme::spell_error(),
+            TintColor::Warning => theme::change_mark(),
+            TintColor::Success => 0x2FA84F,
+        }
+    }
+}
+
+/// Visual emphasis of a [`Button`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonStyle {
+    Filled,
+    Tinted(TintColor),
+    Outlined,
+    OutlinedGhost,
+    #[default]
+    Subtle,
+    Transparent,
+}
+
+/// Size preset of a [`Button`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ButtonSize {
+    Large,
+    Medium,
+    #[default]
+    Default,
+    Compact,
+    None,
+}
+
+impl ButtonSize {
+    fn height(self) -> Pixels {
+        match self {
+            ButtonSize::Large => px(32.0),
+            ButtonSize::Medium => px(28.0),
+            ButtonSize::Default => px(22.0),
+            ButtonSize::Compact => px(18.0),
+            ButtonSize::None => px(16.0),
+        }
+    }
+
+    fn padding_x(self) -> Pixels {
+        match self {
+            ButtonSize::Large | ButtonSize::Medium => px(16.0),
+            ButtonSize::Default | ButtonSize::Compact => px(8.0),
+            ButtonSize::None => px(0.0),
+        }
+    }
+}
+
+type ButtonTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A clickable button with an optional toggle state.
+///
+/// Ported from zed's `Button` / `ButtonLike`; icons and keybinding hints are
+/// omitted because this project uses text labels only.
+#[derive(gpui::IntoElement)]
+pub struct Button {
+    id: ElementId,
+    label: SharedString,
+    style: ButtonStyle,
+    size: ButtonSize,
+    disabled: bool,
+    selected: bool,
+    selected_style: Option<ButtonStyle>,
+    tooltip: Option<ButtonTooltip>,
+    on_click: Option<ButtonClickHandler>,
+    full_width: bool,
+}
+
+impl Button {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            style: ButtonStyle::default(),
+            size: ButtonSize::default(),
+            disabled: false,
+            selected: false,
+            selected_style: None,
+            tooltip: None,
+            on_click: None,
+            full_width: false,
+        }
+    }
+
+    pub fn style(mut self, style: ButtonStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Mark the button as a toggle in the given state.
+    pub fn toggle_state(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    /// Style to use while the toggle is selected.
+    pub fn selected_style(mut self, style: ButtonStyle) -> Self {
+        self.selected_style = Some(style);
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    pub fn full_width(mut self, full: bool) -> Self {
+        self.full_width = full;
+        self
+    }
+}
+
+impl RenderOnce for Button {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let style = if self.selected {
+            self.selected_style.unwrap_or(self.style)
+        } else {
+            self.style
+        };
+        let (bg, border, fg): (Hsla, Option<Hsla>, Hsla) = match style {
+            ButtonStyle::Filled => (color(theme::surface_alt()), None, color(theme::text())),
+            ButtonStyle::Tinted(tint) => {
+                let c = color(tint.rgb());
+                (c.opacity(0.15), Some(c), c)
+            }
+            ButtonStyle::Outlined => (
+                color(theme::surface()),
+                Some(color(theme::chrome_border())),
+                color(theme::text()),
+            ),
+            ButtonStyle::OutlinedGhost => (
+                gpui::transparent_black(),
+                Some(color(theme::chrome_border())),
+                color(theme::text()),
+            ),
+            ButtonStyle::Subtle => (color(theme::surface()), None, color(theme::text())),
+            ButtonStyle::Transparent => (gpui::transparent_black(), None, color(theme::text())),
+        };
+        let mut el = div()
+            .id(self.id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .h(self.size.height())
+            .px(self.size.padding_x())
+            .rounded(px(4.0))
+            .bg(bg)
+            .text_color(fg);
+        if self.full_width {
+            el = el.w_full();
+        }
+        if let Some(border) = border {
+            el = el.border_1().border_color(border);
+        }
+        if self.disabled {
+            el = el.opacity(0.5);
+        } else {
+            el = el
+                .cursor_pointer()
+                .hover(|style| style.bg(color(theme::hover_bg())))
+                .active(|style| style.bg(color(theme::chip_active_bg())));
+            if let Some(on_click) = self.on_click {
+                el = el.on_click(on_click);
+            }
+            if let Some(tooltip) = self.tooltip {
+                el = el.tooltip(tooltip);
+            }
+        }
+        el.child(self.label)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,6 +1266,32 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn button_builders_set_fields() {
+        let button = Button::new("btn", "Save")
+            .style(ButtonStyle::Outlined)
+            .size(ButtonSize::Medium)
+            .disabled(true)
+            .toggle_state(true)
+            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+            .full_width(true);
+        assert_eq!(button.label.as_ref(), "Save");
+        assert_eq!(button.style, ButtonStyle::Outlined);
+        assert_eq!(button.size, ButtonSize::Medium);
+        assert!(button.disabled);
+        assert!(button.selected);
+        assert_eq!(
+            button.selected_style,
+            Some(ButtonStyle::Tinted(TintColor::Accent))
+        );
+        assert!(button.full_width);
+        assert_eq!(ButtonSize::Default.height(), px(22.0));
+        assert_eq!(ButtonSize::Large.padding_x(), px(16.0));
+        assert_eq!(ButtonSize::Compact.padding_x(), px(8.0));
+        assert_eq!(ButtonStyle::default(), ButtonStyle::Subtle);
+        assert_eq!(TintColor::Error.rgb(), theme::spell_error());
     }
 
     #[test]

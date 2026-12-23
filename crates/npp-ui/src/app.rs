@@ -7907,19 +7907,10 @@ fn dialog_button(
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label = label.into();
-    div()
-        .id(id)
-        .px(px(12.0))
-        .py(px(4.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(rgb(theme::surface_alt()))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::Button::new(id, label)
+        .style(crate::components::ButtonStyle::Outlined)
+        .size(crate::components::ButtonSize::Medium)
         .on_click(on_click)
-        .child(label)
 }
 
 fn panel_button(
@@ -7927,19 +7918,9 @@ fn panel_button(
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    let label = label.into();
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(2.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(rgb(theme::surface()))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::Button::new(id, label)
+        .style(crate::components::ButtonStyle::Outlined)
         .on_click(on_click)
-        .child(label)
 }
 
 fn toggle_chip(
@@ -8172,19 +8153,10 @@ fn toolbar_button(
     tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(rgb(theme::surface()))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::Button::new(id, label)
+        .style(crate::components::ButtonStyle::Outlined)
         .tooltip(tooltip)
         .on_click(on_click)
-        .child(label)
 }
 
 fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<String, String>) {
