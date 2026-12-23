@@ -10,6 +10,7 @@
 pub mod backup;
 pub mod compare;
 pub mod config;
+pub mod disambiguate;
 pub mod document;
 pub mod encoding;
 pub mod eol;

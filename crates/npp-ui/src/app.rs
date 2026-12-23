@@ -2155,16 +2155,37 @@ impl NotepadApp {
             .text_sm()
             .text_color(rgb(theme::text()));
 
+        // Disambiguate tab titles: when two tabs share a file name, show just
+        // enough trailing path components to tell them apart.
+        let tab_labels: Vec<String> = {
+            let paths: Vec<Option<std::path::PathBuf>> = self
+                .tabs
+                .iter()
+                .map(|t| {
+                    t.view
+                        .read(cx)
+                        .state
+                        .path()
+                        .map(std::path::Path::to_path_buf)
+                })
+                .collect();
+            let with_path: Vec<&std::path::Path> =
+                paths.iter().filter_map(|p| p.as_deref()).collect();
+            let mut disambiguated =
+                npp_core::disambiguate::disambiguate_paths(&with_path).into_iter();
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| match p {
+                    Some(_) => disambiguated.next().unwrap_or_default(),
+                    None => format!("new {}", self.tabs[i].untitled_id),
+                })
+                .collect()
+        };
+
         for i in 0..self.tabs.len() {
-            let (title, dirty) = {
-                let tab = &self.tabs[i];
-                let v = tab.view.read(cx);
-                let name = v
-                    .state
-                    .file_name()
-                    .unwrap_or_else(|| format!("new {}", tab.untitled_id));
-                (name, v.state.is_dirty())
-            };
+            let dirty = self.tabs[i].view.read(cx).state.is_dirty();
+            let title = tab_labels[i].clone();
             let is_active = i == self.active || (self.split_open && i == self.secondary);
             let bg = if is_active {
                 theme::tab_active_bg()

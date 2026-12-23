@@ -44,7 +44,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
   - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run（F5 / Run メニュー））
   - ツールバー（New / Open / Save / Save As）
-  - タブバー（複数タブ、切り替え、閉じる、新規タブ）
+  - タブバー（複数タブ、切り替え、閉じる、新規タブ。同名ファイルを複数開いたときは末尾のパス要素を足してタブ名を区別）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
   - 可視行のみを整形・描画する仮想化、縦横スクロール、スクロールバー、キャレット自動スクロール
   - 折り返し（word wrap）: 設定で有効化すると長い行をウィンドウ幅で折り返し表示（仮想化・キャレット・マウス位置・選択に対応）
@@ -180,7 +180,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - プラグインと仕上げ（M6、一部持ち越し）
   - プラグイン API（`npp-plugin`）
     - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
-    - コマンドは Plugins メニューから実行し、本文を変換する。同梱プラグイン: Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）
+    - コマンドは Plugins メニューから実行し、本文を変換する。同梱プラグイン: Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/数値-aware 自然順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）
     - 動的プラグイン: `~/.config/notepadpp-rs/plugins/*.so`（`.dylib` / `.dll` も可）を起動時に読み込み、C ABI（`npp_plugin_vtable`）経由で実行。同梱の例は `plugins/reverse`（reverse / upper）
     - 動的プラグインのビルド: `cargo build -p npp-plugin-reverse --release` → `target/release/libnpp_plugin_reverse.so` を `plugins/` へコピー
   - セッション保存・復元（`npp-core::session`）
@@ -383,5 +383,9 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
   `crates/npp-ui/src/oklab.rs`（Oklab 色空間）は
   [microsoft/edit](https://github.com/microsoft/edit)（MIT License,
   Copyright (c) Microsoft Corporation）から移植しました。
+- `crates/npp-core/src/disambiguate.rs`（タブ名の曖昧さ解消）と、
+  `crates/npp-plugin/src/lib.rs` の自然順ソート比較子は
+  [zed](https://github.com/zed-industries/zed)（Apache-2.0 License,
+  Copyright 2022-2025 Zed Industries, Inc.）から移植しました。
 
 いずれも各ファイル冒頭に帰属を明記しています。

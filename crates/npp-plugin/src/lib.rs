@@ -224,6 +224,7 @@ impl Plugin for SortLinesPlugin {
         vec![
             PluginCommand::new("sort_asc", "Sort Lines Ascending"),
             PluginCommand::new("sort_desc", "Sort Lines Descending"),
+            PluginCommand::new("sort_natural", "Sort Lines Ascending (Natural)"),
             PluginCommand::new("dedupe", "Remove Duplicate Lines"),
         ]
     }
@@ -234,6 +235,7 @@ impl Plugin for SortLinesPlugin {
         match command_id {
             "sort_asc" => lines.sort_unstable(),
             "sort_desc" => lines.sort_unstable_by(|a, b| b.cmp(a)),
+            "sort_natural" => lines.sort_by(|a, b| natural_cmp(a, b)),
             "dedupe" => {
                 let mut seen = std::collections::HashSet::new();
                 lines.retain(|l| seen.insert(l.to_string()));
@@ -247,6 +249,39 @@ impl Plugin for SortLinesPlugin {
         *ctx.text = out;
         Ok(())
     }
+}
+
+/// Compare two lines naturally: a leading run of digits sorts numerically, and
+/// the rest case-insensitively (`1-abc, 2, 10, 11-def, 21-abc`).
+///
+/// Ported from Zed's `NumericPrefixWithSuffix`
+/// (`crates/util/src/util.rs`, Apache-2.0 License, Copyright 2022-2025 Zed
+/// Industries, Inc.). <https://github.com/zed-industries/zed>
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (na, ra) = split_numeric_prefix(a);
+    let (nb, rb) = split_numeric_prefix(b);
+    match (na, nb) {
+        (Some(x), Some(y)) => x.cmp(&y).then_with(|| case_insensitive_cmp(ra, rb)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => case_insensitive_cmp(ra, rb),
+    }
+}
+
+/// Split a leading decimal number from the rest of `s`.
+fn split_numeric_prefix(s: &str) -> (Option<u64>, &str) {
+    let i = s.chars().take_while(|c| c.is_ascii_digit()).count();
+    let (prefix, rest) = s.split_at(i);
+    (prefix.parse().ok(), rest)
+}
+
+/// Case-insensitive comparison with a case-sensitive tie-break (reversed, so
+/// lowercase sorts before uppercase).
+fn case_insensitive_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b).reverse())
 }
 
 /// Case conversion of the whole document.
@@ -670,6 +705,16 @@ mod tests {
             .run("Whitespace", "trim_trailing", &mut ctx(&mut text))
             .unwrap();
         assert_eq!(text, "a\nb\nc");
+    }
+
+    #[test]
+    fn natural_sort_orders_numbers_numerically() {
+        let registry = registry_with_builtins();
+        let mut text = "10\n2\n1-abc\n21-abc\n11-def\n".to_string();
+        registry
+            .run("Sort", "sort_natural", &mut ctx(&mut text))
+            .unwrap();
+        assert_eq!(text, "1-abc\n2\n10\n11-def\n21-abc\n");
     }
 
     #[test]
