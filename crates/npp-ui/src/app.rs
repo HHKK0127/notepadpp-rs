@@ -4824,7 +4824,10 @@ impl NotepadApp {
                             .child(self.loc.get("remote.connections").to_string()),
                     )
                     .children(conn_items)
-                    .child(div().h(px(1.0)).bg(rgb(theme::chrome_border())))
+                    .child(
+                        crate::components::Divider::horizontal()
+                            .color(crate::components::DividerColor::Border),
+                    )
                     // Quick-connect form.
                     .child(
                         div()
@@ -4918,12 +4921,13 @@ impl NotepadApp {
                                 .children(file_rows),
                         )
                     })
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::text_muted()))
-                            .child(self.remote_status.clone()),
-                    )
+                    .children((!self.remote_status.is_empty()).then(|| {
+                        crate::components::Banner::new()
+                            .severity(crate::components::Severity::from_message(
+                                &self.remote_status,
+                            ))
+                            .child(self.remote_status.clone())
+                    }))
                     .child(
                         div()
                             .flex()
@@ -6467,18 +6471,21 @@ impl NotepadApp {
                     .child(self.loc.get("find.label").to_string()),
             )
             .child(input_box(self.find_input.clone()))
-            .child(panel_button(
-                "▼".to_string(),
-                "find-history",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
+            .child(
+                crate::components::Disclosure::new(
+                    "find-history",
+                    self.history_menu == Some(HistoryKind::Find),
+                )
+                .tooltip(crate::components::Tooltip::text("Find history"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.history_menu = if this.history_menu == Some(HistoryKind::Find) {
                         None
                     } else {
                         Some(HistoryKind::Find)
                     };
                     cx.notify();
-                }),
-            ))
+                })),
+            )
             .child(panel_button(
                 self.loc.get("find.next").to_string(),
                 "find-next",
@@ -6545,18 +6552,21 @@ impl NotepadApp {
                     .child(self.loc.get("find.replace_label").to_string()),
             )
             .child(input_box(self.replace_input.clone()))
-            .child(panel_button(
-                "▼".to_string(),
-                "replace-history",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
+            .child(
+                crate::components::Disclosure::new(
+                    "replace-history",
+                    self.history_menu == Some(HistoryKind::Replace),
+                )
+                .tooltip(crate::components::Tooltip::text("Replace history"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.history_menu = if this.history_menu == Some(HistoryKind::Replace) {
                         None
                     } else {
                         Some(HistoryKind::Replace)
                     };
                     cx.notify();
-                }),
-            ))
+                })),
+            )
             .child(panel_button(
                 self.loc.get("find.replace_one").to_string(),
                 "replace-one",
@@ -7167,7 +7177,10 @@ impl NotepadApp {
                             .flex_col()
                             .children(rows),
                     )
-                    .child(div().h(px(1.0)).bg(rgb(theme::chrome_border())))
+                    .child(
+                        crate::components::Divider::horizontal()
+                            .color(crate::components::DividerColor::Border),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -7210,12 +7223,11 @@ impl NotepadApp {
                             )
                             .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::text_muted()))
-                            .child(self.udl_status.clone()),
-                    )
+                    .children((!self.udl_status.is_empty()).then(|| {
+                        crate::components::Banner::new()
+                            .severity(crate::components::Severity::from_message(&self.udl_status))
+                            .child(self.udl_status.clone())
+                    }))
                     .child(
                         div()
                             .flex()
@@ -8019,12 +8031,14 @@ fn is_wide_char(c: char) -> bool {
     )
 }
 
-fn settings_section(title: &str) -> gpui::Div {
+fn settings_section(title: &str) -> impl IntoElement {
     div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
         .pt(px(6.0))
-        .border_t_1()
-        .border_color(rgb(theme::chrome_border()))
         .text_color(rgb(theme::text_muted()))
+        .child(crate::components::Divider::horizontal())
         .child(title.to_string())
 }
 

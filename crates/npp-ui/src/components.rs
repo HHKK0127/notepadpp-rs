@@ -9,15 +9,18 @@
 //! * [`Spinner`] — inspired by
 //!   `crates/ui/src/components/progress/circular_progress.rs`
 //! * [`Tooltip`] — `crates/ui/src/components/tooltip.rs`
+//! * [`Disclosure`] — `crates/ui/src/components/disclosure.rs`
+//! * [`Divider`] — `crates/ui/src/components/divider.rs`
+//! * [`Banner`] / [`Severity`] — `crates/ui/src/components/banner.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyView, App, AppContext, Context, Hsla, IntoElement, ParentElement,
-    PathBuilder, Pixels, Render, RenderOnce, SharedString, Styled, Window, canvas, div, point, px,
-    relative,
+    Animation, AnimationExt, AnyElement, AnyView, App, AppContext, ClickEvent, Context, ElementId,
+    Hsla, IntoElement, PathBuilder, Pixels, Render, RenderOnce, SharedString, Window, canvas, div,
+    point, prelude::*, px, relative,
 };
 
 use crate::theme;
@@ -278,6 +281,389 @@ pub fn format_shortcut(binding: &str) -> String {
         .join("+")
 }
 
+/// Shared boxed tooltip builder type for [`Disclosure`].
+type DisclosureTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+
+/// Shared boxed click handler type for [`Disclosure`].
+type DisclosureClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A small chevron button that expands or collapses a section.
+///
+/// Ported from zed's `Disclosure` (which wraps `IconButton`); this version
+/// uses text chevrons so it needs no icon asset set.
+#[derive(gpui::IntoElement)]
+pub struct Disclosure {
+    id: ElementId,
+    is_open: bool,
+    disabled: bool,
+    tooltip: Option<DisclosureTooltip>,
+    on_click: Option<DisclosureClickHandler>,
+}
+
+impl Disclosure {
+    pub fn new(id: impl Into<ElementId>, is_open: bool) -> Self {
+        Self {
+            id: id.into(),
+            is_open,
+            disabled: false,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Disclosure {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let glyph = if self.is_open { "▾" } else { "▸" };
+        let mut el = div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded_sm()
+            .text_color(color(theme::text_muted()))
+            .child(glyph);
+        if self.disabled {
+            el = el.opacity(0.5);
+        } else {
+            el = el
+                .cursor_pointer()
+                .hover(|s| s.bg(color(theme::hover_bg())));
+            if let Some(on_click) = self.on_click {
+                el = el.on_click(on_click);
+            }
+            if let Some(tooltip) = self.tooltip {
+                el = el.tooltip(tooltip);
+            }
+        }
+        el
+    }
+}
+
+/// The colour of a [`Divider`].
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum DividerColor {
+    /// The regular chrome border colour.
+    Border,
+    /// The chrome border at 60% opacity.
+    BorderFaded,
+    /// A subtle separator (the chrome border at 40% opacity).
+    #[default]
+    BorderVariant,
+}
+
+impl DividerColor {
+    fn hsla(self) -> Hsla {
+        let border = color(theme::chrome_border());
+        match self {
+            DividerColor::Border => border,
+            DividerColor::BorderFaded => border.opacity(0.6),
+            DividerColor::BorderVariant => border.opacity(0.4),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DividerStyle {
+    Solid,
+    Dashed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DividerDirection {
+    Horizontal,
+    Vertical,
+}
+
+/// A visual separator between groups of content.
+#[derive(gpui::IntoElement)]
+pub struct Divider {
+    line_style: DividerStyle,
+    direction: DividerDirection,
+    color: DividerColor,
+    inset: bool,
+}
+
+impl Divider {
+    pub fn horizontal() -> Self {
+        Self {
+            line_style: DividerStyle::Solid,
+            direction: DividerDirection::Horizontal,
+            color: DividerColor::default(),
+            inset: false,
+        }
+    }
+
+    pub fn vertical() -> Self {
+        Self {
+            line_style: DividerStyle::Solid,
+            direction: DividerDirection::Vertical,
+            color: DividerColor::default(),
+            inset: false,
+        }
+    }
+
+    pub fn horizontal_dashed() -> Self {
+        Self {
+            line_style: DividerStyle::Dashed,
+            ..Self::horizontal()
+        }
+    }
+
+    pub fn vertical_dashed() -> Self {
+        Self {
+            line_style: DividerStyle::Dashed,
+            ..Self::vertical()
+        }
+    }
+
+    /// Inset the divider by 6px on both ends of its cross axis.
+    pub fn inset(mut self) -> Self {
+        self.inset = true;
+        self
+    }
+
+    pub fn color(mut self, color: DividerColor) -> Self {
+        self.color = color;
+        self
+    }
+}
+
+impl RenderOnce for Divider {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let direction = self.direction;
+        match self.line_style {
+            DividerStyle::Solid => {
+                let line = self.color.hsla();
+                let base = match direction {
+                    DividerDirection::Horizontal => div().w_full().h(px(1.0)),
+                    DividerDirection::Vertical => div().w(px(1.0)).h_full(),
+                };
+                let base = if self.inset {
+                    match direction {
+                        DividerDirection::Horizontal => base.mx(px(6.0)),
+                        DividerDirection::Vertical => base.my(px(6.0)),
+                    }
+                } else {
+                    base
+                };
+                base.bg(line).into_any_element()
+            }
+            DividerStyle::Dashed => {
+                let hsla = self.color.hsla();
+                let canvas_el = canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _cx| {
+                        let (start, end) = match direction {
+                            DividerDirection::Horizontal => {
+                                let y = bounds.origin.y + px(0.5);
+                                (
+                                    point(bounds.origin.x, y),
+                                    point(bounds.origin.x + bounds.size.width, y),
+                                )
+                            }
+                            DividerDirection::Vertical => {
+                                let x = bounds.origin.x + px(0.5);
+                                (
+                                    point(x, bounds.origin.y),
+                                    point(x, bounds.origin.y + bounds.size.height),
+                                )
+                            }
+                        };
+                        let mut builder =
+                            PathBuilder::stroke(px(1.0)).dash_array(&[px(4.0), px(2.0)]);
+                        builder.move_to(start);
+                        builder.line_to(end);
+                        if let Ok(line) = builder.build() {
+                            window.paint_path(line, hsla);
+                        }
+                    },
+                );
+                let canvas_el = match direction {
+                    DividerDirection::Horizontal => canvas_el.w_full().h(px(1.0)),
+                    DividerDirection::Vertical => canvas_el.w(px(1.0)).h_full(),
+                };
+                let canvas_el = if self.inset {
+                    match direction {
+                        DividerDirection::Horizontal => canvas_el.mx(px(6.0)),
+                        DividerDirection::Vertical => canvas_el.my(px(6.0)),
+                    }
+                } else {
+                    canvas_el
+                };
+                canvas_el.into_any_element()
+            }
+        }
+    }
+}
+
+/// Severity level of a [`Banner`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Severity {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    /// Heuristically classify a status message produced by an action.
+    pub fn from_message(message: &str) -> Self {
+        let lower = message.trim().to_ascii_lowercase();
+        if lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("cannot")
+            || lower.starts_with("invalid")
+        {
+            Severity::Error
+        } else if lower.starts_with("enter ")
+            || lower.starts_with("select ")
+            || lower.starts_with("need ")
+            || lower.starts_with("no ")
+            || lower.contains("not connected")
+        {
+            Severity::Warning
+        } else if lower.starts_with("saved")
+            || lower.starts_with("deleted")
+            || lower.starts_with("connected")
+            || lower.starts_with("uploaded")
+            || lower.starts_with("downloaded")
+        {
+            Severity::Success
+        } else {
+            Severity::Info
+        }
+    }
+
+    fn accent_rgb(self) -> u32 {
+        match self {
+            Severity::Info => theme::accent(),
+            Severity::Success => 0x2FA84F,
+            Severity::Warning => theme::change_mark(),
+            Severity::Error => theme::spell_error(),
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Severity::Info => "ℹ",
+            Severity::Success => "✓",
+            Severity::Warning => "⚠",
+            Severity::Error => "✕",
+        }
+    }
+}
+
+/// A non-blocking, severity-aware message strip.
+#[derive(gpui::IntoElement)]
+pub struct Banner {
+    severity: Severity,
+    children: Vec<AnyElement>,
+    action_slot: Option<AnyElement>,
+    wrap_content: bool,
+}
+
+impl Default for Banner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Banner {
+    pub fn new() -> Self {
+        Self {
+            severity: Severity::Info,
+            children: Vec::new(),
+            action_slot: None,
+            wrap_content: false,
+        }
+    }
+
+    pub fn severity(mut self, severity: Severity) -> Self {
+        self.severity = severity;
+        self
+    }
+
+    /// A slot for a trailing action (for example a dismiss button).
+    pub fn action_slot(mut self, element: impl IntoElement) -> Self {
+        self.action_slot = Some(element.into_any_element());
+        self
+    }
+
+    /// Allow the content to wrap onto multiple lines.
+    pub fn wrap_content(mut self, wrap: bool) -> Self {
+        self.wrap_content = wrap;
+        self
+    }
+}
+
+impl ParentElement for Banner {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Banner {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let accent = color(self.severity.accent_rgb());
+        let mut content = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_start()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_color(accent)
+                    .child(self.severity.glyph()),
+            )
+            .children(self.children);
+        if self.wrap_content {
+            content = content.flex_wrap();
+        }
+        let row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded_md()
+            .border_1()
+            .border_color(accent)
+            .bg(color(theme::surface_alt()))
+            .text_xs()
+            .child(content);
+        match self.action_slot {
+            Some(action) => row.child(action),
+            None => row,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +678,30 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn severity_classifies_status_messages() {
+        assert_eq!(
+            Severity::from_message("FTP error: timeout"),
+            Severity::Error
+        );
+        assert_eq!(
+            Severity::from_message("Save failed: denied"),
+            Severity::Error
+        );
+        assert_eq!(Severity::from_message("Enter a host"), Severity::Warning);
+        assert_eq!(Severity::from_message("Not connected"), Severity::Warning);
+        assert_eq!(
+            Severity::from_message("Saved connection 'x'"),
+            Severity::Success
+        );
+        assert_eq!(Severity::from_message("Deleted foo"), Severity::Success);
+        assert_eq!(
+            Severity::from_message("Connecting to host..."),
+            Severity::Info
+        );
+        assert_eq!(Severity::from_message("3 entries in /"), Severity::Info);
     }
 
     #[test]
