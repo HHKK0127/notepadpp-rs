@@ -1554,20 +1554,35 @@ impl EditorView {
         }));
         Some(
             div()
+                .id("ctx-menu-backdrop")
                 .absolute()
-                .left(pos.x)
-                .top(pos.y)
-                .w(px(200.0))
-                .py(px(4.0))
-                .bg(rgb(theme::panel_bg()))
-                .border_1()
-                .border_color(rgb(theme::chrome_border()))
-                .rounded(px(4.0))
-                .flex()
-                .flex_col()
-                .text_sm()
-                .text_color(rgb(theme::text()))
-                .children(rows)
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.context_menu = None;
+                    this.context_suggestions.clear();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("ctx-menu")
+                        .absolute()
+                        .left(pos.x)
+                        .top(pos.y)
+                        .w(px(200.0))
+                        .py(px(4.0))
+                        .bg(rgb(theme::panel_bg()))
+                        .border_1()
+                        .border_color(rgb(theme::chrome_border()))
+                        .rounded(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .text_sm()
+                        .text_color(rgb(theme::text()))
+                        .children(rows),
+                )
                 .into_any_element(),
         )
     }

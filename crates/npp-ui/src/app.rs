@@ -1,6 +1,7 @@
 //! Root application view: menu bar, tab bar, editor and status bar.
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
@@ -7351,7 +7352,8 @@ impl NotepadApp {
         if key.is_empty() {
             return;
         }
-        let leaked: &'static str = Box::leak(key.clone().into_boxed_str());
+        // Cache and validate the keystroke string without Box::leak.
+        let leaked = cache_key(key.clone());
         if gpui::Keystroke::parse(leaked).is_err() {
             self.status_message = Some(format!("Invalid keystroke: {key}"));
             cx.notify();
@@ -8093,13 +8095,24 @@ fn toolbar_button(
         .on_click(on_click)
 }
 
+/// Store `s` in a process-lifetime cache and return a `&'static str`
+/// pointing at it. Avoids accumulating Box::leak calls on config reload.
+fn cache_key(s: String) -> &'static str {
+    static KEY_CACHE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut cache = KEY_CACHE.lock().unwrap();
+    cache.push(s);
+    // SAFETY: stored in a static Vec that is never cleared, so the
+    // reference lives for the process lifetime.
+    unsafe { std::mem::transmute::<&str, &'static str>(cache.last().unwrap().as_str()) }
+}
+
 fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<String, String>) {
     let kb = |id: &str, default: &'static str| -> &'static str {
         match overrides.get(id) {
             Some(key) => {
-                let leaked: &'static str = Box::leak(key.clone().into_boxed_str());
-                if gpui::Keystroke::parse(leaked).is_ok() {
-                    leaked
+                let static_key = cache_key(key.clone());
+                if gpui::Keystroke::parse(static_key).is_ok() {
+                    static_key
                 } else {
                     default
                 }
