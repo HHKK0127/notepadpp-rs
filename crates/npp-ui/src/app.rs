@@ -6,7 +6,7 @@ use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
     KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription,
     Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative,
-    rgb, rgba, size,
+    rgb, rgba, size, uniform_list,
 };
 use gpui_platform::application;
 use npp_core::config::ThemeMode;
@@ -3017,31 +3017,7 @@ impl NotepadApp {
     }
 
     fn render_outline_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let entries = self.current_outline(cx);
-        let items: Vec<gpui::AnyElement> = entries
-            .iter()
-            .enumerate()
-            .map(|(i, entry)| {
-                let line = entry.line;
-                let marker = match entry.kind {
-                    npp_core::OutlineKind::Function => "ƒ",
-                    npp_core::OutlineKind::Class => "C",
-                    npp_core::OutlineKind::Heading => "#",
-                };
-                div()
-                    .id(("outline-item", i))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::hover_bg())))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.goto_line(line, window, cx);
-                    }))
-                    .child(format!("{marker} {}", entry.name))
-                    .into_any_element()
-            })
-            .collect();
+        let count = self.current_outline(cx).len();
         div()
             .w(px(260.0))
             .h_full()
@@ -3057,20 +3033,51 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_color(rgb(theme::text_muted()))
-                    .child(format!(
-                        "{} ({})",
-                        self.loc.get("panel.function_list"),
-                        entries.len()
-                    )),
+                    .child(format!("{} ({count})", self.loc.get("panel.function_list"))),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .children(items),
+                div().flex_1().min_h_0().overflow_hidden().child(
+                    // Virtualized: only the visible rows of a large outline
+                    // are rendered.
+                    uniform_list(
+                        "outline-rows",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let entries = this.current_outline(cx);
+                            let mut items = Vec::with_capacity(range.end - range.start);
+                            for i in range {
+                                let Some(entry) = entries.get(i) else {
+                                    continue;
+                                };
+                                let line = entry.line;
+                                let marker = match entry.kind {
+                                    npp_core::OutlineKind::Function => "ƒ",
+                                    npp_core::OutlineKind::Class => "C",
+                                    npp_core::OutlineKind::Heading => "#",
+                                };
+                                items.push(
+                                    div()
+                                        .id(("outline-item", i))
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.goto_line(line, window, cx);
+                                            },
+                                        ))
+                                        .child(format!("{marker} {}", entry.name)),
+                                );
+                            }
+                            items
+                        }),
+                    )
+                    .size_full(),
+                ),
             )
     }
 
@@ -6349,38 +6356,61 @@ impl NotepadApp {
                 )
                 .child(control)
         };
-        let results: Vec<gpui::AnyElement> = self
-            .fif_results
-            .iter()
-            .take(200)
-            .enumerate()
-            .map(|(i, m)| {
-                let path = m.path.clone();
-                let line = m.line;
-                let label = format!(
-                    "{}:{}: {}",
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                    line + 1,
-                    m.text
-                );
-                div()
-                    .id(("fif-row", i))
+        // Virtualized list: only the visible rows are rendered, so a folder
+        // with hundreds of matches stays responsive and scrolls smoothly.
+        let results_list = (!self.fif_results.is_empty()).then(|| {
+            let count = self.fif_results.len();
+            div()
+                .id("fif-results")
+                .h(px(180.0))
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "fif-rows",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let mut items = Vec::with_capacity(range.end - range.start);
+                            for i in range {
+                                let Some(m) = this.fif_results.get(i) else {
+                                    continue;
+                                };
+                                let path = m.path.clone();
+                                let line = m.line;
+                                let label = format!(
+                                    "{}:{}: {}",
+                                    path.file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                    line + 1,
+                                    m.text
+                                );
+                                items.push(
+                                    div()
+                                        .id(("fif-row", i))
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_at_line(path.clone(), line, cx);
+                                                this.fif_open = false;
+                                                this.focus_active(window, cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(label),
+                                );
+                            }
+                            items
+                        }),
+                    )
                     .w_full()
-                    .px(px(8.0))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::hover_bg())))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_at_line(path.clone(), line, cx);
-                        this.fif_open = false;
-                        this.focus_active(window, cx);
-                        cx.notify();
-                    }))
-                    .child(label)
-                    .into_any_element()
-            })
-            .collect();
+                    .h_full(),
+                )
+        });
         let status = self.fif_status.clone();
         div()
             .key_context("FindInFilesPanel")
@@ -6435,15 +6465,7 @@ impl NotepadApp {
                     })
                     .child(status),
             )
-            .child(
-                div()
-                    .id("fif-results")
-                    .max_h(px(180.0))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .children(results),
-            )
+            .children(results_list)
     }
 
     fn render_find_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
