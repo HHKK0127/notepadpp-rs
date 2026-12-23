@@ -281,7 +281,9 @@ mod tests {
     /// Write `bytes` to a fresh temp file and return its path (caller removes
     /// the parent directory).
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("npp-core-fv-{}", std::process::id()));
+        // One directory per file so parallel tests never remove each other's
+        // files when they clean up.
+        let dir = std::env::temp_dir().join(format!("npp-core-fv-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, bytes).unwrap();
