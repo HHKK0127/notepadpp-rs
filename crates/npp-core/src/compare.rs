@@ -105,16 +105,29 @@ fn positional_diff(a: &[&str], b: &[&str]) -> Vec<DiffLine> {
     let mut out = Vec::new();
     let common = a.len().min(b.len());
     for i in 0..common {
-        out.push(DiffLine {
-            kind: if a[i] == b[i] {
-                DiffKind::Equal
-            } else {
-                DiffKind::Delete
-            },
-            a_line: Some(i),
-            b_line: Some(i),
-            text: a[i].to_string(),
-        });
+        if a[i] == b[i] {
+            out.push(DiffLine {
+                kind: DiffKind::Equal,
+                a_line: Some(i),
+                b_line: Some(i),
+                text: a[i].to_string(),
+            });
+        } else {
+            // A changed line is a delete followed by an insert, matching the
+            // LCS path above (otherwise B's text would never be shown).
+            out.push(DiffLine {
+                kind: DiffKind::Delete,
+                a_line: Some(i),
+                b_line: None,
+                text: a[i].to_string(),
+            });
+            out.push(DiffLine {
+                kind: DiffKind::Insert,
+                a_line: None,
+                b_line: Some(i),
+                text: b[i].to_string(),
+            });
+        }
     }
     for (i, line) in a.iter().enumerate().skip(common) {
         out.push(DiffLine {
@@ -159,6 +172,22 @@ mod tests {
         let diff = diff_lines("a\nb\nc\n", "a\nb\nc\n");
         assert!(diff.iter().all(|d| d.kind == DiffKind::Equal));
         assert_eq!(diff_counts(&diff), (3, 0, 0));
+    }
+
+    #[test]
+    fn huge_documents_fall_back_but_still_show_both_sides() {
+        // 2001 * 2001 > MAX_CELLS forces the positional fallback.
+        let n = 2001;
+        let a_lines: Vec<String> = (0..n).map(|i| format!("line {i}")).collect();
+        let mut b_lines = a_lines.clone();
+        b_lines[1000] = "changed".to_string();
+        let diff = diff_lines(&a_lines.join("\n"), &b_lines.join("\n"));
+
+        let deleted = diff.iter().find(|d| d.kind == DiffKind::Delete).unwrap();
+        let inserted = diff.iter().find(|d| d.kind == DiffKind::Insert).unwrap();
+        assert_eq!(deleted.text, "line 1000");
+        assert_eq!(inserted.text, "changed");
+        assert_eq!(diff_counts(&diff), (n - 1, 1, 1));
     }
 
     #[test]

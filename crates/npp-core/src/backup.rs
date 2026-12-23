@@ -49,7 +49,10 @@ impl BackupManager {
     }
 
     fn file(&self, key: &str) -> PathBuf {
-        self.dir.join(format!("{}.bak", sanitize(key)))
+        // The sanitized name is for readability; the hash keeps distinct keys
+        // (e.g. `/a/b.txt` and `/a_b.txt`) in distinct files.
+        self.dir
+            .join(format!("{}-{:016x}.bak", sanitize(key), fnv1a(key)))
     }
 
     /// Write (or overwrite) the backup for `key`.
@@ -121,6 +124,17 @@ impl BackupManager {
     }
 }
 
+/// FNV-1a 64-bit hash, stable across runs (unlike `DefaultHasher`), so a
+/// backup written by one run is found by the next.
+fn fnv1a(s: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in s.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn sanitize(key: &str) -> String {
     let mut out: String = key
         .chars()
@@ -168,6 +182,22 @@ mod tests {
         mgr.remove("/tmp/a.txt").unwrap();
         assert_eq!(mgr.read("/tmp/a.txt").unwrap(), None);
         assert!(mgr.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn colliding_sanitized_keys_do_not_overwrite() {
+        // `/home/a/b.txt` and `/home/a_b.txt` sanitize to the same name; the
+        // hash suffix must keep their backups separate.
+        let (mgr, dir) = temp_manager();
+        mgr.write("/home/a/b.txt", "first").unwrap();
+        mgr.write("/home/a_b.txt", "second").unwrap();
+        assert_eq!(mgr.read("/home/a/b.txt").unwrap().as_deref(), Some("first"));
+        assert_eq!(
+            mgr.read("/home/a_b.txt").unwrap().as_deref(),
+            Some("second")
+        );
+        assert_eq!(mgr.list().unwrap().len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

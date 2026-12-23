@@ -4340,8 +4340,10 @@ impl NotepadApp {
             .take(20)
             .map(|text| {
                 let t = text.clone();
-                let label = if t.len() > 40 {
-                    format!("{}...", &t[..40])
+                let label = if t.chars().count() > 40 {
+                    let mut s: String = t.chars().take(40).collect();
+                    s.push_str("...");
+                    s
                 } else {
                     t.clone()
                 };

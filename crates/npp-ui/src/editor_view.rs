@@ -247,7 +247,10 @@ struct LexCache {
     udl_rev: u64,
     change_line: usize,
     lexer: Option<Lexer>,
-    /// `states[i]` is the lexer state at the start of line `i`.
+    /// Line-start lexer states for the current document version.
+    ///
+    /// `states[k]` is the lexer state at the **end** of line `k` (equivalently,
+    /// the start of line `k + 1`). Line 0 starts from [`LexState::default`].
     states: Vec<LexState>,
 }
 
@@ -1171,7 +1174,12 @@ impl EditorView {
                 let i = first + offset;
                 cached.unwrap_or_else(|| {
                     let line = self.state.line(i).unwrap_or_default();
-                    let state = states.get(i).copied().unwrap_or_default();
+                    // `states[k]` is the state at the *end* of line k, i.e. the
+                    // start of line k+1, so line i starts from `states[i-1]`.
+                    let state = match i.checked_sub(1) {
+                        Some(prev) => states.get(prev).copied().unwrap_or_default(),
+                        None => LexState::default(),
+                    };
                     lexer.tokenize_line(&line, state).0
                 })
             })

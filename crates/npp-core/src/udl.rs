@@ -302,7 +302,9 @@ fn apply_keyword_text(def: &mut UdlDef, name: &str, text: &str) {
 /// Parse the `Comments` list: `00<line> 01<end> 02<block-start> 03<block-end>`.
 fn parse_comments(def: &mut UdlDef, text: &str) {
     for entry in text.split_whitespace() {
-        if entry.len() < 2 {
+        // The code is two ASCII characters; skip entries whose second byte is
+        // not a character boundary (e.g. a stray multibyte token).
+        if !entry.is_char_boundary(2) {
             continue;
         }
         let (code, marker) = entry.split_at(2);
@@ -407,6 +409,22 @@ mod tests {
         let kw = udl.styles.iter().find(|s| s.name == "KEYWORDS1").unwrap();
         assert_eq!(kw.fg_color, Some(0x0000FF));
         assert!(kw.is_bold());
+    }
+
+    #[test]
+    fn multibyte_comment_entry_does_not_panic() {
+        // A malformed `Comments` entry whose second byte is not a character
+        // boundary used to panic in `split_at(2)`.
+        let xml = r#"<NotepadPlus>
+    <UserLang name="T" ext="t">
+        <KeywordLists>
+            <Keywords name="Comments">日本 0érest</Keywords>
+        </KeywordLists>
+    </UserLang>
+</NotepadPlus>"#;
+        let defs = UdlDef::parse(xml);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].comment_line, None);
     }
 
     #[test]
