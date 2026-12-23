@@ -19,6 +19,7 @@
 //! * [`Switch`] — `crates/ui/src/components/toggle.rs` (`Switch` part)
 //! * [`KeybindingHint`] — `crates/ui/src/components/keybinding_hint.rs`
 //! * [`IconButton`] — `crates/ui/src/components/button/icon_button.rs`
+//! * [`Label`] — `crates/ui/src/components/label/label.rs` and `label_like.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1618,6 +1619,271 @@ impl RenderOnce for KeybindingHint {
     }
 }
 
+/// Size preset of a [`Label`].
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum LabelSize {
+    #[default]
+    Default,
+    Large,
+    Small,
+    XSmall,
+    /// Arbitrary size in pixels.
+    Custom(Pixels),
+}
+
+impl LabelSize {
+    fn pixels(self) -> Pixels {
+        match self {
+            LabelSize::Large => px(16.0),
+            LabelSize::Default => px(13.0),
+            LabelSize::Small => px(12.0),
+            LabelSize::XSmall => px(11.0),
+            LabelSize::Custom(size) => size,
+        }
+    }
+}
+
+/// Replace ASCII control characters with their printable Control Pictures
+/// stand-ins, matching zed's `replace_control_characters`.
+fn replace_control_characters(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(first) = text.find(|c: char| c.is_ascii_control()) else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let (prefix, rest) = text.split_at(first);
+    let mut replaced = String::with_capacity(text.len());
+    replaced.push_str(prefix);
+    for ch in rest.chars() {
+        match ch {
+            '\n' => replaced.push('⏎'),
+            '\x7f' => replaced.push('␡'),
+            c if c.is_ascii_control() => {
+                replaced.push(char::from_u32(0x2400 + c as u32).unwrap_or(c));
+            }
+            c => replaced.push(c),
+        }
+    }
+    std::borrow::Cow::Owned(replaced)
+}
+
+/// A text label with size, colour, weight and truncation styling.
+///
+/// Ported from zed's `Label` / `LabelLike` (code spans and line-height presets
+/// omitted).
+#[derive(gpui::IntoElement)]
+pub struct Label {
+    text: SharedString,
+    size: LabelSize,
+    weight: Option<gpui::FontWeight>,
+    color: Option<u32>,
+    alpha: Option<f32>,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    single_line: bool,
+    truncate: bool,
+    truncate_start: bool,
+    truncate_middle: bool,
+    line_clamp: Option<usize>,
+    text_center: bool,
+    flex_1: bool,
+    flex_none: bool,
+    flex_grow: bool,
+    flex_shrink: bool,
+    flex_shrink_0: bool,
+}
+
+impl Label {
+    pub fn new(text: impl Into<SharedString>) -> Self {
+        Self {
+            text: text.into(),
+            size: LabelSize::default(),
+            weight: None,
+            color: None,
+            alpha: None,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            single_line: false,
+            truncate: false,
+            truncate_start: false,
+            truncate_middle: false,
+            line_clamp: None,
+            text_center: false,
+            flex_1: false,
+            flex_none: false,
+            flex_grow: false,
+            flex_shrink: false,
+            flex_shrink_0: false,
+        }
+    }
+
+    pub fn size(mut self, size: LabelSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn weight(mut self, weight: gpui::FontWeight) -> Self {
+        self.weight = Some(weight);
+        self
+    }
+
+    /// Override the label colour (`0xRRGGBB`); defaults to `theme::text()`.
+    pub fn color(mut self, rgb: u32) -> Self {
+        self.color = Some(rgb);
+        self
+    }
+
+    pub fn alpha(mut self, alpha: f32) -> Self {
+        self.alpha = Some(alpha);
+        self
+    }
+
+    pub fn italic(mut self) -> Self {
+        self.italic = true;
+        self
+    }
+
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    pub fn strikethrough(mut self) -> Self {
+        self.strikethrough = true;
+        self
+    }
+
+    pub fn single_line(mut self) -> Self {
+        if let std::borrow::Cow::Owned(replaced) = replace_control_characters(&self.text) {
+            self.text = SharedString::from(replaced);
+        }
+        self.single_line = true;
+        self
+    }
+
+    pub fn truncate(mut self) -> Self {
+        self.truncate = true;
+        self
+    }
+
+    pub fn truncate_start(mut self) -> Self {
+        self.truncate_start = true;
+        self
+    }
+
+    pub fn truncate_middle(mut self) -> Self {
+        self.truncate_middle = true;
+        self
+    }
+
+    pub fn line_clamp(mut self, lines: usize) -> Self {
+        self.line_clamp = Some(lines);
+        self
+    }
+
+    pub fn text_center(mut self) -> Self {
+        self.text_center = true;
+        self
+    }
+
+    pub fn flex_1(mut self) -> Self {
+        self.flex_1 = true;
+        self
+    }
+
+    pub fn flex_none(mut self) -> Self {
+        self.flex_none = true;
+        self
+    }
+
+    pub fn flex_grow(mut self) -> Self {
+        self.flex_grow = true;
+        self
+    }
+
+    pub fn flex_shrink(mut self) -> Self {
+        self.flex_shrink = true;
+        self
+    }
+
+    pub fn flex_shrink_0(mut self) -> Self {
+        self.flex_shrink_0 = true;
+        self
+    }
+}
+
+impl RenderOnce for Label {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let base = color(self.color.unwrap_or_else(theme::text));
+        let fg = match self.alpha {
+            Some(alpha) => base.opacity(alpha),
+            None => base,
+        };
+        let mut el = div()
+            .text_size(self.size.pixels())
+            .text_color(fg)
+            .whitespace_normal();
+        if let Some(weight) = self.weight {
+            el = el.font_weight(weight);
+        }
+        if self.italic {
+            el = el.italic();
+        }
+        if self.underline {
+            el = el.underline();
+        }
+        if self.strikethrough {
+            el = el.line_through();
+        }
+        if self.single_line {
+            el = el.whitespace_nowrap();
+        }
+        if let Some(lines) = self.line_clamp {
+            el = el.line_clamp(lines).text_ellipsis();
+        }
+        if self.truncate {
+            el = el
+                .min_w(px(0.0))
+                .overflow_x_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis();
+        }
+        if self.truncate_start {
+            el = el
+                .min_w(px(0.0))
+                .overflow_x_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_start();
+        }
+        if self.truncate_middle {
+            el = el
+                .min_w(px(0.0))
+                .overflow_x_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis_middle();
+        }
+        if self.text_center {
+            el = el.text_center();
+        }
+        if self.flex_1 {
+            el = el.flex_1();
+        }
+        if self.flex_none {
+            el = el.flex_none();
+        }
+        if self.flex_grow {
+            el = el.flex_grow(1.0);
+        }
+        if self.flex_shrink {
+            el = el.flex_shrink(1.0);
+        }
+        if self.flex_shrink_0 {
+            el = el.flex_shrink_0();
+        }
+        el.child(self.text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1632,6 +1898,31 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn label_builders_set_fields_and_escape_controls() {
+        let label = Label::new("a\nb\tc")
+            .size(LabelSize::XSmall)
+            .color(0x123456)
+            .alpha(0.5)
+            .italic()
+            .underline()
+            .strikethrough()
+            .truncate()
+            .text_center()
+            .flex_1()
+            .single_line();
+        assert_eq!(label.text.as_ref(), "a⏎b␉c");
+        assert_eq!(label.size, LabelSize::XSmall);
+        assert_eq!(label.color, Some(0x123456));
+        assert_eq!(label.alpha, Some(0.5));
+        assert!(label.italic && label.underline && label.strikethrough);
+        assert!(label.truncate && label.single_line && label.text_center);
+        assert!(label.flex_1);
+        assert_eq!(LabelSize::Default.pixels(), px(13.0));
+        assert_eq!(LabelSize::Custom(px(15.0)).pixels(), px(15.0));
+        assert_eq!(replace_control_characters("main.rs"), "main.rs");
     }
 
     #[test]

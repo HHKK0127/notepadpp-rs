@@ -4065,9 +4065,9 @@ impl NotepadApp {
                 let disabled = cmd == MenuCommand::Disabled;
                 let checked = self.menu_checked(&cmd, cx);
                 let fg = if disabled {
-                    rgb(theme::text_muted())
+                    theme::text_muted()
                 } else {
-                    rgb(theme::text())
+                    theme::text()
                 };
                 div()
                     .id(("menu-item", index * 100 + i))
@@ -4078,7 +4078,7 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded_md()
-                    .text_color(fg)
+                    .text_color(rgb(fg))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -4091,7 +4091,12 @@ impl NotepadApp {
                     } else {
                         ""
                     }))
-                    .child(div().flex_1().min_w_0().child(label))
+                    .child(
+                        crate::components::Label::new(label)
+                            .color(fg)
+                            .flex_1()
+                            .truncate(),
+                    )
                     .children(
                         (!shortcut.is_empty())
                             .then(|| crate::components::KeybindingHint::new(shortcut)),
@@ -4168,13 +4173,17 @@ impl NotepadApp {
             .border_color(rgb(theme::chrome_border()))
             .text_xs()
             .text_color(rgb(theme::text()))
-            .child(div().child(text))
+            .child(crate::components::Label::new(text).size(crate::components::LabelSize::Small))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(div().text_color(rgb(theme::text_muted())).child(message))
+                    .child(
+                        crate::components::Label::new(message)
+                            .color(theme::text_muted())
+                            .size(crate::components::LabelSize::Small),
+                    )
                     .child(status_chip(
                         eol_label,
                         "status-eol",
@@ -8023,9 +8032,12 @@ fn settings_section(title: &str) -> impl IntoElement {
         .flex_col()
         .gap(px(4.0))
         .pt(px(6.0))
-        .text_color(rgb(theme::text_muted()))
         .child(crate::components::Divider::horizontal())
-        .child(title.to_string())
+        .child(
+            crate::components::Label::new(title.to_string())
+                .color(theme::text_muted())
+                .size(crate::components::LabelSize::Small),
+        )
 }
 
 fn settings_row(label: &str, control: impl IntoElement) -> gpui::Div {
@@ -8034,7 +8046,11 @@ fn settings_row(label: &str, control: impl IntoElement) -> gpui::Div {
         .items_center()
         .justify_between()
         .gap(px(12.0))
-        .child(div().flex_shrink_0().child(label.to_string()))
+        .child(
+            crate::components::Label::new(label.to_string())
+                .size(crate::components::LabelSize::Small)
+                .flex_shrink_0(),
+        )
         .child(control)
 }
 
