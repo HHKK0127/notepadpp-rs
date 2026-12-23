@@ -785,8 +785,14 @@ impl NotepadApp {
                 state.set_tab_width(self.config.tab_width);
                 state.set_use_spaces(self.config.use_spaces);
                 state.set_auto_indent(self.config.auto_indent);
+                // The file's own Emacs/Vim variables override the defaults.
+                state.apply_file_variables();
+                let wrap = state.file_variables().word_wrap;
                 let view = cx.new(|cx| EditorView::new(state, cx));
-                self.push_tab(view, 0, cx);
+                self.push_tab(view.clone(), 0, cx);
+                if let Some(wrap) = wrap {
+                    view.update(cx, |v, cx| v.set_word_wrap(wrap, cx));
+                }
                 self.status_message = Some(format!("Opened {}", path.display()));
                 true
             }

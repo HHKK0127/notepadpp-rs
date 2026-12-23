@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::encoding::{self, Encoding};
 use crate::eol::{self, Eol};
+use crate::filevars::{self, FileVariables};
 use crate::language::{self, Language};
 
 #[derive(Debug, Clone)]
@@ -20,6 +21,8 @@ pub struct Document {
     /// Original line ending for each line break in `text` (empty = use `eol`).
     line_endings: Vec<Eol>,
     language: Language,
+    /// Markers found inside the file (Emacs/Vim variables, encoding tags).
+    file_variables: FileVariables,
 }
 
 impl Default for Document {
@@ -38,12 +41,23 @@ impl Document {
             eol: Eol::default_for_platform(),
             line_endings: Vec::new(),
             language: Language::plain(),
+            file_variables: FileVariables::default(),
         }
     }
 
     /// Build a document from raw file bytes (encoding and EOL are detected).
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        let encoding = encoding::detect_encoding(bytes);
+        Self::from_bytes_with_vars(bytes, filevars::parse(bytes))
+    }
+
+    /// Build a document from raw bytes plus already-parsed file variables,
+    /// which may override the detected encoding.
+    fn from_bytes_with_vars(bytes: &[u8], file_variables: FileVariables) -> Self {
+        let encoding = file_variables
+            .encoding
+            .as_deref()
+            .and_then(filevars::encoding_from_tag)
+            .unwrap_or_else(|| encoding::detect_encoding(bytes));
         let decoded = encoding::decode(bytes, encoding);
         let (text, line_endings) = eol::split_line_endings(&decoded);
         let eol = line_endings
@@ -57,6 +71,7 @@ impl Document {
             eol,
             line_endings,
             language: Language::plain(),
+            file_variables,
         }
     }
 
@@ -70,13 +85,42 @@ impl Document {
     }
 
     /// Read a file from disk.
+    ///
+    /// File content flags are honored: Emacs/Vim variables, encoding tags and
+    /// shebang lines (see [`crate::filevars`]).
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         let bytes = fs::read(path)?;
-        let mut doc = Self::from_bytes(&bytes);
+        let opts = filevars::ParseOptions {
+            encoding_tags: true,
+            ..filevars::ParseOptions::default()
+        };
+        let mut doc = Self::from_bytes_with_vars(&bytes, filevars::parse_with(&bytes, &opts));
         doc.path = Some(path.to_path_buf());
         doc.language = language::detect_language(Some(path));
+        doc.apply_file_variable_language();
         Ok(doc)
+    }
+
+    /// Apply a `mode:` / Vim `ft=` language hint, or a shebang line when the
+    /// file extension did not pick a language.
+    fn apply_file_variable_language(&mut self) {
+        if let Some(mode) = self.file_variables.mode.as_deref()
+            && let Some(lang) = filevars::resolve_mode(mode)
+        {
+            self.language = lang;
+            return;
+        }
+        if self.language == Language::plain()
+            && let Some(lang) = filevars::shebang_language(&self.text)
+        {
+            self.language = lang;
+        }
+    }
+
+    /// File content flags found when the document was read.
+    pub fn file_variables(&self) -> &FileVariables {
+        &self.file_variables
     }
 
     /// Bytes that would be written to disk (EOL applied, encoding applied).
@@ -232,5 +276,42 @@ mod tests {
         assert_eq!(loaded.text(), "fn main() {}\n");
         assert_eq!(loaded.language().short_name(), "Rust");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Write `bytes` to a fresh temp file and return its path (caller removes
+    /// the parent directory).
+    fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("npp-core-fv-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn load_applies_encoding_tag() {
+        // `caf\xE9` is "café" in Windows-1252 (0xE9 is not valid UTF-8).
+        let path = temp_file("tag.txt", b"# coding: windows-1252\ncaf\xE9\n");
+        let doc = Document::load(&path).unwrap();
+        assert_eq!(doc.encoding(), Encoding::CodePage(1252));
+        assert_eq!(doc.text(), "# coding: windows-1252\ncafé\n");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn load_applies_mode_hint() {
+        // An extensionless file with an Emacs mode variable.
+        let path = temp_file("script", b"/* -*- mode: cpp -*- */\nint main() {}\n");
+        let doc = Document::load(&path).unwrap();
+        assert_eq!(doc.language().name(), "cpp");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn load_uses_shebang_when_extension_is_unknown() {
+        let path = temp_file("script2", b"#!/usr/bin/env python3\nprint(1)\n");
+        let doc = Document::load(&path).unwrap();
+        assert_eq!(doc.language().name(), "python");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

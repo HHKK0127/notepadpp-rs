@@ -69,6 +69,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
   - BOM 検出に加え、**BOM なし UTF-16** を自動判定（notepad4 の `DetectUTF16LatinExt` ヒューリスティックを移植）。多バイトコードページ（Shift_JIS / GBK / Big5 / EUC-KR）は誤検出しやすいため自動判定せず、ステータスバーの文字コードメニューから明示的に選択する
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
+- ファイル内マーカー（`npp-core::filevars`、Notepad3 から移植）
+  - Emacs ファイル変数（`/* -*- mode: cpp; tab-width: 2 -*- */` や末尾の `Local Variables:` ブロック）と Vim モデルライン（`vim: set ft=python ts=4 et :`）で、タブ幅・インデント幅・スペース/タブ・折り返し・長行マーカー・言語を上書き
+  - シェバン行（`#!/usr/bin/env python3`）で言語を推定（拡張子で決まらないとき）
+  - 文字コードタグ（`# coding: utf-8` / `encoding:` / `charset:`）で読み込みエンコーディングを指定（BOM があるときは無効）
+  - `.LOG` で始まるファイルの検出（`npp-core::filevars::is_log_file`）
 - Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
 - 未保存タブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
 - ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
@@ -369,5 +374,9 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
 - `crates/npp-core/src/encoding.rs` の BOM なし UTF-16 検出は
   [notepad4](https://github.com/zufuliu/notepad4)（BSD 3-Clause License）の
   `DetectUTF16LatinExt` から移植しました。
+- `crates/npp-core/src/filevars.rs`（Emacs ファイル変数・Vim モデルライン・
+  文字コードタグ・シェバン判定）は
+  [Notepad3](https://github.com/rizonesoft/Notepad3)（BSD 3-Clause License）から
+  移植しました。
 
 いずれも各ファイル冒頭に帰属を明記しています。

@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use npp_core::filevars::FileVariables;
 use npp_core::find::{self, FindError, SearchOptions};
 use npp_core::{Document, Encoding, Eol, Language, detect_language};
 use ropey::Rope;
@@ -94,6 +95,8 @@ pub struct EditorState {
     bookmarks: BTreeSet<usize>,
     /// Lines changed since the last save (change-history marks).
     changed_lines: BTreeSet<usize>,
+    /// File content flags read with the document (tab width, wrap, mode).
+    file_variables: FileVariables,
 }
 
 impl EditorState {
@@ -121,6 +124,7 @@ impl EditorState {
             extra_carets: Vec::new(),
             bookmarks: BTreeSet::new(),
             changed_lines: BTreeSet::new(),
+            file_variables: FileVariables::default(),
         }
     }
 
@@ -132,6 +136,7 @@ impl EditorState {
         state.encoding = doc.encoding();
         state.eol = doc.eol();
         state.language = doc.language();
+        state.file_variables = doc.file_variables().clone();
         state
     }
 
@@ -255,6 +260,23 @@ impl EditorState {
     /// Set the language by model name (e.g. `"cpp"`).
     pub fn set_language_by_name(&mut self, name: &str) {
         self.language = Language::from_name(name);
+    }
+
+    /// File content flags read with the document.
+    pub fn file_variables(&self) -> &FileVariables {
+        &self.file_variables
+    }
+
+    /// Apply the document's file variables (Emacs/Vim `tab-width` and
+    /// `indent-tabs-mode`) on top of the current settings. Call this *after*
+    /// the configured defaults have been set, so the file's own values win.
+    pub fn apply_file_variables(&mut self) {
+        if let Some(tab_width) = self.file_variables.tab_width {
+            self.set_tab_width(tab_width);
+        }
+        if let Some(tabs_as_spaces) = self.file_variables.tabs_as_spaces {
+            self.set_use_spaces(tabs_as_spaces);
+        }
     }
 
     pub fn is_dirty(&self) -> bool {

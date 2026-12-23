@@ -13,6 +13,7 @@ pub mod config;
 pub mod document;
 pub mod encoding;
 pub mod eol;
+pub mod filevars;
 pub mod filewatch;
 pub mod find;
 pub mod ipc;
