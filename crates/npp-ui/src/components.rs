@@ -24,6 +24,7 @@
 //! * [`GradientFade`] — `crates/ui/src/components/gradient_fade.rs`
 //! * [`Popover`] — `crates/ui/src/components/popover.rs`
 //! * [`DiffStat`] — `crates/ui/src/components/diff_stat.rs`
+//! * [`TreeViewItem`] — `crates/ui/src/components/tree_view_item.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -2292,9 +2293,159 @@ impl RenderOnce for DiffStat {
     }
 }
 
+type TreeViewTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+type TreeViewClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// An indented, selectable tree row with an optional disclosure chevron.
+///
+/// Ported from zed's `TreeViewItem`; the root item shows a disclosure
+/// chevron and a label, while nested items show an indentation guide line
+/// followed by the label.
+#[derive(gpui::IntoElement)]
+pub struct TreeViewItem {
+    id: ElementId,
+    label: SharedString,
+    expanded: bool,
+    selected: bool,
+    disabled: bool,
+    root_item: bool,
+    tooltip: Option<TreeViewTooltip>,
+    on_click: Option<TreeViewClickHandler>,
+    on_toggle: Option<TreeViewClickHandler>,
+}
+
+impl TreeViewItem {
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            expanded: false,
+            selected: false,
+            disabled: false,
+            root_item: false,
+            tooltip: None,
+            on_click: None,
+            on_toggle: None,
+        }
+    }
+
+    pub fn expanded(mut self, expanded: bool) -> Self {
+        self.expanded = expanded;
+        self
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn root_item(mut self, root_item: bool) -> Self {
+        self.root_item = root_item;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_toggle(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_toggle = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for TreeViewItem {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let item_size = px(28.0);
+        let indent_line = div()
+            .flex()
+            .flex_none()
+            .h(item_size)
+            .w(px(22.0))
+            .justify_center()
+            .child(div().w(px(1.0)).h_full().bg(color(theme::chrome_border())));
+
+        let mut row = div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .w_full()
+            .h(item_size)
+            .pl(px(4.0))
+            .pr(px(4.0))
+            .gap(px(6.0))
+            .rounded(px(4.0))
+            .text_color(color(theme::text()));
+
+        if self.disabled {
+            row = row.opacity(0.5);
+        } else {
+            row = row
+                .cursor_pointer()
+                .hover(|style| style.bg(color(theme::hover_bg())));
+        }
+        if self.selected {
+            row = row.bg(color(theme::chip_active_bg()));
+        }
+        if let Some(on_click) = self.on_click.filter(|_| !self.disabled) {
+            row = row.on_click(on_click);
+        }
+        if let Some(tooltip) = self.tooltip {
+            row = row.tooltip(tooltip);
+        }
+
+        if self.root_item {
+            let disclosure = Disclosure::new("tvi-disclosure", self.expanded);
+            let disclosure = match self.on_toggle {
+                Some(handler) => disclosure.on_click(handler),
+                None => disclosure,
+            };
+            row = row
+                .child(div().flex_none().child(disclosure))
+                .child(Label::new(self.label));
+        } else {
+            row = row.child(indent_line).child(Label::new(self.label));
+        }
+        row
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tree_view_item_builders_set_fields() {
+        let tvi = TreeViewItem::new("file", "main.rs")
+            .expanded(true)
+            .selected(true)
+            .disabled(false)
+            .root_item(true)
+            .on_click(|_, _, _| {})
+            .on_toggle(|_, _, _| {});
+        assert_eq!(tvi.label.as_ref(), "main.rs");
+        assert!(tvi.expanded && tvi.selected && tvi.root_item);
+        assert!(!tvi.disabled);
+        assert!(tvi.on_click.is_some());
+        assert!(tvi.on_toggle.is_some());
+    }
 
     #[test]
     fn diff_stat_builders_set_fields() {
