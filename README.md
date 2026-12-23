@@ -208,6 +208,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
     - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
+    - 自動アップデート（上流の WinGUp / `gup.exe` 相当）: 不要と判断し未実装（`--version` と About のみ）
 
 ## MCP サーバ（`npp-mcp`）
 
