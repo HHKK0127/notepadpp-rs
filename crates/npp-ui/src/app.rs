@@ -2755,8 +2755,7 @@ impl NotepadApp {
                     ))
                     .child(settings_row(
                         self.loc.get("column.number"),
-                        toggle_chip(
-                            if number { "On" } else { "Off" },
+                        toggle_switch(
                             "col-number",
                             number,
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5078,8 +5077,7 @@ impl NotepadApp {
                     ))
                     .child(settings_row(
                         self.loc.get("print.header"),
-                        toggle_chip(
-                            if ps.header { "On" } else { "Off" },
+                        toggle_switch(
                             "set-print-header",
                             ps.header,
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5229,8 +5227,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.use_spaces"),
-                                toggle_chip(
-                                    if use_spaces { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-spaces",
                                     use_spaces,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5242,8 +5239,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_indent"),
-                                toggle_chip(
-                                    if auto_indent { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-autoindent",
                                     auto_indent,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5255,8 +5251,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.backspace_unindent"),
-                                toggle_chip(
-                                    if backspace_unindent { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-bs-unindent",
                                     backspace_unindent,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5269,8 +5264,7 @@ impl NotepadApp {
                             .child(settings_section(self.loc.get("section.display")))
                             .child(settings_row(
                                 self.loc.get("settings.show_line_numbers"),
-                                toggle_chip(
-                                    if show_line_numbers { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-linenum",
                                     show_line_numbers,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5282,12 +5276,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("menu.show_whitespace"),
-                                toggle_chip(
-                                    if self.settings_draft.show_whitespace {
-                                        "On"
-                                    } else {
-                                        "Off"
-                                    },
+                                toggle_switch(
                                     "set-ws",
                                     self.settings_draft.show_whitespace,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5299,12 +5288,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("menu.show_eol"),
-                                toggle_chip(
-                                    if self.settings_draft.show_eol {
-                                        "On"
-                                    } else {
-                                        "Off"
-                                    },
+                                toggle_switch(
                                     "set-eol-sym",
                                     self.settings_draft.show_eol,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5316,8 +5300,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.word_wrap"),
-                                toggle_chip(
-                                    if word_wrap { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-wrap",
                                     word_wrap,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5329,8 +5312,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.highlight_active_line"),
-                                toggle_chip(
-                                    if highlight_active_line { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-active-line",
                                     highlight_active_line,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5342,8 +5324,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_completion"),
-                                toggle_chip(
-                                    if auto_completion { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-autocomplete",
                                     auto_completion,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5453,8 +5434,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.scroll_beyond_last_line"),
-                                toggle_chip(
-                                    if scroll_bl { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-scroll-bl",
                                     scroll_bl,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5466,8 +5446,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.multi_line_tab"),
-                                toggle_chip(
-                                    if multi_line_tab { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-mlt-line-tab",
                                     multi_line_tab,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5479,8 +5458,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.show_wrap_marker"),
-                                toggle_chip(
-                                    if show_wrap_marker { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-wrap-marker",
                                     show_wrap_marker,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5520,8 +5498,7 @@ impl NotepadApp {
                             .child(settings_section(self.loc.get("section.misc")))
                             .child(settings_row(
                                 self.loc.get("settings.detect_encoding"),
-                                toggle_chip(
-                                    if detect_encoding { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-detect",
                                     detect_encoding,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5533,8 +5510,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_save"),
-                                toggle_chip(
-                                    if auto_save { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-autosave",
                                     auto_save,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5546,8 +5522,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.spell_check"),
-                                toggle_chip(
-                                    if spell_check { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-spellcheck",
                                     spell_check,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5559,12 +5534,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_close"),
-                                toggle_chip(
-                                    if self.settings_draft.auto_close_brackets {
-                                        "On"
-                                    } else {
-                                        "Off"
-                                    },
+                                toggle_switch(
                                     "set-autoclose",
                                     self.settings_draft.auto_close_brackets,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -5598,8 +5568,7 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.remember_session"),
-                                toggle_chip(
-                                    if remember_last_session { "On" } else { "Off" },
+                                toggle_switch(
                                     "set-session",
                                     remember_last_session,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
@@ -7940,6 +7909,14 @@ fn toggle_chip(
         .bg_color(bg)
         .border_color(border)
         .on_click(on_click)
+}
+
+fn toggle_switch(
+    id: &'static str,
+    on: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    crate::components::Switch::new(id, on).on_click(on_click)
 }
 
 fn status_chip(

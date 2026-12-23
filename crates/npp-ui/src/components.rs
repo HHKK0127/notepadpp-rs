@@ -16,6 +16,7 @@
 //! * [`Callout`] — `crates/ui/src/components/callout.rs`
 //! * [`Chip`] — `crates/ui/src/components/chip.rs`
 //! * [`Button`] — `crates/ui/src/components/button/button.rs` and `button_like.rs`
+//! * [`Switch`] — `crates/ui/src/components/toggle.rs` (`Switch` part)
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1252,6 +1253,165 @@ impl RenderOnce for Button {
     }
 }
 
+/// Where a [`Switch`] draws its label relative to the track.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SwitchLabelPosition {
+    Start,
+    #[default]
+    End,
+}
+
+/// Track colour of a [`Switch`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SwitchColor {
+    #[default]
+    Accent,
+    Custom(u32),
+}
+
+type SwitchTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+type SwitchClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// An on/off switch with a sliding thumb and an optional label.
+///
+/// Ported from the `Switch` part of zed's `toggle.rs` (the checkbox and
+/// toggle-group parts are not included).
+#[derive(gpui::IntoElement)]
+pub struct Switch {
+    id: ElementId,
+    is_on: bool,
+    disabled: bool,
+    label: Option<SharedString>,
+    label_position: SwitchLabelPosition,
+    full_width: bool,
+    color: SwitchColor,
+    tooltip: Option<SwitchTooltip>,
+    on_click: Option<SwitchClickHandler>,
+}
+
+impl Switch {
+    pub fn new(id: impl Into<ElementId>, is_on: bool) -> Self {
+        Self {
+            id: id.into(),
+            is_on,
+            disabled: false,
+            label: None,
+            label_position: SwitchLabelPosition::default(),
+            full_width: false,
+            color: SwitchColor::default(),
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    pub fn label_position(mut self, position: SwitchLabelPosition) -> Self {
+        self.label_position = position;
+        self
+    }
+
+    pub fn full_width(mut self, full: bool) -> Self {
+        self.full_width = full;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn color(mut self, color: SwitchColor) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    /// Called with the click event; the caller owns the next state.
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for Switch {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let accent = match self.color {
+            SwitchColor::Accent => theme::accent(),
+            SwitchColor::Custom(rgb) => rgb,
+        };
+        let (track_bg, track_border) = if self.is_on {
+            (color(accent).opacity(0.35), color(accent))
+        } else {
+            (color(theme::surface_alt()), color(theme::chrome_border()))
+        };
+        let thumb_opacity = match (self.is_on, self.disabled) {
+            (_, true) => 0.2,
+            (true, false) => 1.0,
+            (false, false) => 0.5,
+        };
+        let track = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .w(px(32.0))
+            .h(px(18.0))
+            .px(px(2.0))
+            .rounded_full()
+            .border_1()
+            .border_color(track_border)
+            .bg(track_bg)
+            .when(self.is_on, |d| d.justify_end())
+            .when(!self.is_on, |d| d.justify_start())
+            .child(
+                div()
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .rounded_full()
+                    .bg(color(theme::text()))
+                    .opacity(thumb_opacity),
+            );
+
+        let mut row = div().id(self.id).flex().items_center().gap(px(6.0));
+        if self.full_width {
+            row = row.w_full().justify_between();
+        }
+        if self.label_position == SwitchLabelPosition::Start
+            && let Some(label) = self.label.clone()
+        {
+            row = row.child(label);
+        }
+        row = row.child(track);
+        if self.label_position == SwitchLabelPosition::End
+            && let Some(label) = self.label
+        {
+            row = row.child(label);
+        }
+        if self.disabled {
+            row = row.opacity(0.5);
+        } else {
+            row = row.cursor_pointer();
+            if let Some(on_click) = self.on_click {
+                row = row.on_click(on_click);
+            }
+            if let Some(tooltip) = self.tooltip {
+                row = row.tooltip(tooltip);
+            }
+        }
+        row
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1266,6 +1426,27 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn switch_builders_set_fields() {
+        let sw = Switch::new("auto-save", true)
+            .label("Auto save")
+            .label_position(SwitchLabelPosition::Start)
+            .full_width(true)
+            .disabled(true)
+            .color(SwitchColor::Custom(0x336699));
+        assert!(sw.is_on);
+        assert_eq!(sw.label.as_deref(), Some("Auto save"));
+        assert_eq!(sw.label_position, SwitchLabelPosition::Start);
+        assert!(sw.full_width);
+        assert!(sw.disabled);
+        assert_eq!(sw.color, SwitchColor::Custom(0x336699));
+        assert_eq!(
+            Switch::new("x", false).label_position,
+            SwitchLabelPosition::End
+        );
+        assert_eq!(SwitchColor::default(), SwitchColor::Accent);
     }
 
     #[test]
