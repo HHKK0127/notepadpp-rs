@@ -5,6 +5,7 @@ pub mod editor_view;
 pub mod fonts;
 pub mod macros;
 pub mod markdown_preview;
+pub mod oklab;
 pub mod text_input;
 pub mod theme;
 

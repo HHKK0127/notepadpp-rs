@@ -50,7 +50,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 折り返し（word wrap）: 設定で有効化すると長い行をウィンドウ幅で折り返し表示（仮想化・キャレット・マウス位置・選択に対応）
   - 矩形選択（カラムモード）: Alt+ドラッグで列単位に選択し、その範囲の削除・置換・コピーが可能
   - 括弧対応: カーソル位置の括弧と対応する括弧をハイライト。Ctrl+B で対応する括弧へ移動。開き括弧の入力で閉じ括弧を自動挿入、閉じ括弧の入力でスキップ
-  - 自動補完: 単語を 2 文字以上入力すると、言語キーワードと文書内の単語から候補ポップアップを表示。Tab / Enter で確定、上下キーで選択、Esc で閉じる
+  - 自動補完: 単語を 2 文字以上入力すると、言語キーワードと文書内の単語から候補ポップアップを表示。候補は fuzzy スコア（語頭・区切り・camelCase 境界・連続一致を加点）で並べ替え（`npp-core::fuzzy`）。Tab / Enter で確定、上下キーで選択、Esc で閉じる
   - 折りたたみ（フォールディング）: インデントに基づく折りたたみ。ガター左のマーカー（▾/▸）をクリック、または Ctrl+Alt+F で現在のブロックを折りたたみ。Alt+0 ですべて折りたたみ、Alt+Shift+0 ですべて展開
   - 複数キャレット: Ctrl+Alt+↓ / Ctrl+Alt+↑ で上下にキャレットを追加、Ctrl+クリックで任意の位置に追加。入力・Backspace・Delete・貼り付けは全キャレットに適用（カーソル移動や Esc で解除）
   - 現在行ハイライト、行操作（複製・削除・上下移動）、インデント/アンインデント、自動インデント、タブ⇔スペース
@@ -194,7 +194,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に保存）。SFTP / クラウドは未対応
   - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・ヘッダーをダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）
-  - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を輝度適応
+  - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
@@ -378,5 +378,9 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
   文字コードタグ・シェバン判定）は
   [Notepad3](https://github.com/rizonesoft/Notepad3)（BSD 3-Clause License）から
   移植しました。
+- `crates/npp-core/src/fuzzy.rs`（fuzzy マッチング）と
+  `crates/npp-ui/src/oklab.rs`（Oklab 色空間）は
+  [microsoft/edit](https://github.com/microsoft/edit)（MIT License,
+  Copyright (c) Microsoft Corporation）から移植しました。
 
 いずれも各ファイル冒頭に帰属を明記しています。

@@ -140,24 +140,13 @@ pub fn palette() -> &'static Palette {
 }
 
 /// Brighten dark syntax colours so they stay readable on the dark editor
-/// background. Light-theme colours are returned unchanged.
+/// background, keeping hue and chroma (Oklab lightness). Light-theme colours
+/// are returned unchanged.
 pub fn adapt_syntax_color(color: u32) -> u32 {
     if !is_dark() {
         return color;
     }
-    let r = (color >> 16) & 0xFF;
-    let g = (color >> 8) & 0xFF;
-    let b = color & 0xFF;
-    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-    if lum >= 150.0 {
-        return color;
-    }
-    let target = 195.0;
-    let t = ((target - lum) / (255.0 - lum)).clamp(0.0, 0.85);
-    let nr = (r as f32 + (255.0 - r as f32) * t).round() as u32;
-    let ng = (g as f32 + (255.0 - g as f32) * t).round() as u32;
-    let nb = (b as f32 + (255.0 - b as f32) * t).round() as u32;
-    (nr << 16) | (ng << 8) | nb
+    crate::oklab::lighten(color, 0.72)
 }
 
 pub fn editor_bg() -> u32 {

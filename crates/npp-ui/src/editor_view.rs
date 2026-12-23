@@ -509,21 +509,31 @@ impl EditorView {
             cx.notify();
             return;
         }
-        let lower = prefix.to_lowercase();
-        let items: Vec<String> = self
-            .word_cache
-            .as_ref()
-            .map(|c| {
-                c.words
+        // Rank candidates by fuzzy score (a contiguous substring match, scored
+        // with word-boundary/case bonuses) so the closest completions come
+        // first. Prefix matches win because the start of a word is boosted.
+        let items: Vec<String> = match &self.word_cache {
+            Some(cache) => {
+                let mut scored: Vec<(i32, &String)> = cache
+                    .words
                     .iter()
-                    .filter(|w| {
-                        w.to_lowercase().starts_with(&lower) && !w.eq_ignore_ascii_case(&prefix)
+                    .filter_map(|w| {
+                        if w.eq_ignore_ascii_case(&prefix) {
+                            return None;
+                        }
+                        let score = npp_core::fuzzy::score(w, &prefix);
+                        (score > 0).then_some((score, w))
                     })
+                    .collect();
+                scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+                scored
+                    .into_iter()
                     .take(MAX_COMPLETION)
-                    .cloned()
+                    .map(|(_, w)| w.clone())
                     .collect()
-            })
-            .unwrap_or_default();
+            }
+            None => Vec::new(),
+        };
         self.completion = if items.is_empty() {
             None
         } else {

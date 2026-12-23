@@ -16,6 +16,7 @@ pub mod eol;
 pub mod filevars;
 pub mod filewatch;
 pub mod find;
+pub mod fuzzy;
 pub mod ipc;
 pub mod kana;
 pub mod language;
