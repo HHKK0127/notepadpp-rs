@@ -5,6 +5,10 @@
 //! code-page fallback driven by [`encoding_rs`] (the WHATWG encoding set, which
 //! covers the code pages Notepad++ exposes in its Encoding menu).
 //!
+//! UTF-16 detection without a BOM is ported from notepad4's
+//! `DetectUTF16LatinExt` (`src/EditEncoding.cpp`, BSD 3-Clause,
+//! Copyright © Zufu Liu and contributors).
+//!
 //! Differences from Notepad++ (Boost/Windows code pages) are documented below:
 //! the OEM/DOS code pages that the WHATWG set does not define (437, 720, 737,
 //! 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 869) are decoded
@@ -225,7 +229,14 @@ const UTF16BE_BOM: &[u8] = &[0xFE, 0xFF];
 
 /// Detect the encoding of `bytes`.
 ///
-/// Order matches Notepad++'s loader: BOMs first, then valid UTF-8, then ANSI.
+/// Order: BOMs, then UTF-16 without a BOM, then valid UTF-8, then ANSI.
+/// The UTF-16 step follows notepad4's `DetectUTF16LatinExt` heuristic
+/// (`src/EditEncoding.cpp`, BSD-3-Clause).
+///
+/// Multi-byte code pages (Shift_JIS / GBK / Big5 / EUC-KR) are **not**
+/// auto-detected: the same bytes often decode cleanly as several of them
+/// (a GBK byte pair is also valid EUC-KR), so a wrong guess is worse than the
+/// ANSI default. Use the status-bar encoding menu to pick one explicitly.
 pub fn detect_encoding(bytes: &[u8]) -> Encoding {
     if bytes.starts_with(UTF8_BOM) {
         Encoding::Utf8Bom
@@ -233,10 +244,58 @@ pub fn detect_encoding(bytes: &[u8]) -> Encoding {
         Encoding::Utf16Le
     } else if bytes.starts_with(UTF16BE_BOM) {
         Encoding::Utf16Be
+    } else if let Some(enc) = detect_utf16_without_bom(bytes) {
+        enc
     } else if std::str::from_utf8(bytes).is_ok() {
         Encoding::Utf8
     } else {
         Encoding::Ansi
+    }
+}
+
+/// Detect UTF-16 without a BOM, ported from notepad4's `DetectUTF16LatinExt`:
+/// for U+0000..U+07FF text one byte of every 16-bit unit is 0x00..0x07 (the
+/// unit's high byte), so `unit & 0xF800 == 0` holds for every unit under the
+/// correct endianness. Checked before UTF-8 because pure-ASCII UTF-16 is also
+/// valid UTF-8 (bytes with NULs), and the printable-text guard keeps binary
+/// data from matching.
+fn detect_utf16_without_bom(bytes: &[u8]) -> Option<Encoding> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let units = |le: bool| -> Vec<u16> {
+        bytes
+            .chunks(2)
+            .map(|p| {
+                if le {
+                    u16::from_le_bytes([p[0], p[1]])
+                } else {
+                    u16::from_be_bytes([p[0], p[1]])
+                }
+            })
+            .collect()
+    };
+    let looks_utf16 = |le: bool| -> bool {
+        let u = units(le);
+        // Every unit's high byte must be 0x00..0x07 (U+0000..U+07FF).
+        if !u.iter().all(|&unit| unit & 0xF800 == 0) {
+            return false;
+        }
+        // Most units must be printable text, not control/binary bytes.
+        let good = u
+            .iter()
+            .filter(|&&unit| {
+                unit == 0x09 || unit == 0x0A || unit == 0x0D || (0x20..0x0800).contains(&unit)
+            })
+            .count();
+        !u.is_empty() && good * 2 >= u.len()
+    };
+    if looks_utf16(true) {
+        Some(Encoding::Utf16Le)
+    } else if looks_utf16(false) {
+        Some(Encoding::Utf16Be)
+    } else {
+        None
     }
 }
 
@@ -382,6 +441,26 @@ mod tests {
     #[test]
     fn detects_utf8_without_bom() {
         assert_eq!(detect_encoding("hello 世界".as_bytes()), Encoding::Utf8);
+    }
+
+    #[test]
+    fn detects_utf16_without_bom() {
+        // "hello" as UTF-16LE / BE (no BOM).
+        let le: Vec<u8> = "hello".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = "hello".encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert_eq!(detect_encoding(&le), Encoding::Utf16Le);
+        assert_eq!(detect_encoding(&be), Encoding::Utf16Be);
+        // A Latin-1 range string (é = U+00E9) is still within U+07FF.
+        let le2: Vec<u8> = "café".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(detect_encoding(&le2), Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn detects_multibyte_code_pages() {
+        // Multi-byte code pages are intentionally not auto-detected (a wrong
+        // guess is worse than ANSI): see `detect_encoding`'s doc comment.
+        let bytes = encode("日本語のテキスト", Encoding::CodePage(932));
+        assert_eq!(detect_encoding(&bytes), Encoding::Ansi);
     }
 
     #[test]

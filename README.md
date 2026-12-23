@@ -67,6 +67,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - Find in Files（Ctrl+Shift+F / Search メニュー）: フォルダを再帰走査して一致行を一覧表示し、クリックで該当ファイルの該当行へ（`npp-core::find_in_files`。バイナリ・5MB 超・隠しは除外）
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
+  - BOM 検出に加え、**BOM なし UTF-16** を自動判定（notepad4 の `DetectUTF16LatinExt` ヒューリスティックを移植）。多バイトコードページ（Shift_JIS / GBK / Big5 / EUC-KR）は誤検出しやすいため自動判定せず、ステータスバーの文字コードメニューから明示的に選択する
 - 改行コード検出・変換（LF / CRLF / CR）と、行ごとの EOL 保持（混在 EOL をそのまま保存）
 - Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
 - 未保存タブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
@@ -365,4 +366,8 @@ Notepad++ のライセンス条項（COPYING）をそのまま含んでいます
 
 - `crates/npp-core/src/kana.rs`（日本語検索の折り畳みとローマ字→かな変換）は
   [Rmemo](https://github.com/hirosugu415/Rmemo)（MIT License）から移植しました。
-  各ファイル冒頭に帰属を明記しています。
+- `crates/npp-core/src/encoding.rs` の BOM なし UTF-16 検出は
+  [notepad4](https://github.com/zufuliu/notepad4)（BSD 3-Clause License）の
+  `DetectUTF16LatinExt` から移植しました。
+
+いずれも各ファイル冒頭に帰属を明記しています。
