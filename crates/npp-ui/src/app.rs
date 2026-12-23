@@ -2288,18 +2288,13 @@ impl NotepadApp {
             );
             if !pinned {
                 container = container.child(
-                    div()
-                        .id(("tab-close", i))
-                        .flex()
-                        .items_center()
-                        .h(px(30.0))
-                        .px(px(6.0))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                    crate::components::IconButton::new(("tab-close", i), "×")
+                        .style(crate::components::ButtonStyle::Transparent)
+                        .size(crate::components::ButtonSize::Compact)
+                        .tooltip(crate::components::Tooltip::text("Close tab"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.request_close_tab(i, window, cx)
-                        }))
-                        .child("×"),
+                        })),
                 );
             }
             row = row.child(container);
@@ -4785,16 +4780,13 @@ impl NotepadApp {
                 );
                 if !is_dir {
                     row = row.child(
-                        div()
-                            .id(("rf-del", i))
-                            .px(px(6.0))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::danger_bg())))
+                        crate::components::IconButton::new(("rf-del", i), "✕")
+                            .style(crate::components::ButtonStyle::Transparent)
+                            .size(crate::components::ButtonSize::Compact)
+                            .hover_background(theme::danger_bg())
                             .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
                                 this.remote_delete(&name_del, cx);
-                            }))
-                            .child("✕"),
+                            })),
                     );
                 }
                 row.into_any_element()

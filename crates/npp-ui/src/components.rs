@@ -18,6 +18,7 @@
 //! * [`Button`] — `crates/ui/src/components/button/button.rs` and `button_like.rs`
 //! * [`Switch`] — `crates/ui/src/components/toggle.rs` (`Switch` part)
 //! * [`KeybindingHint`] — `crates/ui/src/components/keybinding_hint.rs`
+//! * [`IconButton`] — `crates/ui/src/components/button/icon_button.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1192,6 +1193,163 @@ impl Button {
     }
 }
 
+/// Resolve a [`ButtonStyle`] to `(background, optional border, text colour)`.
+fn button_colors(style: ButtonStyle) -> (Hsla, Option<Hsla>, Hsla) {
+    match style {
+        ButtonStyle::Filled => (color(theme::surface_alt()), None, color(theme::text())),
+        ButtonStyle::Tinted(tint) => {
+            let c = color(tint.rgb());
+            (c.opacity(0.15), Some(c), c)
+        }
+        ButtonStyle::Outlined => (
+            color(theme::surface()),
+            Some(color(theme::chrome_border())),
+            color(theme::text()),
+        ),
+        ButtonStyle::OutlinedGhost => (
+            gpui::transparent_black(),
+            Some(color(theme::chrome_border())),
+            color(theme::text()),
+        ),
+        ButtonStyle::Subtle => (color(theme::surface()), None, color(theme::text())),
+        ButtonStyle::Transparent => (gpui::transparent_black(), None, color(theme::text())),
+    }
+}
+
+/// Shape of an [`IconButton`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IconButtonShape {
+    /// Width equals height (a square hit target).
+    Square,
+    /// Uses the shared button padding.
+    #[default]
+    Wide,
+}
+
+type IconTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+type IconClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A compact button showing a single text glyph.
+///
+/// Ported from zed's `IconButton` (which relies on an icon asset set); this
+/// version renders a text glyph instead so no icon assets are required.
+#[derive(gpui::IntoElement)]
+pub struct IconButton {
+    id: ElementId,
+    glyph: SharedString,
+    shape: IconButtonShape,
+    style: ButtonStyle,
+    size: ButtonSize,
+    disabled: bool,
+    icon_color: Option<u32>,
+    hover_background: Option<u32>,
+    tooltip: Option<IconTooltip>,
+    on_click: Option<IconClickHandler>,
+}
+
+impl IconButton {
+    pub fn new(id: impl Into<ElementId>, glyph: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            glyph: glyph.into(),
+            shape: IconButtonShape::default(),
+            style: ButtonStyle::Subtle,
+            size: ButtonSize::default(),
+            disabled: false,
+            icon_color: None,
+            hover_background: None,
+            tooltip: None,
+            on_click: None,
+        }
+    }
+
+    pub fn shape(mut self, shape: IconButtonShape) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    pub fn style(mut self, style: ButtonStyle) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn size(mut self, size: ButtonSize) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Override the glyph colour (`0xRRGGBB`).
+    pub fn icon_color(mut self, rgb: u32) -> Self {
+        self.icon_color = Some(rgb);
+        self
+    }
+
+    /// Override the hover background (`0xRRGGBB`).
+    pub fn hover_background(mut self, rgb: u32) -> Self {
+        self.hover_background = Some(rgb);
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for IconButton {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let (bg, border, fg) = button_colors(self.style);
+        let fg = self.icon_color.map(color).unwrap_or(fg);
+        let height = self.size.height();
+        let hover_bg = color(self.hover_background.unwrap_or_else(theme::hover_bg));
+        let mut el = div()
+            .id(self.id)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(height)
+            .rounded(px(4.0))
+            .bg(bg)
+            .text_color(fg);
+        el = match self.shape {
+            IconButtonShape::Square => el.w(height),
+            IconButtonShape::Wide => el.px(self.size.padding_x()),
+        };
+        if let Some(border) = border {
+            el = el.border_1().border_color(border);
+        }
+        if self.disabled {
+            el = el.opacity(0.5);
+        } else {
+            el = el
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_bg))
+                .active(|style| style.bg(color(theme::chip_active_bg())));
+            if let Some(on_click) = self.on_click {
+                el = el.on_click(on_click);
+            }
+            if let Some(tooltip) = self.tooltip {
+                el = el.tooltip(tooltip);
+            }
+        }
+        el.child(self.glyph)
+    }
+}
+
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let style = if self.selected {
@@ -1199,25 +1357,7 @@ impl RenderOnce for Button {
         } else {
             self.style
         };
-        let (bg, border, fg): (Hsla, Option<Hsla>, Hsla) = match style {
-            ButtonStyle::Filled => (color(theme::surface_alt()), None, color(theme::text())),
-            ButtonStyle::Tinted(tint) => {
-                let c = color(tint.rgb());
-                (c.opacity(0.15), Some(c), c)
-            }
-            ButtonStyle::Outlined => (
-                color(theme::surface()),
-                Some(color(theme::chrome_border())),
-                color(theme::text()),
-            ),
-            ButtonStyle::OutlinedGhost => (
-                gpui::transparent_black(),
-                Some(color(theme::chrome_border())),
-                color(theme::text()),
-            ),
-            ButtonStyle::Subtle => (color(theme::surface()), None, color(theme::text())),
-            ButtonStyle::Transparent => (gpui::transparent_black(), None, color(theme::text())),
-        };
+        let (bg, border, fg) = button_colors(style);
         let mut el = div()
             .id(self.id)
             .flex()
@@ -1492,6 +1632,24 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn icon_button_builders_set_fields() {
+        let b = IconButton::new(("tab-close", 1usize), "×")
+            .shape(IconButtonShape::Square)
+            .style(ButtonStyle::Transparent)
+            .size(ButtonSize::Compact)
+            .icon_color(0xAA0000)
+            .hover_background(0x330000)
+            .disabled(false);
+        assert_eq!(b.glyph.as_ref(), "×");
+        assert_eq!(b.shape, IconButtonShape::Square);
+        assert_eq!(b.style, ButtonStyle::Transparent);
+        assert_eq!(b.size, ButtonSize::Compact);
+        assert_eq!(b.icon_color, Some(0xAA0000));
+        assert_eq!(b.hover_background, Some(0x330000));
+        assert_eq!(IconButtonShape::default(), IconButtonShape::Wide);
     }
 
     #[test]
