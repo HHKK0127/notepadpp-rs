@@ -21,6 +21,7 @@
 //! * [`IconButton`] — `crates/ui/src/components/button/icon_button.rs`
 //! * [`Label`] — `crates/ui/src/components/label/label.rs` and `label_like.rs`
 //! * [`ListItem`] — `crates/ui/src/components/list/list_item.rs`
+//! * [`GradientFade`] — `crates/ui/src/components/gradient_fade.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -2114,6 +2115,59 @@ impl RenderOnce for ListItem {
     }
 }
 
+/// A gradient overlay that fades from a solid colour to transparent.
+///
+/// Ported from zed's `GradientFade`; useful for indicating scrollable
+/// content on the right edge of panels and lists.
+#[derive(gpui::IntoElement)]
+pub struct GradientFade {
+    width: Pixels,
+    color: u32,
+    right: Pixels,
+    gradient_stop: f32,
+}
+
+impl GradientFade {
+    pub fn new(width: Pixels, color: u32) -> Self {
+        Self {
+            width,
+            color,
+            right: px(0.0),
+            gradient_stop: 0.6,
+        }
+    }
+
+    /// Offset from the right edge of the parent.
+    pub fn right(mut self, right: Pixels) -> Self {
+        self.right = right;
+        self
+    }
+
+    /// Fraction of the width where the gradient reaches full opacity (default 0.6).
+    pub fn gradient_stop(mut self, stop: f32) -> Self {
+        self.gradient_stop = stop;
+        self
+    }
+}
+
+impl RenderOnce for GradientFade {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let c = color(self.color);
+        div()
+            .id("gradient-fade")
+            .absolute()
+            .top_0()
+            .right(self.right)
+            .w(self.width)
+            .h_full()
+            .bg(gpui::linear_gradient(
+                90.0,
+                gpui::linear_color_stop(gpui::transparent_black(), 0.0),
+                gpui::linear_color_stop(c, self.gradient_stop),
+            ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2128,6 +2182,18 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn gradient_fade_builders_set_fields() {
+        let gf = GradientFade::new(px(48.0), 0x123456)
+            .right(px(8.0))
+            .gradient_stop(0.8);
+        assert_eq!(gf.width, px(48.0));
+        assert_eq!(gf.color, 0x123456);
+        assert_eq!(gf.right, px(8.0));
+        assert_eq!(gf.gradient_stop, 0.8);
+        assert_eq!(GradientFade::new(px(32.0), 0).gradient_stop, 0.6);
     }
 
     #[test]
