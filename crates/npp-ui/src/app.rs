@@ -3067,21 +3067,20 @@ impl NotepadApp {
                                     npp_core::OutlineKind::Heading => "#",
                                 };
                                 items.push(
-                                    div()
-                                        .id(("outline-item", i))
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                                    crate::components::ListItem::new(("outline-item", i))
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.goto_line(line, window, cx);
                                             },
                                         ))
-                                        .child(format!("{marker} {}", entry.name)),
+                                        .child(
+                                            crate::components::Label::new(format!(
+                                                "{marker} {}",
+                                                entry.name
+                                            ))
+                                            .truncate(),
+                                        )
+                                        .into_any_element(),
                                 );
                             }
                             items
@@ -4760,35 +4759,18 @@ impl NotepadApp {
                 } else {
                     format!("{name}  ({size} B)")
                 };
-                let mut row = div()
-                    .id(("rf", i))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme::hover_bg())));
                 let name_open = name.clone();
-                row = row.child(
-                    div()
-                        .id(("rf-open", i))
-                        .flex_1()
-                        .min_w_0()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
-                            if is_dir {
-                                this.remote_cd(&name_open, cx);
-                            } else {
-                                this.remote_open_file(&name_open, cx);
-                            }
-                        }))
-                        .child(label),
-                );
+                let mut row = crate::components::ListItem::new(("rf", i))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        if is_dir {
+                            this.remote_cd(&name_open, cx);
+                        } else {
+                            this.remote_open_file(&name_open, cx);
+                        }
+                    }))
+                    .child(crate::components::Label::new(label).truncate());
                 if !is_dir {
-                    row = row.child(
+                    row = row.end_slot(
                         crate::components::IconButton::new(("rf-del", i), "✕")
                             .style(crate::components::ButtonStyle::Transparent)
                             .size(crate::components::ButtonSize::Compact)
@@ -6370,14 +6352,7 @@ impl NotepadApp {
                                     m.text
                                 );
                                 items.push(
-                                    div()
-                                        .id(("fif-row", i))
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .whitespace_nowrap()
-                                        .truncate()
-                                        .cursor_pointer()
-                                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                                    crate::components::ListItem::new(("fif-row", i))
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
                                                 this.open_at_line(path.clone(), line, cx);
@@ -6386,7 +6361,8 @@ impl NotepadApp {
                                                 cx.notify();
                                             },
                                         ))
-                                        .child(label),
+                                        .child(crate::components::Label::new(label).truncate())
+                                        .into_any_element(),
                                 );
                             }
                             items

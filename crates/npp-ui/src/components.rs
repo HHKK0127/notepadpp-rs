@@ -20,6 +20,7 @@
 //! * [`KeybindingHint`] — `crates/ui/src/components/keybinding_hint.rs`
 //! * [`IconButton`] — `crates/ui/src/components/button/icon_button.rs`
 //! * [`Label`] — `crates/ui/src/components/label/label.rs` and `label_like.rs`
+//! * [`ListItem`] — `crates/ui/src/components/list/list_item.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -1884,6 +1885,235 @@ impl RenderOnce for Label {
     }
 }
 
+/// Vertical padding preset of a [`ListItem`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ListItemSpacing {
+    #[default]
+    Dense,
+    ExtraDense,
+    Sparse,
+}
+
+/// Side of a focused [`ListItem`] that gets the accent border.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DockSide {
+    Left,
+    Right,
+}
+
+type ListItemTooltip = Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>;
+type ListItemClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// A selectable row for lists such as the outline or Find in Files results.
+///
+/// Ported from zed's `ListItem` without the on-hover slot swapping
+/// (`visible_on_hover` is unavailable in gpui 0.3.0) or disclosure toggle.
+#[derive(gpui::IntoElement)]
+pub struct ListItem {
+    id: ElementId,
+    selected: bool,
+    disabled: bool,
+    spacing: ListItemSpacing,
+    indent_level: usize,
+    indent_step_size: Pixels,
+    start_slot: Option<AnyElement>,
+    end_slot: Option<AnyElement>,
+    outlined: bool,
+    rounded: bool,
+    overflow_x: bool,
+    focused: bool,
+    dock: Option<DockSide>,
+    height: Option<Pixels>,
+    tooltip: Option<ListItemTooltip>,
+    on_click: Option<ListItemClickHandler>,
+    children: Vec<AnyElement>,
+}
+
+impl ListItem {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            selected: false,
+            disabled: false,
+            spacing: ListItemSpacing::default(),
+            indent_level: 0,
+            indent_step_size: px(12.0),
+            start_slot: None,
+            end_slot: None,
+            outlined: false,
+            rounded: false,
+            overflow_x: false,
+            focused: false,
+            dock: None,
+            height: None,
+            tooltip: None,
+            on_click: None,
+            children: Vec::new(),
+        }
+    }
+
+    pub fn selected(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub fn spacing(mut self, spacing: ListItemSpacing) -> Self {
+        self.spacing = spacing;
+        self
+    }
+
+    pub fn indent_level(mut self, level: usize) -> Self {
+        self.indent_level = level;
+        self
+    }
+
+    pub fn indent_step_size(mut self, size: Pixels) -> Self {
+        self.indent_step_size = size;
+        self
+    }
+
+    pub fn start_slot(mut self, element: impl IntoElement) -> Self {
+        self.start_slot = Some(element.into_any_element());
+        self
+    }
+
+    pub fn end_slot(mut self, element: impl IntoElement) -> Self {
+        self.end_slot = Some(element.into_any_element());
+        self
+    }
+
+    pub fn outlined(mut self) -> Self {
+        self.outlined = true;
+        self
+    }
+
+    pub fn rounded(mut self) -> Self {
+        self.rounded = true;
+        self
+    }
+
+    /// Let content extend past the row width instead of clipping it.
+    pub fn overflow_x(mut self) -> Self {
+        self.overflow_x = true;
+        self
+    }
+
+    pub fn focused(mut self, focused: bool) -> Self {
+        self.focused = focused;
+        self
+    }
+
+    pub fn dock(mut self, side: DockSide) -> Self {
+        self.dock = Some(side);
+        self
+    }
+
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = Some(height);
+        self
+    }
+
+    pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+}
+
+impl ParentElement for ListItem {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for ListItem {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let selectable = !self.disabled;
+        let mut row = div()
+            .id(self.id)
+            .flex()
+            .items_center()
+            .w_full()
+            .relative()
+            .px(px(8.0))
+            .ml(px(self.indent_level as f32 * self.indent_step_size.as_f32()));
+        row = match self.spacing {
+            ListItemSpacing::Dense => row.py(px(2.0)),
+            ListItemSpacing::ExtraDense => row.py(px(0.0)),
+            ListItemSpacing::Sparse => row.py(px(4.0)),
+        };
+        if let Some(height) = self.height {
+            row = row.h(height);
+        }
+        if self.focused {
+            row = row.border_1();
+            row = match self.dock {
+                Some(DockSide::Left) => row.border_l_2(),
+                Some(DockSide::Right) => row.border_r_2(),
+                None => row,
+            };
+            if selectable {
+                row = row.border_color(color(theme::accent()));
+            }
+        }
+        if self.selected {
+            row = row.bg(color(theme::chip_active_bg()));
+        }
+        if self.rounded || self.outlined {
+            row = row.rounded(px(4.0));
+        }
+        if self.outlined {
+            row = row
+                .border_1()
+                .border_color(color(theme::chrome_border()))
+                .overflow_hidden();
+        }
+        if selectable {
+            row = row
+                .hover(|style| style.bg(color(theme::hover_bg())))
+                .active(|style| style.bg(color(theme::chip_active_bg())));
+            if let Some(on_click) = self.on_click {
+                row = row.cursor_pointer().on_click(on_click);
+            }
+            if let Some(tooltip) = self.tooltip {
+                row = row.tooltip(tooltip);
+            }
+        } else {
+            row = row.opacity(0.5);
+        }
+        let mut content = div()
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w(px(0.0))
+            .gap(px(6.0));
+        if !self.overflow_x {
+            content = content.overflow_hidden();
+        }
+        if let Some(start_slot) = self.start_slot {
+            content = content.child(div().flex_shrink_0().child(start_slot));
+        }
+        content = content.children(self.children);
+        row = row.child(content);
+        if let Some(end_slot) = self.end_slot {
+            row = row.child(div().flex_shrink_0().child(end_slot));
+        }
+        row
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1898,6 +2128,32 @@ mod tests {
         assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
         assert_eq!(format_shortcut("escape"), "Esc");
         assert_eq!(format_shortcut(""), "");
+    }
+
+    #[test]
+    fn list_item_builders_set_fields() {
+        let item = ListItem::new(("outline-item", 1usize))
+            .selected(true)
+            .spacing(ListItemSpacing::Sparse)
+            .indent_level(2)
+            .indent_step_size(px(10.0))
+            .outlined()
+            .rounded()
+            .overflow_x()
+            .focused(true)
+            .dock(DockSide::Left)
+            .height(px(24.0))
+            .disabled(false);
+        assert!(item.selected);
+        assert_eq!(item.spacing, ListItemSpacing::Sparse);
+        assert_eq!(item.indent_level, 2);
+        assert_eq!(item.indent_step_size, px(10.0));
+        assert!(item.outlined && item.rounded && item.overflow_x);
+        assert!(item.focused);
+        assert_eq!(item.dock, Some(DockSide::Left));
+        assert_eq!(item.height, Some(px(24.0)));
+        assert!(!item.disabled);
+        assert_eq!(ListItemSpacing::default(), ListItemSpacing::Dense);
     }
 
     #[test]
