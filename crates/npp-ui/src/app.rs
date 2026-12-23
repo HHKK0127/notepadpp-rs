@@ -8074,19 +8074,11 @@ fn window_control_button(
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex_shrink_0()
-        .w(px(28.0))
-        .h(px(20.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::IconButton::new(id, label)
+        .shape(crate::components::IconButtonShape::Square)
+        .style(crate::components::ButtonStyle::Transparent)
+        .size(crate::components::ButtonSize::Compact)
         .on_click(on_click)
-        .child(label)
 }
 
 fn toolbar_button(
