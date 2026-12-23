@@ -1050,6 +1050,9 @@ impl EditorState {
             pieces.push(piece);
         }
         let mut changed = 0;
+        // Track the first selected line's end to detect whether the caret
+        // was on or after an insertion line and adjust accordingly.
+        let first_line_end = self.line_char_range(first).map(|(_, e)| e).unwrap_or(0);
         for (offset, piece) in pieces.iter().enumerate().rev() {
             let line = first + offset;
             let Some((line_start, line_end)) = self.line_char_range(line) else {
@@ -1062,10 +1065,22 @@ impl EditorState {
                 changed += 1;
             }
         }
-        // Restore the caret to where it was before the insertion.
+        // Adjust the caret forward by the net insertion length so it stays
+        // with the content rather than the original character index.
         let len = self.char_len();
-        self.anchor = anchor.min(len);
-        self.head = head.min(len);
+        let shift = pieces.iter().map(|p| p.len()).sum::<usize>();
+        self.anchor = (if anchor <= first_line_end {
+            anchor + shift
+        } else {
+            anchor
+        })
+        .min(len);
+        self.head = (if head <= first_line_end {
+            head + shift
+        } else {
+            head
+        })
+        .min(len);
         self.preferred_col = None;
         changed
     }
