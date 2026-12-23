@@ -1,14 +1,46 @@
 # notepadpp-rs
 
+**English** · [日本語](#notepadpp-rs-1)
+
+An unofficial, incremental port of [Notepad++](https://notepad-plus-plus.org/) from C++ to
+Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL first.
+
+> **Note**: This project is not affiliated with Notepad++ or Don Ho. Because it
+> references and ports code from Notepad++ (GPL-3.0), this project is also
+> licensed **GPL-3.0-or-later**.
+
+## Status (M0–M22 complete)
+
+- Workspace crates: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
+- Notepad++-style GPUI window: menu bar, toolbar, tab bar, virtualized editor, status bar
+- Syntax highlighting for **85 of 97 languages** (`langs.model.xml`), plus a UDL manager
+- Find/Replace (literal + regex), Find in Files, bookmarks, marks, incremental search
+- Multi-cursor, column selection, folding, autocompletion, brace matching, smart indent
+- Themes (light/dark/system), spell check (with Hunspell `.aff` affix expansion),
+  configurable settings dialog, installed-font picker
+- Workspaces (`.npp-work`), session restore, crash recovery, single-instance IPC
+- Markdown preview, document map, function list/outline, column editor, macro record/play
+- Compare, print to PDF (with print settings), FTP remote file browser
+- Built-in plugins (7) and a Rust/C-ABI plugin API; `npp-mcp` MCP server for AI agents
+
+See [docs/porting-plan.md](docs/porting-plan.md) for the roadmap and the Japanese
+sections below for details.
+
+---
+
+# notepadpp-rs
+
+[English](#notepadpp-rs) · **日本語**
+
 Notepad++ の C++ コードを Rust へ段階移植する非公式プロジェクトです。
 GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL で動作することを目指します。
 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M0〜M13 完了 / M14 レクサー本格移植が残り）
+## 現在の状態（M0〜M22 完了）
 
-- ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app`
+- ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
   - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run（F5 / Run メニュー））
   - ツールバー（New / Open / Save / Save As）
@@ -71,10 +103,9 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - レクサー（`npp-core::lexer`）
     - 行単位トークナイザ。行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）を持ち越し、行ごとにトークンと次行の状態を返す
     - `TokenKind`: `Default` / `Keyword` / `Type` / `Preprocessor` / `Number` / `String` / `Char` / `Operator` / `Comment` / `CommentLine` / `CommentDoc` / `Function`
-    - キーワードは `langs.model.xml` の `instre1` / `instre2` → `Keyword`、`type1`〜`type4` → `Type`。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
-    - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて Python・Markdown・コメント無しのデータ形式）。`langs.model.xml` の 41 言語で有効（例: C/C++/C#/Java/JS/JSON/Rust/Go/CSS/TS/Swift/PHP/ObjC/SQL/Haskell/Pascal/Python/Ruby/Perl/R/Tex/Erlang/MATLAB/Fortran/Lisp/PowerShell/YAML/TOML/ini/Makefile/HTML/XML など）
-    - `TokenKind::style_names()` が `WordsStyle` 名の候補を返し、色を引く
-    - JavaScript / TypeScript は正規表現リテラル `/…/flags` を `Regex` として字句解析（直前が値なら除算）。数値は 16/2/8 進・指数・接尾辞（`f32` / `u64` / `L` 等）に対応。数値は 16/2/8 進・指数・接尾辞（`f32` / `u64` / `L` 等）に対応。Python は文字列プレフィックス（`f"…"` / `r'…'` / `b"…"` / `rb"…"`）を、C 系は `#include <…>` / `#include "…"` のヘッダ名をそれぞれ 1 トークンとして扱う。Shell / Perl / Ruby はヒアドキュメント（`<<EOF` / `<<-EOF` / `<<'EOF'`）を終端行まで文字列として扱う。JS/TS のテンプレート文字列（`` `…` ``、行をまたいで保持）と Shell のバッククォートも文字列として扱う。Java / Kotlin / Scala / Groovy のテキストブロック（`"""…"""`）と C++ の raw 文字列（`R"(…)"`）にも対応。C# は verbatim / 補間文字列（`@"…"` / `$"…"`、`""` エスケープ）を、PHP はヒアドキュメント（`<<<EOT`）を終端行まで文字列として扱う。C# の生文字列（`"""…"""`）と Lua の長文字列（`[[…]]` / `[==[…]==]`、行をまたいで保持）にも対応。 Ruby / Perl は正規表現リテラル（`/…/i`）を `Regex` として扱う。SQL はドル引用文字列（`$$…$$` / `$tag$…$tag$`）に対応。 Rust のライフタイム（`'a` / `'static`、文字リテラル `'x'` とは区別）と、Ruby のパーセントリテラル（`%w[…]` / `%q(…)` / `%r{…}` / `%i[…]`）・Perl の引用リテラル（`q{…}` / `qq{…}` / `qw{…}` / `qr{…}` / `m{…}`）に対応。C# の verbatim 文字列は行をまたいで保持し、Perl の `s///` / `tr///` / `y///`（2部構成）にも対応。C# の補間付き生文字列（`$"""…"""`）も行をまたいで保持。Rust の raw 文字列（`r"…"` / `r#"…"#`、行をまたいで保持）と Go のバッククォート文字列にも対応。Swift の複数行文字列（`"""…"""`）と raw 文字列（`#"…"#` / `#"""…"""#`）にも対応。 GDScript / Nim の `"""…"""`、D のバッククォート文字列、Raku の `q{…}` 等の引用リテラルにも対応。 Haskell のネストしたブロックコメント（`{- … -}`）と D の `/+ … +/`（入れ子・複数行）にも対応。 Ruby の `=begin … =end` と Perl の POD（`=pod … =cut`）ブロックコメントにも対応。 D のトークン文字列（`q"(…)"` / `q"[…］"`）にも対応。 C++14 の `'` 桁区切り（`1'000'000`）とユーザー定義リテラル（`42_km` / `"hello"_s`）にも対応。 Shebang 行（`#!/usr/bin/env python`）をコメントとして扱う。 文書コメント（`///` `##` `/** */`）を CommentDoc として通常のコメントと色分けを分離。
+    - キーワードは `langs.model.xml` の `instre1` → `Keyword`、`instre2` → `Keyword2`、`type1`〜`type4` → `Type`〜`Type4`（`type5`〜`type8` は `Type`）。`TokenKind::style_names()` が言語ごとに適切な `WordsStyle` 名（`KEYWORD2` / `MATH INSTRUCTION` / `BUILTINS` / `DIRECTIVE` 等）を候補として返し、色を引く。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
+    - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて Python・Markdown・コメント無しのデータ形式）。`--` コメントの `ada` / `haskell` / `lua` / `sql` は CLike へ統合し、`diff` / `nfo` 等のコメント無し言語も CLike として字句解析。`langs.model.xml` の **97 言語中 85 言語**で有効
+    - JavaScript / TypeScript は正規表現リテラル `/…/flags` を `Regex` として字句解析（直前が値なら除算）。数値は 16/2/8 進・指数・接尾辞（`f32` / `u64` / `L` 等）に対応。Python は文字列プレフィックス（`f"…"` / `r'…'` / `b"…"` / `rb"…"`）を、C 系は `#include <…>` / `#include "…"` のヘッダ名をそれぞれ 1 トークンとして扱う。Shell / Perl / Ruby はヒアドキュメント（`<<EOF` / `<<-EOF` / `<<'EOF'`）を終端行まで文字列として扱う。JS/TS のテンプレート文字列（`` `…` ``、行をまたいで保持）と Shell のバッククォートも文字列として扱う。Java / Kotlin / Scala / Groovy のテキストブロック（`"""…"""`）と C++ の raw 文字列（`R"(…)"`）にも対応。C# は verbatim / 補間文字列（`@"…"` / `$"…"`、`""` エスケープ）を、PHP はヒアドキュメント（`<<<EOT`）を終端行まで文字列として扱う。C# の生文字列（`"""…"""`）と Lua の長文字列（`[[…]]` / `[==[…]==]`、行をまたいで保持）にも対応。 Ruby / Perl は正規表現リテラル（`/…/i`）を `Regex` として扱う。SQL はドル引用文字列（`$$…$$` / `$tag$…$tag$`）に対応。 Rust のライフタイム（`'a` / `'static`、文字リテラル `'x'` とは区別）と、Ruby のパーセントリテラル（`%w[…]` / `%q(…)` / `%r{…}` / `%i[…]`）・Perl の引用リテラル（`q{…}` / `qq{…}` / `qw{…}` / `qr{…}` / `m{…}`）に対応。C# の verbatim 文字列は行をまたいで保持し、Perl の `s///` / `tr///` / `y///`（2部構成）にも対応。C# の補間付き生文字列（`$"""…"""`）も行をまたいで保持。Rust の raw 文字列（`r"…"` / `r#"…"#`、行をまたいで保持）と Go のバッククォート文字列にも対応。Swift の複数行文字列（`"""…"""`）と raw 文字列（`#"…"#` / `#"""…"""#`）にも対応。 GDScript / Nim の `"""…"""`、D のバッククォート文字列、Raku の `q{…}` 等の引用リテラルにも対応。 Haskell のネストしたブロックコメント（`{- … -}`）と D の `/+ … +/`（入れ子・複数行）にも対応。 Ruby の `=begin … =end` と Perl の POD（`=pod … =cut`）ブロックコメントにも対応。 D のトークン文字列（`q"(…)"` / `q"[…］"`）にも対応。 C++14 の `'` 桁区切り（`1'000'000`）とユーザー定義リテラル（`42_km` / `"hello"_s`）にも対応。 Shebang 行（`#!/usr/bin/env python`）をコメントとして扱う。 文書コメント（`///` `##` `/** */`）を CommentDoc として通常のコメントと色分けを分離。
     - HTML / XML は埋め込み言語に対応（`<script>` は JS、`<style>` は CSS、`<?php … ?>` は PHP として、コメント・文字列・数値を色分け。ブロックコメントは行をまたいで持ち越す）JS/TS ファイルは `stylers.model.xml` の専用レクサー（`javascript` / `typescript`）を使う
   - 描画（`npp-ui`）
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
@@ -96,9 +127,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 複数行タブ（Display → Multi-line tab bar）: タブ数が多いときにタブバーを複数行に折り返す。オフ時は 1 行に収めスクロール
     - 空白・行末の表示（View → Show Whitespace / Show End of Line）: スペース・タブを可視記号（·/→）で、行末を ¶ で表示
     - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
-    - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hashi（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`ada`/`haskell`/`lua`/`sql` 等の `--` コメント言語を CLike グループへ統合、`diff`/`nfo` 等のコメント無し言語も CLike トークナイザで字句解析。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
+    - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hash（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
     - プラグイン: 7 種類の内蔵プラグイン（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）を Plugins メニューから実行可能。`PluginContext` に選択範囲（selection）を渡すため、選択テキストのみを変換するプラグインも動作。動的プラグインは `plugins/` ディレクトリの `.so`/`.dylib`/`.dll` から読み込み（C ABI 経由）
     - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、上流 `config.xml` の `<GUIConfig name="Edge" column="80">` とも相互変換
+    - フォント選択: フォント欄の ▾ ボタンでインストール済みフォントを一覧表示し、各フォント名をその書体でプレビュー。選択でエディタへ反映
+    - 括弧の自動補完（Settings → Auto-close brackets）: 有効時は開き括弧の入力で閉じ括弧を自動挿入、閉じ括弧の入力でスキップ。既定オン
+    - ユーザー定義言語（UDL）マネージャ（Language メニュー「Define your language…」）: 読み込み済み UDL の一覧・削除と、新規 UDL（名前・拡張子・キーワード）の作成。`~/.config/notepadpp-rs/udl/<name>.xml` に保存し、全タブへ即時反映
+    - 文書統計（Tools メニュー「Document Statistics…」）: 行数・単語数・文字数・段落数・選択範囲を表示
+    - 変更履歴ナビゲーション（Search メニュー / Alt+↓・Alt+↑）: 保存以降に変更した行へ前後移動、履歴をクリア
   - 分割ビュー（`ScintillaCtrls.cpp` 相当、Ctrl+\）
     - 2 ペイン表示。クリックしたペインが操作対象になり、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
   - 関数リスト / アウトライン（`functionList` 相当、Ctrl+Shift+O）
@@ -145,6 +181,15 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
   - 自動保存・クラッシュ復旧（`npp-core::backup`）
     - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
+  - ワークスペース（File メニュー「Open / Save Workspace」）
+    - 開いているタブ・アクティブタブ・カーソル位置・分割状態を `.npp-work`（JSON）に保存し、後で復元。`npp-core::workspace`
+  - マルチインスタンス IPC（`npp-core::ipc`）
+    - 起動時に既存インスタンスを Unix ドメインソケット（`<config>/notepadpp-rs.sock`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。設定 `multi_instance` で無効化可能
+  - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
+    - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に保存）。SFTP / クラウドは未対応
+  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・ヘッダーをダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）
+  - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を輝度適応
+  - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
     - `--features windows` で Windows バックエンドの manifest（`gpui/windows-manifest`）を有効化（Windows ホストでのビルド用。CI に best-effort ビルドジョブあり、実機未検証）
@@ -157,6 +202,36 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
     - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
+
+## MCP サーバ（`npp-mcp`）
+
+AI エージェントからファイルを編集するための JSON-RPC/stdio の MCP サーバです。
+引数を JSON で受け取るため、バッククォート・引用符・バックスラッシュを**シェルで
+エスケープする必要がありません**。ファイルを直接編集するので GUI の起動は不要です。
+
+```bash
+cargo build -p npp-mcp
+./target/debug/npp-mcp   # stdin に 1 行ずつ JSON-RPC を渡す
+```
+
+```text
+ツール            用途
+---------------  --------------------------------------------------------
+read_file        読み出し（line_numbers=true で行番号付与）
+write_file       上書き（destructive）
+replace_string   完全一致置換（正規表現なし・件数を返す）
+replace_lines    1 始まり行範囲 start_line..=end_line を置換
+replace_range    0 始まり文字範囲 [start, end) を置換
+insert_at        1 始まり行 / 0 始まり列に挿入
+search           リテラル / 正規表現検索（line:col: text）
+list_dir         ディレクトリ一覧
+open_file        起動中の GUI エディタで開く（IPC）
+```
+
+- mcpproxy に登録する場合は `~/.mcpproxy/mcp_config.json` の `mcpServers` に
+  `protocol: "stdio"` のエントリを追加します（ホットリロードされます）。
+- ツールの `annotations`（`readOnlyHint` / `destructiveHint`）に応じて、
+  mcpproxy が `call_tool_read` / `call_tool_write` / `call_tool_destructive` に振り分けます。
 
 未実装の主な機能は [docs/porting-plan.md](docs/porting-plan.md) を参照してください。
 
@@ -186,7 +261,7 @@ cargo run -- path/to/file.txt
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 
-## キーバインド（M6）
+## キーバインド
 
 ```text
 Ctrl+N          新規タブ
@@ -220,6 +295,9 @@ Ctrl+= / Ctrl+- / Ctrl+0   ズームイン / アウト / リセット（Ctrl+ホ
 Ctrl+F2         ブックマークの切替（ガター左の印クリックでも可）
 F2 / Shift+F2   次のブックマーク / 前のブックマーク
 Ctrl+クリック    任意の位置にキャレットを追加
+Alt+↓ / Alt+↑   次の変更 / 前の変更（保存以降の変更行）
+Alt+← / Alt+→   ナビゲーション履歴（前後のカーソル位置）
+Alt+P           Markdown プレビュー
 
 Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z   Undo / Redo
 Ctrl+A                          全選択
@@ -247,7 +325,8 @@ Backward）はパネル上のチップで切り替えます。
 構文ハイライトは `stylers.model.xml` の色定義を使った簡易トークナイザで、C 系（`c` / `cpp` / `cs` /
 `java` / `javascript` / `json` / `json5` / `rust` / `go` / `css` / `typescript` / `swift` など）、
 Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` /
-`xml`）、Markdown に対応します。
+`xml`）、Markdown を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` / `lua` / `sql` などは
+CLike として字句解析）。
 
 ## パッケージング
 

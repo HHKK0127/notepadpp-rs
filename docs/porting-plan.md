@@ -257,9 +257,38 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **Markdown プレビュー**: 上流 Notepad++ に Markdown プレビューは無いため、`marktext` の分割ペインレビューを参考にした独自機能。本文は `pulldown-cmark` のイベント列を `npp-ui::markdown_preview` の `MdBlock` / `Run`（インライン書式は `TextRun` のフォントウェイト・斜体・下線・背景色）へ変換し、GPUI 要素として描画する。WYSIWYG ではなく、ソースを編集する左ペインと読み取り専用の右ペインの分割表示。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
 
-### M19: 上流機能の追補（進行中）
+### M19: 上流機能の追補（完了）
 - **テーマ切替**: `npp-ui::theme` を `Palette`（ライト / ダーク）と実行時アクセサへ再構成し、設定「テーマ」でライト・ダーク・システム追従を選択（`npp-core::config::ThemeMode`、`config.json` の `theme`、`config.xml` の `DarkMode` と相互変換）。ダーク時は UI クローム・ダイアログ・エディタ背景を切り替え、明るすぎる/暗すぎる構文色は可読性のため自動調整する。
 - **スペルチェック**: `npp-core::spell` に内蔵英語辞書（基本語彙 + ソースコードキーワード）と外部辞書ローダ（`spell/*.dic` / `spell.txt` / `/usr/share/dict` / Hunspell `.dic`）を追加。編集画面は可視行の誤りを赤下線で示し、右クリックメニューに編集距離 2 以内の修正候補を表示してクリックで置換する。設定「Spell check」で有効化（既定オフ、`config.json` の `spell_check`）。
 - **設定ダイアログ拡充**: 表示（Display）セクションに右端マージン（edge_column）、最終行以降スクロール（scroll_beyond_last_line）、複数行タブ（multi_line_tab）、折り返しマーカー（show_wrap_marker）の 4 項目を追加。各項目は `config.json` で永続化し、`config.xml` の `<GUIConfig name="Edge">` と相互変換。設定ドラフトはダイアログの Apply で反映される。
 - **レクサー改善（Lexilla 本格移植へ向けて）**: `npp-core::lexer` を単一ファイルからサブモジュール化（`lexer/mod.rs` + `lexer/langs.rs`）。`LexerKind` を `pub` にし、`langs.rs` に言語ごとの上書きテーブル（explicit_kind, is_cl_like_override, is_no_comment_but_highlight）を追加。`lexer_kind` 関数を再構成して上書きを優先適用。ハイライト対応言語数を 6 → 85 に拡大（`ada`/`haskell`/`lua`/`sql` を CLike へ統合、`diff`/`nfo` 等に基本 HL 追加）。JS/TS のテンプレートリテラル（バッククォート文字列）を認識。`css_properties` フィールドを予約（CSS プロパティ名ハイライト用）。
 - **プラグイン API 拡充**: 内蔵プラグインを 4 → 7 に増加（Statistics: 文字数/単語数/行統計、Encode/Decode: Base64・URL 変換、Join/Split: 行結合・CSV 整形）。Plugins メニューをプラグイン名ごとにグループ化して表示。`PluginContext` に選択範囲（selection）を引き渡すようにし、プラグインが選択テキストのみを処理できる。動的プラグインの C ABI vtable は維持。
+- **補助パネル / ワークスペース / IPC / リモート / 印刷 / マクロ**: クリップボード履歴と文字パネル（`npp-ui`）、ワークスペース（`npp-core::workspace`、`.npp-work`）、マルチインスタンス IPC（`npp-core::ipc`、Unix ドメインソケット）、FTP リモートファイルブラウザ（`npp-core::remote`）、印刷設定（`npp-core::pdf::PrintSettings`）、マクロの Cut/Copy/Paste 記録（`npp-editor::MacroStep`）を追加。
+
+### M20: UX・パフォーマンス・編集機能（完了）
+- **複数カーソル / カラム編集**: Ctrl+Alt+クリックで追加、Enter / Tab / 文字入力 / Backspace / Delete を全カーソルへ適用。
+- **検索パネル UX**: Count 実行時にマッチ件数を表示し、検索時に自動クリア。
+- **ファイル変更検知**: `npp-core::filewatch` のポーリングで外部変更を検出（描画フレームでの `metadata` 呼び出しは 500ms にスロットル）。
+- **フォルダツリー操作性**: 右クリックのコンテキストメニュー（新規ファイル / 新規フォルダ / ファイルマネージャで開く）。
+- **ナビゲーション履歴**: Alt+←/→ で前後のカーソル位置へ移動。
+- **パフォーマンス**: `lex_lines` の二重トークン化解消、折り畳み計算の O(n²)→O(n) 化と全行 `String` 確保の廃止、`examples/bench.rs` を追加。
+
+### M21: 未移植領域の追補（完了）
+- **UDL マネージャ UI**: `UdlDef::to_xml` / `UdlTable::save_udl` / `delete_udl` を追加し、Language メニュー「Define your language…」から一覧・削除・新規作成。`udl/<name>.xml` に保存。
+- **スペルチェックの affix 展開**: `AffixRules::parse` で Hunspell `.aff` の `SFX`/`PFX` を解析し、`.dic` と同じ場所の `.aff` で活用形を展開。
+- **レクサーのキーワードクラス拡張**: `TokenKind` に `Keyword2` / `Type2`〜`Type4` を追加し、`instre2` / `type2`〜`type4` / `type5`〜`type8` を対応するスタイル名へマップ。
+- **変更履歴ナビ / 文書統計**: Alt+↓/↑ で変更行へ移動・履歴クリア。Tools メニューの統計ダイアログで行/単語/文字/段落/選択を表示。
+
+### M22: さらに上流へ寄せる（完了）
+- **FTP ブラウザの実用化**: セッション保持・ディレクトリ一覧/移動・ダウンロードしてタブで開く・アップロード・削除・接続プロファイルの保存。
+- **空白・行末記号の表示**: View → Show Whitespace / Show End of Line。スペース/タブ/行末を記号でオーバーレイ描画（レイアウト不変）。
+- **ブレース対応スマートインデント**: 開きブレース後でインデント増、`{|}` 間の Enter で行分割、閉じブレースでデデント。
+- **括弧自動補完の設定トグル**: `auto_close_brackets`（既定オン）。
+- **MCP サーバ（`npp-mcp`）**: ファイルを直接編集する JSON-RPC/stdio サーバ。`read_file` / `write_file` / `replace_string` / `replace_lines` / `replace_range` / `insert_at` / `search` / `list_dir` / `open_file` を提供し、ツールの `annotations` で mcpproxy の read/write/destructive に振り分けられる。AI エージェントがシェルエスケープを避けて編集するために使う。
+
+### 持ち越し（構造的制約）
+- **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
+- **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。
+- **上流プラグインの DLL 互換**: Win32/C++ ABI のため非現実的。Rust/C ABI のみ対応。
+- **SFTP / クラウド（Cloud Link）**: `ssh2` 等の依存追加が必要。
+- **Lexilla の完全移植**: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）。
