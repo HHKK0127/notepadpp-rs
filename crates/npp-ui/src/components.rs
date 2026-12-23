@@ -8,14 +8,16 @@
 //! * [`ProgressBar`] — `crates/ui/src/components/progress/progress_bar.rs`
 //! * [`Spinner`] — inspired by
 //!   `crates/ui/src/components/progress/circular_progress.rs`
+//! * [`Tooltip`] — `crates/ui/src/components/tooltip.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Hsla, IntoElement, ParentElement, PathBuilder, Pixels,
-    RenderOnce, Styled, Window, canvas, div, point, px, relative,
+    Animation, AnimationExt, AnyView, App, AppContext, Context, Hsla, IntoElement, ParentElement,
+    PathBuilder, Pixels, Render, RenderOnce, SharedString, Styled, Window, canvas, div, point, px,
+    relative,
 };
 
 use crate::theme;
@@ -147,8 +149,151 @@ fn spinner_arc(size: Pixels, delta: f32) -> impl IntoElement {
     .h(size)
 }
 
+/// A hover tooltip showing a title, an optional shortcut hint and optional
+/// extra metadata.
+///
+/// gpui renders the returned view next to the mouse cursor; use
+/// [`Tooltip::text`] or [`Tooltip::for_action`] with the element's
+/// `.tooltip(...)` method.
+pub struct Tooltip {
+    title: SharedString,
+    shortcut: Option<SharedString>,
+    meta: Option<SharedString>,
+}
+
+impl Tooltip {
+    pub fn new(title: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            shortcut: None,
+            meta: None,
+        }
+    }
+
+    /// Sets a right-aligned shortcut hint (e.g. `"Ctrl+S"`).
+    pub fn shortcut(mut self, shortcut: impl Into<SharedString>) -> Self {
+        self.shortcut = Some(shortcut.into());
+        self
+    }
+
+    /// Sets a muted second line under the title.
+    pub fn meta(mut self, meta: impl Into<SharedString>) -> Self {
+        self.meta = Some(meta.into());
+        self
+    }
+
+    /// A builder for plainer tooltips: `.tooltip(Tooltip::text("..."))`.
+    pub fn text(
+        title: impl Into<SharedString>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let title = title.into();
+        move |_window, cx| cx.new(|_| Self::new(title.clone())).into()
+    }
+
+    /// A builder with a shortcut hint: `.tooltip(Tooltip::for_action("Save", "Ctrl+S"))`.
+    ///
+    /// An empty shortcut is omitted.
+    pub fn for_action(
+        title: impl Into<SharedString>,
+        shortcut: impl Into<SharedString>,
+    ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let title = title.into();
+        let shortcut = shortcut.into();
+        move |_window, cx| {
+            let mut tooltip = Self::new(title.clone());
+            if !shortcut.is_empty() {
+                tooltip = tooltip.shortcut(shortcut.clone());
+            }
+            cx.new(|_| tooltip).into()
+        }
+    }
+}
+
+impl Render for Tooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().max_w(px(320.0)).child(self.title.clone()))
+            .children(self.shortcut.clone().map(|shortcut| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(color(theme::text_muted()))
+                    .child(shortcut)
+            }));
+        // Padding keeps the tooltip from sitting right under the mouse cursor
+        // (gpui positions it at the pointer).
+        div().pl(px(4.0)).pt(px(8.0)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded_md()
+                .border_1()
+                .border_color(color(theme::chrome_border()))
+                .bg(color(theme::surface()))
+                .text_xs()
+                .text_color(color(theme::text()))
+                .child(header)
+                .children(self.meta.clone().map(|meta| {
+                    div()
+                        .max_w(px(320.0))
+                        .text_color(color(theme::text_muted()))
+                        .child(meta)
+                })),
+        )
+    }
+}
+
+/// Render a gpui keystroke binding (`"ctrl-shift-s"`) for display (`"Ctrl+Shift+S"`).
+pub fn format_shortcut(binding: &str) -> String {
+    binding
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| match part.to_ascii_lowercase().as_str() {
+            "ctrl" => "Ctrl".to_string(),
+            "shift" => "Shift".to_string(),
+            "alt" => "Alt".to_string(),
+            "super" | "cmd" | "meta" => "Super".to_string(),
+            "win" => "Win".to_string(),
+            "escape" => "Esc".to_string(),
+            "return" => "Enter".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => {
+                        let mut out = String::new();
+                        out.extend(first.to_uppercase());
+                        out.push_str(chars.as_str());
+                        out
+                    }
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn format_shortcut_display() {
+        assert_eq!(format_shortcut("ctrl-s"), "Ctrl+S");
+        assert_eq!(format_shortcut("ctrl-shift-s"), "Ctrl+Shift+S");
+        assert_eq!(format_shortcut("f3"), "F3");
+        assert_eq!(format_shortcut("shift-f3"), "Shift+F3");
+        assert_eq!(format_shortcut("alt-c"), "Alt+C");
+        assert_eq!(format_shortcut("ctrl-\\"), "Ctrl+\\");
+        assert_eq!(format_shortcut("escape"), "Esc");
+        assert_eq!(format_shortcut(""), "");
+    }
+
     #[test]
     fn count_badge_caps_at_99() {
         // The label logic is inline; assert the cap boundary directly.

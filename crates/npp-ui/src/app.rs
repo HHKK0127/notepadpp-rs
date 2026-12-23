@@ -2096,6 +2096,19 @@ impl NotepadApp {
             )
     }
 
+    /// Build a tooltip handler showing the localized command name and the
+    /// shortcut currently bound to `id` (falling back to `default`).
+    fn tooltip_for(
+        &self,
+        id: &str,
+        label_key: &str,
+        default: &str,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+        let title = self.loc.get(label_key).to_string();
+        let shortcut = crate::components::format_shortcut(&self.current_key(id, default));
+        crate::components::Tooltip::for_action(title, shortcut)
+    }
+
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -2111,6 +2124,7 @@ impl NotepadApp {
             .child(toolbar_button(
                 "New",
                 "tb-new",
+                self.tooltip_for("new", "menu.new", "ctrl-n"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_new_tab(&NewTab, window, cx)
                 }),
@@ -2118,6 +2132,7 @@ impl NotepadApp {
             .child(toolbar_button(
                 "Open",
                 "tb-open",
+                self.tooltip_for("open", "menu.open", "ctrl-o"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_open_file(&OpenFile, window, cx)
                 }),
@@ -2125,6 +2140,7 @@ impl NotepadApp {
             .child(toolbar_button(
                 "Save",
                 "tb-save",
+                self.tooltip_for("save", "menu.save", "ctrl-s"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_save_file(&SaveFile, window, cx)
                 }),
@@ -2132,6 +2148,7 @@ impl NotepadApp {
             .child(toolbar_button(
                 "Save As",
                 "tb-save-as",
+                self.tooltip_for("save_as", "menu.save_as", "ctrl-shift-s"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_save_file_as(&SaveFileAs, window, cx)
                 }),
@@ -2139,6 +2156,7 @@ impl NotepadApp {
             .child(toolbar_button(
                 "Settings",
                 "tb-settings",
+                self.tooltip_for("settings", "menu.settings_item", "ctrl-,"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.on_open_settings(&OpenSettings, window, cx)
                 }),
@@ -4145,6 +4163,7 @@ impl NotepadApp {
                         eol_label,
                         "status-eol",
                         self.status_menu == Some(StatusMenu::Eol),
+                        "Line ending",
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.toggle_status_menu(StatusMenu::Eol, cx)
                         }),
@@ -4153,6 +4172,7 @@ impl NotepadApp {
                         enc_label,
                         "status-enc",
                         self.status_menu == Some(StatusMenu::Encoding),
+                        self.loc.get("menu.encoding").to_string(),
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.toggle_status_menu(StatusMenu::Encoding, cx)
                         }),
@@ -4161,6 +4181,7 @@ impl NotepadApp {
                         lang_label,
                         "status-lang",
                         self.status_menu == Some(StatusMenu::Language),
+                        self.loc.get("menu.language").to_string(),
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.toggle_status_menu(StatusMenu::Language, cx)
                         }),
@@ -7892,6 +7913,7 @@ fn status_chip(
     label: String,
     id: &'static str,
     active: bool,
+    tooltip: impl Into<gpui::SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let bg = if active {
@@ -7909,6 +7931,7 @@ fn status_chip(
         .bg(bg)
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme::hover_bg())))
+        .tooltip(crate::components::Tooltip::text(tooltip))
         .on_click(on_click)
         .child(label)
 }
@@ -8094,6 +8117,7 @@ fn window_control_button(
 fn toolbar_button(
     label: &'static str,
     id: &'static str,
+    tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -8106,6 +8130,7 @@ fn toolbar_button(
         .bg(rgb(theme::surface()))
         .cursor_pointer()
         .hover(|style| style.bg(rgb(theme::hover_bg())))
+        .tooltip(tooltip)
         .on_click(on_click)
         .child(label)
 }
