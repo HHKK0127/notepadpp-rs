@@ -164,10 +164,18 @@ fn handle_request(req: &Request) -> Response {
 
 /// The tool catalog advertised to clients.
 fn tool_definitions() -> Value {
+    // Read-only tools (mcpproxy routes these to `call_tool_read`).
+    let read_only = serde_json::json!({ "readOnlyHint": true, "destructiveHint": false, "openWorldHint": false });
+    // Tools that modify a file in place (not destructive: the change is a
+    // normal edit the user can undo).
+    let writer = serde_json::json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false });
+    // `write_file` overwrites the whole file.
+    let overwrite = serde_json::json!({ "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false });
     serde_json::json!([
         {
             "name": "read_file",
             "description": "Read a file as UTF-8 text. Set line_numbers=true to prefix each line with its 1-based number.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -180,6 +188,7 @@ fn tool_definitions() -> Value {
         {
             "name": "write_file",
             "description": "Overwrite a file with the given text (UTF-8).",
+            "annotations": overwrite,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -192,6 +201,7 @@ fn tool_definitions() -> Value {
         {
             "name": "replace_string",
             "description": "Replace every exact occurrence of `old` with `new`. No regex, no escaping. Returns the number of replacements.",
+            "annotations": writer,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -206,6 +216,7 @@ fn tool_definitions() -> Value {
         {
             "name": "replace_lines",
             "description": "Replace lines start_line..=end_line (1-based, inclusive) with `text`.",
+            "annotations": writer,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -220,6 +231,7 @@ fn tool_definitions() -> Value {
         {
             "name": "replace_range",
             "description": "Replace the character range [start, end) (0-based character offsets) with `text`.",
+            "annotations": writer,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -234,6 +246,7 @@ fn tool_definitions() -> Value {
         {
             "name": "insert_at",
             "description": "Insert `text` at line/column (line is 1-based, column is 0-based).",
+            "annotations": writer,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -248,6 +261,7 @@ fn tool_definitions() -> Value {
         {
             "name": "search",
             "description": "Find `query` in a file. regex=true treats it as a regex. Returns matches as line:column: text.",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -261,6 +275,7 @@ fn tool_definitions() -> Value {
         {
             "name": "list_dir",
             "description": "List directory entries (name, is_dir, size).",
+            "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
@@ -270,6 +285,7 @@ fn tool_definitions() -> Value {
         {
             "name": "open_file",
             "description": "Open a file in the running GUI editor via IPC.",
+            "annotations": writer,
             "inputSchema": {
                 "type": "object",
                 "properties": { "path": { "type": "string" } },
