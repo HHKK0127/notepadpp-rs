@@ -22,6 +22,7 @@
 //! * [`Label`] — `crates/ui/src/components/label/label.rs` and `label_like.rs`
 //! * [`ListItem`] — `crates/ui/src/components/list/list_item.rs`
 //! * [`GradientFade`] — `crates/ui/src/components/gradient_fade.rs`
+//! * [`Popover`] — `crates/ui/src/components/popover.rs`
 //!
 //! <https://github.com/zed-industries/zed>
 
@@ -2168,9 +2169,62 @@ impl RenderOnce for GradientFade {
     }
 }
 
+/// A labelled container for popup menus and dropdown content.
+///
+/// Ported from zed's `Popover` (aside slot omitted because the project
+/// has no side-panel popovers yet).
+#[derive(gpui::IntoElement)]
+pub struct Popover {
+    children: Vec<AnyElement>,
+}
+
+impl Default for Popover {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Popover {
+    pub fn new() -> Self {
+        Self {
+            children: Vec::new(),
+        }
+    }
+}
+
+impl ParentElement for Popover {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl RenderOnce for Popover {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .min_w(px(140.0))
+            .p(px(4.0))
+            .rounded(px(6.0))
+            .bg(color(theme::surface()))
+            .border_1()
+            .border_color(color(theme::chrome_border()))
+            .children(self.children)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popover_default_is_empty() {
+        let mut p = Popover::new();
+        p.extend(vec![div().child("a").into_any_element()]);
+        assert_eq!(p.children.len(), 1);
+        assert!(Popover::default().children.is_empty());
+    }
 
     #[test]
     fn format_shortcut_display() {
