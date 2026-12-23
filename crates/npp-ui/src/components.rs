@@ -1134,6 +1134,7 @@ pub struct Button {
     tooltip: Option<ButtonTooltip>,
     on_click: Option<ButtonClickHandler>,
     full_width: bool,
+    width: Option<Pixels>,
 }
 
 impl Button {
@@ -1149,6 +1150,7 @@ impl Button {
             tooltip: None,
             on_click: None,
             full_width: false,
+            width: None,
         }
     }
 
@@ -1194,6 +1196,12 @@ impl Button {
 
     pub fn full_width(mut self, full: bool) -> Self {
         self.full_width = full;
+        self
+    }
+
+    /// Override the button's width.
+    pub fn width(mut self, w: Pixels) -> Self {
+        self.width = Some(w);
         self
     }
 }
@@ -1377,6 +1385,9 @@ impl RenderOnce for Button {
             .text_color(fg);
         if self.full_width {
             el = el.w_full();
+        }
+        if let Some(w) = self.width {
+            el = el.w(w);
         }
         if let Some(border) = border {
             el = el.border_1().border_color(border);

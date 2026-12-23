@@ -8051,18 +8051,10 @@ fn small_button(
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(1.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(rgb(theme::surface()))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::IconButton::new(id, label)
+        .style(crate::components::ButtonStyle::Outlined)
+        .size(crate::components::ButtonSize::Compact)
         .on_click(on_click)
-        .child(label)
 }
 
 fn picker_button(
@@ -8070,19 +8062,10 @@ fn picker_button(
     id: &'static str,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
-        .id(id)
-        .w(px(240.0))
-        .px(px(8.0))
-        .py(px(2.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(theme::chrome_border()))
-        .bg(rgb(theme::surface()))
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
+    crate::components::Button::new(id, label)
+        .style(crate::components::ButtonStyle::Outlined)
         .on_click(on_click)
-        .child(label)
+        .width(px(240.0))
 }
 
 /// A compact title-bar button (minimize / maximize / close).
