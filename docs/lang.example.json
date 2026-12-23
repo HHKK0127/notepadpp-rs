@@ -209,6 +209,7 @@
     "remote.refresh": "更新",
     "menu.show_whitespace": "空白を表示",
     "menu.show_eol": "行末を表示",
-    "settings.auto_close": "括弧を自動補完"
+    "settings.auto_close": "括弧を自動補完",
+    "opt.fold_kana": "かな/幅を無視"
   }
 }

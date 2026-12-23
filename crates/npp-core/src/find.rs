@@ -25,6 +25,10 @@ pub struct SearchOptions {
     pub wrap_around: bool,
     pub search_in_selection: bool,
     pub direction: Direction,
+    /// Fold kana (katakana/hiragana), full/half-width and case before matching
+    /// (literal search only). A romaji query also matches its kana reading
+    /// (`ringo` finds リンゴ). Ignored when `regex` is set.
+    pub fold_kana: bool,
 }
 
 impl Default for SearchOptions {
@@ -36,6 +40,7 @@ impl Default for SearchOptions {
             wrap_around: true,
             search_in_selection: false,
             direction: Direction::Forward,
+            fold_kana: false,
         }
     }
 }
@@ -85,6 +90,50 @@ fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> 
         .map_err(|e| FindError::InvalidRegex(e.to_string()))
 }
 
+/// Literal matches using kana/width/case folding (see [`crate::kana`]).
+/// Offsets in the returned [`Match`]es are byte offsets into `haystack`.
+fn folded_matches(haystack: &str, pattern: &str, opts: &SearchOptions) -> Vec<Match> {
+    let (folded, offsets) = crate::kana::fold_with_offsets(haystack);
+    // A romaji query may also match its kana reading; try each needle.
+    let needles: Vec<Vec<char>> = crate::kana::needles(pattern)
+        .into_iter()
+        .map(|n| n.chars().collect::<Vec<char>>())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return Vec::new();
+    }
+    let hay: Vec<char> = folded.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out: Vec<Match> = Vec::new();
+    for needle in &needles {
+        let n = needle.len();
+        if n > hay.len() {
+            continue;
+        }
+        let mut i = 0;
+        while i + n <= hay.len() {
+            if hay[i..i + n] == needle[..] {
+                let boundary_ok = !opts.whole_word
+                    || ((i == 0 || !is_word(hay[i - 1]))
+                        && (i + n == hay.len() || !is_word(hay[i + n])));
+                if boundary_ok {
+                    out.push(Match {
+                        start: offsets[i],
+                        end: offsets[i + n],
+                    });
+                }
+                i += n;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out.sort_by_key(|m| (m.start, m.end));
+    out.dedup();
+    out
+}
+
 fn clamp_range(haystack: &str, range: Option<(usize, usize)>) -> (usize, usize) {
     match range {
         Some((start, end)) => {
@@ -97,7 +146,6 @@ fn clamp_range(haystack: &str, range: Option<(usize, usize)>) -> (usize, usize) 
     }
 }
 
-/// All non-overlapping matches, optionally restricted to a byte `range`.
 /// A match found by [`find_in_files`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMatch {
@@ -195,8 +243,21 @@ pub fn find_all(
     opts: &SearchOptions,
     range: Option<(usize, usize)>,
 ) -> Result<Vec<Match>, FindError> {
-    let re = build_regex(pattern, opts)?;
     let (lo, hi) = clamp_range(haystack, range);
+    if opts.fold_kana && !opts.regex {
+        if pattern.is_empty() {
+            return Err(FindError::EmptyPattern);
+        }
+        let slice = &haystack[lo..hi];
+        return Ok(folded_matches(slice, pattern, opts)
+            .into_iter()
+            .map(|m| Match {
+                start: m.start + lo,
+                end: m.end + lo,
+            })
+            .collect());
+    }
+    let re = build_regex(pattern, opts)?;
     let slice = &haystack[lo..hi];
     Ok(re
         .find_iter(slice)
@@ -219,17 +280,28 @@ pub fn find_next(
     opts: &SearchOptions,
     range: Option<(usize, usize)>,
 ) -> Result<Option<Match>, FindError> {
-    let re = build_regex(pattern, opts)?;
     let (lo, hi) = clamp_range(haystack, range);
     let from = from.clamp(lo, hi);
-    let slice = &haystack[lo..hi];
-    let matches: Vec<Match> = re
-        .find_iter(slice)
-        .map(|m| Match {
-            start: m.start() + lo,
-            end: m.end() + lo,
-        })
-        .collect();
+    let matches: Vec<Match> = if opts.fold_kana && !opts.regex {
+        if pattern.is_empty() {
+            return Err(FindError::EmptyPattern);
+        }
+        folded_matches(&haystack[lo..hi], pattern, opts)
+            .into_iter()
+            .map(|m| Match {
+                start: m.start + lo,
+                end: m.end + lo,
+            })
+            .collect()
+    } else {
+        let re = build_regex(pattern, opts)?;
+        re.find_iter(&haystack[lo..hi])
+            .map(|m| Match {
+                start: m.start() + lo,
+                end: m.end() + lo,
+            })
+            .collect()
+    };
     if matches.is_empty() {
         return Ok(None);
     }
@@ -272,8 +344,29 @@ pub fn replace_all(
     opts: &SearchOptions,
     range: Option<(usize, usize)>,
 ) -> Result<(String, usize), FindError> {
-    let re = build_regex(pattern, opts)?;
     let (lo, hi) = clamp_range(haystack, range);
+    if opts.fold_kana && !opts.regex {
+        if pattern.is_empty() {
+            return Err(FindError::EmptyPattern);
+        }
+        let slice = &haystack[lo..hi];
+        let matches = folded_matches(slice, pattern, opts);
+        let count = matches.len();
+        let mut replaced = String::with_capacity(slice.len());
+        let mut last = 0usize;
+        for m in &matches {
+            replaced.push_str(&slice[last..m.start]);
+            replaced.push_str(replacement);
+            last = m.end;
+        }
+        replaced.push_str(&slice[last..]);
+        let mut out = String::with_capacity(haystack.len() - slice.len() + replaced.len());
+        out.push_str(&haystack[..lo]);
+        out.push_str(&replaced);
+        out.push_str(&haystack[hi..]);
+        return Ok((out, count));
+    }
+    let re = build_regex(pattern, opts)?;
     let slice = &haystack[lo..hi];
     let count = re.find_iter(slice).count();
     let replaced = if opts.regex {
@@ -294,6 +387,43 @@ mod tests {
 
     fn opts() -> SearchOptions {
         SearchOptions::default()
+    }
+
+    #[test]
+    fn folds_kana_width_and_romaji() {
+        let mut o = opts();
+        o.fold_kana = true;
+        let text = "リンゴを買う\nみかん";
+        // Hiragana, katakana, romaji and case all match.
+        for q in ["りんご", "リンゴ", "ringo", "RINGO"] {
+            let m = find_all(text, q, &o, None).unwrap();
+            assert_eq!(m.len(), 1, "{q}: {m:?}");
+            assert_eq!(&text[m[0].start..m[0].end], "リンゴ", "{q}");
+        }
+        // Full/half-width folding.
+        let m = find_all("ＡＢＣ", "abc", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&"ＡＢＣ"[m[0].start..m[0].end], "ＡＢＣ");
+    }
+
+    #[test]
+    fn folded_find_next_moves_forward() {
+        let mut o = opts();
+        o.fold_kana = true;
+        let text = "すし\nスシ";
+        let m = find_next(text, "sushi", 0, &o, None).unwrap().unwrap();
+        assert_eq!(&text[m.start..m.end], "すし");
+        let m2 = find_next(text, "sushi", m.end, &o, None).unwrap().unwrap();
+        assert_eq!(&text[m2.start..m2.end], "スシ");
+    }
+
+    #[test]
+    fn folded_replace_replaces_the_original_text() {
+        let mut o = opts();
+        o.fold_kana = true;
+        let (out, n) = replace_all("リンゴとりんご", "ringo", "apple", &o, None).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(out, "appleとapple");
     }
 
     #[test]

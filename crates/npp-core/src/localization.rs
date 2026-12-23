@@ -174,6 +174,7 @@ impl Localization {
             ("opt.wrap", "Wrap around"),
             ("opt.in_selection", "In selection"),
             ("opt.backward", "Backward"),
+            ("opt.fold_kana", "Kana/width"),
             ("section.indentation", "Indentation"),
             ("section.display", "Display"),
             ("section.new_docs", "New documents"),

@@ -312,6 +312,8 @@ pub struct NotepadApp {
     regex: bool,
     wrap_around: bool,
     in_selection: bool,
+    /// Fold kana/width/case in literal searches.
+    fold_kana: bool,
     backward: bool,
     /// Caret position the incremental search anchors at.
     incr_anchor: Option<usize>,
@@ -463,6 +465,7 @@ impl NotepadApp {
             regex: false,
             wrap_around: true,
             in_selection: false,
+            fold_kana: false,
             backward: false,
             incr_anchor: None,
             last_find_query: String::new(),
@@ -1372,6 +1375,7 @@ impl NotepadApp {
             wrap_around: self.wrap_around,
             search_in_selection: self.in_selection,
             direction,
+            fold_kana: self.fold_kana,
         }
     }
 
@@ -6557,6 +6561,17 @@ impl NotepadApp {
                 self.backward,
                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.backward = !this.backward;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.fold_kana").to_string(),
+                "opt-fold-kana",
+                self.fold_kana,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.fold_kana = !this.fold_kana;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
                     cx.notify();
                 }),
             ));

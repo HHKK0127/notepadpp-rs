@@ -360,3 +360,9 @@ Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用�
 
 GPL-3.0-or-later。詳細は [LICENSE](LICENSE) を参照してください。
 Notepad++ のライセンス条項（COPYING）をそのまま含んでいます。
+
+### 第三者コード
+
+- `crates/npp-core/src/kana.rs`（日本語検索の折り畳みとローマ字→かな変換）は
+  [Rmemo](https://github.com/hirosugu415/Rmemo)（MIT License）から移植しました。
+  各ファイル冒頭に帰属を明記しています。
