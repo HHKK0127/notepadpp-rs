@@ -199,6 +199,10 @@ impl Config {
     /// Directory holding the config file (`$XDG_CONFIG_HOME/notepadpp-rs` or
     /// `~/.config/notepadpp-rs`).
     pub fn config_dir() -> PathBuf {
+        // NPP_CONFIG_DIR overrides everything (used by tests).
+        if let Some(dir) = std::env::var_os("NPP_CONFIG_DIR") {
+            return PathBuf::from(dir);
+        }
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())

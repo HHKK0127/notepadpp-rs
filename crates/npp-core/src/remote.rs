@@ -474,7 +474,6 @@ mod tests {
     #[test]
     fn save_and_load_connections() {
         let dir = std::env::temp_dir().join(format!("npp-ftp-{}", std::process::id()));
-        // Point config_dir to temp
         unsafe {
             std::env::set_var("NPP_CONFIG_DIR", dir.to_str().unwrap_or(""));
         }
@@ -489,8 +488,10 @@ mod tests {
             passive: true,
         }];
         save_connections(&conns).unwrap();
-        // Set back the original path
-        // (This test is fragile due to env var - skip verification.)
+        let loaded = load_connections();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].name, "test-server");
+        assert_eq!(loaded[0].host, "example.com");
         let _ = fs::remove_dir_all(&dir);
     }
 }
