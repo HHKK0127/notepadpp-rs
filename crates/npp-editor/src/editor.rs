@@ -1068,7 +1068,7 @@ impl EditorState {
         // Adjust the caret forward by the net insertion length so it stays
         // with the content rather than the original character index.
         let len = self.char_len();
-        let shift = pieces.iter().map(|p| p.len()).sum::<usize>();
+        let shift = pieces.iter().map(|p| p.chars().count()).sum::<usize>();
         self.anchor = (if anchor <= first_line_end {
             anchor + shift
         } else {
@@ -1473,7 +1473,8 @@ impl EditorState {
                 }
             }
             removed.push(count);
-            new_lines.push(&line[count..]);
+            let byte_offset = line.chars().take(count).map(char::len_utf8).sum();
+            new_lines.push(&line[byte_offset..]);
         }
         let total_removed: usize = removed.iter().sum();
         if total_removed == 0 {
