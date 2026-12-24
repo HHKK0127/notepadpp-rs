@@ -369,7 +369,7 @@ fn call_write_file(id: u64, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
-    match fs::write(&path, text.as_bytes()) {
+    match npp_core::atomic::atomic_write(std::path::Path::new(&path), text.as_bytes()) {
         Ok(()) => tool_text(id, format!("Wrote {} bytes to {path}", text.len())),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
     }
@@ -418,7 +418,7 @@ fn call_replace_string(id: u64, args: &Value) -> Response {
     if count == 0 {
         return tool_text(id, "No matches; file unchanged");
     }
-    match fs::write(&path, out.as_bytes()) {
+    match npp_core::atomic::atomic_write(std::path::Path::new(&path), out.as_bytes()) {
         Ok(()) => tool_text(id, format!("Replaced {count} occurrence(s) in {path}")),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
     }
@@ -467,7 +467,7 @@ fn call_replace_lines(id: u64, args: &Value) -> Response {
     for line in &lines[end..] {
         out.push_str(line);
     }
-    match fs::write(&path, out.as_bytes()) {
+    match npp_core::atomic::atomic_write(std::path::Path::new(&path), out.as_bytes()) {
         Ok(()) => tool_text(id, format!("Replaced lines {start}..={end} in {path}")),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
     }
@@ -504,7 +504,7 @@ fn call_replace_range(id: u64, args: &Value) -> Response {
     let mut out: String = chars[..start].iter().collect();
     out.push_str(&text);
     out.extend(chars[end..].iter());
-    match fs::write(&path, out.as_bytes()) {
+    match npp_core::atomic::atomic_write(std::path::Path::new(&path), out.as_bytes()) {
         Ok(()) => tool_text(id, format!("Replaced chars {start}..{end} in {path}")),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
     }
@@ -551,7 +551,7 @@ fn call_insert_at(id: u64, args: &Value) -> Response {
             out.push_str(raw);
         }
     }
-    match fs::write(&path, out.as_bytes()) {
+    match npp_core::atomic::atomic_write(std::path::Path::new(&path), out.as_bytes()) {
         Ok(()) => tool_text(id, format!("Inserted at {line}:{col} in {path}")),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
     }

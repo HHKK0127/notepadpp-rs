@@ -77,7 +77,7 @@ pub fn save_connections(connections: &[RemoteConnection]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(connections)?;
-    fs::write(path, text)?;
+    crate::atomic::atomic_write_str(path.as_path(), &text)?;
     Ok(())
 }
 

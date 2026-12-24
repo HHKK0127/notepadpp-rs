@@ -253,7 +253,7 @@ impl UdlTable {
         std::fs::create_dir_all(&dir)?;
         let file = format!("{}.xml", sanitize_file_name(&def.name));
         let path = dir.join(file);
-        std::fs::write(&path, def.to_xml())?;
+        crate::atomic::atomic_write_str(&path, &def.to_xml())?;
         Ok(path)
     }
 

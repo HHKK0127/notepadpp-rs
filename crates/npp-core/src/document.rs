@@ -139,7 +139,7 @@ impl Document {
     /// Write the document to `path` and remember it as the document's path.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        fs::write(path, self.to_bytes())?;
+        crate::atomic::atomic_write(path, self.to_bytes().as_slice())?;
         self.path = Some(path.to_path_buf());
         self.language = language::detect_language(Some(path));
         Ok(())

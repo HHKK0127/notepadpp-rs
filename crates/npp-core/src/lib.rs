@@ -7,6 +7,7 @@
 //!   as used by Notepad++.
 //! - Language detection: `PowerEditor/src/langs.model.xml` (subset for now).
 
+pub mod atomic;
 pub mod backup;
 pub mod compare;
 pub mod config;

@@ -237,7 +237,8 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        fs::write(path, text)
+        crate::atomic::atomic_write_str(path, &text)?;
+        Ok(())
     }
 
     /// Record a find pattern (deduplicated, most recent first, capped).

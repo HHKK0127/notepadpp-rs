@@ -1109,7 +1109,7 @@ impl NotepadApp {
         }
         let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
         let path = dir.join(format!("{stem}.pdf"));
-        match std::fs::write(&path, &pdf) {
+        match npp_core::atomic::atomic_write(&path, &pdf) {
             Ok(()) => {
                 let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
                 self.status_message = Some(format!("Printed to {}", path.display()));
@@ -4623,7 +4623,7 @@ impl NotepadApp {
                 let dir = std::env::temp_dir().join("notepadpp-rs-remote");
                 let _ = std::fs::create_dir_all(&dir);
                 let local = dir.join(name);
-                match std::fs::write(&local, &bytes) {
+                match npp_core::atomic::atomic_write(&local, &bytes) {
                     Ok(()) => {
                         self.open_path(local, cx);
                         self.remote_status = format!("Downloaded {name} ({} bytes)", bytes.len());
