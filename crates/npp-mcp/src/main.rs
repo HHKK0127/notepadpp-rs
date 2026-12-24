@@ -19,15 +19,19 @@ use serde_json::Value;
 /// JSON-RPC request.
 #[derive(Debug, Deserialize)]
 struct Request {
-    id: u64,
+    /// Notification when absent, standard request otherwise.
+    id: Option<Value>,
     method: String,
     params: Option<Value>,
+    /// Must be `"2.0"` when present.
+    jsonrpc: Option<String>,
 }
 
 /// JSON-RPC response.
 #[derive(Debug, Serialize)]
 struct Response {
-    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,7 +62,7 @@ fn main() {
             Ok(r) => r,
             Err(e) => {
                 let resp = Response {
-                    id: 0,
+                    id: None,
                     result: None,
                     error: Some(RpcError {
                         code: -32700,
@@ -71,14 +75,15 @@ fn main() {
             }
         };
 
-        let resp = handle_request(&req);
-        let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap());
-        let _ = stdout.flush();
+        if let Some(resp) = handle_request(&req) {
+            let _ = writeln!(stdout, "{}", serde_json::to_string(&resp).unwrap());
+            let _ = stdout.flush();
+        }
     }
 }
 
 /// A successful MCP `tools/call` result carrying one text block.
-fn tool_text(id: u64, text: impl Into<String>) -> Response {
+fn tool_text(id: Option<Value>, text: impl Into<String>) -> Response {
     ok(
         id,
         serde_json::json!({
@@ -89,7 +94,7 @@ fn tool_text(id: u64, text: impl Into<String>) -> Response {
 }
 
 /// A failed MCP `tools/call` result (reported in-band, not as a JSON-RPC error).
-fn tool_error(id: u64, message: impl Into<String>) -> Response {
+fn tool_error(id: Option<Value>, message: impl Into<String>) -> Response {
     ok(
         id,
         serde_json::json!({
@@ -99,10 +104,25 @@ fn tool_error(id: u64, message: impl Into<String>) -> Response {
     )
 }
 
-fn handle_request(req: &Request) -> Response {
-    match req.method.as_str() {
+fn handle_request(req: &Request) -> Option<Response> {
+    // Validate jsonrpc version.
+    if let Some(ver) = &req.jsonrpc
+        && ver != "2.0"
+    {
+        return Some(Response {
+            id: req.id.clone(),
+            result: None,
+            error: Some(RpcError {
+                code: -32600,
+                message: format!("Invalid jsonrpc version: {ver}"),
+            }),
+        });
+    }
+    // Notifications: no id → no response.
+    req.id.as_ref()?;
+    Some(match req.method.as_str() {
         "initialize" => Response {
-            id: req.id,
+            id: req.id.clone(),
             result: Some(serde_json::json!({
                 "protocolVersion": "2025-03-26",
                 "serverInfo": {
@@ -115,13 +135,8 @@ fn handle_request(req: &Request) -> Response {
             })),
             error: None,
         },
-        "notifications/initialized" => Response {
-            id: req.id,
-            result: Some(serde_json::json!({})),
-            error: None,
-        },
         "tools/list" => Response {
-            id: req.id,
+            id: req.id.clone(),
             result: Some(serde_json::json!({ "tools": tool_definitions() })),
             error: None,
         },
@@ -139,27 +154,27 @@ fn handle_request(req: &Request) -> Response {
                 .cloned()
                 .unwrap_or(Value::Null);
             match name {
-                "read_file" => call_read_file(req.id, &args),
-                "write_file" => call_write_file(req.id, &args),
-                "replace_string" => call_replace_string(req.id, &args),
-                "replace_lines" => call_replace_lines(req.id, &args),
-                "replace_range" => call_replace_range(req.id, &args),
-                "insert_at" => call_insert_at(req.id, &args),
-                "search" => call_search(req.id, &args),
-                "list_dir" => call_list_dir(req.id, &args),
-                "open_file" => call_open_file(req.id, &args),
-                other => tool_error(req.id, format!("Unknown tool: {other}")),
+                "read_file" => call_read_file(req.id.clone(), &args),
+                "write_file" => call_write_file(req.id.clone(), &args),
+                "replace_string" => call_replace_string(req.id.clone(), &args),
+                "replace_lines" => call_replace_lines(req.id.clone(), &args),
+                "replace_range" => call_replace_range(req.id.clone(), &args),
+                "insert_at" => call_insert_at(req.id.clone(), &args),
+                "search" => call_search(req.id.clone(), &args),
+                "list_dir" => call_list_dir(req.id.clone(), &args),
+                "open_file" => call_open_file(req.id.clone(), &args),
+                other => tool_error(req.id.clone(), format!("Unknown tool: {other}")),
             }
         }
         other => Response {
-            id: req.id,
+            id: req.id.clone(),
             result: None,
             error: Some(RpcError {
                 code: -32601,
                 message: format!("Unknown method: {other}"),
             }),
         },
-    }
+    })
 }
 
 /// The tool catalog advertised to clients.
@@ -340,7 +355,7 @@ fn offset_to_line_col(text: &str, offset: usize) -> (usize, usize) {
 
 // ---- tool implementations ----
 
-fn call_read_file(id: u64, args: &Value) -> Response {
+fn call_read_file(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -360,7 +375,7 @@ fn call_read_file(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_write_file(id: u64, args: &Value) -> Response {
+fn call_write_file(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -375,7 +390,7 @@ fn call_write_file(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_replace_string(id: u64, args: &Value) -> Response {
+fn call_replace_string(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -424,7 +439,7 @@ fn call_replace_string(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_replace_lines(id: u64, args: &Value) -> Response {
+fn call_replace_lines(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -473,7 +488,7 @@ fn call_replace_lines(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_replace_range(id: u64, args: &Value) -> Response {
+fn call_replace_range(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -510,7 +525,7 @@ fn call_replace_range(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_insert_at(id: u64, args: &Value) -> Response {
+fn call_insert_at(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -557,7 +572,7 @@ fn call_insert_at(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_search(id: u64, args: &Value) -> Response {
+fn call_search(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -606,7 +621,7 @@ fn call_search(id: u64, args: &Value) -> Response {
     }
 }
 
-fn call_list_dir(id: u64, args: &Value) -> Response {
+fn call_list_dir(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -638,7 +653,7 @@ fn call_list_dir(id: u64, args: &Value) -> Response {
     tool_text(id, out)
 }
 
-fn call_open_file(id: u64, args: &Value) -> Response {
+fn call_open_file(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
         Err(e) => return tool_error(id, e),
@@ -654,7 +669,7 @@ fn call_open_file(id: u64, args: &Value) -> Response {
     }
 }
 
-fn ok(id: u64, result: Value) -> Response {
+fn ok(id: Option<Value>, result: Value) -> Response {
     Response {
         id,
         result: Some(result),
@@ -690,7 +705,7 @@ mod tests {
             "old": "'`'",
             "new": "\"backtick\""
         });
-        let resp = call_replace_string(1, &args);
+        let resp = call_replace_string(Some(serde_json::json!(1)), &args);
         assert!(resp.result.is_some());
         assert_eq!(fs::read_to_string(&path).unwrap(), "let x = \"backtick\";");
         let _ = fs::remove_dir_all(&dir);
@@ -708,7 +723,7 @@ mod tests {
             "end_line": 3,
             "text": "B\nC\n"
         });
-        let _ = call_replace_lines(1, &args);
+        let _ = call_replace_lines(Some(serde_json::json!(1)), &args);
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\nB\nC\nd\n");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -725,7 +740,7 @@ mod tests {
             "end": 11,
             "text": "rust"
         });
-        let _ = call_replace_range(1, &args);
+        let _ = call_replace_range(Some(serde_json::json!(1)), &args);
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello rust");
         let _ = fs::remove_dir_all(&dir);
     }
