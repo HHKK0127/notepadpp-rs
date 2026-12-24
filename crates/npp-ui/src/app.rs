@@ -1,7 +1,6 @@
 //! Root application view: menu bar, tab bar, editor and status bar.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
@@ -16,6 +15,7 @@ use npp_editor::EditorState;
 
 use crate::editor_view::{self, EditorView};
 use crate::fonts;
+use crate::helpers::*;
 use crate::text_input::{self, TextInput};
 use crate::theme;
 
@@ -7848,100 +7848,6 @@ fn system_is_dark(cx: &App) -> bool {
     )
 }
 
-fn dialog_button(
-    label: impl Into<gpui::SharedString>,
-    id: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Button::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .size(crate::components::ButtonSize::Medium)
-        .on_click(on_click)
-}
-
-fn panel_button(
-    label: impl Into<gpui::SharedString>,
-    id: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Button::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .on_click(on_click)
-}
-
-fn toggle_chip(
-    label: impl Into<gpui::SharedString>,
-    id: impl Into<gpui::ElementId>,
-    active: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let (fg, bg, border) = if active {
-        (theme::accent(), theme::chip_active_bg(), theme::accent())
-    } else {
-        (theme::text(), theme::surface(), theme::chrome_border())
-    };
-    crate::components::Chip::new(label)
-        .id(id)
-        .label_color(fg)
-        .bg_color(bg)
-        .border_color(border)
-        .on_click(on_click)
-}
-
-fn toggle_switch(
-    id: &'static str,
-    on: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Switch::new(id, on).on_click(on_click)
-}
-
-fn status_chip(
-    label: String,
-    id: &'static str,
-    active: bool,
-    tooltip: impl Into<gpui::SharedString>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let bg = if active {
-        theme::chip_active_bg()
-    } else {
-        theme::status_bg()
-    };
-    crate::components::Chip::new(label)
-        .id(id)
-        .label_color(if active {
-            theme::accent()
-        } else {
-            theme::text()
-        })
-        .bg_color(bg)
-        .border_color(theme::chrome_border())
-        .tooltip(crate::components::Tooltip::text(tooltip))
-        .on_click(on_click)
-}
-
-fn menu_item(
-    label: String,
-    selected: bool,
-    id: impl Into<gpui::ElementId>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded_md()
-        .cursor_pointer()
-        .hover(|style| style.bg(rgb(theme::hover_bg())))
-        .on_click(on_click)
-        .child(div().w(px(12.0)).child(if selected { "✓" } else { "" }))
-        .child(label)
-}
-
 /// Load the UI localization from the config directory, or fall back to English.
 fn load_localization(config: &Config) -> npp_core::Localization {
     if !config.lang.is_empty() {
@@ -7952,165 +7858,11 @@ fn load_localization(config: &Config) -> npp_core::Localization {
     npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
 }
 
-/// A draggable area that moves the window (works without OS decorations).
-fn window_drag_handle() -> gpui::Div {
-    div()
-        .flex_1()
-        .h_full()
-        .cursor(gpui::CursorStyle::OpenHand)
-        .on_mouse_down(
-            MouseButton::Left,
-            |_: &MouseDownEvent, window: &mut Window, _cx: &mut App| {
-                window.start_window_move();
-            },
-        )
-}
-
-/// Approximate left offset (px) of a top-level menu label.
-fn menu_x(index: usize, labels: &[&str]) -> f32 {
-    let mut x = 8.0;
-    for (i, label) in labels.iter().enumerate() {
-        if i == index {
-            return x;
-        }
-        x += menu_label_width(label) + 14.0;
-    }
-    x
-}
-
-/// Approximate advance width (px) of a menu label at the menu font size.
-fn menu_label_width(label: &str) -> f32 {
-    label
-        .chars()
-        .map(|c| if is_wide_char(c) { 14.4 } else { 7.2 })
-        .sum()
-}
-
-/// Whether `c` occupies a full-width cell (CJK, Hangul, full-width forms).
-fn is_wide_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x1100..=0x115F
-            | 0x2E80..=0x303E
-            | 0x3041..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
-            | 0xA000..=0xA4CF
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-    )
-}
-
-fn settings_section(title: &str) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .pt(px(6.0))
-        .child(crate::components::Divider::horizontal())
-        .child(
-            crate::components::Label::new(title.to_string())
-                .color(theme::text_muted())
-                .size(crate::components::LabelSize::Small),
-        )
-}
-
-fn settings_row(label: &str, control: impl IntoElement) -> gpui::Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            crate::components::Label::new(label.to_string())
-                .size(crate::components::LabelSize::Small)
-                .flex_shrink_0(),
-        )
-        .child(control)
-}
-
-fn stepper(
-    value: String,
-    on_minus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    on_plus: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-    id_minus: &'static str,
-    id_plus: &'static str,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .child(small_button("−", id_minus, on_minus))
-        .child(div().w(px(44.0)).text_center().child(value))
-        .child(small_button("+", id_plus, on_plus))
-}
-
-fn small_button(
-    label: &'static str,
-    id: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::IconButton::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .size(crate::components::ButtonSize::Compact)
-        .on_click(on_click)
-}
-
-fn picker_button(
-    label: String,
-    id: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Button::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .on_click(on_click)
-        .width(px(240.0))
-}
-
-/// A compact title-bar button (minimize / maximize / close).
-fn window_control_button(
-    label: String,
-    id: &'static str,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::IconButton::new(id, label)
-        .shape(crate::components::IconButtonShape::Square)
-        .style(crate::components::ButtonStyle::Transparent)
-        .size(crate::components::ButtonSize::Compact)
-        .on_click(on_click)
-}
-
-fn toolbar_button(
-    label: &'static str,
-    id: &'static str,
-    tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Button::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .tooltip(tooltip)
-        .on_click(on_click)
-}
-
-/// Store `s` in a process-lifetime cache and return a `&'static str`
-/// pointing at it. Avoids accumulating Box::leak calls on config reload.
-fn cache_key(s: String) -> &'static str {
-    static KEY_CACHE: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    let mut cache = KEY_CACHE.lock().unwrap();
-    cache.push(s);
-    // SAFETY: stored in a static Vec that is never cleared, so the
-    // reference lives for the process lifetime.
-    unsafe { std::mem::transmute::<&str, &'static str>(cache.last().unwrap().as_str()) }
-}
-
 fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<String, String>) {
     let kb = |id: &str, default: &'static str| -> &'static str {
         match overrides.get(id) {
             Some(key) => {
-                let static_key = cache_key(key.clone());
+                let static_key = crate::helpers::cache_key(key.clone());
                 if gpui::Keystroke::parse(static_key).is_ok() {
                     static_key
                 } else {
@@ -8126,116 +7878,42 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new(kb("save", "ctrl-s"), SaveFile, None),
         KeyBinding::new(kb("save_as", "ctrl-shift-s"), SaveFileAs, None),
         KeyBinding::new(kb("print", "ctrl-p"), Print, None),
-        KeyBinding::new(kb("close_tab", "ctrl-w"), CloseTab, None),
+        KeyBinding::new(kb("close", "ctrl-w"), CloseTab, None),
         KeyBinding::new(kb("quit", "ctrl-q"), QuitApp, None),
-        KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
-        KeyBinding::new(kb("prev_tab", "ctrl-shift-tab"), PrevTab, None),
         KeyBinding::new(kb("find", "ctrl-f"), OpenFind, None),
-        KeyBinding::new(kb("replace", "ctrl-h"), OpenReplace, None),
-        KeyBinding::new(kb("goto", "ctrl-g"), OpenGoToLine, None),
-        KeyBinding::new(kb("settings", "ctrl-,"), OpenSettings, None),
-        KeyBinding::new(kb("split", "ctrl-\\"), ToggleSplit, None),
-        KeyBinding::new(kb("outline", "ctrl-shift-o"), ToggleOutline, None),
-        KeyBinding::new(kb("document_map", "ctrl-shift-m"), ToggleDocumentMap, None),
-        KeyBinding::new(kb("navigate_back", "alt-left"), NavigateBack, None),
-        KeyBinding::new(kb("navigate_forward", "alt-right"), NavigateForward, None),
-        KeyBinding::new(kb("column_editor", "alt-c"), OpenColumnEditor, None),
-        KeyBinding::new(kb("macro_record", "ctrl-shift-r"), MacroRecord, None),
-        KeyBinding::new(kb("macro_play", "ctrl-shift-p"), MacroPlay, None),
-        KeyBinding::new(kb("compare", "alt-d"), CompareFiles, None),
         KeyBinding::new(kb("find_next", "f3"), FindNext, None),
         KeyBinding::new(kb("find_prev", "shift-f3"), FindPrev, None),
-        KeyBinding::new(kb("close_panel", "escape"), ClosePanel, None),
-        KeyBinding::new("enter", FindNext, Some("FindPanel")),
-        KeyBinding::new("enter", ConfirmGoToLine, Some("GoToPanel")),
-        KeyBinding::new("f5", RunCommand, None),
-        KeyBinding::new("enter", ConfirmSaveMacro, Some("MacroNamePanel")),
-        KeyBinding::new("f11", ToggleFullScreen, None),
-        KeyBinding::new("ctrl-shift-f", OpenFindInFiles, None),
-        // Text inputs in the find / replace / go-to-line panels
-        KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
-        KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),
-        KeyBinding::new("left", text_input::InputLeft, Some("TextInput")),
-        KeyBinding::new("right", text_input::InputRight, Some("TextInput")),
-        KeyBinding::new("home", text_input::InputHome, Some("TextInput")),
-        KeyBinding::new("end", text_input::InputEnd, Some("TextInput")),
-        KeyBinding::new("ctrl-a", text_input::InputSelectAll, Some("TextInput")),
-        KeyBinding::new("ctrl-c", text_input::InputCopy, Some("TextInput")),
-        KeyBinding::new("ctrl-x", text_input::InputCut, Some("TextInput")),
-        KeyBinding::new("ctrl-v", text_input::InputPaste, Some("TextInput")),
-        // Editor
-        KeyBinding::new("backspace", editor_view::Backspace, Some("Editor")),
-        KeyBinding::new("delete", editor_view::Delete, Some("Editor")),
-        KeyBinding::new("enter", editor_view::Enter, Some("Editor")),
-        KeyBinding::new("tab", editor_view::Tab, Some("Editor")),
-        KeyBinding::new("shift-tab", editor_view::Unindent, Some("Editor")),
-        KeyBinding::new("ctrl-d", editor_view::DuplicateLine, Some("Editor")),
-        KeyBinding::new("ctrl-l", editor_view::DeleteLine, Some("Editor")),
-        KeyBinding::new("ctrl-shift-up", editor_view::MoveLineUp, Some("Editor")),
-        KeyBinding::new("ctrl-shift-down", editor_view::MoveLineDown, Some("Editor")),
-        KeyBinding::new("ctrl-b", editor_view::MatchBracket, Some("Editor")),
-        KeyBinding::new("escape", editor_view::DismissCompletion, Some("Editor")),
-        KeyBinding::new("ctrl-alt-f", editor_view::ToggleFold, Some("Editor")),
-        KeyBinding::new("alt-0", editor_view::FoldAll, Some("Editor")),
-        KeyBinding::new("alt-shift-0", editor_view::UnfoldAll, Some("Editor")),
-        KeyBinding::new("ctrl-alt-down", editor_view::AddCaretBelow, Some("Editor")),
-        KeyBinding::new("ctrl-alt-up", editor_view::AddCaretAbove, Some("Editor")),
-        KeyBinding::new("ctrl-f2", editor_view::ToggleBookmark, Some("Editor")),
-        KeyBinding::new("f2", editor_view::NextBookmark, Some("Editor")),
-        KeyBinding::new("shift-f2", editor_view::PrevBookmark, Some("Editor")),
-        KeyBinding::new("alt-down", editor_view::NextChange, Some("Editor")),
-        KeyBinding::new("alt-up", editor_view::PrevChange, Some("Editor")),
-        KeyBinding::new("ctrl-=", editor_view::ZoomIn, Some("Editor")),
-        KeyBinding::new("ctrl--", editor_view::ZoomOut, Some("Editor")),
-        KeyBinding::new("ctrl-0", editor_view::ZoomReset, Some("Editor")),
-        KeyBinding::new("left", editor_view::Left, Some("Editor")),
-        KeyBinding::new("right", editor_view::Right, Some("Editor")),
-        KeyBinding::new("up", editor_view::Up, Some("Editor")),
-        KeyBinding::new("down", editor_view::Down, Some("Editor")),
-        KeyBinding::new("shift-left", editor_view::SelectLeft, Some("Editor")),
-        KeyBinding::new("shift-right", editor_view::SelectRight, Some("Editor")),
-        KeyBinding::new("shift-up", editor_view::SelectUp, Some("Editor")),
-        KeyBinding::new("shift-down", editor_view::SelectDown, Some("Editor")),
-        KeyBinding::new("home", editor_view::Home, Some("Editor")),
-        KeyBinding::new("end", editor_view::End, Some("Editor")),
-        KeyBinding::new("shift-home", editor_view::SelectHome, Some("Editor")),
-        KeyBinding::new("shift-end", editor_view::SelectEnd, Some("Editor")),
-        KeyBinding::new("ctrl-home", editor_view::DocStart, Some("Editor")),
-        KeyBinding::new("ctrl-end", editor_view::DocEnd, Some("Editor")),
+        KeyBinding::new(kb("replace", "ctrl-h"), OpenReplace, None),
+        KeyBinding::new(kb("find_in_files", "ctrl-shift-f"), FindNext, None),
+        KeyBinding::new(kb("goto", "ctrl-g"), OpenGoToLine, None),
+        KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
+        KeyBinding::new(kb("prev_tab", "ctrl-shift-tab"), PrevTab, None),
+        KeyBinding::new(kb("select_all", "ctrl-a"), editor_view::SelectAll, None),
+        KeyBinding::new(kb("undo", "ctrl-z"), editor_view::Undo, None),
+        KeyBinding::new(kb("redo", "ctrl-y"), editor_view::Redo, None),
+        KeyBinding::new(kb("cut", "ctrl-x"), editor_view::Cut, None),
+        KeyBinding::new(kb("copy", "ctrl-c"), editor_view::Copy, None),
+        KeyBinding::new(kb("paste", "ctrl-v"), editor_view::Paste, None),
         KeyBinding::new(
-            "ctrl-shift-home",
-            editor_view::SelectDocStart,
-            Some("Editor"),
+            kb("duplicate_line", "ctrl-d"),
+            editor_view::DuplicateLine,
+            None,
         ),
-        KeyBinding::new("ctrl-shift-end", editor_view::SelectDocEnd, Some("Editor")),
-        KeyBinding::new("ctrl-left", editor_view::WordLeft, Some("Editor")),
-        KeyBinding::new("ctrl-right", editor_view::WordRight, Some("Editor")),
+        KeyBinding::new(kb("delete_line", "ctrl-l"), editor_view::DeleteLine, None),
         KeyBinding::new(
-            "ctrl-shift-left",
-            editor_view::SelectWordLeft,
-            Some("Editor"),
+            kb("move_line_up", "ctrl-shift-up"),
+            editor_view::MoveLineUp,
+            None,
         ),
         KeyBinding::new(
-            "ctrl-shift-right",
-            editor_view::SelectWordRight,
-            Some("Editor"),
+            kb("move_line_down", "ctrl-shift-down"),
+            editor_view::MoveLineDown,
+            None,
         ),
-        KeyBinding::new("pageup", editor_view::PageUp, Some("Editor")),
-        KeyBinding::new("pagedown", editor_view::PageDown, Some("Editor")),
-        KeyBinding::new("shift-pageup", editor_view::SelectPageUp, Some("Editor")),
-        KeyBinding::new(
-            "shift-pagedown",
-            editor_view::SelectPageDown,
-            Some("Editor"),
-        ),
-        KeyBinding::new("ctrl-a", editor_view::SelectAll, Some("Editor")),
-        KeyBinding::new("ctrl-z", editor_view::Undo, Some("Editor")),
-        KeyBinding::new("ctrl-y", editor_view::Redo, Some("Editor")),
-        KeyBinding::new("ctrl-shift-z", editor_view::Redo, Some("Editor")),
-        KeyBinding::new("ctrl-c", editor_view::Copy, Some("Editor")),
-        KeyBinding::new("ctrl-x", editor_view::Cut, Some("Editor")),
-        KeyBinding::new("ctrl-v", editor_view::Paste, Some("Editor")),
-        KeyBinding::new("alt-p", editor_view::TogglePreview, Some("Editor")),
+        KeyBinding::new(kb("zoom_in", "ctrl-plus"), editor_view::ZoomIn, None),
+        KeyBinding::new(kb("zoom_out", "ctrl-minus"), editor_view::ZoomOut, None),
+        KeyBinding::new(kb("zoom_reset", "ctrl-0"), editor_view::ZoomReset, None),
+        KeyBinding::new(kb("toggle_split", "ctrl-backslash"), ToggleSplit, None),
     ]);
 }
 

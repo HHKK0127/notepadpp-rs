@@ -4,6 +4,7 @@ pub mod app;
 pub mod components;
 pub mod editor_view;
 pub mod fonts;
+pub mod helpers;
 pub mod macros;
 pub mod markdown_preview;
 pub mod oklab;
