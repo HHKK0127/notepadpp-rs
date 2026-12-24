@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: write
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -74,6 +78,7 @@ jobs:
           path: |
             target/release/notepadpp-rs
             target/release/npp-mcp
+          retention-days: 7
 
   # Windows .exe build — the binary is uploaded as a CI artifact.
   windows-build:
@@ -99,3 +104,4 @@ jobs:
           path: |
             target/release/notepadpp-rs.exe
             target/release/npp-mcp.exe
+          retention-days: 7
