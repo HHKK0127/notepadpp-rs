@@ -45,6 +45,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadpp-rs-linux
+          path: |
+            target/debug/notepadpp-rs
+            target/debug/npp-mcp
+          retention-days: 7
+
   # Best-effort: verify the X11 backend compiles (needs libxkbcommon-x11-dev).
   # Runtime verification still needs an X11 session.
   x11-build:
@@ -67,18 +76,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build with the X11 backend
-        run: |
-          cargo build --locked --features x11 -p npp-app
-          cargo build --locked --features x11 -p npp-mcp
-
-      - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: notepadpp-rs-linux
-          path: |
-            target/debug/notepadpp-rs
-            target/debug/npp-mcp
-          retention-days: 7
+        run: cargo build --locked --features x11 -p npp-app
 
   # Windows .exe build — the binary is uploaded as a CI artifact.
   windows-build:
@@ -93,15 +91,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Build with the Windows backend
-        run: |
-          cargo build --locked --features windows -p npp-app
-          cargo build --locked --features windows -p npp-mcp
+        run: cargo build --locked --features windows -p npp-app
 
       - name: Upload .exe artifacts
         uses: actions/upload-artifact@v4
         with:
           name: notepadpp-rs-windows
-          path: |
-            target/debug/notepadpp-rs.exe
-            target/debug/npp-mcp.exe
+          path: target/debug/notepadpp-rs.exe
           retention-days: 7
