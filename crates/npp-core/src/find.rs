@@ -211,8 +211,41 @@ pub fn find_in_files(
 }
 
 /// Depth-first walk of `dir`, calling `visit` for each file. `visit` returns
-/// `false` to stop the walk. Hidden entries are skipped.
+/// `false` to stop the walk. Hidden entries and VCS directories are skipped.
+/// Symlinks are followed but a visited-inode set prevents infinite loops.
 fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) -> bool) -> bool {
+    walk_files_inner(dir, visit, &mut Vec::new(), 0)
+}
+
+fn walk_files_inner(
+    dir: &std::path::Path,
+    visit: &mut impl FnMut(&std::path::Path) -> bool,
+    visited: &mut Vec<(u64, u64)>,
+    depth: usize,
+) -> bool {
+    const MAX_DEPTH: usize = 64;
+
+    if depth >= MAX_DEPTH {
+        return true;
+    }
+
+    // Track (device, inode) to detect symlink loops.
+    let tracked = std::fs::metadata(dir).ok().map(|m| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        }
+        #[cfg(not(unix))]
+        (0u64, 0u64)
+    });
+    if let Some(key) = tracked {
+        if visited.contains(&key) {
+            return true;
+        }
+        visited.push(key);
+    }
+
     let Ok(entries) = std::fs::read_dir(dir) else {
         return true;
     };
@@ -223,11 +256,18 @@ fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) ->
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        if name.starts_with('.') {
+        // Skip `.` / `..` and VCS metadata; allow other dotfiles like .env, .github.
+        if name == "."
+            || name == ".."
+            || name == ".git"
+            || name == ".svn"
+            || name == ".hg"
+            || name == ".bzr"
+        {
             continue;
         }
         if path.is_dir() {
-            if !walk_files(&path, visit) {
+            if !walk_files_inner(&path, visit, visited, depth + 1) {
                 return false;
             }
         } else if !visit(&path) {
