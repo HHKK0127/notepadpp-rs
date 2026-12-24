@@ -32,5 +32,6 @@ assets = [
     ["target/release/notepadpp-rs", "usr/bin/", "755"],
     ["../../packaging/notepadpp-rs.desktop", "usr/share/applications/", "644"],
     ["../../packaging/notepadpp-rs.svg", "usr/share/icons/hicolor/scalable/apps/notepadpp-rs.svg", "644"],
+    ["../../packaging/notepadpp-rs.png", "usr/share/icons/hicolor/256x256/apps/notepadpp-rs.png", "644"],
     ["../../README.md", "usr/share/doc/notepadpp-rs/README.md", "644"],
 ]
