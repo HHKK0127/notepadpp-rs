@@ -27,6 +27,7 @@ pub mod localization;
 pub mod oem;
 pub mod outline;
 pub mod pdf;
+pub mod position;
 pub mod remote;
 pub mod session;
 pub mod spell;
