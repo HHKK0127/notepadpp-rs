@@ -62,11 +62,20 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build with the X11 backend
-        run: cargo build --locked --features x11 -p npp-app
+      - name: Build release binaries with the X11 backend
+        run: |
+          cargo build --locked --features x11 -p npp-app --release
+          cargo build --locked --features x11 -p npp-mcp --release
 
-  # Best-effort: verify the Windows backend compiles. Runtime verification
-  # still needs a Windows host.
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadpp-rs-linux
+          path: |
+            target/release/notepadpp-rs
+            target/release/npp-mcp
+
+  # Windows .exe build — the binary is uploaded as a CI artifact.
   windows-build:
     runs-on: windows-latest
     continue-on-error: true
@@ -78,5 +87,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build with the Windows backend
-        run: cargo build --locked --features windows -p npp-app
+      - name: Build release binaries with the Windows backend
+        run: |
+          cargo build --locked --features windows -p npp-app --release
+          cargo build --locked --features windows -p npp-mcp --release
+
+      - name: Upload .exe artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadpp-rs-windows
+          path: |
+            target/release/notepadpp-rs.exe
+            target/release/npp-mcp.exe
