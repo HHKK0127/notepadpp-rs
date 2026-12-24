@@ -5,18 +5,29 @@
 //! sends the file paths to the running instance and exits. Otherwise it starts
 //! the socket server that receives file paths from later instances.
 //!
+//! Socket permissions are set to 0o600 so other users on the same machine
+//! cannot inject file paths.
+//!
 //! On non-Unix platforms this is a no-op (always starts a new instance).
+//!
+//! GPL-3.0-or-later — Notepad++ RS project.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// Path to the IPC socket (Unix domain).
 fn socket_path(config_dir: &Path) -> PathBuf {
     config_dir.join("notepadpp-rs.sock")
 }
 
+/// Read timeout for the IPC server.
+const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Try to connect to a running instance and send `files`.
-/// Returns `true` if the connection succeeded and the files were sent.
+///
+/// Returns `true` only if every path was written successfully and the
+/// EOF marker (empty line) was sent.
 #[cfg(unix)]
 pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
     use std::os::unix::net::UnixStream;
@@ -24,14 +35,15 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
     let Ok(mut stream) = UnixStream::connect(&sock_path) else {
         return false;
     };
-    // Send each file path as a line, then an empty line to signal EOF.
+    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     for file in files {
-        if let Some(s) = file.to_str() {
-            let _ = writeln!(stream, "{s}");
+        if let Some(s) = file.to_str()
+            && writeln!(stream, "{s}").is_err()
+        {
+            return false;
         }
     }
-    let _ = writeln!(stream);
-    true
+    writeln!(stream).is_ok()
 }
 
 /// On non-Unix, always return `false` (new instance starts).
@@ -43,19 +55,34 @@ pub fn try_send_files(_config_dir: &Path, _files: &[PathBuf]) -> bool {
 /// Callback invoked when another instance sends file paths.
 pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
 
-/// Start the IPC server on a background thread, or do nothing if the socket
-/// already exists (meaning we're the second instance — but that should already
-/// have been caught by [`try_send_files`]).
+/// Start the IPC server on a background thread.
+///
+/// Before binding, checks whether the socket already belongs to a live
+/// process (by attempting to connect).  If the peer is alive the caller
+/// should have already been caught by [`try_send_files`]; if not we skip
+/// to avoid stealing another process's socket.  Stale sockets from a
+/// crash are removed.
+///
+/// Socket permissions are set to `0o600` after bind.
 ///
 /// `on_files` is called from the server thread for each batch of received
-/// paths. The caller must forward them to the main loop (e.g. via a channel).
+/// paths.  The caller must forward them to the main loop (e.g. via a
+/// channel).
 #[cfg(unix)]
 pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
     use std::os::unix::net::UnixListener;
     use std::thread;
 
     let sock_path = socket_path(config_dir);
-    // Remove any leftover socket from a previous crash.
+
+    // Check if the socket belongs to a live process.
+    if sock_path.exists()
+        && let Ok(_) = std::os::unix::net::UnixStream::connect(&sock_path)
+    {
+        // Another process is alive — they'll handle incoming connections.
+        return;
+    }
+    // Stale socket from a crash.
     let _ = std::fs::remove_file(&sock_path);
 
     let Ok(listener) = UnixListener::bind(&sock_path) else {
@@ -63,18 +90,19 @@ pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         return;
     };
 
+    // Restrict permissions to the owner only.
+    let _ = set_permissions(&sock_path, 0o600);
+
     thread::Builder::new()
         .name("npp-ipc-server".to_string())
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     Ok(stream) => {
+                        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
                         let reader = BufReader::new(&stream);
                         let mut files = Vec::new();
                         for line in reader.lines().map_while(Result::ok) {
-                            if line.is_empty() {
-                                break;
-                            }
                             if line.is_empty() {
                                 break;
                             }
@@ -94,6 +122,12 @@ pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
             let _ = std::fs::remove_file(&sock_path);
         })
         .ok();
+}
+
+#[cfg(unix)]
+fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 #[cfg(not(unix))]
