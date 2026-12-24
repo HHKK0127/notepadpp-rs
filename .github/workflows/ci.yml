@@ -40,7 +40,6 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
-        continue-on-error: true
 
   # Best-effort: verify the X11 backend compiles (needs libxkbcommon-x11-dev).
   # Runtime verification still needs an X11 session.
