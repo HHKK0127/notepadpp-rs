@@ -6,8 +6,9 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +92,8 @@ pub struct FtpSession {
     passive: bool,
     /// Current remote directory.
     pub pwd: String,
+    /// The address we connected to (for PASV 0.0.0.0 fallback).
+    control_addr: Option<SocketAddr>,
 }
 
 impl FtpSession {
@@ -105,12 +108,17 @@ impl FtpSession {
             .first()
             .copied()
             .ok_or_else(|| format!("No address found for {addr}"))?;
-        let stream = TcpStream::connect(target).map_err(|e| format!("Connection failed: {e}"))?;
+        let stream = TcpStream::connect_timeout(&target, Duration::from_secs(15))
+            .map_err(|e| format!("Connection timed out: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let control_addr = target; // save for PASV 0.0.0.0 fallback
         let mut session = FtpSession {
             reader: BufReader::new(stream),
             authenticated: false,
             passive: conn.passive,
             pwd: "/".to_string(),
+            control_addr: Some(control_addr),
         };
         // Read the banner.
         let banner = session.read_response()?;
@@ -161,8 +169,14 @@ impl FtpSession {
     pub fn list(&mut self) -> Result<Vec<RemoteFile>, String> {
         let data_addr = self.get_data_address()?;
         self.send_command("LIST")?;
-        let data =
-            TcpStream::connect(&data_addr).map_err(|e| format!("Data connection failed: {e}"))?;
+        let data = TcpStream::connect_timeout(
+            &data_addr
+                .parse()
+                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("Data connection failed: {e}"))?;
+        let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let reader = BufReader::new(data);
         let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
         let _ = self.read_response()?;
@@ -173,11 +187,19 @@ impl FtpSession {
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("RETR {}", remote_path))?;
-        let data =
-            TcpStream::connect(&data_addr).map_err(|e| format!("Data connection failed: {e}"))?;
+        let data = TcpStream::connect_timeout(
+            &data_addr
+                .parse()
+                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("Data connection failed: {e}"))?;
+        let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let mut buf = Vec::new();
         let mut reader = BufReader::new(data);
-        reader.read_to_end(&mut buf).ok();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Download failed: {e}"))?;
         let _ = self.read_response()?;
         Ok(buf)
     }
@@ -186,10 +208,20 @@ impl FtpSession {
     pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("STOR {}", remote_path))?;
-        let mut data_conn =
-            TcpStream::connect(&data_addr).map_err(|e| format!("Data connection failed: {e}"))?;
-        data_conn.write_all(data).ok();
-        data_conn.shutdown(std::net::Shutdown::Write).ok();
+        let mut data_conn = TcpStream::connect_timeout(
+            &data_addr
+                .parse()
+                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
+            Duration::from_secs(15),
+        )
+        .map_err(|e| format!("Data connection failed: {e}"))?;
+        let _ = data_conn.set_write_timeout(Some(Duration::from_secs(30)));
+        data_conn
+            .write_all(data)
+            .map_err(|e| format!("Upload failed: {e}"))?;
+        data_conn
+            .shutdown(std::net::Shutdown::Write)
+            .map_err(|e| format!("Shutdown failed: {e}"))?;
         let _ = self.read_response()?;
         Ok(())
     }
@@ -283,7 +315,7 @@ impl FtpSession {
         if self.passive {
             self.send_command("PASV")?;
             let resp = self.read_response()?;
-            if let Some(addr) = parse_pasv_response(&resp) {
+            if let Some(addr) = parse_pasv_response(&resp, self.control_addr.as_ref()) {
                 return Ok(addr);
             }
             Err(format!("PASV parse failed: {resp}"))
@@ -298,7 +330,10 @@ impl FtpSession {
 /// `host:port`. The `)` is looked up after the `(` so a stray `)` earlier in
 /// the line cannot invert the slice, and the port halves are range-checked
 /// before the `p1 * 256 + p2` arithmetic.
-fn parse_pasv_response(resp: &str) -> Option<String> {
+///
+/// If the server returns `0.0.0.0` (common in NAT environments), fall back to
+/// the control connection's IP address.
+fn parse_pasv_response(resp: &str, control_addr: Option<&SocketAddr>) -> Option<String> {
     let paren = resp.find('(')?;
     let rest = &resp[paren + 1..];
     let rel = rest.find(')')?;
@@ -313,7 +348,16 @@ fn parse_pasv_response(resp: &str) -> Option<String> {
         return None;
     }
     let host = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
-    Some(format!("{}:{}", host, p1 * 256 + p2))
+    let port = p1 * 256 + p2;
+    if host == "0.0.0.0" {
+        if let Some(addr) = control_addr {
+            Some(format!("{}:{}", addr.ip(), port))
+        } else {
+            Some(format!("127.0.0.1:{port}"))
+        }
+    } else {
+        Some(format!("{host}:{port}"))
+    }
 }
 
 /// Parse a Unix-style `ls -l` listing into structured entries.
@@ -372,7 +416,7 @@ mod tests {
     #[test]
     fn parses_a_normal_pasv_reply() {
         assert_eq!(
-            parse_pasv_response("227 Entering Passive Mode (192,168,0,1,10,20).").as_deref(),
+            parse_pasv_response("227 Entering Passive Mode (192,168,0,1,10,20).", None).as_deref(),
             Some("192.168.0.1:2580")
         );
     }
@@ -382,7 +426,7 @@ mod tests {
         // `resp.find(')')` used to find this early `)`, making the slice start
         // after its end.
         assert_eq!(
-            parse_pasv_response("227 )bad(1,2,3,4,5,6)").as_deref(),
+            parse_pasv_response("227 )bad(1,2,3,4,5,6)", None).as_deref(),
             Some("1.2.3.4:1286")
         );
     }
@@ -390,10 +434,10 @@ mod tests {
     #[test]
     fn rejects_out_of_range_or_malformed_pasv_replies() {
         // p1 > 255 must not overflow the port arithmetic.
-        assert_eq!(parse_pasv_response("227 (1,2,3,4,300,1)"), None);
-        assert_eq!(parse_pasv_response("227 (1,2,3)"), None);
-        assert_eq!(parse_pasv_response("227 no parentheses"), None);
-        assert_eq!(parse_pasv_response("227 (1,2,3,4,x,6)"), None);
+        assert_eq!(parse_pasv_response("227 (1,2,3,4,300,1)", None), None);
+        assert_eq!(parse_pasv_response("227 (1,2,3)", None), None);
+        assert_eq!(parse_pasv_response("227 no parentheses", None), None);
+        assert_eq!(parse_pasv_response("227 (1,2,3,4,x,6)", None), None);
     }
 
     /// A session connected to a local server that sends `payload` once, then
@@ -416,6 +460,7 @@ mod tests {
             authenticated: false,
             passive: true,
             pwd: "/".to_string(),
+            control_addr: None,
         };
         (session, handle)
     }
