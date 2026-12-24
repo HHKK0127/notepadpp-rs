@@ -4970,6 +4970,10 @@ impl NotepadApp {
             .justify_center()
             .bg(rgba(0x00000066))
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.print_settings_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(420.0))
@@ -5154,6 +5158,11 @@ impl NotepadApp {
             .justify_center()
             .bg(rgba(0x00000066))
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.settings_open = false;
+                this.cancel_settings(window, cx);
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(620.0))
