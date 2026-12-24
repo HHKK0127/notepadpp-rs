@@ -14,9 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
-/// Maximum entries in the recent connection list.
-#[allow(dead_code)]
 /// A saved remote connection profile.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteConnection {
@@ -167,8 +166,14 @@ impl FtpSession {
 
     /// List the current directory. Returns file entries.
     pub fn list(&mut self) -> Result<Vec<RemoteFile>, String> {
+        self.require_authenticated()?;
         let data_addr = self.get_data_address()?;
         self.send_command("LIST")?;
+        // Preliminary response (150/125) arrives before the data stream.
+        let preliminary = self.read_response()?;
+        if !preliminary.starts_with('1') {
+            return Err(format!("LIST failed: {preliminary}"));
+        }
         let data = TcpStream::connect_timeout(
             &data_addr
                 .parse()
@@ -178,15 +183,26 @@ impl FtpSession {
         .map_err(|e| format!("Data connection failed: {e}"))?;
         let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let reader = BufReader::new(data);
-        let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-        let _ = self.read_response()?;
+        let mut lines = Vec::new();
+        for line in reader.lines() {
+            lines.push(line.map_err(|e| format!("List read failed: {e}"))?);
+        }
+        let final_resp = self.read_response()?;
+        if !final_resp.starts_with('2') {
+            return Err(format!("LIST failed: {final_resp}"));
+        }
         Ok(parse_list_output(&lines))
     }
 
     /// Download a remote file into a local buffer.
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
+        self.require_authenticated()?;
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("RETR {}", remote_path))?;
+        let preliminary = self.read_response()?;
+        if !preliminary.starts_with('1') {
+            return Err(format!("RETR failed: {preliminary}"));
+        }
         let data = TcpStream::connect_timeout(
             &data_addr
                 .parse()
@@ -200,14 +216,22 @@ impl FtpSession {
         reader
             .read_to_end(&mut buf)
             .map_err(|e| format!("Download failed: {e}"))?;
-        let _ = self.read_response()?;
+        let final_resp = self.read_response()?;
+        if !final_resp.starts_with('2') {
+            return Err(format!("RETR failed: {final_resp}"));
+        }
         Ok(buf)
     }
 
     /// Upload a local buffer to a remote file.
     pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
+        self.require_authenticated()?;
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("STOR {}", remote_path))?;
+        let preliminary = self.read_response()?;
+        if !preliminary.starts_with('1') {
+            return Err(format!("STOR failed: {preliminary}"));
+        }
         let mut data_conn = TcpStream::connect_timeout(
             &data_addr
                 .parse()
@@ -222,12 +246,16 @@ impl FtpSession {
         data_conn
             .shutdown(std::net::Shutdown::Write)
             .map_err(|e| format!("Shutdown failed: {e}"))?;
-        let _ = self.read_response()?;
+        let final_resp = self.read_response()?;
+        if !final_resp.starts_with('2') {
+            return Err(format!("STOR failed: {final_resp}"));
+        }
         Ok(())
     }
 
     /// Delete a remote file.
     pub fn delete(&mut self, remote_path: &str) -> Result<(), String> {
+        self.require_authenticated()?;
         self.send_command(&format!("DELE {}", remote_path))?;
         let resp = self.read_response()?;
         if resp.starts_with("250") {
@@ -239,6 +267,7 @@ impl FtpSession {
 
     /// Create a remote directory.
     pub fn mkdir(&mut self, dir: &str) -> Result<(), String> {
+        self.require_authenticated()?;
         self.send_command(&format!("MKD {}", dir))?;
         let resp = self.read_response()?;
         if resp.starts_with("257") {
@@ -250,6 +279,7 @@ impl FtpSession {
 
     /// Remove a remote directory.
     pub fn rmdir(&mut self, dir: &str) -> Result<(), String> {
+        self.require_authenticated()?;
         self.send_command(&format!("RMD {}", dir))?;
         let resp = self.read_response()?;
         if resp.starts_with("250") {
@@ -272,6 +302,15 @@ impl FtpSession {
             .get_mut()
             .write_all(line.as_bytes())
             .map_err(|e| format!("Send failed: {e}"))
+    }
+
+    /// Fail fast if the session has not completed a successful login.
+    fn require_authenticated(&self) -> Result<(), String> {
+        if self.authenticated {
+            Ok(())
+        } else {
+            Err("Not logged in".to_string())
+        }
     }
 
     /// Read one response. FTP responses may be multi-line: a line whose fourth

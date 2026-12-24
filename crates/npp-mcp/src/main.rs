@@ -549,6 +549,10 @@ fn call_insert_at(id: Option<Value>, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
+    let total_lines = content.split_inclusive('\n').count();
+    if line > total_lines {
+        return tool_error(id, format!("line {line} beyond EOF ({total_lines} lines)"));
+    }
     let mut out = String::new();
     for (i, raw) in content.split_inclusive('\n').enumerate() {
         if i == line - 1 {
@@ -600,7 +604,8 @@ fn call_search(id: Option<Value>, args: &Value) -> Response {
         for (i, line) in content.lines().enumerate() {
             for m in re.find_iter(line) {
                 count += 1;
-                out.push_str(&format!("{}:{}: {}\n", i + 1, m.start() + 1, line));
+                let col = line[..m.start()].chars().count() + 1;
+                out.push_str(&format!("{}:{}: {}\n", i + 1, col, line));
             }
         }
     } else {
@@ -609,7 +614,8 @@ fn call_search(id: Option<Value>, args: &Value) -> Response {
             while let Some(pos) = line[from..].find(&query) {
                 let at = from + pos;
                 count += 1;
-                out.push_str(&format!("{}:{}: {}\n", i + 1, at + 1, line));
+                let col = line[..at].chars().count() + 1;
+                out.push_str(&format!("{}:{}: {}\n", i + 1, col, line));
                 from = at + query.len().max(1);
             }
         }
@@ -742,6 +748,51 @@ mod tests {
         });
         let _ = call_replace_range(Some(serde_json::json!(1)), &args);
         assert_eq!(fs::read_to_string(&path).unwrap(), "hello rust");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_at_beyond_eof_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp4-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "a\nb\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "line": 5,
+            "column": 0,
+            "text": "X"
+        });
+        let resp = call_insert_at(Some(serde_json::json!(1)), &args);
+        // isError=true is reported in-band as content text; assert error flag.
+        let is_error = resp
+            .result
+            .as_ref()
+            .and_then(|r| r.get("isError"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false);
+        assert!(is_error, "line beyond EOF should fail");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_reports_char_columns() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp5-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        // "日本語hello" : 'h' is char column 4 (byte offset 9).
+        fs::write(&path, "日本語hello\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "query": "hello"
+        });
+        let resp = call_search(Some(serde_json::json!(1)), &args);
+        let text = resp.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(text.contains("1:4:"), "expected char column 4, got: {text}");
         let _ = fs::remove_dir_all(&dir);
     }
 

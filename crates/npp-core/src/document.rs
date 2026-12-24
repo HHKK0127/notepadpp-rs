@@ -136,6 +136,16 @@ impl Document {
         encoding::encode(&text, self.encoding)
     }
 
+    /// Whether saving would fall back from the selected code page to UTF-8.
+    /// Use this to inform the user instead of silently changing encoding.
+    pub fn would_fallback_to_utf8(&self) -> bool {
+        if !self.encoding.is_code_page() {
+            return false;
+        }
+        let text = eol::apply_line_endings(&self.text, &self.line_endings, self.eol);
+        !encoding::can_encode(&text, self.encoding)
+    }
+
     /// Write the document to `path` and remember it as the document's path.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();

@@ -1886,7 +1886,9 @@ impl EditorView {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             // Track clipboard history.
-            let mut h = crate::app::CLIP_HISTORY.lock().unwrap();
+            let mut h = crate::app::CLIP_HISTORY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             h.push_back(text);
             while h.len() > 30 {
                 h.pop_front();
@@ -1900,7 +1902,9 @@ impl EditorView {
         if !text.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             // Track clipboard history.
-            let mut h = crate::app::CLIP_HISTORY.lock().unwrap();
+            let mut h = crate::app::CLIP_HISTORY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             h.push_back(text);
             while h.len() > 30 {
                 h.pop_front();

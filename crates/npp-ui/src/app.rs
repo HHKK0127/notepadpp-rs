@@ -1033,7 +1033,15 @@ impl NotepadApp {
         });
         match result {
             Ok(()) => {
-                self.status_message = Some(format!("Saved {}", target.display()));
+                let fell_back = view.read(cx).state.would_fallback_to_utf8();
+                if fell_back {
+                    self.status_message = Some(format!(
+                        "Saved {} as UTF-8 (selected code page cannot represent the text)",
+                        target.display()
+                    ));
+                } else {
+                    self.status_message = Some(format!("Saved {}", target.display()));
+                }
                 if self.external_change.as_deref() == Some(target.as_path()) {
                     self.external_change = None;
                 }
@@ -3329,7 +3337,7 @@ impl NotepadApp {
             MenuCommand::CharPanel => {
                 self.char_panel_open = !self.char_panel_open;
                 if self.char_panel_open {
-                    let h = CLIP_HISTORY.lock().unwrap();
+                    let h = CLIP_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
                     self.clipboard_history = h.iter().cloned().collect();
                 }
                 cx.notify();
@@ -7805,7 +7813,7 @@ impl Render for NotepadApp {
         self.sync_theme(cx);
         // Drain IPC queue (files from secondary instances).
         {
-            let mut q = IPC_QUEUE.lock().unwrap();
+            let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             for path in q.drain(..) {
                 self.open_path(path, cx);
             }
@@ -8064,7 +8072,7 @@ pub fn run(files: Vec<PathBuf>) {
             npp_core::ipc::start_server(
                 &npp_core::Config::config_dir(),
                 Box::new(move |paths| {
-                    let mut q = IPC_QUEUE.lock().unwrap();
+                    let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     q.extend(paths);
                 }),
             );

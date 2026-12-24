@@ -189,6 +189,12 @@ impl EditorState {
         self.encoding
     }
 
+    /// Whether saving would fall back from the selected code page to UTF-8
+    /// (the configured encoding cannot represent the current text).
+    pub fn would_fallback_to_utf8(&self) -> bool {
+        self.to_document().would_fallback_to_utf8()
+    }
+
     pub fn set_encoding(&mut self, encoding: Encoding) {
         if self.encoding != encoding {
             self.encoding = encoding;

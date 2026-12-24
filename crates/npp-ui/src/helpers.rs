@@ -245,7 +245,7 @@ pub fn is_wide_char(c: char) -> bool {
 /// Used by `register_key_bindings` which stays in `app.rs`.
 pub fn cache_key(s: String) -> &'static str {
     static KEY_CACHE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let mut cache = KEY_CACHE.lock().unwrap();
+    let mut cache = KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.push(s);
     // SAFETY: stored in a static Vec that is never cleared.
     unsafe { std::mem::transmute::<&str, &'static str>(cache.last().unwrap().as_str()) }
