@@ -2654,6 +2654,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-0")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(780.0))
                     .max_h(px(620.0))
                     .flex()
@@ -2732,6 +2736,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-1")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(430.0))
                     .flex()
                     .flex_col()
@@ -4467,6 +4475,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-2")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(380.0))
                     .max_h(relative(0.8))
                     .flex()
@@ -4829,6 +4841,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-3")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(560.0))
                     .max_h(relative(0.85))
                     .flex()
@@ -4994,6 +5010,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-4")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(420.0))
                     .flex()
                     .flex_col()
@@ -5183,6 +5203,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-5")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(620.0))
                     .h(relative(0.88))
                     .max_h(px(660.0))
@@ -5780,6 +5804,10 @@ impl NotepadApp {
             }))
             .child(
                 div()
+                    .id("dialog-content-6")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(picker_width))
                     .h(relative(0.72))
                     .max_h(px(520.0))
@@ -6754,6 +6782,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-8")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(340.0))
                     .flex()
                     .flex_col()
@@ -6819,6 +6851,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-7")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(360.0))
                     .flex()
                     .flex_col()
@@ -6934,6 +6970,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-6")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(420.0))
                     .max_h(px(400.0))
                     .flex()
@@ -7067,6 +7107,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-5")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(320.0))
                     .flex()
                     .flex_col()
@@ -7184,6 +7228,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-4")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(480.0))
                     .max_h(px(560.0))
                     .flex()
@@ -7342,6 +7390,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-3")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(360.0))
                     .max_h(px(420.0))
                     .flex()
@@ -7492,6 +7544,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-2")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(460.0))
                     .max_h(px(520.0))
                     .flex()
@@ -7573,6 +7629,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-1")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(640.0))
                     .max_h(px(560.0))
                     .flex()
@@ -7634,6 +7694,10 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
+                    .id("dialog-stop-0")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
                     .w(px(460.0))
                     .flex()
                     .flex_col()
