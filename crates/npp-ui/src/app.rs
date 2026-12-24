@@ -2638,15 +2638,20 @@ impl NotepadApp {
             .collect();
         div()
             .key_context("Compare")
+            .id("compare-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .occlude()
             .flex()
             .items_center()
             .justify_center()
             .bg(rgba(0x00000066))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.compare_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(780.0))
@@ -2711,15 +2716,20 @@ impl NotepadApp {
         let increment = self.column_increment;
         div()
             .key_context("ColumnEditor")
+            .id("column-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
-            .occlude()
             .flex()
             .items_center()
             .justify_center()
             .bg(rgba(0x00000066))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.column_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(430.0))
@@ -4451,6 +4461,10 @@ impl NotepadApp {
             .justify_center()
             .bg(rgba(0x00000055))
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.char_panel_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(380.0))
@@ -4809,6 +4823,10 @@ impl NotepadApp {
             .justify_center()
             .bg(rgba(0x00000055))
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.remote_open = false;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(560.0))
@@ -5756,6 +5774,10 @@ impl NotepadApp {
             .justify_center()
             .bg(rgba(0x00000055))
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.settings_picker = SettingsPicker::None;
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(picker_width))
@@ -6716,11 +6738,16 @@ impl NotepadApp {
     fn render_goto_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div()
             .key_context("GoToPanel")
+            .id("goto-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.goto_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -6776,11 +6803,16 @@ impl NotepadApp {
     fn render_macro_name_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div()
             .key_context("MacroNamePanel")
+            .id("macro-name-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.macro_name_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -6886,11 +6918,16 @@ impl NotepadApp {
             .collect();
         div()
             .key_context("MacroManagePanel")
+            .id("macro-manage-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.macro_manage_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7020,6 +7057,10 @@ impl NotepadApp {
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.stats_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7127,11 +7168,16 @@ impl NotepadApp {
 
         div()
             .key_context("UdlManager")
+            .id("udl-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.udl_manager_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7280,11 +7326,16 @@ impl NotepadApp {
             .collect();
         div()
             .key_context("UiLangPanel")
+            .id("ui-lang-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.ui_lang_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7425,11 +7476,16 @@ impl NotepadApp {
             .collect();
         div()
             .key_context("KeysPanel")
+            .id("keys-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.keys_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7501,11 +7557,16 @@ impl NotepadApp {
             .collect();
         div()
             .key_context("PrintPreview")
+            .id("print-preview-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.print_preview_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
@@ -7557,11 +7618,16 @@ impl NotepadApp {
         ];
         div()
             .key_context("AboutPanel")
+            .id("about-backdrop")
             .absolute()
             .top_0()
             .left_0()
             .size_full()
             .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.about_open = false;
+                cx.notify();
+            }))
             .flex()
             .items_center()
             .justify_center()
