@@ -1,13 +1,32 @@
-Notepad++ RS — GPL-3.0-or-later
-=================================
+Notepad++ RS
+=============
+Copyright (C) 2026  notepadpp-rs contributors
 
-This program is derived from Notepad++ (https://notepad-plus-plus.org/),
-Copyright (C)2021 Don HO <don.h@free.fr>, licensed under the GNU General
-Public License Version 3 with clarifications and exceptions.
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
 
-This program itself is licensed solely under the GNU General Public License
-Version 3 (or later), without the clarifications and exceptions that apply
-to Notepad++.  See the LICENSE file for the full license text.
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
 
-Third-party code with different licenses is listed in the README under
-"Credits and Third-Party Code".
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <https://www.gnu.org/licenses/>.
+
+----------------------------------------------------------------------
+
+Upstream provenance
+-------------------
+
+This project is derived from Notepad++ (https://notepad-plus-plus.org/),
+Copyright (C) 2021 Don HO <don.h@free.fr>.
+
+Notepad++ is licensed under the GNU General Public License Version 3
+with clarifications and exceptions (the "Notepad++ exceptions").
+Code ported or adapted from Notepad++ carries those exceptions;
+all other code in this project is plain GPL-3.0-or-later.
+
+Third-party code with different licenses (MIT, BSD-3-Clause,
+Apache-2.0) is listed in THIRD-PARTY.md with its full license texts.

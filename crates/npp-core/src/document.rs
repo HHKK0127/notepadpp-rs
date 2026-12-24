@@ -167,6 +167,13 @@ impl Document {
         &self.text
     }
 
+    /// Replace the document text, resetting all per-line EOLs to [`Self::eol`].
+    ///
+    /// **Note**: this discards any mixed-EOL information stored in
+    /// [`line_endings`](Self::line_endings).  If you are editing via
+    /// `EditorState` (the normal path) the per-line endings are preserved
+    /// automatically.  Use this method only when you want to replace the
+    /// entire content at once (e.g., from an external source).
     pub fn set_text(&mut self, text: String) {
         self.line_endings = vec![self.eol; text.bytes().filter(|&b| b == b'\n').count()];
         self.text = text;

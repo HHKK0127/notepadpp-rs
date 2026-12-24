@@ -13,7 +13,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 
 - Workspace crates: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - Notepad++-style GPUI window: menu bar, toolbar, tab bar, virtualized editor, status bar
-- Syntax highlighting for **85 of 97 languages** (`langs.model.xml`), plus a UDL manager
+- Simplified syntax highlighting for **85 of 97 languages** via 5 generic tokenizers, plus a UDL manager
 - Find/Replace (literal + regex), Find in Files, bookmarks, marks, incremental search
 - Multi-cursor, column selection, folding, autocompletion, brace matching, smart indent
 - Themes (light/dark/system), spell check (with Hunspell `.aff` affix expansion),
@@ -366,8 +366,12 @@ Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用�
 
 ## ライセンス
 
-GPL-3.0-or-later。詳細は [LICENSE](LICENSE) を参照してください。
-Notepad++ のライセンス条項（COPYING）をそのまま含んでいます。
+**GNU General Public License v3.0 or later**（GPL-3.0-or-later）。
+
+本プロジェクトの独自部分は GPL-3.0-or-later です。
+Notepad++ から移植したコードには、Notepad++ の GPLv3 に対する
+clarifications and exceptions が引き続き適用されます。
+詳細は [LICENSE](LICENSE)、[NOTICE](NOTICE)、[THIRD-PARTY.md](THIRD-PARTY.md) を参照してください。
 
 ### 第三者コード
 
