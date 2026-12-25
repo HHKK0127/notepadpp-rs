@@ -2,8 +2,10 @@ use std::path::PathBuf;
 
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if args.len() == 1 {
-        match args[0].to_string_lossy().as_ref() {
+
+    // Check for --help / --version even when other arguments follow.
+    if let Some(first) = args.first().map(|a| a.to_string_lossy()) {
+        match first.as_ref() {
             "--help" | "-h" => {
                 println!(
                     "notepadpp-rs {} - Notepad++ Rust port\n\nUsage: notepadpp-rs [FILE...]\n\nKey bindings: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab, Ctrl+Q quit.",
@@ -18,12 +20,15 @@ fn main() {
             _ => {}
         }
     }
+
     let files: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
-    let config = npp_core::Config::load();
 
     // Single-instance IPC: if another instance is already running and
-    // multi-instance is off, send files to it and exit.
+    // multi-instance is off, send files to it and exit.  With no files
+    // to send, start a new instance anyway (the user wants a window).
+    let config = npp_core::Config::load();
     if !config.multi_instance
+        && !files.is_empty()
         && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &files)
     {
         return;

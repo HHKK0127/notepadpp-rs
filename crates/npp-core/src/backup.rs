@@ -113,11 +113,14 @@ impl BackupManager {
         Ok(out)
     }
 
-    /// Delete every backup.
+    /// Delete every backup (only `.bak` files — leaves user files alone).
     pub fn clear(&self) -> io::Result<()> {
         if let Ok(entries) = fs::read_dir(&self.dir) {
             for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("bak") {
+                    let _ = fs::remove_file(path);
+                }
             }
         }
         Ok(())

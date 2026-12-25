@@ -12,7 +12,7 @@
 //!
 //! GPL-3.0-or-later — Notepad++ RS project.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,9 +27,13 @@ const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Try to connect to a running instance and send `files`.
 ///
 /// Returns `true` only if every path was written successfully and the
-/// EOF marker (empty line) was sent.
+/// EOF marker (empty byte) was sent.
+///
+/// Paths are sent as length-prefixed UTF-8 byte sequences so that paths
+/// with newlines or non-UTF-8 bytes are not corrupted.
 #[cfg(unix)]
 pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixStream;
     let sock_path = socket_path(config_dir);
     let Ok(mut stream) = UnixStream::connect(&sock_path) else {
@@ -37,13 +41,21 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
     };
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
     for file in files {
-        if let Some(s) = file.to_str()
-            && writeln!(stream, "{s}").is_err()
+        // Send each path as: 4-byte little-endian length + raw bytes.
+        let bytes = file.as_os_str().as_bytes();
+        let len: u32 = bytes.len().try_into().unwrap_or(u32::MAX);
+        if len == u32::MAX {
+            return false; // path too long
+        }
+        let header = len.to_le_bytes();
+        if stream.write_all(&header).is_err()
+            || stream.write_all(bytes).is_err()
         {
             return false;
         }
     }
-    writeln!(stream).is_ok()
+    // Send a zero-length path as the EOF marker.
+    stream.write_all(&0u32.to_le_bytes()).is_ok()
 }
 
 /// On non-Unix, always return `false` (new instance starts).
@@ -98,15 +110,27 @@ pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(stream) => {
+                    Ok(mut stream) => {
                         let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-                        let reader = BufReader::new(&stream);
                         let mut files = Vec::new();
-                        for line in reader.lines().map_while(Result::ok) {
-                            if line.is_empty() {
+                        loop {
+                            let mut header = [0u8; 4];
+                            if stream.read_exact(&mut header).is_err() {
                                 break;
                             }
-                            files.push(PathBuf::from(line));
+                            let len = u32::from_le_bytes(header) as usize;
+                            if len == 0 {
+                                break; // EOF marker
+                            }
+                            let mut buf = vec![0u8; len];
+                            if stream.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            // Store as-is (OsStr bytes) — on Unix this is
+                            // already the native encoding.
+                            files.push(PathBuf::from(
+                                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&buf),
+                            ));
                         }
                         if !files.is_empty() {
                             on_files(files);

@@ -25,6 +25,10 @@ use std::path::Path;
 /// reside on the same filesystem (which they do, because we write to a
 /// sibling temporary).
 ///
+/// For **new** files the permissions come from the process umask (typically
+/// 0644).  For config files and other sensitive data use
+/// [`atomic_write_private`] instead.
+///
 /// # Durability
 ///
 /// The temporary file is `fsync`ed before the rename, and the parent
@@ -32,6 +36,19 @@ use std::path::Path;
 /// filesystems or kernels honour directory fsync).  Without these the write
 /// can be lost on power failure even though the rename itself is atomic.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    do_atomic_write(path, data, ModePolicy::Umask)
+}
+
+/// Like [`atomic_write`] but restricts new files to owner-only (0o600).
+/// Use this for config files, connection profiles and other data that
+/// should not be world-readable.
+pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    do_atomic_write(path, data, ModePolicy::Private)
+}
+
+enum ModePolicy { Umask, Private }
+
+fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Result<()> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let parent = canonical.parent().unwrap_or(Path::new("."));
     let file_name = canonical
@@ -57,14 +74,13 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
         return write_result;
     }
 
-    // 2. Copy permissions from the existing file (if any).  When the file is
-    //    new, restrict to owner-only (0o600) so that sensitive data in
-    //    config files is not world-readable.
+    // 2. Copy permissions from the existing file (if any).  For new files,
+    //    apply the requested policy.
     if canonical.exists()
         && let Ok(meta) = std::fs::metadata(&canonical)
     {
         let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
-    } else {
+    } else if matches!(mode_policy, ModePolicy::Private) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -95,11 +111,19 @@ pub fn atomic_write_str(path: &Path, text: &str) -> io::Result<()> {
     atomic_write(path, text.as_bytes())
 }
 
-/// Like [`atomic_write`] but serialises a JSON-serialisable value.
-pub fn atomic_write_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+/// Like [`atomic_write_private`] but accepts a string.
+pub fn atomic_write_private_str(path: &Path, text: &str) -> io::Result<()> {
+    atomic_write_private(path, text.as_bytes())
+}
+
+/// Like [`atomic_write_private`] but serialises a JSON-serialisable value.
+pub fn atomic_write_private_json<T: serde::Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> io::Result<()> {
     let json = serde_json::to_string_pretty(value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    atomic_write_str(path, &json)
+    atomic_write_private_str(path, &json)
 }
 
 #[cfg(test)]
@@ -152,7 +176,7 @@ mod tests {
         let dir = test_dir("json");
         let path = dir.join("cfg.json");
         let val = serde_json::json!({"a": 1, "b": "hello"});
-        atomic_write_json(&path, &val).unwrap();
+        atomic_write_private_json(&path, &val).unwrap();
         let got: serde_json::Value =
             serde_json::from_reader(std::fs::File::open(&path).unwrap()).unwrap();
         assert_eq!(got["a"], 1);

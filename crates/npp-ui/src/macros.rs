@@ -34,7 +34,7 @@ pub fn save(macros: &[NamedMacro]) -> std::io::Result<()> {
     let dir = Config::config_dir();
     std::fs::create_dir_all(&dir)?;
     let text = serde_json::to_string_pretty(macros).unwrap_or_else(|_| "[]".to_string());
-    npp_core::atomic::atomic_write_str(dir.join("macros.json").as_path(), &text)
+    npp_core::atomic::atomic_write_private_str(dir.join("macros.json").as_path(), &text)
 }
 
 #[cfg(test)]

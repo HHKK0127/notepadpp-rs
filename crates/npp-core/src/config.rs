@@ -218,7 +218,21 @@ impl Config {
 
     /// Load the config from the default path, falling back to defaults.
     pub fn load() -> Self {
-        Self::load_from(Self::default_path()).unwrap_or_default()
+        let path = Self::default_path();
+        match Self::load_from(&path) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
+                // Back up the broken file so the user's edits are not
+                // silently overwritten by defaults on the next save.
+                if path.exists() {
+                    let bak = path.with_extension("json.bak");
+                    let _ = fs::copy(&path, &bak);
+                    eprintln!("[npp-core] Backed up broken config to {bak:?}");
+                }
+                Self::default()
+            }
+        }
     }
 
     /// Load a config file. Returns an error if it cannot be read or parsed.
@@ -241,7 +255,7 @@ impl Config {
         }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        crate::atomic::atomic_write_str(path, &text)?;
+        crate::atomic::atomic_write_private_str(path, &text)?;
         Ok(())
     }
 

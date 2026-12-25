@@ -77,7 +77,7 @@ pub fn save_connections(connections: &[RemoteConnection]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let text = serde_json::to_string_pretty(connections)?;
-    crate::atomic::atomic_write_str(path.as_path(), &text)?;
+    crate::atomic::atomic_write_private_str(path.as_path(), &text)?;
     Ok(())
 }
 
@@ -473,34 +473,49 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
         let is_dir = line.starts_with('d');
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 9 {
-            // Try Windows FTP listing format: "02-04-24  10:30AM       <DIR>          folder"
+            // Try Windows FTP listing format: "02-04-24  10:30AM       <DIR>          folder name"
             let win_parts: Vec<&str> = line.split_whitespace().collect();
             if win_parts.len() >= 3 && win_parts.contains(&"<DIR>") {
-                let name = win_parts.last().unwrap_or(&"?").to_string();
+                // Name is everything after the last column of metadata.
+                // The metadata columns are: date, time, <DIR>, size (if present).
+                // The date/time have fixed width; after them "<DIR>" or a size
+                // precedes the name.
+                let name_start = win_parts.iter().position(|&s| s == "<DIR>")
+                    .map(|i| i + 1)
+                    .unwrap_or(win_parts.len().max(1) - 1);
+                let name = win_parts[name_start..].join(" ");
                 files.push(RemoteFile {
-                    name,
+                    name: name.trim().to_string(),
                     is_dir: true,
                     size: 0,
                     mod_time: None,
                 });
             } else if win_parts.len() >= 3 {
-                let name = win_parts.last().unwrap_or(&"?").to_string();
+                // Non-directory: columns are date, time, size, name...
+                // The name starts after the size at index 3.
+                let name = win_parts[3..].join(" ");
                 let size = win_parts
-                    .get(win_parts.len() - 2)
+                    .get(2)
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0);
                 files.push(RemoteFile {
-                    name,
+                    name: name.trim().to_string(),
                     is_dir: false,
                     size,
-                    mod_time: Some(win_parts[..win_parts.len() - 1].join(" ")),
+                    mod_time: Some(win_parts[..2].join(" ")),
                 });
             }
             continue;
         }
         let size = parts[4].parse::<u64>().unwrap_or(0);
-        // Name starts at column 8 (0-indexed).
-        let name = parts[8..].join(" ");
+        // Name starts at column 8 (0-indexed).  For symlinks the listing
+        // contains `name -> target`; strip the arrow to get the link name.
+        let name_field = parts[8..].join(" ");
+        let name = if line.starts_with('l') {
+            name_field.split(" -> ").next().unwrap_or(&name_field).to_string()
+        } else {
+            name_field
+        };
         files.push(RemoteFile {
             name,
             is_dir,
