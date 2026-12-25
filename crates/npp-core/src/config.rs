@@ -227,7 +227,12 @@ impl Config {
                 // silently overwritten by defaults on the next save.
                 if path.exists() {
                     let bak = path.with_extension("json.bak");
-                    let _ = fs::copy(&path, &bak);
+                    // Read the old bytes and write them privately so the
+                    // backup has 0o600, not the old file's (possibly 0644)
+                    // permissions.
+                    if let Ok(data) = fs::read(&path) {
+                        let _ = crate::atomic::atomic_write_private(&bak, &data);
+                    }
                     eprintln!("[npp-core] Backed up broken config to {bak:?}");
                 }
                 Self::default()

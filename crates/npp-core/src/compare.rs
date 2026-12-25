@@ -27,9 +27,26 @@ pub struct DiffLine {
 const MAX_CELLS: usize = 4_000_000;
 
 /// Compare two documents line by line.
+///
+/// Trailing newlines are preserved: `"a\nb\n"` (terminated) and
+/// `"a\nb"` (not terminated) produce different trailing-line entries.
 pub fn diff_lines(a: &str, b: &str) -> Vec<DiffLine> {
-    let a_lines: Vec<&str> = a.lines().collect();
-    let b_lines: Vec<&str> = b.lines().collect();
+    // `split_terminator('\n')` splits on `\n` but drops the final empty
+    // segment from a trailing `\n`, same as `lines()` behaviour.
+    // To distinguish `"a\n"` from `"a"` we add an explicit trailing empty
+    // line for terminated strings.
+    let a_has_trailing = a.ends_with('\n');
+    let b_has_trailing = b.ends_with('\n');
+    let a_body: Vec<&str> = a.split_terminator('\n').collect();
+    let b_body: Vec<&str> = b.split_terminator('\n').collect();
+    let mut a_lines = a_body;
+    let mut b_lines = b_body;
+    if a_has_trailing {
+        a_lines.push("");
+    }
+    if b_has_trailing {
+        b_lines.push("");
+    }
     let n = a_lines.len();
     let m = b_lines.len();
 
@@ -171,7 +188,7 @@ mod tests {
     fn identical_documents_are_all_equal() {
         let diff = diff_lines("a\nb\nc\n", "a\nb\nc\n");
         assert!(diff.iter().all(|d| d.kind == DiffKind::Equal));
-        assert_eq!(diff_counts(&diff), (3, 0, 0));
+        assert_eq!(diff_counts(&diff), (4, 0, 0));
     }
 
     #[test]

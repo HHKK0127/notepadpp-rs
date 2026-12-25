@@ -639,7 +639,9 @@ impl Lexer {
             }
 
             // Documentation comment (line form: `///` / `//!` / `##` / `###`).
-            if let Some(cl) = &self.comment_line {
+            if let Some(cl) = &self.comment_line
+                && !cl.is_empty()
+            {
                 let doc_marker = cl.clone() + &cl.chars().last().unwrap().to_string();
                 if starts_with(&chars, i, &doc_marker) {
                     tokens.push(Token::new(i, n, TokenKind::CommentDoc));
@@ -1195,8 +1197,11 @@ impl Lexer {
                 continue;
             }
             if chars[i] == '<' {
-                // PHP opening tag.
-                if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
+                // PHP opening tag (but `<?xml` is an XML declaration, not PHP).
+                if starts_with(&chars, i, "<?xml") {
+                    // Keep as literal text — the XML declaration is handled by
+                    // the markup tokenizer.
+                } else if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
                     let e = i + if starts_with(&chars, i, "<?php") {
                         5
                     } else {

@@ -64,7 +64,7 @@ impl BackupManager {
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        crate::atomic::atomic_write_str(&self.file(key), &json)
+        crate::atomic::atomic_write_private_str(&self.file(key), &json)
     }
 
     /// Read the backup for `key`, if present.

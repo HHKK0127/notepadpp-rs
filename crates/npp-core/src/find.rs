@@ -395,9 +395,13 @@ pub fn replace_all(
         let mut replaced = String::with_capacity(slice.len());
         let mut last = 0usize;
         for m in &matches {
-            replaced.push_str(&slice[last..m.start]);
+            // Guard against overlapping matches where `last` has already
+            // passed `m.start` (can happen when folded matches share a
+            // starting position with different lengths).
+            let start = if last > m.start { last } else { m.start };
+            replaced.push_str(&slice[last..start]);
             replaced.push_str(replacement);
-            last = m.end;
+            last = m.end.max(start);
         }
         replaced.push_str(&slice[last..]);
         let mut out = String::with_capacity(haystack.len() - slice.len() + replaced.len());

@@ -75,11 +75,24 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
     }
 
     // 2. Copy permissions from the existing file (if any).  For new files,
-    //    apply the requested policy.
+    //    apply the requested policy.  In Private mode, force 0o600 even when
+    //    the file already exists, so that files created by an older version
+    //    (which used 0644) are upgraded on the next save.
     if canonical.exists()
         && let Ok(meta) = std::fs::metadata(&canonical)
     {
-        let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        if matches!(mode_policy, ModePolicy::Private) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &tmp_path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        } else {
+            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+        }
     } else if matches!(mode_policy, ModePolicy::Private) {
         #[cfg(unix)]
         {
