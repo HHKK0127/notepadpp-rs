@@ -130,10 +130,10 @@ impl FtpSession {
         if resp.starts_with("331") {
             session.send_command(&format!("PASS {}", conn.password))?;
             let resp2 = session.read_response()?;
-            if !resp2.starts_with("230") {
+            if !resp2.starts_with('2') {
                 return Err(format!("Login failed: {resp2}"));
             }
-        } else if !resp.starts_with("230") {
+        } else if !resp.starts_with('2') {
             return Err(format!("Login failed: {resp}"));
         }
         session.authenticated = true;
@@ -149,6 +149,7 @@ impl FtpSession {
 
     /// Change remote directory.
     pub fn cwd(&mut self, dir: &str) -> Result<(), String> {
+        Self::validate_name(dir)?;
         self.send_command(&format!("CWD {}", dir))?;
         let resp = self.read_response()?;
         if resp.starts_with("250") {
@@ -180,23 +181,40 @@ impl FtpSession {
                 .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
             Duration::from_secs(15),
         )
-        .map_err(|e| format!("Data connection failed: {e}"))?;
+        .map_err(|e| {
+            // Data connection failed — read the final response to keep the
+            // control session in sync before propagating the error.
+            let _ = self.read_final_transfer_response("LIST");
+            format!("Data connection failed: {e}")
+        })?;
         let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let reader = BufReader::new(data);
         let mut lines = Vec::new();
+        let mut list_err: Option<String> = None;
         for line in reader.lines() {
-            lines.push(line.map_err(|e| format!("List read failed: {e}"))?);
+            match line {
+                Ok(l) => lines.push(l),
+                Err(e) => {
+                    list_err = Some(format!("List read failed: {e}"));
+                    break;
+                }
+            }
         }
-        let final_resp = self.read_response()?;
-        if !final_resp.starts_with('2') {
-            return Err(format!("LIST failed: {final_resp}"));
+        // Always drain the final response, even on partial reads.
+        let final_ok = self.read_final_transfer_response("LIST").is_ok();
+        if let Some(e) = list_err {
+            Err(e)
+        } else if final_ok {
+            Ok(parse_list_output(&lines))
+        } else {
+            Err("LIST final response not OK".to_string())
         }
-        Ok(parse_list_output(&lines))
     }
 
     /// Download a remote file into a local buffer.
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         self.require_authenticated()?;
+        Self::validate_name(remote_path)?;
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("RETR {}", remote_path))?;
         let preliminary = self.read_response()?;
@@ -209,23 +227,33 @@ impl FtpSession {
                 .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
             Duration::from_secs(15),
         )
-        .map_err(|e| format!("Data connection failed: {e}"))?;
+        .map_err(|e| {
+            let _ = self.read_final_transfer_response("RETR");
+            format!("Data connection failed: {e}")
+        })?;
         let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let mut buf = Vec::new();
         let mut reader = BufReader::new(data);
-        reader
+        let read_ok = reader
             .read_to_end(&mut buf)
-            .map_err(|e| format!("Download failed: {e}"))?;
-        let final_resp = self.read_response()?;
-        if !final_resp.starts_with('2') {
-            return Err(format!("RETR failed: {final_resp}"));
+            .map_err(|e| format!("Download failed: {e}"))
+            .is_ok();
+        // Always drain the final control response so the session stays in
+        // sync, even when the data transfer itself failed partway.
+        let transfer_ok = self.read_final_transfer_response("RETR").is_ok();
+        if read_ok && transfer_ok {
+            Ok(buf)
+        } else if !read_ok {
+            Err("Download failed".to_string())
+        } else {
+            Err("RETR final response not OK".to_string())
         }
-        Ok(buf)
     }
 
     /// Upload a local buffer to a remote file.
     pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
         self.require_authenticated()?;
+        Self::validate_name(remote_path)?;
         let data_addr = self.get_data_address()?;
         self.send_command(&format!("STOR {}", remote_path))?;
         let preliminary = self.read_response()?;
@@ -238,24 +266,36 @@ impl FtpSession {
                 .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
             Duration::from_secs(15),
         )
-        .map_err(|e| format!("Data connection failed: {e}"))?;
+        .map_err(|e| {
+            let _ = self.read_final_transfer_response("STOR");
+            format!("Data connection failed: {e}")
+        })?;
         let _ = data_conn.set_write_timeout(Some(Duration::from_secs(30)));
-        data_conn
+        let write_ok = data_conn
             .write_all(data)
-            .map_err(|e| format!("Upload failed: {e}"))?;
-        data_conn
-            .shutdown(std::net::Shutdown::Write)
-            .map_err(|e| format!("Shutdown failed: {e}"))?;
-        let final_resp = self.read_response()?;
-        if !final_resp.starts_with('2') {
-            return Err(format!("STOR failed: {final_resp}"));
+            .map_err(|e| format!("Upload failed: {e}"))
+            .is_ok();
+        if write_ok {
+            let _ = data_conn
+                .shutdown(std::net::Shutdown::Write)
+                .map_err(|e| format!("Shutdown failed: {e}"));
         }
-        Ok(())
+        // Always drain the final control response so the session stays in
+        // sync, even when the data transfer itself failed partway.
+        let transfer_ok = self.read_final_transfer_response("STOR").is_ok();
+        if write_ok && transfer_ok {
+            Ok(())
+        } else if !write_ok {
+            Err("Upload failed".to_string())
+        } else {
+            Err("STOR final response not OK".to_string())
+        }
     }
 
     /// Delete a remote file.
     pub fn delete(&mut self, remote_path: &str) -> Result<(), String> {
         self.require_authenticated()?;
+        Self::validate_name(remote_path)?;
         self.send_command(&format!("DELE {}", remote_path))?;
         let resp = self.read_response()?;
         if resp.starts_with("250") {
@@ -268,6 +308,7 @@ impl FtpSession {
     /// Create a remote directory.
     pub fn mkdir(&mut self, dir: &str) -> Result<(), String> {
         self.require_authenticated()?;
+        Self::validate_name(dir)?;
         self.send_command(&format!("MKD {}", dir))?;
         let resp = self.read_response()?;
         if resp.starts_with("257") {
@@ -280,6 +321,7 @@ impl FtpSession {
     /// Remove a remote directory.
     pub fn rmdir(&mut self, dir: &str) -> Result<(), String> {
         self.require_authenticated()?;
+        Self::validate_name(dir)?;
         self.send_command(&format!("RMD {}", dir))?;
         let resp = self.read_response()?;
         if resp.starts_with("250") {
@@ -305,11 +347,32 @@ impl FtpSession {
     }
 
     /// Fail fast if the session has not completed a successful login.
+    /// Validate that a path/name argument does not contain characters that
+    /// could break the FTP control protocol (CR, LF).
+    fn validate_name(name: &str) -> Result<(), String> {
+        if name.contains('\r') || name.contains('\n') {
+            return Err("Invalid FTP path: contains CR or LF character".to_string());
+        }
+        Ok(())
+    }
+
     fn require_authenticated(&self) -> Result<(), String> {
         if self.authenticated {
             Ok(())
         } else {
             Err("Not logged in".to_string())
+        }
+    }
+
+    /// Read the final FTP response that signals data-transfer completion.
+    /// Must be called after every data operation (LIST, RETR, STOR) so the
+    /// control session does not desync.  Returns `Ok` when the code is 2xx.
+    fn read_final_transfer_response(&mut self, label: &str) -> Result<(), String> {
+        let resp = self.read_response()?;
+        if resp.starts_with('2') {
+            Ok(())
+        } else {
+            Err(format!("{label} failed: {resp}"))
         }
     }
 

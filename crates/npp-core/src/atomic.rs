@@ -16,6 +16,7 @@
 //! GPL-3.0-or-later — Notepad++ RS project.
 
 use std::io;
+use std::io::Write;
 use std::path::Path;
 
 /// Write `data` to `path` atomically.
@@ -23,6 +24,13 @@ use std::path::Path;
 /// On POSIX the rename is guaranteed atomic when the source and destination
 /// reside on the same filesystem (which they do, because we write to a
 /// sibling temporary).
+///
+/// # Durability
+///
+/// The temporary file is `fsync`ed before the rename, and the parent
+/// directory is `fsync`ed after the rename (best-effort — not all
+/// filesystems or kernels honour directory fsync).  Without these the write
+/// can be lost on power failure even though the rename itself is atomic.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
     let parent = canonical.parent().unwrap_or(Path::new("."));
@@ -35,18 +43,49 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
     let tmp_path = parent.join(tmp_name);
 
-    // 1. Write to the temporary.
-    std::fs::write(&tmp_path, data)?;
+    // 1. Open, write and fsync the temporary.
+    let write_result = (|| -> io::Result<()> {
+        let mut file = std::fs::File::create_new(&tmp_path)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
 
-    // 2. Copy permissions from the existing file (if any).
+    if write_result.is_err() {
+        // Best-effort cleanup of the temp file on write failure.
+        let _ = std::fs::remove_file(&tmp_path);
+        return write_result;
+    }
+
+    // 2. Copy permissions from the existing file (if any).  When the file is
+    //    new, restrict to owner-only (0o600) so that sensitive data in
+    //    config files is not world-readable.
     if canonical.exists()
         && let Ok(meta) = std::fs::metadata(&canonical)
     {
         let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &tmp_path,
+                std::fs::Permissions::from_mode(0o600),
+            );
+        }
     }
 
     // 3. Atomic rename.
     std::fs::rename(&tmp_path, &canonical)?;
+
+    // 4. Best-effort directory fsync — makes the rename durable on most
+    //    Linux filesystems.
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
 
     Ok(())
 }

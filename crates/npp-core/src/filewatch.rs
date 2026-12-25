@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime};
 struct WatchEntry {
     #[allow(dead_code)]
     path: PathBuf,
-    /// Last known modification time (seconds since epoch).
-    modified: u64,
+    /// Last known modification time (nanoseconds since epoch).
+    modified_ns: u128,
     /// Size at the last poll.
     size: u64,
 }
@@ -34,12 +34,12 @@ impl FileWatcher {
 
     /// Begin watching `path` (registers its current mtime/size).
     pub fn watch(&mut self, path: &std::path::Path) {
-        if let Some((mtime, size)) = stat(path) {
+        if let Some((mtime_ns, size)) = stat_ns(path) {
             self.entries.insert(
                 path.to_path_buf(),
                 WatchEntry {
                     path: path.to_path_buf(),
-                    modified: mtime,
+                    modified_ns: mtime_ns,
                     size,
                 },
             );
@@ -69,7 +69,7 @@ impl FileWatcher {
         // Take entries to avoid borrow issues, then re-register unchanged.
         let paths: Vec<PathBuf> = self.entries.keys().cloned().collect();
         for path in paths {
-            let Some((mtime, size)) = stat(&path) else {
+            let Some((mtime_ns, size)) = stat_ns(&path) else {
                 // File deleted or unreadable — treat as unchanged (the editor
                 // will handle missing files through save/load errors).
                 continue;
@@ -77,13 +77,13 @@ impl FileWatcher {
             let changed_by_stat = self
                 .entries
                 .get(&path)
-                .is_some_and(|e| e.modified != mtime || e.size != size);
+                .is_some_and(|e| e.modified_ns != mtime_ns || e.size != size);
             if changed_by_stat {
                 changed.push(path.clone());
                 // Update the baseline so it is not reported again until the
                 // next change.
                 if let Some(entry) = self.entries.get_mut(&path) {
-                    entry.modified = mtime;
+                    entry.modified_ns = mtime_ns;
                     entry.size = size;
                 }
             }
@@ -102,16 +102,18 @@ impl FileWatcher {
     }
 }
 
-/// Stat `path`, returning `(mtime_secs, size)` or `None` if it cannot be read.
-fn stat(path: &std::path::Path) -> Option<(u64, u64)> {
+/// Stat `path`, returning `(mtime_nanoseconds, size)` or `None` if it cannot
+/// be read.  Nanosecond precision catches edits that happen within the same
+/// clock second (e.g. an external tool that writes quickly).
+fn stat_ns(path: &std::path::Path) -> Option<(u128, u64)> {
     let meta = fs::metadata(path).ok()?;
-    let mtime = meta
+    let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs() as u128 * 1_000_000_000 + d.subsec_nanos() as u128)
         .unwrap_or(0);
-    Some((mtime, meta.len()))
+    Some((mtime_ns, meta.len()))
 }
 
 /// A handle to a background polling thread.

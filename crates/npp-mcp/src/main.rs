@@ -32,6 +32,8 @@ struct Request {
 struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<Value>,
+    /// JSON-RPC version. Always `"2.0"` for a valid response.
+    jsonrpc: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +65,7 @@ fn main() {
             Err(e) => {
                 let resp = Response {
                     id: None,
+                    jsonrpc: "2.0".to_string(),
                     result: None,
                     error: Some(RpcError {
                         code: -32700,
@@ -111,6 +114,7 @@ fn handle_request(req: &Request) -> Option<Response> {
     {
         return Some(Response {
             id: req.id.clone(),
+            jsonrpc: "2.0".to_string(),
             result: None,
             error: Some(RpcError {
                 code: -32600,
@@ -123,6 +127,7 @@ fn handle_request(req: &Request) -> Option<Response> {
     Some(match req.method.as_str() {
         "initialize" => Response {
             id: req.id.clone(),
+            jsonrpc: "2.0".to_string(),
             result: Some(serde_json::json!({
                 "protocolVersion": "2025-03-26",
                 "serverInfo": {
@@ -137,6 +142,7 @@ fn handle_request(req: &Request) -> Option<Response> {
         },
         "tools/list" => Response {
             id: req.id.clone(),
+            jsonrpc: "2.0".to_string(),
             result: Some(serde_json::json!({ "tools": tool_definitions() })),
             error: None,
         },
@@ -168,6 +174,7 @@ fn handle_request(req: &Request) -> Option<Response> {
         }
         other => Response {
             id: req.id.clone(),
+            jsonrpc: "2.0".to_string(),
             result: None,
             error: Some(RpcError {
                 code: -32601,
@@ -678,6 +685,7 @@ fn call_open_file(id: Option<Value>, args: &Value) -> Response {
 fn ok(id: Option<Value>, result: Value) -> Response {
     Response {
         id,
+        jsonrpc: "2.0".to_string(),
         result: Some(result),
         error: None,
     }

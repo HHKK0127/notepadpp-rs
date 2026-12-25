@@ -303,6 +303,10 @@ pub struct NotepadApp {
     external_change: Option<PathBuf>,
     /// Tab index waiting for the "save changes?" confirmation.
     pending_close: Option<usize>,
+    /// When true, Quit will proceed after pending_close resolves.
+    pending_quit: bool,
+    /// When set, a workspace load waits for pending_close to resolve.
+    pending_workspace: Option<PathBuf>,
     // ---- search / replace / go-to-line state ----------------------------
     find_input: gpui::Entity<TextInput>,
     replace_input: gpui::Entity<TextInput>,
@@ -460,6 +464,8 @@ impl NotepadApp {
             status_message: None,
             external_change: None,
             pending_close: None,
+            pending_quit: false,
+            pending_workspace: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
             replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
             goto_input: cx.new(|cx| TextInput::new("Line number", cx)),
@@ -676,6 +682,12 @@ impl NotepadApp {
                     state.set_tab_width(tab_width);
                     state.set_use_spaces(use_spaces);
                     state.set_auto_indent(auto_indent);
+                    // If the backup key is an absolute file path, restore
+                    // the association so the tab shows the original name and
+                    // file-watching works.
+                    if path.is_absolute() {
+                        state.set_path(path);
+                    }
                     let len = state.char_len();
                     state.replace_chars(0, len, &text);
                     EditorView::new(state, cx)
@@ -1045,6 +1057,9 @@ impl NotepadApp {
                 if self.external_change.as_deref() == Some(target.as_path()) {
                     self.external_change = None;
                 }
+                // Update file watcher baseline so our own save is not
+                // flagged as an external change at the next poll.
+                self.file_watcher.watch(&target);
                 if let Some(tab) = self.tabs.get(index) {
                     let key = self.backup_key(tab, cx);
                     let _ = self.backups.remove(&key);
@@ -1250,15 +1265,66 @@ impl NotepadApp {
         }
     }
 
+    /// Quit the application, prompting for unsaved changes first.
+    fn request_quit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // If there is already a pending confirmation for a separate tab close,
+        // do NOT fold quit into it — the user might click Discard expecting
+        // only one tab to close, then the app would quit unexpectedly.
+        if self.pending_close.is_some() {
+            return;
+        }
+        let first_dirty = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view.read(cx).state.is_dirty());
+        if let Some(index) = first_dirty {
+            self.pending_quit = true;
+            self.pending_close = Some(index);
+            cx.notify();
+        } else {
+            cx.quit();
+        }
+    }
+
     fn confirm_save_and_close(
         &mut self,
         index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.save_tab(index, false, cx) {
+        let saved = self.save_tab(index, false, cx);
+        if saved {
             self.pending_close = None;
             self.close_tab(index, window, cx);
+        }
+        if self.pending_quit {
+            if saved {
+                // All dirty tabs resolved → proceed with quit or workspace.
+                let still_dirty = self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.view.read(cx).state.is_dirty());
+                if !still_dirty {
+                    self.pending_quit = false;
+                    if let Some(ws_path) = self.pending_workspace.take() {
+                        self.do_load_workspace(ws_path, cx);
+                    } else {
+                        cx.quit();
+                    }
+                } else {
+                    // Open the next dirty tab.
+                    self.pending_close =
+                        self.tabs.iter().position(|tab| tab.view.read(cx).state.is_dirty());
+                    cx.notify();
+                }
+            } else {
+                // Save was cancelled or failed — abort the entire quit /
+                // workspace load so the user is not stuck in a loop.
+                self.pending_quit = false;
+                self.pending_workspace = None;
+                self.pending_close = None;
+                cx.notify();
+            }
         }
     }
 
@@ -1310,6 +1376,23 @@ impl NotepadApp {
     }
 
     fn load_workspace(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        // Check for unsaved tabs before clearing them.
+        let first_dirty = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view.read(cx).state.is_dirty());
+        if let Some(index) = first_dirty {
+            self.pending_workspace = Some(path);
+            self.pending_quit = true;
+            self.pending_close = Some(index);
+            cx.notify();
+            return;
+        }
+        self.do_load_workspace(path, cx);
+    }
+
+    /// Actually load workspace tabs (assumes dirty tabs are resolved).
+    fn do_load_workspace(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let ws = match npp_core::workspace::Workspace::load_from(&path) {
             Ok(ws) => ws,
             Err(e) => {
@@ -1317,7 +1400,6 @@ impl NotepadApp {
                 return;
             }
         };
-        // Close existing tabs and load workspace files.
         self.tabs.clear();
         for tab in &ws.tabs {
             if let Some(p) = &tab.path {
@@ -1947,6 +2029,10 @@ impl NotepadApp {
         self.confirm_save_macro(window, cx);
     }
 
+    fn on_quit_app(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_quit(window, cx);
+    }
+
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
         if self.style_dialog_open {
             self.style_dialog_open = false;
@@ -2003,6 +2089,8 @@ impl NotepadApp {
             cx.notify();
         } else if self.pending_close.is_some() {
             self.pending_close = None;
+            self.pending_quit = false;
+            self.pending_workspace = None;
             cx.notify();
         } else if self.goto_open {
             self.goto_open = false;
@@ -3211,7 +3299,7 @@ impl NotepadApp {
             MenuCommand::CloseTab => self.on_close_tab(&CloseTab, window, cx),
             MenuCommand::NextTab => self.on_next_tab(&NextTab, window, cx),
             MenuCommand::PrevTab => self.on_prev_tab(&PrevTab, window, cx),
-            MenuCommand::Quit => cx.quit(),
+            MenuCommand::Quit => self.request_quit(window, cx),
             MenuCommand::Undo => window.dispatch_action(Box::new(editor_view::Undo), cx),
             MenuCommand::Redo => window.dispatch_action(Box::new(editor_view::Redo), cx),
             MenuCommand::Cut => window.dispatch_action(Box::new(editor_view::Cut), cx),
@@ -7787,6 +7875,28 @@ impl NotepadApp {
                                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.pending_close = None;
                                     this.close_tab(index, window, cx);
+                                    if this.pending_quit {
+                                        let still_dirty = this
+                                            .tabs
+                                            .iter()
+                                            .any(|tab| tab.view.read(cx).state.is_dirty());
+                                        if !still_dirty {
+                                            this.pending_quit = false;
+                                            if let Some(ws_path) = this.pending_workspace.take() {
+                                                this.do_load_workspace(ws_path, cx);
+                                            } else {
+                                                cx.quit();
+                                            }
+                                        } else {
+                                            this.pending_close = this
+                                                .tabs
+                                                .iter()
+                                                .position(|tab| {
+                                                    tab.view.read(cx).state.is_dirty()
+                                                });
+                                            cx.notify();
+                                        }
+                                    }
                                 }),
                             ))
                             .child(dialog_button(
@@ -7794,6 +7904,8 @@ impl NotepadApp {
                                 "dlg-cancel",
                                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.pending_close = None;
+                                    this.pending_quit = false;
+                                    this.pending_workspace = None;
                                     cx.notify();
                                 }),
                             )),
@@ -7923,6 +8035,7 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_toggle_full_screen))
             .on_action(cx.listener(Self::on_open_find_in_files))
             .on_action(cx.listener(Self::on_run_command))
+            .on_action(cx.listener(Self::on_quit_app))
             .on_action(cx.listener(Self::on_close_panel))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_toggle_split))
@@ -8031,7 +8144,7 @@ fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<Str
         KeyBinding::new(kb("find_next", "f3"), FindNext, None),
         KeyBinding::new(kb("find_prev", "shift-f3"), FindPrev, None),
         KeyBinding::new(kb("replace", "ctrl-h"), OpenReplace, None),
-        KeyBinding::new(kb("find_in_files", "ctrl-shift-f"), FindNext, None),
+        KeyBinding::new(kb("find_in_files", "ctrl-shift-f"), OpenFindInFiles, None),
         KeyBinding::new(kb("goto", "ctrl-g"), OpenGoToLine, None),
         KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
         KeyBinding::new(kb("prev_tab", "ctrl-shift-tab"), PrevTab, None),
@@ -8086,15 +8199,15 @@ pub fn run(files: Vec<PathBuf>) {
             let text_system = cx.text_system();
             fonts::init_fonts(text_system);
             register_key_bindings(cx, &config.keybindings);
-            cx.on_action(|_: &QuitApp, cx: &mut App| cx.quit());
-
             let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_window, cx| cx.new(move |cx| NotepadApp::new(cx, files)),
+                move |_window, cx| {
+                    cx.new(move |cx| NotepadApp::new(cx, files))
+                },
             );
 
             cx.spawn(async move |cx| {

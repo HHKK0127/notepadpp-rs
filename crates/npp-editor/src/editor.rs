@@ -60,6 +60,11 @@ struct Edit {
     /// per-line endings even in mixed-EOL documents.
     removed_endings: Vec<Eol>,
     inserted_endings: Vec<Eol>,
+    /// Changed lines at the time of the edit, so undo/redo restores the
+    /// change-history marks correctly.
+    changed_lines: BTreeSet<usize>,
+    /// Extra carets at the time of the edit.
+    extra_carets: Vec<usize>,
 }
 
 /// Editing state for one tab: text buffer + selection + undo history +
@@ -176,6 +181,12 @@ impl EditorState {
 
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Set the file path (used by backup recovery without triggering save).
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.language = detect_language(Some(&path));
+        self.path = Some(path);
     }
 
     pub fn file_name(&self) -> Option<String> {
@@ -524,6 +535,9 @@ impl EditorState {
     fn delete_rect_selection(&mut self) -> Option<(usize, usize)> {
         let (l1, c1, l2, c2) = self.rect_bounds()?;
         if c1 == c2 {
+            // Width-zero rectangular selection: clear the mode and fall
+            // through to the caller's linear-delete logic.
+            self.rectangular = false;
             return None;
         }
         for line in (l1..=l2).rev() {
@@ -610,6 +624,12 @@ impl EditorState {
                     self.redo_stack.clear();
                     self.dirty = true;
                     self.preferred_col = None;
+                    // Must bump the version so UI caches (lexer,
+                    // autocomplete, smart-match, outline) re-compute.
+                    self.version = self.version.wrapping_add(1);
+                    let line = self.rope.char_to_line(self.head);
+                    self.change_line = line;
+                    self.changed_lines.insert(line);
                     return;
                 }
             }
@@ -660,6 +680,8 @@ impl EditorState {
             inserted: inserted.to_owned(),
             removed_endings,
             inserted_endings,
+            changed_lines: self.changed_lines.clone(),
+            extra_carets: self.extra_carets.clone(),
         });
         self.redo_stack.clear();
         self.dirty = true;
@@ -888,7 +910,7 @@ impl EditorState {
             Some('(') => Some(')'),
             _ => None,
         };
-        if !is_python && opens && after.chars().next() == matching_close {
+        if !is_python && opens && after.chars().next() == matching_close && self.anchor == self.head {
             let start = self.head;
             let text = format!("\n{indent}{unit}\n{indent}");
             self.insert_str(&text);
@@ -1640,6 +1662,8 @@ impl EditorState {
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
+        self.changed_lines = edit.changed_lines.clone();
+        self.extra_carets = edit.extra_carets.clone();
         self.redo_stack.push(edit);
         true
     }
@@ -1663,6 +1687,15 @@ impl EditorState {
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
+        // Mark the lines touched by the re-applied edit.
+        let end_line = self
+            .rope
+            .char_to_line((edit.start + edit.inserted.chars().count()).min(self.rope.len_chars()));
+        let last = end_line.max(line);
+        for l in line..=last {
+            self.changed_lines.insert(l);
+        }
+        self.extra_carets.clear();
         self.undo_stack.push(edit);
         true
     }
