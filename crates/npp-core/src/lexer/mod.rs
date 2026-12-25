@@ -295,6 +295,8 @@ pub struct Lexer {
     d_nested_comment: bool,
     /// Whether Ruby `=begin … =end` embedded doc blocks are recognised.
     ruby_doc: bool,
+    /// Whether keyword matching is case-insensitive (User Defined Language).
+    case_ignored: bool,
     /// Whether Perl POD blocks (`=pod … =cut`) are recognised.
     perl_pod: bool,
     /// Whether D token strings (`q"(…)"`, `q"[…]") are recognised.
@@ -380,6 +382,7 @@ impl Lexer {
             perl_pod: language.name() == "perl",
             d_token_string: language.name() == "d",
             css_properties: language.name() == "css",
+            case_ignored: false,
         })
     }
 
@@ -398,11 +401,16 @@ impl Lexer {
 
     /// Build a lexer from a User Defined Language (UDL) definition.
     pub fn for_udl(udl: &crate::udl::UdlDef) -> Lexer {
+        let case_ignored = udl.case_ignored;
         let mut keywords = HashSet::new();
         for (class, words) in &udl.keywords {
             if class.to_ascii_lowercase().starts_with("keywords") {
                 for word in words.split_whitespace() {
-                    keywords.insert(word.to_string());
+                    if case_ignored {
+                        keywords.insert(word.to_ascii_lowercase());
+                    } else {
+                        keywords.insert(word.to_string());
+                    }
                 }
             }
         }
@@ -438,6 +446,7 @@ impl Lexer {
             perl_pod: false,
             d_token_string: false,
             css_properties: false,
+            case_ignored,
         }
     }
 
@@ -934,22 +943,29 @@ impl Lexer {
                     }
                     continue;
                 }
-                let kind = if self.keywords.contains(&word) {
-                    TokenKind::Keyword
-                } else if self.keywords2.contains(&word) {
-                    TokenKind::Keyword2
-                } else if self.types.contains(&word) {
-                    TokenKind::Type
-                } else if self.types2.contains(&word) {
-                    TokenKind::Type2
-                } else if self.types3.contains(&word) {
-                    TokenKind::Type3
-                } else if self.types4.contains(&word) {
-                    TokenKind::Type4
-                } else if word.starts_with('#') || self.preprocessor.contains(&word) {
-                    TokenKind::Preprocessor
-                } else {
-                    TokenKind::Default
+                let kind = {
+                    let lookup = if self.case_ignored {
+                        word.to_ascii_lowercase()
+                    } else {
+                        word.clone()
+                    };
+                    if self.keywords.contains(&lookup) {
+                        TokenKind::Keyword
+                    } else if self.keywords2.contains(&lookup) {
+                        TokenKind::Keyword2
+                    } else if self.types.contains(&lookup) {
+                        TokenKind::Type
+                    } else if self.types2.contains(&lookup) {
+                        TokenKind::Type2
+                    } else if self.types3.contains(&lookup) {
+                        TokenKind::Type3
+                    } else if self.types4.contains(&lookup) {
+                        TokenKind::Type4
+                    } else if word.starts_with('#') || self.preprocessor.contains(&word) {
+                        TokenKind::Preprocessor
+                    } else {
+                        TokenKind::Default
+                    }
                 };
                 prev_value = match kind {
                     TokenKind::Keyword | TokenKind::Keyword2 => is_value_keyword(&word),
@@ -2760,6 +2776,7 @@ mod tests {
             perl_pod: false,
             d_token_string: false,
             css_properties: false,
+            case_ignored: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);

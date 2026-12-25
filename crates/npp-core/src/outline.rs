@@ -244,7 +244,10 @@ pub fn outline(text: &str, language: Language) -> Vec<OutlineEntry> {
 fn c_function_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"^\s*(?:[\w:<>,*&~\[\]]+\s+)+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?\{")
+        // Match K&R style (`int foo() {`) and Allman style (`int foo()`
+        // followed later by `{`).  The trailing `(?:\s*\{)?` makes the brace
+        // optional so the regex also matches when `{` is on the next line.
+        Regex::new(r"^\s*(?:[\w:<>,*&~\[\]]+\s+)+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:\s*\{)?")
             .unwrap()
     })
 }
