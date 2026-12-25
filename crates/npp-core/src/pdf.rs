@@ -4,8 +4,13 @@
 //! single-font (Courier) PDF that is written to disk and handed to the system
 //! viewer. This is a small, dependency-free PDF 1.4 writer covering one font
 //! and plain text only; characters outside Latin-1 are replaced with `?`.
+//!
+//! # Limitations
+//!
+//! - Only Courier (WinAnsi encoding) — CJK characters become `?`.
+//! - Header, footer and page-range settings are not yet implemented.
 
-/// Print settings: paper size, margins, font size, header/footer.
+/// Print settings: paper size, margins, font size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintSettings {
     pub paper: PaperSize,
@@ -14,11 +19,6 @@ pub struct PrintSettings {
     pub margin_left: i32,
     pub margin_right: i32,
     pub font_size: i32,
-    pub header: bool,
-    pub footer: bool,
-    /// Line range to print (0..MAX = all).
-    pub line_start: usize,
-    pub line_end: usize,
 }
 
 impl Default for PrintSettings {
@@ -30,10 +30,6 @@ impl Default for PrintSettings {
             margin_left: 50,
             margin_right: 50,
             font_size: 10,
-            header: true,
-            footer: true,
-            line_start: 0,
-            line_end: usize::MAX,
         }
     }
 }

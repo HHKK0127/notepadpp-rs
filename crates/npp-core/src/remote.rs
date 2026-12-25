@@ -490,9 +490,8 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
                     size: 0,
                     mod_time: None,
                 });
-            } else if win_parts.len() >= 3 {
+            } else if win_parts.len() >= 4 {
                 // Non-directory: columns are date, time, size, name...
-                // The name starts after the size at index 3.
                 let name = win_parts[3..].join(" ");
                 let size = win_parts
                     .get(2)

@@ -5195,18 +5195,6 @@ impl NotepadApp {
                             "set-print-margin-inc",
                         ),
                     ))
-                    .child(settings_row(
-                        self.loc.get("print.header"),
-                        toggle_switch(
-                            "set-print-header",
-                            ps.header,
-                            cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                this.print_settings_draft.header =
-                                    !this.print_settings_draft.header;
-                                cx.notify();
-                            }),
-                        ),
-                    ))
                     .child(
                         div()
                             .flex()

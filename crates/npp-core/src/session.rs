@@ -89,7 +89,7 @@ impl Session {
         }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        crate::atomic::atomic_write_str(path, &text)?;
+        crate::atomic::atomic_write_private_str(path, &text)?;
         Ok(())
     }
 
