@@ -49,6 +49,7 @@ enum TabMenuAction {
     CopyFullPath(usize),
     CopyFilename(usize),
     CopyDirPath(usize),
+    #[allow(dead_code)]
     CopyDocId(usize),
     MoveToStart(usize),
     MoveToEnd(usize),
@@ -67,6 +68,7 @@ enum MenuRow {
         checked: bool,
         enabled: bool,
     },
+    #[allow(dead_code)]
     Info(String),
     Submenu {
         label: String,
@@ -99,6 +101,7 @@ impl MenuRow {
         }
     }
 
+    #[allow(dead_code)]
     fn info(label: impl Into<String>) -> Self {
         Self::Info(label.into())
     }
@@ -629,8 +632,10 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let Some(old_path) = self.tab_path(index, cx) else {
-            // Untitled tab: rename its display title instead of a file on disk.
+        let old_path = self.tab_path(index, cx);
+        if old_path.as_deref().is_none_or(|p| !p.exists()) {
+            // Untitled tab or a saved tab whose file disappeared: rename its
+            // display title instead of a file on disk.
             if let Some(tab) = self.tabs.get_mut(index) {
                 tab.custom_title = Some(new_name.clone());
             }
@@ -642,7 +647,8 @@ impl NotepadApp {
             self.focus_active(window, cx);
             cx.notify();
             return;
-        };
+        }
+        let old_path = old_path.unwrap_or_default();
         let Some(parent) = old_path.parent().map(std::path::Path::to_path_buf) else {
             self.status_message = Some(self.loc.get("status.rename_no_parent").to_string());
             cx.notify();
@@ -1004,7 +1010,7 @@ impl NotepadApp {
             ),
             MenuRow::item(
                 self.loc.get("tabmenu.rename"),
-                !has_path || path_exists,
+                true,
                 TabMenuAction::Rename(index),
             ),
             MenuRow::item(
@@ -1047,13 +1053,6 @@ impl NotepadApp {
             MenuRow::submenu(
                 self.loc.get("tabmenu.apply_color"),
                 self.tab_menu_submenu_rows(SubmenuKind::ApplyColor, index, cx),
-            ),
-            MenuRow::separator(),
-            MenuRow::info(format!("ID: {}", tab.doc_id)),
-            MenuRow::item(
-                self.loc.get("tabmenu.copy_doc_id"),
-                true,
-                TabMenuAction::CopyDocId(index),
             ),
         ]
     }
@@ -1162,11 +1161,6 @@ impl NotepadApp {
                     self.loc.get("tabmenu.copy_dir_path"),
                     has_path,
                     TabMenuAction::CopyDirPath(index),
-                ),
-                MenuRow::item(
-                    self.loc.get("tabmenu.copy_doc_id"),
-                    true,
-                    TabMenuAction::CopyDocId(index),
                 ),
             ],
             SubmenuKind::MoveDocument => vec![

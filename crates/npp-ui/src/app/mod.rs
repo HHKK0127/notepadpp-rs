@@ -594,11 +594,20 @@ impl NotepadApp {
         let Some(tab) = self.tabs.get(index) else {
             return String::new();
         };
-        if let Some(name) = tab.view.read(cx).state.file_name() {
+        let path_exists = tab
+            .view
+            .read(cx)
+            .state
+            .path()
+            .is_some_and(|path| path.exists());
+        if path_exists && let Some(name) = tab.view.read(cx).state.file_name() {
             return name;
         }
         if let Some(custom) = &tab.custom_title {
             return custom.clone();
+        }
+        if let Some(name) = tab.view.read(cx).state.file_name() {
+            return name;
         }
         if self.config.use_first_line_as_tab_name
             && let Some(first) = tab.view.read(cx).state.line(0)

@@ -29,6 +29,7 @@ impl NotepadApp {
         let tab_only_pinned = self.settings_draft.tab_show_only_pinned_button;
         let tab_dbl = self.settings_draft.tab_double_click2_close;
         let tab_drag = self.settings_draft.tab_drag_and_drop;
+        let multi_instance = self.settings_draft.multi_instance;
         let first_line_tab_name = self.settings_draft.use_first_line_as_tab_name;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
@@ -596,6 +597,18 @@ impl NotepadApp {
                                     }),
                                     "set-recent-dec",
                                     "set-recent-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.multi_instance"),
+                                toggle_switch(
+                                    "set-multi-instance",
+                                    multi_instance,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.multi_instance =
+                                            !this.settings_draft.multi_instance;
+                                        cx.notify();
+                                    }),
                                 ),
                             ))
                             .child(settings_row(
