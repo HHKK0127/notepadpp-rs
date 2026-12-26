@@ -58,15 +58,21 @@
 - Editing 1/2: 右クリック選択維持・未選択行コピー/カット・選択ドラッグ無効・
   マルチ編集/矩形選択・スムーズフォント・仮想空白の設定
 - Indentation: 言語別のタブ幅/スペース設定、言語変更・再読込時の適用
+- Multi-Instance & Date: 日時フォーマット・順序反転の設定
+- Delimiter: 単語文字デフォルト/追加、区切り文字ペア、文書全体指定の設定
+- Performance: Large File Restriction のサイズ・許可項目・警告抑制設定
+- Cloud & Link: クリック可能リンク・下線・フルボックス・URI スキーム設定
+- Search Engine: DuckDuckGo/Google/Yahoo!/Stack Overflow/カスタム設定
+- 上記ページの config.xml 相互変換
 ```
 
 ### 残差（未実装）
 
 ```text
-- 上流ページ: Multi-Instance & Date 詳細 / Delimiter / Performance /
-  Cloud & Link / Search Engine
 - Editing の EOL 非表示文字/スムーズフォント/仮想空白の実描画反映
 - Indentation 言語別設定の XML 相互変換（JSON のみ）
+- Large File Restriction の実際の適用（サイズ超過時の機能制限）
+- クラウドパス選択 UI・カスタム検索 URL/追加単語文字/URI スキームの編集欄
 - Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画
 - Highlighting のタグマッチングハイライト
 - Searching の検索結果1行1件表示・例外オプションの一部挙動反映

@@ -89,6 +89,24 @@ impl NotepadApp {
         let fill_find_dir_from_active_doc = self.settings_draft.fill_find_dir_from_active_doc;
         let language_menu_compact = self.settings_draft.language_menu_compact;
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
+        let date_time_reverse = self.settings_draft.date_time_reverse_order;
+        let date_time_format = self.settings_draft.date_time_format.clone();
+        let delimiter_word_chars_default = self.settings_draft.delimiter_word_chars_default;
+        let delimiter_left = self.settings_draft.delimiter_leftmost.clone();
+        let delimiter_right = self.settings_draft.delimiter_rightmost.clone();
+        let delimiter_entire = self.settings_draft.delimiter_on_entire_document;
+        let large_file_restriction = self.settings_draft.large_file_restriction;
+        let large_file_size_mb = self.settings_draft.large_file_size_mb;
+        let large_file_deactivate_wrap = self.settings_draft.large_file_deactivate_word_wrap;
+        let large_file_allow_ac = self.settings_draft.large_file_allow_autocompletion;
+        let large_file_allow_brace = self.settings_draft.large_file_allow_brace_match;
+        let large_file_allow_smart = self.settings_draft.large_file_allow_smart_highlight;
+        let large_file_allow_link = self.settings_draft.large_file_allow_clickable_link;
+        let large_file_suppress = self.settings_draft.large_file_suppress_2gb_warning;
+        let clickable_link_enabled = self.settings_draft.clickable_link_enabled;
+        let clickable_link_no_underline = self.settings_draft.clickable_link_no_underline;
+        let clickable_link_fullbox = self.settings_draft.clickable_link_fullbox;
+        let search_engine = self.settings_draft.search_engine;
         let editing_right_click_keeps = self.settings_draft.editing_right_click_keeps_selection;
         let editing_line_cut_copy = self.settings_draft.editing_line_cut_copy_without_selection;
         let editing_disable_drag = self.settings_draft.editing_disable_selected_text_drag_drop;
@@ -1087,6 +1105,285 @@ impl NotepadApp {
                                             !this.settings_draft.backslash_escape_sql;
                                         cx.notify();
                                     }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.date_time")))
+                            .child(settings_row(
+                                self.loc.get("settings.date_time_reverse"),
+                                toggle_switch(
+                                    "set-date-reverse",
+                                    date_time_reverse,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.date_time_reverse_order =
+                                            !this.settings_draft.date_time_reverse_order;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.date_time_format"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        ("yyyy-MM-dd HH:mm:ss", "datefmt.iso"),
+                                        ("dd/MM/yyyy HH:mm:ss", "datefmt.dmy"),
+                                        ("MMM d, yyyy HH:mm:ss", "datefmt.us"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (fmt, key))| {
+                                        toggle_chip(
+                                            self.loc.get(key).to_string(),
+                                            ("set-date-format", i),
+                                            date_time_format == fmt,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.date_time_format =
+                                                    fmt.to_string();
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.delimiter")))
+                            .child(settings_row(
+                                self.loc.get("settings.delimiter_default_chars"),
+                                toggle_switch(
+                                    "set-delim-word-default",
+                                    delimiter_word_chars_default,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.delimiter_word_chars_default =
+                                            !this.settings_draft.delimiter_word_chars_default;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.delimiter_pair"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        ("(", ")", "delim.parens"),
+                                        ("[", "]", "delim.brackets"),
+                                        ("{", "}", "delim.braces"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (left, right, key))| {
+                                            let selected =
+                                                delimiter_left == left && delimiter_right == right;
+                                            toggle_chip(
+                                                self.loc.get(key).to_string(),
+                                                ("set-delim-pair", i),
+                                                selected,
+                                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                    this.settings_draft.delimiter_leftmost =
+                                                        left.to_string();
+                                                    this.settings_draft.delimiter_rightmost =
+                                                        right.to_string();
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.delimiter_entire_doc"),
+                                toggle_switch(
+                                    "set-delim-entire",
+                                    delimiter_entire,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.delimiter_on_entire_document =
+                                            !this.settings_draft.delimiter_on_entire_document;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.performance")))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_restriction"),
+                                toggle_switch(
+                                    "set-large-file",
+                                    large_file_restriction,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_restriction =
+                                            !this.settings_draft.large_file_restriction;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_size"),
+                                stepper(
+                                    large_file_size_mb.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_size_mb = this
+                                            .settings_draft
+                                            .large_file_size_mb
+                                            .saturating_sub(50)
+                                            .clamp(1, 4096);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_size_mb =
+                                            (this.settings_draft.large_file_size_mb + 50)
+                                                .clamp(1, 4096);
+                                        cx.notify();
+                                    }),
+                                    "set-large-file-dec",
+                                    "set-large-file-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_deactivate_wrap"),
+                                toggle_switch(
+                                    "set-large-wrap",
+                                    large_file_deactivate_wrap,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_deactivate_word_wrap =
+                                            !this.settings_draft.large_file_deactivate_word_wrap;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_allow_ac"),
+                                toggle_switch(
+                                    "set-large-ac",
+                                    large_file_allow_ac,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_allow_autocompletion =
+                                            !this.settings_draft.large_file_allow_autocompletion;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_allow_brace"),
+                                toggle_switch(
+                                    "set-large-brace",
+                                    large_file_allow_brace,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_allow_brace_match =
+                                            !this.settings_draft.large_file_allow_brace_match;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_allow_smart"),
+                                toggle_switch(
+                                    "set-large-smart",
+                                    large_file_allow_smart,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_allow_smart_highlight =
+                                            !this.settings_draft.large_file_allow_smart_highlight;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_allow_link"),
+                                toggle_switch(
+                                    "set-large-link",
+                                    large_file_allow_link,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_allow_clickable_link =
+                                            !this.settings_draft.large_file_allow_clickable_link;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.large_file_suppress_2gb"),
+                                toggle_switch(
+                                    "set-large-suppress",
+                                    large_file_suppress,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.large_file_suppress_2gb_warning =
+                                            !this.settings_draft.large_file_suppress_2gb_warning;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.cloud_link")))
+                            .child(settings_row(
+                                self.loc.get("settings.clickable_link"),
+                                toggle_switch(
+                                    "set-link-enable",
+                                    clickable_link_enabled,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.clickable_link_enabled =
+                                            !this.settings_draft.clickable_link_enabled;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.clickable_link_no_underline"),
+                                toggle_switch(
+                                    "set-link-no-underline",
+                                    clickable_link_no_underline,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.clickable_link_no_underline =
+                                            !this.settings_draft.clickable_link_no_underline;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.clickable_link_fullbox"),
+                                toggle_switch(
+                                    "set-link-fullbox",
+                                    clickable_link_fullbox,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.clickable_link_fullbox =
+                                            !this.settings_draft.clickable_link_fullbox;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.search_engine")))
+                            .child(settings_row(
+                                self.loc.get("settings.search_engine"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (
+                                            npp_core::config::SearchEngineChoice::DuckDuckGo,
+                                            "engine.duckduckgo",
+                                        ),
+                                        (
+                                            npp_core::config::SearchEngineChoice::Google,
+                                            "engine.google",
+                                        ),
+                                        (
+                                            npp_core::config::SearchEngineChoice::Yahoo,
+                                            "engine.yahoo",
+                                        ),
+                                        (
+                                            npp_core::config::SearchEngineChoice::StackOverflow,
+                                            "engine.stackoverflow",
+                                        ),
+                                        (
+                                            npp_core::config::SearchEngineChoice::Custom,
+                                            "engine.custom",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (engine, key))| {
+                                            toggle_chip(
+                                                self.loc.get(key).to_string(),
+                                                ("set-search-engine", i),
+                                                search_engine == engine,
+                                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                    this.settings_draft.search_engine = engine;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
                                 ),
                             ))
                             .child(settings_section(self.loc.get("section.tabbar")))

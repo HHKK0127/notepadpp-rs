@@ -243,6 +243,18 @@ impl OpenSaveDirMode {
     }
 }
 
+/// Search engine used for "Search on Internet".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchEngineChoice {
+    Custom,
+    DuckDuckGo,
+    #[default]
+    Google,
+    Yahoo,
+    StackOverflow,
+}
+
 fn default_highlight_frame_width() -> u8 {
     1
 }
@@ -253,6 +265,26 @@ fn default_recent_custom_length() -> i32 {
 
 fn default_fill_find_threshold() -> usize {
     1024
+}
+
+fn default_date_time_format() -> String {
+    "yyyy-MM-dd HH:mm:ss".to_string()
+}
+
+fn default_delimiter_left() -> String {
+    "(".to_string()
+}
+
+fn default_delimiter_right() -> String {
+    ")".to_string()
+}
+
+fn default_large_file_size_mb() -> usize {
+    200
+}
+
+fn default_uri_schemes() -> String {
+    "svn:// cvs:// git:// imap:// irc:// irc6:// ircs:// ldap:// ldaps:// news: telnet:// gopher:// ssh:// sftp:// smb:// skype: snmp:// spotify: steam:// sms: slack:// chrome:// bitcoin:".to_string()
 }
 
 /// Per-language indentation override.
@@ -513,6 +545,72 @@ pub struct Config {
     /// Underline misspelled words in the editor.
     #[serde(default)]
     pub spell_check: bool,
+    /// Insert Date/Time custom format.
+    #[serde(default = "default_date_time_format")]
+    pub date_time_format: String,
+    /// Reverse default date/time order.
+    #[serde(default)]
+    pub date_time_reverse_order: bool,
+    /// Use the default word-character list for delimiter selection.
+    #[serde(default = "default_true")]
+    pub delimiter_word_chars_default: bool,
+    /// Extra word characters for delimiter selection.
+    #[serde(default)]
+    pub delimiter_word_chars_added: String,
+    /// Opening delimiter for Ctrl+double-click selection.
+    #[serde(default = "default_delimiter_left")]
+    pub delimiter_leftmost: String,
+    /// Closing delimiter for Ctrl+double-click selection.
+    #[serde(default = "default_delimiter_right")]
+    pub delimiter_rightmost: String,
+    /// Allow delimiter selection across the entire document.
+    #[serde(default)]
+    pub delimiter_on_entire_document: bool,
+    /// Enable Large File Restriction.
+    #[serde(default = "default_true")]
+    pub large_file_restriction: bool,
+    /// Large file styling size limit in MB (1..=4096).
+    #[serde(default = "default_large_file_size_mb")]
+    pub large_file_size_mb: usize,
+    /// Disable word wrap for large files.
+    #[serde(default = "default_true")]
+    pub large_file_deactivate_word_wrap: bool,
+    /// Allow autocomplete for large files.
+    #[serde(default)]
+    pub large_file_allow_autocompletion: bool,
+    /// Allow brace matching for large files.
+    #[serde(default)]
+    pub large_file_allow_brace_match: bool,
+    /// Allow smart highlighting for large files.
+    #[serde(default)]
+    pub large_file_allow_smart_highlight: bool,
+    /// Allow clickable links for large files.
+    #[serde(default)]
+    pub large_file_allow_clickable_link: bool,
+    /// Suppress the 2 GB file warning.
+    #[serde(default)]
+    pub large_file_suppress_2gb_warning: bool,
+    /// Enable clickable links.
+    #[serde(default)]
+    pub clickable_link_enabled: bool,
+    /// Draw clickable links without underline.
+    #[serde(default)]
+    pub clickable_link_no_underline: bool,
+    /// Draw clickable links in full-box mode.
+    #[serde(default)]
+    pub clickable_link_fullbox: bool,
+    /// Customized URI schemes treated as links.
+    #[serde(default = "default_uri_schemes")]
+    pub uri_customized_schemes: String,
+    /// Cloud settings directory path.
+    #[serde(default)]
+    pub cloud_path: String,
+    /// Search engine used by "Search on Internet".
+    #[serde(default)]
+    pub search_engine: SearchEngineChoice,
+    /// Custom search-engine URL template.
+    #[serde(default)]
+    pub search_engine_custom: String,
     /// Show spaces and tabs as visible symbols.
     #[serde(default)]
     pub show_whitespace: bool,
@@ -691,6 +789,28 @@ impl Default for Config {
             keybindings: std::collections::HashMap::new(),
             theme: ThemeMode::Light,
             spell_check: false,
+            date_time_format: "yyyy-MM-dd HH:mm:ss".to_string(),
+            date_time_reverse_order: false,
+            delimiter_word_chars_default: true,
+            delimiter_word_chars_added: String::new(),
+            delimiter_leftmost: "(".to_string(),
+            delimiter_rightmost: ")".to_string(),
+            delimiter_on_entire_document: false,
+            large_file_restriction: true,
+            large_file_size_mb: 200,
+            large_file_deactivate_word_wrap: true,
+            large_file_allow_autocompletion: false,
+            large_file_allow_brace_match: false,
+            large_file_allow_smart_highlight: false,
+            large_file_allow_clickable_link: false,
+            large_file_suppress_2gb_warning: false,
+            clickable_link_enabled: false,
+            clickable_link_no_underline: false,
+            clickable_link_fullbox: false,
+            uri_customized_schemes: default_uri_schemes(),
+            cloud_path: String::new(),
+            search_engine: SearchEngineChoice::Google,
+            search_engine_custom: String::new(),
             show_whitespace: false,
             show_eol: false,
             auto_close_brackets: false,
@@ -1104,6 +1224,65 @@ impl Config {
             yesno(self.fill_find_dir_from_active_doc)
         ));
         out.push_str(&format!(
+            "        <GUIConfig name=\"insertDateTime\" customizedFormat=\"{}\" reverseDefaultOrder=\"{}\" />\n",
+            xml_escape(&self.date_time_format),
+            yesno(self.date_time_reverse_order)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"wordCharList\" useDefault=\"{}\" charsAdded=\"{}\" />\n",
+            yesno(self.delimiter_word_chars_default),
+            xml_escape(&self.delimiter_word_chars_added)
+        ));
+        let left_code = self
+            .delimiter_leftmost
+            .chars()
+            .next()
+            .map(u32::from)
+            .unwrap_or(40);
+        let right_code = self
+            .delimiter_rightmost
+            .chars()
+            .next()
+            .map(u32::from)
+            .unwrap_or(41);
+        out.push_str(&format!(
+            "        <GUIConfig name=\"delimiterSelection\" leftmostDelimiter=\"{}\" rightmostDelimiter=\"{}\" delimiterSelectionOnEntireDocument=\"{}\" />\n",
+            left_code,
+            right_code,
+            yesno(self.delimiter_on_entire_document)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"largeFileRestriction\" fileSizeMB=\"{}\" isEnabled=\"{}\" allowAutoCompletion=\"{}\" allowBraceMatch=\"{}\" allowSmartHilite=\"{}\" allowClickableLink=\"{}\" deactivateWordWrap=\"{}\" suppress2GBWarning=\"{}\" />\n",
+            self.large_file_size_mb.clamp(1, 4096),
+            yesno(self.large_file_restriction),
+            yesno(self.large_file_allow_autocompletion),
+            yesno(self.large_file_allow_brace_match),
+            yesno(self.large_file_allow_smart_highlight),
+            yesno(self.large_file_allow_clickable_link),
+            yesno(self.large_file_deactivate_word_wrap),
+            yesno(self.large_file_suppress_2gb_warning)
+        ));
+        let engine_choice = match self.search_engine {
+            SearchEngineChoice::Custom => 0,
+            SearchEngineChoice::DuckDuckGo => 1,
+            SearchEngineChoice::Google => 2,
+            SearchEngineChoice::Yahoo => 4,
+            SearchEngineChoice::StackOverflow => 5,
+        };
+        out.push_str(&format!(
+            "        <GUIConfig name=\"searchEngine\" searchEngineChoice=\"{}\" searchEngineCustom=\"{}\" />\n",
+            engine_choice,
+            xml_escape(&self.search_engine_custom)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"uriCustomizedSchemes\">{}</GUIConfig>\n",
+            xml_escape(&self.uri_customized_schemes)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" />\n",
+            yesno(self.backslash_escape_sql)
+        ));
+        out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
             self.auto_indent.xml_value()
         ));
@@ -1362,6 +1541,85 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 config.fill_find_dir_from_active_doc = v;
             }
         }
+        "insertDateTime" => {
+            let format = xml_attr(e, b"customizedFormat");
+            if !format.is_empty() {
+                config.date_time_format = format;
+            }
+            if let Some(v) = xml_bool(e, b"reverseDefaultOrder") {
+                config.date_time_reverse_order = v;
+            }
+        }
+        "wordCharList" => {
+            if let Some(v) = xml_bool(e, b"useDefault") {
+                config.delimiter_word_chars_default = v;
+            }
+            let added = xml_attr(e, b"charsAdded");
+            if !added.is_empty() {
+                config.delimiter_word_chars_added = added;
+            }
+        }
+        "delimiterSelection" => {
+            if let Ok(code) = xml_attr(e, b"leftmostDelimiter").trim().parse::<u32>()
+                && let Some(ch) = char::from_u32(code)
+            {
+                config.delimiter_leftmost = ch.to_string();
+            }
+            if let Ok(code) = xml_attr(e, b"rightmostDelimiter").trim().parse::<u32>()
+                && let Some(ch) = char::from_u32(code)
+            {
+                config.delimiter_rightmost = ch.to_string();
+            }
+            if let Some(v) = xml_bool(e, b"delimiterSelectionOnEntireDocument") {
+                config.delimiter_on_entire_document = v;
+            }
+        }
+        "largeFileRestriction" => {
+            if let Ok(size) = xml_attr(e, b"fileSizeMB").trim().parse::<usize>() {
+                config.large_file_size_mb = size.clamp(1, 4096);
+            }
+            if let Some(v) = xml_bool(e, b"isEnabled") {
+                config.large_file_restriction = v;
+            }
+            if let Some(v) = xml_bool(e, b"allowAutoCompletion") {
+                config.large_file_allow_autocompletion = v;
+            }
+            if let Some(v) = xml_bool(e, b"allowBraceMatch") {
+                config.large_file_allow_brace_match = v;
+            }
+            if let Some(v) = xml_bool(e, b"allowSmartHilite") {
+                config.large_file_allow_smart_highlight = v;
+            }
+            if let Some(v) = xml_bool(e, b"allowClickableLink") {
+                config.large_file_allow_clickable_link = v;
+            }
+            if let Some(v) = xml_bool(e, b"deactivateWordWrap") {
+                config.large_file_deactivate_word_wrap = v;
+            }
+            if let Some(v) = xml_bool(e, b"suppress2GBWarning") {
+                config.large_file_suppress_2gb_warning = v;
+            }
+        }
+        "searchEngine" => {
+            match xml_attr(e, b"searchEngineChoice").trim().parse::<u8>() {
+                Ok(0) => config.search_engine = SearchEngineChoice::Custom,
+                Ok(1) => config.search_engine = SearchEngineChoice::DuckDuckGo,
+                Ok(2) => config.search_engine = SearchEngineChoice::Google,
+                Ok(3) => config.search_engine = SearchEngineChoice::Google,
+                Ok(4) => config.search_engine = SearchEngineChoice::Yahoo,
+                Ok(5) => config.search_engine = SearchEngineChoice::StackOverflow,
+                _ => {}
+            }
+            let custom = xml_attr(e, b"searchEngineCustom");
+            if !custom.is_empty() {
+                config.search_engine_custom = custom;
+            }
+        }
+        "MISC" => {
+            if let Some(v) = xml_bool(e, b"backSlashIsEscapeCharacterForSql") {
+                config.backslash_escape_sql = v;
+            }
+        }
         "TabBar" => {
             for (attr, field) in [
                 (
@@ -1446,6 +1704,9 @@ fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
         }
         "SmartHighLight" => {
             config.smart_highlighting = parse_bool(text, config.smart_highlighting);
+        }
+        "uriCustomizedSchemes" if !text.is_empty() => {
+            config.uri_customized_schemes = text.to_string();
         }
         _ => {}
     }
@@ -2009,5 +2270,58 @@ mod tests {
         assert_eq!(round.indentation_for("cpp"), (2, true));
         assert!(!round.editing_multi_editing);
         assert!(round.editing_line_cut_copy_without_selection);
+    }
+
+    #[test]
+    fn xml_datetime_delimiter_performance_cloud_search_roundtrip() {
+        let c = Config {
+            date_time_format: "dd/MM/yyyy HH:mm".to_string(),
+            date_time_reverse_order: true,
+            delimiter_word_chars_default: false,
+            delimiter_leftmost: "[".to_string(),
+            delimiter_rightmost: "]".to_string(),
+            delimiter_on_entire_document: true,
+            large_file_size_mb: 500,
+            large_file_allow_autocompletion: true,
+            large_file_allow_brace_match: true,
+            large_file_allow_smart_highlight: true,
+            large_file_allow_clickable_link: true,
+            large_file_suppress_2gb_warning: true,
+            search_engine: SearchEngineChoice::StackOverflow,
+            search_engine_custom: "https://example.test/?q=$(CURRENT_WORD)".to_string(),
+            uri_customized_schemes: "git:// ssh://".to_string(),
+            backslash_escape_sql: true,
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("name=\"insertDateTime\" customizedFormat=\"dd/MM/yyyy HH:mm\""));
+        assert!(xml.contains("reverseDefaultOrder=\"yes\""));
+        assert!(xml.contains("name=\"wordCharList\" useDefault=\"no\""));
+        assert!(xml.contains("leftmostDelimiter=\"91\" rightmostDelimiter=\"93\""));
+        assert!(xml.contains("delimiterSelectionOnEntireDocument=\"yes\""));
+        assert!(xml.contains("fileSizeMB=\"500\""));
+        assert!(xml.contains("suppress2GBWarning=\"yes\""));
+        assert!(xml.contains("name=\"searchEngine\" searchEngineChoice=\"5\""));
+        assert!(xml.contains("uriCustomizedSchemes\">git:// ssh://</GUIConfig>"));
+        let p = Config::from_xml(&xml);
+        assert_eq!(p.date_time_format, "dd/MM/yyyy HH:mm");
+        assert!(p.date_time_reverse_order);
+        assert!(!p.delimiter_word_chars_default);
+        assert_eq!(p.delimiter_leftmost, "[");
+        assert_eq!(p.delimiter_rightmost, "]");
+        assert!(p.delimiter_on_entire_document);
+        assert_eq!(p.large_file_size_mb, 500);
+        assert!(p.large_file_allow_autocompletion);
+        assert!(p.large_file_allow_brace_match);
+        assert!(p.large_file_allow_smart_highlight);
+        assert!(p.large_file_allow_clickable_link);
+        assert!(p.large_file_suppress_2gb_warning);
+        assert_eq!(p.search_engine, SearchEngineChoice::StackOverflow);
+        assert_eq!(
+            p.search_engine_custom,
+            "https://example.test/?q=$(CURRENT_WORD)"
+        );
+        assert_eq!(p.uri_customized_schemes, "git:// ssh://");
+        assert!(p.backslash_escape_sql);
     }
 }
