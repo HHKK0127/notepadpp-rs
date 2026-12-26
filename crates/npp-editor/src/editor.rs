@@ -1050,7 +1050,20 @@ impl EditorState {
             (end, format!("\n{text}"), end + 1)
         };
         let new_head = dup_start + col.min(text_len);
-        self.replace_chars(insert_at, insert_at, &inserted);
+        if has_newline {
+            let eol = self.line_endings.get(line).copied().unwrap_or(self.eol);
+            self.replace_range_internal_with_endings(
+                insert_at,
+                insert_at,
+                &inserted,
+                Some(vec![eol]),
+            );
+            self.anchor = new_head;
+            self.head = new_head;
+            self.preferred_col = None;
+        } else {
+            self.replace_chars(insert_at, insert_at, &inserted);
+        }
         self.set_cursor(new_head, false);
     }
 
@@ -3046,6 +3059,15 @@ mod tests {
         ed.set_cursor(line1, false);
         assert!(ed.move_lines(true));
         assert_eq!(ed.to_document().to_bytes(), b"b\na\r\nc");
+    }
+
+    #[test]
+    fn duplicate_line_preserves_source_line_ending() {
+        let doc = Document::from_bytes(b"a\r\nb\nc\r\n");
+        let mut ed = EditorState::from_document(doc);
+        ed.set_cursor(0, false);
+        ed.duplicate_line();
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\na\r\nb\nc\r\n");
     }
 
     #[test]
