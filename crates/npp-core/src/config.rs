@@ -211,17 +211,26 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Directory holding the config file (`$XDG_CONFIG_HOME/notepadpp-rs` or
-    /// `~/.config/notepadpp-rs`).
+    /// Directory holding the config file.
+    ///
+    /// Resolution order:
+    /// - `NPP_CONFIG_DIR` (explicit override, used by tests)
+    /// - Windows: `%APPDATA%/notepadpp-rs`
+    /// - Unix: `$XDG_CONFIG_HOME/notepadpp-rs` or `~/.config/notepadpp-rs`
     pub fn config_dir() -> PathBuf {
         // NPP_CONFIG_DIR overrides everything (used by tests).
         if let Some(dir) = std::env::var_os("NPP_CONFIG_DIR") {
             return PathBuf::from(dir);
         }
+        #[cfg(windows)]
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("notepadpp-rs");
+        }
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
             .unwrap_or_else(|| PathBuf::from("."));
         base.join("notepadpp-rs")
     }
@@ -237,6 +246,10 @@ impl Config {
         match Self::load_from(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
+                // First run: no config file yet — silently use defaults.
+                if e.kind() == io::ErrorKind::NotFound {
+                    return Self::default();
+                }
                 eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
                 // Back up the broken file so the user's edits are not
                 // silently overwritten by defaults on the next save.
