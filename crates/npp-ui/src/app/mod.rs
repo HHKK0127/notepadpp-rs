@@ -316,9 +316,17 @@ pub struct NotepadApp {
     about_open: bool,
 }
 
+/// Command-line launch options for the initial UI instance.
+#[derive(Default)]
+pub struct LaunchOptions {
+    pub goto: Option<(PathBuf, usize, usize)>,
+    pub diff: Option<(PathBuf, PathBuf)>,
+    pub encoding: Option<Encoding>,
+}
+
 #[allow(dead_code)]
 impl NotepadApp {
-    pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>) -> Self {
+    pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>, options: LaunchOptions) -> Self {
         let config = Config::load();
         theme::apply(config.theme, system_is_dark(cx));
         let loc = load_localization(&config);
@@ -445,6 +453,10 @@ impl NotepadApp {
             print_preview_text: String::new(),
             about_open: false,
         };
+        if let Some(enc) = options.encoding {
+            app.config.default_encoding = enc;
+            app.config.detect_encoding = false;
+        }
         if files.is_empty() {
             if app.config.remember_last_session && app.restore_session(cx) {
                 // Restored the previous session.
@@ -482,6 +494,28 @@ impl NotepadApp {
             }
             if app.tabs.is_empty() {
                 app.new_tab(cx);
+            }
+        }
+        if let Some((path, line, col)) = options.goto {
+            app.open_at_line(path, line, cx);
+            if let Some(index) = app.tabs.len().checked_sub(1)
+                && let Some(view) = app.tabs.get(index).map(|t| t.view.clone())
+            {
+                view.update(cx, |v, _cx| {
+                    if let Some((start, end)) = v.state.line_char_range(line) {
+                        v.state.set_cursor((start + col).min(end), false);
+                    }
+                });
+            }
+        }
+        if let Some((a, b)) = options.diff {
+            app.open_path(a, cx);
+            app.open_path(b, cx);
+            if app.tabs.len() >= 2 {
+                app.active = 0;
+                app.secondary = 1;
+                app.split_open = true;
+                app.focused_pane = Pane::Primary;
             }
         }
         app.start_autosave(cx);
@@ -1359,6 +1393,10 @@ fn load_localization(config: &Config) -> npp_core::Localization {
 }
 
 pub fn run(files: Vec<PathBuf>) {
+    run_with_options(files, LaunchOptions::default());
+}
+
+pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
     // IPC: start listening for files from secondary instances.
     {
         let config = Config::load();
@@ -1394,7 +1432,7 @@ pub fn run(files: Vec<PathBuf>) {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let app = cx.new(move |cx| NotepadApp::new(cx, files));
+                    let app = cx.new(move |cx| NotepadApp::new(cx, files, options));
                     let handle = app.clone();
                     window.on_window_should_close(cx, move |window, cx| {
                         handle.update(cx, |app, cx| app.on_native_close(window, cx))

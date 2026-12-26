@@ -11,4 +11,4 @@ pub mod oklab;
 pub mod text_input;
 pub mod theme;
 
-pub use app::{NotepadApp, run};
+pub use app::{LaunchOptions, NotepadApp, run, run_with_options};
