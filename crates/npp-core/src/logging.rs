@@ -225,6 +225,7 @@ pub fn install_panic_hook() {
 }
 
 /// Measures an operation and logs its duration at Debug level on drop.
+#[must_use]
 pub struct Span {
     target: &'static str,
     name: &'static str,
@@ -243,14 +244,16 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
-        debug(
-            self.target,
-            format!(
-                "{} took {:.2} ms",
-                self.name,
-                self.started.elapsed().as_secs_f64() * 1000.0
-            ),
-        );
+        if is_enabled(LogLevel::Debug) {
+            debug(
+                self.target,
+                format!(
+                    "{} took {:.2} ms",
+                    self.name,
+                    self.started.elapsed().as_secs_f64() * 1000.0
+                ),
+            );
+        }
     }
 }
 

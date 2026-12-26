@@ -200,6 +200,8 @@ pub struct NotepadApp {
     search_scope_ready: bool,
     // ---- settings / status bar menus ------------------------------------
     config: Config,
+    /// One-shot `--encoding` override applied while opening startup documents.
+    launch_encoding_override: Option<Encoding>,
     status_menu: Option<StatusMenu>,
     settings_open: bool,
     settings_draft: Config,
@@ -382,6 +384,7 @@ impl NotepadApp {
             search_scope: None,
             search_scope_ready: false,
             config,
+            launch_encoding_override: options.encoding,
             status_menu: None,
             settings_open: false,
             settings_draft: Config::default(),
@@ -471,17 +474,15 @@ impl NotepadApp {
             print_preview_text: String::new(),
             about_open: false,
         };
-        if let Some(enc) = options.encoding {
-            app.config.default_encoding = enc;
-            app.config.detect_encoding = false;
-        }
-        if files.is_empty() {
+        let has_goto = options.goto.is_some();
+        let has_diff = options.diff.is_some();
+        if files.is_empty() && !has_goto && !has_diff {
             if app.config.remember_last_session && app.restore_session(cx) {
                 // Restored the previous session.
             } else {
                 app.new_tab(cx);
             }
-            if app.config.auto_save {
+            if app.config.auto_save || app.config.hot_exit {
                 let recovered = app.recover_backups(cx);
                 if recovered > 0 {
                     // Drop the empty placeholder tab we started with.
@@ -515,16 +516,7 @@ impl NotepadApp {
             }
         }
         if let Some((path, line, col)) = options.goto {
-            app.open_at_line(path, line, cx);
-            if let Some(index) = app.tabs.len().checked_sub(1)
-                && let Some(view) = app.tabs.get(index).map(|t| t.view.clone())
-            {
-                view.update(cx, |v, _cx| {
-                    if let Some((start, end)) = v.state.line_char_range(line) {
-                        v.state.set_cursor((start + col).min(end), false);
-                    }
-                });
-            }
+            app.open_at_line(path, line, col, cx);
         }
         if let Some((a, b)) = options.diff {
             app.open_path(a, cx);
@@ -537,6 +529,10 @@ impl NotepadApp {
                 app.open_compare(cx);
             }
         }
+        if app.tabs.is_empty() {
+            app.new_tab(cx);
+        }
+        app.launch_encoding_override = None;
         app.start_autosave(cx);
         app.start_wakeup_task(cx);
         let find_input = app.find_input.clone();
@@ -692,7 +688,12 @@ impl NotepadApp {
                 (v.state.is_dirty(), v.state.text())
             };
             if dirty {
-                let _ = self.backups.write(&key, &text);
+                if let Err(err) = self.backups.write(&key, &text) {
+                    npp_core::logging::error(
+                        "backup",
+                        format!("failed to write backup for {}: {err}", tab.doc_id),
+                    );
+                }
             } else {
                 let _ = self.backups.remove(&key);
             }
@@ -739,6 +740,24 @@ impl NotepadApp {
                     }
                 });
             } else {
+                let duplicate_untitled = if !path.is_absolute() {
+                    self.tabs.iter().position(|tab| {
+                        let view = tab.view.read(cx);
+                        view.state.path().is_none() && view.state.text() == raw
+                    })
+                } else {
+                    None
+                };
+                if let Some(index) = duplicate_untitled {
+                    let view = self.tabs[index].view.clone();
+                    view.update(cx, |v, cx| {
+                        v.state.mark_dirty();
+                        cx.notify();
+                    });
+                    let _ = self.backups.remove_path(&entry_path);
+                    recovered += 1;
+                    continue;
+                }
                 let mut state = self.editor_state_from_text(&raw);
                 state.mark_dirty();
                 // If the backup key is an absolute file path, restore
@@ -790,6 +809,11 @@ impl NotepadApp {
         let editing_multi = self.config.editing_multi_editing;
         let editing_line_cut_copy = self.config.editing_line_cut_copy_without_selection;
         let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
+        let editing_right_click = self.config.editing_right_click_keeps_selection;
+        let editing_column_multi = self.config.editing_column_to_multi_editing;
+        let smart_use_find = self.config.smart_highlight_use_find_settings;
+        let find_match_case = self.match_case;
+        let find_whole_word = self.whole_word;
         let show_border_edge = self.config.show_border_edge;
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
@@ -817,6 +841,8 @@ impl NotepadApp {
                 editing_multi,
                 editing_line_cut_copy,
                 editing_disable_drag,
+                editing_right_click,
+                editing_column_multi,
                 cx,
             );
             v.set_margin_options(
@@ -830,6 +856,9 @@ impl NotepadApp {
                 smart_highlighting,
                 smart_highlight_case_sensitive,
                 smart_highlight_word_only,
+                smart_use_find,
+                find_match_case,
+                find_whole_word,
                 cx,
             );
             v.set_auto_completion(auto_completion, cx);
@@ -907,6 +936,9 @@ impl NotepadApp {
     fn editor_state_from_text(&self, text: &str) -> EditorState {
         let mut doc = npp_core::Document::from_text(text);
         self.config.apply_new_document(&mut doc);
+        if let Some(encoding) = self.launch_encoding_override {
+            doc.set_encoding(encoding);
+        }
         let mut state = EditorState::from_document(doc);
         let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
         state.set_tab_width(tab_width);
@@ -936,11 +968,12 @@ impl NotepadApp {
     /// restore). Returns whether it opened.
     fn open_path_inner(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         let _span = npp_core::logging::Span::start("file", "open");
-        match EditorState::load_with_options(
-            &path,
-            self.config.detect_encoding,
-            self.config.default_encoding,
-        ) {
+        let detect_encoding =
+            self.launch_encoding_override.is_none() && self.config.detect_encoding;
+        let default_encoding = self
+            .launch_encoding_override
+            .unwrap_or(self.config.default_encoding);
+        match EditorState::load_with_options(&path, detect_encoding, default_encoding) {
             Ok(mut state) => {
                 let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
                 state.set_tab_width(tab_width);
@@ -1192,7 +1225,13 @@ impl NotepadApp {
     }
 
     /// Open `path` (or activate its tab) and move the caret to `line`.
-    fn open_at_line(&mut self, path: std::path::PathBuf, line: usize, cx: &mut Context<Self>) {
+    fn open_at_line(
+        &mut self,
+        path: std::path::PathBuf,
+        line: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
         self.record_nav(cx);
         let existing = self
             .tabs
@@ -1210,10 +1249,13 @@ impl NotepadApp {
                 self.tabs.len() - 1
             }
         };
+        let line0 = line.saturating_sub(1);
+        let col0 = col.saturating_sub(1);
         if let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) {
             view.update(cx, |v, cx| {
-                if let Some((start, _)) = v.state.line_char_range(line) {
-                    v.state.set_cursor(start, false);
+                if let Some((start, end)) = v.state.line_char_range(line0) {
+                    v.state
+                        .set_cursor(start.saturating_add(col0).min(end), false);
                 }
                 v.reveal_cursor(cx);
             });
@@ -1232,11 +1274,12 @@ impl Render for NotepadApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(cx);
         // Drain IPC queue (files from secondary instances).
-        {
+        let pending_paths: Vec<PathBuf> = {
             let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            for path in q.drain(..) {
-                self.open_path(path, cx);
-            }
+            q.drain(..).collect()
+        };
+        for path in pending_paths {
+            self.open_path(path, cx);
         }
         if self.tabs.get(self.active_index()).is_some() {
             let name = self.display_tab_name(self.active_index(), cx);

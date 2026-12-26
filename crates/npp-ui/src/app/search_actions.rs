@@ -197,7 +197,9 @@ impl NotepadApp {
                 a
             }
         };
-        let opts = self.current_options(Direction::Forward);
+        let mut opts = self.current_options(Direction::Forward);
+        opts.match_case = self.config.mark_all_case_sensitive;
+        opts.whole_word = self.config.mark_all_word_only;
         self.ensure_search_scope(&opts, &view, cx);
         let scope = self.active_scope(&opts);
         let result = view
@@ -521,7 +523,7 @@ impl NotepadApp {
 
     /// Fill the Find field from the selected text or word under the caret.
     fn fill_find_from_selection(&mut self, cx: &mut Context<Self>) {
-        if !self.config.fill_find_with_selected && !self.config.fill_find_select_caret {
+        if !self.config.fill_find_with_selected {
             return;
         }
         let Some(view) = self
@@ -536,11 +538,10 @@ impl NotepadApp {
             let view = view.read(cx);
             view.state.selected_text()
         };
-        let text = if !selected.is_empty()
-            && !selected.contains('\n')
-            && selected.chars().count() <= max_chars
-            && self.config.fill_find_with_selected
-        {
+        let text = if !selected.is_empty() {
+            if selected.contains(['\n', '\r']) || selected.chars().count() > max_chars {
+                return;
+            }
             selected
         } else if self.config.fill_find_select_caret {
             let view = view.read(cx);
@@ -564,7 +565,7 @@ impl NotepadApp {
                 chars[start..end].iter().collect()
             }
         } else {
-            String::new()
+            return;
         };
         if !text.is_empty() && text.chars().count() <= max_chars {
             self.find_input

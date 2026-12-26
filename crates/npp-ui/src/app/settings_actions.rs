@@ -188,6 +188,8 @@ impl NotepadApp {
         let editing_multi = self.config.editing_multi_editing;
         let editing_line_cut_copy = self.config.editing_line_cut_copy_without_selection;
         let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
+        let editing_right_click = self.config.editing_right_click_keeps_selection;
+        let editing_column_multi = self.config.editing_column_to_multi_editing;
         let show_border_edge = self.config.show_border_edge;
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
@@ -195,6 +197,9 @@ impl NotepadApp {
         let smart_highlighting = self.config.smart_highlighting;
         let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
         let smart_highlight_word_only = self.config.smart_highlight_word_only;
+        let smart_use_find = self.config.smart_highlight_use_find_settings;
+        let find_match_case = self.match_case;
+        let find_whole_word = self.whole_word;
         let auto_completion = self.config.auto_completion;
         let auto_completion_min_chars = self.config.auto_completion_min_chars;
         let completion_enter_confirm = self.config.auto_completion_enter_confirm;
@@ -228,6 +233,8 @@ impl NotepadApp {
                     editing_multi,
                     editing_line_cut_copy,
                     editing_disable_drag,
+                    editing_right_click,
+                    editing_column_multi,
                     cx,
                 );
                 view.set_margin_options(
@@ -241,6 +248,9 @@ impl NotepadApp {
                     smart_highlighting,
                     smart_highlight_case_sensitive,
                     smart_highlight_word_only,
+                    smart_use_find,
+                    find_match_case,
+                    find_whole_word,
                     cx,
                 );
                 view.set_auto_completion(auto_completion, cx);
@@ -255,6 +265,29 @@ impl NotepadApp {
                 view.set_auto_close_pairs(auto_close_parens, auto_close_square, auto_close_braces);
                 view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
                 view.set_edge_column(self.config.edge_column, cx);
+            });
+        }
+    }
+
+    /// Recompute smart highlighting after Find dialog options change.
+    pub(super) fn sync_smart_highlight_options(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.config.smart_highlighting;
+        let case_sensitive = self.config.smart_highlight_case_sensitive;
+        let whole_word = self.config.smart_highlight_word_only;
+        let use_find = self.config.smart_highlight_use_find_settings;
+        let find_match_case = self.match_case;
+        let find_whole_word = self.whole_word;
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| {
+                view.set_smart_highlight_options(
+                    enabled,
+                    case_sensitive,
+                    whole_word,
+                    use_find,
+                    find_match_case,
+                    find_whole_word,
+                    cx,
+                );
             });
         }
     }

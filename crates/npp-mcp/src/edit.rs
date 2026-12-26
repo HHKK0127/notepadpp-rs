@@ -26,6 +26,50 @@ fn normalize_char(ch: char) -> char {
     }
 }
 
+/// JavaScript `\s` / trim whitespace characters (includes U+FEFF, excludes U+0085).
+fn js_is_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+/// Trim trailing whitespace the same way JavaScript `String.prototype.trimEnd` does.
+fn js_trim_end(value: &str) -> &str {
+    value.trim_end_matches(js_is_whitespace)
+}
+
+/// Trim both ends using JavaScript whitespace semantics.
+fn js_trim(value: &str) -> &str {
+    value.trim_matches(js_is_whitespace)
+}
+
+/// Replace whitespace runs with one space and trim, matching JS `replace(/\s+/g, " ").trim()`.
+fn js_collapse_whitespace(value: &str) -> String {
+    let normalized = normalize_for_match(value);
+    let mut out = String::with_capacity(normalized.len());
+    let mut pending_space = false;
+    for ch in normalized.chars() {
+        if js_is_whitespace(ch) {
+            pending_space = true;
+            continue;
+        }
+        if pending_space && !out.is_empty() {
+            out.push(' ');
+        }
+        pending_space = false;
+        out.push(ch);
+    }
+    out
+}
+
 /// A byte range in the source text together with its replacement text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MatchedEdit {
@@ -89,8 +133,16 @@ struct MatchedRange {
     end: usize,
 }
 
+/// Whether any character changes under `normalize_for_match`.
+fn needs_normalization(value: &str) -> bool {
+    value.chars().any(|ch| normalize_char(ch) != ch)
+}
+
 /// Find occurrences after typographic normalization, mapped to original offsets.
 fn find_normalized_occurrences(content: &str, search: &str) -> Vec<MatchedRange> {
+    if !needs_normalization(content) && !needs_normalization(search) {
+        return Vec::new();
+    }
     let (normalized_content, map) = normalize_with_map(content);
     let normalized_search = normalize_for_match(search);
     find_occurrences(&normalized_content, &normalized_search)
@@ -147,7 +199,7 @@ fn find_line_occurrences(content: &str, search: &str) -> Vec<MatchedRange> {
         }
         let actual = &lines[index..actual_end];
         if !actual.iter().zip(expected.iter()).all(|(item, want)| {
-            normalize_for_match(item.text.trim_end()) == normalize_for_match(want.trim_end())
+            normalize_for_match(js_trim_end(item.text)) == normalize_for_match(js_trim_end(want))
         }) {
             continue;
         }
@@ -263,11 +315,11 @@ fn with_region_endings(region: &str, replacement: &str, fallback: &'static str) 
     let after: Vec<&str> = replacement.split('\n').collect();
     let before_keys: Vec<String> = before
         .iter()
-        .map(|line| normalize_for_match(line.trim_end()))
+        .map(|line| normalize_for_match(js_trim_end(line)))
         .collect();
     let after_keys: Vec<String> = after
         .iter()
-        .map(|line| normalize_for_match(line.trim_end()))
+        .map(|line| normalize_for_match(js_trim_end(line)))
         .collect();
     let source = align_lines(&before_keys, &after_keys);
     let mut out = String::new();
@@ -285,38 +337,83 @@ fn with_region_endings(region: &str, replacement: &str, fallback: &'static str) 
     out
 }
 
-/// For each `after` line, the `before` line it keeps or takes the place of.
-#[allow(clippy::needless_range_loop)]
+/// For each `after` line, the index of the `before` line it keeps (longest common
+/// subsequence) or, between kept lines, the line it takes the place of; undefined
+/// for lines with no counterpart.
 fn align_lines(before: &[String], after: &[String]) -> Vec<Option<usize>> {
-    let width = after.len() + 1;
-    let mut table = vec![0u32; (before.len() + 1) * width];
-    for i in (0..before.len()).rev() {
-        for j in (0..after.len()).rev() {
-            table[i * width + j] = if before[i] == after[j] {
+    let mut prefix = 0usize;
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < before.len()
+        && prefix + suffix < after.len()
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let mut result: Vec<Option<usize>> = vec![None; after.len()];
+    for (index, slot) in result.iter_mut().enumerate().take(prefix) {
+        *slot = Some(index);
+    }
+    for offset in 0..suffix {
+        let after_index = after.len() - 1 - offset;
+        let before_index = before.len() - 1 - offset;
+        result[after_index] = Some(before_index);
+    }
+    let before_mid = &before[prefix..before.len() - suffix];
+    let after_mid = &after[prefix..after.len() - suffix];
+    if before_mid.is_empty() || after_mid.is_empty() {
+        for (offset, slot) in result
+            .iter_mut()
+            .enumerate()
+            .skip(prefix)
+            .take(after_mid.len())
+        {
+            let mid_index = offset - prefix;
+            if mid_index < before_mid.len() {
+                *slot = Some(prefix + mid_index);
+            }
+        }
+        return result;
+    }
+    // Bound DP table memory (4 bytes per cell); fall back to positional pairing.
+    let width = after_mid.len() + 1;
+    let cells = (before_mid.len() + 1).saturating_mul(width);
+    if cells > 4_000_000 {
+        for offset in 0..after_mid.len().min(before_mid.len()) {
+            result[prefix + offset] = Some(prefix + offset);
+        }
+        return result;
+    }
+    let mut table = vec![0u32; cells];
+    for i in (0..before_mid.len()).rev() {
+        for j in (0..after_mid.len()).rev() {
+            table[i * width + j] = if before_mid[i] == after_mid[j] {
                 table[(i + 1) * width + j + 1] + 1
             } else {
                 table[(i + 1) * width + j].max(table[i * width + j + 1])
             };
         }
     }
-    let mut result: Vec<Option<usize>> = vec![None; after.len()];
+    let mut local: Vec<Option<usize>> = vec![None; after_mid.len()];
     let mut gap_before: Vec<usize> = Vec::new();
     let mut gap_after: Vec<usize> = Vec::new();
-    let flush = |result: &mut Vec<Option<usize>>,
+    let flush = |local: &mut Vec<Option<usize>>,
                  gap_before: &mut Vec<usize>,
                  gap_after: &mut Vec<usize>| {
         for (k, &j) in gap_after.iter().enumerate() {
-            result[j] = gap_before.get(k).copied();
+            local[j] = gap_before.get(k).copied();
         }
         gap_before.clear();
         gap_after.clear();
     };
     let mut i = 0usize;
     let mut j = 0usize;
-    while i < before.len() && j < after.len() {
-        if before[i] == after[j] {
-            flush(&mut result, &mut gap_before, &mut gap_after);
-            result[j] = Some(i);
+    while i < before_mid.len() && j < after_mid.len() {
+        if before_mid[i] == after_mid[j] {
+            flush(&mut local, &mut gap_before, &mut gap_after);
+            local[j] = Some(i);
             j += 1;
             i += 1;
             continue;
@@ -329,15 +426,23 @@ fn align_lines(before: &[String], after: &[String]) -> Vec<Option<usize>> {
             j += 1;
         }
     }
-    while i < before.len() {
+    while i < before_mid.len() {
         gap_before.push(i);
         i += 1;
     }
-    while j < after.len() {
+    while j < after_mid.len() {
         gap_after.push(j);
         j += 1;
     }
-    flush(&mut result, &mut gap_before, &mut gap_after);
+    flush(&mut local, &mut gap_before, &mut gap_after);
+    for (offset, slot) in result
+        .iter_mut()
+        .enumerate()
+        .skip(prefix)
+        .take(after_mid.len())
+    {
+        *slot = local[offset - prefix].map(|index| prefix + index);
+    }
     result
 }
 
@@ -421,21 +526,14 @@ fn count_before(positions: &[usize], offset: usize) -> usize {
 fn miss_hint(source: &str, old_string: &str, new_string: &str) -> Option<String> {
     let view = source.replace(CRLF, "\n");
     let replacement = new_string.replace(CRLF, "\n");
-    if replacement.trim().encode_utf16().count() >= 20
+    if js_trim(&replacement).encode_utf16().count() >= 20
         && normalize_for_match(&view).contains(&normalize_for_match(&replacement))
     {
         return Some(
             "newString is already in the file, so this edit may already be applied.".to_string(),
         );
     }
-    let key = |line: &str| -> String {
-        static WHITESPACE_RE: OnceLock<Regex> = OnceLock::new();
-        WHITESPACE_RE
-            .get_or_init(|| Regex::new(r"\s+").expect("valid whitespace regex"))
-            .replace_all(&normalize_for_match(line), " ")
-            .trim()
-            .to_string()
-    };
+    let key = |line: &str| -> String { js_collapse_whitespace(line) };
     let distinct = |line: &str| -> bool {
         static WORD_RE: OnceLock<Regex> = OnceLock::new();
         WORD_RE
@@ -510,6 +608,18 @@ fn miss_hint(source: &str, old_string: &str, new_string: &str) -> Option<String>
     Some(out.join("\n"))
 }
 
+/// Exact occurrences for line-ending-only edits, avoiding the LF inside existing CRLF.
+fn find_endings_only_occurrences(source: &str, old_string: &str) -> Vec<MatchedRange> {
+    find_occurrences(source, old_string)
+        .into_iter()
+        .filter(|found| {
+            !(old_string.starts_with('\n')
+                && found.start > 0
+                && source.as_bytes()[found.start - 1] == b'\r')
+        })
+        .collect()
+}
+
 /// Apply an exact edit using OpenCode's matching and line-ending rules.
 pub fn edit_text(
     source: &str,
@@ -528,7 +638,7 @@ pub fn edit_text(
     }
     let endings_only = old_string.replace('\r', "") == new_string.replace('\r', "");
     let matches: Vec<MatchedEdit> = if endings_only {
-        find_occurrences(source, old_string)
+        find_endings_only_occurrences(source, old_string)
             .into_iter()
             .map(|matched| MatchedEdit {
                 start: matched.start,
@@ -696,5 +806,39 @@ mod tests {
         let result = edit_text(source, "f.txt", "foo", "baz", true).unwrap();
         assert_eq!(result.replacements, 2);
         assert_eq!(result.text, "baz\r\nbar\nbaz\r\n");
+    }
+
+    #[test]
+    fn endings_only_skips_lf_inside_existing_crlf() {
+        let source = "a\r\nb\r\n";
+        assert!(edit_text(source, "f.txt", "\n", "\r\n", true).is_err());
+        let mixed = "a\nb\r\n";
+        let result = edit_text(mixed, "f.txt", "\n", "\r\n", true).unwrap();
+        assert_eq!(result.replacements, 1);
+        assert_eq!(result.text, "a\r\nb\r\n");
+    }
+
+    #[test]
+    fn mixed_endings_lcs_path_preserves_region_endings() {
+        let source = "a\r\nb\nc\r\nd\r\ne\r\n";
+        let result = edit_text(source, "f.txt", "b\nc\r\nd", "B\nC\r\nD", false).unwrap();
+        assert_eq!(result.text, "a\r\nB\nC\r\nD\r\ne\r\n");
+    }
+
+    #[test]
+    fn line_fallback_uses_js_whitespace_including_bom() {
+        let source = "foo\u{FEFF}\n";
+        let result = edit_text(source, "f.txt", "foo  \n", "x\n", false).unwrap();
+        assert_eq!(result.text, "x\n");
+    }
+
+    #[test]
+    fn align_lines_falls_back_for_huge_edits() {
+        let before: Vec<String> = (0..2100).map(|i| format!("old{i}")).collect();
+        let after: Vec<String> = (0..2100).map(|i| format!("new{i}")).collect();
+        let aligned = align_lines(&before, &after);
+        assert_eq!(aligned.len(), 2100);
+        assert_eq!(aligned[0], Some(0));
+        assert_eq!(aligned[2099], Some(2099));
     }
 }

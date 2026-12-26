@@ -26,6 +26,20 @@ pub struct PrintSettings {
     pub font_size: i32,
 }
 
+impl PrintSettings {
+    /// Clamp values loaded from config files to safe ranges.
+    pub fn sanitized(self) -> Self {
+        Self {
+            paper: self.paper,
+            margin_top: self.margin_top.clamp(10, 150),
+            margin_bottom: self.margin_bottom.clamp(10, 150),
+            margin_left: self.margin_left.clamp(10, 150),
+            margin_right: self.margin_right.clamp(10, 150),
+            font_size: self.font_size.clamp(6, 24),
+        }
+    }
+}
+
 impl Default for PrintSettings {
     fn default() -> Self {
         Self {
@@ -71,17 +85,17 @@ impl PaperSize {
 /// Render `text` to a multi-page PDF using Courier, with optional settings.
 /// When `settings` is `None`, defaults (A4, 50pt margins, 10pt font) are used.
 pub fn text_to_pdf(text: &str, title: &str, settings: Option<&PrintSettings>) -> Vec<u8> {
-    let s = settings.copied().unwrap_or_default();
+    let s = settings.copied().unwrap_or_default().sanitized();
     let (pw, ph) = s.paper.dimensions();
-    let fs = s.font_size;
-    let leading = (fs as f32 * 1.2).round() as i32;
+    let fs = s.font_size.max(1);
+    let leading = ((fs as f32 * 1.2).round() as i32).max(1);
     let ml = s.margin_left;
     let mr = s.margin_right;
     let mt = s.margin_top;
     let mb = s.margin_bottom;
-    let cpl = ((pw - ml - mr) / (fs * 6 / 10)).max(1) as usize;
+    let cpl = ((pw - ml - mr).max(1) / (fs * 6 / 10).max(1)).max(1) as usize;
     let lines = wrap_lines(text, cpl);
-    let avail_h = ph - mt - mb;
+    let avail_h = (ph - mt - mb).max(1);
     let lpp = (avail_h / leading).max(1) as usize;
     let pages: Vec<&[String]> = lines.chunks(lpp).collect();
     let n_pages = pages.len();

@@ -2,6 +2,15 @@
 
 use std::path::PathBuf;
 
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -9,9 +18,9 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(high), Some(low)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
         {
-            out.push(v);
+            out.push((high << 4) | low);
             i += 3;
             continue;
         }
@@ -48,6 +57,9 @@ fn parse_location(arg: &str) -> Result<(PathBuf, usize, usize), String> {
     } else {
         return Err(format!("invalid --goto location: {arg}"));
     };
+    if path.is_empty() {
+        return Err(format!("invalid --goto location: {arg}"));
+    }
     if row == 0 || col == 0 {
         return Err(format!("--goto row/column must be >= 1: {arg}"));
     }
@@ -55,10 +67,8 @@ fn parse_location(arg: &str) -> Result<(PathBuf, usize, usize), String> {
 }
 
 fn parse_encoding(name: &str) -> Result<npp_core::Encoding, String> {
-    if let Ok(cp) = name.parse::<u16>() {
-        return Ok(npp_core::Encoding::CodePage(cp));
-    }
-    match name.to_ascii_lowercase().as_str() {
+    let lower = name.to_ascii_lowercase();
+    match lower.as_str() {
         "utf8" | "utf-8" => return Ok(npp_core::Encoding::Utf8),
         "utf8bom" | "utf-8-bom" => return Ok(npp_core::Encoding::Utf8Bom),
         "utf16le" | "utf-16le" => return Ok(npp_core::Encoding::Utf16Le),
@@ -66,14 +76,71 @@ fn parse_encoding(name: &str) -> Result<npp_core::Encoding, String> {
         "ansi" => return Ok(npp_core::Encoding::Ansi),
         _ => {}
     }
-    npp_core::Encoding::from_label(name)
-        .or_else(|| {
-            npp_core::CODE_PAGES
+    if let Ok(cp) = name.parse::<u16>() {
+        let mapped = match cp {
+            65001 => Some(npp_core::Encoding::Utf8),
+            1200 | 12000 => Some(npp_core::Encoding::Utf16Le),
+            1201 | 12001 => Some(npp_core::Encoding::Utf16Be),
+            _ => None,
+        };
+        if let Some(encoding) = mapped {
+            return Ok(encoding);
+        }
+        let known = npp_core::CODE_PAGES.iter().any(|info| info.code_page == cp)
+            || npp_core::oem::OEM_PAGES
                 .iter()
-                .find(|info| info.label.eq_ignore_ascii_case(name))
-                .map(|info| npp_core::Encoding::CodePage(info.code_page))
+                .any(|page| page.code_page == cp);
+        if known {
+            return Ok(npp_core::Encoding::CodePage(cp));
+        }
+        return Err(format!("unknown code page: {name}"));
+    }
+    if let Some(encoding) = npp_core::Encoding::from_label(name) {
+        return Ok(encoding);
+    }
+    npp_core::CODE_PAGES
+        .iter()
+        .find(|info| info.label.eq_ignore_ascii_case(name))
+        .map(|info| npp_core::Encoding::CodePage(info.code_page))
+        .or_else(|| {
+            npp_core::oem::OEM_PAGES
+                .iter()
+                .find(|page| page.label.eq_ignore_ascii_case(name))
+                .map(|page| npp_core::Encoding::CodePage(page.code_page))
         })
         .ok_or_else(|| format!("unknown encoding: {name}"))
+}
+
+fn detect_help_version(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    let mut iter = args.iter();
+    let mut positional_only = false;
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if positional_only {
+            continue;
+        }
+        match text.as_ref() {
+            "--" => positional_only = true,
+            "--help" | "-h" => return Some("help"),
+            "--version" | "-V" => return Some("version"),
+            "--goto" | "--encoding" => {
+                let _ = iter.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&text[prefix.len()..])
+    } else {
+        None
+    }
 }
 
 /// Parse command-line arguments into launch options.
@@ -133,7 +200,9 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<CliArgs, String> {
             }
         }
         let text = arg.to_string_lossy();
-        if let Some(rest) = text.strip_prefix("notepadpp-rs://") {
+        if !positional_only
+            && let Some(rest) = strip_prefix_ignore_ascii_case(&text, "notepadpp-rs://")
+        {
             let rest = rest.strip_prefix("open?").unwrap_or(rest);
             let mut path = String::new();
             let mut line = 1usize;
@@ -174,22 +243,19 @@ fn main() {
     npp_core::logging::install_panic_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
-    // Check for --help / --version even when other arguments follow.
-    if let Some(first) = args.first().map(|a| a.to_string_lossy()) {
-        match first.as_ref() {
-            "--help" | "-h" => {
-                println!(
-                    "notepadpp-rs {} - Notepad++ Rust port\n\nUsage: notepadpp-rs [--new-instance] [FILE...]\n\nKey bindings: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab, Ctrl+Q quit.",
-                    env!("CARGO_PKG_VERSION")
-                );
-                return;
-            }
-            "--version" | "-V" => {
-                println!("notepadpp-rs {}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            _ => {}
+    match detect_help_version(&args) {
+        Some("help") => {
+            println!(
+                "notepadpp-rs {} - Notepad++ Rust port\n\nUsage: notepadpp-rs [OPTIONS] [FILE...]\n\nOptions:\n  --new-instance, --new-window   Start a new window\n  --reuse-window                 Reuse the running window\n  --wait                         Wait for the running instance to exit\n  --diff FILE1 FILE2             Open two files and compare them\n  --goto FILE:ROW[:COL]          Open FILE at the given line/column\n  --encoding NAME                Open with the given encoding\n  --portable                     Keep config next to the executable\n  --check-update                 Check the latest GitHub release\n  -h, --help                     Show this help\n  -V, --version                  Show the version\n\nDeep link: notepadpp-rs://open?path=...&line=1&col=1\n\nKey bindings: Ctrl+N new, Ctrl+O open, Ctrl+S save, Ctrl+Shift+S save as, Ctrl+W close tab, Ctrl+Q quit.",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
         }
+        Some("version") => {
+            println!("notepadpp-rs {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
     }
 
     // Load the config before parsing arguments so an explicit `log_level:
@@ -207,29 +273,35 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let goto = cli.goto.take();
+    let goto = cli
+        .goto
+        .take()
+        .map(|(p, line, col)| (std::path::absolute(&p).unwrap_or(p), line, col));
     let encoding = cli.encoding.take();
-    let diff = if cli.diff && cli.files.len() == 2 {
-        Some((cli.files[0].clone(), cli.files[1].clone()))
-    } else {
-        None
-    };
     let force_new_instance = cli.force_new_instance;
     let wait = cli.wait;
     let check_update = cli.check_update;
-    let files = std::mem::take(&mut cli.files);
+    let raw_files = std::mem::take(&mut cli.files);
     if check_update {
         let state =
             npp_core::updater::check_for_update(env!("CARGO_PKG_VERSION"), "HHKK0127/notepadpp-rs");
-        println!("{state:?}");
+        println!("{}", serde_json::to_string(&state).unwrap_or_default());
+        if matches!(state, npp_core::updater::UpdateState::Error { .. }) {
+            std::process::exit(1);
+        }
         return;
     }
     // Resolve relative paths against this process's CWD so forwarding them
     // to an already-running instance opens the intended file.
-    let files: Vec<PathBuf> = files
+    let files: Vec<PathBuf> = raw_files
         .into_iter()
         .map(|p| std::path::absolute(&p).unwrap_or(p))
         .collect();
+    let diff = if cli.diff && files.len() == 2 {
+        Some((files[0].clone(), files[1].clone()))
+    } else {
+        None
+    };
 
     // Single-instance IPC: if another instance is already running and
     // multi-instance is off, send files to it and exit.  With no files
@@ -252,10 +324,16 @@ fn main() {
             files.len()
         ),
     );
+    let mut forward_files = files.clone();
+    if let Some((path, _, _)) = &goto
+        && !forward_files.contains(path)
+    {
+        forward_files.push(path.clone());
+    }
     if !force_new_instance
         && !config.multi_instance
-        && !files.is_empty()
-        && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &files)
+        && !forward_files.is_empty()
+        && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &forward_files)
     {
         if wait {
             while npp_core::ipc::is_server_running(&npp_core::Config::config_dir()) {
@@ -264,9 +342,9 @@ fn main() {
         }
         return;
     }
-
+    let launch_files = if diff.is_some() { Vec::new() } else { files };
     npp_ui::run_with_options(
-        files,
+        launch_files,
         npp_ui::LaunchOptions {
             goto,
             diff,
@@ -310,5 +388,55 @@ mod tests {
         let parsed = parse_args(&os(&["--", "-weird.txt"])).unwrap();
         assert!(!parsed.force_new_instance);
         assert_eq!(parsed.files, vec![PathBuf::from("-weird.txt")]);
+    }
+
+    #[test]
+    fn percent_decode_handles_non_ascii_without_panicking() {
+        assert_eq!(super::percent_decode("%E6%97%A5%E6%9C%AC"), "日本");
+        assert_eq!(super::percent_decode("%あ"), "%あ");
+        assert_eq!(super::percent_decode("100%完了"), "100%完了");
+        assert_eq!(super::percent_decode("a%2"), "a%2");
+    }
+
+    #[test]
+    fn parse_encoding_maps_unicode_code_pages_and_rejects_unknown() {
+        assert_eq!(
+            super::parse_encoding("65001").unwrap(),
+            npp_core::Encoding::Utf8
+        );
+        assert_eq!(
+            super::parse_encoding("1200").unwrap(),
+            npp_core::Encoding::Utf16Le
+        );
+        assert!(super::parse_encoding("999").is_err());
+        assert!(super::parse_encoding("OEM 437").is_ok());
+    }
+
+    #[test]
+    fn deep_link_is_case_insensitive_but_respects_double_dash() {
+        let parsed = parse_args(&os(&[
+            "NOTEPADPP-RS://open?path=%2Ftmp%2Fa.txt&line=3&col=4",
+        ]))
+        .unwrap();
+        let (path, line, col) = parsed.goto.unwrap();
+        assert_eq!(path, PathBuf::from("/tmp/a.txt"));
+        assert_eq!((line, col), (3, 4));
+        let parsed = parse_args(&os(&["--", "notepadpp-rs://file"])).unwrap();
+        assert!(parsed.goto.is_none());
+        assert_eq!(parsed.files, vec![PathBuf::from("notepadpp-rs://file")]);
+    }
+
+    #[test]
+    fn help_version_detected_after_other_options() {
+        assert_eq!(
+            super::detect_help_version(&os(&["--new-instance", "--help"])),
+            Some("help")
+        );
+        assert_eq!(
+            super::detect_help_version(&os(&["file.txt", "--version"])),
+            Some("version")
+        );
+        assert_eq!(super::detect_help_version(&os(&["--", "--help"])), None);
+        assert_eq!(super::detect_help_version(&os(&["--goto", "--help"])), None);
     }
 }

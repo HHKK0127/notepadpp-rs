@@ -198,8 +198,18 @@ pub struct EditorView {
     smart_highlight_case_sensitive: bool,
     /// Smart highlight matches whole words only.
     smart_highlight_word_only: bool,
+    /// Take smart-highlight match options from the Find dialog.
+    smart_use_find_settings: bool,
+    /// Find dialog "Match case" option.
+    find_match_case: bool,
+    /// Find dialog "Whole word" option.
+    find_whole_word: bool,
     /// Enable extra carets via multi-editing commands.
     multi_editing: bool,
+    /// Keep the selection when right-clicking outside it.
+    right_click_keeps_selection: bool,
+    /// Allow column selection in multi-editing.
+    column_to_multi_editing: bool,
     /// Copy/Cut current line when there is no selection.
     line_cut_copy_without_selection: bool,
     /// Disable drag-and-drop of selected text.
@@ -408,7 +418,12 @@ impl EditorView {
             smart_highlighting: true,
             smart_highlight_case_sensitive: false,
             smart_highlight_word_only: true,
+            smart_use_find_settings: false,
+            find_match_case: false,
+            find_whole_word: false,
             multi_editing: true,
+            right_click_keeps_selection: true,
+            column_to_multi_editing: true,
             line_cut_copy_without_selection: false,
             disable_selected_text_drag_drop: false,
             highlight_active_line: HighlightActiveLineMode::Highlight,
@@ -566,25 +581,39 @@ impl EditorView {
         multi_editing: bool,
         line_cut_copy_without_selection: bool,
         disable_selected_text_drag_drop: bool,
+        right_click_keeps_selection: bool,
+        column_to_multi_editing: bool,
         cx: &mut Context<Self>,
     ) {
         self.multi_editing = multi_editing;
         self.line_cut_copy_without_selection = line_cut_copy_without_selection;
         self.disable_selected_text_drag_drop = disable_selected_text_drag_drop;
+        self.right_click_keeps_selection = right_click_keeps_selection;
+        self.column_to_multi_editing = column_to_multi_editing;
+        if !multi_editing {
+            self.state.clear_extra_carets();
+        }
         cx.notify();
     }
 
     /// Set smart-highlight matching options and recompute the highlight.
+    #[allow(clippy::too_many_arguments)]
     pub fn set_smart_highlight_options(
         &mut self,
         enabled: bool,
         case_sensitive: bool,
         whole_word: bool,
+        use_find_settings: bool,
+        find_match_case: bool,
+        find_whole_word: bool,
         cx: &mut Context<Self>,
     ) {
         self.smart_highlighting = enabled;
         self.smart_highlight_case_sensitive = case_sensitive;
         self.smart_highlight_word_only = whole_word;
+        self.smart_use_find_settings = use_find_settings;
+        self.find_match_case = find_match_case;
+        self.find_whole_word = find_whole_word;
         self.smart_cache = None;
         self.refresh_smart_highlight();
         cx.notify();
@@ -621,9 +650,17 @@ impl EditorView {
             self.smart_matches = matches.clone();
             return;
         }
+        let (match_case, whole_word) = if self.smart_use_find_settings {
+            (self.find_match_case, self.find_whole_word)
+        } else {
+            (
+                self.smart_highlight_case_sensitive,
+                self.smart_highlight_word_only,
+            )
+        };
         let opts = npp_core::SearchOptions {
-            match_case: self.smart_highlight_case_sensitive,
-            whole_word: self.smart_highlight_word_only,
+            match_case,
+            whole_word,
             ..Default::default()
         };
         let matches = self.state.find_all(&text, &opts).unwrap_or_default();
@@ -1652,7 +1689,7 @@ impl EditorView {
     ) {
         if let Some(idx) = self.char_index_for_point(event.position, window) {
             let (s, e) = self.state.selection();
-            if !(s != e && idx >= s && idx <= e) {
+            if !(s != e && idx >= s && idx <= e) && !self.right_click_keeps_selection {
                 self.state.set_cursor(idx, false);
             }
         }
@@ -2289,8 +2326,10 @@ impl EditorView {
                 let row = (rel_y / self.line_height()).floor().max(0.0) as usize;
                 if let Some(line) = self.line_at_row(row) {
                     if rel_x < px(BOOKMARK_WIDTH) {
-                        self.state.toggle_bookmark(line);
-                        cx.notify();
+                        if self.show_bookmark_margin {
+                            self.state.toggle_bookmark(line);
+                            cx.notify();
+                        }
                         return;
                     }
                     if self.is_fold_start(line) {
@@ -2312,7 +2351,7 @@ impl EditorView {
         }
         let (sel_start, sel_end) = self.state.selection();
         let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
-        if event.modifiers.alt {
+        if event.modifiers.alt && self.multi_editing && self.column_to_multi_editing {
             // Alt+drag starts a rectangular (column-mode) selection.
             self.state.set_rect_selection(idx, idx);
             self.drag_start = None;
@@ -3337,8 +3376,7 @@ impl Element for EditorElement {
 
             if start == 0
                 && view.state.is_changed(line)
-                && view.show_change_history_margin
-                && view.show_change_history_indicator
+                && (view.show_change_history_margin || view.show_change_history_indicator)
             {
                 changed.push(fill(
                     Bounds::new(

@@ -111,3 +111,11 @@ Windows Registry Editor Version 5.00
 
 [HKEY_CURRENT_USER\Software\Classes\notepadpp-rs.txt\shell\open\drop-target]
 @="\"C:\\Program Files\\notepadpp-rs\\notepadpp-rs.exe\" \"%1\""
+
+; ---- Deep link protocol (notepadpp-rs://open?path=...&line=...&col=...) ----
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs]
+@="URL:notepadpp-rs protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs\shell\open\command]
+@="\"C:\\Program Files\\notepadpp-rs\\notepadpp-rs.exe\" \"%1\""

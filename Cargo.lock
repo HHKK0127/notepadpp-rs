@@ -3179,6 +3179,7 @@ dependencies = [
  "embed-resource",
  "npp-core",
  "npp-ui",
+ "serde_json",
 ]
 
 [[package]]

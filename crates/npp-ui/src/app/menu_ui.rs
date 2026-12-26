@@ -168,7 +168,7 @@ impl NotepadApp {
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     .map(|d| d.to_string_lossy().to_string())
                     .unwrap_or_default();
-                if !dir.is_empty() {
+                if self.config.fill_find_dir_from_active_doc && !dir.is_empty() {
                     self.fif_dir_input
                         .update(cx, |input, cx| input.set_value(dir, cx));
                 }

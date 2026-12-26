@@ -208,7 +208,7 @@ impl NotepadApp {
                                     crate::components::ListItem::new(("fif-row", i))
                                         .on_click(cx.listener(
                                             move |this, _: &ClickEvent, window, cx| {
-                                                this.open_at_line(path.clone(), line, cx);
+                                                this.open_at_line(path.clone(), line + 1, 1, cx);
                                                 this.fif_open = false;
                                                 this.focus_active(window, cx);
                                                 cx.notify();
@@ -431,6 +431,7 @@ impl NotepadApp {
                     this.match_case = !this.match_case;
                     this.search_scope = None;
                     this.search_scope_ready = false;
+                    this.sync_smart_highlight_options(cx);
                     cx.notify();
                 }),
             ))
@@ -442,6 +443,7 @@ impl NotepadApp {
                     this.whole_word = !this.whole_word;
                     this.search_scope = None;
                     this.search_scope_ready = false;
+                    this.sync_smart_highlight_options(cx);
                     cx.notify();
                 }),
             ))

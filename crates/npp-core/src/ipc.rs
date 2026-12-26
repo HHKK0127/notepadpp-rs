@@ -41,12 +41,17 @@ fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> 
 fn read_handshake(stream: &mut impl Read) -> Option<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
+    let mut complete = false;
     for _ in 0..MAX_HANDSHAKE_BYTES {
         stream.read_exact(&mut byte).ok()?;
         if byte[0] == b'\n' {
+            complete = true;
             break;
         }
         line.push(byte[0]);
+    }
+    if !complete {
+        return None;
     }
     let text = String::from_utf8(line).ok()?;
     text.strip_prefix(HANDSHAKE_PREFIX).map(str::to_string)
@@ -180,44 +185,66 @@ mod transport {
         receive_ack(&mut stream)
     }
 
+    fn acquire_lock(lock_path: &Path) -> bool {
+        use std::os::unix::fs::OpenOptionsExt;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(lock_path)
+        {
+            Ok(mut lock) => {
+                let _ = write!(lock, "{}", std::process::id());
+                let _ = lock.flush();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn process_alive(pid: u32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            std::path::Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            false
+        }
+    }
+
     pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         let sock_path = socket_path(config_dir);
         let lock_path = config_dir.join("notepadpp-rs.lock");
-        let _ = std::fs::create_dir_all(config_dir);
-        if let Ok(mut lock) = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            let _ = write!(lock, "{}", std::process::id());
-        } else if let Ok(pid) = std::fs::read_to_string(&lock_path)
-            && pid
-                .trim()
-                .parse::<u32>()
-                .is_ok_and(|p| std::path::Path::new(&format!("/proc/{p}")).exists())
-        {
+        if let Err(err) = std::fs::create_dir_all(config_dir) {
+            crate::logging::error("ipc", format!("failed to create config dir: {err}"));
             return;
-        } else {
+        }
+        let _ = set_permissions(config_dir, 0o700);
+
+        // Another live server is already accepting connections.
+        if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {
+            return;
+        }
+
+        if !acquire_lock(&lock_path) {
+            let live_pid = std::fs::read_to_string(&lock_path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u32>().ok())
+                .is_some_and(process_alive);
+            if live_pid {
+                return;
+            }
+            // Stale lock from a crash: remove and retry once.
             let _ = std::fs::remove_file(&lock_path);
-            if std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-                .is_err()
-            {
+            if !acquire_lock(&lock_path) {
                 return;
             }
         }
 
-        // Check if the socket belongs to a live process.
-        if sock_path.exists()
-            && let Ok(_) = UnixStream::connect(&sock_path)
-        {
-            return;
-        }
         // Stale socket from a crash.
         let _ = std::fs::remove_file(&sock_path);
-
         let Ok(listener) = UnixListener::bind(&sock_path) else {
             crate::logging::error(
                 "ipc",
@@ -227,6 +254,7 @@ mod transport {
                 ),
             );
             eprintln!("[npp-ipc] failed to bind socket at {sock_path:?}");
+            let _ = std::fs::remove_file(&lock_path);
             return;
         };
 
@@ -240,19 +268,22 @@ mod transport {
             ),
         );
 
-        std::thread::Builder::new()
+        let cleanup_sock = sock_path.clone();
+        let cleanup_lock = lock_path.clone();
+        if std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
             .spawn(move || {
                 for stream in listener.incoming() {
                     match stream {
                         Ok(mut stream) => {
-                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                             let Some(token) = read_handshake(&mut stream) else {
                                 continue;
                             };
                             if !token.is_empty() {
                                 continue;
                             }
+                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
                             let files = read_path_list(&mut stream);
                             if !files.is_empty() {
                                 on_files(files);
@@ -266,10 +297,14 @@ mod transport {
                         }
                     }
                 }
-                let _ = std::fs::remove_file(&sock_path);
-                let _ = std::fs::remove_file(&lock_path);
+                let _ = std::fs::remove_file(&cleanup_sock);
+                let _ = std::fs::remove_file(&cleanup_lock);
             })
-            .ok();
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&sock_path);
+            let _ = std::fs::remove_file(&lock_path);
+        }
     }
 
     pub fn is_server_running(config_dir: &Path) -> bool {
@@ -295,6 +330,47 @@ mod transport {
 
     fn port_path(config_dir: &Path) -> PathBuf {
         config_dir.join("notepadpp-rs.port")
+    }
+
+    fn random_token() -> String {
+        use std::hash::{BuildHasher, Hasher};
+        let mut first = std::collections::hash_map::RandomState::new().build_hasher();
+        first.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        let mut second = std::collections::hash_map::RandomState::new().build_hasher();
+        second.write_u32(std::process::id());
+        format!("{:016x}{:016x}", first.finish(), second.finish())
+    }
+
+    fn port_and_token(config_dir: &Path) -> Option<(u16, String)> {
+        let port_str = std::fs::read_to_string(port_path(config_dir)).ok()?;
+        let mut lines = port_str.lines();
+        let port = lines.next()?.trim().parse::<u16>().ok()?;
+        let token = lines.next()?.trim().to_string();
+        (!token.is_empty()).then_some((port, token))
+    }
+
+    fn probe_server(config_dir: &Path) -> bool {
+        let Some((port, token)) = port_and_token(config_dir) else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        if write_handshake(&mut stream, &token).is_err() {
+            return false;
+        }
+        if write_path_list(&mut stream, &[]).is_err() {
+            return false;
+        }
+        receive_ack(&mut stream)
     }
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
@@ -328,15 +404,10 @@ mod transport {
     pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         let port_file = port_path(config_dir);
 
-        // Check if an existing instance is already running.
+        // Check if an existing instance is already running and authenticates.
         if port_file.exists() {
-            if let Ok(port_str) = std::fs::read_to_string(&port_file) {
-                if let Ok(port) = port_str.lines().next().unwrap_or("").trim().parse::<u16>() {
-                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                    if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
-                        return;
-                    }
-                }
+            if probe_server(config_dir) {
+                return;
             }
             let _ = std::fs::remove_file(&port_file);
         }
@@ -348,14 +419,7 @@ mod transport {
         };
         let port = listener.local_addr().unwrap().port();
 
-        let token = format!(
-            "{:x}{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            std::process::id()
-        );
+        let token = random_token();
         // Write the port and per-instance token atomically.
         let _ = std::fs::create_dir_all(config_dir);
         let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n{token}\n"));
@@ -370,13 +434,14 @@ mod transport {
                 while running.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
                             let Some(got) = read_handshake(&mut stream) else {
                                 continue;
                             };
                             if got != token {
                                 continue;
                             }
+                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
                             let files = read_path_list(&mut stream);
                             if !files.is_empty() {
                                 on_files(files);
@@ -399,15 +464,7 @@ mod transport {
     }
 
     pub fn is_server_running(config_dir: &Path) -> bool {
-        let port_file = port_path(config_dir);
-        let Ok(port_str) = std::fs::read_to_string(&port_file) else {
-            return false;
-        };
-        let Ok(port) = port_str.lines().next().unwrap_or("").trim().parse::<u16>() else {
-            return false;
-        };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+        probe_server(config_dir)
     }
 }
 

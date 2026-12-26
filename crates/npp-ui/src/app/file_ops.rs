@@ -58,7 +58,10 @@ impl NotepadApp {
                     None
                 }
             } else if let Some(text) = &saved.text {
-                let state = self.editor_state_from_text(text);
+                let mut state = self.editor_state_from_text(text);
+                if !text.is_empty() {
+                    state.mark_dirty();
+                }
                 let view = cx.new(|cx| EditorView::new(state, cx));
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;
@@ -155,17 +158,17 @@ impl NotepadApp {
                     cursor_line: line,
                     cursor_col: col,
                 },
-                None => npp_core::SessionTab {
-                    doc_id: tab.doc_id.clone(),
-                    read_only: view.state.is_read_only(),
-                    path: None,
-                    text: Some(view.state.text()),
-                    title: tab.custom_title.clone(),
-                    pinned: tab.pinned,
-                    color: tab.color,
-                    cursor_line: line,
-                    cursor_col: col,
-                },
+                None => {
+                    let mut saved = npp_core::SessionTab::from_text(view.state.text());
+                    saved.doc_id = tab.doc_id.clone();
+                    saved.read_only = view.state.is_read_only();
+                    saved.title = tab.custom_title.clone();
+                    saved.pinned = tab.pinned;
+                    saved.color = tab.color;
+                    saved.cursor_line = line;
+                    saved.cursor_col = col;
+                    saved
+                }
             };
             session.tabs.push(saved);
         }
@@ -382,9 +385,20 @@ impl NotepadApp {
         let existing_path = view.read(cx).state.path().map(|p| p.to_path_buf());
         let old_backup_key = self.backup_key(tab, cx);
         if self.config.backup_on_save && target.exists() {
-            let mut backup = target.clone().into_os_string();
-            backup.push(".bak");
-            let backup = PathBuf::from(backup);
+            let backup =
+                if self.config.backup_use_custom_dir && !self.config.backup_dir.trim().is_empty() {
+                    let dir = PathBuf::from(self.config.backup_dir.trim());
+                    let _ = std::fs::create_dir_all(&dir);
+                    let name = target
+                        .file_name()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "file".to_string());
+                    dir.join(format!("{name}.bak"))
+                } else {
+                    let mut backup = target.clone().into_os_string();
+                    backup.push(".bak");
+                    PathBuf::from(backup)
+                };
             if let Err(err) = std::fs::copy(&target, &backup) {
                 npp_core::logging::error(
                     "backup",

@@ -34,7 +34,7 @@ use crate::eol::Eol;
 /// Bump when an existing field changes meaning or is removed so loaders can
 /// distinguish old files. Files without `schema_version` are treated as v1
 /// (the first JSON schema) and upgraded by [`Config::migrate`].
-pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+pub const CONFIG_SCHEMA_VERSION: u32 = 4;
 
 fn default_config_schema_version() -> u32 {
     1
@@ -963,6 +963,16 @@ impl Config {
                 self.auto_save_interval_secs = 7;
             }
         }
+        if self.schema_version < 4 {
+            // The old single `default_dir` always acted as the dialog
+            // directory when non-empty; preserve that as UserDefined mode.
+            if self.open_save_dir == OpenSaveDirMode::FollowCurrent
+                && !self.default_dir.trim().is_empty()
+            {
+                self.open_save_dir = OpenSaveDirMode::UserDefined;
+            }
+        }
+        self.print_settings = self.print_settings.sanitized();
         self.schema_version = CONFIG_SCHEMA_VERSION;
         self
     }
@@ -1099,7 +1109,32 @@ impl Config {
                 },
                 Ok(Event::Text(t)) => {
                     if current.is_some() {
+                        let raw = t.decode().unwrap_or_default();
+                        match quick_xml::escape::unescape(&raw) {
+                            Ok(value) => text_buf.push_str(&value),
+                            Err(_) => text_buf.push_str(&raw),
+                        }
+                    }
+                }
+                Ok(Event::CData(t)) => {
+                    if current.is_some() {
                         text_buf.push_str(&t.decode().unwrap_or_default());
+                    }
+                }
+                Ok(Event::GeneralRef(reference)) => {
+                    if current.is_some() {
+                        if let Ok(Some(ch)) = reference.resolve_char_ref() {
+                            text_buf.push(ch);
+                        } else if let Ok(name) = reference.decode() {
+                            if let Some(value) = quick_xml::escape::resolve_predefined_entity(&name)
+                            {
+                                text_buf.push_str(value);
+                            } else {
+                                text_buf.push('&');
+                                text_buf.push_str(&name);
+                                text_buf.push(';');
+                            }
+                        }
                     }
                 }
                 Ok(Event::End(e)) => match e.local_name().as_ref() {
@@ -1408,12 +1443,15 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             {
                 config.edge_column = column;
             }
-            if let Some(mode) = xml_attr(e, b"currentLineHilitingShow")
-                .strip_prefix("show")
-                .map(|_| HighlightActiveLineMode::Highlight)
-                .or_else(|| {
-                    HighlightActiveLineMode::from_str_loose(&xml_attr(e, b"currentLineIndicator"))
-                })
+            let hilite_show = xml_attr(e, b"currentLineHilitingShow");
+            if !hilite_show.is_empty() {
+                config.highlight_active_line = if hilite_show == "show" {
+                    HighlightActiveLineMode::Highlight
+                } else {
+                    HighlightActiveLineMode::None
+                };
+            } else if let Some(mode) =
+                HighlightActiveLineMode::from_str_loose(&xml_attr(e, b"currentLineIndicator"))
             {
                 config.highlight_active_line = mode;
             }
@@ -2323,5 +2361,59 @@ mod tests {
         );
         assert_eq!(p.uri_customized_schemes, "git:// ssh://");
         assert!(p.backslash_escape_sql);
+    }
+
+    #[test]
+    fn schema4_migrates_legacy_default_dir_to_user_defined() {
+        let c: Config =
+            serde_json::from_str(r#"{"schema_version":3,"default_dir":"/work"}"#).unwrap();
+        let c = c.migrate();
+        assert_eq!(c.open_save_dir, OpenSaveDirMode::UserDefined);
+        assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+        let empty: Config = serde_json::from_str(r#"{"schema_version":3}"#).unwrap();
+        assert_eq!(
+            empty.migrate().open_save_dir,
+            OpenSaveDirMode::FollowCurrent
+        );
+    }
+
+    #[test]
+    fn xml_text_entities_are_decoded_and_hide_line_highlight_is_honored() {
+        let xml = "<NotepadPlus><GUIConfigs>\
+            <GUIConfig name=\"uriCustomizedSchemes\">git:// a&amp;b</GUIConfig>\
+            <GUIConfig name=\"ScintillaPrimaryView\" currentLineHilitingShow=\"hide\" currentLineIndicator=\"2\" />\
+            </GUIConfigs></NotepadPlus>";
+        let parsed = Config::from_xml(xml);
+        assert_eq!(parsed.uri_customized_schemes, "git:// a&b");
+        assert_eq!(parsed.highlight_active_line, HighlightActiveLineMode::None);
+        let show = Config::from_xml(
+            "<NotepadPlus><GUIConfigs><GUIConfig name=\"ScintillaPrimaryView\" currentLineHilitingShow=\"show\" /></GUIConfigs></NotepadPlus>",
+        );
+        assert_eq!(
+            show.highlight_active_line,
+            HighlightActiveLineMode::Highlight
+        );
+    }
+
+    #[test]
+    fn print_settings_are_sanitized_on_load_and_render() {
+        let c: Config = serde_json::from_str(
+            r#"{"print_settings":{"font_size":0,"margin_top":-5,"margin_left":999}}"#,
+        )
+        .unwrap();
+        let c = c.migrate();
+        assert_eq!(c.print_settings.font_size, 6);
+        assert_eq!(c.print_settings.margin_top, 10);
+        assert_eq!(c.print_settings.margin_left, 150);
+        let pdf = crate::pdf::text_to_pdf(
+            "hello\n",
+            "t",
+            Some(&crate::pdf::PrintSettings {
+                font_size: 0,
+                margin_top: 0,
+                ..Default::default()
+            }),
+        );
+        assert!(pdf.starts_with(b"%PDF"));
     }
 }
