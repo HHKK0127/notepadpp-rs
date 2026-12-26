@@ -184,6 +184,7 @@ pub struct EditorView {
     highlight_active_line: bool,
     /// Whether the autocomplete popup is enabled.
     auto_completion: bool,
+    auto_completion_min_chars: usize,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
     /// Column number for the edge/print-margin indicator (0 = disabled).
@@ -368,6 +369,7 @@ impl EditorView {
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
+            auto_completion_min_chars: 2,
             word_wrap: false,
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
@@ -540,7 +542,7 @@ impl EditorView {
             return;
         }
         let (word_start, prefix) = self.current_word();
-        if prefix.chars().count() < 2 {
+        if prefix.chars().count() < self.auto_completion_min_chars.max(1) {
             self.completion = None;
             cx.notify();
             return;
@@ -930,6 +932,12 @@ impl EditorView {
         if !on {
             self.completion = None;
         }
+        cx.notify();
+    }
+
+    /// Set the minimum prefix length required for autocomplete candidates.
+    pub fn set_auto_completion_min_chars(&mut self, min_chars: usize, cx: &mut Context<Self>) {
+        self.auto_completion_min_chars = min_chars.clamp(1, 9);
         cx.notify();
     }
 

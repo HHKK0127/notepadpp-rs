@@ -201,6 +201,10 @@ impl Localization {
             ("log.error", "Error"),
             ("log.info", "Info"),
             ("log.debug", "Debug"),
+            (
+                "settings.auto_completion_min_chars",
+                "Autocomplete minimum characters (1-9)",
+            ),
             ("settings.backup_on_save", "Backup file on save (.bak)"),
             ("settings.auto_save", "Auto-save (crash recovery)"),
             ("settings.auto_save_interval", "Auto-save interval (sec)"),

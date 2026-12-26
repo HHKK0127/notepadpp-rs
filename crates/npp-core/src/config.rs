@@ -40,6 +40,10 @@ fn default_config_schema_version() -> u32 {
     1
 }
 
+fn default_auto_completion_min_chars() -> usize {
+    2
+}
+
 /// UI colour theme selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +101,9 @@ pub struct Config {
     /// Show the keyword autocomplete popup while typing.
     #[serde(default = "default_true")]
     pub auto_completion: bool,
+    /// Minimum word length before showing autocomplete candidates (1..=9).
+    #[serde(default = "default_auto_completion_min_chars")]
+    pub auto_completion_min_chars: usize,
     /// Initial directory for open/save dialogs (empty = last used).
     #[serde(default)]
     pub default_dir: String,
@@ -220,6 +227,7 @@ impl Default for Config {
             show_line_numbers: true,
             highlight_active_line: true,
             auto_completion: true,
+            auto_completion_min_chars: 2,
             default_dir: String::new(),
             font_name: "monospace".to_string(),
             font_size: 14.0,

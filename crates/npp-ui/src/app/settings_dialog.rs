@@ -14,6 +14,7 @@ impl NotepadApp {
         let show_line_numbers = self.settings_draft.show_line_numbers;
         let highlight_active_line = self.settings_draft.highlight_active_line;
         let auto_completion = self.settings_draft.auto_completion;
+        let auto_completion_min = self.settings_draft.auto_completion_min_chars;
         let spell_check = self.settings_draft.spell_check;
         let edge_column = self.settings_draft.edge_column;
         let scroll_bl = self.settings_draft.scroll_beyond_last_line;
@@ -571,6 +572,28 @@ impl NotepadApp {
                                             !this.settings_draft.detect_encoding;
                                         cx.notify();
                                     }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_min_chars"),
+                                stepper(
+                                    auto_completion_min.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_min_chars = this
+                                            .settings_draft
+                                            .auto_completion_min_chars
+                                            .saturating_sub(1)
+                                            .max(1);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_min_chars =
+                                            (this.settings_draft.auto_completion_min_chars + 1)
+                                                .min(9);
+                                        cx.notify();
+                                    }),
+                                    "set-ac-min-dec",
+                                    "set-ac-min-inc",
                                 ),
                             ))
                             .child(settings_row(

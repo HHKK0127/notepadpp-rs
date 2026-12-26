@@ -131,6 +131,7 @@ impl NotepadApp {
         let font_size = self.config.font_size;
         let highlight_active_line = self.config.highlight_active_line;
         let auto_completion = self.config.auto_completion;
+        let auto_completion_min_chars = self.config.auto_completion_min_chars;
         let backspace_unindent = self.config.backspace_unindent;
         let spell_check = self.config.spell_check;
         for tab in &self.tabs {
@@ -144,6 +145,7 @@ impl NotepadApp {
                 view.set_font(&font_name, font_size, cx);
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_auto_completion(auto_completion, cx);
+                view.set_auto_completion_min_chars(auto_completion_min_chars, cx);
                 view.set_spell_check(spell_check, cx);
                 view.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
                 view.set_auto_close(self.config.auto_close_brackets);
