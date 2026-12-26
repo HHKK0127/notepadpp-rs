@@ -600,6 +600,14 @@ impl NotepadApp {
         if let Some(custom) = &tab.custom_title {
             return custom.clone();
         }
+        if self.config.use_first_line_as_tab_name
+            && let Some(first) = tab.view.read(cx).state.line(0)
+        {
+            let trimmed = first.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(40).collect();
+            }
+        }
         format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
     }
 

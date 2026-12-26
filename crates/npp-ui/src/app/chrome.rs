@@ -206,9 +206,7 @@ impl NotepadApp {
                 .enumerate()
                 .map(|(i, p)| match p {
                     Some(_) => disambiguated.next().unwrap_or_default(),
-                    None => self.tabs[i].custom_title.clone().unwrap_or_else(|| {
-                        format!("{} {}", self.loc.get("tab.new"), self.tabs[i].untitled_id)
-                    }),
+                    None => self.display_tab_name(i, cx),
                 })
                 .collect()
         };

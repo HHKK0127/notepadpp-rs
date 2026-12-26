@@ -29,6 +29,7 @@ impl NotepadApp {
         let tab_only_pinned = self.settings_draft.tab_show_only_pinned_button;
         let tab_dbl = self.settings_draft.tab_double_click2_close;
         let tab_drag = self.settings_draft.tab_drag_and_drop;
+        let first_line_tab_name = self.settings_draft.use_first_line_as_tab_name;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
@@ -457,6 +458,18 @@ impl NotepadApp {
                                     }),
                                 ),
                             ))
+                            .child(settings_row(
+                                self.loc.get("settings.first_line_tab_name"),
+                                toggle_switch(
+                                    "set-first-line-tab",
+                                    first_line_tab_name,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.use_first_line_as_tab_name =
+                                            !this.settings_draft.use_first_line_as_tab_name;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
                             .child(settings_section(self.loc.get("section.new_docs")))
                             .child(settings_row(
                                 self.loc.get("settings.default_eol"),
@@ -572,16 +585,13 @@ impl NotepadApp {
                                 stepper(
                                     max_recent_files.to_string(),
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.max_recent_files = this
-                                            .settings_draft
-                                            .max_recent_files
-                                            .saturating_sub(1)
-                                            .max(1);
+                                        this.settings_draft.max_recent_files =
+                                            this.settings_draft.max_recent_files.saturating_sub(1);
                                         cx.notify();
                                     }),
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.max_recent_files =
-                                            (this.settings_draft.max_recent_files + 1).min(50);
+                                            (this.settings_draft.max_recent_files + 1).min(30);
                                         cx.notify();
                                     }),
                                     "set-recent-dec",

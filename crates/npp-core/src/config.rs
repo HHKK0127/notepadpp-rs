@@ -175,6 +175,9 @@ pub struct Config {
     /// Allow drag-and-drop reordering of tabs.
     #[serde(default = "default_true")]
     pub tab_drag_and_drop: bool,
+    /// Use the first line of an untitled document as its tab name.
+    #[serde(default)]
+    pub use_first_line_as_tab_name: bool,
     /// Whether wrapped lines show a continuation marker in the gutter.
     #[serde(default = "default_true")]
     pub show_wrap_marker: bool,
@@ -230,6 +233,7 @@ impl Default for Config {
             tab_show_only_pinned_button: false,
             tab_double_click2_close: false,
             tab_drag_and_drop: true,
+            use_first_line_as_tab_name: false,
             show_wrap_marker: false,
             show_markdown_preview: true,
             multi_instance: false,
@@ -385,16 +389,23 @@ impl Config {
         let path = path.as_ref().to_path_buf();
         self.recent_files.retain(|p| p != &path);
         self.recent_files.insert(0, path);
-        let max = self.max_recent_files.max(1);
-        self.recent_files.truncate(max);
+        if self.max_recent_files == 0 {
+            self.recent_files.clear();
+            return;
+        }
+        self.recent_files.truncate(self.max_recent_files.min(30));
     }
 
     /// Add a workspace path to the recent workspaces list.
     pub fn push_recent_workspace(&mut self, path: &str) {
         self.recent_workspaces.retain(|p| p != path);
         self.recent_workspaces.insert(0, path.to_string());
-        let max = self.max_recent_files.max(1);
-        self.recent_workspaces.truncate(max);
+        if self.max_recent_files == 0 {
+            self.recent_workspaces.clear();
+            return;
+        }
+        self.recent_workspaces
+            .truncate(self.max_recent_files.min(30));
     }
 
     /// Apply the settings that live in [`crate::document::Document`] to a new
@@ -483,7 +494,8 @@ impl Config {
             _ => -1,
         };
         out.push_str(&format!(
-            "        <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" />\n"
+            "        <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" useContentAsTabName=\"{}\" />\n",
+            yesno(self.use_first_line_as_tab_name)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" />\n",
@@ -565,6 +577,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 && let Some((model, ..)) = crate::language::LANG_NAMES.get(id)
             {
                 config.default_language = (*model).to_string();
+            }
+            if let Some(v) = xml_bool(e, b"useContentAsTabName") {
+                config.use_first_line_as_tab_name = v;
             }
         }
         "ScintillaPrimaryView" => {
