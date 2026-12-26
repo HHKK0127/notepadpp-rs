@@ -170,8 +170,10 @@ impl NotepadApp {
             ))
     }
 
-    /// Ctrl+wheel switches tabs (Shift+Ctrl+wheel jumps to first/last), matching
-    /// upstream Notepad++ TabBar wheel handling where scrolling is available.
+    /// Tab-bar mouse wheel handling matching upstream TabBar:
+    /// Ctrl = wrap previous/next, Ctrl+Shift = first/last,
+    /// Shift (drag enabled) = move active tab with wrapping,
+    /// Shift (drag disabled) = previous/next without wrapping.
     fn on_tab_bar_scroll(
         &mut self,
         event: &gpui::ScrollEvent,
@@ -182,19 +184,49 @@ impl NotepadApp {
             gpui::ScrollDelta::Lines(p) => p.y,
             gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
         };
-        if delta_y == 0.0 || !event.modifiers.control || self.tabs.len() < 2 {
+        if delta_y == 0.0 || self.tabs.len() < 2 {
+            return;
+        }
+        let forward = delta_y < 0.0;
+        let shift = event.modifiers.shift;
+        let control = event.modifiers.control;
+        if !control && !shift {
+            // Plain wheel scrolls a horizontally overflowing native tab strip;
+            // the GPUI bar wraps/clips tabs instead, so there is no offset.
             return;
         }
         let count = self.tabs.len();
         let current = self.active_index();
-        let next = if event.modifiers.shift {
-            if delta_y < 0.0 { count - 1 } else { 0 }
-        } else if delta_y < 0.0 {
-            (current + 1) % count
+        if control && shift {
+            self.set_focused_index(if forward { count - 1 } else { 0 });
+        } else if shift && self.config.tab_drag_and_drop {
+            let next = if forward {
+                (current + 1) % count
+            } else {
+                (current + count - 1) % count
+            };
+            if next != current {
+                self.move_tab(current, next, cx);
+                self.set_focused_index(next);
+            }
+        } else if control {
+            let next = if forward {
+                (current + 1) % count
+            } else {
+                (current + count - 1) % count
+            };
+            self.set_focused_index(next);
         } else {
-            (current + count - 1) % count
-        };
-        self.set_focused_index(next);
+            // Shift without drag-and-drop: stop at the ends.
+            let next = if forward {
+                (current + 1).min(count - 1)
+            } else {
+                current.saturating_sub(1)
+            };
+            if next != current {
+                self.set_focused_index(next);
+            }
+        }
         self.focus_active(window, cx);
         self.save_session(cx);
         cx.notify();
