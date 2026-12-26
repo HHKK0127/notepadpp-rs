@@ -737,6 +737,93 @@ impl NotepadApp {
         }
     }
 
+    /// Save every pending dirty tab (using existing paths synchronously;
+    /// untitled tabs continue through the normal save dialog).
+    pub(super) fn save_all_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<String> = if self.pending_quit {
+            self.tabs
+                .iter()
+                .filter(|tab| tab.view.read(cx).state.is_dirty())
+                .map(|tab| tab.doc_id.clone())
+                .collect()
+        } else {
+            self.pending_close_queue.clone()
+        };
+        let mut untitled_ids = Vec::new();
+        for id in ids {
+            let Some(i) = self.tabs.iter().position(|tab| tab.doc_id == id) else {
+                continue;
+            };
+            if !self.tabs[i].view.read(cx).state.is_dirty() {
+                continue;
+            }
+            if self.tab_path(i, cx).is_some() {
+                if !self.save_tab(i, false, cx) {
+                    cx.notify();
+                    return;
+                }
+            } else {
+                untitled_ids.push(id);
+            }
+        }
+        if !untitled_ids.is_empty() {
+            let first = untitled_ids[0].clone();
+            if let Some(i) = self.tabs.iter().position(|tab| tab.doc_id == first) {
+                self.pending_close = Some(i);
+            }
+            if !self.pending_quit {
+                self.pending_close_queue = untitled_ids;
+            }
+            cx.notify();
+            return;
+        }
+        if self.pending_quit {
+            self.pending_quit = false;
+            self.pending_close = None;
+            self.pending_close_queue.clear();
+            self.save_session(cx);
+            if let Some(ws_path) = self.pending_workspace.take() {
+                self.do_load_workspace(ws_path, cx);
+            } else {
+                cx.quit();
+            }
+            return;
+        }
+        let ids = std::mem::take(&mut self.pending_close_queue);
+        self.pending_close = None;
+        for id in ids {
+            if let Some(i) = self.tabs.iter().position(|tab| tab.doc_id == id) {
+                self.close_tab(i, window, cx);
+            }
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Discard every pending dirty tab and finish the close/quit flow.
+    pub(super) fn discard_all_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_close = None;
+        if self.pending_quit {
+            self.pending_quit = false;
+            self.pending_close_queue.clear();
+            if let Some(ws_path) = self.pending_workspace.take() {
+                self.do_load_workspace(ws_path, cx);
+            } else {
+                cx.quit();
+            }
+            cx.notify();
+            return;
+        }
+        let ids = std::mem::take(&mut self.pending_close_queue);
+        for id in ids {
+            if let Some(i) = self.tabs.iter().position(|tab| tab.doc_id == id) {
+                self.close_tab(i, window, cx);
+            }
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
     /// Handler for the native window close button (WM_CLOSE on Windows,
     /// desktop close requests on Linux). Returns `true` when the window may
     /// close; returns `false` after opening the unsaved-changes prompt.

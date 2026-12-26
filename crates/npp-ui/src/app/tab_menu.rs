@@ -366,7 +366,7 @@ impl NotepadApp {
         cx.notify();
     }
 
-    fn tab_path(&self, index: usize, cx: &Context<Self>) -> Option<PathBuf> {
+    pub(super) fn tab_path(&self, index: usize, cx: &Context<Self>) -> Option<PathBuf> {
         self.tabs.get(index).and_then(|t| {
             t.view
                 .read(cx)

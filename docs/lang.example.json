@@ -169,6 +169,8 @@
     "button.reset": "既定に戻す",
     "button.save": "保存",
     "button.dont_save": "保存しない",
+    "button.save_all": "すべて保存",
+    "button.dont_save_all": "すべて保存しない",
     "button.go": "移動",
     "panel.function_list": "関数リスト",
     "status.no_macro": "マクロが記録されていません",

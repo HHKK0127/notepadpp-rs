@@ -280,6 +280,8 @@ impl Localization {
             ("button.reset", "Reset"),
             ("button.save", "Save"),
             ("button.dont_save", "Don't Save"),
+            ("button.save_all", "Save All"),
+            ("button.dont_save_all", "Don't Save All"),
             ("button.go", "Go"),
             ("find.title", "Find"),
             ("find.replace", "Replace"),

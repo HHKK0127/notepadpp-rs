@@ -132,6 +132,30 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let name = self.display_tab_name(index, cx);
+        let dirty_count = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.view.read(cx).state.is_dirty())
+            .count();
+        let multiple = dirty_count > 1 || self.pending_close_queue.len() > 1;
+        let mut buttons = div().flex().justify_end().gap(px(8.0));
+        if multiple {
+            buttons = buttons
+                .child(dialog_button(
+                    self.loc.get("button.save_all").to_string(),
+                    "dlg-save-all",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.save_all_pending(window, cx)
+                    }),
+                ))
+                .child(dialog_button(
+                    self.loc.get("button.dont_save_all").to_string(),
+                    "dlg-discard-all",
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.discard_all_pending(window, cx)
+                    }),
+                ));
+        }
         div()
             .absolute()
             .top_0()
@@ -144,7 +168,7 @@ impl NotepadApp {
             .occlude()
             .child(
                 div()
-                    .w(px(440.0))
+                    .w(px(520.0))
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
@@ -157,10 +181,7 @@ impl NotepadApp {
                     .text_color(rgb(theme::text()))
                     .child(format!("{} ({name})", self.loc.get("confirm.save_changes")))
                     .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(8.0))
+                        buttons
                             .child(dialog_button(
                                 self.loc.get("button.save").to_string(),
                                 "dlg-save",
