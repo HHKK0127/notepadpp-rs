@@ -19,6 +19,9 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<(bool, Vec<PathBuf>), Strin
                 force_new_instance = true;
                 continue;
             }
+            if arg == "--portable" {
+                continue;
+            }
             let text = arg.to_string_lossy();
             if text.starts_with('-') && text != "-" {
                 return Err(format!("unknown option: {text}"));
