@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use regex::{NoExpand, Regex, RegexBuilder};
+use regex::{Regex, RegexBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -78,16 +78,28 @@ fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> 
     } else {
         regex::escape(pattern)
     };
-    let body = if opts.whole_word {
-        format!(r"\b(?:{body})\b")
-    } else {
-        body
-    };
+    // Note: whole-word is NOT applied here via regex wrapping.  The `regex`
+    // crate does not support lookahead/lookbehind, and `\b` uses Unicode
+    // word boundaries that don't match between CJK characters (they are all
+    // word characters).  Instead, [`is_whole_word_match`] is applied after
+    // the regex match to do a character-class boundary check.
     RegexBuilder::new(&body)
         .case_insensitive(!opts.match_case)
         .multi_line(true)
         .build()
         .map_err(|e| FindError::InvalidRegex(e.to_string()))
+}
+
+/// Whether `(start, end)` is a whole-word match in `text`: the characters
+/// immediately before and after the match must not be word characters
+/// (alphanumeric or `_`).  This works for CJK text where CJK characters
+/// are word characters (`\w`), so boundaries appear at punctuation,
+/// whitespace and string edges — not between CJK characters.
+fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
+    let is_word_char = |c: char| c.is_alphanumeric() || c == '_';
+    let left_ok = start == 0 || !text[..start].chars().next_back().is_some_and(is_word_char);
+    let right_ok = end >= text.len() || !text[end..].chars().next().is_some_and(is_word_char);
+    left_ok && right_ok
 }
 
 /// Literal matches using kana/width/case folding (see [`crate::kana`]).
@@ -301,6 +313,7 @@ pub fn find_all(
     let slice = &haystack[lo..hi];
     Ok(re
         .find_iter(slice)
+        .filter(|m| !opts.whole_word || is_whole_word_match(slice, m.start(), m.end()))
         .map(|m| Match {
             start: m.start() + lo,
             end: m.end() + lo,
@@ -335,7 +348,9 @@ pub fn find_next(
             .collect()
     } else {
         let re = build_regex(pattern, opts)?;
-        re.find_iter(&haystack[lo..hi])
+        let slice = &haystack[lo..hi];
+        re.find_iter(slice)
+            .filter(|m| !opts.whole_word || is_whole_word_match(slice, m.start(), m.end()))
             .map(|m| Match {
                 start: m.start() + lo,
                 end: m.end() + lo,
@@ -412,12 +427,32 @@ pub fn replace_all(
     }
     let re = build_regex(pattern, opts)?;
     let slice = &haystack[lo..hi];
-    let count = re.find_iter(slice).count();
-    let replaced = if opts.regex {
-        re.replace_all(slice, replacement).into_owned()
+    let matches: Vec<regex::Match> = if opts.whole_word {
+        re.find_iter(slice)
+            .filter(|m| is_whole_word_match(slice, m.start(), m.end()))
+            .collect()
     } else {
-        re.replace_all(slice, NoExpand(replacement)).into_owned()
+        re.find_iter(slice).collect()
     };
+    let count = matches.len();
+    if count == 0 {
+        return Ok((haystack.to_string(), 0));
+    }
+    let mut replaced = String::with_capacity(slice.len());
+    let mut last = 0usize;
+    for m in &matches {
+        let start = last.max(m.start());
+        replaced.push_str(&slice[last..start]);
+        if opts.regex {
+            // Regex replacement (supports $0, $1, etc.).
+            let seg = re.replace(&slice[m.start()..m.end()], replacement);
+            replaced.push_str(&seg);
+        } else {
+            replaced.push_str(replacement);
+        }
+        last = m.end();
+    }
+    replaced.push_str(&slice[last..]);
     let mut out = String::with_capacity(haystack.len() - slice.len() + replaced.len());
     out.push_str(&haystack[..lo]);
     out.push_str(&replaced);
