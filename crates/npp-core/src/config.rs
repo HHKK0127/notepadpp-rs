@@ -1720,6 +1720,6 @@ mod tests {
         assert!(!p.toolbar_show_settings);
         assert!(!p.check_history_files);
         assert_eq!(p.print_settings, c.print_settings);
-        assert_eq!(Config::from_xml(&c.to_xml()).check_history_files, false);
+        assert!(!Config::from_xml(&c.to_xml()).check_history_files);
     }
 }
