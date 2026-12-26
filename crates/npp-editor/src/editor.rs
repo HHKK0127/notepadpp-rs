@@ -65,6 +65,10 @@ struct Edit {
     changed_lines: BTreeSet<usize>,
     /// Extra carets at the time of the edit.
     extra_carets: Vec<usize>,
+    /// Document EOL mode before/after the edit (differs only for
+    /// `set_eol`, which records a line-ending-only undo entry).
+    eol_before: Eol,
+    eol_after: Eol,
 }
 
 /// Editing state for one tab: text buffer + selection + undo history +
@@ -218,10 +222,26 @@ impl EditorState {
     }
 
     /// Change the document EOL mode: converts every line ending to `eol`.
+    /// The conversion is recorded on the undo stack (Ctrl+Z restores the
+    /// previous per-line endings and the EOL mode).
     pub fn set_eol(&mut self, eol: Eol) {
         if self.eol != eol || self.line_endings.iter().any(|&e| e != eol) {
+            let old_endings = self.line_endings.clone();
+            let new_endings = vec![eol; self.line_endings.len()];
+            self.undo_stack.push(Edit {
+                start: 0,
+                removed: String::new(),
+                inserted: String::new(),
+                removed_endings: old_endings,
+                inserted_endings: new_endings.clone(),
+                changed_lines: self.changed_lines.clone(),
+                extra_carets: self.extra_carets.clone(),
+                eol_before: self.eol,
+                eol_after: eol,
+            });
+            self.redo_stack.clear();
             self.eol = eol;
-            self.line_endings = vec![eol; self.line_endings.len()];
+            self.line_endings = new_endings;
             self.dirty = true;
         }
     }
@@ -657,6 +677,37 @@ impl EditorState {
         removed
     }
 
+    /// Shift bookmarked line numbers to follow their lines after a text
+    /// change that removed `removed_lines` and inserted `inserted_lines` line
+    /// breaks starting at `line`.
+    fn shift_bookmarks(&mut self, line: usize, removed_lines: usize, inserted_lines: usize) {
+        if self.bookmarks.is_empty() {
+            return;
+        }
+        let delta = inserted_lines as isize - removed_lines as isize;
+        let removed_end = line + removed_lines;
+        let last_line = self.rope.len_lines().saturating_sub(1);
+        let mut shifted = BTreeSet::new();
+        for &b in &self.bookmarks {
+            let nb = if b < line {
+                b
+            } else if b <= removed_end {
+                line
+            } else {
+                (b as isize + delta).max(0) as usize
+            };
+            shifted.insert(nb.min(last_line));
+        }
+        self.bookmarks = shifted;
+    }
+
+    /// Clamp secondary caret positions to the current document length.
+    fn clamp_extra_carets(&mut self) {
+        let len = self.char_len();
+        self.extra_carets.retain(|&c| c <= len);
+        self.extra_carets.dedup();
+    }
+
     fn replace_range_internal(&mut self, start: usize, end: usize, inserted: &str) -> usize {
         let len = self.char_len();
         let start = start.min(len);
@@ -673,6 +724,7 @@ impl EditorState {
         if !inserted.is_empty() {
             self.rope.insert(start, inserted);
         }
+        self.shift_bookmarks(line, removed_newlines, inserted_newlines);
         let inserted_chars = inserted.chars().count();
         self.undo_stack.push(Edit {
             start,
@@ -682,6 +734,8 @@ impl EditorState {
             inserted_endings,
             changed_lines: self.changed_lines.clone(),
             extra_carets: self.extra_carets.clone(),
+            eol_before: self.eol,
+            eol_after: self.eol,
         });
         self.redo_stack.clear();
         self.dirty = true;
@@ -1647,24 +1701,38 @@ impl EditorState {
         let Some(edit) = self.undo_stack.pop() else {
             return false;
         };
-        let line = self.rope.char_to_line(edit.start);
+        let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
+        let len = self.char_len();
+        let start = edit.start.min(len);
+        let line = self.rope.char_to_line(start);
         let inserted_chars = edit.inserted.chars().count();
-        if inserted_chars > 0 {
-            self.rope.remove(edit.start..edit.start + inserted_chars);
+        let remove_end = (start + inserted_chars).min(len);
+        if remove_end > start {
+            self.rope.remove(start..remove_end);
         }
         if !edit.removed.is_empty() {
-            self.rope.insert(edit.start, &edit.removed);
+            self.rope.insert(start, &edit.removed);
         }
         self.splice_endings(line, edit.inserted_endings.len(), &edit.removed_endings);
         let removed_chars = edit.removed.chars().count();
-        self.head = edit.start + removed_chars;
-        self.anchor = self.head;
-        self.preferred_col = None;
+        if !eol_only {
+            let new_len = self.rope.len_chars();
+            self.head = (start + removed_chars).min(new_len);
+            self.anchor = self.head;
+            self.preferred_col = None;
+            self.shift_bookmarks(
+                line,
+                edit.inserted_endings.len(),
+                edit.removed_endings.len(),
+            );
+        }
+        self.eol = edit.eol_before;
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
         self.changed_lines = edit.changed_lines.clone();
         self.extra_carets = edit.extra_carets.clone();
+        self.clamp_extra_carets();
         self.redo_stack.push(edit);
         true
     }
@@ -1673,30 +1741,44 @@ impl EditorState {
         let Some(edit) = self.redo_stack.pop() else {
             return false;
         };
-        let line = self.rope.char_to_line(edit.start);
+        let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
+        let len = self.char_len();
+        let start = edit.start.min(len);
+        let line = self.rope.char_to_line(start);
         let removed_chars = edit.removed.chars().count();
-        if removed_chars > 0 {
-            self.rope.remove(edit.start..edit.start + removed_chars);
+        let remove_end = (start + removed_chars).min(len);
+        if remove_end > start {
+            self.rope.remove(start..remove_end);
         }
         if !edit.inserted.is_empty() {
-            self.rope.insert(edit.start, &edit.inserted);
+            self.rope.insert(start, &edit.inserted);
         }
         self.splice_endings(line, edit.removed_endings.len(), &edit.inserted_endings);
-        self.head = edit.start + edit.inserted.chars().count();
-        self.anchor = self.head;
-        self.preferred_col = None;
+        if !eol_only {
+            let new_len = self.rope.len_chars();
+            self.head = (start + edit.inserted.chars().count()).min(new_len);
+            self.anchor = self.head;
+            self.preferred_col = None;
+            self.shift_bookmarks(
+                line,
+                edit.removed_endings.len(),
+                edit.inserted_endings.len(),
+            );
+        }
+        self.eol = edit.eol_after;
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
         // Mark the lines touched by the re-applied edit.
         let end_line = self
             .rope
-            .char_to_line((edit.start + edit.inserted.chars().count()).min(self.rope.len_chars()));
+            .char_to_line((start + edit.inserted.chars().count()).min(self.rope.len_chars()));
         let last = end_line.max(line);
         for l in line..=last {
             self.changed_lines.insert(l);
         }
-        self.extra_carets.clear();
+        self.extra_carets = edit.extra_carets.clone();
+        self.clamp_extra_carets();
         self.undo_stack.push(edit);
         true
     }
@@ -2321,6 +2403,69 @@ mod tests {
         assert!(!ed.toggle_bookmark(2));
         ed.clear_bookmarks();
         assert!(ed.bookmark_lines().is_empty());
+    }
+
+    #[test]
+    fn bookmarks_shift_with_inserted_and_deleted_lines() {
+        let mut ed = editor_with("a\nb\nc\nd");
+        ed.toggle_bookmark(3); // line "d"
+        ed.set_cursor(0, false);
+        ed.insert_str("\nnew\nline"); // insert 2 newlines at the top
+        assert_eq!(ed.bookmark_lines(), vec![5]);
+        assert!(ed.undo());
+        assert_eq!(ed.bookmark_lines(), vec![3]);
+        assert!(ed.redo());
+        assert_eq!(ed.bookmark_lines(), vec![5]);
+        // Deleting the two inserted lines above shifts the bookmark up.
+        ed.set_cursor(0, false);
+        ed.replace_chars(0, 5, "");
+        assert_eq!(ed.bookmark_lines(), vec![3]);
+        assert!(ed.undo());
+        assert_eq!(ed.bookmark_lines(), vec![5]);
+    }
+
+    #[test]
+    fn set_eol_is_undoable_and_restores_mixed_endings() {
+        let doc = Document::from_bytes(b"a\r\nb\nc\r\n");
+        let mut ed = EditorState::from_document(doc);
+        ed.set_cursor(2, false);
+        let before = ed.to_document().to_bytes();
+        let before_eol = ed.eol();
+        ed.set_eol(Eol::CrLf);
+        assert_eq!(ed.eol(), Eol::CrLf);
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\r\nc\r\n");
+        assert!(ed.undo());
+        assert_eq!(ed.eol(), before_eol);
+        assert_eq!(ed.to_document().to_bytes(), before);
+        // The cursor is not moved by an EOL-only undo/redo.
+        assert_eq!(ed.head(), 2);
+        assert!(ed.redo());
+        assert_eq!(ed.eol(), Eol::CrLf);
+        assert_eq!(ed.to_document().to_bytes(), b"a\r\nb\r\nc\r\n");
+        assert_eq!(ed.head(), 2);
+    }
+
+    #[test]
+    fn undo_and_redo_restore_clamped_extra_carets() {
+        let mut ed = editor_with("aa\nbb\ncc");
+        ed.set_cursor(2, false);
+        assert!(ed.add_caret_at(5));
+        ed.replace_chars(2, 2, "X");
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert!(ed.undo());
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert!(ed.redo());
+        assert_eq!(ed.extra_carets(), &[5]);
+
+        // A redo that deletes the text containing an extra caret drops it.
+        let mut ed = editor_with("abcdef");
+        ed.set_cursor(0, false);
+        assert!(ed.add_caret_at(5));
+        ed.replace_chars(0, 6, "");
+        assert!(ed.undo());
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert!(ed.redo());
+        assert!(ed.extra_carets().is_empty());
     }
 
     #[test]
