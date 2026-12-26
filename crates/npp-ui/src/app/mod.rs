@@ -453,7 +453,10 @@ impl NotepadApp {
                             app.secondary = app.secondary.saturating_sub(1);
                         }
                     }
-                    app.status_message = Some(format!("Recovered {recovered} unsaved file(s)"));
+                    app.status_message = Some(loc_format(
+                        app.loc.get("status.recovered"),
+                        &[&recovered.to_string()],
+                    ));
                     app.save_session(cx);
                 }
             }
@@ -579,6 +582,8 @@ impl NotepadApp {
     ) {
         let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
         self.subscriptions.push(subscription);
+        let loc = self.loc.clone();
+        view.update(cx, |v, cx| v.set_localization(loc, cx));
         let word_wrap = self.config.word_wrap;
         // Watch the file for external changes.
         if let Some(path) = view.read(cx).state.path() {
@@ -697,11 +702,17 @@ impl NotepadApp {
                 if let Some(wrap) = wrap {
                     view.update(cx, |v, cx| v.set_word_wrap(wrap, cx));
                 }
-                self.status_message = Some(format!("Opened {}", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.opened"),
+                    &[&path.display().to_string()],
+                ));
                 true
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to open {}: {err}", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.open_failed"),
+                    &[&path.display().to_string(), &err.to_string()],
+                ));
                 false
             }
         }
@@ -1158,6 +1169,15 @@ fn system_is_dark(cx: &App) -> bool {
         cx.window_appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     )
+}
+
+/// Replace each `{}` placeholder in `template` with the corresponding argument.
+pub(super) fn loc_format(template: &str, args: &[&str]) -> String {
+    let mut out = template.to_string();
+    for arg in args {
+        out = out.replacen("{}", arg, 1);
+    }
+    out
 }
 
 /// Load the UI localization from the config directory, or fall back to English.

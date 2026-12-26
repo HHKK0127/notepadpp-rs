@@ -257,12 +257,15 @@ impl NotepadApp {
             Ok(()) => {
                 let fell_back = view.read(cx).state.would_fallback_to_utf8();
                 if fell_back {
-                    self.status_message = Some(format!(
-                        "Saved {} as UTF-8 (selected code page cannot represent the text)",
-                        target.display()
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.saved_utf8_fallback"),
+                        &[&target.display().to_string()],
                     ));
                 } else {
-                    self.status_message = Some(format!("Saved {}", target.display()));
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.saved"),
+                        &[&target.display().to_string()],
+                    ));
                 }
                 if self.external_change.as_deref() == Some(target.as_path()) {
                     self.external_change = None;
@@ -279,7 +282,10 @@ impl NotepadApp {
                 true
             }
             Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.save_failed"),
+                    &[&err.to_string()],
+                ));
                 cx.notify();
                 false
             }
@@ -486,7 +492,7 @@ impl NotepadApp {
             return;
         };
         if tab.pinned {
-            self.status_message = Some("Tab is pinned (unpin to close)".to_string());
+            self.status_message = Some(self.loc.get("status.tab_pinned_close").to_string());
             cx.notify();
             return;
         }

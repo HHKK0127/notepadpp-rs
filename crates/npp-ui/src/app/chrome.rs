@@ -122,7 +122,7 @@ impl NotepadApp {
             .text_sm()
             .text_color(rgb(theme::text()))
             .child(toolbar_button(
-                "New",
+                self.loc.get("menu.new").to_string(),
                 "tb-new",
                 self.tooltip_for("new", "menu.new", "ctrl-n"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -130,7 +130,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toolbar_button(
-                "Open",
+                self.loc.get("menu.open").to_string(),
                 "tb-open",
                 self.tooltip_for("open", "menu.open", "ctrl-o"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -138,7 +138,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toolbar_button(
-                "Save",
+                self.loc.get("menu.save").to_string(),
                 "tb-save",
                 self.tooltip_for("save", "menu.save", "ctrl-s"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -146,7 +146,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toolbar_button(
-                "Save As",
+                self.loc.get("menu.save_as").to_string(),
                 "tb-save-as",
                 self.tooltip_for("save_as", "menu.save_as", "ctrl-shift-s"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -154,7 +154,7 @@ impl NotepadApp {
                 }),
             ))
             .child(toolbar_button(
-                "Settings",
+                self.loc.get("menu.settings_item").to_string(),
                 "tb-settings",
                 self.tooltip_for("settings", "menu.settings_item", "ctrl-,"),
                 cx.listener(|this, _: &ClickEvent, window, cx| {
@@ -199,7 +199,7 @@ impl NotepadApp {
                 .enumerate()
                 .map(|(i, p)| match p {
                     Some(_) => disambiguated.next().unwrap_or_default(),
-                    None => format!("new {}", self.tabs[i].untitled_id),
+                    None => format!("{} {}", self.loc.get("tab.new"), self.tabs[i].untitled_id),
                 })
                 .collect()
         };
@@ -291,7 +291,7 @@ impl NotepadApp {
                     crate::components::IconButton::new(("tab-close", i), "×")
                         .style(crate::components::ButtonStyle::Transparent)
                         .size(crate::components::ButtonSize::Compact)
-                        .tooltip(crate::components::Tooltip::text("Close tab"))
+                        .tooltip(crate::components::Tooltip::text(self.loc.get("tab.close")))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.request_close_tab(i, window, cx)
                         })),

@@ -158,7 +158,12 @@ impl NotepadApp {
                 view.state.set_eol(eol);
                 view.reveal_cursor(cx);
             });
-            self.status_message = Some(format!("EOL set to {}", eol.label()));
+            let label = match eol {
+                Eol::Lf => self.loc.get("menu.eol_lf"),
+                Eol::CrLf => self.loc.get("menu.eol_crlf"),
+                Eol::Cr => self.loc.get("menu.eol_cr"),
+            };
+            self.status_message = Some(loc_format(self.loc.get("status.eol_set"), &[label]));
         }
         self.status_menu = None;
         cx.notify();
@@ -174,7 +179,10 @@ impl NotepadApp {
                 view.state.set_encoding(encoding);
                 cx.notify();
             });
-            self.status_message = Some(format!("Encoding set to {}", encoding.label()));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.encoding_set"),
+                &[encoding.label()],
+            ));
         }
         self.status_menu = None;
         cx.notify();
@@ -190,7 +198,12 @@ impl NotepadApp {
                 view.state.set_language(language);
                 cx.notify();
             });
-            self.status_message = Some(format!("Language set to {}", language.short_name()));
+            let label = if language == Language::plain() {
+                self.loc.get("lang.normal")
+            } else {
+                language.short_name()
+            };
+            self.status_message = Some(loc_format(self.loc.get("status.language_set"), &[label]));
         }
         self.status_menu = None;
         cx.notify();

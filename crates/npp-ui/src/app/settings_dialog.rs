@@ -36,7 +36,11 @@ impl NotepadApp {
             .enumerate()
             .map(|(i, &eol)| {
                 toggle_chip(
-                    eol.label(),
+                    self.loc.get(match eol {
+                        Eol::Lf => "menu.eol_lf",
+                        Eol::CrLf => "menu.eol_crlf",
+                        Eol::Cr => "menu.eol_cr",
+                    }),
                     ("set-eol", i),
                     eol == default_eol,
                     cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -47,9 +51,14 @@ impl NotepadApp {
                 .into_any_element()
             })
             .collect();
-        let language_label = Language::from_name(&default_language_name)
-            .short_name()
-            .to_string();
+        let language_label = {
+            let language = Language::from_name(&default_language_name);
+            if language == Language::plain() {
+                self.loc.get("lang.normal").to_string()
+            } else {
+                language.short_name().to_string()
+            }
+        };
 
         div()
             .id("settings-backdrop")

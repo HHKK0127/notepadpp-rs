@@ -190,6 +190,8 @@ pub struct EditorView {
     edge_column: usize,
     /// Whether long lines wrap to the viewport width.
     word_wrap: bool,
+    /// UI localization shared from the application.
+    loc: npp_core::Localization,
     /// Whether the Markdown split-pane preview is shown.
     show_markdown_preview: bool,
     /// Clipboard storage for macro Cut/Copy/Paste playback.
@@ -367,6 +369,7 @@ impl EditorView {
             highlight_active_line: true,
             auto_completion: true,
             word_wrap: false,
+            loc: npp_core::Localization::english(),
             show_markdown_preview: false,
             clipboard: None,
             wrap_cache: None,
@@ -842,6 +845,14 @@ impl EditorView {
     }
 
     /// Set (or clear) the active User Defined Language.
+    /// Update the UI localization used by the editor's context menu.
+    pub fn set_localization(&mut self, loc: npp_core::Localization, cx: &mut Context<Self>) {
+        if self.loc != loc {
+            self.loc = loc;
+            cx.notify();
+        }
+    }
+
     pub fn set_udl(&mut self, udl: Option<npp_core::udl::UdlDef>, cx: &mut Context<Self>) {
         self.udl = udl;
         self.udl_rev = self.udl_rev.wrapping_add(1);
@@ -1535,7 +1546,7 @@ impl EditorView {
 
     fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let (pos, items) = self.context_menu.clone()?;
-        let loc = npp_core::Localization::english();
+        let loc = self.loc.clone();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
         if !self.context_suggestions.is_empty() {
             for (i, suggestion) in self.context_suggestions.iter().enumerate() {

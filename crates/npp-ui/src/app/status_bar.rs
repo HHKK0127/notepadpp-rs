@@ -11,7 +11,7 @@ impl NotepadApp {
                 let (line, col) = state.line_col();
                 let (sel_start, sel_end) = state.selection();
                 let mixed = if state.has_mixed_eol() {
-                    " (Mixed)"
+                    self.loc.get("status.mixed")
                 } else {
                     ""
                 };
@@ -30,9 +30,13 @@ impl NotepadApp {
                 );
                 (
                     text,
-                    format!("{}{}", state.eol().label(), mixed),
+                    format!("{}{}", eol_label(&self.loc, state.eol()), mixed),
                     state.encoding().label().to_string(),
-                    state.language().short_name().to_string(),
+                    if state.language() == Language::plain() {
+                        self.loc.get("lang.normal").to_string()
+                    } else {
+                        state.language().short_name().to_string()
+                    },
                 )
             } else {
                 (String::new(), String::new(), String::new(), String::new())
@@ -85,7 +89,7 @@ impl NotepadApp {
                         eol_label,
                         "status-eol",
                         self.status_menu == Some(StatusMenu::Eol),
-                        "Line ending",
+                        self.loc.get("status.eol_tooltip").to_string(),
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.toggle_status_menu(StatusMenu::Eol, cx)
                         }),
@@ -138,7 +142,7 @@ impl NotepadApp {
             })
             .unwrap_or((Eol::Lf, Encoding::Utf8, Language::plain()));
 
-        let (title, body): (&str, gpui::AnyElement) = match menu {
+        let (title, body): (String, gpui::AnyElement) = match menu {
             StatusMenu::Eol => {
                 let options = [Eol::Lf, Eol::CrLf, Eol::Cr];
                 let items: Vec<gpui::AnyElement> = options
@@ -146,7 +150,7 @@ impl NotepadApp {
                     .enumerate()
                     .map(|(i, &eol)| {
                         menu_item(
-                            eol.label().to_string(),
+                            eol_label(&self.loc, eol).to_string(),
                             eol == cur_eol,
                             ("eol-item", i),
                             cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -157,7 +161,7 @@ impl NotepadApp {
                     })
                     .collect();
                 (
-                    "Line ending (EOL)",
+                    self.loc.get("status.eol_title").to_string(),
                     div()
                         .flex()
                         .flex_col()
@@ -200,7 +204,7 @@ impl NotepadApp {
                     })
                     .collect();
                 (
-                    "Encoding",
+                    self.loc.get("menu.encoding").to_string(),
                     div()
                         .flex()
                         .flex_col()
@@ -217,8 +221,13 @@ impl NotepadApp {
                     .enumerate()
                     .map(|(i, def)| {
                         let language = Language::from_name(&def.name);
+                        let label = if language == Language::plain() {
+                            self.loc.get("lang.normal").to_string()
+                        } else {
+                            def.short_name.clone()
+                        };
                         menu_item(
-                            def.short_name.clone(),
+                            label,
                             language == cur_lang,
                             ("lang-item", i),
                             cx.listener(move |this, _: &ClickEvent, _w, cx| {
@@ -230,7 +239,7 @@ impl NotepadApp {
                     })
                     .collect();
                 (
-                    "Language",
+                    self.loc.get("menu.language").to_string(),
                     div()
                         .flex()
                         .flex_wrap()
@@ -261,4 +270,13 @@ impl NotepadApp {
             .child(div().text_color(rgb(theme::text_muted())).child(title))
             .child(body)
     }
+}
+
+/// Localized label for an EOL mode.
+fn eol_label(loc: &npp_core::Localization, eol: Eol) -> &str {
+    loc.get(match eol {
+        Eol::Lf => "menu.eol_lf",
+        Eol::CrLf => "menu.eol_crlf",
+        Eol::Cr => "menu.eol_cr",
+    })
 }

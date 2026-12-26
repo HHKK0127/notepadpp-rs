@@ -255,15 +255,18 @@ impl NotepadApp {
             }
             TabMenuAction::TogglePin(index) => {
                 self.set_active_for_action(index);
-                if let Some(tab) = self.tabs.get_mut(index) {
+                let message = if let Some(tab) = self.tabs.get_mut(index) {
                     tab.pinned = !tab.pinned;
-                    let pinned = tab.pinned;
-                    self.status_message = Some(if pinned {
-                        "Tab pinned".to_string()
+                    let key = if tab.pinned {
+                        "status.tab_pinned"
                     } else {
-                        "Tab unpinned".to_string()
-                    });
-                }
+                        "status.tab_unpinned"
+                    };
+                    Some(self.loc.get(key).to_string())
+                } else {
+                    None
+                };
+                self.status_message = message;
                 cx.notify();
             }
             TabMenuAction::Save(index) => {
@@ -361,7 +364,7 @@ impl NotepadApp {
 
     fn copy_tab_text(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-        self.status_message = Some(format!("Copied: {text}"));
+        self.status_message = Some(loc_format(self.loc.get("status.copied"), &[&text]));
         cx.notify();
     }
 
@@ -382,7 +385,7 @@ impl NotepadApp {
                 let v = tab.view.read(cx);
                 v.state
                     .file_name()
-                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
+                    .unwrap_or_else(|| format!("{} {}", self.loc.get("tab.new"), tab.untitled_id))
             })
             .unwrap_or_default()
     }
@@ -392,7 +395,7 @@ impl NotepadApp {
             .tab_path(index, cx)
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         else {
-            self.status_message = Some("No folder for this tab".to_string());
+            self.status_message = Some(self.loc.get("status.no_folder").to_string());
             cx.notify();
             return;
         };
@@ -402,10 +405,16 @@ impl NotepadApp {
         let command = std::process::Command::new("xdg-open").arg(&parent).spawn();
         match command {
             Ok(_) => {
-                self.status_message = Some(format!("Opened {}", parent.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.opened"),
+                    &[&parent.display().to_string()],
+                ));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to open folder: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.open_folder_failed"),
+                    &[&e.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -421,7 +430,7 @@ impl NotepadApp {
             .tab_path(index, cx)
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         else {
-            self.status_message = Some("No folder for this tab".to_string());
+            self.status_message = Some(self.loc.get("status.no_folder").to_string());
             cx.notify();
             return;
         };
@@ -439,22 +448,26 @@ impl NotepadApp {
             };
             match command {
                 Ok(_) => {
-                    self.status_message = Some(format!(
-                        "Opened {} in {}",
-                        parent.display(),
-                        if power_shell { "PowerShell" } else { "cmd" }
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.opened_in"),
+                        &[
+                            &parent.display().to_string(),
+                            if power_shell { "PowerShell" } else { "cmd" },
+                        ],
                     ));
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Failed to open shell: {e}"));
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.open_shell_failed"),
+                        &[&e.to_string()],
+                    ));
                 }
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (parent, power_shell);
-            self.status_message =
-                Some("cmd / PowerShell are only available on Windows".to_string());
+            self.status_message = Some(self.loc.get("status.cmd_windows_only").to_string());
         }
         cx.notify();
     }
@@ -464,20 +477,23 @@ impl NotepadApp {
             .tab_path(index, cx)
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
         else {
-            self.status_message = Some("No folder for this tab".to_string());
+            self.status_message = Some(self.loc.get("status.no_folder").to_string());
             cx.notify();
             return;
         };
         self.folder_root = Some(parent.clone());
         self.folder_open = true;
         self.folder_expanded.insert(parent.clone());
-        self.status_message = Some(format!("Folder as workspace: {}", parent.display()));
+        self.status_message = Some(loc_format(
+            self.loc.get("status.folder_as_workspace"),
+            &[&parent.display().to_string()],
+        ));
         cx.notify();
     }
 
     fn open_in_default_viewer(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(path) = self.tab_path(index, cx) else {
-            self.status_message = Some("No file on disk for this tab".to_string());
+            self.status_message = Some(self.loc.get("status.no_file_on_disk").to_string());
             cx.notify();
             return;
         };
@@ -490,10 +506,16 @@ impl NotepadApp {
         let command = std::process::Command::new("xdg-open").arg(&path).spawn();
         match command {
             Ok(_) => {
-                self.status_message = Some(format!("Opened {}", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.opened"),
+                    &[&path.display().to_string()],
+                ));
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to open file: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.open_file_failed"),
+                    &[&e.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -508,11 +530,12 @@ impl NotepadApp {
             now_read_only = !v.state.is_read_only();
             v.state.set_read_only(now_read_only);
         });
-        self.status_message = Some(if now_read_only {
-            "Read-Only in Notepad++: on".to_string()
+        let key = if now_read_only {
+            "status.readonly_on"
         } else {
-            "Read-Only in Notepad++: off".to_string()
-        });
+            "status.readonly_off"
+        };
+        self.status_message = Some(self.loc.get(key).to_string());
         self.save_session(cx);
         cx.notify();
     }
@@ -528,19 +551,29 @@ impl NotepadApp {
                 permissions.set_readonly(!current);
                 match std::fs::set_permissions(&path, permissions) {
                     Ok(()) => {
-                        self.status_message = Some(if current {
-                            format!("File read-only attribute: off ({})", path.display())
+                        let key = if current {
+                            "status.file_readonly_off"
                         } else {
-                            format!("File read-only attribute: on ({})", path.display())
-                        });
+                            "status.file_readonly_on"
+                        };
+                        self.status_message = Some(loc_format(
+                            self.loc.get(key),
+                            &[&path.display().to_string()],
+                        ));
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("Failed to change file attribute: {e}"));
+                        self.status_message = Some(loc_format(
+                            self.loc.get("status.file_attr_change_failed"),
+                            &[&e.to_string()],
+                        ));
                     }
                 }
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to read file attribute: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.file_attr_read_failed"),
+                    &[&e.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -551,7 +584,7 @@ impl NotepadApp {
             return;
         };
         let Some(name) = view.read(cx).state.file_name() else {
-            self.status_message = Some("Rename is only available for files on disk".to_string());
+            self.status_message = Some(self.loc.get("status.rename_needs_disk").to_string());
             cx.notify();
             return;
         };
@@ -572,12 +605,12 @@ impl NotepadApp {
         };
         let new_name = self.rename_input.read(cx).value().trim().to_string();
         if new_name.is_empty() {
-            self.status_message = Some("Rename: enter a file name".to_string());
+            self.status_message = Some(self.loc.get("status.rename_enter_name").to_string());
             cx.notify();
             return;
         }
         if new_name.contains('/') || new_name.contains('\\') {
-            self.status_message = Some("Rename: name cannot contain a path separator".to_string());
+            self.status_message = Some(self.loc.get("status.rename_no_separator").to_string());
             cx.notify();
             return;
         }
@@ -588,7 +621,7 @@ impl NotepadApp {
             return;
         };
         let Some(parent) = old_path.parent().map(std::path::Path::to_path_buf) else {
-            self.status_message = Some("Rename: cannot determine parent directory".to_string());
+            self.status_message = Some(self.loc.get("status.rename_no_parent").to_string());
             cx.notify();
             return;
         };
@@ -601,9 +634,9 @@ impl NotepadApp {
             return;
         }
         if new_path.exists() {
-            self.status_message = Some(format!(
-                "Rename failed: {} already exists",
-                new_path.display()
+            self.status_message = Some(loc_format(
+                self.loc.get("status.rename_exists"),
+                &[&new_path.display().to_string()],
             ));
             cx.notify();
             return;
@@ -633,11 +666,17 @@ impl NotepadApp {
                 self.refresh_udl(index, cx);
                 self.rename_open = false;
                 self.rename_index = None;
-                self.status_message = Some(format!("Renamed to {}", new_path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.renamed_to"),
+                    &[&new_path.display().to_string()],
+                ));
                 self.focus_active(window, cx);
             }
             Err(e) => {
-                self.status_message = Some(format!("Rename failed: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.rename_failed"),
+                    &[&e.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -687,11 +726,17 @@ impl NotepadApp {
                 self.file_watcher.unwatch(&path);
                 self.config.recent_files.retain(|p| p != &path);
                 let _ = self.config.save();
-                self.status_message = Some(format!("Moved to Recycle Bin: {}", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.moved_to_trash"),
+                    &[&path.display().to_string()],
+                ));
                 self.close_tab(index, window, cx);
             }
             Err(e) => {
-                self.status_message = Some(format!("Move to Recycle Bin failed: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.trash_failed"),
+                    &[&e.to_string()],
+                ));
                 cx.notify();
             }
         }
@@ -719,7 +764,7 @@ impl NotepadApp {
                 self.secondary = (index + 1) % self.tabs.len();
             }
         }
-        self.status_message = Some("Moved to other view".to_string());
+        self.status_message = Some(self.loc.get("status.moved_other_view").to_string());
         self.save_session(cx);
         cx.notify();
     }
@@ -735,7 +780,7 @@ impl NotepadApp {
         } else {
             self.secondary = index;
         }
-        self.status_message = Some("Cloned to other view".to_string());
+        self.status_message = Some(self.loc.get("status.cloned_other_view").to_string());
         self.save_session(cx);
         cx.notify();
     }
@@ -756,13 +801,16 @@ impl NotepadApp {
             .map(|t| t.view.read(cx).state.is_dirty())
             .unwrap_or(true);
         if dirty {
-            self.status_message = Some("Save changes before opening in a new instance".to_string());
+            self.status_message = Some(self.loc.get("status.save_before_new_instance").to_string());
             cx.notify();
             return;
         }
         match spawn_new_instance(Some(&path)) {
             Ok(()) => {
-                self.status_message = Some(format!("Opened {} in a new instance", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.opened_new_instance"),
+                    &[&path.display().to_string()],
+                ));
                 if close_here {
                     self.close_tab(index, window, cx);
                 } else {
@@ -770,7 +818,10 @@ impl NotepadApp {
                 }
             }
             Err(e) => {
-                self.status_message = Some(format!("Failed to start new instance: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.new_instance_failed"),
+                    &[&e.to_string()],
+                ));
                 cx.notify();
             }
         }
@@ -782,7 +833,7 @@ impl NotepadApp {
             return;
         };
         if tab.view.read(cx).state.path().is_none() {
-            self.status_message = Some("No file on disk to reload".to_string());
+            self.status_message = Some(self.loc.get("status.no_file_to_reload").to_string());
             cx.notify();
             return;
         }
@@ -820,10 +871,16 @@ impl NotepadApp {
                 if self.external_change.as_deref() == Some(path.as_path()) {
                     self.external_change = None;
                 }
-                self.status_message = Some(format!("Reloaded {}", path.display()));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.reloaded"),
+                    &[&path.display().to_string()],
+                ));
             }
             Err(err) => {
-                self.status_message = Some(format!("Reload failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.reload_failed"),
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -850,60 +907,92 @@ impl NotepadApp {
             .map(|m| m.permissions().readonly())
             .unwrap_or(false);
         vec![
-            MenuRow::item("Close", !pinned, TabMenuAction::Close(index)),
+            MenuRow::item(
+                self.loc.get("tabmenu.close"),
+                !pinned,
+                TabMenuAction::Close(index),
+            ),
             MenuRow::submenu(
-                "Close Multiple Tabs",
+                self.loc.get("tabmenu.close_multiple"),
                 self.tab_menu_submenu_rows(SubmenuKind::CloseMultipleTabs, index, cx),
             ),
             MenuRow::item(
-                if pinned { "Unpin Tab" } else { "Pin Tab" },
+                if pinned {
+                    self.loc.get("tabmenu.unpin")
+                } else {
+                    self.loc.get("tabmenu.pin")
+                },
                 true,
                 TabMenuAction::TogglePin(index),
             ),
             MenuRow::separator(),
-            MenuRow::item("Save", dirty || !has_path, TabMenuAction::Save(index)),
-            MenuRow::item("Save As...", true, TabMenuAction::SaveAs(index)),
+            MenuRow::item(
+                self.loc.get("tabmenu.save"),
+                dirty || !has_path,
+                TabMenuAction::Save(index),
+            ),
+            MenuRow::item(
+                self.loc.get("tabmenu.save_as"),
+                true,
+                TabMenuAction::SaveAs(index),
+            ),
             MenuRow::submenu(
-                "Open into",
+                self.loc.get("tabmenu.open_into"),
                 self.tab_menu_submenu_rows(SubmenuKind::OpenInto, index, cx),
             ),
-            MenuRow::item("Rename", path_exists, TabMenuAction::Rename(index)),
             MenuRow::item(
-                "Move to Recycle Bin",
+                self.loc.get("tabmenu.rename"),
+                path_exists,
+                TabMenuAction::Rename(index),
+            ),
+            MenuRow::item(
+                self.loc.get("tabmenu.move_to_trash"),
                 path_exists,
                 TabMenuAction::MoveToRecycleBin(index),
             ),
-            MenuRow::item("Reload", path_exists, TabMenuAction::Reload(index)),
-            MenuRow::item("Print", true, TabMenuAction::Print(index)),
+            MenuRow::item(
+                self.loc.get("tabmenu.reload"),
+                path_exists,
+                TabMenuAction::Reload(index),
+            ),
+            MenuRow::item(
+                self.loc.get("tabmenu.print"),
+                true,
+                TabMenuAction::Print(index),
+            ),
             MenuRow::separator(),
             MenuRow::checked_item(
-                "Read-Only in Notepad++",
+                self.loc.get("tabmenu.readonly_npp"),
                 true,
                 TabMenuAction::ToggleReadOnly(index),
                 read_only,
             ),
             MenuRow::checked_item(
-                "Read-Only Attribute in Windows",
+                self.loc.get("tabmenu.readonly_file"),
                 path_exists,
                 TabMenuAction::ToggleFileReadOnly(index),
                 file_read_only,
             ),
             MenuRow::separator(),
             MenuRow::submenu(
-                "Copy to Clipboard",
+                self.loc.get("tabmenu.copy_to_clipboard"),
                 self.tab_menu_submenu_rows(SubmenuKind::CopyToClipboard, index, cx),
             ),
             MenuRow::submenu(
-                "Move Document",
+                self.loc.get("tabmenu.move_document"),
                 self.tab_menu_submenu_rows(SubmenuKind::MoveDocument, index, cx),
             ),
             MenuRow::submenu(
-                "Apply Color to Tab",
+                self.loc.get("tabmenu.apply_color"),
                 self.tab_menu_submenu_rows(SubmenuKind::ApplyColor, index, cx),
             ),
             MenuRow::separator(),
             MenuRow::info(format!("ID: {}", tab.doc_id)),
-            MenuRow::item("Copy Document ID", true, TabMenuAction::CopyDocId(index)),
+            MenuRow::item(
+                self.loc.get("tabmenu.copy_doc_id"),
+                true,
+                TabMenuAction::CopyDocId(index),
+            ),
         ]
     }
 
@@ -936,36 +1025,36 @@ impl NotepadApp {
         match kind {
             SubmenuKind::CloseMultipleTabs => vec![
                 MenuRow::item(
-                    "Close All BUT This",
+                    self.loc.get("tabmenu.close_all_but_this"),
                     count > 1,
                     TabMenuAction::CloseAllButThis(index),
                 ),
                 MenuRow::item(
-                    "Close All BUT Pinned",
+                    self.loc.get("tabmenu.close_all_but_pinned"),
                     any_unpinned,
                     TabMenuAction::CloseAllButPinned,
                 ),
                 MenuRow::item(
-                    "Close All to the Left",
+                    self.loc.get("tabmenu.close_left"),
                     index > 0,
                     TabMenuAction::CloseAllToLeft(index),
                 ),
                 MenuRow::item(
-                    "Close All to the Right",
+                    self.loc.get("tabmenu.close_right"),
                     index + 1 < count,
                     TabMenuAction::CloseAllToRight(index),
                 ),
                 MenuRow::item(
-                    "Close All Unchanged",
+                    self.loc.get("tabmenu.close_unchanged"),
                     any_clean_to_close,
                     TabMenuAction::CloseAllUnchanged,
                 ),
             ],
             SubmenuKind::OpenInto => {
                 let explorer_label = if cfg!(target_os = "windows") {
-                    "Open Containing Folder in Explorer"
+                    self.loc.get("tabmenu.open_folder_explorer")
                 } else {
-                    "Open Containing Folder"
+                    self.loc.get("tabmenu.open_folder")
                 };
                 vec![
                     MenuRow::item(
@@ -974,23 +1063,23 @@ impl NotepadApp {
                         TabMenuAction::OpenContainingFolder(index),
                     ),
                     MenuRow::item(
-                        "Open Containing Folder in cmd",
+                        self.loc.get("tabmenu.open_cmd"),
                         path_exists && cfg!(target_os = "windows"),
                         TabMenuAction::OpenContainingFolderCmd(index),
                     ),
                     MenuRow::item(
-                        "Open Containing Folder in PowerShell",
+                        self.loc.get("tabmenu.open_powershell"),
                         path_exists && cfg!(target_os = "windows"),
                         TabMenuAction::OpenContainingFolderPowerShell(index),
                     ),
                     MenuRow::item(
-                        "Open Containing Folder as Workspace",
+                        self.loc.get("tabmenu.open_workspace"),
                         path_exists,
                         TabMenuAction::OpenContainingFolderAsWorkspace(index),
                     ),
                     MenuRow::separator(),
                     MenuRow::item(
-                        "Open in Default Viewer",
+                        self.loc.get("tabmenu.open_default_viewer"),
                         path_exists,
                         TabMenuAction::OpenInDefaultViewer(index),
                     ),
@@ -998,61 +1087,66 @@ impl NotepadApp {
             }
             SubmenuKind::CopyToClipboard => vec![
                 MenuRow::item(
-                    "Copy Full File Path",
+                    self.loc.get("tabmenu.copy_full_path"),
                     has_path,
                     TabMenuAction::CopyFullPath(index),
                 ),
                 MenuRow::item(
-                    "Copy Filename",
+                    self.loc.get("tabmenu.copy_filename"),
                     has_path,
                     TabMenuAction::CopyFilename(index),
                 ),
                 MenuRow::item(
-                    "Copy Current Dir. Path",
+                    self.loc.get("tabmenu.copy_dir_path"),
                     has_path,
                     TabMenuAction::CopyDirPath(index),
                 ),
-                MenuRow::item("Copy Document ID", true, TabMenuAction::CopyDocId(index)),
+                MenuRow::item(
+                    self.loc.get("tabmenu.copy_doc_id"),
+                    true,
+                    TabMenuAction::CopyDocId(index),
+                ),
             ],
             SubmenuKind::MoveDocument => vec![
                 MenuRow::item(
-                    "Move to Start",
+                    self.loc.get("tabmenu.move_start"),
                     index > 0,
                     TabMenuAction::MoveToStart(index),
                 ),
                 MenuRow::item(
-                    "Move to End",
+                    self.loc.get("tabmenu.move_end"),
                     index + 1 < count,
                     TabMenuAction::MoveToEnd(index),
                 ),
                 MenuRow::separator(),
                 MenuRow::item(
-                    "Move to Other View",
+                    self.loc.get("tabmenu.move_other_view"),
                     true,
                     TabMenuAction::MoveToOtherView(index),
                 ),
                 MenuRow::item(
-                    "Clone to Other View",
+                    self.loc.get("tabmenu.clone_other_view"),
                     true,
                     TabMenuAction::CloneToOtherView(index),
                 ),
                 MenuRow::item(
-                    "Move to New Instance",
+                    self.loc.get("tabmenu.move_new_instance"),
                     path_exists && !dirty,
                     TabMenuAction::MoveToNewInstance(index),
                 ),
                 MenuRow::item(
-                    "Open in New Instance",
+                    self.loc.get("tabmenu.open_new_instance"),
                     path_exists && !dirty,
                     TabMenuAction::OpenInNewInstance(index),
                 ),
             ],
             SubmenuKind::ApplyColor => {
+                let template = self.loc.get("tabmenu.apply_color_n");
                 let mut rows: Vec<MenuRow> = (0..5usize)
                     .map(|i| {
                         let palette_index = i as u8;
                         MenuRow::checked_item(
-                            format!("Apply Color {}", i + 1),
+                            loc_format(template, &[&(i + 1).to_string()]),
                             true,
                             TabMenuAction::SetColor(index, Some(palette_index)),
                             color == Some(palette_index),
@@ -1060,7 +1154,7 @@ impl NotepadApp {
                     })
                     .collect();
                 rows.push(MenuRow::item(
-                    "Remove Color",
+                    self.loc.get("tabmenu.remove_color"),
                     color.is_some(),
                     TabMenuAction::SetColor(index, None),
                 ));
@@ -1078,6 +1172,20 @@ impl NotepadApp {
         }
     }
 
+    /// Map a Notepad++ folder name from `tabContextMenu.xml` to the
+    /// localized default submenu label.
+    fn localized_tab_folder(&self, folder: &str) -> String {
+        let key = match folder {
+            "Close Multiple Tabs" => "tabmenu.close_multiple",
+            "Open into" => "tabmenu.open_into",
+            "Copy to Clipboard" => "tabmenu.copy_to_clipboard",
+            "Move Document" => "tabmenu.move_document",
+            "Apply Color to Tab" => "tabmenu.apply_color",
+            _ => return folder.to_string(),
+        };
+        self.loc.get(key).to_string()
+    }
+
     fn custom_tab_menu_rows(
         &self,
         items: &[npp_core::TabContextMenuItem],
@@ -1089,8 +1197,9 @@ impl NotepadApp {
         for item in items {
             if item.is_separator() {
                 if let Some(folder) = item.folder.as_deref() {
+                    let folder = self.localized_tab_folder(folder);
                     let found = top.iter_mut().find_map(|row| match row {
-                        MenuRow::Submenu { label, rows } if label == folder => Some(rows),
+                        MenuRow::Submenu { label, rows } if label == &folder => Some(rows),
                         _ => None,
                     });
                     if let Some(rows) = found
@@ -1116,14 +1225,15 @@ impl NotepadApp {
                 *label = alias.clone();
             }
             if let Some(folder) = item.folder.as_deref() {
+                let folder = self.localized_tab_folder(folder);
                 if let Some(MenuRow::Submenu { rows, .. }) = top
                     .iter_mut()
-                    .find(|row| matches!(row, MenuRow::Submenu { label, .. } if label == folder))
+                    .find(|row| matches!(row, MenuRow::Submenu { label, .. } if label == &folder))
                 {
                     rows.push(row);
                 } else {
                     top.push(MenuRow::Submenu {
-                        label: folder.to_string(),
+                        label: folder,
                         rows: vec![row],
                     });
                 }

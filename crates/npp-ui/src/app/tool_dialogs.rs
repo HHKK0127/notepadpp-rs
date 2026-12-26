@@ -443,9 +443,15 @@ impl NotepadApp {
         self.config.lang = name.to_string();
         let _ = self.config.save();
         self.loc = npp_core::Localization::load_named(name);
+        let loc = self.loc.clone();
+        for tab in &self.tabs {
+            let view = tab.view.clone();
+            let loc = loc.clone();
+            view.update(cx, |v, cx| v.set_localization(loc, cx));
+        }
         self.ui_lang_open = false;
         let label = if name.is_empty() { "English" } else { name };
-        self.status_message = Some(format!("UI language: {label}"));
+        self.status_message = Some(loc_format(self.loc.get("status.ui_language"), &[label]));
         self.focus_active(window, cx);
         cx.notify();
     }
