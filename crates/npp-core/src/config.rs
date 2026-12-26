@@ -918,4 +918,57 @@ mod tests {
         .migrate();
         assert_eq!(custom.edge_column, 120);
     }
+
+    #[test]
+    fn upstream_xml_shape_and_tabbar_roundtrip() {
+        let c = Config {
+            edge_column: 100,
+            show_whitespace: true,
+            scroll_beyond_last_line: true,
+            tab_double_click2_close: true,
+            tab_close_button: false,
+            use_first_line_as_tab_name: true,
+            remember_last_session: false,
+            theme: ThemeMode::System,
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("<GUIConfigs>"));
+        assert!(xml.contains("name=\"RememberLastSession\""));
+        assert!(!xml.contains("name=\"MRU\""));
+        assert!(xml.contains("edgeMultiColumnPos=\"100 \""));
+        assert!(xml.contains("name=\"TabBar\""));
+        assert!(xml.contains("doubleClick2Close=\"yes\""));
+        assert!(xml.contains("enableWindowsMode=\"yes\""));
+        assert!(xml.contains("useContentAsTabName=\"yes\""));
+        let p = Config::from_xml(&xml);
+        assert_eq!(p.edge_column, 100);
+        assert!(p.show_whitespace);
+        assert!(p.scroll_beyond_last_line);
+        assert!(p.tab_double_click2_close);
+        assert!(!p.tab_close_button);
+        assert!(p.use_first_line_as_tab_name);
+        assert!(!p.remember_last_session);
+        assert_eq!(p.theme, ThemeMode::System);
+    }
+
+    #[test]
+    fn v2_defaults_migrate_toward_upstream() {
+        let c = Config {
+            schema_version: 2,
+            backspace_unindent: true,
+            scroll_beyond_last_line: false,
+            auto_close_brackets: true,
+            show_wrap_marker: true,
+            auto_save_interval_secs: 30,
+            ..Config::default()
+        }
+        .migrate();
+        assert!(!c.backspace_unindent);
+        assert!(c.scroll_beyond_last_line);
+        assert!(!c.auto_close_brackets);
+        assert!(!c.show_wrap_marker);
+        assert_eq!(c.auto_save_interval_secs, 7);
+        assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+    }
 }
