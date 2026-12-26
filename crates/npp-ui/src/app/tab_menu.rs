@@ -579,7 +579,13 @@ impl NotepadApp {
         self.rename_open = true;
         self.rename_input
             .update(cx, |input, cx| input.set_value(name, cx));
-        window.focus(&self.rename_input.focus_handle(cx), cx);
+        let focus = self.rename_input.focus_handle(cx);
+        window.focus(&focus, cx);
+        // Re-assert focus after the click that closed the context menu has
+        // finished processing, otherwise the root view can reclaim it.
+        window.defer(cx, move |window, cx| {
+            window.focus(&focus, cx);
+        });
         cx.notify();
     }
 

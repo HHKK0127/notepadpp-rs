@@ -1,6 +1,7 @@
 //! Action definitions, menu commands and key bindings.
 
 use crate::editor_view;
+use crate::text_input;
 use gpui::{App, KeyBinding, actions};
 use npp_core::{Encoding, Eol, Language};
 
@@ -281,6 +282,17 @@ pub fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap
         // Escape dismisses editor popups first, then falls back to ClosePanel.
         KeyBinding::new("escape", editor_view::DismissCompletion, Some("Editor")),
         KeyBinding::new("escape", ClosePanel, None),
+        // Text input controls (find/replace/rename/settings/...).
+        KeyBinding::new("backspace", text_input::InputBackspace, Some("TextInput")),
+        KeyBinding::new("delete", text_input::InputDelete, Some("TextInput")),
+        KeyBinding::new("left", text_input::InputLeft, Some("TextInput")),
+        KeyBinding::new("right", text_input::InputRight, Some("TextInput")),
+        KeyBinding::new("home", text_input::InputHome, Some("TextInput")),
+        KeyBinding::new("end", text_input::InputEnd, Some("TextInput")),
+        KeyBinding::new("ctrl-a", text_input::InputSelectAll, Some("TextInput")),
+        KeyBinding::new("ctrl-c", text_input::InputCopy, Some("TextInput")),
+        KeyBinding::new("ctrl-x", text_input::InputCut, Some("TextInput")),
+        KeyBinding::new("ctrl-v", text_input::InputPaste, Some("TextInput")),
         KeyBinding::new("ctrl-alt-f", editor_view::ToggleFold, None),
         KeyBinding::new("alt-0", editor_view::FoldAll, None),
         KeyBinding::new("alt-shift-0", editor_view::UnfoldAll, None),
