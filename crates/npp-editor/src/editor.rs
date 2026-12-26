@@ -66,10 +66,21 @@ struct Edit {
     /// Extra carets before and after the edit.
     extra_carets_before: Vec<usize>,
     extra_carets_after: Vec<usize>,
+    /// Bookmarked lines before and after the edit.
+    bookmarks_before: BTreeSet<usize>,
+    bookmarks_after: BTreeSet<usize>,
     /// Document EOL mode before/after the edit (differs only for
     /// `set_eol`, which records a line-ending-only undo entry).
     eol_before: Eol,
     eol_after: Eol,
+}
+
+/// One undo/redo entry: a single contiguous edit or a batch of edits that
+/// must be undone/redone together (column edits, multi-cursor typing, …).
+#[derive(Debug, Clone)]
+enum HistoryEntry {
+    Single(Box<Edit>),
+    Batch(Vec<Edit>),
 }
 
 /// Editing state for one tab: text buffer + selection + undo history +
@@ -79,8 +90,10 @@ pub struct EditorState {
     anchor: usize,
     head: usize,
     preferred_col: Option<usize>,
-    undo_stack: Vec<Edit>,
-    redo_stack: Vec<Edit>,
+    undo_stack: Vec<HistoryEntry>,
+    redo_stack: Vec<HistoryEntry>,
+    /// When set, edits made inside `run_batch` are collected here.
+    edit_batch: Option<Vec<Edit>>,
     path: Option<PathBuf>,
     encoding: Encoding,
     eol: Eol,
@@ -109,6 +122,8 @@ pub struct EditorState {
     file_variables: FileVariables,
     /// View-level read-only flag ("Read-Only in Notepad++").
     read_only: bool,
+    /// Original file bytes snapshot (preserves lossily decoded files on save).
+    original: Option<npp_core::OriginalFile>,
 }
 
 impl EditorState {
@@ -120,6 +135,7 @@ impl EditorState {
             preferred_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            edit_batch: None,
             path: None,
             encoding: Encoding::Utf8,
             eol: Eol::default_for_platform(),
@@ -138,6 +154,7 @@ impl EditorState {
             changed_lines: BTreeSet::new(),
             file_variables: FileVariables::default(),
             read_only: false,
+            original: None,
         }
     }
 
@@ -155,6 +172,7 @@ impl EditorState {
         state.eol = doc.eol();
         state.language = doc.language();
         state.file_variables = doc.file_variables().clone();
+        state.original = doc.original().cloned();
         state
     }
 
@@ -165,6 +183,7 @@ impl EditorState {
         doc.set_eol(self.eol);
         doc.set_line_endings(self.line_endings.clone());
         doc.set_language(self.language);
+        doc.set_original(self.original.clone());
         doc
     }
 
@@ -188,6 +207,7 @@ impl EditorState {
         self.path = Some(path.to_path_buf());
         // Saving may fall back to UTF-8 for an unrepresentable code page.
         self.encoding = doc.encoding();
+        self.original = doc.original().cloned();
         self.dirty = false;
         self.changed_lines.clear();
         Ok(())
@@ -249,7 +269,7 @@ impl EditorState {
         };
         if self.eol != eol || old_endings.iter().any(|&e| e != eol) {
             let new_endings = vec![eol; newline_count];
-            self.undo_stack.push(Edit {
+            self.undo_stack.push(HistoryEntry::Single(Box::new(Edit {
                 start: 0,
                 removed: String::new(),
                 inserted: String::new(),
@@ -258,9 +278,11 @@ impl EditorState {
                 changed_lines: self.changed_lines.clone(),
                 extra_carets_before: self.extra_carets.clone(),
                 extra_carets_after: self.extra_carets.clone(),
+                bookmarks_before: self.bookmarks.clone(),
+                bookmarks_after: self.bookmarks.clone(),
                 eol_before: self.eol,
                 eol_after: eol,
-            });
+            })));
             self.redo_stack.clear();
             self.eol = eol;
             self.line_endings = new_endings;
@@ -594,17 +616,19 @@ impl EditorState {
             // back to deleting the linear character range.
             return Some((l1, c1));
         }
-        for line in (l1..=l2).rev() {
-            let Some((start, end)) = self.line_char_range(line) else {
-                continue;
-            };
-            let len = end - start;
-            let a = start + c1.min(len);
-            let b = start + c2.min(len);
-            if b > a {
-                self.replace_chars(a, b, "");
+        self.run_batch(|ed| {
+            for line in (l1..=l2).rev() {
+                let Some((start, end)) = ed.line_char_range(line) else {
+                    continue;
+                };
+                let len = end - start;
+                let a = start + c1.min(len);
+                let b = start + c2.min(len);
+                if b > a {
+                    ed.replace_chars(a, b, "");
+                }
             }
-        }
+        });
         let caret = self
             .line_char_range(l1)
             .map(|(s, e)| s + c1.min(e - s))
@@ -647,14 +671,16 @@ impl EditorState {
         }
         if let Some((l1, c1, l2, c2)) = self.rect_bounds() {
             // Replace the rectangular block with the text on every line.
-            for line in (l1..=l2).rev() {
-                if let Some((start, end)) = self.line_char_range(line) {
-                    let len = end - start;
-                    let a = start + c1.min(len);
-                    let b = start + c2.min(len);
-                    self.replace_chars(a, b, &normalized);
+            self.run_batch(|ed| {
+                for line in (l1..=l2).rev() {
+                    if let Some((start, end)) = ed.line_char_range(line) {
+                        let len = end - start;
+                        let a = start + c1.min(len);
+                        let b = start + c2.min(len);
+                        ed.replace_chars(a, b, &normalized);
+                    }
                 }
-            }
+            });
             let caret = self
                 .line_char_range(l1)
                 .map(|(s, e)| s + c1.min(e - s))
@@ -668,8 +694,9 @@ impl EditorState {
         let (start, end) = self.selection();
         if start == end {
             // Coalesce consecutive single-line typing into one undo step.
-            if !normalized.contains('\n')
-                && let Some(last) = self.undo_stack.last_mut()
+            if self.edit_batch.is_none()
+                && !normalized.contains('\n')
+                && let Some(HistoryEntry::Single(last)) = self.undo_stack.last_mut()
             {
                 let last_len = last.inserted.chars().count();
                 if last.removed.is_empty()
@@ -752,7 +779,34 @@ impl EditorState {
         self.extra_carets.dedup();
     }
 
+    /// Run `f`, grouping every edit it performs into one undo step.
+    fn run_batch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.edit_batch.is_none();
+        if outer {
+            self.edit_batch = Some(Vec::new());
+        }
+        let result = f(self);
+        if outer {
+            let edits = self.edit_batch.take().unwrap_or_default();
+            if !edits.is_empty() {
+                self.undo_stack.push(HistoryEntry::Batch(edits));
+                self.redo_stack.clear();
+            }
+        }
+        result
+    }
+
     fn replace_range_internal(&mut self, start: usize, end: usize, inserted: &str) -> usize {
+        self.replace_range_internal_with_endings(start, end, inserted, None)
+    }
+
+    fn replace_range_internal_with_endings(
+        &mut self,
+        start: usize,
+        end: usize,
+        inserted: &str,
+        forced_endings: Option<Vec<Eol>>,
+    ) -> usize {
         if self.read_only {
             return start.min(self.char_len());
         }
@@ -765,7 +819,9 @@ impl EditorState {
         let line = self.rope.char_to_line(start);
         // Reuse the removed line endings for inserted lines where possible so
         // mixed-EOL documents keep their endings across edits.
-        let inserted_endings = if inserted_newlines == 0 {
+        let inserted_endings = if let Some(endings) = forced_endings {
+            endings
+        } else if inserted_newlines == 0 {
             Vec::new()
         } else if removed_newlines > 0 {
             let mut endings: Vec<Eol> = self
@@ -796,7 +852,9 @@ impl EditorState {
         if !inserted.is_empty() {
             self.rope.insert(start, inserted);
         }
+        let bookmarks_before = self.bookmarks.clone();
         self.shift_bookmarks(line, removed_newlines, inserted_newlines);
+        let bookmarks_after = self.bookmarks.clone();
         let inserted_chars = inserted.chars().count();
         let extra_carets_before = self.extra_carets.clone();
         let delta = inserted_chars as isize - (end - start) as isize;
@@ -817,7 +875,7 @@ impl EditorState {
         mapped_carets.dedup();
         mapped_carets.retain(|&c| c <= self.char_len() && c != start + inserted_chars);
         self.extra_carets = mapped_carets;
-        self.undo_stack.push(Edit {
+        let edit = Edit {
             start,
             removed,
             inserted: inserted.to_owned(),
@@ -826,10 +884,17 @@ impl EditorState {
             changed_lines: self.changed_lines.clone(),
             extra_carets_before,
             extra_carets_after: self.extra_carets.clone(),
+            bookmarks_before,
+            bookmarks_after,
             eol_before: self.eol,
             eol_after: self.eol,
-        });
-        self.redo_stack.clear();
+        };
+        if let Some(batch) = self.edit_batch.as_mut() {
+            batch.push(edit);
+        } else {
+            self.undo_stack.push(HistoryEntry::Single(Box::new(edit)));
+            self.redo_stack.clear();
+        }
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
@@ -992,6 +1057,9 @@ impl EditorState {
 
     /// Move the current line (or selected lines) up/down (Ctrl+Shift+Up/Down).
     pub fn move_lines(&mut self, up: bool) -> bool {
+        if self.read_only {
+            return false;
+        }
         let (first, last) = self.selected_line_range();
         let line_count = self.line_count();
         if up {
@@ -1018,7 +1086,15 @@ impl EditorState {
                 new_span.push('\n');
             }
             let delta = -((prev_text.chars().count() + 1) as isize);
-            self.apply_block_replace(span_start, span_end, &new_span, delta);
+            let removed_nl = self
+                .text_in_char_range(span_start, span_end)
+                .matches('\n')
+                .count();
+            let mut endings = self.span_line_endings(span_start, removed_nl);
+            if !endings.is_empty() {
+                endings.rotate_left(1);
+            }
+            self.apply_block_replace(span_start, span_end, &new_span, delta, Some(endings));
             true
         } else {
             if last + 1 >= line_count {
@@ -1044,23 +1120,59 @@ impl EditorState {
                 new_span.push('\n');
             }
             let delta = (next_text.chars().count() + 1) as isize;
-            self.apply_block_replace(span_start, span_end, &new_span, delta);
+            let removed_nl = self
+                .text_in_char_range(span_start, span_end)
+                .matches('\n')
+                .count();
+            let mut endings = self.span_line_endings(span_start, removed_nl);
+            if !endings.is_empty() {
+                endings.rotate_right(1);
+            }
+            self.apply_block_replace(span_start, span_end, &new_span, delta, Some(endings));
             true
         }
     }
 
-    fn apply_block_replace(&mut self, start: usize, end: usize, text: &str, delta: isize) {
+    fn apply_block_replace(
+        &mut self,
+        start: usize,
+        end: usize,
+        text: &str,
+        delta: isize,
+        endings: Option<Vec<Eol>>,
+    ) {
         let anchor_rel = self.anchor as isize - start as isize;
         let head_rel = self.head as isize - start as isize;
-        self.replace_chars(start, end, text);
+        self.replace_range_internal_with_endings(start, end, &normalize_input(text), endings);
         let len = self.char_len() as isize;
         self.anchor = (start as isize + anchor_rel + delta).clamp(0, len) as usize;
         self.head = (start as isize + head_rel + delta).clamp(0, len) as usize;
     }
 
+    /// Line endings currently attached to the newline range beginning at
+    /// `start` (for `count` line breaks).
+    fn span_line_endings(&self, start: usize, count: usize) -> Vec<Eol> {
+        let line = self.rope.char_to_line(start.min(self.char_len()));
+        let fallback = self.line_endings.get(line).copied().unwrap_or(self.eol);
+        let mut out: Vec<Eol> = self
+            .line_endings
+            .iter()
+            .skip(line)
+            .take(count)
+            .copied()
+            .collect();
+        while out.len() < count {
+            out.push(fallback);
+        }
+        out
+    }
+
     /// Insert a line break, copying the current line's leading whitespace
     /// (Notepad++ auto-indent).
     pub fn insert_newline_auto_indent(&mut self) {
+        if self.read_only {
+            return;
+        }
         if !self.auto_indent {
             self.insert_str("\n");
             return;
@@ -1119,7 +1231,7 @@ impl EditorState {
     /// typed on a line that otherwise contains only whitespace. Returns whether
     /// anything changed.
     pub fn dedent_for_closing(&mut self) -> bool {
-        if !self.auto_indent {
+        if self.read_only || !self.auto_indent {
             return false;
         }
         let (line, col) = self.line_col();
@@ -1184,6 +1296,9 @@ impl EditorState {
 
     /// Indent all selected lines (or the current line) by one tab stop.
     pub fn indent_lines(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (first, last) = self.selected_line_range();
         let Some((span_start, _)) = self.line_full_char_range(first) else {
             return;
@@ -1270,18 +1385,20 @@ impl EditorState {
             pieces.push(piece);
         }
         let mut changed = 0;
-        for (offset, piece) in pieces.iter().enumerate().rev() {
-            let line = first + offset;
-            let Some((line_start, line_end)) = self.line_char_range(line) else {
-                continue;
-            };
-            let line_len = line_end - line_start;
-            let at = line_start + col.min(line_len);
-            if !piece.is_empty() {
-                self.replace_chars(at, at, piece);
-                changed += 1;
+        self.run_batch(|ed| {
+            for (offset, piece) in pieces.iter().enumerate().rev() {
+                let line = first + offset;
+                let Some((line_start, line_end)) = ed.line_char_range(line) else {
+                    continue;
+                };
+                let line_len = line_end - line_start;
+                let at = line_start + col.min(line_len);
+                if !piece.is_empty() {
+                    ed.replace_chars(at, at, piece);
+                    changed += 1;
+                }
             }
-        }
+        });
         let map_pos = |pos: usize, line: usize, line_start: usize| -> usize {
             if line < first {
                 return pos;
@@ -1498,12 +1615,14 @@ impl EditorState {
         let carets = self.all_carets();
         let mut shift = 0usize;
         let mut positions = Vec::with_capacity(carets.len());
-        for &pos in carets.iter() {
-            let cur = pos + shift;
-            self.replace_range_internal(cur, cur, &normalized);
-            shift += added;
-            positions.push(cur + added);
-        }
+        self.run_batch(|ed| {
+            for &pos in carets.iter() {
+                let cur = pos + shift;
+                ed.replace_range_internal(cur, cur, &normalized);
+                shift += added;
+                positions.push(cur + added);
+            }
+        });
         self.finish_multi(positions);
     }
 
@@ -1518,11 +1637,13 @@ impl EditorState {
         }
         let carets = self.all_carets();
         let mut positions = Vec::with_capacity(carets.len());
-        for (i, &pos) in carets.iter().enumerate() {
-            let cur = pos + i;
-            self.replace_range_internal(cur, cur, "\n");
-            positions.push(cur + 1);
-        }
+        self.run_batch(|ed| {
+            for (i, &pos) in carets.iter().enumerate() {
+                let cur = pos + i;
+                ed.replace_range_internal(cur, cur, "\n");
+                positions.push(cur + 1);
+            }
+        });
         self.finish_multi(positions);
         // Re-indent: find indent of original line for each new position.
         // (Simplified: each caret gets a basic newline.)
@@ -1540,16 +1661,18 @@ impl EditorState {
         let carets = self.all_carets();
         let mut shift = 0usize;
         let mut positions = Vec::with_capacity(carets.len());
-        for &pos in carets.iter() {
-            let cur = pos.saturating_sub(shift);
-            if cur > 0 {
-                self.replace_range_internal(cur - 1, cur, "");
-                shift += 1;
-                positions.push(cur - 1);
-            } else {
-                positions.push(0);
+        self.run_batch(|ed| {
+            for &pos in carets.iter() {
+                let cur = pos.saturating_sub(shift);
+                if cur > 0 {
+                    ed.replace_range_internal(cur - 1, cur, "");
+                    shift += 1;
+                    positions.push(cur - 1);
+                } else {
+                    positions.push(0);
+                }
             }
-        }
+        });
         self.finish_multi(positions);
     }
 
@@ -1565,14 +1688,16 @@ impl EditorState {
         let carets = self.all_carets();
         let mut shift = 0usize;
         let mut positions = Vec::with_capacity(carets.len());
-        for &pos in carets.iter() {
-            let cur = pos.saturating_sub(shift);
-            if cur < self.char_len() {
-                self.replace_range_internal(cur, cur + 1, "");
-                shift += 1;
+        self.run_batch(|ed| {
+            for &pos in carets.iter() {
+                let cur = pos.saturating_sub(shift);
+                if cur < ed.char_len() {
+                    ed.replace_range_internal(cur, cur + 1, "");
+                    shift += 1;
+                }
+                positions.push(cur);
             }
-            positions.push(cur);
-        }
+        });
         self.finish_multi(positions);
     }
 
@@ -1685,25 +1810,32 @@ impl EditorState {
         if start == end {
             return false;
         }
-        let text = self.text_in_char_range(start, end);
         let target = target.min(self.char_len());
-        self.replace_chars(start, end, "");
-        // Adjust the target for the removed selection.
-        let mut t = if target >= end {
-            target - (end - start)
-        } else if target > start {
-            start
+        let text = self.text_in_char_range(start, end);
+        let sel_len = text.chars().count();
+        if target == start || target == end {
+            // Dropping the selection at either edge leaves the text unchanged.
+            return true;
+        }
+        let (span_start, span_end, replacement, new_start) = if target < start {
+            let middle = self.text_in_char_range(target, start);
+            (target, end, format!("{text}{middle}"), target)
+        } else if target > end {
+            let middle = self.text_in_char_range(end, target);
+            (start, target, format!("{middle}{text}"), target - sel_len)
         } else {
-            target
+            // Target lies inside the selection: moving onto itself is a no-op.
+            return true;
         };
-        t = t.min(self.char_len());
-        self.replace_chars(t, t, &text);
-        let len = text.chars().count();
-        self.set_selection(t, t + len);
+        self.replace_range_internal(span_start, span_end, &replacement);
+        self.set_selection(new_start, (new_start + sel_len).min(self.char_len()));
         true
     }
 
     pub fn unindent_lines(&mut self) {
+        if self.read_only {
+            return;
+        }
         let (first, last) = self.selected_line_range();
         let Some((span_start, _)) = self.line_full_char_range(first) else {
             return;
@@ -1903,9 +2035,22 @@ impl EditorState {
         if self.read_only {
             return false;
         }
-        let Some(edit) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.pop() else {
             return false;
         };
+        match &entry {
+            HistoryEntry::Single(edit) => self.apply_undo_edit(edit),
+            HistoryEntry::Batch(edits) => {
+                for edit in edits.iter().rev() {
+                    self.apply_undo_edit(edit);
+                }
+            }
+        }
+        self.redo_stack.push(entry);
+        true
+    }
+
+    fn apply_undo_edit(&mut self, edit: &Edit) {
         let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
         let len = self.char_len();
         let start = edit.start.min(len);
@@ -1925,30 +2070,37 @@ impl EditorState {
             self.head = (start + removed_chars).min(new_len);
             self.anchor = self.head;
             self.preferred_col = None;
-            self.shift_bookmarks(
-                line,
-                edit.inserted_endings.len(),
-                edit.removed_endings.len(),
-            );
         }
         self.eol = edit.eol_before;
+        self.bookmarks = edit.bookmarks_before.clone();
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
         self.changed_lines = edit.changed_lines.clone();
         self.extra_carets = edit.extra_carets_before.clone();
         self.clamp_extra_carets();
-        self.redo_stack.push(edit);
-        true
     }
 
     pub fn redo(&mut self) -> bool {
         if self.read_only {
             return false;
         }
-        let Some(edit) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.pop() else {
             return false;
         };
+        match &entry {
+            HistoryEntry::Single(edit) => self.apply_redo_edit(edit),
+            HistoryEntry::Batch(edits) => {
+                for edit in edits {
+                    self.apply_redo_edit(edit);
+                }
+            }
+        }
+        self.undo_stack.push(entry);
+        true
+    }
+
+    fn apply_redo_edit(&mut self, edit: &Edit) {
         let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
         let len = self.char_len();
         let start = edit.start.min(len);
@@ -1967,13 +2119,9 @@ impl EditorState {
             self.head = (start + edit.inserted.chars().count()).min(new_len);
             self.anchor = self.head;
             self.preferred_col = None;
-            self.shift_bookmarks(
-                line,
-                edit.removed_endings.len(),
-                edit.inserted_endings.len(),
-            );
         }
         self.eol = edit.eol_after;
+        self.bookmarks = edit.bookmarks_after.clone();
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
         self.change_line = line;
@@ -1987,8 +2135,6 @@ impl EditorState {
         }
         self.extra_carets = edit.extra_carets_after.clone();
         self.clamp_extra_carets();
-        self.undo_stack.push(edit);
-        true
     }
 
     /// Move the cursor. `page_lines` is how many lines PageUp/PageDown jump.
@@ -2815,6 +2961,88 @@ mod tests {
         let ed = EditorState::from_document(Document::from_text("a\nb\n"));
         assert_eq!(ed.line_ending(0), Some(Eol::default_for_platform()));
         assert_eq!(ed.line_ending(1), Some(Eol::default_for_platform()));
+    }
+
+    #[test]
+    fn regression_move_selection_is_one_undo_step() {
+        let mut ed = editor_with("hello world");
+        ed.set_selection(0, 5);
+        assert!(ed.move_selection_to(11));
+        assert_eq!(ed.text(), " worldhello");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "hello world");
+    }
+
+    #[test]
+    fn regression_rect_and_column_edits_are_single_undo_steps() {
+        let mut ed = editor_with("1234\n5678");
+        ed.set_rect_selection(1, 8);
+        ed.insert_str("X");
+        assert_eq!(ed.text(), "1X4\n5X8");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "1234\n5678");
+
+        let mut ed = editor_with("a\nbb\nccc");
+        let end = ed.char_len();
+        ed.set_selection(end, 0);
+        assert_eq!(ed.insert_column("x", None, 0), 3);
+        assert_eq!(ed.text(), "xa\nxbb\nxccc");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "a\nbb\nccc");
+    }
+
+    #[test]
+    fn regression_multi_caret_insert_is_single_undo_step() {
+        let mut ed = editor_with("abcdef");
+        ed.set_cursor(0, false);
+        assert!(ed.add_caret_at(3));
+        ed.insert_str_multi("X");
+        assert_eq!(ed.text(), "XabcXdef");
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "abcdef");
+    }
+
+    #[test]
+    fn regression_bookmarks_survive_replacement_and_undo() {
+        let mut ed = editor_with("a\nb\nc\nd");
+        ed.toggle_bookmark(1);
+        ed.toggle_bookmark(3);
+        assert_eq!(
+            ed.replace_all_in_range("b", "B", &SearchOptions::default(), None),
+            Ok(1)
+        );
+        assert_eq!(ed.bookmark_lines(), vec![1, 3]);
+        assert!(ed.undo());
+        assert_eq!(ed.bookmark_lines(), vec![1, 3]);
+    }
+
+    #[test]
+    fn regression_move_lines_preserves_mixed_eol() {
+        let doc = Document::from_bytes(b"a\r\nb\nc");
+        let mut ed = EditorState::from_document(doc);
+        ed.set_cursor(0, false);
+        assert!(ed.move_lines(false));
+        assert_eq!(ed.to_document().to_bytes(), b"b\na\r\nc");
+
+        let doc = Document::from_bytes(b"a\r\nb\nc");
+        let mut ed = EditorState::from_document(doc);
+        let line1 = ed.line_char_range(1).unwrap().0;
+        ed.set_cursor(line1, false);
+        assert!(ed.move_lines(true));
+        assert_eq!(ed.to_document().to_bytes(), b"b\na\r\nc");
+    }
+
+    #[test]
+    fn regression_editor_save_preserves_unedited_lossy_code_page() {
+        let dir = std::env::temp_dir().join(format!("npp-ed-lossy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cp857.txt");
+        let original = b"# coding: cp857\n\xD5\n".to_vec();
+        std::fs::write(&path, &original).unwrap();
+        let mut ed = EditorState::load(&path).unwrap();
+        ed.save().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

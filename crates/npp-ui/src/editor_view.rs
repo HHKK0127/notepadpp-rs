@@ -591,6 +591,10 @@ impl EditorView {
         let Some(item) = c.items.get(c.selected).cloned() else {
             return false;
         };
+        let prefix_len = c.prefix.chars().count();
+        for _ in 0..prefix_len {
+            self.record(MacroStep::Backspace);
+        }
         self.record(MacroStep::Insert(item.clone()));
         let end = c.word_start + c.prefix.chars().count();
         self.state.replace_chars(c.word_start, end, &item);
@@ -2362,7 +2366,6 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.record(MacroStep::Insert(new_text.to_string()));
         // GPUI may pass `None` on commit; prefer the active IME marked range
         // over the selection so composing text is replaced rather than kept.
         let explicit_range = range_utf16.is_some() || self.marked_range.is_some();
@@ -2388,12 +2391,31 @@ impl EntityInputHandler for EditorView {
             && start == end
             && !self.state.has_extra_carets()
             && self.auto_close
-            && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch))
         {
-            self.marked_range = None;
-            self.after_content_change(window, cx);
-            return;
+            if self.state.skip_closer(ch) {
+                self.record(MacroStep::Motion(Motion::Right, false));
+                self.marked_range = None;
+                self.after_content_change(window, cx);
+                return;
+            }
+            let close = match ch {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                _ => None,
+            };
+            if let Some(close) = close
+                && self.state.insert_auto_close(ch)
+            {
+                self.record(MacroStep::Insert(ch.to_string()));
+                self.record(MacroStep::Insert(close.to_string()));
+                self.record(MacroStep::Motion(Motion::Left, false));
+                self.marked_range = None;
+                self.after_content_change(window, cx);
+                return;
+            }
         }
+        self.record(MacroStep::Insert(new_text.to_string()));
         if explicit_range {
             self.state.replace_chars(start, end, new_text);
         } else {

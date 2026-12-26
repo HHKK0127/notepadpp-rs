@@ -244,9 +244,12 @@ pub fn is_wide_char(c: char) -> bool {
 /// Store `s` in a process-lifetime cache and return a `&'static str`.
 /// Used by `register_key_bindings` which stays in `app.rs`.
 pub fn cache_key(s: String) -> &'static str {
-    static KEY_CACHE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    static KEY_CACHE: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
     let mut cache = KEY_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.push(s);
-    // SAFETY: stored in a static Vec that is never cleared.
-    unsafe { std::mem::transmute::<&str, &'static str>(cache.last().unwrap().as_str()) }
+    if let Some(&existing) = cache.iter().find(|&&key| key == s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.into_boxed_str());
+    cache.push(leaked);
+    leaked
 }

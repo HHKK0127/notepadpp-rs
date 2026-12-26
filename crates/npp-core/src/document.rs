@@ -12,6 +12,20 @@ use crate::eol::{self, Eol};
 use crate::filevars::{self, FileVariables};
 use crate::language::{self, Language};
 
+/// Snapshot of the bytes a document was last read from or saved as.
+///
+/// Used to write the original bytes back unchanged when the document content,
+/// encoding and line endings have not been modified (important for code pages
+/// that decode lossily to U+FFFD).
+#[derive(Debug, Clone)]
+pub struct OriginalFile {
+    bytes: Vec<u8>,
+    text: String,
+    encoding: Encoding,
+    eol: Eol,
+    line_endings: Vec<Eol>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Document {
     path: Option<PathBuf>,
@@ -23,6 +37,7 @@ pub struct Document {
     language: Language,
     /// Markers found inside the file (Emacs/Vim variables, encoding tags).
     file_variables: FileVariables,
+    original: Option<OriginalFile>,
 }
 
 impl Default for Document {
@@ -42,6 +57,7 @@ impl Document {
             line_endings: Vec::new(),
             language: Language::plain(),
             file_variables: FileVariables::default(),
+            original: None,
         }
     }
 
@@ -64,6 +80,13 @@ impl Document {
             .first()
             .copied()
             .unwrap_or_else(Eol::default_for_platform);
+        let original = OriginalFile {
+            bytes: bytes.to_vec(),
+            text: text.clone(),
+            encoding,
+            eol,
+            line_endings: line_endings.clone(),
+        };
         Self {
             path: None,
             text,
@@ -72,6 +95,7 @@ impl Document {
             line_endings,
             language: Language::plain(),
             file_variables,
+            original: Some(original),
         }
     }
 
@@ -150,15 +174,47 @@ impl Document {
     /// Write the document to `path` and remember it as the document's path.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
-        let fell_back = self.would_fallback_to_utf8();
-        crate::atomic::atomic_write(path, self.to_bytes().as_slice())?;
+        // If nothing that affects bytes changed since loading, write the
+        // original bytes back verbatim so lossy decodes do not corrupt files.
+        let unchanged_original = self.original.as_ref().and_then(|orig| {
+            (orig.encoding == self.encoding
+                && orig.text == self.text
+                && orig.eol == self.eol
+                && orig.line_endings == self.line_endings)
+                .then(|| orig.bytes.clone())
+        });
+        let (bytes, fell_back) = match unchanged_original {
+            Some(bytes) => (bytes, false),
+            None => {
+                let fell_back = self.would_fallback_to_utf8();
+                (self.to_bytes(), fell_back)
+            }
+        };
+        crate::atomic::atomic_write(path, &bytes)?;
         self.path = Some(path.to_path_buf());
         // Keep the document's encoding in sync with what was actually written;
         // otherwise a later save could switch the file back to the code page.
         if fell_back {
             self.encoding = Encoding::Utf8;
         }
+        self.original = Some(OriginalFile {
+            bytes,
+            text: self.text.clone(),
+            encoding: self.encoding,
+            eol: self.eol,
+            line_endings: self.line_endings.clone(),
+        });
         Ok(())
+    }
+
+    /// Original bytes snapshot, if the document was loaded from bytes or saved.
+    pub fn original(&self) -> Option<&OriginalFile> {
+        self.original.as_ref()
+    }
+
+    /// Replace the original bytes snapshot (used by editor state synchronization).
+    pub fn set_original(&mut self, original: Option<OriginalFile>) {
+        self.original = original;
     }
 
     /// Write the document to its current path.
@@ -324,6 +380,20 @@ mod tests {
         assert_eq!(doc.encoding(), Encoding::CodePage(1252));
         assert_eq!(doc.text(), "# coding: windows-1252\ncafé\n");
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn unedited_lossy_code_page_save_preserves_original_bytes() {
+        let dir = std::env::temp_dir().join(format!("npp-doc-lossy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cp857.txt");
+        let original = b"# coding: cp857\n\xD5\n".to_vec();
+        std::fs::write(&path, &original).unwrap();
+        let mut doc = Document::load(&path).unwrap();
+        assert_eq!(doc.encoding(), Encoding::CodePage(857));
+        doc.save_to(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

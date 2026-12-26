@@ -41,7 +41,7 @@ pub use backup::{BackupEntry, BackupManager};
 pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};
 pub use config::Config;
 pub use doc_id::new_doc_id;
-pub use document::Document;
+pub use document::{Document, OriginalFile};
 pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
 pub use find::{Direction, FileMatch, FindError, Match, SearchOptions, find_in_files};

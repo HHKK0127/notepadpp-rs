@@ -42,6 +42,8 @@ pub struct TextInput {
     last_char_width: Pixels,
     /// Character range of the active IME composition text.
     marked_range: Option<Range<usize>>,
+    /// True while the primary mouse button is held for text selection.
+    selecting: bool,
 }
 
 impl TextInput {
@@ -55,6 +57,7 @@ impl TextInput {
             last_bounds: None,
             last_char_width: px(8.0),
             marked_range: None,
+            selecting: false,
         }
     }
 
@@ -197,6 +200,57 @@ impl TextInput {
             self.replace_chars(start, end, &text);
             self.changed(window, cx);
         }
+    }
+
+    fn set_cursor_from_point(
+        &mut self,
+        position: Point<Pixels>,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(utf16_idx) = self.character_index_for_point(position, window, cx) {
+            let idx = utf16_to_char(&self.value, utf16_idx);
+            self.cursor = idx;
+            if !extend {
+                self.anchor = idx;
+            }
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.set_cursor_from_point(event.position, event.modifiers.shift, window, cx);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &gpui::MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.selecting {
+            return;
+        }
+        self.set_cursor_from_point(event.position, true, window, cx);
+        cx.notify();
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selecting = false;
+        cx.notify();
     }
 
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -394,22 +448,9 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    if let Some(utf16_idx) =
-                        this.character_index_for_point(event.position, window, cx)
-                    {
-                        let idx = utf16_to_char(&this.value, utf16_idx);
-                        this.cursor = idx;
-                        if !event.modifiers.shift {
-                            this.anchor = idx;
-                        }
-                    }
-                    cx.notify();
-                }),
-            )
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(InputElement { view: cx.entity() })
     }
 }

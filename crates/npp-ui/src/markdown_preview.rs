@@ -390,17 +390,16 @@ impl RenderCtx {
                 } else {
                     format!("[image: {alt}]")
                 };
-                let mut runs = vec![Run::styled(
+                self.inline.push(Run::styled(
                     label,
                     InlineStyle {
                         link: true,
                         ..InlineStyle::default()
                     },
-                )];
+                ));
                 if !self.image_url.is_empty() {
-                    runs.push(Run::plain(format!(" {}", self.image_url)));
+                    self.inline.push(Run::plain(format!(" {}", self.image_url)));
                 }
-                self.blocks.push(MdBlock::Paragraph(runs));
             }
             _ => {}
         }
@@ -900,6 +899,31 @@ mod tests {
                 assert!(runs.iter().any(|r| r.text.contains("img.png")));
             }
             other => panic!("expected image paragraph, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn images_stay_inside_lists_tables_and_headings() {
+        let blocks = parse_markdown("- ![logo](img.png)\n");
+        match &blocks[0] {
+            MdBlock::ListItem { runs, .. } => {
+                assert!(runs.iter().any(|r| r.text.contains("logo")));
+            }
+            other => panic!("expected list item, got {other:?}"),
+        }
+        let blocks = parse_markdown("| ![a](b.png) |\n|---|\n| x |\n");
+        match &blocks[0] {
+            MdBlock::Table(rows) => {
+                assert!(rows[0].cells[0].iter().any(|r| r.text.contains('a')));
+            }
+            other => panic!("expected table, got {other:?}"),
+        }
+        let blocks = parse_markdown("# ![h](i.png)\n");
+        match &blocks[0] {
+            MdBlock::Heading { runs, .. } => {
+                assert!(runs.iter().any(|r| r.text.contains('h')));
+            }
+            other => panic!("expected heading, got {other:?}"),
         }
     }
 

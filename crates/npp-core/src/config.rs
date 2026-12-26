@@ -381,6 +381,10 @@ impl Config {
             Eol::Lf => 2,
         };
         let uni = uni_mode(self.default_encoding);
+        let lang_id = crate::language::LANG_NAMES
+            .iter()
+            .position(|(model, ..)| *model == self.default_language)
+            .unwrap_or(0);
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
         out.push_str("<NotepadPlus>\n");
@@ -395,7 +399,7 @@ impl Config {
             _ => -1,
         };
         out.push_str(&format!(
-            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"0\" codepage=\"{codepage}\" />\n"
+            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" />\n"
         ));
         out.push_str(&format!(
             "    <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" />\n",
@@ -455,6 +459,11 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 && let Ok(cp) = u16::try_from(cp)
             {
                 config.default_encoding = Encoding::CodePage(cp);
+            }
+            if let Ok(id) = xml_attr(e, b"lang").parse::<usize>()
+                && let Some((model, ..)) = crate::language::LANG_NAMES.get(id)
+            {
+                config.default_language = (*model).to_string();
             }
         }
         "ScintillaPrimaryView" => {
@@ -681,6 +690,7 @@ mod tests {
         c.show_line_numbers = false;
         c.default_eol = Eol::Lf;
         c.default_encoding = Encoding::Utf8Bom;
+        c.default_language = "cpp".to_string();
         c.detect_encoding = false;
         let xml = c.to_xml();
         let parsed = Config::from_xml(&xml);
@@ -690,6 +700,7 @@ mod tests {
         assert!(!parsed.show_line_numbers);
         assert_eq!(parsed.default_eol, Eol::Lf);
         assert_eq!(parsed.default_encoding, Encoding::Utf8Bom);
+        assert_eq!(parsed.default_language, "cpp");
         assert!(!parsed.detect_encoding);
     }
 

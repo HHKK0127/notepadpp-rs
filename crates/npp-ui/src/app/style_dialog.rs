@@ -46,7 +46,18 @@ impl NotepadApp {
             return;
         };
         let hex = self.style_color_input.read(cx).value().trim().to_string();
-        let fg = u32::from_str_radix(hex.trim_start_matches('#'), 16).ok();
+        let fg = if hex.is_empty() {
+            None
+        } else {
+            match u32::from_str_radix(hex.trim_start_matches('#'), 16) {
+                Ok(value) if value <= 0xFFFFFF => Some(value),
+                _ => {
+                    self.status_message = Some(format!("Invalid color: {hex}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
         let mut font_style = 0u8;
         if self.style_bold {
             font_style |= 1;
