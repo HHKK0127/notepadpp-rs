@@ -178,7 +178,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ローカライズ（`localization.cpp` 相当）
     - `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
     - メニュー項目・ダイアログ（設定 / カラム / 比較 / 確認 / 行へ移動）・検索パネル・設定項目・ステータスバーを配線（UI 文字列を網羅）
-    - UI 言語の切替（Settings メニュー「UI Language…」）: `~/.config/notepadpp-rs/lang/*.json` を一覧し選択。選択は `config.lang` に保存し、起動時に適用
+    - UI 言語の切替（Settings メニュー「UI Language…」）: 日本語 (`ja`) は同梱の組み込み翻訳を利用でき、外部ファイルなしで選択可能。`~/.config/notepadpp-rs/lang/*.json` を置くと一覧に追加・上書きされる。選択は `config.lang` に保存し、起動時に適用
 - プラグインと仕上げ（M6、一部持ち越し）
   - プラグイン API（`npp-plugin`）
     - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
@@ -203,12 +203,12 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
     - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
     - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現（ポートは設定ディレクトリの `notepadpp-rs.port` に保存）
-    - `packaging/windows/install.bat` は管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs` へコピー、`HKCU\Software\Classes` へ関連付け登録、ユーザー PATH 追加）。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
+    - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
     - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
-    - Windows の署名付きインストーラ / MSI（現状は `install.bat` + `.reg` による簡易インストール）
+    - Windows のコード署名（インストーラ / EXE は未署名）
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
@@ -392,8 +392,8 @@ cargo deb
 - `--version` / `--help` に対応しています。
 - CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも含みます。
 - ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.88（`Cargo.toml` の `rust-version`）。
-- Windows: `cargo build --release --features windows -p npp-app` でビルドし、`packaging\windows\install.bat` で `%LOCALAPPDATA%\Programs\notepadpp-rs` へユーザー単位インストール（管理者権限不要）。`release.yml` の `windows-package` ジョブで CI 上のリリースビルドと `.exe` アップロードも自動化しています。
-- Windows 実機（Windows 11 / WSL2 ホスト）で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済みです。署名付きインストーラ / MSI は未対応です。
+- Windows: `cargo build --release --features windows -p npp-app` でビルドし、`packaging\windows\notepadpp-rs.iss` を Inno Setup 6 (`ISCC.exe`) でコンパイルして `target\installer\notepadpp-rs-setup-<version>.exe` を生成します（管理者権限不要のユーザー単位インストール、アイコン付きショートカット、関連付け、アンインストーラ）。`release.yml` の `windows-package` ジョブで CI 上のリリースビルド・インストーラ・`.exe` アップロードも自動化しています。
+- Windows 実機（Windows 11 / WSL2 ホスト）で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済みです。コード署名は未対応です。
 
 ## 移植方針
 Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。

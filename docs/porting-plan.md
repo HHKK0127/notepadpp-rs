@@ -105,7 +105,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
 - 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
-- 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラ `packaging/windows/install.bat` と関連付け `.reg` を同梱
+- 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`、アイコン・バージョン情報埋め込み）で生成。関連付けテンプレート `.reg` も同梱
 - 未対応（持ち越し）: X11 の実機（ランタイム）検証
 
 ### M7: 持ち越し機能（完了）

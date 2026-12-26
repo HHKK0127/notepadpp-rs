@@ -442,8 +442,30 @@ impl Localization {
             return Self::english();
         }
         let path = lang_dir().join(format!("{name}.json"));
-        Self::load(path).unwrap_or_else(|_| Self::english())
+        if let Ok(loc) = Self::load(path) {
+            return loc;
+        }
+        if name == "ja"
+            && let Some(loc) = builtin_language("ja")
+        {
+            return loc;
+        }
+        Self::english()
     }
+}
+
+/// Built-in translations bundled with the binary (available without any
+/// external `lang/*.json` file).
+const BUILTIN_LANGUAGES: &[(&str, &str)] =
+    &[("ja", include_str!("../../../docs/lang.example.json"))];
+
+fn builtin_language(name: &str) -> Option<Localization> {
+    let source = BUILTIN_LANGUAGES
+        .iter()
+        .find(|(id, _)| *id == name)
+        .map(|(_, src)| *src)?;
+    let file: LocalizationFile = serde_json::from_str(source).ok()?;
+    Some(Localization::from_map(name, file.strings))
 }
 
 /// Directory holding extra UI language files (`<config>/lang/*.json`).
@@ -455,8 +477,9 @@ pub fn lang_dir() -> std::path::PathBuf {
 /// (labelled by its file stem).
 pub fn available_languages() -> Vec<(String, std::path::PathBuf)> {
     let mut out = vec![(String::new(), std::path::PathBuf::new())];
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(lang_dir()) {
-        let mut files: Vec<_> = entries
+        files = entries
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -466,14 +489,25 @@ pub fn available_languages() -> Vec<(String, std::path::PathBuf)> {
             })
             .collect();
         files.sort();
-        for f in files {
-            let name = f
-                .file_stem()
+    }
+    let names: Vec<String> = files
+        .iter()
+        .map(|f| {
+            f.file_stem()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !name.is_empty() {
-                out.push((name, f));
-            }
+                .unwrap_or_default()
+        })
+        .collect();
+    // Built-in languages stay selectable even when no `lang/*.json` file
+    // exists (a user-provided file of the same name overrides the built-in).
+    for (id, _) in BUILTIN_LANGUAGES {
+        if !names.iter().any(|n| n == id) {
+            out.push(((*id).to_string(), std::path::PathBuf::new()));
+        }
+    }
+    for (f, name) in files.into_iter().zip(names) {
+        if !name.is_empty() {
+            out.push((name, f));
         }
     }
     out
@@ -554,6 +588,15 @@ mod tests {
         ] {
             assert_ne!(loc.get(key), key, "missing localization key: {key}");
         }
+    }
+
+    #[test]
+    fn builtin_japanese_is_available_without_lang_file() {
+        let ja = Localization::load_named("ja");
+        assert_eq!(ja.get("menu.file"), "ファイル");
+        assert_eq!(ja.get("status.ln"), "行");
+        let langs = available_languages();
+        assert!(langs.iter().any(|(name, _)| name == "ja"));
     }
 
     #[test]

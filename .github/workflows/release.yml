@@ -48,11 +48,24 @@ jobs:
       - name: Build Windows binary
         run: cargo build --release --features windows -p npp-app
 
-      - name: Upload Windows artifact
+      - name: Build Windows installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $env:NPP_VERSION = $version
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "packaging\windows\notepadpp-rs.iss"
+
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: notepadpp-rs-windows-exe
-          path: target/release/notepadpp-rs.exe
+          path: |
+            target/release/notepadpp-rs.exe
+            target/installer/notepadpp-rs-setup-*.exe
 
   publish:
     needs: [linux-package, windows-package]
@@ -70,3 +83,4 @@ jobs:
           files: |
             notepadpp-rs-linux-tarball/*.tar.gz
             notepadpp-rs-windows-exe/notepadpp-rs.exe
+            notepadpp-rs-windows-exe/notepadpp-rs-setup-*.exe

@@ -361,6 +361,8 @@ impl NotepadApp {
             .map(|(i, (name, _path))| {
                 let label = if name.is_empty() {
                     "English".to_string()
+                } else if name == "ja" {
+                    "日本語 (ja)".to_string()
                 } else {
                     name.clone()
                 };
@@ -450,7 +452,11 @@ impl NotepadApp {
             view.update(cx, |v, cx| v.set_localization(loc, cx));
         }
         self.ui_lang_open = false;
-        let label = if name.is_empty() { "English" } else { name };
+        let label = match name {
+            "" => "English",
+            "ja" => "日本語 (ja)",
+            other => other,
+        };
         self.status_message = Some(loc_format(self.loc.get("status.ui_language"), &[label]));
         self.focus_active(window, cx);
         cx.notify();

@@ -14,6 +14,9 @@ path = "src/main.rs"
 npp-core.workspace = true
 npp-ui.workspace = true
 
+[build-dependencies]
+embed-resource = "3.0"
+
 [features]
 default = []
 # Forward the X11 backend to the UI crate.

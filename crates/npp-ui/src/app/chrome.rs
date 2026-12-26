@@ -10,8 +10,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        #[cfg(not(target_os = "windows"))]
         let maximized = window.is_maximized();
-        div()
+        let mut bar = div()
             .flex()
             .items_center()
             .justify_between()
@@ -61,8 +62,12 @@ impl NotepadApp {
                             .child(label)
                     })),
             )
-            .child(window_drag_handle())
-            .child(
+            .child(window_drag_handle());
+        // Windows uses the native titlebar caption buttons; drawing our own
+        // here would duplicate minimize / maximize / close controls.
+        #[cfg(not(target_os = "windows"))]
+        {
+            bar = bar.child(
                 div()
                     .flex()
                     .flex_shrink_0()
@@ -93,7 +98,9 @@ impl NotepadApp {
                             this.request_quit(window, cx);
                         }),
                     )),
-            )
+            );
+        }
+        bar
     }
 
     /// Build a tooltip handler showing the localized command name and the
