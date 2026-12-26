@@ -28,5 +28,5 @@ serde_json.workspace = true
 default = []
 # Enable the X11 backend (needs libxkbcommon-x11-dev). Wayland is always on.
 x11 = ["gpui/x11", "gpui_platform/x11"]
-# Enable the Windows backend manifest (build on Windows with --features windows).
-windows = ["gpui/windows-manifest"]
+# Enable the Windows backend manifest and font-kit (build on Windows with --features windows).
+windows = ["gpui/windows-manifest", "gpui/font-kit", "gpui_platform/font-kit"]
