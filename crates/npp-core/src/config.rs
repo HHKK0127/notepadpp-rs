@@ -177,6 +177,15 @@ pub struct Config {
     /// Auto-close brackets and quotes while typing.
     #[serde(default = "default_true")]
     pub auto_close_brackets: bool,
+    /// Auto-close parentheses when the master switch is on.
+    #[serde(default = "default_true")]
+    pub auto_close_parentheses: bool,
+    /// Auto-close square brackets when the master switch is on.
+    #[serde(default = "default_true")]
+    pub auto_close_square_brackets: bool,
+    /// Auto-close braces when the master switch is on.
+    #[serde(default = "default_true")]
+    pub auto_close_braces: bool,
     /// Column where a right-edge indicator is drawn (0 = disabled).
     #[serde(default)]
     pub edge_column: usize,
@@ -269,6 +278,9 @@ impl Default for Config {
             show_whitespace: false,
             show_eol: false,
             auto_close_brackets: false,
+            auto_close_parentheses: true,
+            auto_close_square_brackets: true,
+            auto_close_braces: true,
             edge_column: 0,
             scroll_beyond_last_line: true,
             multi_line_tab: false,
