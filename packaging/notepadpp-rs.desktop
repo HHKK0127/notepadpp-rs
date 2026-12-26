@@ -5,6 +5,7 @@ GenericName=Text Editor
 Comment=Notepad++ port in Rust (GPUI)
 Exec=notepadpp-rs %F
 Icon=notepadpp-rs
+StartupWMClass=notepadpp-rs
 Terminal=false
 Categories=Utility;TextEditor;
 MimeType=text/plain;text/x-csrc;text/x-c++src;text/x-python;text/x-rust;

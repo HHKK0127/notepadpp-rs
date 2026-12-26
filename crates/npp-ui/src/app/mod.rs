@@ -1117,6 +1117,9 @@ pub fn run(files: Vec<PathBuf>) {
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Match packaging/notepadpp-rs.desktop so Wayland/X11 desktops
+                    // resolve the window icon and group the application.
+                    app_id: Some("notepadpp-rs".to_string()),
                     ..Default::default()
                 },
                 move |_window, cx| cx.new(move |cx| NotepadApp::new(cx, files)),
