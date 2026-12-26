@@ -1279,8 +1279,11 @@ impl Render for NotepadApp {
             .size_full()
             .bg(rgb(theme::chrome_bg()))
             .text_color(rgb(theme::text()))
-            .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
-            .children((!self.zen_mode).then(|| self.render_toolbar(cx)))
+            .children(
+                (!self.zen_mode && self.config.show_menu_bar)
+                    .then(|| self.render_menu_bar(window, cx)),
+            )
+            .children((!self.zen_mode && self.config.show_toolbar).then(|| self.render_toolbar(cx)))
             .children((!self.zen_mode && !self.config.tab_hide).then(|| self.render_tab_bar(cx)))
             .children(external_change_callout)
             .child(
@@ -1297,7 +1300,9 @@ impl Render for NotepadApp {
             )
             .children((!self.zen_mode).then_some(fif_panel).flatten())
             .children((!self.zen_mode).then_some(find_panel).flatten())
-            .children((!self.zen_mode).then(|| self.render_status_bar(cx)))
+            .children(
+                (!self.zen_mode && self.config.show_status_bar).then(|| self.render_status_bar(cx)),
+            )
             .children(status_menu)
             .children(menu_dropdown)
             .children(goto_dialog)

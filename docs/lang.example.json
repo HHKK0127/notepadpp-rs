@@ -105,7 +105,11 @@
     "opt.wrap": "折り返し検索",
     "opt.in_selection": "選択範囲内",
     "opt.backward": "後方検索",
-    "section.indentation": "インデント",
+    "section.indentation": "インデント"
+    "section.general": "一般",
+    "settings.show_menu_bar": "メニューバーを表示",
+    "settings.show_toolbar": "ツールバーを表示",
+    "settings.show_status_bar": "ステータスバーを表示",,
     "section.display": "表示",
     "section.new_docs": "新規文書",
     "section.misc": "その他",

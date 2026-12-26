@@ -216,6 +216,15 @@ pub struct Config {
     /// Use the first line of an untitled document as its tab name.
     #[serde(default)]
     pub use_first_line_as_tab_name: bool,
+    /// Show the menu bar.
+    #[serde(default = "default_true")]
+    pub show_menu_bar: bool,
+    /// Show the toolbar.
+    #[serde(default = "default_true")]
+    pub show_toolbar: bool,
+    /// Show the status bar.
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
     /// Lay out the tab bar vertically.
     #[serde(default)]
     pub tab_vertical: bool,
@@ -291,6 +300,9 @@ impl Default for Config {
             tab_double_click2_close: false,
             tab_drag_and_drop: true,
             use_first_line_as_tab_name: false,
+            show_menu_bar: true,
+            show_toolbar: true,
+            show_status_bar: true,
             tab_vertical: false,
             tab_hide: false,
             tab_quit_on_empty: false,

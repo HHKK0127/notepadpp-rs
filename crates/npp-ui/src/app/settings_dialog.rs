@@ -11,6 +11,9 @@ impl NotepadApp {
         let use_spaces = self.settings_draft.use_spaces;
         let auto_indent = self.settings_draft.auto_indent;
         let backspace_unindent = self.settings_draft.backspace_unindent;
+        let show_menu_bar = self.settings_draft.show_menu_bar;
+        let show_toolbar = self.settings_draft.show_toolbar;
+        let show_status_bar = self.settings_draft.show_status_bar;
         let show_line_numbers = self.settings_draft.show_line_numbers;
         let highlight_active_line = self.settings_draft.highlight_active_line;
         let auto_completion = self.settings_draft.auto_completion;
@@ -135,6 +138,43 @@ impl NotepadApp {
                             .gap(px(6.0))
                             .px(px(16.0))
                             .pb(px(8.0))
+                            .child(settings_section(self.loc.get("section.general")))
+                            .child(settings_row(
+                                self.loc.get("settings.show_menu_bar"),
+                                toggle_switch(
+                                    "set-menu-bar",
+                                    show_menu_bar,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_menu_bar =
+                                            !this.settings_draft.show_menu_bar;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.show_toolbar"),
+                                toggle_switch(
+                                    "set-toolbar",
+                                    show_toolbar,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_toolbar =
+                                            !this.settings_draft.show_toolbar;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.show_status_bar"),
+                                toggle_switch(
+                                    "set-status-bar",
+                                    show_status_bar,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_status_bar =
+                                            !this.settings_draft.show_status_bar;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
                             .child(settings_section(self.loc.get("section.indentation")))
                             .child(settings_row(
                                 self.loc.get("settings.tab_width"),
