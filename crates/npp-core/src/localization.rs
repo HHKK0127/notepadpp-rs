@@ -745,7 +745,9 @@ mod tests {
 
     #[test]
     fn builtin_japanese_is_available_without_lang_file() {
-        let ja = Localization::load_named("ja");
+        // Test the bundled table directly so parallel tests that temporarily
+        // set NPP_CONFIG_DIR cannot affect the result.
+        let ja = builtin_language("ja").expect("bundled ja localization");
         assert_eq!(ja.get("menu.file"), "ファイル");
         assert_eq!(ja.get("status.ln"), "行");
         let langs = available_languages();
