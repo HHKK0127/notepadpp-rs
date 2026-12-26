@@ -171,7 +171,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Help に「About notepadpp-rs」（バージョン・ライセンス・上流の表記）と移植計画への項目。Esc で閉じる
   - タブのドラッグ&ドロップ: タブの並べ替え、分割ビューのペイン間移動（`on_drag` / `on_drop`）
   - タブ操作（View メニュー）: ピン留め（`◆` 表示・閉じられない）/ タブ色のサイクル（上部にアクセント）/ タブは幅に応じて複数行に折り返し
-  - タブ右クリックメニュー: Close / Close All BUT This / Close All BUT Pinned / Close All to the Left・Right / Close All Unchanged / Pin・Unpin Tab / Save / Save As… / Reload（未保存時は確認）/ Open Containing Folder / Print / Copy Full File Path・Filename・Current Dir. Path / Move to Start・End / Apply Color 1〜5・Remove Color
+  - タブ右クリックメニュー: Close / Close All BUT This / Close All BUT Pinned / Close All to the Left・Right / Close All Unchanged / Pin・Unpin Tab / Save / Save As… / Reload（未保存時は確認）/ Open Containing Folder / Print / Copy Full File Path・Filename・Current Dir. Path / Move to Start・End / Apply Color 1〜5・Remove Color / ID 表示・Copy Document ID
   - 選択テキストのドラッグ移動: 選択範囲を掴んで別の位置へ移動（`npp-editor::move_selection_to`）
   - 文字列比較（Compare プラグイン相当、Alt+D / Tools メニュー）
     - `npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示

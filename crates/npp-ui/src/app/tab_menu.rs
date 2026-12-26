@@ -32,6 +32,7 @@ enum TabMenuAction {
     MoveToStart(usize),
     MoveToEnd(usize),
     SetColor(usize, Option<u8>),
+    CopyDocId(usize),
 }
 
 struct MenuRow {
@@ -40,6 +41,7 @@ struct MenuRow {
     checked: bool,
     enabled: bool,
     separator: bool,
+    info: bool,
 }
 
 impl MenuRow {
@@ -50,6 +52,18 @@ impl MenuRow {
             checked: false,
             enabled,
             separator: false,
+            info: false,
+        }
+    }
+
+    fn info_row(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: None,
+            checked: false,
+            enabled: false,
+            separator: false,
+            info: true,
         }
     }
 
@@ -65,6 +79,7 @@ impl MenuRow {
             checked: false,
             enabled: false,
             separator: true,
+            info: false,
         }
     }
 }
@@ -247,6 +262,12 @@ impl NotepadApp {
                     tab.color = color;
                 }
                 cx.notify();
+            }
+            TabMenuAction::CopyDocId(index) => {
+                if let Some(tab) = self.tabs.get(index) {
+                    let id = tab.doc_id.clone();
+                    self.copy_tab_text(id, cx);
+                }
             }
         }
     }
@@ -462,6 +483,13 @@ impl NotepadApp {
             color.is_some(),
             TabMenuAction::SetColor(index, None),
         ));
+        rows.push(MenuRow::separator());
+        rows.push(MenuRow::info_row(format!("ID: {}", tab.doc_id)));
+        rows.push(MenuRow::item(
+            "Copy Document ID",
+            true,
+            TabMenuAction::CopyDocId(index),
+        ));
         rows
     }
 
@@ -484,13 +512,29 @@ impl NotepadApp {
                     div()
                         .w_full()
                         .h(px(1.0))
-                        .my(px(3.0))
+                        .my(px(1.0))
                         .bg(rgb(theme::chrome_border()))
                         .into_any_element(),
                 );
                 continue;
             }
             item_count += 1;
+            if row.info {
+                rows.push(
+                    div()
+                        .id(("tab-menu-item", row_index))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(1.0))
+                        .text_color(rgb(theme::text_muted()))
+                        .child(div().w(px(12.0)))
+                        .child(row.label)
+                        .into_any_element(),
+                );
+                continue;
+            }
             let action = row.action;
             let mut item = div()
                 .id(("tab-menu-item", row_index))
@@ -498,7 +542,7 @@ impl NotepadApp {
                 .items_center()
                 .gap(px(6.0))
                 .px(px(10.0))
-                .py(px(2.0))
+                .py(px(1.0))
                 .rounded_md()
                 .child(div().w(px(12.0)).child(if row.checked { "✓" } else { "" }))
                 .child(row.label);
@@ -521,7 +565,7 @@ impl NotepadApp {
         let viewport = window.viewport_size();
         let width = 232.0_f32;
         let max_height = (f32::from(viewport.height) - 8.0).max(120.0);
-        let height = ((item_count as f32) * 27.0 + (sep_count as f32) * 8.0 + 12.0).min(max_height);
+        let height = ((item_count as f32) * 26.0 + (sep_count as f32) * 7.0 + 12.0).min(max_height);
         let max_x = (f32::from(viewport.width) - width - 4.0).max(4.0);
         let max_y = (f32::from(viewport.height) - height - 4.0).max(4.0);
         let x = f32::from(menu.pos.x).clamp(4.0, max_x);
