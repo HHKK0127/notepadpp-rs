@@ -128,12 +128,9 @@ impl Token {
 }
 
 /// Heredoc terminator carried across lines (`<<EOF … EOF`).
-///
-/// Stored inline (fixed capacity) so `LexState` stays `Copy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HeredocState {
-    term: [char; 16],
-    len: u8,
+    term: String,
     /// `<<-EOF`: leading tabs are stripped when matching the terminator.
     dash: bool,
     /// PHP heredoc: the terminator may be followed by `;`.
@@ -142,35 +139,25 @@ pub struct HeredocState {
 }
 
 impl HeredocState {
-    /// Start a heredoc with `term` (`None` when it is too long to store).
+    /// Start a heredoc with `term` (`None` when the terminator is empty).
     pub fn new(term: &str, dash: bool, semicolon: bool) -> Option<Self> {
-        let mut chars = ['\0'; 16];
-        let mut len = 0usize;
-        for c in term.chars() {
-            if len >= chars.len() {
-                return None;
-            }
-            chars[len] = c;
-            len += 1;
-        }
-        if len == 0 {
+        if term.is_empty() {
             return None;
         }
         Some(Self {
-            term: chars,
-            len: len as u8,
+            term: term.to_owned(),
             dash,
             semicolon,
             active: true,
         })
     }
 
-    pub fn is_active(self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active
     }
 
     /// Whether `line` is the terminator (optionally tab-stripped).
-    pub fn is_terminator(self, line: &str) -> bool {
+    pub fn is_terminator(&self, line: &str) -> bool {
         let line = line.trim_end_matches(['\r', '\n']);
         let line = if self.semicolon {
             line.trim_end().trim_end_matches(';')
@@ -182,12 +169,7 @@ impl HeredocState {
         } else {
             line.trim_end()
         };
-        candidate.chars().count() == self.len as usize
-            && candidate
-                .chars()
-                .zip(self.term.iter())
-                .take(self.len as usize)
-                .all(|(a, b)| a == *b)
+        candidate == self.term
     }
 }
 
@@ -202,7 +184,7 @@ pub enum Embedded {
 }
 
 /// Lexer state carried from one line to the next.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
     /// Inside a block comment that continues onto this line.
     pub in_block_comment: bool,
@@ -2163,6 +2145,18 @@ mod tests {
         let (tokens, state) = lexer.tokenize_line("EOF", state);
         assert_eq!(tokens[0].kind, TokenKind::String);
         assert!(!state.heredoc.is_active(), "terminator ends the heredoc");
+    }
+
+    #[test]
+    fn shell_heredoc_handles_long_terminator() {
+        let lexer = lexer("bash");
+        let term = "VERY_LONG_HEREDOC_TERMINATOR_1234567890";
+        let (_, state) = lexer.tokenize_line(&format!("cat <<{term}"), LexState::default());
+        assert!(state.heredoc.is_active());
+        let (_, state) = lexer.tokenize_line("body", state);
+        assert!(state.heredoc.is_active());
+        let (_, state) = lexer.tokenize_line(term, state);
+        assert!(!state.heredoc.is_active());
     }
 
     #[test]

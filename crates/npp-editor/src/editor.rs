@@ -180,7 +180,6 @@ impl EditorState {
         let mut doc = self.to_document();
         doc.save_to(path)?;
         self.path = Some(path.to_path_buf());
-        self.language = detect_language(Some(path));
         self.dirty = false;
         self.changed_lines.clear();
         Ok(())
@@ -2100,6 +2099,22 @@ mod tests {
         assert_eq!(ed.char_to_utf16(2), 3);
         assert_eq!(ed.utf16_to_char(3), 2);
         assert_eq!(ed.utf16_to_char(1), 1);
+    }
+
+    #[test]
+    fn save_keeps_user_selected_language() {
+        let dir = std::env::temp_dir().join(format!("npp-editor-lang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.txt");
+        let mut ed = editor_with("int main() {}\n");
+        ed.set_language_by_name("cpp");
+        ed.save_as(&path).unwrap();
+        assert_eq!(ed.language().name(), "cpp");
+        ed.set_cursor(ed.char_len(), false);
+        ed.insert_str("// x");
+        ed.save().unwrap();
+        assert_eq!(ed.language().name(), "cpp");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

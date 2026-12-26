@@ -1,5 +1,32 @@
 use std::path::PathBuf;
 
+/// Parse command-line arguments into `(force_new_instance, files)`.
+///
+/// Unknown options are rejected instead of being treated as file paths.
+fn parse_args(args: &[std::ffi::OsString]) -> Result<(bool, Vec<PathBuf>), String> {
+    let mut force_new_instance = false;
+    let mut files = Vec::new();
+    let mut positional_only = false;
+    for arg in args {
+        if !positional_only {
+            if arg == "--" {
+                positional_only = true;
+                continue;
+            }
+            if arg == "--new-instance" {
+                force_new_instance = true;
+                continue;
+            }
+            let text = arg.to_string_lossy();
+            if text.starts_with('-') && text != "-" {
+                return Err(format!("unknown option: {text}"));
+            }
+        }
+        files.push(PathBuf::from(arg));
+    }
+    Ok((force_new_instance, files))
+}
+
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
@@ -23,12 +50,13 @@ fn main() {
 
     // `--new-instance` forces a separate window (used by the tab menu's
     // "Move to New Instance" / "Open in New Instance").
-    let force_new_instance = args.iter().any(|a| a == "--new-instance");
-    let files: Vec<PathBuf> = args
-        .into_iter()
-        .filter(|a| a != "--new-instance")
-        .map(PathBuf::from)
-        .collect();
+    let (force_new_instance, files) = match parse_args(&args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("notepadpp-rs: {err}\nTry 'notepadpp-rs --help' for usage.");
+            std::process::exit(2);
+        }
+    };
 
     // Single-instance IPC: if another instance is already running and
     // multi-instance is off, send files to it and exit.  With no files
@@ -43,4 +71,35 @@ fn main() {
     }
 
     npp_ui::run(files);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn os(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_flags_and_files() {
+        let (force, files) = parse_args(&os(&["--new-instance", "a.txt"])).unwrap();
+        assert!(force);
+        assert_eq!(files, vec![PathBuf::from("a.txt")]);
+    }
+
+    #[test]
+    fn rejects_unknown_options() {
+        assert!(parse_args(&os(&["--bogus"])).is_err());
+        assert!(parse_args(&os(&["-z", "a.txt"])).is_err());
+    }
+
+    #[test]
+    fn double_dash_allows_dash_prefixed_files() {
+        let (force, files) = parse_args(&os(&["--", "-weird.txt"])).unwrap();
+        assert!(!force);
+        assert_eq!(files, vec![PathBuf::from("-weird.txt")]);
+    }
 }

@@ -1190,7 +1190,7 @@ impl EditorView {
         while states.len() <= last {
             let line_idx = states.len();
             let line = self.state.line(line_idx).unwrap_or_default();
-            let state = states.last().copied().unwrap_or_default();
+            let state = states.last().cloned().unwrap_or_default();
             let (tokens, next) = lexer.tokenize_line(&line, state);
             if line_idx >= first {
                 fresh[line_idx - first] = Some(tokens);
@@ -1207,7 +1207,7 @@ impl EditorView {
                     // `states[k]` is the state at the *end* of line k, i.e. the
                     // start of line k+1, so line i starts from `states[i-1]`.
                     let state = match i.checked_sub(1) {
-                        Some(prev) => states.get(prev).copied().unwrap_or_default(),
+                        Some(prev) => states.get(prev).cloned().unwrap_or_default(),
                         None => LexState::default(),
                     };
                     lexer.tokenize_line(&line, state).0

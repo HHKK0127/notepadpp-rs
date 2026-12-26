@@ -17,7 +17,7 @@
 
 use std::io;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Write `data` to `path` atomically.
 ///
@@ -51,8 +51,32 @@ enum ModePolicy {
     Private,
 }
 
+/// Resolve `path` to the file that should be replaced.
+///
+/// `canonicalize` fails for a symlink whose target does not exist yet; resolve
+/// symlinks manually so a dangling link is preserved and its target created.
+fn resolve_write_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&current) {
+                Ok(target) => {
+                    current = if target.is_absolute() {
+                        target
+                    } else {
+                        current.parent().unwrap_or(Path::new(".")).join(target)
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    current.canonicalize().unwrap_or(current)
+}
+
 fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Result<()> {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    let canonical = resolve_write_target(path);
     let parent = canonical.parent().unwrap_or(Path::new("."));
     let file_name = canonical
         .file_name()
@@ -196,6 +220,25 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_through_dangling_symlink_keeps_link() {
+        let dir = test_dir("dangling-symlink");
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        atomic_write(&link, b"payload").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must be preserved"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn atomic_write_private_creates_file_with_0600() {
         use std::os::unix::fs::PermissionsExt;

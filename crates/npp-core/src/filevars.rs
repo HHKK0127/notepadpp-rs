@@ -155,9 +155,9 @@ fn has_bom(data: &[u8]) -> bool {
 /// behind a stray NUL are still found (Notepad3's `_CopyScanBuffer`).
 fn parse_chunk(bytes: &[u8], has_signature: bool, opts: &ParseOptions) -> FileVariables {
     let mut fv = FileVariables::default();
-    let text: String = bytes
-        .iter()
-        .map(|&b| if b == 0 { ' ' } else { b as char })
+    let text: String = String::from_utf8_lossy(bytes)
+        .chars()
+        .map(|c| if c == '\0' { ' ' } else { c })
         .collect();
     // Every marker needs a `:` or `=` separator.
     if !text.contains([':', '=']) {
@@ -800,6 +800,19 @@ mod tests {
         assert_eq!(parse_c_int("0x1F"), Some(31));
         assert_eq!(parse_c_int("010"), Some(8));
         assert_eq!(parse_c_int("x"), None);
+    }
+
+    #[test]
+    fn utf8_multibyte_header_does_not_break_variables() {
+        let src = "// café\n// vim: set ts=2 :\n".as_bytes();
+        assert_eq!(parse(src).tab_width, Some(2));
+    }
+
+    #[test]
+    fn parse_chunk_does_not_mangle_utf8() {
+        let src = "// 日本語 comment\n// -*- tab-width: 3 -*-\n".as_bytes();
+        let fv = parse(src);
+        assert_eq!(fv.tab_width, Some(3));
     }
 
     #[test]

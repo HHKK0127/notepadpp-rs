@@ -31,6 +31,12 @@ const MAX_CELLS: usize = 4_000_000;
 /// Trailing newlines are preserved: `"a\nb\n"` (terminated) and
 /// `"a\nb"` (not terminated) produce different trailing-line entries.
 pub fn diff_lines(a: &str, b: &str) -> Vec<DiffLine> {
+    // Accept CRLF / CR input as well as LF: normalize line endings first so
+    // differences in line encoding alone do not mark every line as changed.
+    let a_norm = crate::eol::normalize_newlines(a);
+    let b_norm = crate::eol::normalize_newlines(b);
+    let a = a_norm.as_str();
+    let b = b_norm.as_str();
     // `split_terminator('\n')` splits on `\n` but drops the final empty
     // segment from a trailing `\n`, same as `lines()` behaviour.
     // To distinguish `"a\n"` from `"a"` we add an explicit trailing empty
@@ -224,6 +230,13 @@ mod tests {
         let deleted = diff.iter().find(|d| d.kind == DiffKind::Delete).unwrap();
         assert_eq!(deleted.text, "b");
         assert_eq!(deleted.a_line, Some(1));
+    }
+
+    #[test]
+    fn crlf_input_matches_lf_input() {
+        let diff = diff_lines("line1\r\nline2\r\n", "line1\nline2\n");
+        assert!(diff.iter().all(|d| d.kind == DiffKind::Equal));
+        assert_eq!(diff_counts(&diff), (3, 0, 0));
     }
 
     #[test]

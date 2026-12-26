@@ -291,6 +291,10 @@ fn parse_style(e: &quick_xml::events::BytesStart<'_>) -> StyleDef {
 
 fn parse_color(value: &str) -> Option<u32> {
     let value = value.trim();
+    let value = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
     if value.is_empty() {
         return None;
     }
@@ -428,6 +432,16 @@ mod tests {
         assert!(style.first_of(&["COMMENT LINE"]).is_some());
         assert!(style.first_of(&["NUMBER"]).is_some());
         assert!(style.default_style().is_some());
+    }
+
+    #[test]
+    fn parse_color_accepts_hex_prefix() {
+        assert_eq!(parse_color("112233"), Some(0x112233));
+        assert_eq!(parse_color("0x112233"), Some(0x112233));
+        assert_eq!(parse_color("0XABCDEF"), Some(0xABCDEF));
+        assert_eq!(parse_color(""), None);
+        assert_eq!(parse_color("0x"), None);
+        assert_eq!(parse_color("zz"), None);
     }
 
     #[test]

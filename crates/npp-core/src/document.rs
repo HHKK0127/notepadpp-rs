@@ -75,11 +75,12 @@ impl Document {
         }
     }
 
-    /// Build a document from in-memory text (assumed LF-normalized).
+    /// Build a document from in-memory text (CRLF/CR are normalized to LF).
     pub fn from_text(text: impl Into<String>) -> Self {
+        let text = eol::normalize_newlines(&text.into());
         Self {
             path: None,
-            text: text.into(),
+            text,
             ..Self::new()
         }
     }
@@ -151,7 +152,6 @@ impl Document {
         let path = path.as_ref();
         crate::atomic::atomic_write(path, self.to_bytes().as_slice())?;
         self.path = Some(path.to_path_buf());
-        self.language = language::detect_language(Some(path));
         Ok(())
     }
 
@@ -185,6 +185,7 @@ impl Document {
     /// automatically.  Use this method only when you want to replace the
     /// entire content at once (e.g., from an external source).
     pub fn set_text(&mut self, text: String) {
+        let text = eol::normalize_newlines(&text);
         self.line_endings = vec![self.eol; text.bytes().filter(|&b| b == b'\n').count()];
         self.text = text;
     }
@@ -286,9 +287,11 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("sample.rs");
         let mut doc = Document::from_text("fn main() {}\n");
+        doc.set_language(Language::from_name("cpp"));
         doc.save_to(&path).unwrap();
         assert_eq!(doc.path(), Some(path.as_path()));
-        assert_eq!(doc.language().short_name(), "Rust");
+        // Saving must not overwrite an explicitly selected language.
+        assert_eq!(doc.language().short_name(), "C++");
         let loaded = Document::load(&path).unwrap();
         assert_eq!(loaded.text(), "fn main() {}\n");
         assert_eq!(loaded.language().short_name(), "Rust");
@@ -315,6 +318,15 @@ mod tests {
         assert_eq!(doc.encoding(), Encoding::CodePage(1252));
         assert_eq!(doc.text(), "# coding: windows-1252\ncafé\n");
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn from_text_and_set_text_normalize_newlines() {
+        let mut doc = Document::from_text("a\r\nb\rc\n");
+        assert_eq!(doc.text(), "a\nb\nc\n");
+        doc.set_text("x\r\ny".to_string());
+        assert_eq!(doc.text(), "x\ny");
+        assert_eq!(doc.line_endings().len(), 1);
     }
 
     #[test]

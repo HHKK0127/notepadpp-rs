@@ -207,12 +207,17 @@ pub fn find_in_files(
         let Ok(bytes) = std::fs::read(path) else {
             return true;
         };
-        if bytes.contains(&0) {
+        let detected = crate::encoding::detect_encoding(&bytes);
+        let is_utf16 = matches!(
+            detected,
+            crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
+        );
+        if bytes.contains(&0) && !is_utf16 {
             return true;
         }
         files += 1;
-        let text = String::from_utf8_lossy(&bytes);
-        for (i, line) in text.lines().enumerate() {
+        let doc = crate::document::Document::from_bytes(&bytes);
+        for (i, line) in doc.text().lines().enumerate() {
             if let Ok(matches) = find_all(line, pattern, opts, None)
                 && !matches.is_empty()
             {
@@ -235,13 +240,13 @@ pub fn find_in_files(
 /// `false` to stop the walk. Hidden entries and VCS directories are skipped.
 /// Symlinks are followed but a visited-inode set prevents infinite loops.
 fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) -> bool) -> bool {
-    walk_files_inner(dir, visit, &mut Vec::new(), 0)
+    walk_files_inner(dir, visit, &mut std::collections::HashSet::new(), 0)
 }
 
 fn walk_files_inner(
     dir: &std::path::Path,
     visit: &mut impl FnMut(&std::path::Path) -> bool,
-    visited: &mut Vec<(u64, u64)>,
+    visited: &mut std::collections::HashSet<(u64, u64)>,
     depth: usize,
 ) -> bool {
     const MAX_DEPTH: usize = 64;
@@ -263,11 +268,10 @@ fn walk_files_inner(
             (0u64, 0u64)
         }
     });
-    if let Some(key) = tracked {
-        if visited.contains(&key) {
-            return true;
-        }
-        visited.push(key);
+    if let Some(key) = tracked
+        && !visited.insert(key)
+    {
+        return true;
     }
 
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -616,6 +620,38 @@ mod tests {
             find_all("abc", "(", &o, None),
             Err(FindError::InvalidRegex(_))
         ));
+    }
+
+    #[test]
+    fn find_in_files_decodes_utf16_and_latin1() {
+        use crate::encoding::{Encoding, encode};
+        let dir = std::env::temp_dir().join(format!("npp-fif-enc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("utf16le.txt"),
+            encode("日本語の検索\n", Encoding::Utf16Le),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("utf16be.txt"),
+            encode("日本語の検索\n", Encoding::Utf16Be),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("latin1.txt"),
+            encode("caf\u{00e9}\n", Encoding::Ansi),
+        )
+        .unwrap();
+        let o = opts();
+        let results = find_in_files(&dir, "日本語", &o, 10, 10);
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results.iter().any(|m| m.path.ends_with("utf16le.txt")));
+        assert!(results.iter().any(|m| m.path.ends_with("utf16be.txt")));
+        let results = find_in_files(&dir, "caf\u{00e9}", &o, 10, 10);
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert!(results[0].path.ends_with("latin1.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
