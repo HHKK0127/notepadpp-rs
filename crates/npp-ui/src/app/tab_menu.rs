@@ -4,9 +4,9 @@ use gpui::ClipboardItem;
 
 use super::*;
 
-/// Submenus of the tab context menu.
+/// Built-in submenus of the default tab context menu.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TabSubmenu {
+enum SubmenuKind {
     CloseMultipleTabs,
     OpenInto,
     CopyToClipboard,
@@ -19,7 +19,8 @@ pub(super) enum TabSubmenu {
 pub(super) struct TabMenu {
     pub index: usize,
     pub pos: gpui::Point<gpui::Pixels>,
-    pub submenu: Option<TabSubmenu>,
+    /// Index of the top-level row whose submenu is open.
+    pub submenu: Option<usize>,
 }
 
 /// An action chosen from the tab context menu.
@@ -58,6 +59,7 @@ enum TabMenuAction {
     SetColor(usize, Option<u8>),
 }
 
+#[derive(Clone)]
 enum MenuRow {
     Item {
         label: String,
@@ -68,7 +70,7 @@ enum MenuRow {
     Info(String),
     Submenu {
         label: String,
-        kind: TabSubmenu,
+        rows: Vec<MenuRow>,
     },
     Separator,
 }
@@ -101,10 +103,10 @@ impl MenuRow {
         Self::Info(label.into())
     }
 
-    fn submenu(label: impl Into<String>, kind: TabSubmenu) -> Self {
+    fn submenu(label: impl Into<String>, rows: Vec<MenuRow>) -> Self {
         Self::Submenu {
             label: label.into(),
-            kind,
+            rows,
         }
     }
 
@@ -140,6 +142,7 @@ impl NotepadApp {
         if self.split_open {
             self.focused_pane = Pane::Primary;
         }
+        self.tab_menu_custom = npp_core::load_tab_context_menu(&Config::config_dir());
         self.tab_menu = Some(TabMenu {
             index,
             pos,
@@ -848,7 +851,10 @@ impl NotepadApp {
             .unwrap_or(false);
         vec![
             MenuRow::item("Close", !pinned, TabMenuAction::Close(index)),
-            MenuRow::submenu("Close Multiple Tabs", TabSubmenu::CloseMultipleTabs),
+            MenuRow::submenu(
+                "Close Multiple Tabs",
+                self.tab_menu_submenu_rows(SubmenuKind::CloseMultipleTabs, index, cx),
+            ),
             MenuRow::item(
                 if pinned { "Unpin Tab" } else { "Pin Tab" },
                 true,
@@ -857,7 +863,10 @@ impl NotepadApp {
             MenuRow::separator(),
             MenuRow::item("Save", dirty || !has_path, TabMenuAction::Save(index)),
             MenuRow::item("Save As...", true, TabMenuAction::SaveAs(index)),
-            MenuRow::submenu("Open into", TabSubmenu::OpenInto),
+            MenuRow::submenu(
+                "Open into",
+                self.tab_menu_submenu_rows(SubmenuKind::OpenInto, index, cx),
+            ),
             MenuRow::item("Rename", path_exists, TabMenuAction::Rename(index)),
             MenuRow::item(
                 "Move to Recycle Bin",
@@ -880,9 +889,18 @@ impl NotepadApp {
                 file_read_only,
             ),
             MenuRow::separator(),
-            MenuRow::submenu("Copy to Clipboard", TabSubmenu::CopyToClipboard),
-            MenuRow::submenu("Move Document", TabSubmenu::MoveDocument),
-            MenuRow::submenu("Apply Color to Tab", TabSubmenu::ApplyColor),
+            MenuRow::submenu(
+                "Copy to Clipboard",
+                self.tab_menu_submenu_rows(SubmenuKind::CopyToClipboard, index, cx),
+            ),
+            MenuRow::submenu(
+                "Move Document",
+                self.tab_menu_submenu_rows(SubmenuKind::MoveDocument, index, cx),
+            ),
+            MenuRow::submenu(
+                "Apply Color to Tab",
+                self.tab_menu_submenu_rows(SubmenuKind::ApplyColor, index, cx),
+            ),
             MenuRow::separator(),
             MenuRow::info(format!("ID: {}", tab.doc_id)),
             MenuRow::item("Copy Document ID", true, TabMenuAction::CopyDocId(index)),
@@ -891,7 +909,7 @@ impl NotepadApp {
 
     fn tab_menu_submenu_rows(
         &self,
-        kind: TabSubmenu,
+        kind: SubmenuKind,
         index: usize,
         cx: &Context<Self>,
     ) -> Vec<MenuRow> {
@@ -916,7 +934,7 @@ impl NotepadApp {
             .any(|t| !t.pinned && !t.view.read(cx).state.is_dirty());
 
         match kind {
-            TabSubmenu::CloseMultipleTabs => vec![
+            SubmenuKind::CloseMultipleTabs => vec![
                 MenuRow::item(
                     "Close All BUT This",
                     count > 1,
@@ -943,7 +961,7 @@ impl NotepadApp {
                     TabMenuAction::CloseAllUnchanged,
                 ),
             ],
-            TabSubmenu::OpenInto => {
+            SubmenuKind::OpenInto => {
                 let explorer_label = if cfg!(target_os = "windows") {
                     "Open Containing Folder in Explorer"
                 } else {
@@ -978,7 +996,7 @@ impl NotepadApp {
                     ),
                 ]
             }
-            TabSubmenu::CopyToClipboard => vec![
+            SubmenuKind::CopyToClipboard => vec![
                 MenuRow::item(
                     "Copy Full File Path",
                     has_path,
@@ -996,7 +1014,7 @@ impl NotepadApp {
                 ),
                 MenuRow::item("Copy Document ID", true, TabMenuAction::CopyDocId(index)),
             ],
-            TabSubmenu::MoveDocument => vec![
+            SubmenuKind::MoveDocument => vec![
                 MenuRow::item(
                     "Move to Start",
                     index > 0,
@@ -1029,7 +1047,7 @@ impl NotepadApp {
                     TabMenuAction::OpenInNewInstance(index),
                 ),
             ],
-            TabSubmenu::ApplyColor => {
+            SubmenuKind::ApplyColor => {
                 let mut rows: Vec<MenuRow> = (0..5usize)
                     .map(|i| {
                         let palette_index = i as u8;
@@ -1051,6 +1069,90 @@ impl NotepadApp {
         }
     }
 
+    fn tab_menu_rows(&self, index: usize, cx: &Context<Self>) -> Vec<MenuRow> {
+        let default_rows = self.tab_menu_top_rows(index, cx);
+        if let Some(custom) = &self.tab_menu_custom {
+            self.custom_tab_menu_rows(custom, &default_rows)
+        } else {
+            default_rows
+        }
+    }
+
+    fn custom_tab_menu_rows(
+        &self,
+        items: &[npp_core::TabContextMenuItem],
+        default_rows: &[MenuRow],
+    ) -> Vec<MenuRow> {
+        let mut lookup = std::collections::HashMap::new();
+        collect_menu_lookup(default_rows, &mut lookup);
+        let mut top: Vec<MenuRow> = Vec::new();
+        for item in items {
+            if item.is_separator() {
+                if let Some(folder) = item.folder.as_deref() {
+                    let found = top.iter_mut().find_map(|row| match row {
+                        MenuRow::Submenu { label, rows } if label == folder => Some(rows),
+                        _ => None,
+                    });
+                    if let Some(rows) = found
+                        && !rows.is_empty()
+                        && !matches!(rows.last(), Some(MenuRow::Separator))
+                    {
+                        rows.push(MenuRow::Separator);
+                    }
+                } else if !top.is_empty() && !matches!(top.last(), Some(MenuRow::Separator)) {
+                    top.push(MenuRow::Separator);
+                }
+                continue;
+            }
+            let Some(key) = xml_item_key(item) else {
+                continue;
+            };
+            let Some(mut row) = lookup.get(key).cloned() else {
+                continue;
+            };
+            if let Some(alias) = &item.item_name_as
+                && let MenuRow::Item { label, .. } = &mut row
+            {
+                *label = alias.clone();
+            }
+            if let Some(folder) = item.folder.as_deref() {
+                if let Some(MenuRow::Submenu { rows, .. }) = top
+                    .iter_mut()
+                    .find(|row| matches!(row, MenuRow::Submenu { label, .. } if label == folder))
+                {
+                    rows.push(row);
+                } else {
+                    top.push(MenuRow::Submenu {
+                        label: folder.to_string(),
+                        rows: vec![row],
+                    });
+                }
+            } else {
+                top.push(row);
+            }
+        }
+        // Normalise separators at the edges of submenus and the top level.
+        for row in &mut top {
+            if let MenuRow::Submenu { rows, .. } = row {
+                while matches!(rows.last(), Some(MenuRow::Separator)) {
+                    rows.pop();
+                }
+                while matches!(rows.first(), Some(MenuRow::Separator)) {
+                    rows.remove(0);
+                }
+            }
+        }
+        top.retain(|row| !matches!(row, MenuRow::Submenu { rows, .. } if rows.is_empty()));
+        while matches!(top.last(), Some(MenuRow::Separator)) {
+            top.pop();
+        }
+        if top.is_empty() {
+            default_rows.to_vec()
+        } else {
+            top
+        }
+    }
+
     pub(super) fn render_tab_menu(
         &mut self,
         window: &mut Window,
@@ -1059,7 +1161,7 @@ impl NotepadApp {
         let Some(menu) = self.tab_menu else {
             return div().into_any_element();
         };
-        let top_rows = self.tab_menu_top_rows(menu.index, cx);
+        let top_rows = self.tab_menu_rows(menu.index, cx);
         let viewport = window.viewport_size();
         let vw = f32::from(viewport.width);
         let vh = f32::from(viewport.height);
@@ -1077,6 +1179,7 @@ impl NotepadApp {
         let menu_y = f32::from(menu.pos.y).clamp(4.0, max_y);
 
         let mut submenu_offset: Option<f32> = None;
+        let mut submenu_rows: Option<Vec<MenuRow>> = None;
         let mut top_children: Vec<gpui::AnyElement> = Vec::with_capacity(top_rows.len());
         for (row_index, row) in top_rows.into_iter().enumerate() {
             match row {
@@ -1101,10 +1204,11 @@ impl NotepadApp {
                         .child(label)
                         .into_any_element(),
                 ),
-                MenuRow::Submenu { label, kind } => {
-                    let is_open = menu.submenu == Some(kind);
+                MenuRow::Submenu { label, rows } => {
+                    let is_open = menu.submenu == Some(row_index);
                     if is_open {
                         submenu_offset = Some(offsets[row_index]);
+                        submenu_rows = Some(rows);
                     }
                     let mut row_el = div()
                         .id(("tab-menu-submenu", row_index))
@@ -1120,15 +1224,15 @@ impl NotepadApp {
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
                             if *hovered
                                 && let Some(menu) = this.tab_menu.as_mut()
-                                && menu.submenu != Some(kind)
+                                && menu.submenu != Some(row_index)
                             {
-                                menu.submenu = Some(kind);
+                                menu.submenu = Some(row_index);
                                 cx.notify();
                             }
                         }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                             if let Some(menu) = this.tab_menu.as_mut() {
-                                menu.submenu = Some(kind);
+                                menu.submenu = Some(row_index);
                                 cx.notify();
                             }
                         }))
@@ -1157,13 +1261,11 @@ impl NotepadApp {
         }
 
         let mut submenu_element: Option<gpui::AnyElement> = None;
-        if let Some(kind) = menu.submenu
-            && let Some(offset) = submenu_offset
-        {
-            let sub_rows = self.tab_menu_submenu_rows(kind, menu.index, cx);
+        if let (Some(offset), Some(rows)) = (submenu_offset, submenu_rows) {
             let mut sub_cursor = 5.0_f32;
-            let mut sub_children: Vec<gpui::AnyElement> = Vec::with_capacity(sub_rows.len());
-            for (row_index, row) in sub_rows.into_iter().enumerate() {
+            let mut sub_children: Vec<gpui::AnyElement> = Vec::with_capacity(rows.len());
+            for (row_index, row) in rows.into_iter().enumerate() {
+                sub_cursor += row.height();
                 match row {
                     MenuRow::Separator => sub_children.push(
                         div()
@@ -1186,9 +1288,14 @@ impl NotepadApp {
                             .child(label)
                             .into_any_element(),
                     ),
-                    MenuRow::Submenu { label, .. } => {
-                        sub_children.push(div().child(label).into_any_element())
-                    }
+                    MenuRow::Submenu { label, .. } => sub_children.push(
+                        div()
+                            .px(px(10.0))
+                            .py(px(1.0))
+                            .opacity(0.4)
+                            .child(label)
+                            .into_any_element(),
+                    ),
                     MenuRow::Item {
                         label,
                         action,
@@ -1204,7 +1311,6 @@ impl NotepadApp {
                         cx,
                     )),
                 }
-                sub_cursor += 24.0;
             }
             let sub_est_height = sub_cursor + 12.0;
             let mut sub_x = menu_x + MENU_WIDTH - 2.0;
@@ -1319,6 +1425,116 @@ impl NotepadApp {
         }
         item.into_any_element()
     }
+}
+
+fn collect_menu_lookup(
+    rows: &[MenuRow],
+    map: &mut std::collections::HashMap<&'static str, MenuRow>,
+) {
+    for row in rows {
+        match row {
+            MenuRow::Item { action, .. } => {
+                map.entry(action_key(*action))
+                    .or_insert_with(|| row.clone());
+            }
+            MenuRow::Submenu { rows, .. } => collect_menu_lookup(rows, map),
+            MenuRow::Info(_) | MenuRow::Separator => {}
+        }
+    }
+}
+
+fn action_key(action: TabMenuAction) -> &'static str {
+    match action {
+        TabMenuAction::Close(_) => "close",
+        TabMenuAction::CloseAllButThis(_) => "close_all_but_this",
+        TabMenuAction::CloseAllButPinned => "close_all_but_pinned",
+        TabMenuAction::CloseAllToLeft(_) => "close_left",
+        TabMenuAction::CloseAllToRight(_) => "close_right",
+        TabMenuAction::CloseAllUnchanged => "close_unchanged",
+        TabMenuAction::TogglePin(_) => "pin",
+        TabMenuAction::Save(_) => "save",
+        TabMenuAction::SaveAs(_) => "save_as",
+        TabMenuAction::Reload(_) => "reload",
+        TabMenuAction::OpenContainingFolder(_) => "open_folder",
+        TabMenuAction::OpenContainingFolderCmd(_) => "open_cmd",
+        TabMenuAction::OpenContainingFolderPowerShell(_) => "open_powershell",
+        TabMenuAction::OpenContainingFolderAsWorkspace(_) => "open_workspace",
+        TabMenuAction::OpenInDefaultViewer(_) => "open_viewer",
+        TabMenuAction::Rename(_) => "rename",
+        TabMenuAction::MoveToRecycleBin(_) => "trash",
+        TabMenuAction::Print(_) => "print",
+        TabMenuAction::ToggleReadOnly(_) => "toggle_readonly",
+        TabMenuAction::ToggleFileReadOnly(_) => "toggle_file_readonly",
+        TabMenuAction::CopyFullPath(_) => "copy_path",
+        TabMenuAction::CopyFilename(_) => "copy_filename",
+        TabMenuAction::CopyDirPath(_) => "copy_dir",
+        TabMenuAction::CopyDocId(_) => "copy_doc_id",
+        TabMenuAction::MoveToStart(_) => "move_start",
+        TabMenuAction::MoveToEnd(_) => "move_end",
+        TabMenuAction::MoveToOtherView(_) => "move_other_view",
+        TabMenuAction::CloneToOtherView(_) => "clone_other_view",
+        TabMenuAction::MoveToNewInstance(_) => "move_new_instance",
+        TabMenuAction::OpenInNewInstance(_) => "open_new_instance",
+        TabMenuAction::SetColor(_, Some(0)) => "color1",
+        TabMenuAction::SetColor(_, Some(1)) => "color2",
+        TabMenuAction::SetColor(_, Some(2)) => "color3",
+        TabMenuAction::SetColor(_, Some(3)) => "color4",
+        TabMenuAction::SetColor(_, Some(4)) => "color5",
+        TabMenuAction::SetColor(_, Some(_)) => "color_other",
+        TabMenuAction::SetColor(_, None) => "remove_color",
+    }
+}
+
+fn xml_item_key(item: &npp_core::TabContextMenuItem) -> Option<&'static str> {
+    if let Some(id) = item.id.as_deref()
+        && id != "0"
+    {
+        return match id {
+            "44048" => Some("pin"),
+            _ => None,
+        };
+    }
+    let name = item.menu_item.as_deref()?.trim();
+    Some(match name {
+        "Close" => "close",
+        "Close All but Active Document" | "Close All BUT This" => "close_all_but_this",
+        "Close All but Pinned Documents" => "close_all_but_pinned",
+        "Close All to the Left" => "close_left",
+        "Close All to the Right" => "close_right",
+        "Close All Unchanged" => "close_unchanged",
+        "Save" => "save",
+        "Save As..." => "save_as",
+        "Explorer" | "Open Containing Folder" | "Open Containing Folder in Explorer" => {
+            "open_folder"
+        }
+        "cmd" => "open_cmd",
+        "PowerShell" => "open_powershell",
+        "Folder as Workspace" => "open_workspace",
+        "Open in Default Viewer" => "open_viewer",
+        "Rename" | "Rename..." => "rename",
+        "Move to Recycle Bin" => "trash",
+        "Reload" | "Reload from Disk" => "reload",
+        "Print" | "Print..." => "print",
+        "Read-Only in Notepad++" | "Read-Only on Current Document" => "toggle_readonly",
+        "Read-Only Attribute in Windows" => "toggle_file_readonly",
+        "Copy Full File Path" | "Copy Current Full File Path" => "copy_path",
+        "Copy Filename" | "Copy Current Filename" => "copy_filename",
+        "Copy Current Dir. Path" => "copy_dir",
+        "Copy Document ID" => "copy_doc_id",
+        "Move to Start" => "move_start",
+        "Move to End" => "move_end",
+        "Move to Other View" => "move_other_view",
+        "Clone to Other View" => "clone_other_view",
+        "Move to New Instance" => "move_new_instance",
+        "Open in New Instance" => "open_new_instance",
+        "Apply Color 1" => "color1",
+        "Apply Color 2" => "color2",
+        "Apply Color 3" => "color3",
+        "Apply Color 4" => "color4",
+        "Apply Color 5" => "color5",
+        "Remove Color" => "remove_color",
+        _ => return None,
+    })
 }
 
 fn spawn_new_instance(path: Option<&std::path::Path>) -> std::io::Result<()> {

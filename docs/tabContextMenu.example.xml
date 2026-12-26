@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+Optional tab context menu customization (Notepad++ tabContextMenu.xml format).
+Copy to ~/.config/notepadpp-rs/tabContextMenu.xml to replace the default menu.
+Supported MenuItemName values (notepad++ names):
+  Close, Close All but Active Document, Close All but Pinned Documents,
+  Close All to the Left, Close All to the Right, Close All Unchanged,
+  Save, Save As..., Explorer, cmd, PowerShell, Folder as Workspace,
+  Open in Default Viewer, Rename..., Move to Recycle Bin, Reload from Disk,
+  Print..., Read-Only on Current Document, Read-Only Attribute in Windows,
+  Copy Current Full File Path, Copy Current Filename, Copy Current Dir. Path,
+  Move to Start, Move to End, Move to Other View, Clone to Other View,
+  Move to New Instance, Open in New Instance, Apply Color 1..5, Remove Color.
+  id="44048" = Pin/Unpin Tab, id="0" = separator.
+Unsupported items are ignored.
+-->
+<NotepadPlus>
+  <TabContextMenu>
+    <Item MenuEntryName="File" MenuItemName="Close"/>
+    <Item FolderName="Close Multiple Tabs" MenuEntryName="File" MenuItemName="Close All but Active Document" ItemNameAs="Close All BUT This"/>
+    <Item FolderName="Close Multiple Tabs" MenuEntryName="File" MenuItemName="Close All to the Left"/>
+    <Item FolderName="Close Multiple Tabs" MenuEntryName="File" MenuItemName="Close All to the Right"/>
+    <Item id="44048"/>
+    <Item MenuEntryName="File" MenuItemName="Save"/>
+    <Item MenuEntryName="File" MenuItemName="Save As..."/>
+    <Item FolderName="Open into" MenuEntryName="File" MenuItemName="Explorer" ItemNameAs="Open Containing Folder"/>
+    <Item FolderName="Open into" MenuEntryName="File" MenuItemName="Open in Default Viewer"/>
+    <Item MenuEntryName="File" MenuItemName="Rename..."/>
+    <Item MenuEntryName="File" MenuItemName="Reload from Disk"/>
+    <Item id="0"/>
+    <Item FolderName="Copy to Clipboard" MenuEntryName="Edit" MenuItemName="Copy Current Full File Path"/>
+    <Item FolderName="Copy to Clipboard" MenuEntryName="Edit" MenuItemName="Copy Current Filename"/>
+  </TabContextMenu>
+</NotepadPlus>

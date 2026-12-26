@@ -155,6 +155,8 @@ pub struct NotepadApp {
     pending_close_queue: Vec<String>,
     /// Open tab context menu (tab index + window position).
     tab_menu: Option<tab_menu::TabMenu>,
+    /// Parsed `<config_dir>/tabContextMenu.xml` when present.
+    tab_menu_custom: Option<Vec<npp_core::TabContextMenuItem>>,
     /// Rename dialog state.
     rename_open: bool,
     rename_index: Option<usize>,
@@ -324,6 +326,7 @@ impl NotepadApp {
             pending_delete: None,
             pending_close_queue: Vec::new(),
             tab_menu: None,
+            tab_menu_custom: None,
             rename_open: false,
             rename_index: None,
             rename_input: cx.new(|cx| TextInput::new("New file name", cx)),

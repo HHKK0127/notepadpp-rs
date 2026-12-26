@@ -33,6 +33,7 @@ pub mod remote;
 pub mod session;
 pub mod spell;
 pub mod style;
+pub mod tabmenu;
 pub mod udl;
 pub mod workspace;
 
@@ -52,3 +53,4 @@ pub use session::{Session, SessionTab};
 pub use style::{
     LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, load_user_styles, save_user_styles,
 };
+pub use tabmenu::{TabContextMenuItem, load_tab_context_menu, parse_tab_context_menu};
