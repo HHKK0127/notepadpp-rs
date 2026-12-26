@@ -2609,34 +2609,55 @@ impl NotepadApp {
         else {
             return;
         };
-        let (mut text, file_name, language, selection) = {
+        let (text, file_name, language, selection, selection_range) = {
             let v = view.read(cx);
             let sel = if v.state.has_selection() {
                 Some(v.state.selected_text())
             } else {
                 None
             };
+            let range = if v.state.has_selection() {
+                let (s, e) = v.state.selection();
+                Some((s.min(e), s.max(e)))
+            } else {
+                None
+            };
             (
                 v.state.text(),
-                v.state.file_name(),
+                v.state.file_name().map(|s| s.to_string()),
                 v.state.language().name().to_string(),
                 sel,
+                range,
             )
         };
-        let builtin_ok = {
-            let mut pctx = npp_plugin::PluginContext {
-                text: &mut text,
+        let new_text = {
+            let pctx = npp_plugin::PluginContext {
+                text: &text,
                 file_name,
                 language,
                 selection,
+                selection_range,
             };
-            self.plugins.run(plugin, command, &mut pctx).is_ok()
-        };
-        let new_text = if builtin_ok {
-            Some(text)
-        } else {
-            // Fall back to a dynamically loaded plugin.
-            self.dynamic_plugins.run(plugin, command, &text)
+            match self.plugins.run(plugin, command, &pctx) {
+                Ok(npp_plugin::PluginOutput::OverwriteDocument(t)) => Some(t),
+                Ok(npp_plugin::PluginOutput::ReplaceSelection(t)) => {
+                    if let Some((s, e)) = selection_range {
+                        let mut buf = text;
+                        buf.replace_range(s..e, &t);
+                        Some(buf)
+                    } else {
+                        Some(t)
+                    }
+                }
+                Ok(npp_plugin::PluginOutput::ShowInDialog(msg)) => {
+                    self.status_message = Some(format!("{plugin}: {msg}"));
+                    None
+                }
+                Err(_) => {
+                    // Fall back to a dynamically loaded plugin.
+                    self.dynamic_plugins.run(plugin, command, &text)
+                }
+            }
         };
         match new_text {
             Some(new_text) => {

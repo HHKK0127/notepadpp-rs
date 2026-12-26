@@ -1,13 +1,17 @@
 //! Minimal PDF writer used for "Print" (Notepad++'s `File > Print`).
 //!
 //! GPUI has no printing backend, so printing renders the document to a
-//! single-font (Courier) PDF that is written to disk and handed to the system
-//! viewer. This is a small, dependency-free PDF 1.4 writer covering one font
-//! and plain text only; characters outside Latin-1 are replaced with `?`.
+//! single-font PDF that is written to disk and handed to the system
+//! viewer. This is a small, dependency-free PDF 1.4 writer.
+//!
+//! The font uses `/Type0` with `/Identity-H` encoding and a common CJK
+//! font name (`/HeiseiMin-W3`).  Latin-1 characters are written as 1-byte
+//! literals; CJK characters are written as UTF-16BE hex strings.  Most
+//! PDF viewers have a CJK fallback font, so no font subset is embedded.
 //!
 //! # Limitations
 //!
-//! - Only Courier (WinAnsi encoding) — CJK characters become `?`.
+//! - No embedded font subset — the viewer must have a CJK font available.
 //! - Header, footer and page-range settings are not yet implemented.
 
 /// Print settings: paper size, margins, font size.
@@ -101,12 +105,19 @@ pub fn text_to_pdf(text: &str, title: &str, settings: Option<&PrintSettings>) ->
         kids.join(" ")
     );
     write_obj(&mut out, &mut offsets, 2, pages_body.as_bytes());
-    // 3: Font
+    // 3: Font — Type0 CIDFont with Identity-H encoding for CJK support.
+    // The font name is a standard CJK fallback that most PDF viewers recognise.
     write_obj(
         &mut out,
         &mut offsets,
         3,
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>",
+        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H \
+           /BaseFont /HeiseiMin-W3 \
+           /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 \
+             /BaseFont /HeiseiMin-W3 \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 5 >> \
+             /DW 1000 >>] \
+        >>",
     );
     // 4..: page content + page objects
     for (i, page_lines) in pages.iter().enumerate() {
@@ -184,6 +195,7 @@ fn write_obj(out: &mut Vec<u8>, offsets: &mut [usize], num: usize, body: &[u8]) 
 }
 
 /// One page's content stream: text at top-left margin, one `Tj` per line.
+/// Text is written as UTF-16BE hex strings for CJK compatibility.
 fn content_stream(lines: &[String], settings: &PrintSettings) -> Vec<u8> {
     let (_, ph) = settings.paper.dimensions();
     let top = ph - settings.margin_top;
@@ -197,12 +209,32 @@ fn content_stream(lines: &[String], settings: &PrintSettings) -> Vec<u8> {
         if i > 0 {
             buf.extend_from_slice(b"T*\n");
         }
-        buf.push(b'(');
-        buf.extend_from_slice(escape(line).as_bytes());
-        buf.extend_from_slice(b") Tj\n");
+        // Write as hex string (UTF-16BE) so CJK characters are preserved.
+        buf.push(b'<');
+        for ch in line.chars() {
+            for code_unit in encode_utf16_be(ch) {
+                buf.extend_from_slice(format!("{:04X}", code_unit).as_bytes());
+            }
+        }
+        buf.extend_from_slice(b"> Tj\n");
     }
     buf.extend_from_slice(b"ET");
     buf
+}
+
+/// Encode `ch` as UTF-16BE code units (1 or 2).
+fn encode_utf16_be(ch: char) -> Vec<u16> {
+    let mut units = Vec::new();
+    let code = ch as u32;
+    if code <= 0xFFFF {
+        units.push(code as u16);
+    } else {
+        // Supplementary character: encode as surrogate pair.
+        let s = code.wrapping_sub(0x10000);
+        units.push(0xD800 | (s >> 10) as u16);
+        units.push(0xDC00 | (s & 0x3FF) as u16);
+    }
+    units
 }
 
 /// Escape a string for a PDF literal string (Latin-1 only).
@@ -232,8 +264,14 @@ mod tests {
         assert!(pdf.starts_with(b"%PDF-1.4"));
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Type /Catalog"));
-        assert!(s.contains("/BaseFont /Courier"));
-        assert!(s.contains("(line one) Tj"));
+        assert!(s.contains("/BaseFont /HeiseiMin-W3"));
+        // Check for UTF-16BE hex text content (the CJK-capable format).
+        // "line one" in UTF-16BE: l=006C i=0069 n=006E e=0065 ' '=0020 o=006F n=006E e=0065
+        let hex_first_line = "006C0069006E00650020006F006E0065";
+        assert!(
+            s.contains(&format!("<{hex_first_line}> Tj")),
+            "expected hex string for 'line one' in PDF output:\n{s}"
+        );
         assert!(s.contains("%%EOF"));
         assert!(s.contains("/Count 1"));
     }

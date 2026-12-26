@@ -66,16 +66,28 @@ impl PluginCommand {
     }
 }
 
-/// What a plugin command may read and modify.
+/// What a plugin command may produce.
+pub enum PluginOutput {
+    /// Replace the entire document text.
+    OverwriteDocument(String),
+    /// Replace only the selected portion.
+    ReplaceSelection(String),
+    /// Show a result in a dialog or status bar (document is unchanged).
+    ShowInDialog(String),
+}
+
+/// What a plugin command may read.
 pub struct PluginContext<'a> {
-    /// The current document text (LF-normalized). Plugins may replace it.
-    pub text: &'a mut String,
+    /// The current document text (LF-normalized).
+    pub text: &'a str,
     /// The document's file name, if any.
     pub file_name: Option<String>,
     /// The detected language model name (e.g. `"cpp"`).
     pub language: String,
     /// Optional selected text (character range) if the host provides it.
     pub selection: Option<String>,
+    /// Character range of the selection in the document.
+    pub selection_range: Option<(usize, usize)>,
 }
 
 /// A Notepad++-style plugin.
@@ -92,7 +104,7 @@ pub trait Plugin: Send + Sync {
     fn commands(&self) -> Vec<PluginCommand>;
 
     /// Run `command_id`. Returning `Err` surfaces a status message.
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String>;
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String>;
 }
 
 /// Holds the registered plugins.
@@ -138,8 +150,8 @@ impl PluginRegistry {
         &self,
         plugin_name: &str,
         command_id: &str,
-        ctx: &mut PluginContext,
-    ) -> Result<(), String> {
+        ctx: &PluginContext,
+    ) -> Result<PluginOutput, String> {
         let plugin = self
             .plugins
             .iter()
@@ -195,16 +207,25 @@ impl Plugin for WhitespacePlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         match command_id {
-            "trim_trailing" => *ctx.text = map_lines(ctx.text, |l| l.trim_end().to_string()),
-            "trim_leading" => *ctx.text = map_lines(ctx.text, |l| l.trim_start().to_string()),
-            "trim_both" => *ctx.text = map_lines(ctx.text, |l| l.trim().to_string()),
-            "tabs_to_spaces" => *ctx.text = ctx.text.replace('\t', "    "),
-            "spaces_to_tabs" => *ctx.text = ctx.text.replace("    ", "\t"),
-            other => return Err(format!("unknown command: {other}")),
+            "trim_trailing" => Ok(PluginOutput::OverwriteDocument(map_lines(ctx.text, |l| {
+                l.trim_end().to_string()
+            }))),
+            "trim_leading" => Ok(PluginOutput::OverwriteDocument(map_lines(ctx.text, |l| {
+                l.trim_start().to_string()
+            }))),
+            "trim_both" => Ok(PluginOutput::OverwriteDocument(map_lines(ctx.text, |l| {
+                l.trim().to_string()
+            }))),
+            "tabs_to_spaces" => Ok(PluginOutput::OverwriteDocument(
+                ctx.text.replace('\t', "    "),
+            )),
+            "spaces_to_tabs" => Ok(PluginOutput::OverwriteDocument(
+                ctx.text.replace("    ", "\t"),
+            )),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 
@@ -229,7 +250,7 @@ impl Plugin for SortLinesPlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         let had_trailing = ctx.text.ends_with('\n');
         let mut lines: Vec<&str> = ctx.text.lines().collect();
         match command_id {
@@ -246,8 +267,7 @@ impl Plugin for SortLinesPlugin {
         if had_trailing {
             out.push('\n');
         }
-        *ctx.text = out;
-        Ok(())
+        Ok(PluginOutput::OverwriteDocument(out))
     }
 }
 
@@ -304,14 +324,15 @@ impl Plugin for CasePlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         match command_id {
-            "upper" => *ctx.text = ctx.text.to_uppercase(),
-            "lower" => *ctx.text = ctx.text.to_lowercase(),
-            "title" => *ctx.text = map_lines(ctx.text, title_case),
-            other => return Err(format!("unknown command: {other}")),
+            "upper" => Ok(PluginOutput::OverwriteDocument(ctx.text.to_uppercase())),
+            "lower" => Ok(PluginOutput::OverwriteDocument(ctx.text.to_lowercase())),
+            "title" => Ok(PluginOutput::OverwriteDocument(map_lines(
+                ctx.text, title_case,
+            ))),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 
@@ -335,16 +356,15 @@ impl Plugin for LineToolsPlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         let had_trailing = ctx.text.ends_with('\n');
         match command_id {
             "number" => {
-                *ctx.text = map_lines(ctx.text, |_| String::new());
                 let mut out = String::new();
                 for (i, line) in ctx.text.lines().enumerate() {
                     out.push_str(&format!("{:>4}  {}\n", i + 1, line));
                 }
-                *ctx.text = out;
+                Ok(PluginOutput::OverwriteDocument(out))
             }
             "reverse" => {
                 let mut lines: Vec<&str> = ctx.text.lines().collect();
@@ -353,7 +373,7 @@ impl Plugin for LineToolsPlugin {
                 if had_trailing {
                     out.push('\n');
                 }
-                *ctx.text = out;
+                Ok(PluginOutput::OverwriteDocument(out))
             }
             "remove_empty" => {
                 let lines: Vec<&str> = ctx.text.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -361,11 +381,10 @@ impl Plugin for LineToolsPlugin {
                 if had_trailing {
                     out.push('\n');
                 }
-                *ctx.text = out;
+                Ok(PluginOutput::OverwriteDocument(out))
             }
-            other => return Err(format!("unknown command: {other}")),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 
@@ -389,28 +408,24 @@ impl Plugin for StatisticsPlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         match command_id {
             "word_count" => {
                 let words = ctx.text.split_whitespace().count();
                 let chars = ctx.text.chars().count();
                 let lines = ctx.text.lines().count();
-                *ctx.text = format!(
-                    "Words: {}\nCharacters: {}\nLines: {}\nSelection: {}",
-                    words,
-                    chars,
-                    lines,
+                Ok(PluginOutput::ShowInDialog(format!(
+                    "Words: {words}\nCharacters: {chars}\nLines: {lines}\nSelection: {}",
                     ctx.selection.as_ref().map_or(0, |s| s.chars().count())
-                );
+                )))
             }
             "char_count" => {
                 let total = ctx.text.chars().count();
                 let non_space = ctx.text.chars().filter(|c| !c.is_whitespace()).count();
                 let sel_chars = ctx.selection.as_ref().map_or(0, |s| s.chars().count());
-                *ctx.text = format!(
-                    "Total characters: {}\nNon-whitespace: {}\nSelection: {} chars",
-                    total, non_space, sel_chars
-                );
+                Ok(PluginOutput::ShowInDialog(format!(
+                    "Total characters: {total}\nNon-whitespace: {non_space}\nSelection: {sel_chars} chars"
+                )))
             }
             "line_stats" => {
                 let lines: Vec<&str> = ctx.text.lines().collect();
@@ -418,14 +433,12 @@ impl Plugin for StatisticsPlugin {
                 let empty = lines.iter().filter(|l| l.trim().is_empty()).count();
                 let non_empty = total - empty;
                 let max_len = lines.iter().map(|l| l.len()).max().unwrap_or(0);
-                *ctx.text = format!(
-                    "Total lines: {}\nNon-empty: {}\nEmpty: {}\nMax line width: {}",
-                    total, non_empty, empty, max_len
-                );
+                Ok(PluginOutput::ShowInDialog(format!(
+                    "Total lines: {total}\nNon-empty: {non_empty}\nEmpty: {empty}\nMax line width: {max_len}"
+                )))
             }
-            other => return Err(format!("unknown command: {other}")),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 
@@ -450,27 +463,22 @@ impl Plugin for EncodePlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
-        let input = ctx.selection.as_ref().unwrap_or(ctx.text);
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
+        let input = ctx.selection.as_ref().map_or(ctx.text, |v| v.as_str());
         match command_id {
-            "base64_encode" => {
-                *ctx.text = base64_encode(input);
-            }
+            "base64_encode" => Ok(PluginOutput::ReplaceSelection(base64_encode(input))),
             "base64_decode" => {
                 let decoded =
                     base64_decode(input).map_err(|e| format!("Base64 decode error: {e}"))?;
-                *ctx.text = decoded;
+                Ok(PluginOutput::ReplaceSelection(decoded))
             }
-            "url_encode" => {
-                *ctx.text = url_encode(input);
-            }
+            "url_encode" => Ok(PluginOutput::ReplaceSelection(url_encode(input))),
             "url_decode" => {
                 let decoded = url_decode(input).map_err(|e| format!("URL decode error: {e}"))?;
-                *ctx.text = decoded;
+                Ok(PluginOutput::ReplaceSelection(decoded))
             }
-            other => return Err(format!("unknown command: {other}")),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 
@@ -610,20 +618,24 @@ impl Plugin for JoinSplitPlugin {
         ]
     }
 
-    fn run(&self, command_id: &str, ctx: &mut PluginContext) -> Result<(), String> {
+    fn run(&self, command_id: &str, ctx: &PluginContext) -> Result<PluginOutput, String> {
         let had_trailing = ctx.text.ends_with('\n');
         match command_id {
             "join" => {
                 let lines: Vec<&str> = ctx.text.lines().collect();
                 let joined = lines.join(" ");
-                *ctx.text = if had_trailing { joined + "\n" } else { joined };
+                Ok(PluginOutput::OverwriteDocument(if had_trailing {
+                    joined + "\n"
+                } else {
+                    joined
+                }))
             }
             "split_csv" => {
                 // Convert TSV to aligned columns (tab-separated input).
                 let rows: Vec<Vec<&str>> =
                     ctx.text.lines().map(|l| l.split('\t').collect()).collect();
                 if rows.is_empty() {
-                    return Ok(());
+                    return Ok(PluginOutput::OverwriteDocument(ctx.text.to_string()));
                 }
                 let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(0);
                 let mut widths = vec![0usize; col_count];
@@ -640,7 +652,7 @@ impl Plugin for JoinSplitPlugin {
                         }
                         out.push_str(cell);
                         if i < col_count - 1 {
-                            let pad = widths[i].saturating_sub(cell.len());
+                            let pad = widths[i].saturating_sub(cell.chars().count());
                             for _ in 0..pad {
                                 out.push(' ');
                             }
@@ -648,11 +660,10 @@ impl Plugin for JoinSplitPlugin {
                     }
                     out.push('\n');
                 }
-                *ctx.text = out;
+                Ok(PluginOutput::OverwriteDocument(out))
             }
-            other => return Err(format!("unknown command: {other}")),
+            other => Err(format!("unknown command: {other}")),
         }
-        Ok(())
     }
 }
 fn map_lines(text: &str, f: impl Fn(&str) -> String) -> String {
@@ -687,12 +698,21 @@ fn title_case(line: &str) -> String {
 mod tests {
     use super::*;
 
-    fn ctx<'a>(text: &'a mut String) -> PluginContext<'a> {
+    fn ctx(text: &str) -> PluginContext<'_> {
         PluginContext {
             text,
             file_name: None,
             language: "normal".to_string(),
             selection: None,
+            selection_range: None,
+        }
+    }
+
+    fn unwrap_doc(r: Result<PluginOutput, String>) -> String {
+        match r.unwrap() {
+            PluginOutput::OverwriteDocument(t) => t,
+            PluginOutput::ReplaceSelection(t) => t,
+            PluginOutput::ShowInDialog(t) => t,
         }
     }
 
@@ -720,50 +740,47 @@ mod tests {
     #[test]
     fn trim_trailing_whitespace() {
         let registry = registry_with_builtins();
-        let mut text = "a  \nb\t\nc".to_string();
-        registry
-            .run("Whitespace", "trim_trailing", &mut ctx(&mut text))
+        let output = registry
+            .run("Whitespace", "trim_trailing", &ctx("a  \nb\t\nc"))
             .unwrap();
-        assert_eq!(text, "a\nb\nc");
+        assert_eq!(unwrap_doc(Ok(output)), "a\nb\nc");
     }
 
     #[test]
     fn natural_sort_orders_numbers_numerically() {
         let registry = registry_with_builtins();
-        let mut text = "10\n2\n1-abc\n21-abc\n11-def\n".to_string();
-        registry
-            .run("Sort", "sort_natural", &mut ctx(&mut text))
+        let output = registry
+            .run(
+                "Sort",
+                "sort_natural",
+                &ctx("10\n2\n1-abc\n21-abc\n11-def\n"),
+            )
             .unwrap();
-        assert_eq!(text, "1-abc\n2\n10\n11-def\n21-abc\n");
+        assert_eq!(unwrap_doc(Ok(output)), "1-abc\n2\n10\n11-def\n21-abc\n");
     }
 
     #[test]
     fn sort_and_dedupe_lines() {
         let registry = registry_with_builtins();
-        let mut text = "b\na\nb\n".to_string();
-        registry
-            .run("Sort", "sort_asc", &mut ctx(&mut text))
-            .unwrap();
-        assert_eq!(text, "a\nb\nb\n");
-        registry.run("Sort", "dedupe", &mut ctx(&mut text)).unwrap();
-        assert_eq!(text, "a\nb\n");
+        let output = registry.run("Sort", "sort_asc", &ctx("b\na\nb\n")).unwrap();
+        assert_eq!(unwrap_doc(Ok(output)), "a\nb\nb\n");
+        let output = registry.run("Sort", "dedupe", &ctx("a\nb\nb\n")).unwrap();
+        assert_eq!(unwrap_doc(Ok(output)), "a\nb\n");
     }
 
     #[test]
     fn case_conversion() {
         let registry = registry_with_builtins();
-        let mut text = "hello world".to_string();
-        registry.run("Case", "upper", &mut ctx(&mut text)).unwrap();
-        assert_eq!(text, "HELLO WORLD");
-        registry.run("Case", "title", &mut ctx(&mut text)).unwrap();
-        assert_eq!(text, "Hello World");
+        let output = registry.run("Case", "upper", &ctx("hello world")).unwrap();
+        assert_eq!(unwrap_doc(Ok(output)), "HELLO WORLD");
+        let output = registry.run("Case", "title", &ctx("HELLO WORLD")).unwrap();
+        assert_eq!(unwrap_doc(Ok(output)), "Hello World");
     }
 
     #[test]
     fn unknown_plugin_and_command_error() {
         let registry = registry_with_builtins();
-        let mut text = "x".to_string();
-        assert!(registry.run("Nope", "x", &mut ctx(&mut text)).is_err());
-        assert!(registry.run("Case", "nope", &mut ctx(&mut text)).is_err());
+        assert!(registry.run("Nope", "x", &ctx("x")).is_err());
+        assert!(registry.run("Case", "nope", &ctx("x")).is_err());
     }
 }
