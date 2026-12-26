@@ -199,12 +199,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
-    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現（ポートは `config.json` の隣に `notepadpp-rs.port` として保存）。ファイル関連付けの `.reg` ファイルとインストーラスクリプトは `packaging/windows/` に同梱
+    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
+    - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現（ポートは設定ディレクトリの `notepadpp-rs.port` に保存）
+    - `packaging/windows/install.bat` は管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs` へコピー、`HKCU\Software\Classes` へ関連付け登録、ユーザー PATH 追加）。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
-    - Win32 の実機検証（CI の `windows-build` でコンパイルは検証済み）
     - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
+    - Windows の署名付きインストーラ / MSI（現状は `install.bat` + `.reg` による簡易インストール）
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
@@ -359,7 +361,8 @@ cargo deb
 - `--version` / `--help` に対応しています。
 - CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも含みます。
 - ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.88（`Cargo.toml` の `rust-version`）。
-- Win32 は実機未検証です（`--features windows` でビルド設定は用意済み。`release.yml` の `windows-package` ジョブで CI 上のリリースビルドと `.exe` アップロードを自動化）。
+- Windows: `cargo build --release --features windows -p npp-app` でビルドし、`packaging\windows\install.bat` で `%LOCALAPPDATA%\Programs\notepadpp-rs` へユーザー単位インストール（管理者権限不要）。`release.yml` の `windows-package` ジョブで CI 上のリリースビルドと `.exe` アップロードも自動化しています。
+- Windows 実機（Windows 11 / WSL2 ホスト）で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済みです。署名付きインストーラ / MSI は未対応です。
 
 ## 移植方針
 Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。

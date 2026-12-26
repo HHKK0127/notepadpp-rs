@@ -105,7 +105,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
 - 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
-- 未対応（持ち越し）: Win32 / X11 の実機（ランタイム）検証
+- 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラ `packaging/windows/install.bat` と関連付け `.reg` を同梱
+- 未対応（持ち越し）: X11 の実機（ランタイム）検証
 
 ### M7: 持ち越し機能（完了）
 - word wrap 本体: 可視行（visual row）モデルに統一し、折り返し時もスクロール・キャレット・マウス位置・選択・検索ハイライト・行番号が正しく動作
@@ -148,7 +149,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### M13: プラグイン・配布の完成（完了。実機検証は持ち越し）
 - 動的プラグイン: `~/.config/notepadpp-rs/plugins/*.so` を `libloading` で読み込み、C ABI（`npp_plugin_vtable`）で実行。例プラグイン `plugins/reverse` を同梱
 - 配布: `scripts/package-tarball.sh` で tarball を生成、`packaging/` に `.desktop` と SVG アイコン、`.github/workflows/release.yml` で `v*` タグ時に Release へ添付、`npp-app` に `[package.metadata.deb]`
-- Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証（実機のランタイム検証は持ち越し）
+- Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証。Windows は実機で GUI 起動を確認、X11 の実機検証は持ち越し
 
 ### M14: Lexilla 相当のレクサー本格移植（完了）
 - 全21段の subtask を実装。Lexilla 相当の字句解析をカバー。

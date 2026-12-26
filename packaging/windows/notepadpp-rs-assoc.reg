@@ -1,6 +1,11 @@
 Windows Registry Editor Version 5.00
 
-; notepadpp-rs — File Association and Shell Integration
+; notepadpp-rs — System-wide (all users) File Association and Shell Integration
+;
+; This template registers notepadpp-rs as the default handler for text files
+; for every user of the machine and requires administrator rights.
+; Paths assume the binary is at C:\Program Files\notepadpp-rs\notepadpp-rs.exe.
+; For a per-user install without administrator rights use install.bat instead.
 ;
 ; Import this file to register notepadpp-rs as the default editor for
 ; text files.  Adjust the path to notepadpp-rs.exe if you installed it
