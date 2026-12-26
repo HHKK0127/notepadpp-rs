@@ -31,6 +31,7 @@ mod settings_actions;
 mod settings_dialog;
 mod status_bar;
 mod style_dialog;
+mod tab_menu;
 mod tool_dialogs;
 mod tools_ui;
 pub use actions::*;
@@ -146,6 +147,12 @@ pub struct NotepadApp {
     external_change: Option<PathBuf>,
     /// Tab index waiting for the "save changes?" confirmation.
     pending_close: Option<usize>,
+    /// Tab index waiting for the reload confirmation (discard unsaved changes).
+    pending_reload: Option<usize>,
+    /// Doc IDs queued for a multi-tab close (waits for each dirty-tab prompt).
+    pending_close_queue: Vec<String>,
+    /// Open tab context menu (tab index + window position).
+    tab_menu: Option<tab_menu::TabMenu>,
     /// When true, Quit will proceed after pending_close resolves.
     pending_quit: bool,
     /// When set, a workspace load waits for pending_close to resolve.
@@ -307,6 +314,9 @@ impl NotepadApp {
             status_message: None,
             external_change: None,
             pending_close: None,
+            pending_reload: None,
+            pending_close_queue: Vec::new(),
+            tab_menu: None,
             pending_quit: false,
             pending_workspace: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
@@ -713,7 +723,13 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.style_dialog_open {
+        if self.tab_menu.is_some() {
+            self.tab_menu = None;
+            cx.notify();
+        } else if self.pending_reload.is_some() {
+            self.pending_reload = None;
+            cx.notify();
+        } else if self.style_dialog_open {
             self.style_dialog_open = false;
             self.focus_active(window, cx);
             cx.notify();
@@ -770,6 +786,7 @@ impl NotepadApp {
             self.pending_close = None;
             self.pending_quit = false;
             self.pending_workspace = None;
+            self.pending_close_queue.clear();
             cx.notify();
         } else if self.goto_open {
             self.goto_open = false;
@@ -948,6 +965,11 @@ impl Render for NotepadApp {
         let dialog = self
             .pending_close
             .map(|index| self.render_confirm_dialog(index, cx));
+        let reload_dialog = self
+            .pending_reload
+            .map(|index| self.render_reload_confirm(index, cx));
+        let show_tab_menu = self.tab_menu.is_some();
+        let tab_menu = show_tab_menu.then(|| self.render_tab_menu(window, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
         let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
         let style_dialog = self.style_dialog_open.then(|| self.render_style_dialog(cx));
@@ -1092,6 +1114,8 @@ impl Render for NotepadApp {
             .children(remote_dialog)
             .children(char_dialog)
             .children(dialog)
+            .children(reload_dialog)
+            .children(tab_menu)
     }
 }
 

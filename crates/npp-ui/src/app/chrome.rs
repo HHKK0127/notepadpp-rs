@@ -269,6 +269,12 @@ impl NotepadApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.activate_tab(i, window, cx)
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            this.open_tab_menu(i, event.position, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()

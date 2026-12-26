@@ -183,6 +183,11 @@ impl NotepadApp {
                                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.pending_close = None;
                                     this.close_tab(index, window, cx);
+                                    if !this.pending_quit && !this.pending_close_queue.is_empty() {
+                                        this.pending_close_queue.remove(0);
+                                        this.continue_close_tabs(window, cx);
+                                        return;
+                                    }
                                     if this.pending_quit {
                                         let still_dirty = this
                                             .tabs
@@ -212,7 +217,72 @@ impl NotepadApp {
                                     this.pending_close = None;
                                     this.pending_quit = false;
                                     this.pending_workspace = None;
+                                    this.pending_close_queue.clear();
                                     cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    pub(super) fn render_reload_confirm(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = self
+            .tabs
+            .get(index)
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
+            })
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(format!("Reload {name} and discard unsaved changes?"))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "reload-cancel",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.pending_reload = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Reload".to_string(),
+                                "reload-ok",
+                                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                    this.pending_reload = None;
+                                    this.reload_tab_from_disk(index, cx);
                                 }),
                             )),
                     ),

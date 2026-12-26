@@ -389,6 +389,36 @@ impl EditorView {
         }
     }
 
+    /// Replace the buffer after a reload from disk, clearing transient state
+    /// (search highlights, marks, folds, caches, scroll offset).
+    pub fn set_reloaded_state(&mut self, state: EditorState, cx: &mut Context<Self>) {
+        self.state = state;
+        self.marked_range = None;
+        self.is_selecting = false;
+        self.drag_start = None;
+        self.dragging_text = false;
+        self.rect_selecting = false;
+        self.scroll_y = px(0.0);
+        self.scroll_x = px(0.0);
+        self.search_matches.clear();
+        self.search_current = None;
+        self.mark_matches.clear();
+        self.smart_word = None;
+        self.smart_matches.clear();
+        self.smart_cache = None;
+        self.context_menu = None;
+        self.context_suggestions.clear();
+        self.completion = None;
+        self.collapsed.clear();
+        self.fold_cache = None;
+        self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.lex_cache = LexCache::default();
+        self.word_cache = None;
+        self.scrollbar_drag = None;
+        cx.notify();
+    }
+
     /// Record a macro step when recording is active.
     fn record(&mut self, step: MacroStep) {
         if self.macro_recording && !self.macro_playing {

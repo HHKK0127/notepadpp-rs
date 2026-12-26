@@ -556,6 +556,16 @@ impl NotepadApp {
                 self.pending_quit = false;
                 self.pending_workspace = None;
                 self.pending_close = None;
+                self.pending_close_queue.clear();
+                cx.notify();
+            }
+        } else if !self.pending_close_queue.is_empty() {
+            if saved {
+                self.pending_close_queue.remove(0);
+                self.continue_close_tabs(window, cx);
+            } else {
+                // Save was cancelled: keep the confirmation open so the user
+                // can still choose Don't Save or Cancel.
                 cx.notify();
             }
         }
