@@ -653,6 +653,7 @@ mod tests {
     #[test]
     fn save_and_load_connections() {
         let dir = std::env::temp_dir().join(format!("npp-ftp-{}", std::process::id()));
+        let previous = std::env::var_os("NPP_CONFIG_DIR");
         unsafe {
             std::env::set_var("NPP_CONFIG_DIR", dir.to_str().unwrap_or(""));
         }
@@ -670,6 +671,13 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "test-server");
         assert_eq!(loaded[0].host, "example.com");
+        // Restore the process-global variable so parallel tests are unaffected.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("NPP_CONFIG_DIR", value),
+                None => std::env::remove_var("NPP_CONFIG_DIR"),
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

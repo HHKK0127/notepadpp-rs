@@ -258,7 +258,10 @@ fn walk_files_inner(
             (m.dev(), m.ino())
         }
         #[cfg(not(unix))]
-        (0u64, 0u64)
+        {
+            let _ = m;
+            (0u64, 0u64)
+        }
     });
     if let Some(key) = tracked {
         if visited.contains(&key) {

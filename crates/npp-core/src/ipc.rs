@@ -38,7 +38,7 @@ fn write_path_list(stream: &mut impl Write, files: &[PathBuf]) -> std::io::Resul
             .try_into()
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path too long"))?;
         stream.write_all(&len.to_le_bytes())?;
-        stream.write_all(bytes)?;
+        stream.write_all(&bytes)?;
     }
     // Send a zero-length path as the EOF marker.
     stream.write_all(&0u32.to_le_bytes())
@@ -66,9 +66,9 @@ fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
 }
 
 #[cfg(unix)]
-fn path_to_bytes(p: &Path) -> &[u8] {
+fn path_to_bytes(p: &Path) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes()
+    p.as_os_str().as_bytes().to_vec()
 }
 
 #[cfg(unix)]
@@ -170,7 +170,7 @@ mod transport {
 #[cfg(windows)]
 mod transport {
     use super::*;
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -180,11 +180,14 @@ mod transport {
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
         let port_file = port_path(config_dir);
-        let port_str = std::fs::read_to_string(&port_file).ok()?;
-        let port: u16 = port_str.trim().parse().ok()?;
-        let Ok(mut stream) =
-            TcpStream::connect_timeout(&("127.0.0.1", port), Duration::from_secs(2))
-        else {
+        let Ok(port_str) = std::fs::read_to_string(&port_file) else {
+            return false;
+        };
+        let Ok(port) = port_str.trim().parse::<u16>() else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
             return false;
         };
         let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
@@ -198,9 +201,8 @@ mod transport {
         if port_file.exists() {
             if let Ok(port_str) = std::fs::read_to_string(&port_file) {
                 if let Ok(port) = port_str.trim().parse::<u16>() {
-                    if TcpStream::connect_timeout(&("127.0.0.1", port), Duration::from_secs(1))
-                        .is_ok()
-                    {
+                    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                    if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
                         return;
                     }
                 }
@@ -386,7 +388,7 @@ mod tests {
         let received = acceptor.join().unwrap();
         assert_eq!(received, sent);
 
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
