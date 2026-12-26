@@ -681,9 +681,11 @@ impl NotepadApp {
                 v
             }
             5 => {
+                let excluded = &self.config.excluded_languages;
                 let mut v: Vec<Row> = LanguageTable::embedded()
                     .all()
                     .iter()
+                    .filter(|def| !excluded.iter().any(|name| name == &def.name))
                     .map(|def| {
                         (
                             MenuCommand::Language(Language::from_name(&def.name)),

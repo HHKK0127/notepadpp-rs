@@ -136,6 +136,7 @@ enum SettingsPicker {
     Encoding,
     Language,
     IndentLanguage,
+    ExcludeLanguage,
     Font,
 }
 
@@ -204,9 +205,16 @@ pub struct NotepadApp {
     settings_draft: Config,
     settings_font_input: gpui::Entity<TextInput>,
     settings_dir_input: gpui::Entity<TextInput>,
+    settings_backup_dir_input: gpui::Entity<TextInput>,
+    settings_delimiter_chars_input: gpui::Entity<TextInput>,
+    settings_uri_schemes_input: gpui::Entity<TextInput>,
+    settings_cloud_path_input: gpui::Entity<TextInput>,
+    settings_search_custom_input: gpui::Entity<TextInput>,
     settings_picker: SettingsPicker,
     /// Language whose indentation override is edited in Preferences.
     settings_indent_language: String,
+    /// Language whose Language-menu visibility is edited in Preferences.
+    settings_excluded_language: String,
     /// Whether the function-list side panel is shown.
     outline_open: bool,
     /// Whether the document map (minimap) is shown.
@@ -379,8 +387,14 @@ impl NotepadApp {
             settings_draft: Config::default(),
             settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
             settings_dir_input: cx.new(|cx| TextInput::new("Default directory", cx)),
+            settings_backup_dir_input: cx.new(|cx| TextInput::new("Backup directory", cx)),
+            settings_delimiter_chars_input: cx.new(|cx| TextInput::new("Word characters", cx)),
+            settings_uri_schemes_input: cx.new(|cx| TextInput::new("URI schemes", cx)),
+            settings_cloud_path_input: cx.new(|cx| TextInput::new("Cloud path", cx)),
+            settings_search_custom_input: cx.new(|cx| TextInput::new("Search URL", cx)),
             settings_picker: SettingsPicker::None,
             settings_indent_language: "normal".to_string(),
+            settings_excluded_language: "normal".to_string(),
             outline_open: false,
             document_map_open: false,
             map_cache: None,

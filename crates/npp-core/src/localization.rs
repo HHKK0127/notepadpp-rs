@@ -374,6 +374,36 @@ impl Localization {
             ("engine.yahoo", "Yahoo!"),
             ("engine.stackoverflow", "Stack Overflow"),
             ("engine.custom", "Custom"),
+            (
+                "settings.auto_completion_ignore_numbers",
+                "Ignore numeric prefixes in autocomplete",
+            ),
+            (
+                "settings.auto_completion_tab_confirm",
+                "Confirm autocomplete with Tab",
+            ),
+            ("settings.auto_completion_brief", "Brief autocomplete list"),
+            (
+                "settings.auto_completion_func_params",
+                "Function parameter hints",
+            ),
+            (
+                "settings.backup_use_custom_dir",
+                "Use custom backup directory",
+            ),
+            ("settings.backup_dir", "Backup directory"),
+            (
+                "settings.delimiter_chars_added",
+                "Additional word characters",
+            ),
+            ("settings.excluded_language", "Language for menu exclusion"),
+            (
+                "settings.hide_excluded_language",
+                "Hide this language from Language menu",
+            ),
+            ("settings.cloud_path", "Cloud settings path"),
+            ("settings.uri_schemes", "Customized URI schemes"),
+            ("settings.search_engine_custom", "Custom search URL"),
             ("section.logging", "Logging"),
             ("settings.log_enabled", "Write log file"),
             ("settings.log_level", "Log level"),

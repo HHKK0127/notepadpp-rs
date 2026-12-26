@@ -21,6 +21,10 @@ impl NotepadApp {
         let auto_completion = self.settings_draft.auto_completion;
         let auto_completion_min = self.settings_draft.auto_completion_min_chars;
         let completion_enter = self.settings_draft.auto_completion_enter_confirm;
+        let completion_ignore_numbers = self.settings_draft.auto_completion_ignore_numbers;
+        let completion_tab_confirm = self.settings_draft.auto_completion_tab_confirm;
+        let completion_brief = self.settings_draft.auto_completion_brief;
+        let completion_func_params = self.settings_draft.auto_completion_func_params;
         let completion_source = self.settings_draft.auto_completion_source;
         let spell_check = self.settings_draft.spell_check;
         let edge_column = self.settings_draft.edge_column;
@@ -52,6 +56,19 @@ impl NotepadApp {
         let auto_close_braces = self.settings_draft.auto_close_braces;
         let auto_save = self.settings_draft.auto_save;
         let backup_on_save = self.settings_draft.backup_on_save;
+        let backup_use_custom_dir = self.settings_draft.backup_use_custom_dir;
+        let excluded_language_selected = self
+            .settings_draft
+            .excluded_languages
+            .contains(&self.settings_excluded_language);
+        let excluded_language_label = {
+            let language = Language::from_name(&self.settings_excluded_language);
+            if language == Language::plain() {
+                self.loc.get("lang.normal").to_string()
+            } else {
+                language.short_name().to_string()
+            }
+        };
         let auto_save_secs = self.settings_draft.auto_save_interval_secs;
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
@@ -1107,6 +1124,38 @@ impl NotepadApp {
                                     }),
                                 ),
                             ))
+                            .child(settings_row(
+                                self.loc.get("settings.excluded_language"),
+                                picker_button(
+                                    excluded_language_label,
+                                    "set-excluded-lang-pick",
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_picker = SettingsPicker::ExcludeLanguage;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.hide_excluded_language"),
+                                toggle_switch(
+                                    "set-excluded-lang-toggle",
+                                    excluded_language_selected,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let language = this.settings_excluded_language.clone();
+                                        if let Some(index) = this
+                                            .settings_draft
+                                            .excluded_languages
+                                            .iter()
+                                            .position(|item| item == &language)
+                                        {
+                                            this.settings_draft.excluded_languages.remove(index);
+                                        } else {
+                                            this.settings_draft.excluded_languages.push(language);
+                                        }
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
                             .child(settings_section(self.loc.get("section.date_time")))
                             .child(settings_row(
                                 self.loc.get("settings.date_time_reverse"),
@@ -1156,6 +1205,17 @@ impl NotepadApp {
                                         cx.notify();
                                     }),
                                 ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.delimiter_chars_added"),
+                                div()
+                                    .w(px(280.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_delimiter_chars_input.clone()),
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.delimiter_pair"),
@@ -1343,6 +1403,28 @@ impl NotepadApp {
                                     }),
                                 ),
                             ))
+                            .child(settings_row(
+                                self.loc.get("settings.cloud_path"),
+                                div()
+                                    .w(px(280.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_cloud_path_input.clone()),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.uri_schemes"),
+                                div()
+                                    .w(px(280.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_uri_schemes_input.clone()),
+                            ))
                             .child(settings_section(self.loc.get("section.search_engine")))
                             .child(settings_row(
                                 self.loc.get("settings.search_engine"),
@@ -1385,6 +1467,17 @@ impl NotepadApp {
                                         },
                                     ),
                                 ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.search_engine_custom"),
+                                div()
+                                    .w(px(280.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_search_custom_input.clone()),
                             ))
                             .child(settings_section(self.loc.get("section.tabbar")))
                             .child(settings_row(
@@ -1782,6 +1875,54 @@ impl NotepadApp {
                                 ),
                             ))
                             .child(settings_row(
+                                self.loc.get("settings.auto_completion_ignore_numbers"),
+                                toggle_switch(
+                                    "set-ac-ignore-numbers",
+                                    completion_ignore_numbers,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_ignore_numbers =
+                                            !this.settings_draft.auto_completion_ignore_numbers;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_tab_confirm"),
+                                toggle_switch(
+                                    "set-ac-tab-confirm",
+                                    completion_tab_confirm,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_tab_confirm =
+                                            !this.settings_draft.auto_completion_tab_confirm;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_brief"),
+                                toggle_switch(
+                                    "set-ac-brief",
+                                    completion_brief,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_brief =
+                                            !this.settings_draft.auto_completion_brief;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_func_params"),
+                                toggle_switch(
+                                    "set-ac-func-params",
+                                    completion_func_params,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_func_params =
+                                            !this.settings_draft.auto_completion_func_params;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
                                 self.loc.get("settings.auto_completion_min_chars"),
                                 stepper(
                                     auto_completion_min.to_string(),
@@ -1850,6 +1991,29 @@ impl NotepadApp {
                                         cx.notify();
                                     }),
                                 ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backup_use_custom_dir"),
+                                toggle_switch(
+                                    "set-backup-custom-dir",
+                                    backup_use_custom_dir,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.backup_use_custom_dir =
+                                            !this.settings_draft.backup_use_custom_dir;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backup_dir"),
+                                div()
+                                    .w(px(280.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_backup_dir_input.clone()),
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_save"),
@@ -2166,6 +2330,31 @@ impl NotepadApp {
                     .collect();
                 ("Indentation language", items)
             }
+            SettingsPicker::ExcludeLanguage => {
+                let current = Language::from_name(&self.settings_excluded_language);
+                let table = LanguageTable::embedded();
+                let items = table
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        let language = Language::from_name(&def.name);
+                        menu_item(
+                            def.short_name.clone(),
+                            language == current,
+                            ("set-excluded-lang-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_excluded_language = language.name().to_string();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .w(px(180.0))
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Language to hide from menu", items)
+            }
             SettingsPicker::Font => {
                 let current = self.settings_font_input.read(cx).value().to_string();
                 let families = crate::fonts::available_families();
@@ -2205,7 +2394,9 @@ impl NotepadApp {
         };
 
         let picker_width = match self.settings_picker {
-            SettingsPicker::Language | SettingsPicker::IndentLanguage => 780.0,
+            SettingsPicker::Language
+            | SettingsPicker::IndentLanguage
+            | SettingsPicker::ExcludeLanguage => 780.0,
             SettingsPicker::Font => 420.0,
             _ => 320.0,
         };

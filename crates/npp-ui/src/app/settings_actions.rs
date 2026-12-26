@@ -12,12 +12,28 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.read(cx).state.language().name().to_string())
             .unwrap_or_else(|| self.settings_draft.default_language.clone());
+        self.settings_excluded_language = self.settings_draft.default_language.clone();
         let font = self.settings_draft.font_name.clone();
         self.settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
         let dir = self.settings_draft.default_dir.clone();
         self.settings_dir_input
             .update(cx, |input, cx| input.set_value(dir, cx));
+        let backup_dir = self.settings_draft.backup_dir.clone();
+        self.settings_backup_dir_input
+            .update(cx, |input, cx| input.set_value(backup_dir, cx));
+        let delim = self.settings_draft.delimiter_word_chars_added.clone();
+        self.settings_delimiter_chars_input
+            .update(cx, |input, cx| input.set_value(delim, cx));
+        let schemes = self.settings_draft.uri_customized_schemes.clone();
+        self.settings_uri_schemes_input
+            .update(cx, |input, cx| input.set_value(schemes, cx));
+        let cloud = self.settings_draft.cloud_path.clone();
+        self.settings_cloud_path_input
+            .update(cx, |input, cx| input.set_value(cloud, cx));
+        let search = self.settings_draft.search_engine_custom.clone();
+        self.settings_search_custom_input
+            .update(cx, |input, cx| input.set_value(search, cx));
         self.settings_picker = SettingsPicker::None;
         self.settings_open = true;
         self.status_menu = None;
@@ -51,12 +67,40 @@ impl NotepadApp {
             .update(cx, |input, cx| input.set_value(font, cx));
         self.settings_dir_input
             .update(cx, |input, cx| input.set_value(String::new(), cx));
+        for (input, value) in [
+            (&self.settings_backup_dir_input, String::new()),
+            (&self.settings_delimiter_chars_input, String::new()),
+            (
+                &self.settings_uri_schemes_input,
+                npp_core::config::Config::default().uri_customized_schemes,
+            ),
+            (&self.settings_cloud_path_input, String::new()),
+            (&self.settings_search_custom_input, String::new()),
+        ] {
+            input.update(cx, |input, cx| input.set_value(value, cx));
+        }
         cx.notify();
     }
 
     pub(super) fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_draft.font_name = self.settings_font_input.read(cx).value().to_string();
         self.settings_draft.default_dir = self.settings_dir_input.read(cx).value().to_string();
+        self.settings_draft.backup_dir =
+            self.settings_backup_dir_input.read(cx).value().to_string();
+        self.settings_draft.delimiter_word_chars_added = self
+            .settings_delimiter_chars_input
+            .read(cx)
+            .value()
+            .to_string();
+        self.settings_draft.uri_customized_schemes =
+            self.settings_uri_schemes_input.read(cx).value().to_string();
+        self.settings_draft.cloud_path =
+            self.settings_cloud_path_input.read(cx).value().to_string();
+        self.settings_draft.search_engine_custom = self
+            .settings_search_custom_input
+            .read(cx)
+            .value()
+            .to_string();
         self.config = self.settings_draft.clone();
         let saved = self.config.save();
         npp_core::logging::set_level(self.config.log_level);
@@ -96,6 +140,11 @@ impl NotepadApp {
             self.goto_input.clone(),
             self.settings_font_input.clone(),
             self.settings_dir_input.clone(),
+            self.settings_backup_dir_input.clone(),
+            self.settings_delimiter_chars_input.clone(),
+            self.settings_uri_schemes_input.clone(),
+            self.settings_cloud_path_input.clone(),
+            self.settings_search_custom_input.clone(),
             self.column_text_input.clone(),
             self.macro_name_input.clone(),
             self.run_command.clone(),
