@@ -785,4 +785,20 @@ mod tests {
         assert_eq!(parse_c_int("010"), Some(8));
         assert_eq!(parse_c_int("x"), None);
     }
+
+    #[test]
+    fn tail_overrides_head() {
+        // Create a file with an Emacs `tab-width` in the header and a Vim
+        // modeline with a different `ts` in the tail.  The tail must win.
+        let head = b"/* -*- tab-width: 8 -*- */\n";
+        let modeline = b"\n// vim: set ts=4 :";
+        let filler_len = 600usize.saturating_sub(head.len() + modeline.len());
+        let mut data = Vec::with_capacity(600);
+        data.extend_from_slice(head);
+        data.resize(data.len() + filler_len, b'\n');
+        data.extend_from_slice(modeline);
+        assert_eq!(data.len(), 600);
+        let fv = parse(&data);
+        assert_eq!(fv.tab_width, Some(4), "Vim modeline in tail should override Emacs in head");
+    }
 }

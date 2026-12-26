@@ -196,4 +196,30 @@ mod tests {
         assert_eq!(got["b"], "hello");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn atomic_write_private_creates_file_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private-create");
+        let path = dir.join("secret.txt");
+        atomic_write_private_str(&path, "sensitive").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "new private file should be 0600, got {mode:o}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_private_upgrades_existing_file_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private-upgrade");
+        let path = dir.join("old-config.json");
+        // Create a file with permissive permissions (simulating an upgrade).
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // Overwrite with private write — must force 0600.
+        atomic_write_private_str(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "private write should upgrade 0644→0600, got {mode:o}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

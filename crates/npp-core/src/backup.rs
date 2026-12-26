@@ -216,4 +216,22 @@ mod tests {
         assert!(mgr.list().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn clear_does_not_delete_non_bak_files() {
+        let (mgr, dir) = temp_manager();
+        // Write a backup.
+        mgr.write("key1", "text").unwrap();
+        // Place a non-backup file next to it.
+        let user_file = dir.join("important.txt");
+        fs::write(&user_file, "user data").unwrap();
+        // clear() must only remove .bak files.
+        mgr.clear().unwrap();
+        assert!(mgr.list().unwrap().is_empty());
+        assert!(
+            user_file.exists(),
+            "clear() should not delete non-.bak files"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

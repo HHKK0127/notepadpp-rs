@@ -100,3 +100,20 @@ jobs:
           name: notepadpp-rs-windows
           path: target/debug/notepadpp-rs.exe
           retention-days: 7
+
+  # Security advisory audit — runs on schedule and on push to master.
+  audit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit dependencies
+        run: cargo audit

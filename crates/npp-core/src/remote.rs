@@ -600,6 +600,9 @@ mod tests {
         assert_eq!(files[1].name, "file.txt");
         assert!(!files[1].is_dir);
         assert_eq!(files[1].size, 123);
+        // Symlink name must not include the " -> target" arrow.
+        assert_eq!(files[2].name, "link");
+        assert!(!files[2].is_dir);
     }
 
     #[test]
@@ -613,6 +616,13 @@ mod tests {
         assert!(files[0].is_dir);
         assert!(!files[1].is_dir);
         assert_eq!(files[1].size, 456);
+    }
+
+    #[test]
+    fn parse_windows_short_line_does_not_panic() {
+        // A 3-column non-DIR line must not cause index-out-of-bounds.
+        let files = parse_list_output(&["01-01-24  12:00PM  123".to_string()]);
+        assert!(files.is_empty(), "short line silently skipped: {files:?}");
     }
 
     #[test]
