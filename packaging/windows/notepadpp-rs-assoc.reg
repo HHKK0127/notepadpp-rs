@@ -1,0 +1,108 @@
+Windows Registry Editor Version 5.00
+
+; notepadpp-rs — File Association and Shell Integration
+;
+; Import this file to register notepadpp-rs as the default editor for
+; text files.  Adjust the path to notepadpp-rs.exe if you installed it
+; to a non-default location.
+;
+; Usage:
+;   regedit /s notepadpp-rs-assoc.reg
+;
+; GPL-3.0-or-later — Notepad++ RS project.
+
+; ---- Application registration (system) ----
+[HKEY_CLASSES_ROOT\.txt]
+@="notepadpp-rs.txt"
+
+[HKEY_CLASSES_ROOT\.txt\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+; ---- Per-user file types ----
+[HKEY_CURRENT_USER\Software\Classes\.txt\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.md\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.rs\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.c\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.cpp\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.h\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.hpp\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.py\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.js\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.ts\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.json\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.xml\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.html\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.css\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.toml\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.yaml\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.yml\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.ini\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.cfg\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.conf\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.log\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.bat\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.ps1\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.sh\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+[HKEY_CURRENT_USER\Software\Classes\.sql\OpenWithProgids]
+"notepadpp-rs.txt"=""
+
+; ---- ProgId definition (per-user) ----
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs.txt]
+@="notepadpp-rs Text File"
+
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs.txt\DefaultIcon]
+@="C:\\Program Files\\notepadpp-rs\\notepadpp-rs.exe,0"
+
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs.txt\shell\open\command]
+@="\"C:\\Program Files\\notepadpp-rs\\notepadpp-rs.exe\" \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\notepadpp-rs.txt\shell\open\drop-target]
+@="\"C:\\Program Files\\notepadpp-rs\\notepadpp-rs.exe\" \"%1\""

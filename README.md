@@ -199,7 +199,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
-    - `--features windows` で Windows バックエンドの manifest（`gpui/windows-manifest`）を有効化（Windows ホストでのビルド用。CI に best-effort ビルドジョブあり、実機未検証）
+    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現（ポートは `config.json` の隣に `notepadpp-rs.port` として保存）。ファイル関連付けの `.reg` ファイルとインストーラスクリプトは `packaging/windows/` に同梱
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
@@ -357,9 +357,9 @@ cargo deb
 - `.github/workflows/release.yml` は `v*` タグで tarball をビルドし、GitHub Release に添付します（`workflow_dispatch` でも実行可）。
 - `[profile.release]` は opt-level 3 / LTO fat / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
-- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも best-effort で含みます。
+- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも含みます。
 - ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.88（`Cargo.toml` の `rust-version`）。
-- Win32 は実機未検証です（`--features windows` でビルド設定は用意済み。CI の `windows-build` は best-effort）。
+- Win32 は実機未検証です（`--features windows` でビルド設定は用意済み。`release.yml` の `windows-package` ジョブで CI 上のリリースビルドと `.exe` アップロードを自動化）。
 
 ## 移植方針
 Notepad++ 本体のソースは `~/src/notepad-plus-plus-upstream` に参照用クローンとして取得しています。
