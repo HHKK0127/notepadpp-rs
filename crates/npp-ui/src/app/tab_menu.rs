@@ -379,15 +379,7 @@ impl NotepadApp {
     }
 
     fn tab_display_name(&self, index: usize, cx: &Context<Self>) -> String {
-        self.tabs
-            .get(index)
-            .map(|tab| {
-                let v = tab.view.read(cx);
-                v.state
-                    .file_name()
-                    .unwrap_or_else(|| format!("{} {}", self.loc.get("tab.new"), tab.untitled_id))
-            })
-            .unwrap_or_default()
+        self.display_tab_name(index, cx)
     }
 
     fn open_containing_folder(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -583,11 +575,11 @@ impl NotepadApp {
         let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) else {
             return;
         };
-        let Some(name) = view.read(cx).state.file_name() else {
-            self.status_message = Some(self.loc.get("status.rename_needs_disk").to_string());
-            cx.notify();
-            return;
-        };
+        let name = view
+            .read(cx)
+            .state
+            .file_name()
+            .unwrap_or_else(|| self.display_tab_name(index, cx));
         self.set_active_for_action(index);
         self.rename_index = Some(index);
         self.rename_open = true;
@@ -615,8 +607,16 @@ impl NotepadApp {
             return;
         }
         let Some(old_path) = self.tab_path(index, cx) else {
+            // Untitled tab: rename its display title instead of a file on disk.
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.custom_title = Some(new_name.clone());
+            }
+            self.save_session(cx);
+            npp_core::logging::info("file", format!("renamed untitled tab to {new_name}"));
             self.rename_open = false;
             self.rename_index = None;
+            self.status_message = Some(loc_format(self.loc.get("status.renamed_to"), &[&new_name]));
+            self.focus_active(window, cx);
             cx.notify();
             return;
         };
@@ -673,9 +673,24 @@ impl NotepadApp {
                     self.loc.get("status.renamed_to"),
                     &[&new_path.display().to_string()],
                 ));
+                npp_core::logging::info(
+                    "file",
+                    format!(
+                        "renamed {} to {}",
+                        npp_core::logging::redact_path(&old_path),
+                        npp_core::logging::redact_path(&new_path)
+                    ),
+                );
                 self.focus_active(window, cx);
             }
             Err(e) => {
+                npp_core::logging::error(
+                    "file",
+                    format!(
+                        "rename failed for {}: {e}",
+                        npp_core::logging::redact_path(&old_path)
+                    ),
+                );
                 self.status_message = Some(loc_format(
                     self.loc.get("status.rename_failed"),
                     &[&e.to_string()],
@@ -945,7 +960,7 @@ impl NotepadApp {
             ),
             MenuRow::item(
                 self.loc.get("tabmenu.rename"),
-                path_exists,
+                !has_path || path_exists,
                 TabMenuAction::Rename(index),
             ),
             MenuRow::item(

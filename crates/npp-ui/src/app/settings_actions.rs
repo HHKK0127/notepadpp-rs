@@ -41,6 +41,15 @@ impl NotepadApp {
         self.settings_draft.default_dir = self.settings_dir_input.read(cx).value().to_string();
         self.config = self.settings_draft.clone();
         let saved = self.config.save();
+        npp_core::logging::set_level(self.config.log_level);
+        if let Err(err) = &saved {
+            npp_core::logging::error("settings", format!("failed to save settings: {err}"));
+        } else {
+            npp_core::logging::info(
+                "settings",
+                format!("settings applied (log_level={:?})", self.config.log_level),
+            );
+        }
         self.sync_theme(cx);
         self.apply_config_to_all_tabs(cx);
         self.start_autosave(cx);

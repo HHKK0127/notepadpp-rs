@@ -30,7 +30,11 @@ impl NotepadApp {
                     saved.doc_id.clone()
                 };
                 self.push_tab(view, untitled_id, doc_id, cx);
-                Some(self.tabs.len() - 1)
+                let index = self.tabs.len() - 1;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.custom_title = saved.title.clone();
+                }
+                Some(index)
             } else {
                 None
             };
@@ -66,6 +70,10 @@ impl NotepadApp {
         if self.restore_saved_tabs(&session.tabs, cx) == 0 {
             return false;
         }
+        npp_core::logging::debug(
+            "session",
+            format!("restored {} saved tab(s)", self.tabs.len()),
+        );
         let last = self.tabs.len() - 1;
         self.active = session.active.min(last);
         self.secondary = session.secondary.min(last);
@@ -79,7 +87,9 @@ impl NotepadApp {
             return;
         }
         let session = self.current_session(cx);
-        let _ = session.save();
+        if let Err(err) = session.save() {
+            npp_core::logging::error("session", format!("failed to save session: {err}"));
+        }
     }
 
     /// Build a session from the current tabs (shared by save_session and save_workspace).
@@ -99,6 +109,7 @@ impl NotepadApp {
                     read_only: view.state.is_read_only(),
                     path: Some(path.to_string_lossy().to_string()),
                     text: None,
+                    title: None,
                     cursor_line: line,
                     cursor_col: col,
                 },
@@ -107,6 +118,7 @@ impl NotepadApp {
                     read_only: view.state.is_read_only(),
                     path: None,
                     text: Some(view.state.text()),
+                    title: tab.custom_title.clone(),
                     cursor_line: line,
                     cursor_col: col,
                 },
@@ -188,6 +200,14 @@ impl NotepadApp {
             (path, self.backup_key(tab, cx))
         };
         self.tabs.remove(index);
+        if let Some(path) = &old_path {
+            npp_core::logging::info(
+                "file",
+                format!("closed {}", npp_core::logging::redact_path(path)),
+            );
+        } else {
+            npp_core::logging::debug("file", "closed untitled tab");
+        }
         let _ = self.backups.remove(&backup_key);
         if let Some(path) = old_path {
             let still_used = self
@@ -262,6 +282,7 @@ impl NotepadApp {
                 v.state.path().map(|p| p.to_path_buf()),
                 v.state
                     .file_name()
+                    .or_else(|| tab.custom_title.clone())
                     .unwrap_or_else(|| "untitled.txt".to_string()),
                 self.backup_key(tab, cx),
             )
@@ -271,7 +292,7 @@ impl NotepadApp {
             if !self.config.default_dir.is_empty() {
                 dialog = dialog.set_directory(&self.config.default_dir);
             }
-            dialog.save_file()
+            super::file_dialogs::save_file(dialog)
         } else {
             existing_path.clone()
         };
@@ -285,7 +306,18 @@ impl NotepadApp {
         match result {
             Ok(()) => {
                 let fell_back = view.read(cx).state.would_fallback_to_utf8();
+                npp_core::logging::info(
+                    "file",
+                    format!("saved {}", npp_core::logging::redact_path(&target)),
+                );
                 if fell_back {
+                    npp_core::logging::info(
+                        "file",
+                        format!(
+                            "saved {} as UTF-8 (selected code page cannot represent the text)",
+                            npp_core::logging::redact_path(&target)
+                        ),
+                    );
                     self.status_message = Some(loc_format(
                         self.loc.get("status.saved_utf8_fallback"),
                         &[&target.display().to_string()],
@@ -320,12 +352,22 @@ impl NotepadApp {
                     let key = self.backup_key(tab, cx);
                     let _ = self.backups.remove(&key);
                 }
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.custom_title = None;
+                }
                 self.refresh_udl(index, cx);
                 self.save_session(cx);
                 cx.notify();
                 true
             }
             Err(err) => {
+                npp_core::logging::error(
+                    "file",
+                    format!(
+                        "save failed for {}: {err}",
+                        npp_core::logging::redact_path(&target)
+                    ),
+                );
                 self.status_message = Some(loc_format(
                     self.loc.get("status.save_failed"),
                     &[&err.to_string()],
@@ -386,6 +428,7 @@ impl NotepadApp {
         let pdf = npp_core::pdf::text_to_pdf(&text, &name, Some(&settings));
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
         if let Err(err) = std::fs::create_dir_all(&dir) {
+            npp_core::logging::error("print", format!("failed to create print dir: {err}"));
             self.status_message = Some(format!("Print failed: {err}"));
             cx.notify();
             return;
@@ -394,10 +437,17 @@ impl NotepadApp {
         let path = dir.join(format!("{stem}.pdf"));
         match npp_core::atomic::atomic_write(&path, &pdf) {
             Ok(()) => {
+                npp_core::logging::info(
+                    "print",
+                    format!("printed to {}", npp_core::logging::redact_path(&path)),
+                );
                 let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
                 self.status_message = Some(format!("Printed to {}", path.display()));
             }
-            Err(err) => self.status_message = Some(format!("Print failed: {err}")),
+            Err(err) => {
+                npp_core::logging::error("print", format!("print failed: {err}"));
+                self.status_message = Some(format!("Print failed: {err}"));
+            }
         }
         cx.notify();
     }
@@ -683,7 +733,7 @@ impl NotepadApp {
         if !self.config.default_dir.is_empty() {
             dialog = dialog.set_directory(&self.config.default_dir);
         }
-        if let Some(path) = dialog.pick_file() {
+        if let Some(path) = super::file_dialogs::pick_file(dialog) {
             self.open_path(path, cx);
             self.focus_active(window, cx);
         }
@@ -714,9 +764,8 @@ impl NotepadApp {
     }
 
     pub(super) fn on_open_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let path = rfd::FileDialog::new()
-            .add_filter("Notepad++ Workspace", &["npp-work"])
-            .pick_file();
+        let dialog = rfd::FileDialog::new().add_filter("Notepad++ Workspace", &["npp-work"]);
+        let path = super::file_dialogs::pick_file(dialog);
         if let Some(path) = path {
             self.load_workspace(path, cx);
         }
@@ -748,6 +797,13 @@ impl NotepadApp {
         let ws = match npp_core::workspace::Workspace::load_from(&path) {
             Ok(ws) => ws,
             Err(e) => {
+                npp_core::logging::error(
+                    "workspace",
+                    format!(
+                        "failed to load {}: {e}",
+                        npp_core::logging::redact_path(&path)
+                    ),
+                );
                 self.status_message = Some(format!("Failed to load workspace: {e}"));
                 return;
             }
@@ -763,6 +819,10 @@ impl NotepadApp {
         self.secondary = ws.secondary.min(last);
         self.split_open = ws.split_open;
         self.save_session(cx);
+        npp_core::logging::info(
+            "workspace",
+            format!("loaded {}", npp_core::logging::redact_path(&path)),
+        );
         self.status_message = Some(format!("Loaded workspace: {}", path.display()));
         cx.notify();
     }
@@ -775,15 +835,26 @@ impl NotepadApp {
             .get(self.active_index())
             .and_then(|t| t.view.read(cx).state.file_name())
             .unwrap_or_else(|| "untitled".to_string());
-        let path = rfd::FileDialog::new()
+        let dialog = rfd::FileDialog::new()
             .set_file_name(format!("{}.npp-work", suggested_name))
-            .add_filter("Notepad++ Workspace", &["npp-work"])
-            .save_file();
+            .add_filter("Notepad++ Workspace", &["npp-work"]);
+        let path = super::file_dialogs::save_file(dialog);
         if let Some(path) = path {
             let ws = npp_core::workspace::Workspace::from_session(&session, &suggested_name);
             if let Err(e) = ws.save_to(&path) {
+                npp_core::logging::error(
+                    "workspace",
+                    format!(
+                        "failed to save {}: {e}",
+                        npp_core::logging::redact_path(&path)
+                    ),
+                );
                 self.status_message = Some(format!("Failed to save workspace: {e}"));
             } else {
+                npp_core::logging::info(
+                    "workspace",
+                    format!("saved {}", npp_core::logging::redact_path(&path)),
+                );
                 self.status_message = Some(format!("Saved workspace: {}", path.display()));
             }
         }

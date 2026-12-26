@@ -79,9 +79,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
 - 設定（`npp-core::config`）
   - `Config` 構造体（serde）を JSON で読み書き（`$XDG_CONFIG_HOME/notepadpp-rs/config.json`、無ければ `~/.config/notepadpp-rs/config.json`。Windows では `%APPDATA%\notepadpp-rs\config.json`）
-  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）。`schema_version`（現行 `CONFIG_SCHEMA_VERSION = 1`）を保存し、旧ファイルでは欠落時に既定値で補う
+  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）。`schema_version`（現行 `CONFIG_SCHEMA_VERSION = 2`）を保存し、旧ファイルでは欠落時に既定値で補う。v1 の右端マージン既定値（80）は v2 への移行時に 0 へ戻す
   - Notepad++ `config.xml` のサブセット相互変換 API（`Config::from_xml` / `Config::to_xml`。`TabSetting` / `NewDocDefaultSettings` / `ScintillaPrimaryView` / `DetectEncoding` / `MRU` / `DarkMode` / `Edge` 等）。アプリの保存先は `config.json` で、`config.xml` の自動読み込みは行わない
   - 新規文書へ既定 EOL・エンコーディング・言語を適用、最近使ったファイルを重複排除・件数上限付きで管理
+  - ログ（`npp-core::logging`）
+    - 起動・終了、ファイルの開閉/保存失敗、IPC 失敗、パニック等を `<config_dir>/logs/notepadpp-rs.log`（Windows: `%APPDATA%\notepadpp-rs\logs\notepadpp-rs.log`）へ ISO-8601 UTC 時刻付きで追記
+    - 2 MiB を超えるとローテーション（`.1`〜`.5` の最大 5 世代、合計約 12 MiB 上限）。ログ内のホーム/設定パスは `~` / `%APPDATA%` に置換
+    - 設定「ログレベル」で `Off` / `Error` / `Info` / `Debug` を選択可能（既定 `Info`、`Debug` で詳細ログ）。Windows の GUI ビルドでもパニックをファイルへ記録
+    - ネイティブファイルダイアログ（Open / Save As 等）は別スレッドで表示し、Windows のモーダルループ中の GPUI 再入によるクラッシュを防止
 - 文字コード（`npp-core::encoding`）
   - `encoding_rs`（WHATWG エンコーディング集合）で全コードページに対応
   - UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI（Windows-1252）/ 任意コードページ

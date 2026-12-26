@@ -143,12 +143,26 @@ mod transport {
         let _ = std::fs::remove_file(&sock_path);
 
         let Ok(listener) = UnixListener::bind(&sock_path) else {
+            crate::logging::error(
+                "ipc",
+                format!(
+                    "failed to bind socket at {}",
+                    crate::logging::redact_path(&sock_path)
+                ),
+            );
             eprintln!("[npp-ipc] failed to bind socket at {sock_path:?}");
             return;
         };
 
         // Restrict permissions to the owner only.
         let _ = set_permissions(&sock_path, 0o600);
+        crate::logging::debug(
+            "ipc",
+            format!(
+                "listening on Unix socket {}",
+                crate::logging::redact_path(&sock_path)
+            ),
+        );
 
         std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
@@ -163,6 +177,7 @@ mod transport {
                             }
                         }
                         Err(e) => {
+                            crate::logging::error("ipc", format!("accept error: {e}"));
                             eprintln!("[npp-ipc] accept error: {e}");
                             break;
                         }
@@ -227,6 +242,7 @@ mod transport {
         }
 
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            crate::logging::error("ipc", "failed to bind TCP listener");
             eprintln!("[npp-ipc] failed to bind TCP listener");
             return;
         };
@@ -236,6 +252,7 @@ mod transport {
         let _ = std::fs::create_dir_all(config_dir);
         let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n"));
 
+        crate::logging::debug("ipc", format!("listening on 127.0.0.1:{port}"));
         let running = Arc::new(AtomicBool::new(true));
         let _ = listener.set_nonblocking(true);
 
@@ -255,6 +272,7 @@ mod transport {
                             std::thread::sleep(Duration::from_millis(100));
                         }
                         Err(e) => {
+                            crate::logging::error("ipc", format!("accept error: {e}"));
                             eprintln!("[npp-ipc] accept error: {e}");
                             break;
                         }

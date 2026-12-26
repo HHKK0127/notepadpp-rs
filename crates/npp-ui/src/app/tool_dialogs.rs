@@ -444,6 +444,7 @@ impl NotepadApp {
     ) {
         self.config.lang = name.to_string();
         let _ = self.config.save();
+        npp_core::logging::info("ui", format!("UI language set to {:?}", name));
         self.loc = npp_core::Localization::load_named(name);
         let loc = self.loc.clone();
         for tab in &self.tabs {

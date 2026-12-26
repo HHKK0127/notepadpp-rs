@@ -30,6 +30,11 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<(bool, Vec<PathBuf>), Strin
 }
 
 fn main() {
+    // Install the file logger and panic hook before anything else so early
+    // failures (including panics) are recorded even in the Windows GUI build
+    // where stderr is not attached to a console.
+    npp_core::logging::init(npp_core::LogLevel::Error);
+    npp_core::logging::install_panic_hook();
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
     // Check for --help / --version even when other arguments follow.
@@ -55,6 +60,7 @@ fn main() {
     let (force_new_instance, files) = match parse_args(&args) {
         Ok(parsed) => parsed,
         Err(err) => {
+            npp_core::logging::error("app", format!("invalid arguments: {err}"));
             eprintln!("notepadpp-rs: {err}\nTry 'notepadpp-rs --help' for usage.");
             std::process::exit(2);
         }
@@ -64,6 +70,25 @@ fn main() {
     // multi-instance is off, send files to it and exit.  With no files
     // to send, start a new instance anyway (the user wants a window).
     let config = npp_core::Config::load();
+    npp_core::logging::set_level(config.log_level);
+    npp_core::logging::info(
+        "app",
+        format!(
+            "starting notepadpp-rs {} (pid {})",
+            env!("CARGO_PKG_VERSION"),
+            std::process::id()
+        ),
+    );
+    npp_core::logging::debug(
+        "app",
+        format!(
+            "config dir: {}, log level: {:?}, multi_instance: {}, cli files: {}",
+            npp_core::logging::redact_path(&npp_core::Config::config_dir()),
+            config.log_level,
+            config.multi_instance,
+            files.len()
+        ),
+    );
     if !force_new_instance
         && !config.multi_instance
         && !files.is_empty()
@@ -73,6 +98,7 @@ fn main() {
     }
 
     npp_ui::run(files);
+    npp_core::logging::info("app", "exiting normally");
 }
 
 #[cfg(test)]

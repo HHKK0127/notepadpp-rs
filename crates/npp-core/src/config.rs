@@ -117,6 +117,9 @@ pub struct Config {
     /// Selected UI language file name (`lang/<name>.json`; empty = English).
     #[serde(default)]
     pub lang: String,
+    /// Application log verbosity (`off`, `error`, `info`, `debug`).
+    #[serde(default)]
+    pub log_level: crate::logging::LogLevel,
     /// Recent find patterns, most recent first.
     #[serde(default)]
     pub find_history: Vec<String>,
@@ -191,6 +194,7 @@ impl Default for Config {
             recent_files: Vec::new(),
             max_recent_files: 10,
             lang: String::new(),
+            log_level: crate::logging::LogLevel::Info,
             find_history: Vec::new(),
             replace_history: Vec::new(),
             keybindings: std::collections::HashMap::new(),
@@ -255,6 +259,10 @@ impl Config {
                         ..Self::default()
                     };
                 }
+                crate::logging::error(
+                    "config",
+                    format!("failed to load {}: {e}", crate::logging::redact_path(&path)),
+                );
                 eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
                 // Back up the broken file so the user's edits are not
                 // silently overwritten by defaults on the next save.
@@ -266,6 +274,13 @@ impl Config {
                     if let Ok(data) = fs::read(&path) {
                         let _ = crate::atomic::atomic_write_private(&bak, &data);
                     }
+                    crate::logging::error(
+                        "config",
+                        format!(
+                            "backed up broken config to {}",
+                            crate::logging::redact_path(&bak)
+                        ),
+                    );
                     eprintln!("[npp-core] Backed up broken config to {bak:?}");
                 }
                 Self::default()
@@ -609,6 +624,7 @@ mod tests {
         assert!(!c.use_spaces);
         assert_eq!(c.max_recent_files, 10);
         assert_eq!(c.lang, "");
+        assert_eq!(c.log_level, crate::logging::LogLevel::Info);
         assert_eq!(c.theme, ThemeMode::Light);
         assert!(!c.spell_check);
         assert_eq!(c.edge_column, 0);

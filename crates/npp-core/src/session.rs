@@ -27,6 +27,8 @@ pub struct SessionTab {
     pub path: Option<String>,
     /// Text of an untitled tab (bounded by [`MAX_UNTITLED_CHARS`]).
     pub text: Option<String>,
+    /// User-assigned title for an untitled tab.
+    pub title: Option<String>,
     pub cursor_line: usize,
     pub cursor_col: usize,
 }
@@ -52,6 +54,7 @@ impl SessionTab {
             read_only: false,
             path: None,
             text: Some(text),
+            title: None,
             cursor_line: 0,
             cursor_col: 0,
         }
@@ -122,6 +125,7 @@ mod tests {
                     read_only: true,
                     path: None,
                     text: Some("hello".to_string()),
+                    title: None,
                     cursor_line: 2,
                     cursor_col: 3,
                 },

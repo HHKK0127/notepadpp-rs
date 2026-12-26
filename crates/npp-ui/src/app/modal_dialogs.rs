@@ -131,16 +131,7 @@ impl NotepadApp {
         index: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = self
-            .tabs
-            .get(index)
-            .map(|tab| {
-                let v = tab.view.read(cx);
-                v.state
-                    .file_name()
-                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
-            })
-            .unwrap_or_default();
+        let name = self.display_tab_name(index, cx);
         div()
             .absolute()
             .top_0()
@@ -230,16 +221,7 @@ impl NotepadApp {
         index: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = self
-            .tabs
-            .get(index)
-            .map(|tab| {
-                let v = tab.view.read(cx);
-                v.state
-                    .file_name()
-                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
-            })
-            .unwrap_or_default();
+        let name = self.display_tab_name(index, cx);
         div()
             .absolute()
             .top_0()
@@ -325,7 +307,7 @@ impl NotepadApp {
                     .border_color(rgb(theme::chrome_border()))
                     .text_sm()
                     .text_color(rgb(theme::text()))
-                    .child("Rename file")
+                    .child(self.loc.get("tabmenu.rename").to_string())
                     .child(
                         div()
                             .h(px(text_input::INPUT_HEIGHT))
@@ -348,7 +330,7 @@ impl NotepadApp {
                                 }),
                             ))
                             .child(dialog_button(
-                                "Rename".to_string(),
+                                self.loc.get("tabmenu.rename").to_string(),
                                 "rename-ok",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.confirm_rename(window, cx);
@@ -363,16 +345,7 @@ impl NotepadApp {
         index: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let name = self
-            .tabs
-            .get(index)
-            .map(|tab| {
-                let v = tab.view.read(cx);
-                v.state
-                    .file_name()
-                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
-            })
-            .unwrap_or_default();
+        let name = self.display_tab_name(index, cx);
         div()
             .absolute()
             .top_0()

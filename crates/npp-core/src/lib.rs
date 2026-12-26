@@ -25,6 +25,7 @@ pub mod kana;
 pub mod language;
 pub mod lexer;
 pub mod localization;
+pub mod logging;
 pub mod oem;
 pub mod outline;
 pub mod pdf;
@@ -48,6 +49,7 @@ pub use find::{Direction, FileMatch, FindError, Match, SearchOptions, find_in_fi
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};
 pub use localization::{Localization, available_languages};
+pub use logging::LogLevel;
 pub use outline::{OutlineEntry, OutlineKind, outline};
 pub use session::{Session, SessionTab};
 pub use style::{

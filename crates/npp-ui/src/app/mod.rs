@@ -18,6 +18,7 @@ pub mod actions;
 mod char_panel;
 mod chrome;
 mod document_map;
+mod file_dialogs;
 mod file_ops;
 mod find_panels;
 mod keys_dialog;
@@ -59,6 +60,8 @@ pub struct Tab {
     pub pinned: bool,
     /// Index into `TAB_COLORS` for the tab's accent colour.
     pub color: Option<u8>,
+    /// User-assigned title for an untitled tab.
+    pub custom_title: Option<String>,
     /// Observation subscription for this tab's view, dropped when the tab closes.
     _view_subscription: Subscription,
 }
@@ -511,6 +514,21 @@ impl NotepadApp {
         .detach();
     }
 
+    /// Display name of the tab at `index`: file name, custom title for an
+    /// untitled tab, or the localized default `"new N"`.
+    pub(super) fn display_tab_name(&self, index: usize, cx: &Context<Self>) -> String {
+        let Some(tab) = self.tabs.get(index) else {
+            return String::new();
+        };
+        if let Some(name) = tab.view.read(cx).state.file_name() {
+            return name;
+        }
+        if let Some(custom) = &tab.custom_title {
+            return custom.clone();
+        }
+        format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
+    }
+
     /// Backup key for a tab: its path, or `untitled-<n>`.
     fn backup_key(&self, tab: &Tab, cx: &Context<Self>) -> String {
         let view = tab.view.read(cx);
@@ -576,6 +594,12 @@ impl NotepadApp {
             let _ = self.backups.remove(&entry.key);
             recovered += 1;
         }
+        if recovered > 0 {
+            npp_core::logging::info(
+                "backup",
+                format!("recovered {recovered} unsaved file(s) from backups"),
+            );
+        }
         recovered
     }
 
@@ -624,6 +648,7 @@ impl NotepadApp {
             doc_id,
             pinned: false,
             color: None,
+            custom_title: None,
             _view_subscription: view_subscription,
         });
         self.active = self.tabs.len() - 1;
@@ -714,6 +739,10 @@ impl NotepadApp {
                 if let Some(wrap) = wrap {
                     view.update(cx, |v, cx| v.set_word_wrap(wrap, cx));
                 }
+                npp_core::logging::info(
+                    "file",
+                    format!("opened {}", npp_core::logging::redact_path(&path)),
+                );
                 self.status_message = Some(loc_format(
                     self.loc.get("status.opened"),
                     &[&path.display().to_string()],
@@ -721,6 +750,13 @@ impl NotepadApp {
                 true
             }
             Err(err) => {
+                npp_core::logging::error(
+                    "file",
+                    format!(
+                        "failed to open {}: {err}",
+                        npp_core::logging::redact_path(&path)
+                    ),
+                );
                 self.status_message = Some(loc_format(
                     self.loc.get("status.open_failed"),
                     &[&path.display().to_string(), &err.to_string()],
@@ -988,17 +1024,21 @@ impl Render for NotepadApp {
         {
             self.last_watch_check = std::time::Instant::now();
             for changed in self.file_watcher.changed() {
+                npp_core::logging::info(
+                    "file",
+                    format!(
+                        "external change detected: {}",
+                        npp_core::logging::redact_path(&changed)
+                    ),
+                );
                 self.status_message =
                     Some(format!("File changed externally: {}", changed.display()));
                 self.external_change = Some(changed);
             }
         }
-        if let Some(tab) = self.tabs.get(self.active_index()) {
-            let v = tab.view.read(cx);
-            let name = v
-                .state
-                .file_name()
-                .unwrap_or_else(|| format!("{} {}", self.loc.get("tab.new"), tab.untitled_id));
+        if self.tabs.get(self.active_index()).is_some() {
+            let name = self.display_tab_name(self.active_index(), cx);
+            let v = self.tabs[self.active_index()].view.read(cx);
             let title = format!(
                 "{}{}{} - notepadpp-rs",
                 name,
@@ -1217,6 +1257,10 @@ pub fn run(files: Vec<PathBuf>) {
         }
     }
 
+    npp_core::logging::debug(
+        "ui",
+        format!("starting UI run loop with {} file argument(s)", files.len()),
+    );
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {

@@ -119,7 +119,8 @@ impl NotepadApp {
                 cx.notify();
             }
             MenuCommand::OpenFolder => {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                let dialog = rfd::FileDialog::new();
+                if let Some(dir) = super::file_dialogs::pick_folder(dialog) {
                     self.folder_expanded.clear();
                     self.folder_expanded.insert(dir.clone());
                     self.folder_root = Some(dir);
@@ -844,7 +845,9 @@ impl NotepadApp {
                         let v = tab.view.read(cx);
                         (
                             v.state.file_name().unwrap_or_else(|| {
-                                format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
+                                tab.custom_title.clone().unwrap_or_else(|| {
+                                    format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
+                                })
                             }),
                             v.state.is_dirty(),
                         )

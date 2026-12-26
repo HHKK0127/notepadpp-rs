@@ -22,6 +22,7 @@ impl NotepadApp {
         let word_wrap = self.settings_draft.word_wrap;
         let font_size = self.settings_draft.font_size;
         let theme_mode = self.settings_draft.theme;
+        let log_level = self.settings_draft.log_level;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
@@ -518,6 +519,31 @@ impl NotepadApp {
                                     .rounded_md()
                                     .overflow_hidden()
                                     .child(self.settings_dir_input.clone()),
+                            ))
+                            .child(settings_section(self.loc.get("section.logging")))
+                            .child(settings_row(
+                                self.loc.get("settings.log_level"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        npp_core::LogLevel::Off,
+                                        npp_core::LogLevel::Error,
+                                        npp_core::LogLevel::Info,
+                                        npp_core::LogLevel::Debug,
+                                    ]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &level)| {
+                                        toggle_chip(
+                                            self.loc.get(level.label_key()).to_string(),
+                                            ("set-loglevel", i),
+                                            log_level == level,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.log_level = level;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
                             )),
                     )
                     .child(
