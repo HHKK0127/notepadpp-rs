@@ -94,6 +94,11 @@ Root: HKCU; Subkey: "Software\Classes\.ps1\OpenWithProgids"; ValueType: string; 
 Root: HKCU; Subkey: "Software\Classes\.sh\OpenWithProgids"; ValueType: string; ValueName: "notepadpp-rs.txt"; ValueData: ""; Flags: uninsdeletevalue
 Root: HKCU; Subkey: "Software\Classes\.sql\OpenWithProgids"; ValueType: string; ValueName: "notepadpp-rs.txt"; ValueData: ""; Flags: uninsdeletevalue
 
+; Deep link protocol: notepadpp-rs://open?path=...&line=...&col=...
+Root: HKCU; Subkey: "Software\Classes\notepadpp-rs"; ValueType: string; ValueName: ""; ValueData: "URL:notepadpp-rs protocol"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\notepadpp-rs"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\notepadpp-rs\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
 ; "Open with" application entry and App Paths.
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; ValueType: none; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: none; Flags: uninsdeletekey

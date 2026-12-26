@@ -395,6 +395,7 @@ impl NotepadApp {
                 );
             }
         }
+        let _span = npp_core::logging::Span::start("file", "save");
         let mut result: std::io::Result<()> = Ok(());
         view.update(cx, |view, _cx| {
             result = view.state.save_as(&target);

@@ -224,6 +224,36 @@ pub fn install_panic_hook() {
     });
 }
 
+/// Measures an operation and logs its duration at Debug level on drop.
+pub struct Span {
+    target: &'static str,
+    name: &'static str,
+    started: std::time::Instant,
+}
+
+impl Span {
+    pub fn start(target: &'static str, name: &'static str) -> Self {
+        Self {
+            target,
+            name,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        debug(
+            self.target,
+            format!(
+                "{} took {:.2} ms",
+                self.name,
+                self.started.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+    }
+}
+
 /// Replace absolute home/config prefixes with `~` / `%APPDATA%` before logging
 /// a path, so shared logs do not expose the full user profile path.
 pub fn redact_path(path: &Path) -> String {

@@ -30,6 +30,8 @@ struct CliArgs {
     goto: Option<(PathBuf, usize, usize)>,
     diff: bool,
     encoding: Option<npp_core::Encoding>,
+    wait: bool,
+    check_update: bool,
 }
 
 fn parse_location(arg: &str) -> Result<(PathBuf, usize, usize), String> {
@@ -97,7 +99,15 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<CliArgs, String> {
                     out.portable = true;
                     continue;
                 }
-                "--reuse-window" | "--wait" => continue,
+                "--reuse-window" => continue,
+                "--wait" => {
+                    out.wait = true;
+                    continue;
+                }
+                "--check-update" => {
+                    out.check_update = true;
+                    continue;
+                }
                 "--diff" => {
                     out.diff = true;
                     continue;
@@ -205,7 +215,15 @@ fn main() {
         None
     };
     let force_new_instance = cli.force_new_instance;
+    let wait = cli.wait;
+    let check_update = cli.check_update;
     let files = std::mem::take(&mut cli.files);
+    if check_update {
+        let state =
+            npp_core::updater::check_for_update(env!("CARGO_PKG_VERSION"), "HHKK0127/notepadpp-rs");
+        println!("{state:?}");
+        return;
+    }
     // Resolve relative paths against this process's CWD so forwarding them
     // to an already-running instance opens the intended file.
     let files: Vec<PathBuf> = files
@@ -239,6 +257,11 @@ fn main() {
         && !files.is_empty()
         && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &files)
     {
+        if wait {
+            while npp_core::ipc::is_server_running(&npp_core::Config::config_dir()) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
         return;
     }
 

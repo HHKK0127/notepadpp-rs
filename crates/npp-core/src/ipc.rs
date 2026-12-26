@@ -28,6 +28,40 @@ const MAX_PATHS: usize = 10_000;
 /// Maximum total time spent reading one client's path list.
 const READ_DEADLINE: Duration = Duration::from_secs(10);
 
+const HANDSHAKE_PREFIX: &str = "NPPL1 ";
+const MAX_HANDSHAKE_BYTES: usize = 128;
+
+fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> {
+    stream.write_all(HANDSHAKE_PREFIX.as_bytes())?;
+    stream.write_all(token.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+fn read_handshake(stream: &mut impl Read) -> Option<String> {
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    for _ in 0..MAX_HANDSHAKE_BYTES {
+        stream.read_exact(&mut byte).ok()?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0]);
+    }
+    let text = String::from_utf8(line).ok()?;
+    text.strip_prefix(HANDSHAKE_PREFIX).map(str::to_string)
+}
+
+fn send_ack(stream: &mut impl Write) {
+    let _ = stream.write_all(b"K");
+    let _ = stream.flush();
+}
+
+fn receive_ack(stream: &mut impl Read) -> bool {
+    let mut byte = [0u8; 1];
+    stream.read_exact(&mut byte).is_ok() && byte[0] == b'K'
+}
+
 /// Callback invoked when another instance sends file paths.
 pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
 
@@ -136,11 +170,44 @@ mod transport {
             return false;
         };
         let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        write_path_list(&mut stream, files).is_ok()
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        if write_handshake(&mut stream, "").is_err() {
+            return false;
+        }
+        if write_path_list(&mut stream, files).is_err() {
+            return false;
+        }
+        receive_ack(&mut stream)
     }
 
     pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         let sock_path = socket_path(config_dir);
+        let lock_path = config_dir.join("notepadpp-rs.lock");
+        let _ = std::fs::create_dir_all(config_dir);
+        if let Ok(mut lock) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            let _ = write!(lock, "{}", std::process::id());
+        } else if let Ok(pid) = std::fs::read_to_string(&lock_path)
+            && pid
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|p| std::path::Path::new(&format!("/proc/{p}")).exists())
+        {
+            return;
+        } else {
+            let _ = std::fs::remove_file(&lock_path);
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+                .is_err()
+            {
+                return;
+            }
+        }
 
         // Check if the socket belongs to a live process.
         if sock_path.exists()
@@ -180,10 +247,17 @@ mod transport {
                     match stream {
                         Ok(mut stream) => {
                             let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                            let Some(token) = read_handshake(&mut stream) else {
+                                continue;
+                            };
+                            if !token.is_empty() {
+                                continue;
+                            }
                             let files = read_path_list(&mut stream);
                             if !files.is_empty() {
                                 on_files(files);
                             }
+                            send_ack(&mut stream);
                         }
                         Err(e) => {
                             crate::logging::error("ipc", format!("accept error: {e}"));
@@ -193,8 +267,13 @@ mod transport {
                     }
                 }
                 let _ = std::fs::remove_file(&sock_path);
+                let _ = std::fs::remove_file(&lock_path);
             })
             .ok();
+    }
+
+    pub fn is_server_running(config_dir: &Path) -> bool {
+        UnixStream::connect(socket_path(config_dir)).is_ok()
     }
 
     fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
@@ -223,15 +302,27 @@ mod transport {
         let Ok(port_str) = std::fs::read_to_string(&port_file) else {
             return false;
         };
-        let Ok(port) = port_str.trim().parse::<u16>() else {
+        let mut lines = port_str.lines();
+        let Ok(port) = lines.next().unwrap_or("").trim().parse::<u16>() else {
             return false;
         };
+        let token = lines.next().unwrap_or("").trim().to_string();
+        if token.is_empty() {
+            return false;
+        }
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
             return false;
         };
         let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        write_path_list(&mut stream, files).is_ok()
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        if write_handshake(&mut stream, &token).is_err() {
+            return false;
+        }
+        if write_path_list(&mut stream, files).is_err() {
+            return false;
+        }
+        receive_ack(&mut stream)
     }
 
     pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
@@ -240,7 +331,7 @@ mod transport {
         // Check if an existing instance is already running.
         if port_file.exists() {
             if let Ok(port_str) = std::fs::read_to_string(&port_file) {
-                if let Ok(port) = port_str.trim().parse::<u16>() {
+                if let Ok(port) = port_str.lines().next().unwrap_or("").trim().parse::<u16>() {
                     let addr = SocketAddr::from(([127, 0, 0, 1], port));
                     if TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok() {
                         return;
@@ -257,9 +348,17 @@ mod transport {
         };
         let port = listener.local_addr().unwrap().port();
 
-        // Write the port atomically so secondary instances can find us.
+        let token = format!(
+            "{:x}{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            std::process::id()
+        );
+        // Write the port and per-instance token atomically.
         let _ = std::fs::create_dir_all(config_dir);
-        let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n"));
+        let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n{token}\n"));
 
         crate::logging::debug("ipc", format!("listening on 127.0.0.1:{port}"));
         let running = Arc::new(AtomicBool::new(true));
@@ -272,10 +371,17 @@ mod transport {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                            let Some(got) = read_handshake(&mut stream) else {
+                                continue;
+                            };
+                            if got != token {
+                                continue;
+                            }
                             let files = read_path_list(&mut stream);
                             if !files.is_empty() {
                                 on_files(files);
                             }
+                            send_ack(&mut stream);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(100));
@@ -291,6 +397,18 @@ mod transport {
             })
             .ok();
     }
+
+    pub fn is_server_running(config_dir: &Path) -> bool {
+        let port_file = port_path(config_dir);
+        let Ok(port_str) = std::fs::read_to_string(&port_file) else {
+            return false;
+        };
+        let Ok(port) = port_str.lines().next().unwrap_or("").trim().parse::<u16>() else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -302,6 +420,10 @@ mod transport {
 
     pub fn start_server(_config_dir: &Path, _on_files: FileReceiver) {
         // No-op.
+    }
+
+    pub fn is_server_running(_config_dir: &Path) -> bool {
+        false
     }
 }
 
@@ -324,6 +446,11 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
 /// channel).
 pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
     transport::start_server(config_dir, on_files);
+}
+
+/// Whether another instance's IPC server is still reachable.
+pub fn is_server_running(config_dir: &Path) -> bool {
+    transport::is_server_running(config_dir)
 }
 
 // ---------------------------------------------------------------------------

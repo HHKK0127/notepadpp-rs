@@ -516,6 +516,7 @@ impl NotepadApp {
                 app.secondary = 1;
                 app.split_open = true;
                 app.focused_pane = Pane::Primary;
+                app.open_compare(cx);
             }
         }
         app.start_autosave(cx);
@@ -880,6 +881,7 @@ impl NotepadApp {
     /// Open `path` without touching the recent-files list (used by session
     /// restore). Returns whether it opened.
     fn open_path_inner(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        let _span = npp_core::logging::Span::start("file", "open");
         match EditorState::load_with_options(
             &path,
             self.config.detect_encoding,

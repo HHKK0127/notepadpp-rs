@@ -309,6 +309,10 @@ impl NotepadApp {
         if self.modal_dialog_open() {
             return;
         }
+        self.open_compare(cx);
+    }
+
+    pub(super) fn open_compare(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 {
             self.status_message = Some("Compare: need at least two tabs".to_string());
             self.menu_open = None;

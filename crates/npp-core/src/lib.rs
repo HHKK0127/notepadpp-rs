@@ -36,6 +36,7 @@ pub mod spell;
 pub mod style;
 pub mod tabmenu;
 pub mod udl;
+pub mod updater;
 pub mod workspace;
 
 pub use backup::{BackupEntry, BackupManager};
