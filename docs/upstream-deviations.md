@@ -1,0 +1,66 @@
+# 上流 Notepad++ との差分台帳
+
+正典は `~/src/notepad-plus-plus-upstream`（GPL-3.0）。
+挙動を変えるときは上流の該当ファイル:行を確認し、ここに差分を記録する。
+
+## タブバー（照合済み: 2026-12-27）
+
+```text
+一致させた項目
+- 中クリックはマウスアップで閉じる（TabBar.cpp:1218-1232）
+- ピン留めタブも個別に閉じられる（×・中クリック・Ctrl+W）
+- Close All BUT Pinned のみピン留めを除外
+- ピン切替時はピングループ内の先頭/末尾へ移動、領域越えの移動を拒否
+- 右クリックでフォーカス中のペインを維持（NppNotification.cpp:1050）
+- 未保存タブ名の重複・予約文字・長さ検証
+- TabBar の閉じる/ピン/非アクティブ表示/ピン留めのみ/ダブルクリック/ドラッグ設定
+- ダブルクリック閉じる（既定 OFF）、タブ余白ダブルクリックで新規タブ
+- ピン/色のセッション保存、タブ色5色
+- Ctrl+PageUp/Down で前後タブ
+- 1行目をタブ名に使う設定（useContentAsTabName、既定 OFF）
+```
+
+### 残差（未実装）
+
+```text
+- タブバーホイール（横スクロール、Ctrl+ホイールでタブ切替、Shift+ホイールで移動）
+- 一括クローズの Yes to All / No to All（NppIO.cpp:1443-1473）
+- タブバー上級設定（vertical / hide / quitOnEmpty / drawTopBar / reduce 等）
+- 既定メニューの独自扱いを一部維持（カスタム tabContextMenu.xml の Doc ID 対応）
+```
+
+## 設定 / Preferences
+
+### 一致させた項目・既定値
+
+```text
+- backspace_unindent=false, scroll_beyond_last_line=true,
+  auto_close_brackets=false, show_wrap_marker=false, auto-save=7秒
+- config.xml: <GUIConfigs> ルート、RememberLastSession、ScintillaPrimaryView の
+  whiteSpaceShow/eolShow/wrapSymbolShow/scrollBeyondLastLine/edgeMultiColumnPos、
+  TabBar GUIConfig、DarkMode enableWindowsMode
+- detect_encoding=false で default_encoding を使用
+- max_recent_files 0..30
+- Tab Bar 設定 UI、1行目タブ名 UI、multi_instance UI
+- 先頭行タブ名（useContentAsTabName）
+```
+
+### 残差（未実装）
+
+```text
+- 上流ページ: Backup 詳細 / Auto-Completion 詳細 / Indentation 言語別 /
+  Editing 1・2 / Margins・Border・Edge 詳細 / Highlighting / Searching /
+  Language / Recent Files 詳細 / Print / General / Toolbar /
+  Multi-Instance & Date 詳細 / Delimiter / Performance / Cloud & Link / Search Engine
+- auto_indent の3値化（None/Basic/Advanced）、highlight_active_line の3値化
+- Default Directory の3モード（固定/現在文書/最近使用）
+- config.xml の Backup / AutoCompletion / openSaveDir / History 等
+```
+
+## 意図的な独自差分
+
+```text
+- GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
+- エディタフォントを config.json で保持（上流は stylers.xml）
+- spell_check / log_level / Markdown プレビューは上流に対応なし
+```
