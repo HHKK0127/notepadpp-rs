@@ -243,10 +243,10 @@
     "remote.refresh": "更新",
     "menu.show_whitespace": "空白を表示",
     "menu.show_eol": "行末を表示",
-    "settings.auto_close": "括弧を自動補完"
+    "settings.auto_close": "括弧を自動補完",
     "settings.auto_close_parens": "丸括弧 () を自動補完",
     "settings.auto_close_square": "角括弧 [] を自動補完",
-    "settings.auto_close_braces": "波括弧 {} を自動補完",,
+    "settings.auto_close_braces": "波括弧 {} を自動補完",
     "opt.fold_kana": "かな/幅を無視",
     "status.eol_tooltip": "改行コード",
     "status.eol_title": "改行コード (EOL)",
