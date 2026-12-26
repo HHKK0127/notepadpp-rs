@@ -255,6 +255,15 @@ fn default_fill_find_threshold() -> usize {
     1024
 }
 
+/// Per-language indentation override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LanguageIndent {
+    /// Tab width (1..=16).
+    pub tab_width: usize,
+    /// Replace tabs with spaces.
+    pub use_spaces: bool,
+}
+
 /// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
 /// keeps config/session/logs next to the executable.
 fn portable_config_dir() -> Option<PathBuf> {
@@ -305,6 +314,30 @@ pub struct Config {
     pub use_spaces: bool,
     /// `<GUIConfig name="TabSetting" backspaceUnindent>`.
     pub backspace_unindent: bool,
+    /// Per-language indentation overrides keyed by language model name.
+    #[serde(default)]
+    pub language_indents: std::collections::HashMap<String, LanguageIndent>,
+    /// Right-click outside a selection keeps the selection.
+    #[serde(default = "default_true")]
+    pub editing_right_click_keeps_selection: bool,
+    /// Copy/Cut acts on the current line when there is no selection.
+    #[serde(default)]
+    pub editing_line_cut_copy_without_selection: bool,
+    /// Disable drag-and-drop of selected text.
+    #[serde(default)]
+    pub editing_disable_selected_text_drag_drop: bool,
+    /// Enable multi-editing (extra carets).
+    #[serde(default = "default_true")]
+    pub editing_multi_editing: bool,
+    /// Allow column selection to participate in multi-editing.
+    #[serde(default = "default_true")]
+    pub editing_column_to_multi_editing: bool,
+    /// Smooth font rendering.
+    #[serde(default)]
+    pub editing_smooth_font: bool,
+    /// Virtual space beyond line end.
+    #[serde(default)]
+    pub editing_virtual_space: bool,
     /// Auto-indent new lines.
     #[serde(default)]
     pub auto_indent: AutoIndentMode,
@@ -588,6 +621,14 @@ impl Default for Config {
             tab_width: 4,
             use_spaces: false,
             backspace_unindent: false,
+            language_indents: std::collections::HashMap::new(),
+            editing_right_click_keeps_selection: true,
+            editing_line_cut_copy_without_selection: false,
+            editing_disable_selected_text_drag_drop: false,
+            editing_multi_editing: true,
+            editing_column_to_multi_editing: true,
+            editing_smooth_font: false,
+            editing_virtual_space: false,
             auto_indent: AutoIndentMode::Advanced,
             default_eol: Eol::default_for_platform(),
             default_encoding: Encoding::Utf8,
@@ -880,6 +921,14 @@ impl Config {
         {
             self.last_used_dir = parent.to_string_lossy().into_owned();
         }
+    }
+
+    /// Effective indentation `(tab_width, use_spaces)` for a language.
+    pub fn indentation_for(&self, language: &str) -> (usize, bool) {
+        self.language_indents
+            .get(language)
+            .map(|indent| (indent.tab_width.clamp(1, 16), indent.use_spaces))
+            .unwrap_or((self.tab_width.clamp(1, 16), self.use_spaces))
     }
 
     /// Apply the settings that live in [`crate::document::Document`] to a new
@@ -1938,5 +1987,27 @@ mod tests {
         assert!(p.find_monospaced_font);
         assert!(p.find_dialog_always_visible);
         assert!(p.fill_find_dir_from_active_doc);
+    }
+
+    #[test]
+    fn language_indent_overrides_and_editing_options_roundtrip() {
+        let mut c = Config::default();
+        assert_eq!(c.indentation_for("cpp"), (4, false));
+        c.language_indents.insert(
+            "cpp".to_string(),
+            LanguageIndent {
+                tab_width: 2,
+                use_spaces: true,
+            },
+        );
+        assert_eq!(c.indentation_for("cpp"), (2, true));
+        assert_eq!(c.indentation_for("python"), (4, false));
+        c.editing_multi_editing = false;
+        c.editing_line_cut_copy_without_selection = true;
+        let json = serde_json::to_string(&c).unwrap();
+        let round: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.indentation_for("cpp"), (2, true));
+        assert!(!round.editing_multi_editing);
+        assert!(round.editing_line_cut_copy_without_selection);
     }
 }

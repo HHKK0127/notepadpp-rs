@@ -923,8 +923,9 @@ impl NotepadApp {
         let read_only = view.read(cx).state.is_read_only();
         match EditorState::load(&path) {
             Ok(mut state) => {
-                state.set_tab_width(self.config.tab_width);
-                state.set_use_spaces(self.config.use_spaces);
+                let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
+                state.set_tab_width(tab_width);
+                state.set_use_spaces(use_spaces);
                 state.set_auto_indent(self.config.auto_indent);
                 state.apply_file_variables();
                 state.set_read_only(read_only);

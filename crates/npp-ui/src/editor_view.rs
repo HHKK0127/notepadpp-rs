@@ -198,6 +198,12 @@ pub struct EditorView {
     smart_highlight_case_sensitive: bool,
     /// Smart highlight matches whole words only.
     smart_highlight_word_only: bool,
+    /// Enable extra carets via multi-editing commands.
+    multi_editing: bool,
+    /// Copy/Cut current line when there is no selection.
+    line_cut_copy_without_selection: bool,
+    /// Disable drag-and-drop of selected text.
+    disable_selected_text_drag_drop: bool,
     /// How the caret's line is highlighted.
     highlight_active_line: HighlightActiveLineMode,
     /// Frame width in pixels for [`HighlightActiveLineMode::Frame`].
@@ -402,6 +408,9 @@ impl EditorView {
             smart_highlighting: true,
             smart_highlight_case_sensitive: false,
             smart_highlight_word_only: true,
+            multi_editing: true,
+            line_cut_copy_without_selection: false,
+            disable_selected_text_drag_drop: false,
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
@@ -548,6 +557,20 @@ impl EditorView {
         self.show_bookmark_margin = show_bookmark_margin;
         self.show_change_history_margin = show_change_history_margin;
         self.show_change_history_indicator = show_change_history_indicator;
+        cx.notify();
+    }
+
+    /// Set Editing preferences that affect editor behavior.
+    pub fn set_editing_options(
+        &mut self,
+        multi_editing: bool,
+        line_cut_copy_without_selection: bool,
+        disable_selected_text_drag_drop: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.multi_editing = multi_editing;
+        self.line_cut_copy_without_selection = line_cut_copy_without_selection;
+        self.disable_selected_text_drag_drop = disable_selected_text_drag_drop;
         cx.notify();
     }
 
@@ -1882,6 +1905,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.multi_editing {
+            return;
+        }
         if self.state.add_caret(true) {
             self.after_edit(window, cx);
         }
@@ -1893,6 +1919,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.multi_editing {
+            return;
+        }
         if self.state.add_caret(false) {
             self.after_edit(window, cx);
         }
@@ -2120,36 +2149,55 @@ impl EditorView {
         self.after_content_change(window, cx);
     }
 
+    fn copy_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        let mut history = crate::app::CLIP_HISTORY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        history.push_back(text);
+        while history.len() > 30 {
+            history.pop_front();
+        }
+    }
+
+    fn current_line_text(&self) -> Option<String> {
+        let (line, _) = self.state.line_col();
+        let (start, end) = self.state.line_full_char_range(line)?;
+        let text = self.state.text_in_char_range(start, end);
+        (!text.is_empty()).then_some(text)
+    }
+
     fn on_copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.state.selected_text();
+        let selected = self.state.selected_text();
+        let text = if !selected.is_empty() {
+            selected
+        } else if self.line_cut_copy_without_selection {
+            self.current_line_text().unwrap_or_default()
+        } else {
+            String::new()
+        };
         if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            // Track clipboard history.
-            let mut h = crate::app::CLIP_HISTORY
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            h.push_back(text);
-            while h.len() > 30 {
-                h.pop_front();
-            }
+            self.copy_to_clipboard(text, cx);
             self.record(MacroStep::Copy);
         }
     }
 
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.state.selected_text();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            // Track clipboard history.
-            let mut h = crate::app::CLIP_HISTORY
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            h.push_back(text);
-            while h.len() > 30 {
-                h.pop_front();
-            }
+        let selected = self.state.selected_text();
+        if !selected.is_empty() {
+            self.copy_to_clipboard(selected, cx);
             self.record(MacroStep::Cut);
             self.state.backspace();
+            self.after_content_change(window, cx);
+        } else if self.line_cut_copy_without_selection
+            && let Some(text) = self.current_line_text()
+        {
+            self.copy_to_clipboard(text, cx);
+            self.record(MacroStep::Cut);
+            self.state.delete_line();
             self.after_content_change(window, cx);
         }
     }
@@ -2255,7 +2303,7 @@ impl EditorView {
         let Some(idx) = self.char_index_for_point(event.position, window) else {
             return;
         };
-        if event.modifiers.control && !event.modifiers.alt {
+        if event.modifiers.control && !event.modifiers.alt && self.multi_editing {
             // Ctrl+click adds a secondary caret.
             if self.state.add_caret_at(idx) {
                 self.after_edit(window, cx);
@@ -2275,7 +2323,7 @@ impl EditorView {
             return;
         }
         self.rect_selecting = false;
-        if inside && !event.modifiers.shift {
+        if inside && !event.modifiers.shift && !self.disable_selected_text_drag_drop {
             // Pressing inside the selection may start a drag-move.
             self.drag_start = Some(event.position);
             self.dragging_text = false;

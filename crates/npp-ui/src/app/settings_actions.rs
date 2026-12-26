@@ -7,6 +7,11 @@ impl NotepadApp {
 
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_draft = self.config.clone();
+        self.settings_indent_language = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.read(cx).state.language().name().to_string())
+            .unwrap_or_else(|| self.settings_draft.default_language.clone());
         let font = self.settings_draft.font_name.clone();
         self.settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));
@@ -122,8 +127,8 @@ impl NotepadApp {
     }
 
     pub(super) fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
-        let tab_width = self.config.tab_width;
-        let use_spaces = self.config.use_spaces;
+        let default_tab_width = self.config.tab_width;
+        let default_use_spaces = self.config.use_spaces;
         let auto_indent = self.config.auto_indent;
         let show_line_numbers = self.config.show_line_numbers;
         let word_wrap = self.config.word_wrap;
@@ -131,6 +136,9 @@ impl NotepadApp {
         let font_size = self.config.font_size;
         let highlight_active_line = self.config.highlight_active_line;
         let highlight_frame_width = self.config.highlight_active_line_frame_width as usize;
+        let editing_multi = self.config.editing_multi_editing;
+        let editing_line_cut_copy = self.config.editing_line_cut_copy_without_selection;
+        let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
         let show_border_edge = self.config.show_border_edge;
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
@@ -150,6 +158,13 @@ impl NotepadApp {
         let backspace_unindent = self.config.backspace_unindent;
         let spell_check = self.config.spell_check;
         for tab in &self.tabs {
+            let language_name = tab.view.read(cx).state.language().name().to_string();
+            let (tab_width, use_spaces) = self
+                .config
+                .language_indents
+                .get(&language_name)
+                .map(|indent| (indent.tab_width.clamp(1, 16), indent.use_spaces))
+                .unwrap_or((default_tab_width, default_use_spaces));
             tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);
@@ -160,6 +175,12 @@ impl NotepadApp {
                 view.set_font(&font_name, font_size, cx);
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_highlight_active_line_frame_width(highlight_frame_width, cx);
+                view.set_editing_options(
+                    editing_multi,
+                    editing_line_cut_copy,
+                    editing_disable_drag,
+                    cx,
+                );
                 view.set_margin_options(
                     show_border_edge,
                     show_bookmark_margin,
@@ -271,8 +292,11 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
+            let (tab_width, use_spaces) = self.config.indentation_for(language.name());
             view.update(cx, |view, cx| {
                 view.state.set_language(language);
+                view.state.set_tab_width(tab_width);
+                view.state.set_use_spaces(use_spaces);
                 cx.notify();
             });
             let label = if language == Language::plain() {

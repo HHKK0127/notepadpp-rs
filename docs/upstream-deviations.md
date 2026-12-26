@@ -55,14 +55,18 @@
 - Searching: 選択/カーソル語の検索欄自動入力、閾値、等幅フォント、常時表示、
   1行1件、ディスク優先、現在文書ディレクトリ補完の設定
 - Language: コンパクト表示・SQL バックスラッシュ・除外言語リスト設定
+- Editing 1/2: 右クリック選択維持・未選択行コピー/カット・選択ドラッグ無効・
+  マルチ編集/矩形選択・スムーズフォント・仮想空白の設定
+- Indentation: 言語別のタブ幅/スペース設定、言語変更・再読込時の適用
 ```
 
 ### 残差（未実装）
 
 ```text
-- 上流ページ: Indentation 言語別 / Editing 1・2 /
-  Multi-Instance & Date 詳細 / Delimiter / Performance /
+- 上流ページ: Multi-Instance & Date 詳細 / Delimiter / Performance /
   Cloud & Link / Search Engine
+- Editing の EOL 非表示文字/スムーズフォント/仮想空白の実描画反映
+- Indentation 言語別設定の XML 相互変換（JSON のみ）
 - Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画
 - Highlighting のタグマッチングハイライト
 - Searching の検索結果1行1件表示・例外オプションの一部挙動反映

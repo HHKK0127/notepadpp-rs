@@ -89,6 +89,33 @@ impl NotepadApp {
         let fill_find_dir_from_active_doc = self.settings_draft.fill_find_dir_from_active_doc;
         let language_menu_compact = self.settings_draft.language_menu_compact;
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
+        let editing_right_click_keeps = self.settings_draft.editing_right_click_keeps_selection;
+        let editing_line_cut_copy = self.settings_draft.editing_line_cut_copy_without_selection;
+        let editing_disable_drag = self.settings_draft.editing_disable_selected_text_drag_drop;
+        let editing_multi = self.settings_draft.editing_multi_editing;
+        let editing_column_multi = self.settings_draft.editing_column_to_multi_editing;
+        let editing_smooth_font = self.settings_draft.editing_smooth_font;
+        let editing_virtual_space = self.settings_draft.editing_virtual_space;
+        let indent_language_name = self.settings_indent_language.clone();
+        let indent_language_label = {
+            let language = Language::from_name(&indent_language_name);
+            if language == Language::plain() {
+                self.loc.get("lang.normal").to_string()
+            } else {
+                language.short_name().to_string()
+            }
+        };
+        let indent_override = self
+            .settings_draft
+            .language_indents
+            .get(&indent_language_name)
+            .copied();
+        let indent_tab_width = indent_override
+            .map(|indent| indent.tab_width)
+            .unwrap_or(self.settings_draft.tab_width);
+        let indent_use_spaces = indent_override
+            .map(|indent| indent.use_spaces)
+            .unwrap_or(self.settings_draft.use_spaces);
 
         let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
             .iter()
@@ -284,6 +311,97 @@ impl NotepadApp {
                                     }),
                                 ),
                             ))
+                            .child(settings_section(self.loc.get("section.editing")))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_right_click"),
+                                toggle_switch(
+                                    "set-edit-right-click",
+                                    editing_right_click_keeps,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.editing_right_click_keeps_selection =
+                                            !this
+                                                .settings_draft
+                                                .editing_right_click_keeps_selection;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_line_cut_copy"),
+                                toggle_switch(
+                                    "set-edit-line-cut",
+                                    editing_line_cut_copy,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft
+                                            .editing_line_cut_copy_without_selection = !this
+                                            .settings_draft
+                                            .editing_line_cut_copy_without_selection;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_disable_drag"),
+                                toggle_switch(
+                                    "set-edit-disable-drag",
+                                    editing_disable_drag,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft
+                                            .editing_disable_selected_text_drag_drop = !this
+                                            .settings_draft
+                                            .editing_disable_selected_text_drag_drop;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_multi"),
+                                toggle_switch(
+                                    "set-edit-multi",
+                                    editing_multi,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.editing_multi_editing =
+                                            !this.settings_draft.editing_multi_editing;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_column_multi"),
+                                toggle_switch(
+                                    "set-edit-column-multi",
+                                    editing_column_multi,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.editing_column_to_multi_editing =
+                                            !this.settings_draft.editing_column_to_multi_editing;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_smooth_font"),
+                                toggle_switch(
+                                    "set-edit-smooth",
+                                    editing_smooth_font,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.editing_smooth_font =
+                                            !this.settings_draft.editing_smooth_font;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.editing_virtual_space"),
+                                toggle_switch(
+                                    "set-edit-virtual",
+                                    editing_virtual_space,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.editing_virtual_space =
+                                            !this.settings_draft.editing_virtual_space;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
                             .child(settings_section(self.loc.get("section.indentation")))
                             .child(settings_row(
                                 self.loc.get("settings.tab_width"),
@@ -352,6 +470,105 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.backspace_unindent =
                                             !this.settings_draft.backspace_unindent;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(
+                                self.loc.get("section.indentation_language"),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.indent_language"),
+                                picker_button(
+                                    indent_language_label,
+                                    "set-indent-lang-pick",
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_picker = SettingsPicker::IndentLanguage;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.indent_tab_width"),
+                                stepper(
+                                    indent_tab_width.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let language = this.settings_indent_language.clone();
+                                        let default_tab = this.settings_draft.tab_width;
+                                        let default_spaces = this.settings_draft.use_spaces;
+                                        let mut indent = this
+                                            .settings_draft
+                                            .language_indents
+                                            .get(&language)
+                                            .copied()
+                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                                tab_width: default_tab,
+                                                use_spaces: default_spaces,
+                                            });
+                                        indent.tab_width =
+                                            indent.tab_width.saturating_sub(1).max(1);
+                                        this.settings_draft
+                                            .language_indents
+                                            .insert(language, indent);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let language = this.settings_indent_language.clone();
+                                        let default_tab = this.settings_draft.tab_width;
+                                        let default_spaces = this.settings_draft.use_spaces;
+                                        let mut indent = this
+                                            .settings_draft
+                                            .language_indents
+                                            .get(&language)
+                                            .copied()
+                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                                tab_width: default_tab,
+                                                use_spaces: default_spaces,
+                                            });
+                                        indent.tab_width = (indent.tab_width + 1).min(16);
+                                        this.settings_draft
+                                            .language_indents
+                                            .insert(language, indent);
+                                        cx.notify();
+                                    }),
+                                    "set-indent-tab-dec",
+                                    "set-indent-tab-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.indent_use_spaces"),
+                                toggle_switch(
+                                    "set-indent-spaces",
+                                    indent_use_spaces,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let language = this.settings_indent_language.clone();
+                                        let default_tab = this.settings_draft.tab_width;
+                                        let default_spaces = this.settings_draft.use_spaces;
+                                        let mut indent = this
+                                            .settings_draft
+                                            .language_indents
+                                            .get(&language)
+                                            .copied()
+                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                                tab_width: default_tab,
+                                                use_spaces: default_spaces,
+                                            });
+                                        indent.use_spaces = !indent.use_spaces;
+                                        this.settings_draft
+                                            .language_indents
+                                            .insert(language, indent);
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.indent_reset"),
+                                panel_button(
+                                    self.loc.get("button.reset").to_string(),
+                                    "set-indent-reset",
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let language = this.settings_indent_language.clone();
+                                        this.settings_draft.language_indents.remove(&language);
                                         cx.notify();
                                     }),
                                 ),
@@ -1627,6 +1844,31 @@ impl NotepadApp {
                     .collect();
                 ("Default language", items)
             }
+            SettingsPicker::IndentLanguage => {
+                let current = Language::from_name(&self.settings_indent_language);
+                let table = LanguageTable::embedded();
+                let items = table
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        let language = Language::from_name(&def.name);
+                        menu_item(
+                            def.short_name.clone(),
+                            language == current,
+                            ("set-indent-lang-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_indent_language = language.name().to_string();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .w(px(180.0))
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Indentation language", items)
+            }
             SettingsPicker::Font => {
                 let current = self.settings_font_input.read(cx).value().to_string();
                 let families = crate::fonts::available_families();
@@ -1666,7 +1908,7 @@ impl NotepadApp {
         };
 
         let picker_width = match self.settings_picker {
-            SettingsPicker::Language => 780.0,
+            SettingsPicker::Language | SettingsPicker::IndentLanguage => 780.0,
             SettingsPicker::Font => 420.0,
             _ => 320.0,
         };

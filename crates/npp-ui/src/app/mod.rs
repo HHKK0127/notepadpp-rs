@@ -135,6 +135,7 @@ enum SettingsPicker {
     None,
     Encoding,
     Language,
+    IndentLanguage,
     Font,
 }
 
@@ -204,6 +205,8 @@ pub struct NotepadApp {
     settings_font_input: gpui::Entity<TextInput>,
     settings_dir_input: gpui::Entity<TextInput>,
     settings_picker: SettingsPicker,
+    /// Language whose indentation override is edited in Preferences.
+    settings_indent_language: String,
     /// Whether the function-list side panel is shown.
     outline_open: bool,
     /// Whether the document map (minimap) is shown.
@@ -377,6 +380,7 @@ impl NotepadApp {
             settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
             settings_dir_input: cx.new(|cx| TextInput::new("Default directory", cx)),
             settings_picker: SettingsPicker::None,
+            settings_indent_language: "normal".to_string(),
             outline_open: false,
             document_map_open: false,
             map_cache: None,
@@ -769,6 +773,9 @@ impl NotepadApp {
         view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
         let highlight_active_line = self.config.highlight_active_line;
         let highlight_frame_width = self.config.highlight_active_line_frame_width as usize;
+        let editing_multi = self.config.editing_multi_editing;
+        let editing_line_cut_copy = self.config.editing_line_cut_copy_without_selection;
+        let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
         let show_border_edge = self.config.show_border_edge;
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
@@ -792,6 +799,12 @@ impl NotepadApp {
             v.set_show_line_numbers(show_line_numbers, cx);
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_highlight_active_line_frame_width(highlight_frame_width, cx);
+            v.set_editing_options(
+                editing_multi,
+                editing_line_cut_copy,
+                editing_disable_drag,
+                cx,
+            );
             v.set_margin_options(
                 show_border_edge,
                 show_bookmark_margin,
@@ -881,8 +894,9 @@ impl NotepadApp {
         let mut doc = npp_core::Document::from_text(text);
         self.config.apply_new_document(&mut doc);
         let mut state = EditorState::from_document(doc);
-        state.set_tab_width(self.config.tab_width);
-        state.set_use_spaces(self.config.use_spaces);
+        let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
+        state.set_tab_width(tab_width);
+        state.set_use_spaces(use_spaces);
         state.set_auto_indent(self.config.auto_indent);
         state
     }
@@ -914,8 +928,9 @@ impl NotepadApp {
             self.config.default_encoding,
         ) {
             Ok(mut state) => {
-                state.set_tab_width(self.config.tab_width);
-                state.set_use_spaces(self.config.use_spaces);
+                let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
+                state.set_tab_width(tab_width);
+                state.set_use_spaces(use_spaces);
                 state.set_auto_indent(self.config.auto_indent);
                 // The file's own Emacs/Vim variables override the defaults.
                 state.apply_file_variables();
