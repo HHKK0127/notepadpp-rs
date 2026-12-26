@@ -114,6 +114,7 @@ Tools (all operate on files, with or without the GUI running):
 |------|---------|
 | `read_file` | Read UTF-8 text (`line_numbers: true` to prefix line numbers) |
 | `write_file` | Overwrite a file |
+| `edit` | Exact edit with OpenCode-compatible matching (unique match, `replaceAll`, typographic/line fallbacks, EOL preservation) |
 | `replace_string` | Exact substring replace (no regex, no escaping); returns count |
 | `replace_lines` | Replace 1-based inclusive line range `start_line..=end_line` |
 | `replace_range` | Replace 0-based character range `[start, end)` |

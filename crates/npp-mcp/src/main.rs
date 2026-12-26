@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod edit;
+
 /// JSON-RPC request.
 #[derive(Debug, Deserialize)]
 struct Request {
@@ -162,6 +164,7 @@ fn handle_request(req: &Request) -> Option<Response> {
             match name {
                 "read_file" => call_read_file(req.id.clone(), &args),
                 "write_file" => call_write_file(req.id.clone(), &args),
+                "edit" => call_edit(req.id.clone(), &args),
                 "replace_string" => call_replace_string(req.id.clone(), &args),
                 "replace_lines" => call_replace_lines(req.id.clone(), &args),
                 "replace_range" => call_replace_range(req.id.clone(), &args),
@@ -218,6 +221,24 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" }
                 },
                 "required": ["path", "text"]
+            }
+        },
+        {
+            "name": "edit",
+            "description": "Edit the contents of a file by finding and replacing exact text. When editing text from read_file output with line_numbers=true, preserve the exact indentation (tabs or spaces) and omit the line-number prefix and its tab (such as `1: ` or `     1\t`). Never include the prefix in oldString or newString. Write line breaks as \\n; the file's existing CRLF or LF line endings are matched and preserved. To change line endings themselves, make oldString and newString differ only in \\r; that edit applies to the exact bytes. If there is no exact match, the edit retries while ignoring typographic quote, dash, and space variants, then trailing whitespace on each line. The edit fails if oldString is not found. By default, oldString must identify a UNIQUE location. Multiple matches FAIL unless replaceAll is true. Add more surrounding context to disambiguate, or set replaceAll to true to replace every occurrence.",
+            "annotations": writer,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File to edit" },
+                    "oldString": { "type": "string", "description": "Exact text to find and replace" },
+                    "newString": { "type": "string", "description": "Text to replace oldString with (must differ from oldString)" },
+                    "replaceAll": {
+                        "type": "boolean",
+                        "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."
+                    }
+                },
+                "required": ["path", "oldString", "newString"]
             }
         },
         {
@@ -401,6 +422,51 @@ fn call_write_file(id: Option<Value>, args: &Value) -> Response {
     match npp_core::atomic::atomic_write(std::path::Path::new(&path), text.as_bytes()) {
         Ok(()) => tool_text(id, format!("Wrote {} bytes to {path}", text.len())),
         Err(e) => tool_error(id, format!("write {path} failed: {e}")),
+    }
+}
+
+fn call_edit(id: Option<Value>, args: &Value) -> Response {
+    let path = match arg_str(args, "path") {
+        Ok(p) => p,
+        Err(e) => return tool_error(id, e),
+    };
+    let old_string = match arg_str(args, "oldString") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let new_string = match arg_str(args, "newString") {
+        Ok(t) => t,
+        Err(e) => return tool_error(id, e),
+    };
+    let replace_all = arg_bool(args, "replaceAll");
+    if Path::new(&path).is_dir() {
+        return tool_error(id, format!("Path is a directory, not a file: {path}"));
+    }
+    let source = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return tool_error(id, format!("File not found: {path}"));
+        }
+        Err(error) => {
+            return tool_error(id, format!("Unable to edit {path}: {error}"));
+        }
+    };
+    let output = match edit::edit_text(&source, &path, &old_string, &new_string, replace_all) {
+        Ok(output) => output,
+        Err(message) => return tool_error(id, message),
+    };
+    match npp_core::atomic::atomic_write(Path::new(&path), output.text.as_bytes()) {
+        Ok(()) => {
+            let suffix = if output.replacements == 1 { "" } else { "s" };
+            tool_text(
+                id,
+                format!(
+                    "Edited {path} ({} replacement{suffix})",
+                    output.replacements
+                ),
+            )
+        }
+        Err(error) => tool_error(id, format!("write {path} failed: {error}")),
     }
 }
 
@@ -751,6 +817,61 @@ mod tests {
     }
 
     #[test]
+    fn edit_tool_requires_unique_match_and_supports_replace_all() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp-edit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "a b a\r\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "oldString": "a",
+            "newString": "x"
+        });
+        let resp = call_edit(Some(serde_json::json!(1)), &args);
+        let text = resp.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("Found 2 matches"), "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a b a\r\n");
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "oldString": "a",
+            "newString": "x",
+            "replaceAll": true
+        });
+        let resp = call_edit(Some(serde_json::json!(1)), &args);
+        let text = resp.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("2 replacements"), "{text}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "x b x\r\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_tool_preserves_crlf_and_matches_typographic_variants() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp-edit2-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "say \u{201C}hello\u{201D}\r\nnext\r\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "oldString": "\"hello\"\nnext",
+            "newString": "\"world\"\nNEXT"
+        });
+        let resp = call_edit(Some(serde_json::json!(1)), &args);
+        let text = resp.result.as_ref().unwrap()["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("1 replacement"), "{text}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "say \"world\"\r\nNEXT\r\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn replace_string_handles_backticks_and_quotes() {
         // The exact characters that break shell/Python heredocs.
         let dir = std::env::temp_dir().join(format!("npp-mcp-{}", std::process::id()));
@@ -900,6 +1021,7 @@ mod tests {
         for expected in [
             "read_file",
             "write_file",
+            "edit",
             "replace_string",
             "replace_lines",
             "replace_range",

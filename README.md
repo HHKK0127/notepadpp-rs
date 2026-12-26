@@ -236,6 +236,7 @@ cargo build -p npp-mcp
 ---------------  --------------------------------------------------------
 read_file        読み出し（line_numbers=true で行番号付与）
 write_file       上書き（destructive）
+edit             OpenCode 互換の完全一致編集（一意一致必須・replaceAll・正規化フォールバック・EOL保持）
 replace_string   完全一致置換（正規表現なし・件数を返す）
 replace_lines    1 始まり行範囲 start_line..=end_line を置換
 replace_range    0 始まり文字範囲 [start, end) を置換

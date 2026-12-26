@@ -285,7 +285,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **空白・行末記号の表示**: View → Show Whitespace / Show End of Line。スペース/タブ/行末を記号でオーバーレイ描画（レイアウト不変）。
 - **ブレース対応スマートインデント**: 開きブレース後でインデント増、`{|}` 間の Enter で行分割、閉じブレースでデデント。
 - **括弧自動補完の設定トグル**: `auto_close_brackets`（既定オン）。
-- **MCP サーバ（`npp-mcp`）**: ファイルを直接編集する JSON-RPC/stdio サーバ。`read_file` / `write_file` / `replace_string` / `replace_lines` / `replace_range` / `insert_at` / `search` / `list_dir` / `open_file` を提供し、ツールの `annotations` で mcpproxy の read/write/destructive に振り分けられる。AI エージェントがシェルエスケープを避けて編集するために使う。
+- **MCP サーバ（`npp-mcp`）**: ファイルを直接編集する JSON-RPC/stdio サーバ。`read_file` / `write_file` / `edit` / `replace_string` / `replace_lines` / `replace_range` / `insert_at` / `search` / `list_dir` / `open_file` を提供し、ツールの `annotations` で mcpproxy の read/write/destructive に振り分けられる。`edit` は OpenCode の edit ツールの一致・正規化・EOL保持アルゴリズムを移植したもの。AI エージェントがシェルエスケープを避けて編集するために使う。
 
 ### 持ち越し（構造的制約）
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
