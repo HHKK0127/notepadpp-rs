@@ -12,8 +12,13 @@ impl NotepadApp {
             return false;
         }
         for saved in &session.tabs {
-            if let Some(path) = &saved.path {
-                self.open_path_inner(PathBuf::from(path), cx);
+            let restored = if let Some(path) = &saved.path {
+                if self.open_path_inner(PathBuf::from(path), cx) {
+                    self.adopt_doc_id(self.tabs.len() - 1, &saved.doc_id);
+                    true
+                } else {
+                    false
+                }
             } else if let Some(text) = &saved.text {
                 let tab_width = self.config.tab_width;
                 let use_spaces = self.config.use_spaces;
@@ -30,10 +35,18 @@ impl NotepadApp {
                 });
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;
-                self.push_tab(view, untitled_id, cx);
-            }
+                let doc_id = if saved.doc_id.is_empty() {
+                    npp_core::new_doc_id()
+                } else {
+                    saved.doc_id.clone()
+                };
+                self.push_tab(view, untitled_id, doc_id, cx);
+                true
+            } else {
+                false
+            };
             // Restore the cursor.
-            if let Some(tab) = self.tabs.last() {
+            if restored && let Some(tab) = self.tabs.last() {
                 let view = tab.view.clone();
                 let line = saved.cursor_line;
                 let col = saved.cursor_col;
@@ -77,12 +90,14 @@ impl NotepadApp {
             let (line, col) = view.state.line_col();
             let saved = match view.state.path() {
                 Some(path) => npp_core::SessionTab {
+                    doc_id: tab.doc_id.clone(),
                     path: Some(path.to_string_lossy().to_string()),
                     text: None,
                     cursor_line: line,
                     cursor_col: col,
                 },
                 None => npp_core::SessionTab {
+                    doc_id: tab.doc_id.clone(),
                     path: None,
                     text: Some(view.state.text()),
                     cursor_line: line,
@@ -636,14 +651,18 @@ impl NotepadApp {
         self.tabs.clear();
         for tab in &ws.tabs {
             if let Some(p) = &tab.path {
+                let before = self.tabs.len();
                 self.open_path(std::path::PathBuf::from(p), cx);
+                if self.tabs.len() > before {
+                    self.adopt_doc_id(before, &tab.doc_id);
+                }
             }
         }
         // Add at least one untitled tab if none loaded.
         if self.tabs.is_empty() {
             let view = cx
                 .new(|cx| crate::editor_view::EditorView::new(npp_editor::EditorState::new(), cx));
-            self.push_tab(view, self.next_untitled, cx);
+            self.push_tab(view, self.next_untitled, npp_core::new_doc_id(), cx);
             self.next_untitled += 1;
         }
         self.active = ws.active.min(self.tabs.len().max(1) - 1);

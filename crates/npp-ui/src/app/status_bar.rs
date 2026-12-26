@@ -37,6 +37,11 @@ impl NotepadApp {
             } else {
                 (String::new(), String::new(), String::new(), String::new())
             };
+        let doc_id = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.doc_id.clone())
+            .unwrap_or_default();
         let message = self.status_message.clone().unwrap_or_default();
         div()
             .flex()
@@ -49,7 +54,23 @@ impl NotepadApp {
             .border_color(rgb(theme::chrome_border()))
             .text_xs()
             .text_color(rgb(theme::text()))
-            .child(crate::components::Label::new(text).size(crate::components::LabelSize::Small))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        crate::components::Label::new(text)
+                            .size(crate::components::LabelSize::Small),
+                    )
+                    .when(!doc_id.is_empty(), |el| {
+                        el.child(
+                            crate::components::Label::new(format!("ID: {doc_id}"))
+                                .color(theme::text_muted())
+                                .size(crate::components::LabelSize::Small),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()

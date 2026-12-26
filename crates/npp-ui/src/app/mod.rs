@@ -51,6 +51,9 @@ static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>>
 pub struct Tab {
     pub view: gpui::Entity<EditorView>,
     pub untitled_id: usize,
+    /// Stable session-id-style identifier (shown in the status bar and saved
+    /// with the session / workspace).
+    pub doc_id: String,
     /// Pinned tabs cannot be closed accidentally.
     pub pinned: bool,
     /// Index into `TAB_COLORS` for the tab's accent colour.
@@ -534,7 +537,7 @@ impl NotepadApp {
                 });
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;
-                self.push_tab(view, untitled_id, cx);
+                self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);
             }
             // Remove only the entry that was successfully recovered, so that
             // failed-backup entries are not silently deleted.
@@ -548,6 +551,7 @@ impl NotepadApp {
         &mut self,
         view: gpui::Entity<EditorView>,
         untitled_id: usize,
+        doc_id: String,
         cx: &mut Context<Self>,
     ) {
         let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
@@ -582,10 +586,28 @@ impl NotepadApp {
         self.tabs.push(Tab {
             view,
             untitled_id,
+            doc_id,
             pinned: false,
             color: None,
         });
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Apply a saved document id to the tab at `index` unless it is empty or
+    /// already used by another tab (protects against duplicated legacy files).
+    fn adopt_doc_id(&mut self, index: usize, saved: &str) {
+        if saved.is_empty()
+            || self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, tab)| i != index && tab.doc_id == saved)
+        {
+            return;
+        }
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.doc_id = saved.to_string();
+        }
     }
 
     /// The UDL matching a view's file extension, if any.
@@ -624,7 +646,7 @@ impl NotepadApp {
         });
         let untitled_id = self.next_untitled;
         self.next_untitled += 1;
-        self.push_tab(view, untitled_id, cx);
+        self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);
         self.save_session(cx);
     }
 
@@ -648,7 +670,7 @@ impl NotepadApp {
                 state.apply_file_variables();
                 let wrap = state.file_variables().word_wrap;
                 let view = cx.new(|cx| EditorView::new(state, cx));
-                self.push_tab(view.clone(), 0, cx);
+                self.push_tab(view.clone(), 0, npp_core::new_doc_id(), cx);
                 if let Some(wrap) = wrap {
                     view.update(cx, |v, cx| v.set_word_wrap(wrap, cx));
                 }

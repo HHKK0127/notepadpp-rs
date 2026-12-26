@@ -186,6 +186,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 動的プラグインのビルド: `cargo build -p npp-plugin-reverse --release` → `target/release/libnpp_plugin_reverse.so` を `plugins/` へコピー
   - セッション保存・復元（`npp-core::session`）
     - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
+    - 各タブには一意な文書 ID（`doc-<時刻>-<乱数>`、`npp-core::doc_id`）を付与。ステータスバーに `ID: doc-...` と表示し、保存・名前変更・セッション復元・ワークスペース（`.npp-work`）をまたいで維持
   - 自動保存・クラッシュ復旧（`npp-core::backup`）
     - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
   - ワークスペース（File メニュー「Open / Save Workspace」）
