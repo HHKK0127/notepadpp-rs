@@ -137,11 +137,9 @@ impl NotepadApp {
         if index >= self.tabs.len() {
             return;
         }
-        // Original Notepad++ selects the right-clicked tab first.
-        self.active = index;
-        if self.split_open {
-            self.focused_pane = Pane::Primary;
-        }
+        // Original Notepad++ selects the right-clicked tab in its own view
+        // without switching the focused pane.
+        self.set_focused_index(index);
         self.tab_menu_custom = npp_core::load_tab_context_menu(&Config::config_dir());
         self.tab_menu = Some(TabMenu {
             index,
@@ -174,10 +172,6 @@ impl NotepadApp {
                 self.pending_close_queue.remove(0);
                 continue;
             };
-            if self.tabs[index].pinned {
-                self.pending_close_queue.remove(0);
-                continue;
-            }
             if self.tabs[index].view.read(cx).state.is_dirty() {
                 self.pending_close = Some(index);
                 cx.notify();
@@ -194,9 +188,7 @@ impl NotepadApp {
     fn close_targets<I: Iterator<Item = usize>>(&self, indices: I) -> Vec<String> {
         let mut ids = Vec::new();
         for i in indices {
-            if let Some(tab) = self.tabs.get(i)
-                && !tab.pinned
-            {
+            if let Some(tab) = self.tabs.get(i) {
                 ids.push(tab.doc_id.clone());
             }
         }
@@ -204,11 +196,13 @@ impl NotepadApp {
     }
 
     fn set_active_for_action(&mut self, index: usize) {
-        if index < self.tabs.len() {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.split_open && self.focused_pane == Pane::Secondary {
+            self.secondary = index;
+        } else {
             self.active = index;
-            if self.split_open {
-                self.focused_pane = Pane::Primary;
-            }
         }
     }
 
@@ -248,26 +242,14 @@ impl NotepadApp {
                 let others: Vec<String> = self
                     .tabs
                     .iter()
-                    .filter(|t| !t.pinned && !t.view.read(cx).state.is_dirty())
+                    .filter(|t| !t.view.read(cx).state.is_dirty())
                     .map(|t| t.doc_id.clone())
                     .collect();
                 self.start_close_tabs(others, window, cx);
             }
             TabMenuAction::TogglePin(index) => {
                 self.set_active_for_action(index);
-                let message = if let Some(tab) = self.tabs.get_mut(index) {
-                    tab.pinned = !tab.pinned;
-                    let key = if tab.pinned {
-                        "status.tab_pinned"
-                    } else {
-                        "status.tab_unpinned"
-                    };
-                    Some(self.loc.get(key).to_string())
-                } else {
-                    None
-                };
-                self.status_message = message;
-                cx.notify();
+                self.toggle_tab_pin_at(index, cx);
             }
             TabMenuAction::Save(index) => {
                 self.save_tab(index, false, cx);
@@ -333,13 +315,25 @@ impl NotepadApp {
                 }
             }
             TabMenuAction::MoveToStart(index) => {
-                self.move_tab(index, 0, cx);
-                self.save_session(cx);
+                if let Some(tab) = self.tabs.get(index) {
+                    let target = self
+                        .tabs
+                        .iter()
+                        .position(|t| t.pinned == tab.pinned)
+                        .unwrap_or(index);
+                    self.move_tab(index, target, cx);
+                }
             }
             TabMenuAction::MoveToEnd(index) => {
-                let last = self.tabs.len().saturating_sub(1);
-                self.move_tab(index, last, cx);
-                self.save_session(cx);
+                if let Some(tab) = self.tabs.get(index) {
+                    let pinned = tab.pinned;
+                    let target = self
+                        .tabs
+                        .iter()
+                        .rposition(|t| t.pinned == pinned)
+                        .unwrap_or(index);
+                    self.move_tab(index, target, cx);
+                }
             }
             TabMenuAction::MoveToOtherView(index) => {
                 self.move_tab_to_other_view(index, cx);
@@ -357,6 +351,7 @@ impl NotepadApp {
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.color = color;
                 }
+                self.save_session(cx);
                 cx.notify();
             }
         }
@@ -601,8 +596,36 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        if new_name.contains('/') || new_name.contains('\\') {
+        if new_name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        }) {
             self.status_message = Some(self.loc.get("status.rename_no_separator").to_string());
+            cx.notify();
+            return;
+        }
+        if new_name.chars().count() > 255 {
+            self.status_message = Some(loc_format(
+                self.loc.get("status.rename_failed"),
+                &["name too long"],
+            ));
+            cx.notify();
+            return;
+        }
+        let duplicate = self.tabs.iter().enumerate().any(|(i, _)| {
+            i != index && {
+                let other = self.display_tab_name(i, cx);
+                if cfg!(target_os = "windows") {
+                    other.eq_ignore_ascii_case(&new_name)
+                } else {
+                    other == new_name
+                }
+            }
+        });
+        if duplicate {
+            self.status_message = Some(loc_format(
+                self.loc.get("status.rename_exists"),
+                &[&new_name],
+            ));
             cx.notify();
             return;
         }

@@ -157,6 +157,21 @@ pub struct Config {
     /// Whether the tab bar wraps to multiple lines (single-line scrolls).
     #[serde(default)]
     pub multi_line_tab: bool,
+    /// Show the close (×) button on tabs.
+    #[serde(default = "default_true")]
+    pub tab_close_button: bool,
+    /// Show the pin button on tabs.
+    #[serde(default = "default_true")]
+    pub tab_pin_button: bool,
+    /// Show tab close/pin buttons on inactive tabs too.
+    #[serde(default)]
+    pub tab_buttons_on_inactive_tabs: bool,
+    /// Only show the pin button on already pinned tabs.
+    #[serde(default)]
+    pub tab_show_only_pinned_button: bool,
+    /// Double-clicking a tab closes it.
+    #[serde(default)]
+    pub tab_double_click2_close: bool,
     /// Whether wrapped lines show a continuation marker in the gutter.
     #[serde(default = "default_true")]
     pub show_wrap_marker: bool,
@@ -206,6 +221,11 @@ impl Default for Config {
             edge_column: 0,
             scroll_beyond_last_line: false,
             multi_line_tab: false,
+            tab_close_button: true,
+            tab_pin_button: true,
+            tab_buttons_on_inactive_tabs: false,
+            tab_show_only_pinned_button: false,
+            tab_double_click2_close: false,
             show_wrap_marker: true,
             show_markdown_preview: true,
             multi_instance: false,

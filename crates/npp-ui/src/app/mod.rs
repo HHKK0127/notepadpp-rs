@@ -110,7 +110,7 @@ impl Render for TabDragPreview {
 }
 
 /// Accent colours cycled by the "Tab Color" command.
-const TAB_COLORS: &[u32] = &[0x2F6FDE, 0x2FA84F, 0xE0A020, 0xD04040, 0x8040C0, 0x20A0A0];
+const TAB_COLORS: &[u32] = &[0x2F6FDE, 0x2FA84F, 0xE0A020, 0xD04040, 0x8040C0];
 
 /// Top-level menu labels (order matters; index == menu id).
 const MENU_KEYS: [&str; 13] = [

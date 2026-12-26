@@ -213,6 +213,12 @@ impl NotepadApp {
                 .collect()
         };
 
+        let active_tab = self.active_index();
+        let close_button_enabled = self.config.tab_close_button;
+        let pin_button_enabled = self.config.tab_pin_button;
+        let inactive_buttons = self.config.tab_buttons_on_inactive_tabs;
+        let only_pinned_button = self.config.tab_show_only_pinned_button;
+        let double_click_close = self.config.tab_double_click2_close;
         for i in 0..self.tabs.len() {
             let dirty = self.tabs[i].view.read(cx).state.is_dirty();
             let title = tab_labels[i].clone();
@@ -275,8 +281,12 @@ impl NotepadApp {
                     .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _window, cx| {
                         this.move_tab(drag.index, i, cx);
                     }))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.activate_tab(i, window, cx)
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.click_count() >= 2 && double_click_close {
+                            this.request_close_tab(i, window, cx);
+                        } else {
+                            this.activate_tab(i, window, cx);
+                        }
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
@@ -301,7 +311,24 @@ impl NotepadApp {
                             })),
                     ),
             );
-            if !pinned {
+            let show_buttons = inactive_buttons || i == active_tab;
+            if pin_button_enabled && show_buttons && (!only_pinned_button || pinned) {
+                let pin_tip = self.loc.get(if pinned {
+                    "tabmenu.unpin"
+                } else {
+                    "tabmenu.pin"
+                });
+                container = container.child(
+                    crate::components::IconButton::new(("tab-pin", i), "◆")
+                        .style(crate::components::ButtonStyle::Transparent)
+                        .size(crate::components::ButtonSize::Compact)
+                        .tooltip(crate::components::Tooltip::text(pin_tip))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            this.toggle_tab_pin_at(i, cx)
+                        })),
+                );
+            }
+            if close_button_enabled && show_buttons {
                 container = container.child(
                     crate::components::IconButton::new(("tab-close", i), "×")
                         .style(crate::components::ButtonStyle::Transparent)
@@ -328,6 +355,20 @@ impl NotepadApp {
                     this.on_new_tab(&NewTab, window, cx)
                 }))
                 .child("+"),
+        )
+        .child(
+            div()
+                .id("tab-strip-filler")
+                .flex_1()
+                .h(px(30.0))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if event.click_count >= 2 {
+                            this.on_new_tab(&NewTab, window, cx);
+                        }
+                    }),
+                ),
         )
         .child(window_drag_handle())
     }

@@ -29,6 +29,10 @@ pub struct SessionTab {
     pub text: Option<String>,
     /// User-assigned title for an untitled tab.
     pub title: Option<String>,
+    /// Whether the tab is pinned.
+    pub pinned: bool,
+    /// Individual tab colour index.
+    pub color: Option<u8>,
     pub cursor_line: usize,
     pub cursor_col: usize,
 }
@@ -55,6 +59,8 @@ impl SessionTab {
             path: None,
             text: Some(text),
             title: None,
+            pinned: false,
+            color: None,
             cursor_line: 0,
             cursor_col: 0,
         }
@@ -126,6 +132,8 @@ mod tests {
                     path: None,
                     text: Some("hello".to_string()),
                     title: None,
+                    pinned: false,
+                    color: None,
                     cursor_line: 2,
                     cursor_col: 3,
                 },

@@ -49,6 +49,10 @@ impl NotepadApp {
                 if self.open_path_inner(PathBuf::from(path), cx) {
                     let index = self.tabs.len() - 1;
                     self.adopt_doc_id(index, &saved.doc_id);
+                    if let Some(tab) = self.tabs.get_mut(index) {
+                        tab.pinned = saved.pinned;
+                        tab.color = saved.color;
+                    }
                     Some(index)
                 } else {
                     None
@@ -67,6 +71,8 @@ impl NotepadApp {
                 let index = self.tabs.len() - 1;
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.custom_title = saved.title.clone();
+                    tab.pinned = saved.pinned;
+                    tab.color = saved.color;
                 }
                 Some(index)
             } else {
@@ -144,6 +150,8 @@ impl NotepadApp {
                     path: Some(path.to_string_lossy().to_string()),
                     text: None,
                     title: None,
+                    pinned: tab.pinned,
+                    color: tab.color,
                     cursor_line: line,
                     cursor_col: col,
                 },
@@ -153,6 +161,8 @@ impl NotepadApp {
                     path: None,
                     text: Some(view.state.text()),
                     title: tab.custom_title.clone(),
+                    pinned: tab.pinned,
+                    color: tab.color,
                     cursor_line: line,
                     cursor_col: col,
                 },
@@ -199,6 +209,10 @@ impl NotepadApp {
     pub(super) fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
         let len = self.tabs.len();
         if from == to || from >= len || to >= len {
+            return;
+        }
+        // Upstream exchangeTabItemData refuses to move across the pin boundary.
+        if self.tabs[from].pinned != self.tabs[to].pinned {
             return;
         }
         let tab = self.tabs.remove(from);
@@ -634,18 +648,51 @@ impl NotepadApp {
         }
     }
 
+    pub(super) fn toggle_tab_pin_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let pinned = tab.pinned;
+        // Upstream moves pinned tabs to the start (when pinning) or end (when
+        // unpinning) of their current pinned/unpinned group before toggling.
+        let target = if !pinned {
+            let mut t = index;
+            while t > 0 && !self.tabs[t - 1].pinned {
+                t -= 1;
+            }
+            t
+        } else {
+            let mut t = index;
+            while t + 1 < self.tabs.len() && self.tabs[t + 1].pinned {
+                t += 1;
+            }
+            t
+        };
+        if target != index {
+            self.move_tab(index, target, cx);
+            self.active = target;
+            if self.split_open && self.focused_pane == Pane::Secondary {
+                self.secondary = target;
+            }
+        }
+        let now_pinned = if let Some(tab) = self.tabs.get_mut(target) {
+            tab.pinned = !tab.pinned;
+            tab.pinned
+        } else {
+            return;
+        };
+        self.status_message = Some(if now_pinned {
+            self.loc.get("status.tab_pinned").to_string()
+        } else {
+            self.loc.get("status.tab_unpinned").to_string()
+        });
+        self.save_session(cx);
+        cx.notify();
+    }
+
     pub(super) fn toggle_tab_pin(&mut self, cx: &mut Context<Self>) {
         let index = self.active_index();
-        if let Some(tab) = self.tabs.get_mut(index) {
-            tab.pinned = !tab.pinned;
-            let pinned = tab.pinned;
-            self.status_message = Some(if pinned {
-                "Tab pinned".to_string()
-            } else {
-                "Tab unpinned".to_string()
-            });
-        }
-        cx.notify();
+        self.toggle_tab_pin_at(index, cx);
     }
 
     /// Cycle the active tab's accent colour (then back to none).
@@ -677,13 +724,11 @@ impl NotepadApp {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
-        if tab.pinned {
-            self.status_message = Some(self.loc.get("status.tab_pinned_close").to_string());
-            cx.notify();
-            return;
-        }
         let dirty = tab.view.read(cx).state.is_dirty();
         if dirty {
+            if self.active_index() != index {
+                self.set_focused_index(index);
+            }
             self.pending_close = Some(index);
             cx.notify();
         } else {

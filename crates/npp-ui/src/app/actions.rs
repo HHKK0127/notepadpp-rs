@@ -274,6 +274,8 @@ pub fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap
         KeyBinding::new("ctrl-right", editor_view::WordRight, None),
         KeyBinding::new("ctrl-shift-left", editor_view::SelectWordLeft, None),
         KeyBinding::new("ctrl-shift-right", editor_view::SelectWordRight, None),
+        KeyBinding::new("ctrl-pageup", PrevTab, None),
+        KeyBinding::new("ctrl-pagedown", NextTab, None),
         KeyBinding::new("pageup", editor_view::PageUp, None),
         KeyBinding::new("pagedown", editor_view::PageDown, None),
         KeyBinding::new("shift-pageup", editor_view::SelectPageUp, None),
