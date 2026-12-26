@@ -169,6 +169,8 @@ pub struct NotepadApp {
     rename_input: gpui::Entity<TextInput>,
     /// When true, Quit will proceed after pending_close resolves.
     pending_quit: bool,
+    /// A native save dialog opened from the unsaved-change prompt is active.
+    confirm_save_inflight: bool,
     /// When set, a workspace load waits for pending_close to resolve.
     pending_workspace: Option<PathBuf>,
     // ---- search / replace / go-to-line state ----------------------------
@@ -341,6 +343,7 @@ impl NotepadApp {
             rename_index: None,
             rename_input: cx.new(|cx| TextInput::new("New file name", cx)),
             pending_quit: false,
+            confirm_save_inflight: false,
             pending_workspace: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
             replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
@@ -470,6 +473,7 @@ impl NotepadApp {
                         &[&recovered.to_string()],
                     ));
                     app.save_session(cx);
+                    app.write_backups(cx);
                 }
             }
         } else {
@@ -498,7 +502,29 @@ impl NotepadApp {
                 smol::Timer::after(std::time::Duration::from_millis(250)).await;
                 let result = this.update(cx, |this, cx| {
                     let has_ipc = IPC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(false);
-                    if has_ipc || !this.file_watcher.is_empty() {
+                    let mut changed_now = false;
+                    if !this.file_watcher.is_empty()
+                        && this.last_watch_check.elapsed() >= std::time::Duration::from_millis(500)
+                    {
+                        this.last_watch_check = std::time::Instant::now();
+                        let changed = this.file_watcher.changed();
+                        if !changed.is_empty() {
+                            changed_now = true;
+                            for path in changed {
+                                npp_core::logging::info(
+                                    "file",
+                                    format!(
+                                        "external change detected: {}",
+                                        npp_core::logging::redact_path(&path)
+                                    ),
+                                );
+                                this.status_message =
+                                    Some(format!("File changed externally: {}", path.display()));
+                                this.external_change = Some(path);
+                            }
+                        }
+                    }
+                    if has_ipc || changed_now {
                         cx.notify();
                     }
                 });
@@ -538,7 +564,10 @@ impl NotepadApp {
 
     /// Whether a modal dialog is open that should suppress global shortcuts.
     pub(super) fn modal_dialog_open(&self) -> bool {
-        self.rename_open
+        self.confirm_save_inflight
+            || self.fif_open
+            || self.remote_open
+            || self.rename_open
             || self.pending_close.is_some()
             || self.pending_reload.is_some()
             || self.pending_delete.is_some()
@@ -602,24 +631,23 @@ impl NotepadApp {
 
     /// Restore backups left over from a crash. Returns how many were recovered.
     fn recover_backups(&mut self, cx: &mut Context<Self>) -> usize {
-        let entries = self.backups.list().unwrap_or_default();
+        let entries = self.backups.list_paths().unwrap_or_default();
         let mut recovered = 0;
-        for entry in entries {
-            let text = match self.backups.read(&entry.key) {
-                Ok(Some(text)) => text,
-                Ok(None) => continue,
+        for entry_path in entries {
+            let raw = match self.backups.read_path(&entry_path) {
+                Ok(text) => text,
                 Err(err) => {
                     npp_core::logging::error(
                         "backup",
                         format!(
                             "failed to read backup {}: {err}",
-                            npp_core::logging::redact_path(&entry.path)
+                            npp_core::logging::redact_path(&entry_path)
                         ),
                     );
                     continue;
                 }
             };
-            let path = PathBuf::from(&entry.key);
+            let path = PathBuf::from(self.backups.read_path_key(&entry_path).unwrap_or_default());
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
             let existing = self
@@ -629,11 +657,19 @@ impl NotepadApp {
             if let Some(index) = existing {
                 let view = self.tabs[index].view.clone();
                 view.update(cx, |v, _cx| {
+                    let was_read_only = v.state.is_read_only();
+                    if was_read_only {
+                        v.state.set_read_only(false);
+                    }
                     let len = v.state.char_len();
-                    v.state.replace_chars(0, len, &text);
+                    v.state.replace_chars(0, len, &raw);
+                    v.state.mark_dirty();
+                    if was_read_only {
+                        v.state.set_read_only(true);
+                    }
                 });
             } else {
-                let mut state = self.editor_state_from_text(&text);
+                let mut state = self.editor_state_from_text(&raw);
                 state.mark_dirty();
                 // If the backup key is an absolute file path, restore
                 // the association so the tab shows the original name and
@@ -648,7 +684,7 @@ impl NotepadApp {
             }
             // Remove only the entry that was successfully recovered, so that
             // failed-backup entries are not silently deleted.
-            let _ = self.backups.remove(&entry.key);
+            let _ = self.backups.remove_path(&entry_path);
             recovered += 1;
         }
         if recovered > 0 {
@@ -824,6 +860,9 @@ impl NotepadApp {
     }
 
     fn on_run_command(&mut self, _: &RunCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.run_open = true;
         window.focus(&self.run_command.focus_handle(cx), cx);
         cx.notify();
@@ -1075,25 +1114,6 @@ impl Render for NotepadApp {
             let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             for path in q.drain(..) {
                 self.open_path(path, cx);
-            }
-        }
-        // Check for external file changes (throttled: metadata syscalls are
-        // expensive, so poll at most every 500 ms instead of every frame).
-        if !self.file_watcher.is_empty()
-            && self.last_watch_check.elapsed() >= std::time::Duration::from_millis(500)
-        {
-            self.last_watch_check = std::time::Instant::now();
-            for changed in self.file_watcher.changed() {
-                npp_core::logging::info(
-                    "file",
-                    format!(
-                        "external change detected: {}",
-                        npp_core::logging::redact_path(&changed)
-                    ),
-                );
-                self.status_message =
-                    Some(format!("File changed externally: {}", changed.display()));
-                self.external_change = Some(changed);
             }
         }
         if self.tabs.get(self.active_index()).is_some() {

@@ -2182,11 +2182,18 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_selecting || self.rect_selecting || self.scrollbar_drag.is_some() {
+        if self.is_selecting
+            || self.rect_selecting
+            || self.scrollbar_drag.is_some()
+            || self.drag_start.is_some()
+            || self.dragging_text
+        {
             self.is_selecting = false;
             self.rect_selecting = false;
             self.scrollbar_drag = None;
-            window.refresh();
+            self.drag_start = None;
+            self.dragging_text = false;
+            let _ = window;
             cx.notify();
         }
     }

@@ -511,22 +511,23 @@ fn os_locale_is_japanese() -> bool {
                 .map(|v| v.to_string_lossy().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let base = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|key| value_of(key));
+        if let Some(value) = &base
+            && matches!(value.as_str(), "C" | "POSIX")
+        {
+            return false;
+        }
         if let Some(language) = value_of("LANGUAGE")
             && !matches!(language.as_str(), "C" | "POSIX")
-        {
-            return language
+            && language
                 .split(':')
-                .any(|part| !matches!(part, "C" | "POSIX") && locale_is_japanese(part));
+                .any(|part| !matches!(part, "C" | "POSIX") && locale_is_japanese(part))
+        {
+            return true;
         }
-        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Some(value) = value_of(key) {
-                if matches!(value.as_str(), "C" | "POSIX") {
-                    return false;
-                }
-                return locale_is_japanese(&value);
-            }
-        }
-        false
+        base.is_some_and(|value| locale_is_japanese(&value))
     }
 }
 

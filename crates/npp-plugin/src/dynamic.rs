@@ -76,6 +76,17 @@ impl DynamicPlugins {
                     vtable.abi_version, NPP_PLUGIN_ABI_VERSION
                 ));
             }
+            if vtable.command_id.is_none() || vtable.command_label.is_none() || vtable.run.is_none()
+            {
+                return Err("vtable contains a null function pointer".to_string());
+            }
+            let (Some(command_id), Some(command_label)) = (vtable.command_id, vtable.command_label)
+            else {
+                return Err("vtable contains a null function pointer".to_string());
+            };
+            if vtable.command_count == 0 || vtable.command_count > 4096 {
+                return Err(format!("invalid command_count {}", vtable.command_count));
+            }
             let name = if vtable.name.is_null() {
                 path.file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -83,19 +94,10 @@ impl DynamicPlugins {
             } else {
                 CStr::from_ptr(vtable.name).to_string_lossy().into_owned()
             };
-            if vtable.command_id as usize == 0
-                || vtable.command_label as usize == 0
-                || vtable.run as usize == 0
-            {
-                return Err("vtable contains a null function pointer".to_string());
-            }
-            if vtable.command_count == 0 || vtable.command_count > 4096 {
-                return Err(format!("invalid command_count {}", vtable.command_count));
-            }
             let mut commands = Vec::new();
             for i in 0..vtable.command_count {
-                let id_ptr = (vtable.command_id)(i);
-                let label_ptr = (vtable.command_label)(i);
+                let id_ptr = command_id(i);
+                let label_ptr = command_label(i);
                 if id_ptr.is_null() || label_ptr.is_null() {
                     continue;
                 }
@@ -139,9 +141,10 @@ impl DynamicPlugins {
     pub fn run(&self, plugin: &str, command: &str, input: &str) -> Option<String> {
         let plugin = self.plugins.iter().find(|p| p.name == plugin)?;
         let id = CString::new(command).ok()?;
+        let run = plugin.vtable.run?;
         // SAFETY: the vtable was validated when the plugin was loaded.
         unsafe {
-            let required = (plugin.vtable.run)(
+            let required = run(
                 id.as_ptr(),
                 input.as_ptr(),
                 input.len(),
@@ -152,7 +155,7 @@ impl DynamicPlugins {
                 return None;
             }
             let mut buf = vec![0u8; required as usize];
-            let written = (plugin.vtable.run)(
+            let written = run(
                 id.as_ptr(),
                 input.as_ptr(),
                 input.len(),

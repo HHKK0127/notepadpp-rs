@@ -37,6 +37,7 @@ impl NotepadApp {
             find_history: self.config.find_history.clone(),
             replace_history: self.config.replace_history.clone(),
             multi_instance: self.config.multi_instance,
+            show_markdown_preview: self.config.show_markdown_preview,
             ..Config::default()
         };
         self.settings_draft = draft;
@@ -158,6 +159,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.open_settings(cx);
     }
 
@@ -167,6 +171,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.toggle_split(window, cx);
     }
 

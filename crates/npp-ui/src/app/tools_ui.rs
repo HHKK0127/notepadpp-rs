@@ -90,6 +90,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.macro_play(window, cx);
     }
 
@@ -303,6 +306,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         if self.tabs.len() < 2 {
             self.status_message = Some("Compare: need at least two tabs".to_string());
             self.menu_open = None;
@@ -645,9 +651,14 @@ impl NotepadApp {
                                             let cmd = this.run_command.read(cx).value().to_string();
                                             if !cmd.is_empty() {
                                                 #[cfg(target_os = "windows")]
-                                                let spawned = std::process::Command::new("cmd")
-                                                    .args(["/C", &cmd])
-                                                    .spawn();
+                                                let spawned = {
+                                                    use std::os::windows::process::CommandExt;
+                                                    let mut command =
+                                                        std::process::Command::new("cmd");
+                                                    command.raw_arg(format!("/C {cmd}"));
+                                                    command.creation_flags(0x0800_0000);
+                                                    command.spawn()
+                                                };
                                                 #[cfg(not(target_os = "windows"))]
                                                 let spawned = std::process::Command::new("sh")
                                                     .arg("-c")

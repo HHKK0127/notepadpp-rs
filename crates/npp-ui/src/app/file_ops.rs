@@ -771,10 +771,17 @@ impl NotepadApp {
             dialog = dialog.set_directory(&self.config.default_dir);
         }
         let task = super::file_dialogs::save_file(cx, dialog);
+        self.confirm_save_inflight = true;
         cx.spawn_in(window, async move |this, cx| {
             let path = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.confirm_save_inflight = false;
                 let Some(i) = this.tabs.iter().position(|tab| tab.doc_id == doc_id) else {
+                    this.pending_close = None;
+                    this.pending_quit = false;
+                    this.pending_workspace = None;
+                    this.pending_close_queue.clear();
+                    cx.notify();
                     return;
                 };
                 let saved = match path {
@@ -795,6 +802,13 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.confirm_save_inflight = false;
+        // The confirmation may have been dismissed (Cancel/Discard) while a
+        // native save dialog was still open; in that case never close a tab.
+        if !self.pending_quit && self.pending_close.is_none() {
+            cx.notify();
+            return;
+        }
         if self.pending_quit {
             if saved {
                 // Saving during quit/workspace load keeps the tab open in the
@@ -1042,6 +1056,9 @@ impl NotepadApp {
     }
 
     pub(super) fn on_print(&mut self, _: &Print, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.print_settings_draft = npp_core::pdf::PrintSettings::default();
         self.print_settings_open = true;
         cx.notify();

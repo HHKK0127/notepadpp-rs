@@ -376,6 +376,7 @@ fn call_read_file(id: Option<Value>, args: &Value) -> Response {
         let mut line_no = 1usize;
         for segment in text.split_inclusive('\n') {
             let line = segment.strip_suffix('\n').unwrap_or(segment);
+            let line = line.strip_suffix('\r').unwrap_or(line);
             out.push_str(&format!("{:>6}\t{}\n", line_no, line));
             line_no += 1;
         }

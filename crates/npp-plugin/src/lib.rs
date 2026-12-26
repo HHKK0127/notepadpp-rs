@@ -31,17 +31,19 @@ pub struct NppPluginVtable {
     pub name: *const std::os::raw::c_char,
     pub command_count: u32,
     /// Command id at `index` (NUL-terminated UTF-8).
-    pub command_id: unsafe extern "C" fn(u32) -> *const std::os::raw::c_char,
+    pub command_id: Option<unsafe extern "C" fn(u32) -> *const std::os::raw::c_char>,
     /// Command label at `index` (NUL-terminated UTF-8).
-    pub command_label: unsafe extern "C" fn(u32) -> *const std::os::raw::c_char,
+    pub command_label: Option<unsafe extern "C" fn(u32) -> *const std::os::raw::c_char>,
     /// Transform the input text.
-    pub run: unsafe extern "C" fn(
-        *const std::os::raw::c_char,
-        *const u8,
-        usize,
-        *mut u8,
-        usize,
-    ) -> isize,
+    pub run: Option<
+        unsafe extern "C" fn(
+            *const std::os::raw::c_char,
+            *const u8,
+            usize,
+            *mut u8,
+            usize,
+        ) -> isize,
+    >,
 }
 
 // The vtable is immutable data (function pointers and static strings); sharing

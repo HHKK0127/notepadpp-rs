@@ -65,9 +65,9 @@ static VTABLE: NppPluginVtable = NppPluginVtable {
     abi_version: NPP_PLUGIN_ABI_VERSION,
     name: NAME.as_ptr() as *const c_char,
     command_count: 2,
-    command_id,
-    command_label,
-    run,
+    command_id: Some(command_id),
+    command_label: Some(command_label),
+    run: Some(run),
 };
 
 /// Entry point looked up by the host.

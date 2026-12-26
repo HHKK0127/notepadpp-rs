@@ -525,6 +525,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.find_open = true;
         self.replace_mode = false;
         self.goto_open = false;
@@ -542,6 +545,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.find_open = true;
         self.replace_mode = true;
         self.goto_open = false;
@@ -559,6 +565,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.goto_open = true;
         self.goto_input.update(cx, |input, cx| input.clear(cx));
         window.focus(&self.goto_input.focus_handle(cx), cx);
@@ -600,6 +609,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.run_menu_command(MenuCommand::FindInFiles, window, cx);
         window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
     }

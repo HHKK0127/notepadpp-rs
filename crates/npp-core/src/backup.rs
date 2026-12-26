@@ -88,6 +88,49 @@ impl BackupManager {
         }
     }
 
+    /// Every `.bak` file path on disk, including corrupt ones.
+    pub fn list_paths(&self) -> io::Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("bak") {
+                out.push(path);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Read a backup directly by its `.bak` path.
+    pub fn read_path(&self, path: &Path) -> io::Result<String> {
+        let raw = fs::read_to_string(path)?;
+        serde_json::from_str::<BackupFile>(&raw)
+            .map(|b| b.text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Return the original key stored inside a backup file.
+    pub fn read_path_key(&self, path: &Path) -> io::Result<String> {
+        let raw = fs::read_to_string(path)?;
+        serde_json::from_str::<BackupFile>(&raw)
+            .map(|b| b.key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Remove a backup directly by its `.bak` path.
+    pub fn remove_path(&self, path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Every backup on disk.
     pub fn list(&self) -> io::Result<Vec<BackupEntry>> {
         let mut out = Vec::new();
