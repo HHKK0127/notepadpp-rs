@@ -57,6 +57,17 @@ pub enum AutoCompletionSource {
     Both,
 }
 
+/// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
+/// keeps config/session/logs next to the executable.
+fn portable_config_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if std::env::var_os("NPP_PORTABLE").is_some() || exe_dir.join("notepadpp-rs.portable").exists()
+    {
+        return Some(exe_dir.join("config"));
+    }
+    None
+}
+
 /// UI colour theme selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -216,6 +227,9 @@ pub struct Config {
     /// Use the first line of an untitled document as its tab name.
     #[serde(default)]
     pub use_first_line_as_tab_name: bool,
+    /// Quit without save prompts and restore unsaved tabs on next launch.
+    #[serde(default)]
+    pub hot_exit: bool,
     /// Show the menu bar.
     #[serde(default = "default_true")]
     pub show_menu_bar: bool,
@@ -300,6 +314,7 @@ impl Default for Config {
             tab_double_click2_close: false,
             tab_drag_and_drop: true,
             use_first_line_as_tab_name: false,
+            hot_exit: false,
             show_menu_bar: true,
             show_toolbar: true,
             show_status_bar: true,
@@ -326,6 +341,9 @@ impl Config {
         // NPP_CONFIG_DIR overrides everything (used by tests).
         if let Some(dir) = std::env::var_os("NPP_CONFIG_DIR") {
             return PathBuf::from(dir);
+        }
+        if let Some(dir) = portable_config_dir() {
+            return dir;
         }
         #[cfg(windows)]
         if let Some(appdata) = std::env::var_os("APPDATA") {

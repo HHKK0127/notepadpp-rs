@@ -850,6 +850,11 @@ impl NotepadApp {
         if self.pending_close.is_some() {
             return false;
         }
+        if self.config.hot_exit {
+            self.write_backups(cx);
+            self.save_session(cx);
+            return true;
+        }
         let first_dirty = self
             .tabs
             .iter()
@@ -870,6 +875,12 @@ impl NotepadApp {
         // do NOT fold quit into it — the user might click Discard expecting
         // only one tab to close, then the app would quit unexpectedly.
         if self.pending_close.is_some() {
+            return;
+        }
+        if self.config.hot_exit {
+            self.write_backups(cx);
+            self.save_session(cx);
+            cx.quit();
             return;
         }
         let first_dirty = self

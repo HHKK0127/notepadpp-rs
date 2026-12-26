@@ -176,6 +176,10 @@ impl Localization {
             ("opt.backward", "Backward"),
             ("opt.fold_kana", "Kana/width"),
             ("section.general", "General"),
+            (
+                "settings.hot_exit",
+                "Hot exit (restore unsaved tabs on next launch)",
+            ),
             ("settings.show_menu_bar", "Show menu bar"),
             ("settings.show_toolbar", "Show toolbar"),
             ("settings.show_status_bar", "Show status bar"),

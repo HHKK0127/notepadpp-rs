@@ -107,6 +107,7 @@
     "opt.backward": "後方検索",
     "section.indentation": "インデント"
     "section.general": "一般",
+    "settings.hot_exit": "Hot Exit（終了時に未保存タブを次回復元）",
     "settings.show_menu_bar": "メニューバーを表示",
     "settings.show_toolbar": "ツールバーを表示",
     "settings.show_status_bar": "ステータスバーを表示",,

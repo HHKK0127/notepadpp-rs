@@ -11,6 +11,7 @@ impl NotepadApp {
         let use_spaces = self.settings_draft.use_spaces;
         let auto_indent = self.settings_draft.auto_indent;
         let backspace_unindent = self.settings_draft.backspace_unindent;
+        let hot_exit = self.settings_draft.hot_exit;
         let show_menu_bar = self.settings_draft.show_menu_bar;
         let show_toolbar = self.settings_draft.show_toolbar;
         let show_status_bar = self.settings_draft.show_status_bar;
@@ -139,6 +140,18 @@ impl NotepadApp {
                             .px(px(16.0))
                             .pb(px(8.0))
                             .child(settings_section(self.loc.get("section.general")))
+                            .child(settings_row(
+                                self.loc.get("settings.hot_exit"),
+                                toggle_switch(
+                                    "set-hot-exit",
+                                    hot_exit,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.hot_exit =
+                                            !this.settings_draft.hot_exit;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
                             .child(settings_row(
                                 self.loc.get("settings.show_menu_bar"),
                                 toggle_switch(
