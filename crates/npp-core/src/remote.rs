@@ -612,6 +612,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_symlink_with_spaces_keeps_only_the_link_name() {
+        let lines = vec![
+            "lrwxrwxrwx 1 user group   10 Jan 15 10:32 my link -> /very long target/file.txt"
+                .to_string(),
+            "lrwxrwxrwx 1 user group   10 Jan 15 10:32 arrow -> -> target".to_string(),
+        ];
+        let files = parse_list_output(&lines);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].name, "my link");
+        assert_eq!(files[1].name, "arrow");
+        assert!(!files[0].is_dir);
+    }
+
+    #[test]
     fn parse_windows_list_output() {
         let lines = vec![
             "02-04-24  10:30AM       <DIR>          folder".to_string(),

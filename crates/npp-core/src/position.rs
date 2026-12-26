@@ -5,9 +5,9 @@
 //! matching VS Code and other LSP clients.  EditorState internally uses
 //! Rust `char` indices.
 //!
-//! Every conversion function panics via `debug_assert!` when the source
-//! offset does not land on a valid UTF-8 / char boundary — catching the
-//! byte-vs-char confusion that the P0② bug class represents.
+//! Out-of-range inputs are clamped to the end of the text.  Char-offset
+//! inputs (`char_to_utf16`, `char_to_lsp`) also assert `offset <= char_count`
+//! in debug builds so byte-vs-char confusion surfaces during development.
 //!
 //! All functions are O(n) in the text length.  Callers should cache the
 //! result for repeated access to the same text.
@@ -55,11 +55,11 @@ pub fn utf16_to_char(text: &str, utf16_offset: usize) -> usize {
 /// Convert a Rust char offset to a UTF-16 code-unit offset.
 pub fn char_to_utf16(text: &str, char_offset: usize) -> usize {
     let len = text.chars().count();
-    let clamped = char_offset.min(len);
     debug_assert!(
-        clamped == char_offset || char_offset > len,
-        "char_offset {char_offset} is not on a char boundary (len={len})"
+        char_offset <= len,
+        "char_offset {char_offset} exceeds char length {len}"
     );
+    let clamped = char_offset.min(len);
     text.chars().take(clamped).map(char::len_utf16).sum()
 }
 
@@ -96,6 +96,10 @@ pub fn lsp_to_char(text: &str, pos: LspPosition) -> usize {
 /// Convert a Rust char offset to an LSP `{ line, character }`.
 pub fn char_to_lsp(text: &str, char_offset: usize) -> LspPosition {
     let len = text.chars().count();
+    debug_assert!(
+        char_offset <= len,
+        "char_offset {char_offset} exceeds char length {len}"
+    );
     let clamped = char_offset.min(len);
     let mut line = 0u32;
     let mut col_utf16 = 0u32;
@@ -193,6 +197,20 @@ mod tests {
         assert_eq!(char_to_utf16(text, 1), 1); // 'a'
         assert_eq!(char_to_utf16(text, 2), 3); // '😀' → 2 units
         assert_eq!(char_to_utf16(text, 3), 4); // 'b'
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "exceeds char length")]
+    fn char_to_utf16_asserts_on_out_of_range_offset() {
+        char_to_utf16("hi", 3);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "exceeds char length")]
+    fn char_to_lsp_asserts_on_out_of_range_offset() {
+        char_to_lsp("hi", 3);
     }
 
     #[test]

@@ -18,6 +18,8 @@ struct WatchEntry {
     modified_ns: u128,
     /// Size at the last poll.
     size: u64,
+    /// Whether the file was missing at the last poll.
+    missing: bool,
 }
 
 /// The file-change watcher.
@@ -41,6 +43,7 @@ impl FileWatcher {
                     path: path.to_path_buf(),
                     modified_ns: mtime_ns,
                     size,
+                    missing: false,
                 },
             );
         }
@@ -63,28 +66,35 @@ impl FileWatcher {
     }
 
     /// Check for external modifications. Returns the paths whose mtime or
-    /// size changed since the last poll.
+    /// size changed since the last poll, plus files that were deleted or
+    /// recreated. Each transition is reported once.
     pub fn changed(&mut self) -> Vec<PathBuf> {
         let mut changed = Vec::new();
-        // Take entries to avoid borrow issues, then re-register unchanged.
         let paths: Vec<PathBuf> = self.entries.keys().cloned().collect();
         for path in paths {
-            let Some((mtime_ns, size)) = stat_ns(&path) else {
-                // File deleted or unreadable — treat as unchanged (the editor
-                // will handle missing files through save/load errors).
-                continue;
-            };
-            let changed_by_stat = self
-                .entries
-                .get(&path)
-                .is_some_and(|e| e.modified_ns != mtime_ns || e.size != size);
-            if changed_by_stat {
-                changed.push(path.clone());
-                // Update the baseline so it is not reported again until the
-                // next change.
-                if let Some(entry) = self.entries.get_mut(&path) {
-                    entry.modified_ns = mtime_ns;
-                    entry.size = size;
+            match stat_ns(&path) {
+                Some((mtime_ns, size)) => {
+                    let Some(entry) = self.entries.get_mut(&path) else {
+                        continue;
+                    };
+                    let changed_by_stat =
+                        entry.missing || entry.modified_ns != mtime_ns || entry.size != size;
+                    if changed_by_stat {
+                        entry.modified_ns = mtime_ns;
+                        entry.size = size;
+                        entry.missing = false;
+                        changed.push(path);
+                    }
+                }
+                None => {
+                    // File deleted or unreadable: report the transition once
+                    // and stay quiet until it is recreated.
+                    if let Some(entry) = self.entries.get_mut(&path)
+                        && !entry.missing
+                    {
+                        entry.missing = true;
+                        changed.push(path);
+                    }
                 }
             }
         }
@@ -118,28 +128,32 @@ fn stat_ns(path: &std::path::Path) -> Option<(u128, u64)> {
 
 /// A handle to a background polling thread.
 pub struct WatcherThread {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Dropping (or taking) the sender wakes `recv_timeout` immediately.
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl WatcherThread {
     /// Start polling every `interval` and call `on_changed` for each changed
-    /// file. Returns a handle; dropping it stops the thread.
+    /// file. Returns a handle; dropping it stops and joins the thread.
     pub fn start(
         paths: Vec<PathBuf>,
         interval: Duration,
         on_changed: impl Fn(Vec<PathBuf>) + Send + 'static,
     ) -> Self {
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_flag = stop.clone();
-        std::thread::Builder::new()
+        let (stop, wake) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new()
             .name("npp-file-watch".to_string())
             .spawn(move || {
                 let mut watcher = FileWatcher::new();
                 for p in &paths {
                     watcher.watch(p);
                 }
-                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(interval);
+                loop {
+                    match wake.recv_timeout(interval) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
                     let changed = watcher.changed();
                     if !changed.is_empty() {
                         on_changed(changed);
@@ -147,13 +161,21 @@ impl WatcherThread {
                 }
             })
             .ok();
-        Self { stop }
+        Self {
+            stop: Some(stop),
+            handle,
+        }
     }
 }
 
 impl Drop for WatcherThread {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Close the channel to wake the sleeping worker, then wait for it so
+        // `on_changed` cannot fire after the owner is gone.
+        self.stop.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -184,6 +206,50 @@ mod tests {
         assert!(watcher.changed().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_deletion_and_recreation_once() {
+        let dir = std::env::temp_dir().join(format!("npp-watch3-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("file.txt");
+        fs::write(&path, "a").unwrap();
+        let mut watcher = FileWatcher::new();
+        watcher.watch(&path);
+        assert!(watcher.changed().is_empty());
+
+        fs::remove_file(&path).unwrap();
+        assert_eq!(watcher.changed(), vec![path.clone()]);
+        assert!(watcher.changed().is_empty(), "deletion repeated");
+
+        fs::write(&path, "back").unwrap();
+        assert_eq!(watcher.changed(), vec![path.clone()]);
+        assert!(watcher.changed().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watcher_thread_drop_joins_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(stopped.clone());
+        let thread = WatcherThread::start(Vec::new(), Duration::from_secs(60), move |_| {
+            let _ = &flag;
+        });
+        let started = std::time::Instant::now();
+        drop(thread);
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "worker was not joined on drop"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

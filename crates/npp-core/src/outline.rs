@@ -247,8 +247,10 @@ fn c_function_re() -> &'static Regex {
         // Match K&R style (`int foo() {`) and Allman style (`int foo()`
         // followed later by `{`).  The trailing `(?:\s*\{)?` makes the brace
         // optional so the regex also matches when `{` is on the next line.
+        // The line must end at the signature (Allman), a `{`, or a comment;
+        // trailing `;`/`:` are call or expression statements, not definitions.
         Regex::new(
-            r"^\s*(?:[\w:<>,*&~\[\]]+\s+)+([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:\s*\{)?",
+            r"^\s*(?:[\w:<>,*&~\[\]]+\s+)+([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^;{}]*\)\s*(?:const\s*)?(?:\{|$|//|/\*)",
         )
         .unwrap()
     })
@@ -263,13 +265,43 @@ fn c_class_re() -> &'static Regex {
 }
 
 fn c_function_name(line: &str) -> Option<String> {
-    if line.trim_start().starts_with("//") {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") {
+        return None;
+    }
+    // Statements such as `return foo(x)` or `throw foo(x)` look like a
+    // return-type + name pair; the leading token must not be a statement
+    // keyword.
+    if let Some(first) = trimmed
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .next()
+        && is_statement_keyword(first)
+    {
         return None;
     }
     c_function_re()
         .captures(line)
         .map(|c| c[1].to_string())
         .filter(|name| !is_c_keyword(name))
+}
+
+fn is_statement_keyword(token: &str) -> bool {
+    matches!(
+        token,
+        "return"
+            | "throw"
+            | "new"
+            | "delete"
+            | "else"
+            | "case"
+            | "goto"
+            | "await"
+            | "yield"
+            | "typeof"
+            | "sizeof"
+            | "typedef"
+            | "using"
+    )
 }
 
 fn c_class_name(line: &str) -> Option<String> {
@@ -518,6 +550,65 @@ mod tests {
         );
         assert!(rust.iter().any(|e| e.name == "Foo"), "rust: {rust:?}");
         assert!(rust.iter().any(|e| e.name == "bar"), "rust: {rust:?}");
+    }
+
+    #[test]
+    fn c_call_and_statement_lines_are_not_functions() {
+        let text = "void real(int a) {\n}\nint allman(void)\n{\n}\nreturn helper(1);\nelse helper(2);\nif (x) {\n}\nint decl = helper(3);\n";
+        let entries = outline(text, Language::from_name("cpp"));
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["real", "allman"], "entries: {entries:?}");
+    }
+
+    #[test]
+    fn js_hash_perl_and_other_language_rules() {
+        let js = outline(
+            "export const add = (a, b) => a + b;\nfunction named(x) {\n}\n",
+            Language::from_name("javascript"),
+        );
+        let js_names: Vec<_> = js.iter().map(|e| e.name.as_str()).collect();
+        assert!(js_names.contains(&"add"), "js: {js:?}");
+        assert!(js_names.contains(&"named"), "js: {js:?}");
+
+        let sh = outline(
+            "#!/bin/sh\nfunction greet() {\n}\nsetup() {\n}\n",
+            Language::from_name("bash"),
+        );
+        let sh_names: Vec<_> = sh.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(sh_names, vec!["greet", "setup"], "sh: {sh:?}");
+
+        let perl = outline("sub run {\n}\n", Language::from_name("perl"));
+        assert_eq!(perl[0].name, "run");
+
+        let pas = outline(
+            "procedure Go(x: Integer);\nfunction Get: Integer;\n",
+            Language::from_name("pascal"),
+        );
+        let pas_names: Vec<_> = pas.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(pas_names, vec!["Go", "Get"], "pascal: {pas:?}");
+
+        let tex = outline(
+            "\\section{Intro}\n\\subsection{Sub}\n",
+            Language::from_name("tex"),
+        );
+        let tex_names: Vec<_> = tex.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(tex_names, vec!["Intro", "Sub"], "tex: {tex:?}");
+
+        let tcl = outline("proc p {} {\n}\n", Language::from_name("tcl"));
+        assert_eq!(tcl[0].name, "p");
+
+        let vb = outline("Public Sub Main()\nEnd Sub\n", Language::from_name("vb"));
+        assert_eq!(vb[0].name, "Main");
+
+        let bat = outline(":label\n", Language::from_name("batch"));
+        assert_eq!(bat[0].name, "label");
+
+        let ini = outline("[section]\nkey=value\n", Language::from_name("ini"));
+        assert_eq!(ini[0].name, "section");
+
+        let md = outline("# Title\n## Sub\n", Language::from_name("markdown"));
+        let md_names: Vec<_> = md.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(md_names, vec!["Title", "Sub"]);
     }
 
     #[test]

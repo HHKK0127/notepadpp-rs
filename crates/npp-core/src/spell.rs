@@ -311,8 +311,10 @@ impl AffixRules {
                 None => continue,
             };
             let rest: Vec<&str> = parts.collect();
-            // Header line: `SFX flag Y count` (third field is Y/N).
-            if matches!(rest.first().copied(), Some("Y") | Some("N")) {
+            // Header line: `SFX flag Y count` (third field is Y/N and fourth
+            // is the rule count). Checking the field count as well avoids
+            // skipping a real rule whose `strip` happens to be `Y` or `N`.
+            if rest.len() == 2 && matches!(rest[0], "Y" | "N") && rest[1].parse::<usize>().is_ok() {
                 continue;
             }
             // Rule line: `SFX flag strip add condition`.
@@ -344,7 +346,7 @@ impl AffixRules {
     pub fn expand(&self, stem: &str, flags: &str) -> Vec<String> {
         let mut out = Vec::new();
         for rule in &self.rules {
-            if !flags.contains(&rule.flag) {
+            if !flag_matches(flags, &rule.flag) {
                 continue;
             }
             if let Some(form) = rule.apply(stem) {
@@ -353,6 +355,47 @@ impl AffixRules {
         }
         out
     }
+}
+
+/// Whether the `.dic` flag field `flags` contains `flag` as a complete flag.
+/// Single-character flags use Hunspell's default "short" format (a sequence
+/// of characters), so membership is tested per character instead of by
+/// substring; multi-character flags are compared as whole tokens.
+fn flag_matches(flags: &str, flag: &str) -> bool {
+    let mut chars = flag.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => flags.chars().any(|f| f == c),
+        _ => flags.split([',', ' ']).any(|f| f == flag),
+    }
+}
+
+/// Whether `c` is a letter participating in a spell-checked word.
+/// Unicode letters keep words like `café` in one token, while CJK/Kana/
+/// Hangul are excluded because they have no space-delimited boundaries and
+/// would otherwise be flagged wholesale against Latin dictionaries.
+fn is_word_char(c: char) -> bool {
+    c.is_alphabetic() && !is_cjk(c)
+}
+
+/// Whether `c` is a CJK-family character excluded from spell-check tokens.
+fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF       // Hiragana, Katakana
+            | 0x3400..=0x4DBF // CJK Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x3130..=0x318F // Hangul Compatibility Jamo
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF66..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x2FA1F // CJK Extensions B-F, Compatibility Supplement
+    )
+}
+
+/// Whether `c` marks an identifier context that disables spell checking.
+fn is_ident_char(c: char) -> bool {
+    is_word_char(c) || c.is_ascii_digit() || c == '_'
 }
 
 impl AffixRule {
@@ -543,18 +586,16 @@ impl Dictionary {
     /// inflected forms when present.
     pub fn load_file(&mut self, path: &Path) -> std::io::Result<()> {
         let text = fs::read_to_string(path)?;
-        let is_dic = path
-            .extension()
-            .map(|e| e.eq_ignore_ascii_case("dic"))
-            .unwrap_or(false);
-        if is_dic {
-            let aff_path = path.with_extension("aff");
-            let rules = fs::read_to_string(&aff_path)
-                .map(|t| AffixRules::parse(&t))
-                .unwrap_or_default();
-            self.load_dic(&text, &rules);
-        } else {
+        // Use the sibling `.aff` for both `.dic` and `.txt` dictionaries so
+        // flagged entries expand consistently (as documented above).
+        let aff_path = path.with_extension("aff");
+        let rules = fs::read_to_string(&aff_path)
+            .map(|t| AffixRules::parse(&t))
+            .unwrap_or_default();
+        if rules.is_empty() {
             self.load_words(&text);
+        } else {
+            self.load_dic(&text, &rules);
         }
         Ok(())
     }
@@ -668,21 +709,18 @@ impl Dictionary {
         let mut i = 0;
         while i < chars.len() {
             let (start, ch) = chars[i];
-            if !ch.is_ascii_alphabetic() {
+            if !is_word_char(ch) {
                 i += 1;
                 continue;
             }
-            let preceded_by_ident = i > 0
-                && (chars[i - 1].1.is_ascii_digit()
-                    || chars[i - 1].1 == '_'
-                    || chars[i - 1].1.is_ascii_alphabetic());
+            let preceded_by_ident = i > 0 && is_ident_char(chars[i - 1].1);
             let mut j = i + 1;
             while j < chars.len() {
                 let c = chars[j].1;
-                if c.is_ascii_alphabetic()
+                if is_word_char(c)
                     || ((c == '\'' || c == '’')
                         && j + 1 < chars.len()
-                        && chars[j + 1].1.is_ascii_alphabetic())
+                        && is_word_char(chars[j + 1].1))
                 {
                     j += 1;
                 } else {
@@ -694,10 +732,7 @@ impl Dictionary {
             } else {
                 text.len()
             };
-            let followed_by_ident = j < chars.len()
-                && (chars[j].1.is_ascii_digit()
-                    || chars[j].1 == '_'
-                    || chars[j].1.is_ascii_alphabetic());
+            let followed_by_ident = j < chars.len() && is_ident_char(chars[j].1);
             let word = &text[start..end];
             if !preceded_by_ident
                 && !followed_by_ident
@@ -799,7 +834,7 @@ pub fn word_at(text: &str, char_index: usize) -> Option<(usize, usize, &str)> {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i].1;
-        if !ch.is_ascii_alphabetic() {
+        if !is_word_char(ch) {
             i += 1;
             continue;
         }
@@ -807,10 +842,8 @@ pub fn word_at(text: &str, char_index: usize) -> Option<(usize, usize, &str)> {
         let mut j = i + 1;
         while j < chars.len() {
             let c = chars[j].1;
-            if c.is_ascii_alphabetic()
-                || ((c == '\'' || c == '’')
-                    && j + 1 < chars.len()
-                    && chars[j + 1].1.is_ascii_alphabetic())
+            if is_word_char(c)
+                || ((c == '\'' || c == '’') && j + 1 < chars.len() && is_word_char(chars[j + 1].1))
             {
                 j += 1;
             } else {
@@ -937,5 +970,59 @@ PFX R 0 re .
         let rules = AffixRules::parse(aff);
         assert_eq!(rules.expand("try", "D"), vec!["tried"]);
         assert!(rules.expand("play", "D").is_empty());
+    }
+
+    #[test]
+    fn unicode_words_keep_accents_in_one_token() {
+        let mut d = Dictionary::empty();
+        d.load_words("café\nun\n");
+        assert!(d.is_correct("café"));
+        assert!(d.is_correct("Café"));
+        assert!(d.misspelled("un café").is_empty());
+        let ranges = d.misspelled("caféx");
+        assert_eq!(ranges, vec![(0, "caféx".len())]);
+        // CJK text is not flagged as misspelled.
+        assert!(d.misspelled("日本語のテスト").is_empty());
+        assert_eq!(word_at("café", 2), Some((0, 4, "café")));
+    }
+
+    #[test]
+    fn affix_rule_with_y_strip_is_not_treated_as_header() {
+        let aff = "SFX D Y 1\nSFX D Y ied Y\n";
+        let rules = AffixRules::parse(aff);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules.expand("tY", "D"), vec!["tied"]);
+    }
+
+    #[test]
+    fn affix_flags_match_as_whole_flags() {
+        let aff = "SFX AB Y 1\nSFX AB 0 s .\n";
+        let rules = AffixRules::parse(aff);
+        let mut d = Dictionary::empty();
+        // `ABC` contains the substring `AB` but not the flag `AB` as a token.
+        d.load_dic("1\ncat/ABC\n", &rules);
+        assert!(d.is_correct("cat"));
+        assert!(!d.is_correct("cats"));
+        let mut d = Dictionary::empty();
+        d.load_dic("1\ndog/AB\n", &rules);
+        assert!(d.is_correct("dogs"));
+        let mut d = Dictionary::empty();
+        d.load_dic("1\nbird/AB,CD\n", &rules);
+        assert!(d.is_correct("birds"));
+    }
+
+    #[test]
+    fn txt_dictionary_uses_sibling_aff_flags() {
+        let dir = std::env::temp_dir().join(format!("npp-spell-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let aff = dir.join("custom.aff");
+        let txt = dir.join("custom.txt");
+        fs::write(&aff, "SFX D Y 1\nSFX D 0 ed .\n").unwrap();
+        fs::write(&txt, "play/D\n").unwrap();
+        let mut d = Dictionary::empty();
+        d.load_file(&txt).unwrap();
+        assert!(d.is_correct("play"));
+        assert!(d.is_correct("played"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

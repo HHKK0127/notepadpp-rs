@@ -134,10 +134,18 @@ impl UdlDef {
     /// Serialize this definition to Notepad++ `userDefineLang.xml` format so it
     /// can be written back and re-parsed (round-trip).
     pub fn to_xml(&self) -> String {
+        let mut out = String::from("<NotepadPlus>\n");
+        out.push_str(&self.to_userlang_xml());
+        out.push_str("</NotepadPlus>\n");
+        out
+    }
+
+    /// Serialize just the `<UserLang>` element (no `<NotepadPlus>` wrapper).
+    fn to_userlang_xml(&self) -> String {
         let ext = self.extensions.join(" ");
         let mut out = String::new();
         out.push_str(&format!(
-            "<NotepadPlus>\n  <UserLang name=\"{}\" ext=\"{}\" udlVersion=\"2.1\">\n",
+            "  <UserLang name=\"{}\" ext=\"{}\" udlVersion=\"2.1\">\n",
             xml_escape(&self.name),
             xml_escape(&ext)
         ));
@@ -168,9 +176,19 @@ impl UdlDef {
                 xml_escape(words)
             ));
         }
-        out.push_str("    </KeywordLists>\n    <Styles />\n  </UserLang>\n</NotepadPlus>\n");
+        out.push_str("    </KeywordLists>\n    <Styles />\n  </UserLang>\n");
         out
     }
+}
+
+/// Serialize several definitions into one valid `userDefineLang.xml` document.
+pub fn defs_to_xml(defs: &[UdlDef]) -> String {
+    let mut out = String::from("<NotepadPlus>\n");
+    for def in defs {
+        out.push_str(&def.to_userlang_xml());
+    }
+    out.push_str("</NotepadPlus>\n");
+    out
 }
 
 /// Escape XML special characters for attribute/text content.
@@ -193,29 +211,24 @@ fn xml_escape(text: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct UdlTable {
     langs: Vec<UdlDef>,
-    /// Source file for each UDL (used by `delete_udl`).
-    #[allow(dead_code)]
-    sources: Vec<(UdlDef, Option<PathBuf>)>,
 }
 
 impl UdlTable {
     pub fn from_defs(langs: Vec<UdlDef>) -> Self {
-        Self {
-            langs,
-            sources: Vec::new(),
-        }
+        Self { langs }
     }
 
     /// Load from `~/.config/notepadpp-rs/userDefineLang.xml` and every
     /// `~/.config/notepadpp-rs/udl/*.xml`.
     pub fn load() -> Self {
-        let dir = Config::config_dir();
-        let mut sources: Vec<(UdlDef, Option<PathBuf>)> = Vec::new();
+        Self::load_from_dir(&Config::config_dir())
+    }
+
+    fn load_from_dir(dir: &std::path::Path) -> Self {
+        let mut langs = Vec::new();
         let main = dir.join("userDefineLang.xml");
         if let Ok(text) = std::fs::read_to_string(&main) {
-            for def in UdlDef::parse(&text) {
-                sources.push((def, Some(main.clone())));
-            }
+            langs.extend(UdlDef::parse(&text));
         }
         let udl_dir = dir.join("udl");
         if let Ok(entries) = std::fs::read_dir(&udl_dir) {
@@ -231,14 +244,11 @@ impl UdlTable {
             paths.sort();
             for path in paths {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    for def in UdlDef::parse(&text) {
-                        sources.push((def, Some(path.clone())));
-                    }
+                    langs.extend(UdlDef::parse(&text));
                 }
             }
         }
-        let langs: Vec<UdlDef> = sources.iter().map(|(def, _)| def.clone()).collect();
-        Self { langs, sources }
+        Self { langs }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -269,34 +279,59 @@ impl UdlTable {
         Ok(path)
     }
 
-    /// Delete the UDL file for `name`.  Handles both individual UDL files
-    /// (`udl/<name>.xml`) and entries embedded in `userDefineLang.xml`.
-    pub fn delete_udl(name: &str) -> std::io::Result<()> {
-        let dir = Config::config_dir();
+    /// Delete every definition named `name` from the config's UDL sources
+    /// (`udl/*.xml` and `userDefineLang.xml`), returning how many files were
+    /// changed. Sources are discovered by scanning, so this also works for
+    /// files whose name does not match the sanitized UDL name.
+    pub fn delete_udl(name: &str) -> std::io::Result<usize> {
+        Self::delete_udl_in_dir(&Config::config_dir(), name)
+    }
 
-        // Try the individual file first.
-        let path = Self::udl_dir().join(format!("{}.xml", sanitize_file_name(name)));
-        if path.exists() {
-            return std::fs::remove_file(path);
+    fn delete_udl_in_dir(dir: &std::path::Path, name: &str) -> std::io::Result<usize> {
+        let mut files = vec![dir.join("userDefineLang.xml")];
+        let udl_dir = dir.join("udl");
+        if let Ok(entries) = std::fs::read_dir(&udl_dir) {
+            let mut paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.extension()
+                        .map(|x| x.eq_ignore_ascii_case("xml"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            paths.sort();
+            files.extend(paths);
         }
 
-        // If not in a separate file, filter it from userDefineLang.xml.
-        let main = dir.join("userDefineLang.xml");
-        if let Ok(text) = std::fs::read_to_string(&main) {
-            let all = UdlDef::parse(&text);
-            let original_count = all.len();
-            let defs: Vec<UdlDef> = all.into_iter().filter(|d| d.name != name).collect();
-            if defs.len() < original_count {
-                // Some were removed — rewrite the file.
-                let mut out = String::new();
-                for def in &defs {
-                    out.push_str(&def.to_xml());
-                }
-                crate::atomic::atomic_write_private_str(&main, &out)?;
-                return Ok(());
+        let mut changed = 0;
+        for path in files {
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let defs = UdlDef::parse(&text);
+            let total = defs.len();
+            let remaining: Vec<UdlDef> = defs.into_iter().filter(|d| d.name != name).collect();
+            if remaining.len() == total {
+                continue;
             }
+            if remaining.is_empty() {
+                // Only drop the file when it held nothing else; the shared
+                // `userDefineLang.xml` keeps an empty root document.
+                if path.file_name().and_then(|n| n.to_str()) == Some("userDefineLang.xml") {
+                    crate::atomic::atomic_write_private_str(
+                        &path,
+                        "<NotepadPlus>\n</NotepadPlus>\n",
+                    )?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            } else {
+                crate::atomic::atomic_write_private_str(&path, &defs_to_xml(&remaining))?;
+            }
+            changed += 1;
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
@@ -491,6 +526,47 @@ mod tests {
         assert_eq!(r.comment_end.as_deref(), Some("*/"));
         assert_eq!(r.keyword_class("Keywords1"), Some("alpha beta gamma"));
         assert_eq!(r.keyword_class("Keywords2"), Some("delta"));
+    }
+
+    #[test]
+    fn defs_to_xml_keeps_multiple_definitions_valid() {
+        let defs = UdlDef::parse(SAMPLE);
+        let mut second = defs[0].clone();
+        second.name = "Other".to_string();
+        let xml = defs_to_xml(&[defs[0].clone(), second]);
+        let reparsed = UdlDef::parse(&xml);
+        let names: Vec<_> = reparsed.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["Mini", "Other"]);
+    }
+
+    #[test]
+    fn delete_udl_scans_udl_dir_and_main_file() {
+        let dir = std::env::temp_dir().join(format!("npp-udl-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let udl_dir = dir.join("udl");
+        std::fs::create_dir_all(&udl_dir).unwrap();
+
+        let mut a = UdlDef::parse(SAMPLE)[0].clone();
+        a.name = "Spaced Name".to_string();
+        // File name deliberately does not equal the sanitized UDL name.
+        std::fs::write(udl_dir.join("custom-file.xml"), a.to_xml()).unwrap();
+
+        let mut b = UdlDef::parse(SAMPLE)[0].clone();
+        b.name = "MainA".to_string();
+        let mut c = UdlDef::parse(SAMPLE)[0].clone();
+        c.name = "MainB".to_string();
+        std::fs::write(dir.join("userDefineLang.xml"), defs_to_xml(&[b, c])).unwrap();
+
+        assert_eq!(UdlTable::delete_udl_in_dir(&dir, "Spaced Name").unwrap(), 1);
+        assert!(!udl_dir.join("custom-file.xml").exists());
+
+        assert_eq!(UdlTable::delete_udl_in_dir(&dir, "MainA").unwrap(), 1);
+        let remaining = UdlTable::load_from_dir(&dir);
+        let names: Vec<_> = remaining.all().iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["MainB"]);
+
+        assert_eq!(UdlTable::delete_udl_in_dir(&dir, "Missing").unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

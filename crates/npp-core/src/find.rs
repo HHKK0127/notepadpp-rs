@@ -103,8 +103,17 @@ fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
 }
 
 /// Literal matches using kana/width/case folding (see [`crate::kana`]).
-/// Offsets in the returned [`Match`]es are byte offsets into `haystack`.
-fn folded_matches(haystack: &str, pattern: &str, opts: &SearchOptions) -> Vec<Match> {
+/// Offsets in the returned [`Match`]es are byte offsets into the full
+/// `haystack`; when `range` is given only matches contained in that range are
+/// returned. Whole-word boundaries are always evaluated against the full
+/// document, so a range edge is not mistaken for a document edge.
+fn folded_matches(
+    haystack: &str,
+    pattern: &str,
+    opts: &SearchOptions,
+    range: Option<(usize, usize)>,
+) -> Vec<Match> {
+    let (lo, hi) = clamp_range(haystack, range);
     let (folded, offsets) = crate::kana::fold_with_offsets(haystack);
     // A romaji query may also match its kana reading; try each needle.
     let needles: Vec<Vec<char>> = crate::kana::needles(pattern)
@@ -126,14 +135,14 @@ fn folded_matches(haystack: &str, pattern: &str, opts: &SearchOptions) -> Vec<Ma
         let mut i = 0;
         while i + n <= hay.len() {
             if hay[i..i + n] == needle[..] {
+                let start = offsets[i];
+                let end = offsets[i + n];
+                let in_range = start >= lo && end <= hi;
                 let boundary_ok = !opts.whole_word
                     || ((i == 0 || !is_word(hay[i - 1]))
                         && (i + n == hay.len() || !is_word(hay[i + n])));
-                if boundary_ok {
-                    out.push(Match {
-                        start: offsets[i],
-                        end: offsets[i + n],
-                    });
+                if in_range && boundary_ok {
+                    out.push(Match { start, end });
                 }
                 i += n;
             } else {
@@ -300,20 +309,13 @@ pub fn find_all(
         if pattern.is_empty() {
             return Err(FindError::EmptyPattern);
         }
-        let slice = &haystack[lo..hi];
-        return Ok(folded_matches(slice, pattern, opts)
-            .into_iter()
-            .map(|m| Match {
-                start: m.start + lo,
-                end: m.end + lo,
-            })
-            .collect());
+        return Ok(folded_matches(haystack, pattern, opts, range));
     }
     let re = build_regex(pattern, opts)?;
     let slice = &haystack[lo..hi];
     Ok(re
         .find_iter(slice)
-        .filter(|m| !opts.whole_word || is_whole_word_match(slice, m.start(), m.end()))
+        .filter(|m| !opts.whole_word || is_whole_word_match(haystack, m.start() + lo, m.end() + lo))
         .map(|m| Match {
             start: m.start() + lo,
             end: m.end() + lo,
@@ -339,18 +341,14 @@ pub fn find_next(
         if pattern.is_empty() {
             return Err(FindError::EmptyPattern);
         }
-        folded_matches(&haystack[lo..hi], pattern, opts)
-            .into_iter()
-            .map(|m| Match {
-                start: m.start + lo,
-                end: m.end + lo,
-            })
-            .collect()
+        folded_matches(haystack, pattern, opts, range)
     } else {
         let re = build_regex(pattern, opts)?;
         let slice = &haystack[lo..hi];
         re.find_iter(slice)
-            .filter(|m| !opts.whole_word || is_whole_word_match(slice, m.start(), m.end()))
+            .filter(|m| {
+                !opts.whole_word || is_whole_word_match(haystack, m.start() + lo, m.end() + lo)
+            })
             .map(|m| Match {
                 start: m.start() + lo,
                 end: m.end() + lo,
@@ -404,22 +402,21 @@ pub fn replace_all(
         if pattern.is_empty() {
             return Err(FindError::EmptyPattern);
         }
-        let slice = &haystack[lo..hi];
-        let matches = folded_matches(slice, pattern, opts);
+        let matches = folded_matches(haystack, pattern, opts, range);
         let count = matches.len();
-        let mut replaced = String::with_capacity(slice.len());
-        let mut last = 0usize;
+        let mut replaced = String::with_capacity(hi - lo);
+        let mut last = lo;
         for m in &matches {
             // Guard against overlapping matches where `last` has already
             // passed `m.start` (can happen when folded matches share a
             // starting position with different lengths).
-            let start = if last > m.start { last } else { m.start };
-            replaced.push_str(&slice[last..start]);
+            let start = last.max(m.start);
+            replaced.push_str(&haystack[last..start]);
             replaced.push_str(replacement);
             last = m.end.max(start);
         }
-        replaced.push_str(&slice[last..]);
-        let mut out = String::with_capacity(haystack.len() - slice.len() + replaced.len());
+        replaced.push_str(&haystack[last..hi]);
+        let mut out = String::with_capacity(haystack.len() - (hi - lo) + replaced.len());
         out.push_str(&haystack[..lo]);
         out.push_str(&replaced);
         out.push_str(&haystack[hi..]);
@@ -429,7 +426,7 @@ pub fn replace_all(
     let slice = &haystack[lo..hi];
     let matches: Vec<regex::Match> = if opts.whole_word {
         re.find_iter(slice)
-            .filter(|m| is_whole_word_match(slice, m.start(), m.end()))
+            .filter(|m| is_whole_word_match(haystack, m.start() + lo, m.end() + lo))
             .collect()
     } else {
         re.find_iter(slice).collect()
@@ -563,6 +560,45 @@ mod tests {
         let text = "foo bar foo";
         let m = find_next(text, "foo", 0, &opts(), Some((4, 11))).unwrap();
         assert_eq!(m.unwrap().start, 8);
+    }
+
+    #[test]
+    fn whole_word_boundaries_use_the_full_document_at_range_edges() {
+        let mut o = opts();
+        o.whole_word = true;
+        // Range (0, 3) selects "foo" inside "foobar": it is not a whole word.
+        assert!(
+            find_all("foobar foo", "foo", &o, Some((0, 3)))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            find_next("foobar foo", "foo", 0, &o, Some((0, 3)))
+                .unwrap()
+                .is_none()
+        );
+        let (out, n) = replace_all("foobar foo", "foo", "x", &o, Some((0, 3))).unwrap();
+        assert_eq!((out.as_str(), n), ("foobar foo", 0));
+
+        // Same through the folded-kana path.
+        o.fold_kana = true;
+        assert!(
+            find_all("foobar foo", "foo", &o, Some((0, 3)))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            find_next("foobar foo", "foo", 0, &o, Some((0, 3)))
+                .unwrap()
+                .is_none()
+        );
+        let (out, n) = replace_all("foobar foo", "foo", "x", &o, Some((0, 3))).unwrap();
+        assert_eq!((out.as_str(), n), ("foobar foo", 0));
+
+        // A non-word character outside the range still forms a boundary.
+        o.fold_kana = false;
+        let all = find_all("foo bar", "foo", &o, Some((0, 3))).unwrap();
+        assert_eq!(all, vec![Match { start: 0, end: 3 }]);
     }
 
     #[test]
