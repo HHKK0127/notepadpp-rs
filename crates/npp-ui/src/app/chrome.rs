@@ -284,6 +284,12 @@ impl NotepadApp {
                             this.open_tab_menu(i, event.position, cx);
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                            this.request_close_tab(i, window, cx);
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
