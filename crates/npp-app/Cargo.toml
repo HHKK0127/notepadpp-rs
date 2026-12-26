@@ -3,6 +3,7 @@ name = "npp-app"
 description = "Binary entry point for notepadpp-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -24,7 +25,7 @@ windows = ["npp-ui/windows"]
 name = "notepadpp-rs"
 maintainer = "notepadpp-rs contributors"
 copyright = "2026, notepadpp-rs contributors"
-license-file = ["../LICENSE", "0"]
+license-file = ["../../LICENSE", "0"]
 section = "editors"
 priority = "optional"
 depends = "$auto"
@@ -34,4 +35,6 @@ assets = [
     ["../../packaging/notepadpp-rs.svg", "usr/share/icons/hicolor/scalable/apps/notepadpp-rs.svg", "644"],
     ["../../packaging/notepadpp-rs.png", "usr/share/icons/hicolor/256x256/apps/notepadpp-rs.png", "644"],
     ["../../README.md", "usr/share/doc/notepadpp-rs/README.md", "644"],
+    ["../../NOTICE", "usr/share/doc/notepadpp-rs/NOTICE", "644"],
+    ["../../THIRD-PARTY.md", "usr/share/doc/notepadpp-rs/THIRD-PARTY.md", "644"],
 ]

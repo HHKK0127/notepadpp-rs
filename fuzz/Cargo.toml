@@ -1,0 +1,33 @@
+[package]
+name = "npp-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+npp-core = { path = "../crates/npp-core" }
+
+[[bin]]
+name = "find_search"
+path = "fuzz_targets/find_search.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "lexer_outline"
+path = "fuzz_targets/lexer_outline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "udl_parse"
+path = "fuzz_targets/udl_parse.rs"
+test = false
+doc = false
+bench = false

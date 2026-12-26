@@ -103,7 +103,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も保持（20 万文字上限）。設定「Remember last session」に連動
 - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
 - X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
-- パッケージング: `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
+- パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
 - 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
 - 未対応（持ち越し）: Win32 / X11 の実機（ランタイム）検証
 
@@ -248,7 +248,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   （設定「Remember last session」に連動）。自動保存は未保存文書を `~/.config/notepadpp-rs/backup/` へ JSON 退避し、
   起動時にセッション復元の**後**でバックアップを読み込んで復旧する。復旧した内容はセッションへ保存し直し、
   保存済み / クリーンなタブのバックアップは削除する。
-- **リリースプロファイルと CI**: `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip とし、
+- **リリースプロファイルと CI**: `[profile.release]` は opt-level 3 / LTO fat / codegen-units 1 / strip とし、
   `cargo build --release` のバイナリは約 25MB。`.github/workflows/ci.yml` が fmt / build / test を実行する。
   配布は `scripts/package-tarball.sh`（tarball）・`cargo-deb`・AppImage（linuxdeploy 等）を想定し、
   `release.yml` が `v*` タグで Release へ添付する。`--features x11` / `--features windows`

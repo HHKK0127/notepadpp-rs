@@ -46,14 +46,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: notepadpp-rs-linux
-          path: |
-            target/debug/notepadpp-rs
-            target/debug/npp-mcp
-          retention-days: 7
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check licences, advisories, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@v2
 
   # Best-effort: verify the X11 backend compiles (needs libxkbcommon-x11-dev).
   # Runtime verification still needs an X11 session.

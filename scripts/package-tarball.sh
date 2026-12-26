@@ -25,7 +25,7 @@ cp target/release/notepadpp-rs "$stage/bin/"
 cp packaging/notepadpp-rs.desktop "$stage/share/applications/"
 cp packaging/notepadpp-rs.svg \
     "$stage/share/icons/hicolor/scalable/apps/notepadpp-rs.svg"
-cp LICENSE README.md "$stage/share/doc/notepadpp-rs/"
+cp LICENSE NOTICE THIRD-PARTY.md README.md "$stage/share/doc/notepadpp-rs/"
 
 tar -C target/package -czf "target/package/${name}.tar.gz" "$name"
 echo "wrote target/package/${name}.tar.gz"

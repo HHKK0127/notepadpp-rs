@@ -3,6 +3,7 @@ name = "npp-mcp"
 description = "MCP-over-stdio server for notepadpp-rs"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [dependencies]

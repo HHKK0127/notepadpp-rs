@@ -3,6 +3,7 @@ name = "npp-editor"
 description = "Editing model (buffer, cursor, selection, undo/redo) for the Notepad++ Rust port"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lib]

@@ -3,6 +3,7 @@ name = "npp-ui"
 description = "GPUI user interface for the Notepad++ Rust port"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lib]

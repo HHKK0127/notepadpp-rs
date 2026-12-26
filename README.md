@@ -79,8 +79,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
 - 設定（`npp-core::config`）
   - `Config` 構造体（serde）を JSON で読み書き（`$XDG_CONFIG_HOME/notepadpp-rs/config.json`、無ければ `~/.config/notepadpp-rs/config.json`）
-  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）
-  - Notepad++ `config.xml` のサブセット読み書き（`TabSetting` / `NewDocDefaultSettings` / `ScintillaPrimaryView` / `DetectEncoding` / `MRU`）
+  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）。`schema_version`（現行 `CONFIG_SCHEMA_VERSION = 1`）を保存し、旧ファイルでは欠落時に既定値で補う
+  - Notepad++ `config.xml` のサブセット相互変換 API（`Config::from_xml` / `Config::to_xml`。`TabSetting` / `NewDocDefaultSettings` / `ScintillaPrimaryView` / `DetectEncoding` / `MRU` / `DarkMode` / `Edge` 等）。アプリの保存先は `config.json` で、`config.xml` の自動読み込みは行わない
   - 新規文書へ既定 EOL・エンコーディング・言語を適用、最近使ったファイルを重複排除・件数上限付きで管理
 - 文字コード（`npp-core::encoding`）
   - `encoding_rs`（WHATWG エンコーディング集合）で全コードページに対応
@@ -126,7 +126,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）
     - タブ幅・スペース・自動インデント・Backspace アンインデント・行番号表示・現在行ハイライト・自動補完・折り返し・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・自動保存（間隔）・セッション記憶・最近使ったファイル数・既定ディレクトリを編集し `npp-core::config` へ保存
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
-    - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`config.xml` の `<GUIConfig name="DarkMode">` とも相互変換）
+    - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`Config::to_xml` は `config.xml` の `<GUIConfig name="DarkMode">` へ相互変換）
     - スペルチェック（Settings → Spell check）: 誤った単語に赤い下線を表示し、右クリックのコンテキストメニューに修正候補を表示。内蔵の英語基本辞書に加え、`~/.config/notepadpp-rs/spell/*.dic` / `spell.txt` と `/usr/share/dict/words`・Hunspell `en_US.dic` を読み込む。`.dic` と同じ場所に `.aff` があれば、その `SFX`/`PFX` 規則で活用形（`play`→`played`、`try`→`tried` 等）を展開する
     - 右端マージン線（Display → Edge column）: 指定した桁に縦線を表示（既定 80、0 で非表示）
     - 最終行以降スクロール（Display → Scroll beyond last line）: 編集領域の最終行より下方向へ余裕をもってスクロール
@@ -135,7 +135,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
     - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hash（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
     - プラグイン: 7 種類の内蔵プラグイン（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）を Plugins メニューから実行可能。`PluginContext` に選択範囲（selection）を渡すため、選択テキストのみを変換するプラグインも動作。動的プラグインは `plugins/` ディレクトリの `.so`/`.dylib`/`.dll` から読み込み（C ABI 経由）
-    - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、上流 `config.xml` の `<GUIConfig name="Edge" column="80">` とも相互変換
+    - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、`Config::to_xml` は上流 `config.xml` の `<GUIConfig name="Edge" column="80">` へ相互変換
     - フォント選択: フォント欄の ▾ ボタンでインストール済みフォントを一覧表示し、各フォント名をその書体でプレビュー。選択でエディタへ反映
     - 括弧の自動補完（Settings → Auto-close brackets）: 有効時は開き括弧の入力で閉じ括弧を自動挿入、閉じ括弧の入力でスキップ。既定オン
     - ユーザー定義言語（UDL）マネージャ（Language メニュー「Define your language…」）: 読み込み済み UDL の一覧・削除と、新規 UDL（名前・拡張子・キーワード）の作成。`~/.config/notepadpp-rs/udl/<name>.xml` に保存し、全タブへ即時反映
@@ -201,7 +201,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
     - `--features windows` で Windows バックエンドの manifest（`gpui/windows-manifest`）を有効化（Windows ホストでのビルド用。CI に best-effort ビルドジョブあり、実機未検証）
   - パッケージング
-    - `[profile.release]`（opt-level 3 / LTO thin / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
+    - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 未対応（持ち越し）
     - Win32 の実機検証（CI の `windows-build` でコンパイルは検証済み）
     - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
@@ -342,7 +342,7 @@ CLike として字句解析）。
 # リリースビルド（LTO・strip 済み）→ target/release/notepadpp-rs
 cargo build --release
 
-# 配布用 tarball（バイナリ + .desktop + アイコン + LICENSE + README）
+# 配布用 tarball（バイナリ + .desktop + アイコン + LICENSE / NOTICE / THIRD-PARTY.md + README）
 scripts/package-tarball.sh
 # → target/package/notepadpp-rs-<version>-x86_64-linux.tar.gz
 
@@ -355,9 +355,10 @@ cargo deb
 
 - `packaging/notepadpp-rs.desktop` と `packaging/notepadpp-rs.svg`（アイコン）を同梱します。
 - `.github/workflows/release.yml` は `v*` タグで tarball をビルドし、GitHub Release に添付します（`workflow_dispatch` でも実行可）。
-- `[profile.release]` は opt-level 3 / LTO thin / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
+- `[profile.release]` は opt-level 3 / LTO fat / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
-- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも best-effort で含みます。
+- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも best-effort で含みます。
+- ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.88（`Cargo.toml` の `rust-version`）。
 - Win32 は実機未検証です（`--features windows` でビルド設定は用意済み。CI の `windows-build` は best-effort）。
 
 ## 移植方針
