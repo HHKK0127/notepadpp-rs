@@ -265,6 +265,7 @@ impl Localization {
             ("status.no_macro", "No macro recorded"),
             ("status.need_two_tabs", "Compare: need at least two tabs"),
             ("lang.normal", "Normal text"),
+            ("status.read_only", "This document is read-only"),
             ("status.open_failed", "Failed to open {}: {}"),
             ("status.saved", "Saved {}"),
             (

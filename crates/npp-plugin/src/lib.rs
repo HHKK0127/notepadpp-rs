@@ -508,30 +508,35 @@ fn base64_encode(input: &str) -> String {
 }
 
 fn base64_decode(input: &str) -> Result<String, String> {
-    let clean = input.trim();
-    let bytes: Vec<u8> = clean.bytes().collect();
-    // Count padding characters ('=') — only 0, 1 or 2 are valid, and they
-    // must appear only at the end.
-    let eq_count = bytes.iter().rev().take(2).filter(|&b| *b == b'=').count();
-    if eq_count > 2 {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    if clean.len() % 4 != 0 {
+        return Err("Invalid Base64 length".to_string());
+    }
+    let pad = clean.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
         return Err("Invalid Base64 padding".to_string());
     }
-    // All non-padding characters must be valid before we stop at '='.
-    let valid_len = bytes.len() - eq_count;
+    let valid_len = clean.len() - pad;
+    if clean[..valid_len].contains(&b'=') {
+        return Err("Invalid Base64 padding in the middle".to_string());
+    }
+    match (valid_len % 4, pad) {
+        (0, 0) | (2, 2) | (3, 1) => {}
+        _ => return Err("Invalid Base64 padding length".to_string()),
+    }
     let mut out = Vec::new();
     let mut buf = 0u32;
-    let mut bits = 0;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx >= valid_len {
-            break; // padding
-        }
+    let mut bits = 0usize;
+    for &b in &clean[..valid_len] {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ if b.is_ascii_whitespace() => continue,
             _ => return Err(format!("invalid Base64 character: {:?}", b as char)),
         } as u32;
         buf = (buf << 6) | val;
@@ -542,14 +547,8 @@ fn base64_decode(input: &str) -> Result<String, String> {
             buf &= (1 << bits) - 1;
         }
     }
-    // Validate that padding length matches the data length (RFC 4648 §4).
-    let expected_eq = match out.len() % 3 {
-        1 => 2, // 1 byte of output → 2 padding chars
-        2 => 1, // 2 bytes of output → 1 padding char
-        _ => 0, // 0 or 3 bytes → 0 padding chars
-    };
-    if eq_count != expected_eq {
-        return Err("Invalid Base64 padding length".to_string());
+    if buf != 0 {
+        return Err("Invalid Base64 trailing bits".to_string());
     }
     String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after Base64 decode: {e}"))
 }

@@ -150,8 +150,14 @@ impl Document {
     /// Write the document to `path` and remember it as the document's path.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
+        let fell_back = self.would_fallback_to_utf8();
         crate::atomic::atomic_write(path, self.to_bytes().as_slice())?;
         self.path = Some(path.to_path_buf());
+        // Keep the document's encoding in sync with what was actually written;
+        // otherwise a later save could switch the file back to the code page.
+        if fell_back {
+            self.encoding = Encoding::Utf8;
+        }
         Ok(())
     }
 
@@ -318,6 +324,23 @@ mod tests {
         assert_eq!(doc.encoding(), Encoding::CodePage(1252));
         assert_eq!(doc.text(), "# coding: windows-1252\ncafé\n");
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn utf8_fallback_updates_document_encoding() {
+        let dir = std::env::temp_dir().join(format!("npp-doc-encfb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fallback.txt");
+        let mut doc = Document::from_text("日本");
+        doc.set_encoding(Encoding::Ansi);
+        assert!(doc.would_fallback_to_utf8());
+        doc.save_to(&path).unwrap();
+        assert_eq!(doc.encoding(), Encoding::Utf8);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "日本");
+        doc.set_text("café".to_string());
+        doc.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "café");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

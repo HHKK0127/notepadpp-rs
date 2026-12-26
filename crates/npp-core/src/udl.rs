@@ -176,7 +176,33 @@ impl UdlDef {
                 xml_escape(words)
             ));
         }
-        out.push_str("    </KeywordLists>\n    <Styles />\n  </UserLang>\n");
+        out.push_str("    </KeywordLists>\n");
+        if self.styles.is_empty() {
+            out.push_str("    <Styles />\n");
+        } else {
+            out.push_str("    <Styles>\n");
+            for style in &self.styles {
+                out.push_str("      <WordsStyle name=\"");
+                out.push_str(&xml_escape(&style.name));
+                out.push('"');
+                if let Some(fg) = style.fg_color {
+                    out.push_str(&format!(" fgColor=\"{:06X}\"", fg & 0xFFFFFF));
+                }
+                if let Some(bg) = style.bg_color {
+                    out.push_str(&format!(" bgColor=\"{:06X}\"", bg & 0xFFFFFF));
+                }
+                if let Some(font) = &style.font_name {
+                    out.push_str(&format!(" fontName=\"{}\"", xml_escape(font)));
+                }
+                out.push_str(&format!(" fontStyle=\"{}\"", style.font_style));
+                if let Some(size) = style.font_size {
+                    out.push_str(&format!(" fontSize=\"{size}\""));
+                }
+                out.push_str(" />\n");
+            }
+            out.push_str("    </Styles>\n");
+        }
+        out.push_str("  </UserLang>\n");
         out
     }
 }
@@ -526,6 +552,8 @@ mod tests {
         assert_eq!(r.comment_end.as_deref(), Some("*/"));
         assert_eq!(r.keyword_class("Keywords1"), Some("alpha beta gamma"));
         assert_eq!(r.keyword_class("Keywords2"), Some("delta"));
+        assert_eq!(r.styles, udl.styles);
+        assert_eq!(r.styles.len(), 3);
     }
 
     #[test]

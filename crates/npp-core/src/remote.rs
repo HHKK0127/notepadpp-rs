@@ -14,6 +14,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
+/// Maximum length of one FTP control response line.
+const MAX_FTP_LINE: usize = 8 * 1024;
+/// Maximum continuation lines in one multiline FTP response.
+const MAX_FTP_RESPONSE_LINES: usize = 100;
+/// Maximum entries accepted from one LIST response.
+const MAX_LIST_LINES: usize = 100_000;
+/// Maximum downloaded file size (64 MiB).
+const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
 /// A saved remote connection profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,7 +196,13 @@ impl FtpSession {
         let mut list_err: Option<String> = None;
         for line in reader.lines() {
             match line {
-                Ok(l) => lines.push(l),
+                Ok(l) => {
+                    if lines.len() >= MAX_LIST_LINES {
+                        list_err = Some("LIST response too large".to_string());
+                        break;
+                    }
+                    lines.push(l);
+                }
                 Err(e) => {
                     list_err = Some(format!("List read failed: {e}"));
                     break;
@@ -227,15 +242,19 @@ impl FtpSession {
         })?;
         let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let mut buf = Vec::new();
-        let mut reader = BufReader::new(data);
-        let read_ok = reader
+        let reader = BufReader::new(data);
+        let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
+        let read_res = limited
             .read_to_end(&mut buf)
-            .map_err(|e| format!("Download failed: {e}"))
-            .is_ok();
+            .map_err(|e| format!("Download failed: {e}"));
+        let read_ok = read_res.is_ok();
+        let too_large = buf.len() as u64 > MAX_DOWNLOAD_BYTES;
         // Always drain the final control response so the session stays in
         // sync, even when the data transfer itself failed partway.
         let transfer_ok = self.read_final_transfer_response("RETR").is_ok();
-        if read_ok && transfer_ok {
+        if too_large {
+            Err("Download exceeds size limit".to_string())
+        } else if read_ok && transfer_ok {
             Ok(buf)
         } else if !read_ok {
             Err("Download failed".to_string())
@@ -333,6 +352,9 @@ impl FtpSession {
     // ---- internal helpers ----
 
     fn send_command(&mut self, cmd: &str) -> Result<(), String> {
+        if cmd.contains('\r') || cmd.contains('\n') {
+            return Err("Invalid FTP command: contains CR or LF character".to_string());
+        }
         let line = format!("{}\r\n", cmd);
         self.reader
             .get_mut()
@@ -379,7 +401,12 @@ impl FtpSession {
         self.read_line(&mut text)?;
         if text.len() >= 4 && text.as_bytes()[3] == b'-' {
             let code = text[..3].to_string();
+            let mut continuation_lines = 0usize;
             loop {
+                continuation_lines += 1;
+                if continuation_lines > MAX_FTP_RESPONSE_LINES {
+                    return Err("FTP response has too many continuation lines".to_string());
+                }
                 let mut cont = String::new();
                 self.read_line(&mut cont)?;
                 text.push('\n');
@@ -392,18 +419,23 @@ impl FtpSession {
         Ok(text)
     }
 
-    /// Read one line (without its CRLF/LF) into `out`. Errors on EOF.
+    /// Read one line (without its CRLF/LF) into `out`. Errors on EOF or when
+    /// the line exceeds [`MAX_FTP_LINE`].
     fn read_line(&mut self, out: &mut String) -> Result<(), String> {
         out.clear();
-        let n = self
-            .reader
-            .read_line(out)
+        let mut raw = Vec::new();
+        let n = (&mut self.reader)
+            .take(MAX_FTP_LINE as u64 + 1)
+            .read_until(b'\n', &mut raw)
             .map_err(|e| format!("Read failed: {e}"))?;
         if n == 0 {
             return Err("Connection closed by server".to_string());
         }
-        let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
-        *out = trimmed;
+        if raw.len() > MAX_FTP_LINE {
+            return Err("FTP response line too long".to_string());
+        }
+        let line = String::from_utf8_lossy(&raw);
+        *out = line.trim_end_matches(['\r', '\n']).to_string();
         Ok(())
     }
 
@@ -440,12 +472,16 @@ fn parse_pasv_response(resp: &str, control_addr: Option<&SocketAddr>) -> Option<
     }
     let host = format!("{}.{}.{}.{}", nums[0], nums[1], nums[2], nums[3]);
     let port = p1 * 256 + p2;
+    if port == 0 {
+        return None;
+    }
+    // Ignore the host advertised in PASV and always use the control
+    // connection's peer IP, preventing FTP bounce / SSRF to other hosts.
+    if let Some(addr) = control_addr {
+        return Some(format!("{}:{}", addr.ip(), port));
+    }
     if host == "0.0.0.0" {
-        if let Some(addr) = control_addr {
-            Some(format!("{}:{}", addr.ip(), port))
-        } else {
-            Some(format!("127.0.0.1:{port}"))
-        }
+        Some(format!("127.0.0.1:{port}"))
     } else {
         Some(format!("{host}:{port}"))
     }
@@ -540,6 +576,16 @@ mod tests {
             parse_pasv_response("227 )bad(1,2,3,4,5,6)", None).as_deref(),
             Some("1.2.3.4:1286")
         );
+    }
+
+    #[test]
+    fn pasv_uses_control_peer_ip_and_rejects_zero_port() {
+        let control: SocketAddr = "10.0.0.5:2121".parse().unwrap();
+        assert_eq!(
+            parse_pasv_response("227 (127,0,0,1,10,20)", Some(&control)).as_deref(),
+            Some("10.0.0.5:2580")
+        );
+        assert_eq!(parse_pasv_response("227 (1,2,3,4,0,0)", None), None);
     }
 
     #[test]

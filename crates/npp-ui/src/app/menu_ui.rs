@@ -168,7 +168,7 @@ impl NotepadApp {
             }
             MenuCommand::MinimizeWindow => window.minimize_window(),
             MenuCommand::MaximizeWindow => window.zoom_window(),
-            MenuCommand::CloseWindow => window.remove_window(),
+            MenuCommand::CloseWindow => self.request_quit(window, cx),
             MenuCommand::FullScreen => window.toggle_fullscreen(),
             MenuCommand::DistractionFree => {
                 self.zen_mode = !self.zen_mode;

@@ -89,8 +89,8 @@ impl NotepadApp {
                     .child(window_control_button(
                         "✕".to_string(),
                         "wc-close",
-                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
-                            window.remove_window();
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.request_quit(window, cx);
                         }),
                     )),
             )

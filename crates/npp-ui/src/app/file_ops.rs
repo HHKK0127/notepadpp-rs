@@ -3,36 +3,25 @@
 use super::*;
 
 impl NotepadApp {
-    /// Restore the previous session (tabs, cursors, split state).
-    pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(session) = npp_core::Session::load() else {
-            return false;
-        };
-        if session.is_empty() {
-            return false;
-        }
-        for saved in &session.tabs {
-            let restored = if let Some(path) = &saved.path {
+    /// Restore saved tabs (shared by session and workspace loading).
+    fn restore_saved_tabs(
+        &mut self,
+        saved_tabs: &[npp_core::SessionTab],
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut restored_count = 0;
+        for saved in saved_tabs {
+            let restored_index = if let Some(path) = &saved.path {
                 if self.open_path_inner(PathBuf::from(path), cx) {
-                    self.adopt_doc_id(self.tabs.len() - 1, &saved.doc_id);
-                    true
+                    let index = self.tabs.len() - 1;
+                    self.adopt_doc_id(index, &saved.doc_id);
+                    Some(index)
                 } else {
-                    false
+                    None
                 }
             } else if let Some(text) = &saved.text {
-                let tab_width = self.config.tab_width;
-                let use_spaces = self.config.use_spaces;
-                let auto_indent = self.config.auto_indent;
-                let text = text.clone();
-                let view = cx.new(move |cx| {
-                    let mut state = EditorState::new();
-                    state.set_tab_width(tab_width);
-                    state.set_use_spaces(use_spaces);
-                    state.set_auto_indent(auto_indent);
-                    let len = state.char_len();
-                    state.replace_chars(0, len, &text);
-                    EditorView::new(state, cx)
-                });
+                let state = self.editor_state_from_text(text);
+                let view = cx.new(|cx| EditorView::new(state, cx));
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;
                 let doc_id = if saved.doc_id.is_empty() {
@@ -41,26 +30,40 @@ impl NotepadApp {
                     saved.doc_id.clone()
                 };
                 self.push_tab(view, untitled_id, doc_id, cx);
-                true
+                Some(self.tabs.len() - 1)
             } else {
-                false
+                None
             };
-            // Restore the cursor and the view-level read-only flag.
-            if restored && let Some(tab) = self.tabs.last() {
-                let view = tab.view.clone();
-                let line = saved.cursor_line;
-                let col = saved.cursor_col;
-                let read_only = saved.read_only;
-                view.update(cx, |v, _cx| {
-                    if let Some((start, end)) = v.state.line_char_range(line) {
-                        let idx = (start + col).min(end);
-                        v.state.set_cursor(idx, false);
-                    }
-                    v.state.set_read_only(read_only);
-                });
+            if let Some(index) = restored_index {
+                restored_count += 1;
+                // Restore the cursor and the view-level read-only flag.
+                if let Some(tab) = self.tabs.get(index) {
+                    let view = tab.view.clone();
+                    let line = saved.cursor_line;
+                    let col = saved.cursor_col;
+                    let read_only = saved.read_only;
+                    view.update(cx, |v, _cx| {
+                        if let Some((start, end)) = v.state.line_char_range(line) {
+                            let idx = (start + col).min(end);
+                            v.state.set_cursor(idx, false);
+                        }
+                        v.state.set_read_only(read_only);
+                    });
+                }
             }
         }
-        if self.tabs.is_empty() {
+        restored_count
+    }
+
+    /// Restore the previous session (tabs, cursors, split state).
+    pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(session) = npp_core::Session::load() else {
+            return false;
+        };
+        if session.is_empty() {
+            return false;
+        }
+        if self.restore_saved_tabs(&session.tabs, cx) == 0 {
             return false;
         }
         let last = self.tabs.len() - 1;
@@ -143,6 +146,7 @@ impl NotepadApp {
             Pane::Secondary if self.split_open => self.secondary = index,
             _ => self.active = index,
         }
+        self.reset_search_context();
     }
 
     /// Move the tab at `from` to position `to` (drag reorder).
@@ -173,7 +177,31 @@ impl NotepadApp {
         if index >= self.tabs.len() {
             return;
         }
+        let (old_path, backup_key) = {
+            let tab = &self.tabs[index];
+            let path = tab
+                .view
+                .read(cx)
+                .state
+                .path()
+                .map(std::path::Path::to_path_buf);
+            (path, self.backup_key(tab, cx))
+        };
         self.tabs.remove(index);
+        let _ = self.backups.remove(&backup_key);
+        if let Some(path) = old_path {
+            let still_used = self
+                .tabs
+                .iter()
+                .any(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
+            if !still_used {
+                self.file_watcher.unwatch(&path);
+                if self.external_change.as_deref() == Some(path.as_path()) {
+                    self.external_change = None;
+                }
+            }
+        }
+        self.reset_search_context();
         if self.tabs.is_empty() {
             self.active = 0;
             self.secondary = 0;
@@ -228,13 +256,14 @@ impl NotepadApp {
             return false;
         };
         let view = tab.view.clone();
-        let (existing_path, default_name) = {
+        let (existing_path, default_name, old_backup_key) = {
             let v = view.read(cx);
             (
                 v.state.path().map(|p| p.to_path_buf()),
                 v.state
                     .file_name()
                     .unwrap_or_else(|| "untitled.txt".to_string()),
+                self.backup_key(tab, cx),
             )
         };
         let target = if force_dialog || existing_path.is_none() {
@@ -244,7 +273,7 @@ impl NotepadApp {
             }
             dialog.save_file()
         } else {
-            existing_path
+            existing_path.clone()
         };
         let Some(target) = target else {
             return false;
@@ -270,6 +299,20 @@ impl NotepadApp {
                 if self.external_change.as_deref() == Some(target.as_path()) {
                     self.external_change = None;
                 }
+                // Save As moved this tab away from the old path: stop
+                // watching it (unless another tab still shows it) and drop
+                // the old crash-recovery backup.
+                if existing_path.as_deref() != Some(target.as_path()) {
+                    if let Some(old_path) = existing_path.as_deref() {
+                        let still_used = self.tabs.iter().enumerate().any(|(i, tab)| {
+                            i != index && tab.view.read(cx).state.path() == Some(old_path)
+                        });
+                        if !still_used {
+                            self.file_watcher.unwatch(old_path);
+                        }
+                    }
+                    let _ = self.backups.remove(&old_backup_key);
+                }
                 // Update file watcher baseline so our own save is not
                 // flagged as an external change at the next poll.
                 self.file_watcher.watch(&target);
@@ -278,6 +321,7 @@ impl NotepadApp {
                     let _ = self.backups.remove(&key);
                 }
                 self.refresh_udl(index, cx);
+                self.save_session(cx);
                 cx.notify();
                 true
             }
@@ -405,8 +449,8 @@ impl NotepadApp {
     pub(super) fn navigate_back(&mut self, cx: &mut Context<Self>) {
         if self.nav_history_index > 0 {
             self.nav_history_index -= 1;
-            let (line, col) = self.nav_history[self.nav_history_index];
-            self.go_to_line_col(line, col, cx);
+            let (doc_id, line, col) = self.nav_history[self.nav_history_index].clone();
+            self.go_to_line_col_in_tab(&doc_id, line, col, cx);
         }
         cx.notify();
     }
@@ -414,35 +458,50 @@ impl NotepadApp {
     pub(super) fn navigate_forward(&mut self, cx: &mut Context<Self>) {
         if self.nav_history_index + 1 < self.nav_history.len() {
             self.nav_history_index += 1;
-            let (line, col) = self.nav_history[self.nav_history_index];
-            self.go_to_line_col(line, col, cx);
+            let (doc_id, line, col) = self.nav_history[self.nav_history_index].clone();
+            self.go_to_line_col_in_tab(&doc_id, line, col, cx);
         }
         cx.notify();
     }
 
     /// Record a navigation point when the cursor moves.
     pub(super) fn record_nav(&mut self, cx: &Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
-            let (line, col) = view.read(cx).state.line_col();
-            let pos = (line, col);
-            if self.nav_history.last() != Some(&pos) {
-                self.nav_history.truncate(self.nav_history_index + 1);
-                self.nav_history.push(pos);
+        let Some(tab) = self.tabs.get(self.active_index()) else {
+            return;
+        };
+        let doc_id = tab.doc_id.clone();
+        let view = tab.view.clone();
+        let (line, col) = view.read(cx).state.line_col();
+        let pos = (doc_id, line, col);
+        if self.nav_history.last() != Some(&pos) {
+            self.nav_history.truncate(self.nav_history_index + 1);
+            self.nav_history.push(pos);
+            self.nav_history_index = self.nav_history.len() - 1;
+            if self.nav_history.len() > 50 {
+                self.nav_history.remove(0);
                 self.nav_history_index = self.nav_history.len() - 1;
-                if self.nav_history.len() > 50 {
-                    self.nav_history.remove(0);
-                    self.nav_history_index = self.nav_history.len() - 1;
-                }
             }
         }
     }
 
-    /// Move cursor to (line, col).
-    pub(super) fn go_to_line_col(&mut self, line: usize, col: usize, cx: &mut Context<Self>) {
-        if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
+    /// Move cursor to (line, col) in the tab identified by `doc_id`.
+    fn go_to_line_col_in_tab(
+        &mut self,
+        doc_id: &str,
+        line: usize,
+        col: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.doc_id == doc_id) else {
+            return;
+        };
+        self.active = index;
+        self.focused_pane = Pane::Primary;
+        if let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) {
             view.update(cx, |v, cx| {
                 let char_idx = v.state.line_char_range(line).map(|(s, _)| s).unwrap_or(0);
                 v.state.set_cursor(char_idx + col, false);
+                v.reveal_cursor(cx);
                 cx.notify();
             });
         }
@@ -534,26 +593,24 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         let saved = self.save_tab(index, false, cx);
-        if saved {
-            self.pending_close = None;
-            self.close_tab(index, window, cx);
-        }
         if self.pending_quit {
             if saved {
-                // All dirty tabs resolved → proceed with quit or workspace.
+                // Saving during quit/workspace load keeps the tab open in the
+                // session; only advance to the next dirty tab or proceed.
+                self.pending_close = None;
                 let still_dirty = self
                     .tabs
                     .iter()
                     .any(|tab| tab.view.read(cx).state.is_dirty());
                 if !still_dirty {
                     self.pending_quit = false;
+                    self.save_session(cx);
                     if let Some(ws_path) = self.pending_workspace.take() {
                         self.do_load_workspace(ws_path, cx);
                     } else {
                         cx.quit();
                     }
                 } else {
-                    // Open the next dirty tab.
                     self.pending_close = self
                         .tabs
                         .iter()
@@ -569,15 +626,21 @@ impl NotepadApp {
                 self.pending_close_queue.clear();
                 cx.notify();
             }
-        } else if !self.pending_close_queue.is_empty() {
-            if saved {
+            return;
+        }
+        if saved {
+            self.pending_close = None;
+            self.close_tab(index, window, cx);
+            if !self.pending_close_queue.is_empty() {
                 self.pending_close_queue.remove(0);
                 self.continue_close_tabs(window, cx);
             } else {
-                // Save was cancelled: keep the confirmation open so the user
-                // can still choose Don't Save or Cancel.
                 cx.notify();
             }
+        } else if !self.pending_close_queue.is_empty() {
+            // Save was cancelled: keep the confirmation open so the user
+            // can still choose Don't Save or Cancel.
+            cx.notify();
         }
     }
 
@@ -669,29 +732,15 @@ impl NotepadApp {
             }
         };
         self.tabs.clear();
-        for tab in &ws.tabs {
-            if let Some(p) = &tab.path {
-                let before = self.tabs.len();
-                self.open_path(std::path::PathBuf::from(p), cx);
-                if self.tabs.len() > before {
-                    self.adopt_doc_id(before, &tab.doc_id);
-                    if tab.read_only
-                        && let Some(view) = self.tabs.get(before).map(|t| t.view.clone())
-                    {
-                        view.update(cx, |v, _cx| v.state.set_read_only(true));
-                    }
-                }
-            }
-        }
+        let restored = self.restore_saved_tabs(&ws.tabs, cx);
         // Add at least one untitled tab if none loaded.
-        if self.tabs.is_empty() {
-            let view = cx
-                .new(|cx| crate::editor_view::EditorView::new(npp_editor::EditorState::new(), cx));
-            self.push_tab(view, self.next_untitled, npp_core::new_doc_id(), cx);
-            self.next_untitled += 1;
+        if restored == 0 || self.tabs.is_empty() {
+            self.new_tab(cx);
         }
-        self.active = ws.active.min(self.tabs.len().max(1) - 1);
-        self.secondary = self.secondary.min(self.tabs.len().max(1) - 1);
+        let last = self.tabs.len().max(1) - 1;
+        self.active = ws.active.min(last);
+        self.secondary = ws.secondary.min(last);
+        self.split_open = ws.split_open;
         self.save_session(cx);
         self.status_message = Some(format!("Loaded workspace: {}", path.display()));
         cx.notify();

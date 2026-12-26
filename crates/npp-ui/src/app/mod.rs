@@ -59,6 +59,8 @@ pub struct Tab {
     pub pinned: bool,
     /// Index into `TAB_COLORS` for the tab's accent colour.
     pub color: Option<u8>,
+    /// Observation subscription for this tab's view, dropped when the tab closes.
+    _view_subscription: Subscription,
 }
 
 /// Which status bar dropdown is open.
@@ -200,11 +202,11 @@ pub struct NotepadApp {
     outline_open: bool,
     /// Whether the document map (minimap) is shown.
     document_map_open: bool,
-    /// Cached document-map bucket widths keyed by (version, line count).
+    /// Cached document-map bucket widths keyed by (doc id, version, line count).
     #[allow(clippy::type_complexity)]
-    map_cache: Option<(u64, usize, Vec<(usize, String)>)>,
-    /// Cached outline keyed by (document version, language).
-    outline_cache: Option<(u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
+    map_cache: Option<(String, u64, usize, Vec<(usize, String)>)>,
+    /// Cached outline keyed by (doc id, document version, language).
+    outline_cache: Option<(String, u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
     menu_open: Option<usize>,
     /// UI string table.
@@ -217,6 +219,8 @@ pub struct NotepadApp {
     file_watcher: npp_core::filewatch::FileWatcher,
     /// Last time the file watcher was polled (throttles metadata syscalls).
     last_watch_check: std::time::Instant,
+    /// Generation counter for restarting the auto-save task.
+    autosave_generation: u64,
     // ---- column editor ---------------------------------------------------
     column_open: bool,
     column_text_input: gpui::Entity<TextInput>,
@@ -232,7 +236,7 @@ pub struct NotepadApp {
     macro_name_open: bool,
     macro_name_input: gpui::Entity<TextInput>,
     /// Navigation history (cursor positions) for Alt+Left/Right.
-    nav_history: Vec<(usize, usize)>,
+    nav_history: Vec<(String, usize, usize)>,
     nav_history_index: usize,
     macro_manage_open: bool,
     // ---- run dialog --------------------------------------------------------
@@ -279,6 +283,8 @@ pub struct NotepadApp {
     fif_status: String,
     /// Whether a Find in Files search is running in the background.
     fif_running: bool,
+    /// Generation counter so stale background Find in Files results are ignored.
+    fif_generation: u64,
     /// Search match count from the last Count action.
     match_count: Option<usize>,
     // ---- folder tree -----------------------------------------------------
@@ -369,6 +375,7 @@ impl NotepadApp {
             backups: npp_core::BackupManager::new_default(),
             file_watcher: npp_core::filewatch::FileWatcher::new(),
             last_watch_check: std::time::Instant::now(),
+            autosave_generation: 0,
             column_open: false,
             column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
             column_number: false,
@@ -413,6 +420,7 @@ impl NotepadApp {
             fif_results: Vec::new(),
             fif_status: String::new(),
             fif_running: false,
+            fif_generation: 0,
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
@@ -477,8 +485,10 @@ impl NotepadApp {
         app
     }
 
-    /// Start the periodic auto-save task.
+    /// Start (or restart) the periodic auto-save task.
     fn start_autosave(&mut self, cx: &mut Context<Self>) {
+        self.autosave_generation = self.autosave_generation.wrapping_add(1);
+        let generation = self.autosave_generation;
         if !self.config.auto_save {
             return;
         }
@@ -486,8 +496,14 @@ impl NotepadApp {
         cx.spawn(async move |this, cx| {
             loop {
                 smol::Timer::after(std::time::Duration::from_secs(interval)).await;
-                let ok = this.update(cx, |this, cx| this.write_backups(cx)).is_ok();
-                if !ok {
+                let result = this.update(cx, |this, cx| {
+                    if this.autosave_generation != generation || !this.config.auto_save {
+                        return false;
+                    }
+                    this.write_backups(cx);
+                    true
+                });
+                if !matches!(result, Ok(true)) {
                     break;
                 }
             }
@@ -543,24 +559,14 @@ impl NotepadApp {
                     v.state.replace_chars(0, len, &text);
                 });
             } else {
-                let tab_width = self.config.tab_width;
-                let use_spaces = self.config.use_spaces;
-                let auto_indent = self.config.auto_indent;
-                let view = cx.new(move |cx| {
-                    let mut state = EditorState::new();
-                    state.set_tab_width(tab_width);
-                    state.set_use_spaces(use_spaces);
-                    state.set_auto_indent(auto_indent);
-                    // If the backup key is an absolute file path, restore
-                    // the association so the tab shows the original name and
-                    // file-watching works.
-                    if path.is_absolute() {
-                        state.set_path(path);
-                    }
-                    let len = state.char_len();
-                    state.replace_chars(0, len, &text);
-                    EditorView::new(state, cx)
-                });
+                let mut state = self.editor_state_from_text(&text);
+                // If the backup key is an absolute file path, restore
+                // the association so the tab shows the original name and
+                // file-watching works.
+                if path.is_absolute() {
+                    state.set_path(path);
+                }
+                let view = cx.new(|cx| EditorView::new(state, cx));
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;
                 self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);
@@ -580,8 +586,7 @@ impl NotepadApp {
         doc_id: String,
         cx: &mut Context<Self>,
     ) {
-        let subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
-        self.subscriptions.push(subscription);
+        let view_subscription = cx.observe(&view, |_this, _view, cx| cx.notify());
         let loc = self.loc.clone();
         view.update(cx, |v, cx| v.set_localization(loc, cx));
         let word_wrap = self.config.word_wrap;
@@ -597,7 +602,9 @@ impl NotepadApp {
         let auto_completion = self.config.auto_completion;
         let backspace_unindent = self.config.backspace_unindent;
         let spell_check = self.config.spell_check;
+        let show_line_numbers = self.config.show_line_numbers;
         view.update(cx, |v, cx| {
+            v.set_show_line_numbers(show_line_numbers, cx);
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_auto_completion(auto_completion, cx);
             v.set_spell_check(spell_check, cx);
@@ -617,6 +624,7 @@ impl NotepadApp {
             doc_id,
             pinned: false,
             color: None,
+            _view_subscription: view_subscription,
         });
         self.active = self.tabs.len() - 1;
     }
@@ -661,17 +669,21 @@ impl NotepadApp {
         view.update(cx, |v, cx| v.set_udl(udl, cx));
     }
 
+    /// Build an editor state initialized with the configured defaults for a
+    /// new document (default EOL, encoding and language).
+    fn editor_state_from_text(&self, text: &str) -> EditorState {
+        let mut doc = npp_core::Document::from_text(text);
+        self.config.apply_new_document(&mut doc);
+        let mut state = EditorState::from_document(doc);
+        state.set_tab_width(self.config.tab_width);
+        state.set_use_spaces(self.config.use_spaces);
+        state.set_auto_indent(self.config.auto_indent);
+        state
+    }
+
     fn new_tab(&mut self, cx: &mut Context<Self>) {
-        let tab_width = self.config.tab_width;
-        let use_spaces = self.config.use_spaces;
-        let auto_indent = self.config.auto_indent;
-        let view = cx.new(move |cx| {
-            let mut state = EditorState::new();
-            state.set_tab_width(tab_width);
-            state.set_use_spaces(use_spaces);
-            state.set_auto_indent(auto_indent);
-            EditorView::new(state, cx)
-        });
+        let state = self.editor_state_from_text("");
+        let view = cx.new(|cx| EditorView::new(state, cx));
         let untitled_id = self.next_untitled;
         self.next_untitled += 1;
         self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);

@@ -400,10 +400,14 @@ fn encode_code_page_lossy(text: &str, rs: &'static RsEncoding) -> (Vec<u8>, bool
             EncoderResult::Unmappable(_) => {
                 all_representable = false;
                 out.push(b'?');
-                if let Some(ch) = src.chars().next() {
-                    src = &src[ch.len_utf8()..];
-                } else {
-                    break;
+                // `read` already includes the unmappable character; advancing
+                // `src` above consumed it.  Do not skip the following char.
+                if read == 0 {
+                    if let Some(ch) = src.chars().next() {
+                        src = &src[ch.len_utf8()..];
+                    } else {
+                        break;
+                    }
                 }
             }
         }
@@ -437,6 +441,12 @@ fn encode_utf16(text: &str, bom: &[u8], from_u16: fn(u16) -> [u8; 2]) -> Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_replaces_unmappable_without_dropping_next_char() {
+        let bytes = encode("a日b", Encoding::CodePage(1252));
+        assert_eq!(bytes, b"a?b");
+    }
 
     #[test]
     fn detects_utf8_without_bom() {

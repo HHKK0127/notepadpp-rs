@@ -5,6 +5,14 @@ use super::*;
 impl NotepadApp {
     // ---- search / replace / go-to-line -----------------------------------
 
+    /// Reset per-document search state after switching or closing a tab.
+    pub(super) fn reset_search_context(&mut self) {
+        self.search_scope = None;
+        self.search_scope_ready = false;
+        self.incr_anchor = None;
+        self.last_find_query.clear();
+    }
+
     pub(super) fn current_options(&self, direction: Direction) -> SearchOptions {
         SearchOptions {
             match_case: self.match_case,
@@ -112,16 +120,26 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let index = if forward {
-            matches
-                .iter()
-                .position(|&(start, _)| start >= sel_end)
-                .unwrap_or(0)
+        let found = if forward {
+            matches.iter().position(|&(start, _)| start >= sel_end)
         } else {
-            matches
-                .iter()
-                .rposition(|&(_, end)| end <= sel_start)
-                .unwrap_or(matches.len() - 1)
+            matches.iter().rposition(|&(_, end)| end <= sel_start)
+        };
+        let index = match found {
+            Some(index) => index,
+            None if opts.wrap_around => {
+                if forward {
+                    0
+                } else {
+                    matches.len() - 1
+                }
+            }
+            None => {
+                self.status_message = Some(format!("No matches found for \"{pattern}\""));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
         };
         let (match_start, match_end) = matches[index];
         let total = matches.len();
@@ -201,10 +219,16 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let index = matches
-            .iter()
-            .position(|&(start, _)| start >= anchor)
-            .unwrap_or(0);
+        let index = match matches.iter().position(|&(start, _)| start >= anchor) {
+            Some(index) => index,
+            None if opts.wrap_around => 0,
+            None => {
+                self.status_message = Some(format!("No matches found for \"{pattern}\""));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
+        };
         let (match_start, match_end) = matches[index];
         let total = matches.len();
         view.update(cx, |v, cx| {
@@ -337,6 +361,11 @@ impl NotepadApp {
         else {
             return;
         };
+        if view.read(cx).state.is_read_only() {
+            self.status_message = Some(self.loc.get("status.read_only").to_string());
+            cx.notify();
+            return;
+        }
         let opts = self.current_options(Direction::Forward);
         self.ensure_search_scope(&opts, &view, cx);
 
@@ -410,9 +439,15 @@ impl NotepadApp {
         else {
             return;
         };
+        if view.read(cx).state.is_read_only() {
+            self.status_message = Some(self.loc.get("status.read_only").to_string());
+            cx.notify();
+            return;
+        }
         let opts = self.current_options(Direction::Forward);
         self.ensure_search_scope(&opts, &view, cx);
         let scope = self.active_scope(&opts);
+        let old_len = view.read(cx).state.char_len();
         let result = view.update(cx, |v, cx| {
             let result = v
                 .state
@@ -425,8 +460,14 @@ impl NotepadApp {
         });
         match result {
             Ok(count) => {
-                self.search_scope = None;
-                self.search_scope_ready = false;
+                if count > 0
+                    && let Some((scope_start, scope_end)) = self.search_scope
+                {
+                    let new_len = view.read(cx).state.char_len();
+                    let adjusted = (scope_end as isize + new_len as isize - old_len as isize)
+                        .max(scope_start as isize) as usize;
+                    self.search_scope = Some((scope_start, adjusted));
+                }
                 self.status_message = Some(format!("Replaced {count} occurrence(s)"));
             }
             Err(err) => {

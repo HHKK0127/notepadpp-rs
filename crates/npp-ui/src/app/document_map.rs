@@ -19,18 +19,17 @@ impl NotepadApp {
     pub(super) fn document_buckets(&mut self, cx: &mut Context<Self>) -> Vec<(usize, String)> {
         const BUCKETS: usize = 160;
         const CHARS: usize = 52;
-        let Some(view) = self
-            .tabs
-            .get(self.active_index())
-            .map(|tab| tab.view.clone())
-        else {
+        let Some(tab) = self.tabs.get(self.active_index()) else {
             return Vec::new();
         };
+        let doc_id = tab.doc_id.clone();
+        let view = tab.view.clone();
         let (version, line_count) = {
             let v = view.read(cx);
             (v.state.version(), v.state.line_count().max(1))
         };
-        if let Some((v, lc, items)) = &self.map_cache
+        if let Some((id, v, lc, items)) = &self.map_cache
+            && *id == doc_id
             && *v == version
             && *lc == line_count
         {
@@ -67,7 +66,7 @@ impl NotepadApp {
                 })
                 .collect()
         };
-        self.map_cache = Some((version, line_count, items.clone()));
+        self.map_cache = Some((doc_id, version, line_count, items.clone()));
         items
     }
 

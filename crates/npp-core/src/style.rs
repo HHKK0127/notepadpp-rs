@@ -351,10 +351,9 @@ pub fn load_user_styles() -> UserStyles {
 
 /// Persist the user style overrides.
 pub fn save_user_styles(styles: &UserStyles) -> std::io::Result<()> {
-    let dir = crate::config::Config::config_dir();
-    std::fs::create_dir_all(&dir)?;
+    let path = user_styles_path();
     let text = serde_json::to_string_pretty(styles).unwrap_or_else(|_| "{}".to_string());
-    std::fs::write(dir.join("stylers.json"), text)
+    crate::atomic::atomic_write_private_str(&path, &text)
 }
 
 #[cfg(test)]

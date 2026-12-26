@@ -645,6 +645,8 @@ impl NotepadApp {
             Ok(()) => {
                 self.file_watcher.unwatch(&old_path);
                 self.file_watcher.watch(&new_path);
+                let old_path_text = old_path.to_string_lossy();
+                let _ = self.backups.remove(old_path_text.as_ref());
                 if self.external_change.as_deref() == Some(old_path.as_path()) {
                     self.external_change = None;
                 }
@@ -664,6 +666,7 @@ impl NotepadApp {
                     let _ = self.config.save();
                 }
                 self.refresh_udl(index, cx);
+                self.save_session(cx);
                 self.rename_open = false;
                 self.rename_index = None;
                 self.status_message = Some(loc_format(

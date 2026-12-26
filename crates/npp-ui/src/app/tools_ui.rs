@@ -8,25 +8,24 @@ impl NotepadApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Vec<npp_core::OutlineEntry> {
-        let Some(view) = self
-            .tabs
-            .get(self.active_index())
-            .map(|tab| tab.view.clone())
-        else {
+        let Some(tab) = self.tabs.get(self.active_index()) else {
             return Vec::new();
         };
+        let doc_id = tab.doc_id.clone();
+        let view = tab.view.clone();
         let (version, language, text) = {
             let v = view.read(cx);
             (v.state.version(), v.state.language(), v.state.text())
         };
-        if let Some((v, l, entries)) = &self.outline_cache
+        if let Some((id, v, l, entries)) = &self.outline_cache
+            && *id == doc_id
             && *v == version
             && *l == language
         {
             return entries.clone();
         }
         let entries = npp_core::outline(&text, language);
-        self.outline_cache = Some((version, language, entries.clone()));
+        self.outline_cache = Some((doc_id, version, language, entries.clone()));
         entries
     }
 
@@ -215,7 +214,7 @@ impl NotepadApp {
         else {
             return;
         };
-        let (text, file_name, language, selection, selection_range) = {
+        let (text, file_name, language, selection, selection_range, selection_byte_range) = {
             let v = view.read(cx);
             let sel = if v.state.has_selection() {
                 Some(v.state.selected_text())
@@ -228,12 +227,16 @@ impl NotepadApp {
             } else {
                 None
             };
+            // `PluginContext::selection_range` is in characters, while
+            // `String::replace_range` needs byte offsets.
+            let byte_range = range.map(|(s, e)| (v.state.char_to_byte(s), v.state.char_to_byte(e)));
             (
                 v.state.text(),
                 v.state.file_name().map(|s| s.to_string()),
                 v.state.language().name().to_string(),
                 sel,
                 range,
+                byte_range,
             )
         };
         let new_text = {
@@ -247,7 +250,7 @@ impl NotepadApp {
             match self.plugins.run(plugin, command, &pctx) {
                 Ok(npp_plugin::PluginOutput::OverwriteDocument(t)) => Some(t),
                 Ok(npp_plugin::PluginOutput::ReplaceSelection(t)) => {
-                    if let Some((s, e)) = selection_range {
+                    if let Some((s, e)) = selection_byte_range {
                         let mut buf = text;
                         buf.replace_range(s..e, &t);
                         Some(buf)

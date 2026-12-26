@@ -307,6 +307,7 @@
     "status.language_set": "言語を {} に設定しました",
     "status.tab_pinned_close": "タブがピン留めされています（閉じるにはピン留めを解除してください）",
     "status.recovered": "未保存ファイルを {} 件復旧しました",
-    "status.ui_language": "UI 言語: {}"
+    "status.ui_language": "UI 言語: {}",
+    "status.read_only": "この文書は読み取り専用です"
   }
 }

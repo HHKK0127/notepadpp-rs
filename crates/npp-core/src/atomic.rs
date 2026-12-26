@@ -18,6 +18,11 @@
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Process-local counter making temporary file names unique across threads
+/// and safe across PID reuse.
+static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 
 /// Write `data` to `path` atomically.
 ///
@@ -84,49 +89,56 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
         .to_str()
         .unwrap_or("file");
 
-    let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    // 1. Open, write and fsync the temporary.
+    // 1. Open, write and fsync the temporary.  Retry with a new name if a
+    //    stale temporary from a reused PID already occupies it.
+    let mut tmp_path = None;
+    let mut file = None;
+    for _ in 0..100 {
+        let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
+        match open_new_temp(&candidate, &mode_policy) {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, file) else {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not create a unique temporary file",
+        ));
+    };
     let write_result = (|| -> io::Result<()> {
-        let mut file = std::fs::File::create_new(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         Ok(())
     })();
+    drop(file);
 
-    if write_result.is_err() {
-        // Best-effort cleanup of the temp file on write failure.
+    if let Err(e) = write_result {
         let _ = std::fs::remove_file(&tmp_path);
-        return write_result;
+        return Err(e);
     }
 
-    // 2. Copy permissions from the existing file (if any).  For new files,
-    //    apply the requested policy.  In Private mode, force 0o600 even when
-    //    the file already exists, so that files created by an older version
-    //    (which used 0644) are upgraded on the next save.
-    if canonical.exists()
+    // 2. Copy permissions from an existing file for non-private writes (new
+    //    files keep the process umask).  Private files are created with 0o600
+    //    from the start, so there is no window where they are readable.
+    if matches!(mode_policy, ModePolicy::Umask)
+        && canonical.exists()
         && let Ok(meta) = std::fs::metadata(&canonical)
     {
-        if matches!(mode_policy, ModePolicy::Private) {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-            }
-        } else {
-            let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
-        }
-    } else if matches!(mode_policy, ModePolicy::Private) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
+        let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
     }
 
     // 3. Atomic rename.
-    std::fs::rename(&tmp_path, &canonical)?;
+    if let Err(e) = std::fs::rename(&tmp_path, &canonical) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
 
     // 4. Best-effort directory fsync — makes the rename durable on most
     //    Linux filesystems.
@@ -138,6 +150,21 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
     }
 
     Ok(())
+}
+
+/// Create a new temporary file, applying 0o600 at creation on Unix when the
+/// mode policy is private (so the file is never temporarily world-readable).
+fn open_new_temp(path: &Path, mode_policy: &ModePolicy) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if matches!(mode_policy, ModePolicy::Private) {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = mode_policy;
+    opts.open(path)
 }
 
 /// Like [`atomic_write`] but accepts a string.
@@ -236,6 +263,39 @@ mod tests {
             "symlink must be preserved"
         );
         assert_eq!(std::fs::read(&target).unwrap(), b"payload");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_private_temp_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private-temp-mode");
+        let path = dir.join("secret.txt");
+        atomic_write_private(&path, b"secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_write_cleans_temp_on_success() {
+        let dir = test_dir("no-leftover");
+        let path = dir.join("t.txt");
+        atomic_write(&path, b"a").unwrap();
+        atomic_write(&path, b"b").unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

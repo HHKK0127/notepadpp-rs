@@ -390,8 +390,12 @@ impl Config {
             self.tab_width,
             yesno(self.backspace_unindent)
         ));
+        let codepage = match self.default_encoding {
+            Encoding::CodePage(cp) => cp as i32,
+            _ => -1,
+        };
         out.push_str(&format!(
-            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"0\" codepage=\"-1\" />\n"
+            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"0\" codepage=\"{codepage}\" />\n"
         ));
         out.push_str(&format!(
             "    <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" />\n",
@@ -445,6 +449,12 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
             if let Ok(uni) = xml_attr(e, b"encoding").parse::<i32>() {
                 config.default_encoding = encoding_from_uni_mode(uni);
+            }
+            if let Ok(cp) = xml_attr(e, b"codepage").parse::<i32>()
+                && cp > 0
+                && let Ok(cp) = u16::try_from(cp)
+            {
+                config.default_encoding = Encoding::CodePage(cp);
             }
         }
         "ScintillaPrimaryView" => {

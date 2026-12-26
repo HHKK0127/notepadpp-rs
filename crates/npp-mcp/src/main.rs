@@ -446,6 +446,30 @@ fn call_replace_string(id: Option<Value>, args: &Value) -> Response {
     }
 }
 
+/// Split `content` into lines that keep their terminators, including the
+/// trailing empty line after a final newline.
+fn split_lines_keep(content: &str) -> Vec<&str> {
+    if content.is_empty() {
+        return vec![""];
+    }
+    let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
+    if content.ends_with('\n') {
+        lines.push("");
+    }
+    lines
+}
+
+/// Split one line into `(body, line_ending)` where ending is `\r\n`, `\n` or `""`.
+fn split_line_ending(raw: &str) -> (&str, &str) {
+    if let Some(body) = raw.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = raw.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (raw, "")
+    }
+}
+
 fn call_replace_lines(id: Option<Value>, args: &Value) -> Response {
     let path = match arg_str(args, "path") {
         Ok(p) => p,
@@ -470,7 +494,7 @@ fn call_replace_lines(id: Option<Value>, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
-    let lines: Vec<&str> = content.split_inclusive('\n').collect();
+    let lines: Vec<&str> = split_lines_keep(&content);
     if start > lines.len() {
         return tool_error(
             id,
@@ -484,7 +508,18 @@ fn call_replace_lines(id: Option<Value>, args: &Value) -> Response {
     }
     out.push_str(&text);
     if !text.ends_with('\n') && end < lines.len() {
-        out.push('\n');
+        // Preserve the original line ending of the replaced range.
+        let ending = if end > start - 1 {
+            let (_, e) = split_line_ending(lines[end - 1]);
+            e
+        } else {
+            ""
+        };
+        if ending.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(ending);
+        }
     }
     for line in &lines[end..] {
         out.push_str(line);
@@ -556,23 +591,21 @@ fn call_insert_at(id: Option<Value>, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
-    let total_lines = content.split_inclusive('\n').count();
+    let lines = split_lines_keep(&content);
+    let total_lines = lines.len();
     if line > total_lines {
         return tool_error(id, format!("line {line} beyond EOF ({total_lines} lines)"));
     }
     let mut out = String::new();
-    for (i, raw) in content.split_inclusive('\n').enumerate() {
+    for (i, raw) in lines.iter().enumerate() {
         if i == line - 1 {
-            let has_nl = raw.ends_with('\n');
-            let body = raw.strip_suffix('\n').unwrap_or(raw);
+            let (body, ending) = split_line_ending(raw);
             let chars: Vec<char> = body.chars().collect();
             let c = col.min(chars.len());
             out.extend(chars[..c].iter());
             out.push_str(&text);
             out.extend(chars[c..].iter());
-            if has_nl {
-                out.push('\n');
-            }
+            out.push_str(ending);
         } else {
             out.push_str(raw);
         }
@@ -781,6 +814,47 @@ mod tests {
             .unwrap_or(false);
         assert!(is_error, "line beyond EOF should fail");
         assert_eq!(fs::read_to_string(&path).unwrap(), "a\nb\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_at_empty_and_trailing_newline_line() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp6-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, "").unwrap();
+        let args = serde_json::json!({
+            "path": empty.to_str().unwrap(), "line": 1, "column": 0, "text": "x"
+        });
+        let _ = call_insert_at(Some(serde_json::json!(1)), &args);
+        assert_eq!(fs::read_to_string(&empty).unwrap(), "x");
+        let file = dir.join("a.txt");
+        fs::write(&file, "a\n").unwrap();
+        let args = serde_json::json!({
+            "path": file.to_str().unwrap(), "line": 2, "column": 0, "text": "b"
+        });
+        let _ = call_insert_at(Some(serde_json::json!(1)), &args);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "a\nb");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_lines_preserves_trailing_newline_and_crlf() {
+        let dir = std::env::temp_dir().join(format!("npp-mcp7-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.txt");
+        fs::write(&path, "a\nb\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(), "start_line": 2, "end_line": 2, "text": "B"
+        });
+        let _ = call_replace_lines(Some(serde_json::json!(1)), &args);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a\nB\n");
+        fs::write(&path, "a\r\nb\r\n").unwrap();
+        let args = serde_json::json!({
+            "path": path.to_str().unwrap(), "start_line": 1, "end_line": 1, "text": "A"
+        });
+        let _ = call_replace_lines(Some(serde_json::json!(1)), &args);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "A\r\nb\r\n");
         let _ = fs::remove_dir_all(&dir);
     }
 

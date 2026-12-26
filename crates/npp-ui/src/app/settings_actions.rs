@@ -43,6 +43,7 @@ impl NotepadApp {
         let saved = self.config.save();
         self.sync_theme(cx);
         self.apply_config_to_all_tabs(cx);
+        self.start_autosave(cx);
         self.notify_theme_dependents(cx);
         self.settings_open = false;
         self.settings_picker = SettingsPicker::None;
@@ -154,6 +155,12 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
+            if view.read(cx).state.is_read_only() {
+                self.status_message = Some(self.loc.get("status.read_only").to_string());
+                self.status_menu = None;
+                cx.notify();
+                return;
+            }
             view.update(cx, |view, cx| {
                 view.state.set_eol(eol);
                 view.reveal_cursor(cx);
@@ -175,6 +182,12 @@ impl NotepadApp {
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
+            if view.read(cx).state.is_read_only() {
+                self.status_message = Some(self.loc.get("status.read_only").to_string());
+                self.status_menu = None;
+                cx.notify();
+                return;
+            }
             view.update(cx, |view, cx| {
                 view.state.set_encoding(encoding);
                 cx.notify();

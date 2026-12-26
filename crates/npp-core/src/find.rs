@@ -448,8 +448,20 @@ pub fn replace_all(
         let start = last.max(m.start());
         replaced.push_str(&slice[last..start]);
         if opts.regex {
-            // Regex replacement (supports $0, $1, etc.).
-            let seg = re.replace(&slice[m.start()..m.end()], replacement);
+            // Expand capture references against the original match context so
+            // look-around/word-boundary patterns stay valid.
+            let mut seg = String::new();
+            let caps = re
+                .captures_at(slice, m.start())
+                .ok_or(FindError::EmptyPattern)?;
+            if caps.get(0).map(|c| c.end()) != Some(m.end()) {
+                let lone = re
+                    .captures(&slice[m.start()..m.end()])
+                    .ok_or(FindError::EmptyPattern)?;
+                lone.expand(replacement, &mut seg);
+            } else {
+                caps.expand(replacement, &mut seg);
+            }
             replaced.push_str(&seg);
         } else {
             replaced.push_str(replacement);
@@ -470,6 +482,16 @@ mod tests {
 
     fn opts() -> SearchOptions {
         SearchOptions::default()
+    }
+
+    #[test]
+    fn regex_replace_preserves_boundary_context() {
+        let mut o = opts();
+        o.regex = true;
+        let (out, n) = replace_all("xfoo", r"\Bfoo", "Z", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("xZ", 1));
+        let (out, n) = replace_all("food", r"foo\B", "Z", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("Zd", 1));
     }
 
     #[test]

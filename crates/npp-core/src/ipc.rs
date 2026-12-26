@@ -21,6 +21,12 @@ use std::time::Duration;
 
 /// Read timeout for the IPC server.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum accepted length of a single serialized path.
+const MAX_PATH_BYTES: usize = 32 * 1024;
+/// Maximum number of paths accepted from one client.
+const MAX_PATHS: usize = 10_000;
+/// Maximum total time spent reading one client's path list.
+const READ_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Callback invoked when another instance sends file paths.
 pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
@@ -44,10 +50,15 @@ fn write_path_list(stream: &mut impl Write, files: &[PathBuf]) -> std::io::Resul
     stream.write_all(&0u32.to_le_bytes())
 }
 
-/// Read paths until the zero-length EOF marker or end of stream/error.
+/// Read paths until the zero-length EOF marker, end of stream/error, or a
+/// resource limit (path size, count, or overall deadline) is exceeded.
 fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
     let mut files = Vec::new();
+    let start = std::time::Instant::now();
     loop {
+        if start.elapsed() > READ_DEADLINE || files.len() >= MAX_PATHS {
+            break;
+        }
         let mut header = [0u8; 4];
         if stream.read_exact(&mut header).is_err() {
             break;
@@ -56,11 +67,16 @@ fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
         if len == 0 {
             break; // EOF marker
         }
+        if len > MAX_PATH_BYTES {
+            break;
+        }
         let mut buf = vec![0u8; len];
         if stream.read_exact(&mut buf).is_err() {
             break;
         }
-        files.push(bytes_to_path(&buf));
+        if let Some(path) = bytes_to_path(&buf) {
+            files.push(path);
+        }
     }
     files
 }
@@ -72,9 +88,11 @@ fn path_to_bytes(p: &Path) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn bytes_to_path(buf: &[u8]) -> PathBuf {
+fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
-    PathBuf::from(<std::ffi::OsStr as OsStrExt>::from_bytes(buf))
+    Some(PathBuf::from(<std::ffi::OsStr as OsStrExt>::from_bytes(
+        buf,
+    )))
 }
 
 #[cfg(windows)]
@@ -85,11 +103,9 @@ fn path_to_bytes(p: &Path) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn bytes_to_path(buf: &[u8]) -> PathBuf {
-    // SAFETY: the bytes came from our own `path_to_bytes` which only
-    // produces valid WTF-8 (via to_string_lossy on valid OsStr).
-    let s = unsafe { String::from_utf8_unchecked(buf.to_vec()) };
-    PathBuf::from(s)
+fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
+    // Validate incoming UTF-8 instead of constructing an invalid `String`.
+    std::str::from_utf8(buf).ok().map(PathBuf::from)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +331,15 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn rejects_oversized_path_length_without_allocating() {
+        let mut data = 0xFFFFFFFFu32.to_le_bytes().to_vec();
+        data.extend_from_slice(b"ignored");
+        let mut reader = MemStream { data, pos: 0 };
+        let received = read_path_list(&mut reader);
+        assert!(received.is_empty());
     }
 
     #[test]

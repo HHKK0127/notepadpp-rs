@@ -19,6 +19,8 @@ impl NotepadApp {
         self.fif_running = true;
         self.fif_status = "Searching…".to_string();
         self.fif_results.clear();
+        self.fif_generation = self.fif_generation.wrapping_add(1);
+        let generation = self.fif_generation;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let matches = cx
@@ -28,6 +30,9 @@ impl NotepadApp {
                 })
                 .await;
             this.update(cx, |this, cx| {
+                if this.fif_generation != generation {
+                    return;
+                }
                 this.fif_status = format!("{} match(es)", matches.len());
                 this.fif_results = matches;
                 this.fif_running = false;

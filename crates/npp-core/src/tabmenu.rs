@@ -49,7 +49,10 @@ pub fn parse_tab_context_menu(xml: &str) -> Option<Vec<TabContextMenuItem>> {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == b"Item" => {
                 let mut item = TabContextMenuItem::default();
                 for attr in e.attributes().flatten() {
-                    let value = String::from_utf8_lossy(&attr.value).into_owned();
+                    let raw = String::from_utf8_lossy(&attr.value);
+                    let value = quick_xml::escape::unescape(&raw)
+                        .map(|v| v.into_owned())
+                        .unwrap_or_else(|_| raw.into_owned());
                     match attr.key.as_ref() {
                         b"FolderName" => item.folder = Some(value),
                         b"MenuEntryName" => item.menu_entry = Some(value),
@@ -92,6 +95,13 @@ mod tests {
         assert_eq!(items[2].item_name_as.as_deref(), Some("Right only"));
         assert!(items[3].is_separator());
         assert_eq!(items[4].id.as_deref(), Some("44048"));
+    }
+
+    #[test]
+    fn decodes_xml_entities_in_attributes() {
+        let xml = r#"<TabContextMenu><Item MenuItemName="Close" ItemNameAs="Close &amp; All" /></TabContextMenu>"#;
+        let items = parse_tab_context_menu(xml).unwrap();
+        assert_eq!(items[0].item_name_as.as_deref(), Some("Close & All"));
     }
 
     #[test]

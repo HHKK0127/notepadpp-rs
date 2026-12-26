@@ -755,7 +755,10 @@ impl EditorView {
         if vh <= 0.0 {
             return None;
         }
-        let content_h = self.line_height().as_f32() * self.total_rows().max(1) as f32;
+        let mut content_h = self.line_height().as_f32() * self.total_rows().max(1) as f32;
+        if self.scroll_beyond_last_line {
+            content_h += self.line_height().as_f32() * 3.0;
+        }
         if content_h <= vh {
             return None;
         }
@@ -1153,7 +1156,9 @@ impl EditorView {
         if cpr == usize::MAX {
             base
         } else {
-            base + col / cpr
+            let row = if col == 0 { 0 } else { (col - 1) / cpr };
+            let max_row = self.rows_for_line(line, cpr).saturating_sub(1);
+            base + row.min(max_row)
         }
     }
 
@@ -1186,8 +1191,9 @@ impl EditorView {
                 .as_ref()
                 .map(Lexer::for_udl)
                 .or_else(|| Lexer::for_language(language));
-            // States up to and including `change_line` are still valid.
-            let keep = (change_line + 1).min(self.lex_cache.states.len());
+            // `states[k]` is the state at the end of line k, so the state for
+            // the changed line itself is no longer valid.
+            let keep = change_line.min(self.lex_cache.states.len());
             self.lex_cache.states.truncate(keep);
         }
 
@@ -1298,6 +1304,9 @@ impl EditorView {
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
+        // Line-shifting edits invalidate fold start indices.
+        self.collapsed.clear();
+        self.fold_rev += 1;
         self.after_edit(window, cx);
     }
 
@@ -1311,11 +1320,19 @@ impl EditorView {
         }
         let max_y = (total - self.viewport_height).max(px(0.0));
         self.scroll_y = self.scroll_y.clamp(px(0.0), max_y);
-        self.scroll_x = if self.word_wrap {
-            px(0.0)
+        if self.word_wrap {
+            self.scroll_x = px(0.0);
         } else {
-            self.scroll_x.max(px(0.0))
-        };
+            let max_chars = (0..self.state.line_count())
+                .filter_map(|line| self.state.line_char_range(line))
+                .map(|(s, e)| e.saturating_sub(s))
+                .max()
+                .unwrap_or(0);
+            let text_w = self.last_char_width * max_chars as f32;
+            let visible_w = (self.viewport_width - self.gutter_width()).max(px(0.0));
+            let max_x = (text_w - visible_w).max(px(0.0));
+            self.scroll_x = self.scroll_x.clamp(px(0.0), max_x);
+        }
     }
 
     /// Keep the caret line/column inside the visible viewport.
@@ -1370,9 +1387,12 @@ impl EditorView {
         if self.accept_completion(window, cx) {
             return;
         }
-        self.state.clear_extra_carets();
         self.record(MacroStep::Enter);
-        self.state.insert_newline_auto_indent();
+        if self.state.has_extra_carets() {
+            self.state.insert_newline_multi();
+        } else {
+            self.state.insert_newline_auto_indent();
+        }
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
@@ -1381,9 +1401,13 @@ impl EditorView {
         if self.accept_completion(window, cx) {
             return;
         }
-        self.state.clear_extra_carets();
         self.record(MacroStep::Tab);
-        self.state.insert_tab();
+        if self.state.has_extra_carets() {
+            let unit = self.state.indent_unit();
+            self.state.insert_str_multi(&unit);
+        } else {
+            self.state.insert_tab();
+        }
         self.marked_range = None;
         self.after_content_change(window, cx);
     }
@@ -1665,6 +1689,19 @@ impl EditorView {
         self.ensure_folds();
         let starts: Vec<usize> = self.fold_regions().iter().map(|(s, _)| *s).collect();
         self.collapsed = starts.into_iter().collect();
+        // Move the caret out of any now-hidden region.
+        let (caret_line, _) = self.state.line_col();
+        let enclosing = self
+            .collapsed
+            .iter()
+            .copied()
+            .filter(|&s| caret_line > s && self.fold_end(s).is_some_and(|e| caret_line <= e))
+            .max();
+        if let Some(start) = enclosing
+            && let Some((_, end)) = self.state.line_char_range(start)
+        {
+            self.state.set_cursor(end, false);
+        }
         self.fold_rev += 1;
         self.wrap_cache = None;
         self.ensure_cursor_visible();
@@ -2326,6 +2363,19 @@ impl EntityInputHandler for EditorView {
         cx: &mut Context<Self>,
     ) {
         self.record(MacroStep::Insert(new_text.to_string()));
+        // GPUI may pass `None` on commit; prefer the active IME marked range
+        // over the selection so composing text is replaced rather than kept.
+        let explicit_range = range_utf16.is_some() || self.marked_range.is_some();
+        let (start, end) = if let Some(r) = &range_utf16 {
+            (
+                self.state.utf16_to_char(r.start),
+                self.state.utf16_to_char(r.end),
+            )
+        } else if let Some(marked) = self.marked_range.clone() {
+            (marked.start, marked.end)
+        } else {
+            self.state.selection()
+        };
         // Auto-close brackets / skip over a closer for single-character input.
         let single = {
             let mut it = new_text.chars();
@@ -2334,27 +2384,17 @@ impl EntityInputHandler for EditorView {
                 _ => None,
             }
         };
-        if let Some(ch) = single {
-            let (start, end) = match range_utf16.clone() {
-                Some(r) => (
-                    self.state.utf16_to_char(r.start),
-                    self.state.utf16_to_char(r.end),
-                ),
-                None => self.state.selection(),
-            };
-            if start == end
-                && !self.state.has_extra_carets()
-                && self.auto_close
-                && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch))
-            {
-                self.marked_range = None;
-                self.after_content_change(window, cx);
-                return;
-            }
+        if let Some(ch) = single
+            && start == end
+            && !self.state.has_extra_carets()
+            && self.auto_close
+            && (self.state.skip_closer(ch) || self.state.insert_auto_close(ch))
+        {
+            self.marked_range = None;
+            self.after_content_change(window, cx);
+            return;
         }
-        if let Some(range) = range_utf16 {
-            let start = self.state.utf16_to_char(range.start);
-            let end = self.state.utf16_to_char(range.end);
+        if explicit_range {
             self.state.replace_chars(start, end, new_text);
         } else {
             // Dedent a whitespace-only line before typing a closing brace.
@@ -2794,7 +2834,10 @@ impl Element for EditorElement {
             let line_height = view.line_height();
             view.ensure_wrap(cpr);
             let total = view.total_rows().max(1);
-            let content_h = line_height * total as f32;
+            let mut content_h = line_height * total as f32;
+            if view.scroll_beyond_last_line {
+                content_h += line_height * 3.0;
+            }
             let max_scroll_y = (content_h - viewport_height).max(px(0.0));
             let sy = view_scroll_y.clamp(px(0.0), max_scroll_y);
             let first_visible = ((sy / line_height).floor() as usize).min(total - 1);
@@ -3214,7 +3257,9 @@ impl Element for EditorElement {
                 }
             }
 
-            if !has_selection && line == cursor_line && cursor_col >= start && cursor_col <= end {
+            let cursor_in_row =
+                (cursor_col > start && cursor_col <= end) || (cursor_col == 0 && start == 0);
+            if !has_selection && line == cursor_line && cursor_in_row {
                 let rel = cursor_col.saturating_sub(start).min(row_len);
                 let byte = byte_index_of_char(&row_text, rel);
                 let x = text_origin_x + shaped.x_for_index(byte);
@@ -3225,7 +3270,8 @@ impl Element for EditorElement {
             }
 
             for &(cl, cc) in &extra_caret_pos {
-                if cl == line && cc >= start && cc <= end {
+                let in_row = (cc > start && cc <= end) || (cc == 0 && start == 0);
+                if cl == line && in_row {
                     let rel = cc.saturating_sub(start).min(row_len);
                     let byte = byte_index_of_char(&row_text, rel);
                     let x = text_origin_x + shaped.x_for_index(byte);
@@ -3407,9 +3453,6 @@ impl Element for EditorElement {
                     cx,
                 );
             }
-            for (pos, mark) in &prepaint.ws_marks {
-                let _ = mark.paint(*pos, line_height, TextAlign::Left, None, window, cx);
-            }
             for quad in prepaint.bookmarks.drain(..) {
                 window.paint_quad(quad);
             }
@@ -3418,6 +3461,9 @@ impl Element for EditorElement {
             }
         }
 
+        for (pos, mark) in &prepaint.ws_marks {
+            let _ = mark.paint(*pos, line_height, TextAlign::Left, None, window, cx);
+        }
         if prepaint.focus_handle.is_focused(window) {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);

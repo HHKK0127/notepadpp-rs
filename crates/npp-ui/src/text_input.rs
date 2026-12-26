@@ -123,8 +123,8 @@ impl TextInput {
     }
 
     fn on_left(&mut self, _: &InputLeft, _window: &mut Window, cx: &mut Context<Self>) {
-        let (start, _) = self.selection();
-        self.cursor = if self.cursor > start {
+        let (start, end) = self.selection();
+        self.cursor = if start != end {
             start
         } else {
             self.cursor.saturating_sub(1)
@@ -134,9 +134,9 @@ impl TextInput {
     }
 
     fn on_right(&mut self, _: &InputRight, _window: &mut Window, cx: &mut Context<Self>) {
-        let (_, end) = self.selection();
+        let (start, end) = self.selection();
         let len = self.value.chars().count();
-        self.cursor = if self.cursor < end {
+        self.cursor = if start != end {
             end
         } else {
             (self.cursor + 1).min(len)
@@ -285,12 +285,15 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (start, end) = match range_utf16 {
-            Some(range) => (
+        let (start, end) = if let Some(range) = range_utf16 {
+            (
                 utf16_to_char(&self.value, range.start),
                 utf16_to_char(&self.value, range.end),
-            ),
-            None => self.selection(),
+            )
+        } else if let Some(marked) = self.marked_range.clone() {
+            (marked.start, marked.end)
+        } else {
+            self.selection()
         };
         self.marked_range = None;
         self.replace_chars(start, end, new_text);
@@ -393,8 +396,17 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_paste))
             .on_mouse_down(
                 gpui::MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    if let Some(utf16_idx) =
+                        this.character_index_for_point(event.position, window, cx)
+                    {
+                        let idx = utf16_to_char(&this.value, utf16_idx);
+                        this.cursor = idx;
+                        if !event.modifiers.shift {
+                            this.anchor = idx;
+                        }
+                    }
                     cx.notify();
                 }),
             )
