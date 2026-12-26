@@ -229,6 +229,12 @@ impl Localization {
             ("theme.system", "System"),
             ("settings.spell_check", "Spell check"),
             ("settings.auto_close", "Auto-close brackets"),
+            ("settings.auto_close_parens", "Auto-close parentheses ()"),
+            (
+                "settings.auto_close_square",
+                "Auto-close square brackets []",
+            ),
+            ("settings.auto_close_braces", "Auto-close braces {}"),
             ("settings.edge_column", "Edge column"),
             (
                 "settings.scroll_beyond_last_line",

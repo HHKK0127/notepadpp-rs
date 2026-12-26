@@ -42,6 +42,9 @@ impl NotepadApp {
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
         let detect_encoding = self.settings_draft.detect_encoding;
+        let auto_close_parens = self.settings_draft.auto_close_parentheses;
+        let auto_close_square = self.settings_draft.auto_close_square_brackets;
+        let auto_close_braces = self.settings_draft.auto_close_braces;
         let auto_save = self.settings_draft.auto_save;
         let backup_on_save = self.settings_draft.backup_on_save;
         let auto_save_secs = self.settings_draft.auto_save_interval_secs;
@@ -643,6 +646,42 @@ impl NotepadApp {
                                     }),
                                     "set-ac-min-dec",
                                     "set-ac-min-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_close_parens"),
+                                toggle_switch(
+                                    "set-autoclose-parens",
+                                    auto_close_parens,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_close_parentheses =
+                                            !this.settings_draft.auto_close_parentheses;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_close_square"),
+                                toggle_switch(
+                                    "set-autoclose-square",
+                                    auto_close_square,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_close_square_brackets =
+                                            !this.settings_draft.auto_close_square_brackets;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_close_braces"),
+                                toggle_switch(
+                                    "set-autoclose-braces",
+                                    auto_close_braces,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_close_braces =
+                                            !this.settings_draft.auto_close_braces;
+                                        cx.notify();
+                                    }),
                                 ),
                             ))
                             .child(settings_row(

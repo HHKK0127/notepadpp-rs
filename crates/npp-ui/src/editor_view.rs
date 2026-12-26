@@ -174,6 +174,9 @@ pub struct EditorView {
     show_eol: bool,
     /// Auto-close brackets and quotes while typing.
     auto_close: bool,
+    auto_close_parens: bool,
+    auto_close_square: bool,
+    auto_close_braces: bool,
     /// Vertical-scrollbar drag: offset from the thumb top to the pointer (px).
     scrollbar_drag: Option<f32>,
     /// User style overrides (Style Configurator).
@@ -365,6 +368,9 @@ impl EditorView {
             show_whitespace: false,
             show_eol: false,
             auto_close: true,
+            auto_close_parens: true,
+            auto_close_square: true,
+            auto_close_braces: true,
             scroll_beyond_last_line: false,
             edge_column: 80,
             scrollbar_drag: None,
@@ -991,6 +997,22 @@ impl EditorView {
     /// Enable/disable auto-closing of brackets and quotes.
     pub fn set_auto_close(&mut self, on: bool) {
         self.auto_close = on;
+    }
+
+    /// Enable/disable individual auto-close pairs.
+    pub fn set_auto_close_pairs(&mut self, parens: bool, square: bool, braces: bool) {
+        self.auto_close_parens = parens;
+        self.auto_close_square = square;
+        self.auto_close_braces = braces;
+    }
+
+    fn auto_close_pair_enabled(&self, ch: char) -> bool {
+        match ch {
+            '(' | ')' => self.auto_close_parens,
+            '[' | ']' => self.auto_close_square,
+            '{' | '}' => self.auto_close_braces,
+            _ => false,
+        }
     }
 
     /// Set whether scrolling past the last line is allowed.
@@ -2455,6 +2477,7 @@ impl EntityInputHandler for EditorView {
             && start == end
             && !self.state.has_extra_carets()
             && self.auto_close
+            && self.auto_close_pair_enabled(ch)
         {
             if self.state.skip_closer(ch) {
                 self.record(MacroStep::Motion(Motion::Right, false));
