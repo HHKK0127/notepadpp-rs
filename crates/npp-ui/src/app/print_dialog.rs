@@ -137,6 +137,8 @@ impl NotepadApp {
                                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.print_settings_open = false;
                                     let settings = this.print_settings_draft;
+                                    this.config.print_settings = settings;
+                                    let _ = this.config.save();
                                     this.print_active_with_settings(settings, cx);
                                 }),
                             )),

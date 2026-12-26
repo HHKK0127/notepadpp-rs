@@ -46,6 +46,10 @@
 - auto_indent 3値（None/Basic/Advanced、MaintainIndent 0/1/2）
 - highlight_active_line 3値（None/Highlight/Frame、currentLineIndicator）と枠線幅
 - Default Directory 3モード（現在文書追従/最後に使用/ユーザー指定、openSaveDir）
+- Toolbar ボタン表示切替、Recent Files 履歴設定（最大件数・存在確認・表示長）、
+  印刷設定の永続化（用紙・フォントサイズ・余白）
+- config.xml の Backup / auto-completion / openSaveDir / History /
+  CheckHistoryFiles の読み書き
 ```
 
 ### 残差（未実装）
@@ -53,9 +57,9 @@
 ```text
 - 上流ページ: Indentation 言語別 / Editing 1・2 /
   Margins・Border・Edge 詳細 / Highlighting / Searching /
-  Language / Recent Files 詳細 / Print / General / Toolbar /
-  Multi-Instance & Date 詳細 / Delimiter / Performance / Cloud & Link / Search Engine
-- config.xml の Backup / AutoCompletion / openSaveDir / History 等
+  Language / Multi-Instance & Date 詳細 / Delimiter / Performance /
+  Cloud & Link / Search Engine
+- Recent Files のサブメニュー表示（設定は保存するがメニューはフラット表示）
 ```
 
 ## 意図的な独自差分

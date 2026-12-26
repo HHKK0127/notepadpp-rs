@@ -247,6 +247,10 @@ fn default_highlight_frame_width() -> u8 {
     1
 }
 
+fn default_recent_custom_length() -> i32 {
+    -1
+}
+
 /// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
 /// keeps config/session/logs next to the executable.
 fn portable_config_dir() -> Option<PathBuf> {
@@ -328,6 +332,18 @@ pub struct Config {
     /// Candidate source for autocomplete.
     #[serde(default)]
     pub auto_completion_source: AutoCompletionSource,
+    /// Do not pop up autocomplete for purely numeric prefixes.
+    #[serde(default = "default_true")]
+    pub auto_completion_ignore_numbers: bool,
+    /// Confirm the highlighted candidate with Tab.
+    #[serde(default = "default_true")]
+    pub auto_completion_tab_confirm: bool,
+    /// Brief autocomplete entries.
+    #[serde(default)]
+    pub auto_completion_brief: bool,
+    /// Append function parameter hints when available.
+    #[serde(default = "default_true")]
+    pub auto_completion_func_params: bool,
     /// Directory mode for open/save dialogs.
     #[serde(default)]
     pub open_save_dir: OpenSaveDirMode,
@@ -347,6 +363,12 @@ pub struct Config {
     /// Keep a `<file>.bak` copy of the previous file contents on save.
     #[serde(default)]
     pub backup_on_save: bool,
+    /// Use a custom directory for backups.
+    #[serde(default)]
+    pub backup_use_custom_dir: bool,
+    /// Custom backup directory (empty = default).
+    #[serde(default)]
+    pub backup_dir: String,
     /// Auto-save interval in seconds.
     pub auto_save_interval_secs: u64,
     /// `<GUIConfig name="MRU">`.
@@ -354,6 +376,15 @@ pub struct Config {
     /// Recently opened files, most recent first.
     pub recent_files: Vec<PathBuf>,
     pub max_recent_files: usize,
+    /// Put Recent Files in a submenu.
+    #[serde(default)]
+    pub recent_files_in_submenu: bool,
+    /// Skip recent files that no longer exist on disk.
+    #[serde(default = "default_true")]
+    pub check_history_files: bool,
+    /// Recent-file menu display length: `< 0` full path, `0` file name only, `> 0` limit.
+    #[serde(default = "default_recent_custom_length")]
+    pub recent_file_custom_length: i32,
     /// Selected UI language file name (`lang/<name>.json`; empty = English).
     #[serde(default)]
     pub lang: String,
@@ -436,6 +467,21 @@ pub struct Config {
     /// Show the toolbar.
     #[serde(default = "default_true")]
     pub show_toolbar: bool,
+    /// Show the New button on the toolbar.
+    #[serde(default = "default_true")]
+    pub toolbar_show_new: bool,
+    /// Show the Open button on the toolbar.
+    #[serde(default = "default_true")]
+    pub toolbar_show_open: bool,
+    /// Show the Save button on the toolbar.
+    #[serde(default = "default_true")]
+    pub toolbar_show_save: bool,
+    /// Show the Save As button on the toolbar.
+    #[serde(default = "default_true")]
+    pub toolbar_show_save_as: bool,
+    /// Show the Settings button on the toolbar.
+    #[serde(default = "default_true")]
+    pub toolbar_show_settings: bool,
     /// Show the status bar.
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
@@ -461,6 +507,8 @@ pub struct Config {
     /// Recently opened workspace files, most recent first.
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
+    /// Print dialog / Preferences Print page settings.
+    pub print_settings: crate::pdf::PrintSettings,
 }
 
 impl Default for Config {
@@ -482,6 +530,10 @@ impl Default for Config {
             auto_completion_min_chars: 2,
             auto_completion_enter_confirm: true,
             auto_completion_source: AutoCompletionSource::Both,
+            auto_completion_ignore_numbers: true,
+            auto_completion_tab_confirm: true,
+            auto_completion_brief: false,
+            auto_completion_func_params: true,
             open_save_dir: OpenSaveDirMode::FollowCurrent,
             default_dir: String::new(),
             last_used_dir: String::new(),
@@ -490,10 +542,15 @@ impl Default for Config {
             detect_encoding: true,
             auto_save: true,
             backup_on_save: false,
+            backup_use_custom_dir: false,
+            backup_dir: String::new(),
             auto_save_interval_secs: 7,
             remember_last_session: true,
             recent_files: Vec::new(),
             max_recent_files: 10,
+            recent_files_in_submenu: false,
+            check_history_files: true,
+            recent_file_custom_length: -1,
             lang: String::new(),
             log_level: crate::logging::LogLevel::Info,
             find_history: Vec::new(),
@@ -520,6 +577,11 @@ impl Default for Config {
             hot_exit: false,
             show_menu_bar: true,
             show_toolbar: true,
+            toolbar_show_new: true,
+            toolbar_show_open: true,
+            toolbar_show_save: true,
+            toolbar_show_save_as: true,
+            toolbar_show_settings: true,
             show_status_bar: true,
             tab_vertical: false,
             tab_hide: false,
@@ -529,6 +591,7 @@ impl Default for Config {
             show_markdown_preview: true,
             multi_instance: false,
             recent_workspaces: Vec::new(),
+            print_settings: crate::pdf::PrintSettings::default(),
         }
     }
 }
@@ -745,35 +808,49 @@ impl Config {
 
         let mut current: Option<String> = None;
         let mut text_buf = String::new();
+        let mut in_history = false;
         loop {
             match reader.read_event() {
-                Ok(Event::Start(e)) => {
-                    if e.local_name().as_ref() == b"GUIConfig" {
+                Ok(Event::Start(e)) => match e.local_name().as_ref() {
+                    b"GUIConfig" => {
                         let name = xml_attr(&e, b"name");
                         apply_guiconfig_attrs(&mut config, &name, &e);
                         current = Some(name);
                         text_buf.clear();
                     }
-                }
-                Ok(Event::Empty(e)) => {
-                    if e.local_name().as_ref() == b"GUIConfig" {
+                    b"History" => {
+                        in_history = true;
+                        apply_history_attrs(&mut config, &e);
+                    }
+                    b"File" if in_history => {
+                        apply_history_file(&mut config, &e);
+                    }
+                    _ => {}
+                },
+                Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                    b"GUIConfig" => {
                         let name = xml_attr(&e, b"name");
                         apply_guiconfig_attrs(&mut config, &name, &e);
                     }
-                }
+                    b"History" => apply_history_attrs(&mut config, &e),
+                    b"File" if in_history => apply_history_file(&mut config, &e),
+                    _ => {}
+                },
                 Ok(Event::Text(t)) => {
                     if current.is_some() {
                         text_buf.push_str(&t.decode().unwrap_or_default());
                     }
                 }
-                Ok(Event::End(e)) => {
-                    if e.local_name().as_ref() == b"GUIConfig" {
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    b"GUIConfig" => {
                         if let Some(name) = current.take() {
                             apply_guiconfig_text(&mut config, &name, text_buf.trim());
                         }
                         text_buf.clear();
                     }
-                }
+                    b"History" => in_history = false,
+                    _ => {}
+                },
                 Ok(Event::Eof) | Err(_) => break,
                 _ => {}
             }
@@ -834,6 +911,33 @@ impl Config {
             xml_escape(&self.default_dir),
             xml_escape(&self.last_used_dir)
         ));
+        let autoc_action = if !self.auto_completion {
+            0
+        } else {
+            match self.auto_completion_source {
+                AutoCompletionSource::Function => 1,
+                AutoCompletionSource::Word => 2,
+                AutoCompletionSource::Both => 3,
+            }
+        };
+        out.push_str(&format!(
+            "        <GUIConfig name=\"auto-completion\" autoCAction=\"{}\" triggerFromNbChar=\"{}\" autoCIgnoreNumbers=\"{}\" insertSelectedItemUseENTER=\"{}\" insertSelectedItemUseTAB=\"{}\" autoCBrief=\"{}\" funcParams=\"{}\" />\n",
+            autoc_action,
+            self.auto_completion_min_chars.clamp(1, 9),
+            yesno(self.auto_completion_ignore_numbers),
+            yesno(self.auto_completion_enter_confirm),
+            yesno(self.auto_completion_tab_confirm),
+            yesno(self.auto_completion_brief),
+            yesno(self.auto_completion_func_params)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"Backup\" action=\"{}\" useCustumDir=\"{}\" dir=\"{}\" isSnapshotMode=\"{}\" snapshotBackupTiming=\"{}\" />\n",
+            if self.backup_on_save { 1 } else { 0 },
+            yesno(self.backup_use_custom_dir),
+            xml_escape(&self.backup_dir),
+            yesno(self.auto_save),
+            self.auto_save_interval_secs.saturating_mul(1000)
+        ));
         out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
             self.auto_indent.xml_value()
@@ -841,6 +945,10 @@ impl Config {
         out.push_str(&format!(
             "        <GUIConfig name=\"DetectEncoding\">{}</GUIConfig>\n",
             yesno(self.detect_encoding)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"CheckHistoryFiles\">{}</GUIConfig>\n",
+            yesno(self.check_history_files)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"RememberLastSession\">{}</GUIConfig>\n",
@@ -866,6 +974,19 @@ impl Config {
             yesno(self.theme == ThemeMode::System)
         ));
         out.push_str("    </GUIConfigs>\n");
+        out.push_str(&format!(
+            "    <History nbMaxFile=\"{}\" inSubMenu=\"{}\" customLength=\"{}\">\n",
+            self.max_recent_files.min(30),
+            yesno(self.recent_files_in_submenu),
+            self.recent_file_custom_length
+        ));
+        for path in self.recent_files.iter().take(30) {
+            out.push_str(&format!(
+                "        <File filename=\"{}\" />\n",
+                xml_escape(&path.to_string_lossy())
+            ));
+        }
+        out.push_str("    </History>\n");
         out.push_str("</NotepadPlus>\n");
         out
     }
@@ -969,6 +1090,62 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 config.last_used_dir = last_dir;
             }
         }
+        "auto-completion" => {
+            match xml_attr(e, b"autoCAction").trim().parse::<u8>() {
+                Ok(0) => config.auto_completion = false,
+                Ok(1) => {
+                    config.auto_completion = true;
+                    config.auto_completion_source = AutoCompletionSource::Function;
+                }
+                Ok(2) => {
+                    config.auto_completion = true;
+                    config.auto_completion_source = AutoCompletionSource::Word;
+                }
+                Ok(3) => {
+                    config.auto_completion = true;
+                    config.auto_completion_source = AutoCompletionSource::Both;
+                }
+                _ => {}
+            }
+            if let Ok(chars) = xml_attr(e, b"triggerFromNbChar").trim().parse::<usize>() {
+                config.auto_completion_min_chars = chars.clamp(1, 9);
+            }
+            if let Some(v) = xml_bool(e, b"autoCIgnoreNumbers") {
+                config.auto_completion_ignore_numbers = v;
+            }
+            if let Some(v) = xml_bool(e, b"insertSelectedItemUseENTER") {
+                config.auto_completion_enter_confirm = v;
+            }
+            if let Some(v) = xml_bool(e, b"insertSelectedItemUseTAB") {
+                config.auto_completion_tab_confirm = v;
+            }
+            if let Some(v) = xml_bool(e, b"autoCBrief") {
+                config.auto_completion_brief = v;
+            }
+            if let Some(v) = xml_bool(e, b"funcParams") {
+                config.auto_completion_func_params = v;
+            }
+        }
+        "Backup" => {
+            if let Ok(action) = xml_attr(e, b"action").trim().parse::<u8>() {
+                config.backup_on_save = action != 0;
+            }
+            if let Some(v) = xml_bool(e, b"useCustumDir") {
+                config.backup_use_custom_dir = v;
+            }
+            let dir = xml_attr(e, b"dir");
+            if !dir.is_empty() {
+                config.backup_dir = dir;
+            }
+            if let Some(v) = xml_bool(e, b"isSnapshotMode") {
+                config.auto_save = v;
+            }
+            if let Ok(ms) = xml_attr(e, b"snapshotBackupTiming").trim().parse::<u64>()
+                && ms > 0
+            {
+                config.auto_save_interval_secs = (ms / 1000).max(1);
+            }
+        }
         "TabBar" => {
             for (attr, field) in [
                 (
@@ -1012,9 +1189,32 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
     }
 }
 
+fn apply_history_attrs(config: &mut Config, e: &quick_xml::events::BytesStart<'_>) {
+    if let Ok(max) = xml_attr(e, b"nbMaxFile").trim().parse::<usize>() {
+        config.max_recent_files = max.min(30);
+    }
+    if let Some(v) = xml_bool(e, b"inSubMenu") {
+        config.recent_files_in_submenu = v;
+    }
+    if let Ok(length) = xml_attr(e, b"customLength").trim().parse::<i32>() {
+        config.recent_file_custom_length = length;
+    }
+    config.recent_files.clear();
+}
+
+fn apply_history_file(config: &mut Config, e: &quick_xml::events::BytesStart<'_>) {
+    let filename = xml_attr(e, b"filename");
+    if !filename.is_empty() && config.recent_files.len() < 30 {
+        config.recent_files.push(PathBuf::from(filename));
+    }
+}
+
 fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
     match name {
         "DetectEncoding" => config.detect_encoding = parse_bool(text, config.detect_encoding),
+        "CheckHistoryFiles" => {
+            config.check_history_files = parse_bool(text, config.check_history_files)
+        }
         "RememberLastSession" => {
             config.remember_last_session = parse_bool(text, config.remember_last_session)
         }
@@ -1430,5 +1630,96 @@ mod tests {
         );
         c.remember_dialog_dir(Path::new("/other/file.txt"));
         assert_eq!(c.last_used_dir, "/other");
+    }
+
+    #[test]
+    fn xml_backup_autocompletion_history_roundtrip() {
+        let c = Config {
+            auto_completion: true,
+            auto_completion_source: AutoCompletionSource::Word,
+            auto_completion_min_chars: 4,
+            auto_completion_enter_confirm: false,
+            auto_completion_tab_confirm: false,
+            auto_completion_ignore_numbers: false,
+            auto_completion_brief: true,
+            auto_completion_func_params: false,
+            backup_on_save: true,
+            backup_use_custom_dir: true,
+            backup_dir: "C:\\Backup & Co".to_string(),
+            auto_save: true,
+            auto_save_interval_secs: 12,
+            max_recent_files: 25,
+            recent_files_in_submenu: true,
+            recent_file_custom_length: 40,
+            recent_files: vec![
+                PathBuf::from("/work/one & two.txt"),
+                PathBuf::from("/work/three.txt"),
+            ],
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("name=\"auto-completion\" autoCAction=\"2\""));
+        assert!(xml.contains("triggerFromNbChar=\"4\""));
+        assert!(xml.contains("insertSelectedItemUseTAB=\"no\""));
+        assert!(xml.contains("autoCBrief=\"yes\""));
+        assert!(xml.contains("name=\"Backup\" action=\"1\""));
+        assert!(xml.contains("snapshotBackupTiming=\"12000\""));
+        assert!(xml.contains("dir=\"C:\\Backup &amp; Co\""));
+        assert!(xml.contains("<History nbMaxFile=\"25\" inSubMenu=\"yes\" customLength=\"40\">"));
+        assert!(xml.contains("filename=\"/work/one &amp; two.txt\""));
+        assert!(xml.contains("name=\"openSaveDir\" value=\"0\""));
+        let p = Config::from_xml(&xml);
+        assert!(p.auto_completion);
+        assert_eq!(p.auto_completion_source, AutoCompletionSource::Word);
+        assert_eq!(p.auto_completion_min_chars, 4);
+        assert!(!p.auto_completion_enter_confirm);
+        assert!(!p.auto_completion_tab_confirm);
+        assert!(!p.auto_completion_ignore_numbers);
+        assert!(p.auto_completion_brief);
+        assert!(!p.auto_completion_func_params);
+        assert!(p.backup_on_save);
+        assert!(p.backup_use_custom_dir);
+        assert_eq!(p.backup_dir, "C:\\Backup & Co");
+        assert!(p.auto_save);
+        assert_eq!(p.auto_save_interval_secs, 12);
+        assert_eq!(p.max_recent_files, 25);
+        assert!(p.recent_files_in_submenu);
+        assert_eq!(p.recent_file_custom_length, 40);
+        assert_eq!(
+            p.recent_files,
+            vec![
+                PathBuf::from("/work/one & two.txt"),
+                PathBuf::from("/work/three.txt"),
+            ]
+        );
+        let disabled = Config::from_xml(
+            "<NotepadPlus><GUIConfigs><GUIConfig name=\"auto-completion\" autoCAction=\"0\" /></GUIConfigs></NotepadPlus>",
+        );
+        assert!(!disabled.auto_completion);
+    }
+
+    #[test]
+    fn toolbar_print_and_history_fields_roundtrip_json() {
+        let c = Config {
+            toolbar_show_new: false,
+            toolbar_show_settings: false,
+            check_history_files: false,
+            print_settings: crate::pdf::PrintSettings {
+                paper: crate::pdf::PaperSize::Letter,
+                margin_top: 30,
+                margin_bottom: 35,
+                margin_left: 40,
+                margin_right: 45,
+                font_size: 12,
+            },
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        let p: Config = serde_json::from_str(&json).unwrap();
+        assert!(!p.toolbar_show_new);
+        assert!(!p.toolbar_show_settings);
+        assert!(!p.check_history_files);
+        assert_eq!(p.print_settings, c.print_settings);
+        assert_eq!(Config::from_xml(&c.to_xml()).check_history_files, false);
     }
 }

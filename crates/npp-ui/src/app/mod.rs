@@ -772,6 +772,8 @@ impl NotepadApp {
         let auto_completion = self.config.auto_completion;
         let auto_completion_min_chars = self.config.auto_completion_min_chars;
         let completion_enter_confirm = self.config.auto_completion_enter_confirm;
+        let completion_tab_confirm = self.config.auto_completion_tab_confirm;
+        let completion_ignore_numbers = self.config.auto_completion_ignore_numbers;
         let completion_source = self.config.auto_completion_source;
         let auto_close_parens = self.config.auto_close_parentheses;
         let auto_close_square = self.config.auto_close_square_brackets;
@@ -786,6 +788,8 @@ impl NotepadApp {
             v.set_auto_completion(auto_completion, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);
             v.set_completion_enter_confirm(completion_enter_confirm, cx);
+            v.set_completion_tab_confirm(completion_tab_confirm, cx);
+            v.set_auto_completion_ignore_numbers(completion_ignore_numbers, cx);
             v.set_completion_source(completion_source, cx);
             v.set_spell_check(spell_check, cx);
             v.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);

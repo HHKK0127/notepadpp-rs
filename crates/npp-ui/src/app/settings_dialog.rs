@@ -56,6 +56,17 @@ impl NotepadApp {
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
         let open_save_dir = self.settings_draft.open_save_dir;
+        let toolbar_new = self.settings_draft.toolbar_show_new;
+        let toolbar_open = self.settings_draft.toolbar_show_open;
+        let toolbar_save = self.settings_draft.toolbar_show_save;
+        let toolbar_save_as = self.settings_draft.toolbar_show_save_as;
+        let toolbar_settings = self.settings_draft.toolbar_show_settings;
+        let recent_in_submenu = self.settings_draft.recent_files_in_submenu;
+        let check_history = self.settings_draft.check_history_files;
+        let recent_custom_len = self.settings_draft.recent_file_custom_length;
+        let print_paper = self.settings_draft.print_settings.paper;
+        let print_font_size = self.settings_draft.print_settings.font_size;
+        let print_margin = self.settings_draft.print_settings.margin_top;
 
         let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
             .iter()
@@ -186,6 +197,67 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_status_bar =
                                             !this.settings_draft.show_status_bar;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.toolbar")))
+                            .child(settings_row(
+                                self.loc.get("settings.toolbar_new"),
+                                toggle_switch(
+                                    "set-tb-new",
+                                    toolbar_new,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.toolbar_show_new =
+                                            !this.settings_draft.toolbar_show_new;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.toolbar_open"),
+                                toggle_switch(
+                                    "set-tb-open",
+                                    toolbar_open,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.toolbar_show_open =
+                                            !this.settings_draft.toolbar_show_open;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.toolbar_save"),
+                                toggle_switch(
+                                    "set-tb-save",
+                                    toolbar_save,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.toolbar_show_save =
+                                            !this.settings_draft.toolbar_show_save;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.toolbar_save_as"),
+                                toggle_switch(
+                                    "set-tb-save-as",
+                                    toolbar_save_as,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.toolbar_show_save_as =
+                                            !this.settings_draft.toolbar_show_save_as;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.toolbar_settings"),
+                                toggle_switch(
+                                    "set-tb-settings",
+                                    toolbar_settings,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.toolbar_show_settings =
+                                            !this.settings_draft.toolbar_show_settings;
                                         cx.notify();
                                     }),
                                 ),
@@ -679,6 +751,172 @@ impl NotepadApp {
                                         this.settings_picker = SettingsPicker::Language;
                                         cx.notify();
                                     }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.recent_files")))
+                            .child(settings_row(
+                                self.loc.get("settings.recent_in_submenu"),
+                                toggle_switch(
+                                    "set-recent-submenu",
+                                    recent_in_submenu,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.recent_files_in_submenu =
+                                            !this.settings_draft.recent_files_in_submenu;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.check_history"),
+                                toggle_switch(
+                                    "set-check-history",
+                                    check_history,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.check_history_files =
+                                            !this.settings_draft.check_history_files;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.recent_display"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (-1i32, "recent.full_path"),
+                                        (0, "recent.file_name"),
+                                        (1, "recent.custom"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (mode, key))| {
+                                        let selected = match mode {
+                                            -1 => recent_custom_len < 0,
+                                            0 => recent_custom_len == 0,
+                                            _ => recent_custom_len > 0,
+                                        };
+                                        toggle_chip(
+                                            self.loc.get(key).to_string(),
+                                            ("set-recent-mode", i),
+                                            selected,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.recent_file_custom_length =
+                                                    if mode < 0 {
+                                                        -1
+                                                    } else if mode == 0 {
+                                                        0
+                                                    } else if this
+                                                        .settings_draft
+                                                        .recent_file_custom_length
+                                                        <= 0
+                                                    {
+                                                        40
+                                                    } else {
+                                                        this.settings_draft
+                                                            .recent_file_custom_length
+                                                    };
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.recent_custom_len"),
+                                stepper(
+                                    if recent_custom_len > 0 {
+                                        recent_custom_len.to_string()
+                                    } else {
+                                        "-".to_string()
+                                    },
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let current = this.settings_draft.recent_file_custom_length;
+                                        this.settings_draft.recent_file_custom_length =
+                                            if current <= 0 {
+                                                40
+                                            } else {
+                                                (current - 5).max(1)
+                                            };
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let current = this.settings_draft.recent_file_custom_length;
+                                        this.settings_draft.recent_file_custom_length =
+                                            if current < 0 {
+                                                0
+                                            } else if current == 0 {
+                                                40
+                                            } else {
+                                                (current + 5).min(259)
+                                            };
+                                        cx.notify();
+                                    }),
+                                    "set-recent-len-dec",
+                                    "set-recent-len-inc",
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.print")))
+                            .child(settings_row(
+                                self.loc.get("print.paper"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    npp_core::pdf::PaperSize::all().iter().enumerate().map(
+                                        |(i, paper)| {
+                                            let paper = *paper;
+                                            toggle_chip(
+                                                paper.label().to_string(),
+                                                ("set-print-paper", i),
+                                                print_paper == paper,
+                                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                    this.settings_draft.print_settings.paper =
+                                                        paper;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("print.font_size"),
+                                stepper(
+                                    print_font_size.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        ps.font_size = (ps.font_size - 1).max(6);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        ps.font_size = (ps.font_size + 1).min(24);
+                                        cx.notify();
+                                    }),
+                                    "set-pref-print-font-dec",
+                                    "set-pref-print-font-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("print.margin"),
+                                stepper(
+                                    print_margin.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        let m = (ps.margin_top - 5).max(10);
+                                        ps.margin_top = m;
+                                        ps.margin_bottom = m;
+                                        ps.margin_left = m;
+                                        ps.margin_right = m;
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        let m = (ps.margin_top + 5).min(150);
+                                        ps.margin_top = m;
+                                        ps.margin_bottom = m;
+                                        ps.margin_left = m;
+                                        ps.margin_right = m;
+                                        cx.notify();
+                                    }),
+                                    "set-pref-print-margin-dec",
+                                    "set-pref-print-margin-inc",
                                 ),
                             ))
                             .child(settings_section(self.loc.get("section.misc")))

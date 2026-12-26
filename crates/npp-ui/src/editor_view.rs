@@ -192,6 +192,8 @@ pub struct EditorView {
     auto_completion: bool,
     auto_completion_min_chars: usize,
     completion_enter_confirm: bool,
+    completion_tab_confirm: bool,
+    completion_ignore_numbers: bool,
     completion_source: npp_core::config::AutoCompletionSource,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
@@ -384,6 +386,8 @@ impl EditorView {
             auto_completion: true,
             auto_completion_min_chars: 2,
             completion_enter_confirm: true,
+            completion_tab_confirm: true,
+            completion_ignore_numbers: true,
             completion_source: npp_core::config::AutoCompletionSource::Both,
             word_wrap: false,
             loc: npp_core::Localization::english(),
@@ -562,6 +566,11 @@ impl EditorView {
         }
         let (word_start, prefix) = self.current_word();
         if prefix.chars().count() < self.auto_completion_min_chars.max(1) {
+            self.completion = None;
+            cx.notify();
+            return;
+        }
+        if self.completion_ignore_numbers && prefix.chars().all(|c| c.is_ascii_digit()) {
             self.completion = None;
             cx.notify();
             return;
@@ -981,6 +990,18 @@ impl EditorView {
     /// Whether Enter confirms the highlighted autocomplete candidate.
     pub fn set_completion_enter_confirm(&mut self, on: bool, cx: &mut Context<Self>) {
         self.completion_enter_confirm = on;
+        cx.notify();
+    }
+
+    /// Whether Tab confirms the highlighted autocomplete candidate.
+    pub fn set_completion_tab_confirm(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.completion_tab_confirm = on;
+        cx.notify();
+    }
+
+    /// Whether purely numeric prefixes are ignored by autocomplete.
+    pub fn set_auto_completion_ignore_numbers(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.completion_ignore_numbers = on;
         cx.notify();
     }
 
@@ -1480,7 +1501,7 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.accept_completion(window, cx) {
+        if self.completion_tab_confirm && self.accept_completion(window, cx) {
             return;
         }
         self.record(MacroStep::Tab);

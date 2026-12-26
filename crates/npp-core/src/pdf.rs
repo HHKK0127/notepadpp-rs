@@ -15,7 +15,8 @@
 //! - Header, footer and page-range settings are not yet implemented.
 
 /// Print settings: paper size, margins, font size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PrintSettings {
     pub paper: PaperSize,
     pub margin_top: i32,
@@ -39,7 +40,8 @@ impl Default for PrintSettings {
 }
 
 /// Paper sizes supported for PDF output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PaperSize {
     A4,
     Letter,

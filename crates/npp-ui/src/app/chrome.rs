@@ -117,6 +117,11 @@ impl NotepadApp {
     }
 
     pub(super) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_new = self.config.toolbar_show_new;
+        let show_open = self.config.toolbar_show_open;
+        let show_save = self.config.toolbar_show_save;
+        let show_save_as = self.config.toolbar_show_save_as;
+        let show_settings = self.config.toolbar_show_settings;
         div()
             .flex()
             .items_center()
@@ -128,46 +133,56 @@ impl NotepadApp {
             .border_color(rgb(theme::chrome_border()))
             .text_sm()
             .text_color(rgb(theme::text()))
-            .child(toolbar_button(
-                self.loc.get("menu.new").to_string(),
-                "tb-new",
-                self.tooltip_for("new", "menu.new", "ctrl-n"),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.on_new_tab(&NewTab, window, cx)
-                }),
-            ))
-            .child(toolbar_button(
-                self.loc.get("menu.open").to_string(),
-                "tb-open",
-                self.tooltip_for("open", "menu.open", "ctrl-o"),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.on_open_file(&OpenFile, window, cx)
-                }),
-            ))
-            .child(toolbar_button(
-                self.loc.get("menu.save").to_string(),
-                "tb-save",
-                self.tooltip_for("save", "menu.save", "ctrl-s"),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.on_save_file(&SaveFile, window, cx)
-                }),
-            ))
-            .child(toolbar_button(
-                self.loc.get("menu.save_as").to_string(),
-                "tb-save-as",
-                self.tooltip_for("save_as", "menu.save_as", "ctrl-shift-s"),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.on_save_file_as(&SaveFileAs, window, cx)
-                }),
-            ))
-            .child(toolbar_button(
-                self.loc.get("menu.settings_item").to_string(),
-                "tb-settings",
-                self.tooltip_for("settings", "menu.settings_item", "ctrl-,"),
-                cx.listener(|this, _: &ClickEvent, window, cx| {
-                    this.on_open_settings(&OpenSettings, window, cx)
-                }),
-            ))
+            .children(show_new.then(|| {
+                toolbar_button(
+                    self.loc.get("menu.new").to_string(),
+                    "tb-new",
+                    self.tooltip_for("new", "menu.new", "ctrl-n"),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.on_new_tab(&NewTab, window, cx)
+                    }),
+                )
+            }))
+            .children(show_open.then(|| {
+                toolbar_button(
+                    self.loc.get("menu.open").to_string(),
+                    "tb-open",
+                    self.tooltip_for("open", "menu.open", "ctrl-o"),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.on_open_file(&OpenFile, window, cx)
+                    }),
+                )
+            }))
+            .children(show_save.then(|| {
+                toolbar_button(
+                    self.loc.get("menu.save").to_string(),
+                    "tb-save",
+                    self.tooltip_for("save", "menu.save", "ctrl-s"),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.on_save_file(&SaveFile, window, cx)
+                    }),
+                )
+            }))
+            .children(show_save_as.then(|| {
+                toolbar_button(
+                    self.loc.get("menu.save_as").to_string(),
+                    "tb-save-as",
+                    self.tooltip_for("save_as", "menu.save_as", "ctrl-shift-s"),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.on_save_file_as(&SaveFileAs, window, cx)
+                    }),
+                )
+            }))
+            .children(show_settings.then(|| {
+                toolbar_button(
+                    self.loc.get("menu.settings_item").to_string(),
+                    "tb-settings",
+                    self.tooltip_for("settings", "menu.settings_item", "ctrl-,"),
+                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.on_open_settings(&OpenSettings, window, cx)
+                    }),
+                )
+            }))
     }
 
     /// Tab-bar mouse wheel handling matching upstream TabBar:

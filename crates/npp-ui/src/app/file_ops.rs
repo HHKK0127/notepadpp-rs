@@ -490,7 +490,7 @@ impl NotepadApp {
         else {
             return;
         };
-        self.print_active_inner(view, npp_core::pdf::PrintSettings::default(), cx);
+        self.print_active_inner(view, self.config.print_settings, cx);
     }
 
     pub(super) fn print_active_with_settings(
@@ -1229,7 +1229,7 @@ impl NotepadApp {
         if self.modal_dialog_open() {
             return;
         }
-        self.print_settings_draft = npp_core::pdf::PrintSettings::default();
+        self.print_settings_draft = self.config.print_settings;
         self.print_settings_open = true;
         cx.notify();
     }

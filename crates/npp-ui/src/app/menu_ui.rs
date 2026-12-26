@@ -358,17 +358,26 @@ impl NotepadApp {
                         "Ctrl+Q",
                     ),
                 ];
-                if !self.config.recent_files.is_empty() {
+                let recent_entries: Vec<(usize, String)> = self
+                    .config
+                    .recent_files
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, path)| !self.config.check_history_files || path.exists())
+                    .map(|(i, path)| {
+                        (
+                            i,
+                            format_recent_file(path, self.config.recent_file_custom_length),
+                        )
+                    })
+                    .collect();
+                if !recent_entries.is_empty() {
                     items.push((
                         MenuCommand::Disabled,
                         self.loc.get("menu.recent_files").to_string(),
                         "",
                     ));
-                    for (i, path) in self.config.recent_files.iter().enumerate() {
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string());
+                    for (i, name) in recent_entries {
                         items.push((MenuCommand::OpenRecent(i), name, ""));
                     }
                     items.push((
@@ -969,4 +978,30 @@ impl NotepadApp {
             .occlude()
             .children(items)
     }
+}
+
+/// Format a recent-file menu label using `custom_length`
+/// (`< 0` full path, `0` file name only, `> 0` max characters).
+fn format_recent_file(path: &std::path::Path, custom_length: i32) -> String {
+    let full = path.display().to_string();
+    if custom_length == 0 {
+        return path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or(full);
+    }
+    if custom_length < 0 {
+        return full;
+    }
+    let limit = custom_length as usize;
+    let count = full.chars().count();
+    if count <= limit {
+        return full;
+    }
+    if limit <= 1 {
+        return "…".to_string();
+    }
+    let skip = count - (limit - 1);
+    let tail: String = full.chars().skip(skip).collect();
+    format!("…{tail}")
 }
