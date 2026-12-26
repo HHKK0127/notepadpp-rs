@@ -186,6 +186,7 @@ pub struct EditorView {
     auto_completion: bool,
     auto_completion_min_chars: usize,
     completion_enter_confirm: bool,
+    completion_source: npp_core::config::AutoCompletionSource,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
     /// Column number for the edge/print-margin indicator (0 = disabled).
@@ -263,6 +264,7 @@ struct WordCache {
     language: npp_core::Language,
     version: u64,
     udl_rev: u64,
+    keywords: Vec<String>,
     words: Vec<String>,
 }
 
@@ -372,6 +374,7 @@ impl EditorView {
             auto_completion: true,
             auto_completion_min_chars: 2,
             completion_enter_confirm: true,
+            completion_source: npp_core::config::AutoCompletionSource::Both,
             word_wrap: false,
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
@@ -445,6 +448,7 @@ impl EditorView {
         {
             return;
         }
+        let mut keywords: Vec<String> = Vec::new();
         let mut words: Vec<String> = Vec::new();
         let lexer = self
             .udl
@@ -452,8 +456,10 @@ impl EditorView {
             .map(Lexer::for_udl)
             .or_else(|| Lexer::for_language(language));
         if let Some(lexer) = lexer {
-            words.extend(lexer.words().map(str::to_string));
+            keywords.extend(lexer.words().map(str::to_string));
         }
+        keywords.sort();
+        keywords.dedup();
         let mut cur = String::new();
         for ch in self.state.text().chars() {
             if ch.is_alphanumeric() || ch == '_' {
@@ -471,6 +477,7 @@ impl EditorView {
             language,
             version,
             udl_rev,
+            keywords,
             words,
         });
     }
@@ -554,9 +561,17 @@ impl EditorView {
         // first. Prefix matches win because the start of a word is boosted.
         let items: Vec<String> = match &self.word_cache {
             Some(cache) => {
-                let mut scored: Vec<(i32, &String)> = cache
-                    .words
-                    .iter()
+                let candidates: Vec<&String> = match self.completion_source {
+                    npp_core::config::AutoCompletionSource::Function => {
+                        cache.keywords.iter().collect()
+                    }
+                    npp_core::config::AutoCompletionSource::Word => cache.words.iter().collect(),
+                    npp_core::config::AutoCompletionSource::Both => {
+                        cache.keywords.iter().chain(cache.words.iter()).collect()
+                    }
+                };
+                let mut scored: Vec<(i32, &String)> = candidates
+                    .into_iter()
                     .filter_map(|w| {
                         if w.eq_ignore_ascii_case(&prefix) {
                             return None;
@@ -946,6 +961,17 @@ impl EditorView {
     /// Whether Enter confirms the highlighted autocomplete candidate.
     pub fn set_completion_enter_confirm(&mut self, on: bool, cx: &mut Context<Self>) {
         self.completion_enter_confirm = on;
+        cx.notify();
+    }
+
+    /// Set which candidate source autocomplete uses.
+    pub fn set_completion_source(
+        &mut self,
+        source: npp_core::config::AutoCompletionSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.completion_source = source;
+        self.completion = None;
         cx.notify();
     }
 

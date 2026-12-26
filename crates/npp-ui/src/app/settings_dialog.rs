@@ -16,6 +16,7 @@ impl NotepadApp {
         let auto_completion = self.settings_draft.auto_completion;
         let auto_completion_min = self.settings_draft.auto_completion_min_chars;
         let completion_enter = self.settings_draft.auto_completion_enter_confirm;
+        let completion_source = self.settings_draft.auto_completion_source;
         let spell_check = self.settings_draft.spell_check;
         let edge_column = self.settings_draft.edge_column;
         let scroll_bl = self.settings_draft.scroll_beyond_last_line;
@@ -573,6 +574,41 @@ impl NotepadApp {
                                             !this.settings_draft.detect_encoding;
                                         cx.notify();
                                     }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_source"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (
+                                            npp_core::config::AutoCompletionSource::Function,
+                                            "auto.source.function",
+                                        ),
+                                        (
+                                            npp_core::config::AutoCompletionSource::Word,
+                                            "auto.source.word",
+                                        ),
+                                        (
+                                            npp_core::config::AutoCompletionSource::Both,
+                                            "auto.source.both",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (source, key))| {
+                                            toggle_chip(
+                                                self.loc.get(key).to_string(),
+                                                ("set-ac-source", i),
+                                                completion_source == source,
+                                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                    this.settings_draft.auto_completion_source =
+                                                        source;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
                                 ),
                             ))
                             .child(settings_row(

@@ -205,6 +205,10 @@ impl Localization {
                 "settings.auto_completion_enter_confirm",
                 "Confirm autocomplete with Enter",
             ),
+            ("settings.auto_completion_source", "Autocomplete source"),
+            ("auto.source.function", "Keywords"),
+            ("auto.source.word", "Document words"),
+            ("auto.source.both", "Both"),
             (
                 "settings.auto_completion_min_chars",
                 "Autocomplete minimum characters (1-9)",

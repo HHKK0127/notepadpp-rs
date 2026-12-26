@@ -44,6 +44,19 @@ fn default_auto_completion_min_chars() -> usize {
     2
 }
 
+/// Candidate source for the autocomplete popup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoCompletionSource {
+    /// Language keywords only.
+    Function,
+    /// Words from the current document only.
+    Word,
+    /// Both keywords and document words.
+    #[default]
+    Both,
+}
+
 /// UI colour theme selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,6 +120,9 @@ pub struct Config {
     /// Confirm the highlighted autocomplete candidate with Enter.
     #[serde(default = "default_true")]
     pub auto_completion_enter_confirm: bool,
+    /// Candidate source for autocomplete.
+    #[serde(default)]
+    pub auto_completion_source: AutoCompletionSource,
     /// Initial directory for open/save dialogs (empty = last used).
     #[serde(default)]
     pub default_dir: String,
@@ -232,6 +248,7 @@ impl Default for Config {
             auto_completion: true,
             auto_completion_min_chars: 2,
             auto_completion_enter_confirm: true,
+            auto_completion_source: AutoCompletionSource::Both,
             default_dir: String::new(),
             font_name: "monospace".to_string(),
             font_size: 14.0,
