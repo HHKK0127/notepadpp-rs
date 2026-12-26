@@ -1313,8 +1313,10 @@ impl NotepadApp {
                     }
                 } else {
                     // Open the next dirty tab.
-                    self.pending_close =
-                        self.tabs.iter().position(|tab| tab.view.read(cx).state.is_dirty());
+                    self.pending_close = self
+                        .tabs
+                        .iter()
+                        .position(|tab| tab.view.read(cx).state.is_dirty());
                     cx.notify();
                 }
             } else {
@@ -7878,9 +7880,7 @@ impl NotepadApp {
                                             this.pending_close = this
                                                 .tabs
                                                 .iter()
-                                                .position(|tab| {
-                                                    tab.view.read(cx).state.is_dirty()
-                                                });
+                                                .position(|tab| tab.view.read(cx).state.is_dirty());
                                             cx.notify();
                                         }
                                     }
@@ -8192,9 +8192,7 @@ pub fn run(files: Vec<PathBuf>) {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_window, cx| {
-                    cx.new(move |cx| NotepadApp::new(cx, files))
-                },
+                move |_window, cx| cx.new(move |cx| NotepadApp::new(cx, files)),
             );
 
             cx.spawn(async move |cx| {

@@ -910,7 +910,8 @@ impl EditorState {
             Some('(') => Some(')'),
             _ => None,
         };
-        if !is_python && opens && after.chars().next() == matching_close && self.anchor == self.head {
+        if !is_python && opens && after.chars().next() == matching_close && self.anchor == self.head
+        {
             let start = self.head;
             let text = format!("\n{indent}{unit}\n{indent}");
             self.insert_str(&text);

@@ -48,9 +48,7 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
             return false; // path too long
         }
         let header = len.to_le_bytes();
-        if stream.write_all(&header).is_err()
-            || stream.write_all(bytes).is_err()
-        {
+        if stream.write_all(&header).is_err() || stream.write_all(bytes).is_err() {
             return false;
         }
     }

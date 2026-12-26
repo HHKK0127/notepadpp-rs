@@ -469,7 +469,9 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
                 // The metadata columns are: date, time, <DIR>, size (if present).
                 // The date/time have fixed width; after them "<DIR>" or a size
                 // precedes the name.
-                let name_start = win_parts.iter().position(|&s| s == "<DIR>")
+                let name_start = win_parts
+                    .iter()
+                    .position(|&s| s == "<DIR>")
                     .map(|i| i + 1)
                     .unwrap_or(win_parts.len().max(1) - 1);
                 let name = win_parts[name_start..].join(" ");
@@ -500,7 +502,11 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
         // contains `name -> target`; strip the arrow to get the link name.
         let name_field = parts[8..].join(" ");
         let name = if line.starts_with('l') {
-            name_field.split(" -> ").next().unwrap_or(&name_field).to_string()
+            name_field
+                .split(" -> ")
+                .next()
+                .unwrap_or(&name_field)
+                .to_string()
         } else {
             name_field
         };

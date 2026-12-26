@@ -61,14 +61,30 @@ impl FileVariables {
     /// precedence.  Used so that tail (Vim modeline) values can override
     /// head (Emacs file variable) values.
     fn override_with(mut self, other: FileVariables) -> Self {
-        if other.tab_width.is_some() { self.tab_width = other.tab_width; }
-        if other.indent_width.is_some() { self.indent_width = other.indent_width; }
-        if other.tabs_as_spaces.is_some() { self.tabs_as_spaces = other.tabs_as_spaces; }
-        if other.tab_indents.is_some() { self.tab_indents = other.tab_indents; }
-        if other.word_wrap.is_some() { self.word_wrap = other.word_wrap; }
-        if other.long_line_columns.is_some() { self.long_line_columns = other.long_line_columns; }
-        if other.mode.is_some() { self.mode = other.mode; }
-        if other.encoding.is_some() { self.encoding = other.encoding; }
+        if other.tab_width.is_some() {
+            self.tab_width = other.tab_width;
+        }
+        if other.indent_width.is_some() {
+            self.indent_width = other.indent_width;
+        }
+        if other.tabs_as_spaces.is_some() {
+            self.tabs_as_spaces = other.tabs_as_spaces;
+        }
+        if other.tab_indents.is_some() {
+            self.tab_indents = other.tab_indents;
+        }
+        if other.word_wrap.is_some() {
+            self.word_wrap = other.word_wrap;
+        }
+        if other.long_line_columns.is_some() {
+            self.long_line_columns = other.long_line_columns;
+        }
+        if other.mode.is_some() {
+            self.mode = other.mode;
+        }
+        if other.encoding.is_some() {
+            self.encoding = other.encoding;
+        }
         self
     }
 }
@@ -799,6 +815,10 @@ mod tests {
         data.extend_from_slice(modeline);
         assert_eq!(data.len(), 600);
         let fv = parse(&data);
-        assert_eq!(fv.tab_width, Some(4), "Vim modeline in tail should override Emacs in head");
+        assert_eq!(
+            fv.tab_width,
+            Some(4),
+            "Vim modeline in tail should override Emacs in head"
+        );
     }
 }

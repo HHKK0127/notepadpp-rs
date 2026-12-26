@@ -46,7 +46,10 @@ pub fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     do_atomic_write(path, data, ModePolicy::Private)
 }
 
-enum ModePolicy { Umask, Private }
+enum ModePolicy {
+    Umask,
+    Private,
+}
 
 fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Result<()> {
     let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
@@ -85,10 +88,7 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &tmp_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
             }
         } else {
             let _ = std::fs::set_permissions(&tmp_path, meta.permissions());
@@ -97,10 +97,7 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                &tmp_path,
-                std::fs::Permissions::from_mode(0o600),
-            );
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         }
     }
 
@@ -219,7 +216,10 @@ mod tests {
         // Overwrite with private write — must force 0600.
         atomic_write_private_str(&path, "new").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "private write should upgrade 0644→0600, got {mode:o}");
+        assert_eq!(
+            mode, 0o600,
+            "private write should upgrade 0644→0600, got {mode:o}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
