@@ -82,5 +82,5 @@ jobs:
         with:
           files: |
             notepadpp-rs-linux-tarball/*.tar.gz
-            notepadpp-rs-windows-exe/notepadpp-rs.exe
-            notepadpp-rs-windows-exe/notepadpp-rs-setup-*.exe
+            notepadpp-rs-windows-exe/release/notepadpp-rs.exe
+            notepadpp-rs-windows-exe/installer/notepadpp-rs-setup-*.exe
