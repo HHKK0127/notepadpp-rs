@@ -104,6 +104,9 @@ pub struct Config {
     /// Minimum word length before showing autocomplete candidates (1..=9).
     #[serde(default = "default_auto_completion_min_chars")]
     pub auto_completion_min_chars: usize,
+    /// Confirm the highlighted autocomplete candidate with Enter.
+    #[serde(default = "default_true")]
+    pub auto_completion_enter_confirm: bool,
     /// Initial directory for open/save dialogs (empty = last used).
     #[serde(default)]
     pub default_dir: String,
@@ -228,6 +231,7 @@ impl Default for Config {
             highlight_active_line: true,
             auto_completion: true,
             auto_completion_min_chars: 2,
+            auto_completion_enter_confirm: true,
             default_dir: String::new(),
             font_name: "monospace".to_string(),
             font_size: 14.0,

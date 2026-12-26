@@ -15,6 +15,7 @@ impl NotepadApp {
         let highlight_active_line = self.settings_draft.highlight_active_line;
         let auto_completion = self.settings_draft.auto_completion;
         let auto_completion_min = self.settings_draft.auto_completion_min_chars;
+        let completion_enter = self.settings_draft.auto_completion_enter_confirm;
         let spell_check = self.settings_draft.spell_check;
         let edge_column = self.settings_draft.edge_column;
         let scroll_bl = self.settings_draft.scroll_beyond_last_line;
@@ -570,6 +571,18 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.detect_encoding =
                                             !this.settings_draft.detect_encoding;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion_enter_confirm"),
+                                toggle_switch(
+                                    "set-ac-enter",
+                                    completion_enter,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion_enter_confirm =
+                                            !this.settings_draft.auto_completion_enter_confirm;
                                         cx.notify();
                                     }),
                                 ),

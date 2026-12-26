@@ -185,6 +185,7 @@ pub struct EditorView {
     /// Whether the autocomplete popup is enabled.
     auto_completion: bool,
     auto_completion_min_chars: usize,
+    completion_enter_confirm: bool,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
     /// Column number for the edge/print-margin indicator (0 = disabled).
@@ -370,6 +371,7 @@ impl EditorView {
             highlight_active_line: true,
             auto_completion: true,
             auto_completion_min_chars: 2,
+            completion_enter_confirm: true,
             word_wrap: false,
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
@@ -941,6 +943,12 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether Enter confirms the highlighted autocomplete candidate.
+    pub fn set_completion_enter_confirm(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.completion_enter_confirm = on;
+        cx.notify();
+    }
+
     /// Enable/disable misspelled-word underlining.
     pub fn set_spell_check(&mut self, on: bool, cx: &mut Context<Self>) {
         self.spell_check = on;
@@ -1396,7 +1404,7 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.accept_completion(window, cx) {
+        if self.completion_enter_confirm && self.accept_completion(window, cx) {
             return;
         }
         self.record(MacroStep::Enter);
