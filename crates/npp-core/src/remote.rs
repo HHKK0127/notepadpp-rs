@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 
 /// A saved remote connection profile.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteConnection {
@@ -28,8 +27,6 @@ pub struct RemoteConnection {
     pub remote_dir: String,
     /// Protocol: "ftp" or "sftp" (sftp is read-only stub).
     pub protocol: String,
-    /// Whether to use passive mode (FTP).
-    pub passive: bool,
 }
 
 impl Default for RemoteConnection {
@@ -42,7 +39,6 @@ impl Default for RemoteConnection {
             password: String::new(),
             remote_dir: "/".to_string(),
             protocol: "ftp".to_string(),
-            passive: true,
         }
     }
 }
@@ -88,7 +84,6 @@ pub struct FtpSession {
     reader: BufReader<TcpStream>,
     /// Whether logged in.
     authenticated: bool,
-    passive: bool,
     /// Current remote directory.
     pub pwd: String,
     /// The address we connected to (for PASV 0.0.0.0 fallback).
@@ -115,7 +110,6 @@ impl FtpSession {
         let mut session = FtpSession {
             reader: BufReader::new(stream),
             authenticated: false,
-            passive: conn.passive,
             pwd: "/".to_string(),
             control_addr: Some(control_addr),
         };
@@ -414,17 +408,12 @@ impl FtpSession {
     }
 
     fn get_data_address(&mut self) -> Result<String, String> {
-        if self.passive {
-            self.send_command("PASV")?;
-            let resp = self.read_response()?;
-            if let Some(addr) = parse_pasv_response(&resp, self.control_addr.as_ref()) {
-                return Ok(addr);
-            }
-            Err(format!("PASV parse failed: {resp}"))
-        } else {
-            // Active mode not implemented — use PASV.
-            Err("Active mode not supported".to_string())
+        self.send_command("PASV")?;
+        let resp = self.read_response()?;
+        if let Some(addr) = parse_pasv_response(&resp, self.control_addr.as_ref()) {
+            return Ok(addr);
         }
+        Err(format!("PASV parse failed: {resp}"))
     }
 }
 
@@ -574,7 +563,6 @@ mod tests {
         let session = FtpSession {
             reader: BufReader::new(stream),
             authenticated: false,
-            passive: true,
             pwd: "/".to_string(),
             control_addr: None,
         };
@@ -646,7 +634,6 @@ mod tests {
             password: "pass".to_string(),
             remote_dir: "/pub".to_string(),
             protocol: "ftp".to_string(),
-            passive: true,
         }];
         save_connections(&conns).unwrap();
         let loaded = load_connections();

@@ -193,7 +193,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - マルチインスタンス IPC（`npp-core::ipc`）
     - 起動時に既存インスタンスを Unix ドメインソケット（`<config>/notepadpp-rs.sock`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。設定 `multi_instance` で無効化可能
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
-    - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に保存）。SFTP / クラウドは未対応。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
+    - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
   - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・ヘッダーをダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し

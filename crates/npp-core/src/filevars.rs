@@ -56,6 +56,21 @@ impl FileVariables {
             && self.mode.is_none()
             && self.encoding.is_none()
     }
+
+    /// Merge `other` into `self` — `other`'s non-`None` fields take
+    /// precedence.  Used so that tail (Vim modeline) values can override
+    /// head (Emacs file variable) values.
+    fn override_with(mut self, other: FileVariables) -> Self {
+        if other.tab_width.is_some() { self.tab_width = other.tab_width; }
+        if other.indent_width.is_some() { self.indent_width = other.indent_width; }
+        if other.tabs_as_spaces.is_some() { self.tabs_as_spaces = other.tabs_as_spaces; }
+        if other.tab_indents.is_some() { self.tab_indents = other.tab_indents; }
+        if other.word_wrap.is_some() { self.word_wrap = other.word_wrap; }
+        if other.long_line_columns.is_some() { self.long_line_columns = other.long_line_columns; }
+        if other.mode.is_some() { self.mode = other.mode; }
+        if other.encoding.is_some() { self.encoding = other.encoding; }
+        self
+    }
 }
 
 /// What to look for and how far into the file to look.
@@ -88,18 +103,23 @@ pub fn parse(data: &[u8]) -> FileVariables {
 
 /// Parse file variables from raw file bytes.
 ///
-/// The head window is scanned first; if it yields nothing and the file is
-/// longer than the window, the tail is scanned instead (matching Notepad3).
+/// The head window is scanned first; then the tail is scanned separately
+/// and its values override any head values (matching Notepad3's behaviour
+/// where a Vim modeline in the tail takes precedence over Emacs variables
+/// in the head).
 pub fn parse_with(data: &[u8], opts: &ParseOptions) -> FileVariables {
     let scan = opts.scan_bytes.max(1);
     let has_signature = has_bom(data);
 
-    let mut fv = parse_chunk(window(data, 0, scan - 1), has_signature, opts);
-    if fv.is_empty() && data.len() > scan {
+    let fv = parse_chunk(window(data, 0, scan - 1), has_signature, opts);
+    if data.len() > scan {
         let start = data.len() - (scan - 1);
-        fv = parse_chunk(window(data, start, scan - 1), has_signature, opts);
+        let tail = parse_chunk(window(data, start, scan - 1), has_signature, opts);
+        // Override head with tail values (tail has Vim modeline, etc.).
+        fv.override_with(tail)
+    } else {
+        fv
     }
-    fv
 }
 
 /// The `[start, start + len)` slice, or all of `data` when shorter.

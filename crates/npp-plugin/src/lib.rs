@@ -502,17 +502,27 @@ fn base64_encode(input: &str) -> String {
 fn base64_decode(input: &str) -> Result<String, String> {
     let clean = input.trim();
     let bytes: Vec<u8> = clean.bytes().collect();
+    // Count padding characters ('=') — only 0, 1 or 2 are valid, and they
+    // must appear only at the end.
+    let eq_count = bytes.iter().rev().take(2).filter(|&b| *b == b'=').count();
+    if eq_count > 2 {
+        return Err("Invalid Base64 padding".to_string());
+    }
+    // All non-padding characters must be valid before we stop at '='.
+    let valid_len = bytes.len() - eq_count;
     let mut out = Vec::new();
     let mut buf = 0u32;
     let mut bits = 0;
-    for &b in &bytes {
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx >= valid_len {
+            break; // padding
+        }
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' => break,
             _ if b.is_ascii_whitespace() => continue,
             _ => return Err(format!("invalid Base64 character: {:?}", b as char)),
         } as u32;
@@ -524,6 +534,15 @@ fn base64_decode(input: &str) -> Result<String, String> {
             buf &= (1 << bits) - 1;
         }
     }
+    // Validate that padding length matches the data length (RFC 4648 §4).
+    let expected_eq = match out.len() % 3 {
+        1 => 2, // 1 byte of output → 2 padding chars
+        2 => 1, // 2 bytes of output → 1 padding char
+        _ => 0, // 0 or 3 bytes → 0 padding chars
+    };
+    if eq_count != expected_eq {
+        return Err("Invalid Base64 padding length".to_string());
+    }
     String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after Base64 decode: {e}"))
 }
 
@@ -531,10 +550,11 @@ fn url_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 3);
     for &b in input.as_bytes() {
         match b {
+            // RFC 3986 unreserved characters — keep as-is.
             b'-' | b'_' | b'.' | b'~' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => {
                 out.push(b as char);
             }
-            b' ' => out.push('+'),
+            b' ' => out.push_str("%20"),
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
@@ -609,7 +629,7 @@ impl Plugin for JoinSplitPlugin {
                 let mut widths = vec![0usize; col_count];
                 for row in &rows {
                     for (i, cell) in row.iter().enumerate() {
-                        widths[i] = widths[i].max(cell.len());
+                        widths[i] = widths[i].max(cell.chars().count());
                     }
                 }
                 let mut out = String::new();

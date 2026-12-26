@@ -4816,7 +4816,6 @@ impl NotepadApp {
             password: self.remote_pass_input.read(cx).value().to_string(),
             remote_dir: "/".to_string(),
             protocol: "ftp".to_string(),
-            passive: true,
         };
         let mut conns = npp_core::remote::load_connections();
         conns.retain(|c| c.name != conn.name);

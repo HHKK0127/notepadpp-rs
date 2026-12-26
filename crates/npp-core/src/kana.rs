@@ -28,9 +28,14 @@ pub fn fold(c: char) -> char {
             .nth((c as u32 - 0xFF61) as usize)
             .unwrap_or(c),
         0x3000 => ' ',
+        // İ (U+0130) → i.  `to_lowercase()` returns "i\u{0307}" (2 chars)
+        // which breaks the one-char-per-char contract, so handle it
+        // explicitly.
+        0x0130 => 'i',
         _ => c,
     };
-    c.to_lowercase().next().unwrap_or(c)
+    let mut lower = c.to_lowercase();
+    lower.next().unwrap_or(c)
 }
 
 /// Fold a whole string for search.
