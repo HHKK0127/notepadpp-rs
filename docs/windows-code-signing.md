@@ -47,7 +47,7 @@ Get-AuthenticodeSignature target\release\notepadpp-rs.exe | Select-Object Status
 ## 3. トレンドマイクロの誤検出報告（TSC_GENCLEAN など）
 
 1. ウイルスバスターの検疫・隔離一覧から対象ファイルを復元し、SHA-256 を取得する。
-2. トレンドマイクロ サポートの「疑しいファイル（ウイルス検体）の調査依頼」フォームから
+2. トレンドマイクロ サポートの「疑わしいファイル（ウイルス検体）の調査依頼」フォームから
    対象ファイル・SHA-256・検出名（例: TSC_GENCLEAN）・誤検出である旨を送付する。
    https://success.trendmicro.com/ja-JP/solution/ka-0005626
 3. 返信でパターン除外・ホワイトリスト化されたか確認する。調査完了まで使う場合のみ、
