@@ -381,6 +381,20 @@ impl NotepadApp {
         let view = tab.view.clone();
         let existing_path = view.read(cx).state.path().map(|p| p.to_path_buf());
         let old_backup_key = self.backup_key(tab, cx);
+        if self.config.backup_on_save && target.exists() {
+            let mut backup = target.clone().into_os_string();
+            backup.push(".bak");
+            let backup = PathBuf::from(backup);
+            if let Err(err) = std::fs::copy(&target, &backup) {
+                npp_core::logging::error(
+                    "backup",
+                    format!(
+                        "failed to write backup {}: {err}",
+                        npp_core::logging::redact_path(&backup)
+                    ),
+                );
+            }
+        }
         let mut result: std::io::Result<()> = Ok(());
         view.update(cx, |view, _cx| {
             result = view.state.save_as(&target);

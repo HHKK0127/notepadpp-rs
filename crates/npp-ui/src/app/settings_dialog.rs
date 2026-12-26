@@ -40,6 +40,7 @@ impl NotepadApp {
         let default_language_name = self.settings_draft.default_language.clone();
         let detect_encoding = self.settings_draft.detect_encoding;
         let auto_save = self.settings_draft.auto_save;
+        let backup_on_save = self.settings_draft.backup_on_save;
         let auto_save_secs = self.settings_draft.auto_save_interval_secs;
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
@@ -568,6 +569,18 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.detect_encoding =
                                             !this.settings_draft.detect_encoding;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backup_on_save"),
+                                toggle_switch(
+                                    "set-backup-save",
+                                    backup_on_save,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.backup_on_save =
+                                            !this.settings_draft.backup_on_save;
                                         cx.notify();
                                     }),
                                 ),

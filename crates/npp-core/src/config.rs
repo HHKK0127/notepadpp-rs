@@ -107,6 +107,9 @@ pub struct Config {
     pub detect_encoding: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
+    /// Keep a `<file>.bak` copy of the previous file contents on save.
+    #[serde(default)]
+    pub backup_on_save: bool,
     /// Auto-save interval in seconds.
     pub auto_save_interval_secs: u64,
     /// `<GUIConfig name="MRU">`.
@@ -222,6 +225,7 @@ impl Default for Config {
             font_size: 14.0,
             detect_encoding: true,
             auto_save: true,
+            backup_on_save: false,
             auto_save_interval_secs: 7,
             remember_last_session: true,
             recent_files: Vec::new(),

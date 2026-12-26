@@ -201,6 +201,7 @@ impl Localization {
             ("log.error", "Error"),
             ("log.info", "Info"),
             ("log.debug", "Debug"),
+            ("settings.backup_on_save", "Backup file on save (.bak)"),
             ("settings.auto_save", "Auto-save (crash recovery)"),
             ("settings.auto_save_interval", "Auto-save interval (sec)"),
             ("settings.remember_session", "Remember last session"),

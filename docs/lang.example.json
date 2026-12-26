@@ -131,6 +131,7 @@
     "log.error": "エラー",
     "log.info": "情報",
     "log.debug": "デバッグ",
+    "settings.backup_on_save": "保存時にバックアップを作成（.bak）",
     "settings.auto_save": "自動保存（クラッシュ復旧）",
     "settings.auto_save_interval": "自動保存の間隔（秒）",
     "settings.remember_session": "前回のセッションを復元",
