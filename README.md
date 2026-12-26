@@ -295,6 +295,10 @@ scripts/run-wslg-ime.sh path/to/file.txt
 - `scripts/run-wslg-ime.sh` は fcitx5 を `--disable=wayland,waylandim` で起動し、`WAYLAND_DISPLAY` を外して
   X11 バックエンドでアプリを起動します。`Ctrl+Space` で日本語 on/off、Mozc では Space で変換・Enter で確定。
 - 応急策として、Windows 側でコピーした日本語テキストを `Ctrl+V` で貼り付けることもできます。
+- X11 バックエンドでは WSLg のサーバー側装飾（白いタイトルバー／枠）が付きます。WSLg の XWayland は
+  クライアント側装飾（`_GTK_FRAME_EXTENTS`）に対応していないためで、Wayland 実行では出ませんが IME は使えません。
+- `~/.local/bin/notepadpp-rs` を `scripts/run-wslg-ime.sh` へのシンボリックリンクにしておくと、
+  `.desktop` や「Open with」から起動した場合も X11 + fcitx5 になります。
 
 バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。
 

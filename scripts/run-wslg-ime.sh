@@ -8,7 +8,8 @@
 # Usage: scripts/run-wslg-ime.sh [FILE...]
 set -euo pipefail
 
-root="$(cd "$(dirname "$0")/.." && pwd)"
+script_path="$(readlink -f "${BASH_SOURCE[0]}")"
+root="$(cd "$(dirname "$script_path")/.." && pwd)"
 binary="${NPP_BINARY:-$root/target/debug/notepadpp-rs}"
 
 if [ ! -x "$binary" ]; then
