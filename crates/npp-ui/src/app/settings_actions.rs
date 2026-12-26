@@ -1,0 +1,198 @@
+//! Settings, theme and EOL/encoding/language actions.
+
+use super::*;
+
+impl NotepadApp {
+    // ---- settings dialog -------------------------------------------------
+
+    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_draft = self.config.clone();
+        let font = self.settings_draft.font_name.clone();
+        self.settings_font_input
+            .update(cx, |input, cx| input.set_value(font, cx));
+        let dir = self.settings_draft.default_dir.clone();
+        self.settings_dir_input
+            .update(cx, |input, cx| input.set_value(dir, cx));
+        self.settings_picker = SettingsPicker::None;
+        self.settings_open = true;
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = false;
+        self.settings_picker = SettingsPicker::None;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings_draft = Config::default();
+        let font = self.settings_draft.font_name.clone();
+        self.settings_font_input
+            .update(cx, |input, cx| input.set_value(font, cx));
+        self.settings_dir_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        cx.notify();
+    }
+
+    pub(super) fn apply_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_draft.font_name = self.settings_font_input.read(cx).value().to_string();
+        self.settings_draft.default_dir = self.settings_dir_input.read(cx).value().to_string();
+        self.config = self.settings_draft.clone();
+        let saved = self.config.save();
+        self.sync_theme(cx);
+        self.apply_config_to_all_tabs(cx);
+        self.notify_theme_dependents(cx);
+        self.settings_open = false;
+        self.settings_picker = SettingsPicker::None;
+        self.status_message = Some(match saved {
+            Ok(()) => "Settings saved".to_string(),
+            Err(err) => format!("Settings applied but not saved: {err}"),
+        });
+        self.focus_active(window, cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// Resolve the configured theme against the current OS appearance.
+    pub(super) fn sync_theme(&self, cx: &Context<Self>) {
+        theme::apply(self.config.theme, system_is_dark(cx));
+    }
+
+    /// Re-render child entities that read the global palette directly.
+    pub(super) fn notify_theme_dependents(&mut self, cx: &mut Context<Self>) {
+        let inputs = [
+            self.find_input.clone(),
+            self.replace_input.clone(),
+            self.goto_input.clone(),
+            self.settings_font_input.clone(),
+            self.settings_dir_input.clone(),
+            self.column_text_input.clone(),
+            self.macro_name_input.clone(),
+            self.run_command.clone(),
+            self.fif_pattern_input.clone(),
+            self.fif_dir_input.clone(),
+            self.keys_input.clone(),
+            self.style_color_input.clone(),
+        ];
+        for input in inputs {
+            input.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Re-apply the theme when the OS switches between light and dark while
+    /// the `System` theme is selected.
+    pub(super) fn observe_system_appearance(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sub = cx.observe_window_appearance(window, |this, _window, cx| {
+            if this.config.theme == ThemeMode::System {
+                this.sync_theme(cx);
+                cx.refresh_windows();
+                cx.notify();
+            }
+        });
+        self.subscriptions.push(sub);
+    }
+
+    pub(super) fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
+        let tab_width = self.config.tab_width;
+        let use_spaces = self.config.use_spaces;
+        let auto_indent = self.config.auto_indent;
+        let show_line_numbers = self.config.show_line_numbers;
+        let word_wrap = self.config.word_wrap;
+        let font_name = self.config.font_name.clone();
+        let font_size = self.config.font_size;
+        let highlight_active_line = self.config.highlight_active_line;
+        let auto_completion = self.config.auto_completion;
+        let backspace_unindent = self.config.backspace_unindent;
+        let spell_check = self.config.spell_check;
+        for tab in &self.tabs {
+            tab.view.update(cx, |view, cx| {
+                view.state.set_tab_width(tab_width);
+                view.state.set_use_spaces(use_spaces);
+                view.state.set_auto_indent(auto_indent);
+                view.state.set_backspace_unindent(backspace_unindent);
+                view.set_show_line_numbers(show_line_numbers, cx);
+                view.set_word_wrap(word_wrap, cx);
+                view.set_font(&font_name, font_size, cx);
+                view.set_highlight_active_line(highlight_active_line, cx);
+                view.set_auto_completion(auto_completion, cx);
+                view.set_spell_check(spell_check, cx);
+                view.set_show_whitespace(self.config.show_whitespace, self.config.show_eol, cx);
+                view.set_auto_close(self.config.auto_close_brackets);
+                view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
+                view.set_edge_column(self.config.edge_column, cx);
+            });
+        }
+    }
+
+    pub(super) fn on_open_settings(
+        &mut self,
+        _: &OpenSettings,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings(cx);
+    }
+
+    pub(super) fn on_toggle_split(
+        &mut self,
+        _: &ToggleSplit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_split(window, cx);
+    }
+
+    pub(super) fn apply_eol(&mut self, eol: Eol, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            view.update(cx, |view, cx| {
+                view.state.set_eol(eol);
+                view.reveal_cursor(cx);
+            });
+            self.status_message = Some(format!("EOL set to {}", eol.label()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn apply_encoding(&mut self, encoding: Encoding, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            view.update(cx, |view, cx| {
+                view.state.set_encoding(encoding);
+                cx.notify();
+            });
+            self.status_message = Some(format!("Encoding set to {}", encoding.label()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+
+    pub(super) fn apply_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            view.update(cx, |view, cx| {
+                view.state.set_language(language);
+                cx.notify();
+            });
+            self.status_message = Some(format!("Language set to {}", language.short_name()));
+        }
+        self.status_menu = None;
+        cx.notify();
+    }
+}

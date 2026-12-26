@@ -1,0 +1,221 @@
+//! Print preview, About and confirmation dialogs.
+
+use super::*;
+
+impl NotepadApp {
+    pub(super) fn render_print_preview(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let lines: Vec<gpui::AnyElement> = self
+            .print_preview_text
+            .lines()
+            .map(|line| div().child(line.to_string()).into_any_element())
+            .collect();
+        div()
+            .key_context("PrintPreview")
+            .id("print-preview-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.print_preview_open = false;
+                cx.notify();
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .id("dialog-stop-1")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(640.0))
+                    .max_h(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_color(rgb(theme::text()))
+                    .text_size(px(11.0))
+                    .child(self.loc.get("dialog.print_preview").to_string())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .children(lines),
+                    )
+                    .child(div().flex().justify_end().child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "print-preview-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.print_preview_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
+    pub(super) fn render_about_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let version = env!("CARGO_PKG_VERSION");
+        let lines = [
+            format!("notepadpp-rs {version}"),
+            self.loc.get("about.port").to_string(),
+            String::new(),
+            self.loc.get("about.license").to_string(),
+            self.loc.get("about.upstream").to_string(),
+        ];
+        div()
+            .key_context("AboutPanel")
+            .id("about-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.about_open = false;
+                cx.notify();
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .id("dialog-stop-0")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .children(lines.into_iter().map(|line| div().child(line)))
+                    .child(div().flex().justify_end().pt(px(6.0)).child(dialog_button(
+                        self.loc.get("button.close").to_string(),
+                        "about-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.about_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))),
+            )
+    }
+
+    pub(super) fn render_confirm_dialog(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = self
+            .tabs
+            .get(index)
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
+            })
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(440.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(format!("{} ({name})", self.loc.get("confirm.save_changes")))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.save").to_string(),
+                                "dlg-save",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.confirm_save_and_close(index, window, cx)
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.dont_save").to_string(),
+                                "dlg-discard",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.pending_close = None;
+                                    this.close_tab(index, window, cx);
+                                    if this.pending_quit {
+                                        let still_dirty = this
+                                            .tabs
+                                            .iter()
+                                            .any(|tab| tab.view.read(cx).state.is_dirty());
+                                        if !still_dirty {
+                                            this.pending_quit = false;
+                                            if let Some(ws_path) = this.pending_workspace.take() {
+                                                this.do_load_workspace(ws_path, cx);
+                                            } else {
+                                                cx.quit();
+                                            }
+                                        } else {
+                                            this.pending_close = this
+                                                .tabs
+                                                .iter()
+                                                .position(|tab| tab.view.read(cx).state.is_dirty());
+                                            cx.notify();
+                                        }
+                                    }
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "dlg-cancel",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.pending_close = None;
+                                    this.pending_quit = false;
+                                    this.pending_workspace = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+}

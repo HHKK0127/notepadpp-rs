@@ -1,0 +1,625 @@
+//! Find in Files, folder panel, find panel and Go To dialogs.
+
+use super::*;
+
+impl NotepadApp {
+    /// Run Find in Files over the entered folder, in the background so the UI
+    /// stays responsive (a spinner is shown while it runs).
+    pub(super) fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.fif_pattern_input.read(cx).value().trim().to_string();
+        let dir = self.fif_dir_input.read(cx).value().trim().to_string();
+        if pattern.is_empty() || dir.is_empty() {
+            self.fif_status = "Enter a pattern and a folder".to_string();
+            cx.notify();
+            return;
+        }
+        self.config.push_find_history(&pattern);
+        let _ = self.config.save();
+        let opts = self.current_options(Direction::Forward);
+        self.fif_running = true;
+        self.fif_status = "Searching…".to_string();
+        self.fif_results.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let matches = cx
+                .background_executor()
+                .spawn(async move {
+                    npp_core::find_in_files(std::path::Path::new(&dir), &pattern, &opts, 2000, 500)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.fif_status = format!("{} match(es)", matches.len());
+                this.fif_results = matches;
+                this.fif_running = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Append the rows of `dir` to `out` (recursive, depth-limited).
+    #[allow(clippy::only_used_in_recursion)]
+    pub(super) fn folder_rows(
+        &self,
+        dir: &std::path::Path,
+        depth: usize,
+        out: &mut Vec<gpui::AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort_by(|a, b| {
+            let key = |p: &PathBuf| {
+                (
+                    !p.is_dir(),
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_lowercase())
+                        .unwrap_or_default(),
+                )
+            };
+            key(a).cmp(&key(b))
+        });
+        for path in paths {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.starts_with('.') {
+                continue;
+            }
+            let is_dir = path.is_dir();
+            let expanded = self.folder_expanded.contains(&path);
+            let marker = if is_dir {
+                if expanded { "▾ " } else { "▸ " }
+            } else {
+                "   "
+            };
+            let p = path.clone();
+            out.push(
+                div()
+                    .id(gpui::SharedString::from(format!("ft-{}", path.display())))
+                    .flex()
+                    .items_center()
+                    .pl(px(4.0 + depth as f32 * 12.0))
+                    .pr(px(6.0))
+                    .py(px(1.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if p.is_dir() {
+                            if !this.folder_expanded.remove(&p) {
+                                this.folder_expanded.insert(p.clone());
+                            }
+                            cx.notify();
+                        } else {
+                            this.open_path(p.clone(), cx);
+                            this.focus_active(window, cx);
+                        }
+                    }))
+                    .child(format!("{marker}{name}"))
+                    .into_any_element(),
+            );
+            if is_dir && expanded {
+                self.folder_rows(&path, depth + 1, out, cx);
+            }
+        }
+    }
+
+    pub(super) fn render_folder_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        if let Some(root) = self.folder_root.clone() {
+            let title = root
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| root.display().to_string());
+            rows.push(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .text_color(rgb(theme::text_muted()))
+                    .child(title)
+                    .into_any_element(),
+            );
+            self.folder_rows(&root, 0, &mut rows, cx);
+        }
+        div()
+            .w(px(240.0))
+            .h_full()
+            .overflow_hidden()
+            .bg(rgb(theme::panel_bg()))
+            .border_r_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()))
+            .flex()
+            .flex_col()
+            .children(rows)
+    }
+
+    pub(super) fn render_fif_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let input_box = |input: gpui::Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::chrome_border()))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+        let row = |label: &str, control: gpui::AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .w(px(64.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .child(label.to_string()),
+                )
+                .child(control)
+        };
+        // Virtualized list: only the visible rows are rendered, so a folder
+        // with hundreds of matches stays responsive and scrolls smoothly.
+        let results_list = (!self.fif_results.is_empty()).then(|| {
+            let count = self.fif_results.len();
+            div()
+                .id("fif-results")
+                .h(px(180.0))
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "fif-rows",
+                        count,
+                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                            let mut items = Vec::with_capacity(range.end - range.start);
+                            for i in range {
+                                let Some(m) = this.fif_results.get(i) else {
+                                    continue;
+                                };
+                                let path = m.path.clone();
+                                let line = m.line;
+                                let label = format!(
+                                    "{}:{}: {}",
+                                    path.file_name()
+                                        .map(|n| n.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                    line + 1,
+                                    m.text
+                                );
+                                items.push(
+                                    crate::components::ListItem::new(("fif-row", i))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                this.open_at_line(path.clone(), line, cx);
+                                                this.fif_open = false;
+                                                this.focus_active(window, cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(crate::components::Label::new(label).truncate())
+                                        .into_any_element(),
+                                );
+                            }
+                            items
+                        }),
+                    )
+                    .w_full()
+                    .h_full(),
+                )
+        });
+        let status = self.fif_status.clone();
+        div()
+            .key_context("FindInFilesPanel")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(rgb(theme::panel_bg()))
+            .border_t_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()))
+            .child(row(
+                self.loc.get("find.label"),
+                input_box(self.fif_pattern_input.clone()).into_any_element(),
+            ))
+            .child(row(
+                self.loc.get("fif.folder"),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(input_box(self.fif_dir_input.clone()))
+                    .child(panel_button(
+                        self.loc.get("fif.find_all").to_string(),
+                        "fif-run",
+                        cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.do_find_in_files(cx);
+                        }),
+                    ))
+                    .child(panel_button(
+                        self.loc.get("find.close").to_string(),
+                        "fif-close",
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.fif_open = false;
+                            this.focus_active(window, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(rgb(theme::text_muted()))
+                    .when(self.fif_running, |el| {
+                        el.child(crate::components::Spinner::new(px(12.0)))
+                    })
+                    .child(status),
+            )
+            .children(results_list)
+    }
+
+    pub(super) fn render_find_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let input_box = |input: gpui::Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::chrome_border()))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+
+        let find_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(self.loc.get("find.label").to_string()),
+            )
+            .child(input_box(self.find_input.clone()))
+            .child(
+                crate::components::Disclosure::new(
+                    "find-history",
+                    self.history_menu == Some(HistoryKind::Find),
+                )
+                .tooltip(crate::components::Tooltip::text("Find history"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.history_menu = if this.history_menu == Some(HistoryKind::Find) {
+                        None
+                    } else {
+                        Some(HistoryKind::Find)
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(panel_button(
+                self.loc.get("find.next").to_string(),
+                "find-next",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    let forward = !this.backward;
+                    this.do_find(forward, cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.prev").to_string(),
+                "find-prev",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    let forward = this.backward;
+                    this.do_find(forward, cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.count").to_string(),
+                "find-count",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_count(cx);
+                }),
+            ))
+            .child(
+                div()
+                    .min_w(px(48.0))
+                    .flex()
+                    .items_center()
+                    .when_some(self.match_count, |el, n| {
+                        el.child(crate::components::CountBadge::new(n))
+                    }),
+            )
+            .child(panel_button(
+                self.loc.get("find.mark_all").to_string(),
+                "find-mark-all",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_mark_all(cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.clear_marks").to_string(),
+                "find-clear-marks",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_clear_marks(cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.close").to_string(),
+                "find-close",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_close_panel(&ClosePanel, window, cx);
+                }),
+            ));
+
+        let replace_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(64.0))
+                    .flex_shrink_0()
+                    .text_right()
+                    .child(self.loc.get("find.replace_label").to_string()),
+            )
+            .child(input_box(self.replace_input.clone()))
+            .child(
+                crate::components::Disclosure::new(
+                    "replace-history",
+                    self.history_menu == Some(HistoryKind::Replace),
+                )
+                .tooltip(crate::components::Tooltip::text("Replace history"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.history_menu = if this.history_menu == Some(HistoryKind::Replace) {
+                        None
+                    } else {
+                        Some(HistoryKind::Replace)
+                    };
+                    cx.notify();
+                })),
+            )
+            .child(panel_button(
+                self.loc.get("find.replace_one").to_string(),
+                "replace-one",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_replace(cx);
+                }),
+            ))
+            .child(panel_button(
+                self.loc.get("find.replace_all").to_string(),
+                "replace-all",
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.do_replace_all(cx);
+                }),
+            ));
+
+        let options_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().w(px(64.0)).flex_shrink_0())
+            .child(toggle_chip(
+                self.loc.get("opt.match_case").to_string(),
+                "opt-match-case",
+                self.match_case,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.match_case = !this.match_case;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.whole_word").to_string(),
+                "opt-whole-word",
+                self.whole_word,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.whole_word = !this.whole_word;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.regex").to_string(),
+                "opt-regex",
+                self.regex,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.regex = !this.regex;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.wrap").to_string(),
+                "opt-wrap",
+                self.wrap_around,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.wrap_around = !this.wrap_around;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.in_selection").to_string(),
+                "opt-in-selection",
+                self.in_selection,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.in_selection = !this.in_selection;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.backward").to_string(),
+                "opt-backward",
+                self.backward,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.backward = !this.backward;
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("opt.fold_kana").to_string(),
+                "opt-fold-kana",
+                self.fold_kana,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.fold_kana = !this.fold_kana;
+                    this.search_scope = None;
+                    this.search_scope_ready = false;
+                    cx.notify();
+                }),
+            ));
+
+        let history_row = self.history_menu.map(|kind| {
+            let entries = match kind {
+                HistoryKind::Find => self.config.find_history.clone(),
+                HistoryKind::Replace => self.config.replace_history.clone(),
+            };
+            let items: Vec<gpui::AnyElement> = entries
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, entry)| {
+                    let label = entry.clone();
+                    let entry = entry.clone();
+                    div()
+                        .id(("hist-item", i))
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                            let input = match kind {
+                                HistoryKind::Find => this.find_input.clone(),
+                                HistoryKind::Replace => this.replace_input.clone(),
+                            };
+                            input.update(cx, |input, cx| input.set_value(entry.clone(), cx));
+                            this.history_menu = None;
+                            cx.notify();
+                        }))
+                        .child(label)
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .flex()
+                .flex_col()
+                .px(px(72.0))
+                .text_color(rgb(theme::text_muted()))
+                .children(items)
+        });
+
+        div()
+            .key_context("FindPanel")
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(rgb(theme::panel_bg()))
+            .border_t_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()))
+            .child(find_row)
+            .children(self.replace_mode.then_some(replace_row))
+            .children(history_row)
+            .child(options_row)
+    }
+
+    pub(super) fn render_goto_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .key_context("GoToPanel")
+            .id("goto-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.goto_open = false;
+                cx.notify();
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .id("dialog-stop-8")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(340.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(self.loc.get("goto.label").to_string())
+                    .child(
+                        div()
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.goto_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.go").to_string(),
+                                "goto-go",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_goto(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "goto-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.goto_open = false;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+}

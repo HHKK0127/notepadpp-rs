@@ -1,0 +1,726 @@
+//! Settings dialog and settings picker rendering.
+
+use super::*;
+
+impl NotepadApp {
+    pub(super) fn render_settings_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let tab_width = self.settings_draft.tab_width;
+        let use_spaces = self.settings_draft.use_spaces;
+        let auto_indent = self.settings_draft.auto_indent;
+        let backspace_unindent = self.settings_draft.backspace_unindent;
+        let show_line_numbers = self.settings_draft.show_line_numbers;
+        let highlight_active_line = self.settings_draft.highlight_active_line;
+        let auto_completion = self.settings_draft.auto_completion;
+        let spell_check = self.settings_draft.spell_check;
+        let edge_column = self.settings_draft.edge_column;
+        let scroll_bl = self.settings_draft.scroll_beyond_last_line;
+        let multi_line_tab = self.settings_draft.multi_line_tab;
+        let show_wrap_marker = self.settings_draft.show_wrap_marker;
+        let word_wrap = self.settings_draft.word_wrap;
+        let font_size = self.settings_draft.font_size;
+        let theme_mode = self.settings_draft.theme;
+        let default_eol = self.settings_draft.default_eol;
+        let default_encoding = self.settings_draft.default_encoding;
+        let default_language_name = self.settings_draft.default_language.clone();
+        let detect_encoding = self.settings_draft.detect_encoding;
+        let auto_save = self.settings_draft.auto_save;
+        let auto_save_secs = self.settings_draft.auto_save_interval_secs;
+        let remember_last_session = self.settings_draft.remember_last_session;
+        let max_recent_files = self.settings_draft.max_recent_files;
+
+        let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
+            .iter()
+            .enumerate()
+            .map(|(i, &eol)| {
+                toggle_chip(
+                    eol.label(),
+                    ("set-eol", i),
+                    eol == default_eol,
+                    cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.settings_draft.default_eol = eol;
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
+        let language_label = Language::from_name(&default_language_name)
+            .short_name()
+            .to_string();
+
+        div()
+            .id("settings-backdrop")
+            .key_context("Settings")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.settings_open = false;
+                this.cancel_settings(window, cx);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("dialog-content-5")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(620.0))
+                    .h(relative(0.88))
+                    .max_h(px(660.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(16.0))
+                            .pt(px(16.0))
+                            .pb(px(8.0))
+                            .text_base()
+                            .child(self.loc.get("dialog.settings").to_string()),
+                    )
+                    .child(
+                        div()
+                            .id("settings-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .px(px(16.0))
+                            .pb(px(8.0))
+                            .child(settings_section(self.loc.get("section.indentation")))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_width"),
+                                stepper(
+                                    tab_width.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_width =
+                                            this.settings_draft.tab_width.saturating_sub(1).max(1);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_width =
+                                            (this.settings_draft.tab_width + 1).min(16);
+                                        cx.notify();
+                                    }),
+                                    "set-tab-dec",
+                                    "set-tab-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.use_spaces"),
+                                toggle_switch(
+                                    "set-spaces",
+                                    use_spaces,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.use_spaces =
+                                            !this.settings_draft.use_spaces;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_indent"),
+                                toggle_switch(
+                                    "set-autoindent",
+                                    auto_indent,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_indent =
+                                            !this.settings_draft.auto_indent;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backspace_unindent"),
+                                toggle_switch(
+                                    "set-bs-unindent",
+                                    backspace_unindent,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.backspace_unindent =
+                                            !this.settings_draft.backspace_unindent;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.display")))
+                            .child(settings_row(
+                                self.loc.get("settings.show_line_numbers"),
+                                toggle_switch(
+                                    "set-linenum",
+                                    show_line_numbers,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_line_numbers =
+                                            !this.settings_draft.show_line_numbers;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("menu.show_whitespace"),
+                                toggle_switch(
+                                    "set-ws",
+                                    self.settings_draft.show_whitespace,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_whitespace =
+                                            !this.settings_draft.show_whitespace;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("menu.show_eol"),
+                                toggle_switch(
+                                    "set-eol-sym",
+                                    self.settings_draft.show_eol,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_eol =
+                                            !this.settings_draft.show_eol;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.word_wrap"),
+                                toggle_switch(
+                                    "set-wrap",
+                                    word_wrap,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.word_wrap =
+                                            !this.settings_draft.word_wrap;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.highlight_active_line"),
+                                toggle_switch(
+                                    "set-active-line",
+                                    highlight_active_line,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.highlight_active_line =
+                                            !this.settings_draft.highlight_active_line;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_completion"),
+                                toggle_switch(
+                                    "set-autocomplete",
+                                    auto_completion,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_completion =
+                                            !this.settings_draft.auto_completion;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.font_family"),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w(px(200.0))
+                                            .h(px(text_input::INPUT_HEIGHT))
+                                            .border_1()
+                                            .border_color(rgb(theme::chrome_border()))
+                                            .rounded_md()
+                                            .overflow_hidden()
+                                            .child(self.settings_font_input.clone()),
+                                    )
+                                    .child(panel_button(
+                                        "▾".to_string(),
+                                        "set-font-pick",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_picker = SettingsPicker::Font;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.font_size"),
+                                stepper(
+                                    format!("{font_size:.0}"),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.font_size =
+                                            (this.settings_draft.font_size - 1.0).max(6.0);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.font_size =
+                                            (this.settings_draft.font_size + 1.0).min(48.0);
+                                        cx.notify();
+                                    }),
+                                    "set-font-dec",
+                                    "set-font-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.theme"),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.light").to_string(),
+                                        "set-theme-light",
+                                        theme_mode == ThemeMode::Light,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::Light;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.dark").to_string(),
+                                        "set-theme-dark",
+                                        theme_mode == ThemeMode::Dark,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::Dark;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_chip(
+                                        self.loc.get("theme.system").to_string(),
+                                        "set-theme-system",
+                                        theme_mode == ThemeMode::System,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.settings_draft.theme = ThemeMode::System;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.edge_column"),
+                                stepper(
+                                    edge_column.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.edge_column = this
+                                            .settings_draft
+                                            .edge_column
+                                            .saturating_sub(5)
+                                            .min(1000);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.edge_column =
+                                            (this.settings_draft.edge_column + 5).min(1000);
+                                        cx.notify();
+                                    }),
+                                    "set-edge-dec",
+                                    "set-edge-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.scroll_beyond_last_line"),
+                                toggle_switch(
+                                    "set-scroll-bl",
+                                    scroll_bl,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.scroll_beyond_last_line =
+                                            !this.settings_draft.scroll_beyond_last_line;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.multi_line_tab"),
+                                toggle_switch(
+                                    "set-mlt-line-tab",
+                                    multi_line_tab,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.multi_line_tab =
+                                            !this.settings_draft.multi_line_tab;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.show_wrap_marker"),
+                                toggle_switch(
+                                    "set-wrap-marker",
+                                    show_wrap_marker,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_wrap_marker =
+                                            !this.settings_draft.show_wrap_marker;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.new_docs")))
+                            .child(settings_row(
+                                self.loc.get("settings.default_eol"),
+                                div().flex().items_center().gap(px(4.0)).children(eol_chips),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.default_encoding"),
+                                picker_button(
+                                    default_encoding.label().to_string(),
+                                    "set-enc-pick",
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_picker = SettingsPicker::Encoding;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.default_language"),
+                                picker_button(
+                                    language_label,
+                                    "set-lang-pick",
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_picker = SettingsPicker::Language;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.misc")))
+                            .child(settings_row(
+                                self.loc.get("settings.detect_encoding"),
+                                toggle_switch(
+                                    "set-detect",
+                                    detect_encoding,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.detect_encoding =
+                                            !this.settings_draft.detect_encoding;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_save"),
+                                toggle_switch(
+                                    "set-autosave",
+                                    auto_save,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_save =
+                                            !this.settings_draft.auto_save;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.spell_check"),
+                                toggle_switch(
+                                    "set-spellcheck",
+                                    spell_check,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.spell_check =
+                                            !this.settings_draft.spell_check;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_close"),
+                                toggle_switch(
+                                    "set-autoclose",
+                                    self.settings_draft.auto_close_brackets,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_close_brackets =
+                                            !this.settings_draft.auto_close_brackets;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.auto_save_interval"),
+                                stepper(
+                                    auto_save_secs.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_save_interval_secs = this
+                                            .settings_draft
+                                            .auto_save_interval_secs
+                                            .saturating_sub(5)
+                                            .max(5);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.auto_save_interval_secs =
+                                            (this.settings_draft.auto_save_interval_secs + 5)
+                                                .min(3600);
+                                        cx.notify();
+                                    }),
+                                    "set-autosave-dec",
+                                    "set-autosave-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.remember_session"),
+                                toggle_switch(
+                                    "set-session",
+                                    remember_last_session,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.remember_last_session =
+                                            !this.settings_draft.remember_last_session;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.max_recent"),
+                                stepper(
+                                    max_recent_files.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.max_recent_files = this
+                                            .settings_draft
+                                            .max_recent_files
+                                            .saturating_sub(1)
+                                            .max(1);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.max_recent_files =
+                                            (this.settings_draft.max_recent_files + 1).min(50);
+                                        cx.notify();
+                                    }),
+                                    "set-recent-dec",
+                                    "set-recent-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.default_dir"),
+                                div()
+                                    .w(px(240.0))
+                                    .h(px(text_input::INPUT_HEIGHT))
+                                    .border_1()
+                                    .border_color(rgb(theme::chrome_border()))
+                                    .rounded_md()
+                                    .overflow_hidden()
+                                    .child(self.settings_dir_input.clone()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .border_t_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .child(dialog_button(
+                                self.loc.get("button.reset").to_string(),
+                                "set-reset",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.reset_settings(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "set-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_settings(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.apply").to_string(),
+                                "set-apply",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.apply_settings(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    pub(super) fn render_settings_picker(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (title, items): (&str, Vec<gpui::AnyElement>) = match self.settings_picker {
+            SettingsPicker::Encoding => {
+                let current = self.settings_draft.default_encoding;
+                let mut options = vec![
+                    Encoding::Ansi,
+                    Encoding::Utf8,
+                    Encoding::Utf8Bom,
+                    Encoding::Utf16Be,
+                    Encoding::Utf16Le,
+                ];
+                options.extend(
+                    npp_core::CODE_PAGES
+                        .iter()
+                        .map(|info| Encoding::CodePage(info.code_page)),
+                );
+                options.extend(
+                    npp_core::oem::OEM_PAGES
+                        .iter()
+                        .map(|page| Encoding::CodePage(page.code_page)),
+                );
+                let items = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &encoding)| {
+                        menu_item(
+                            encoding.label().to_string(),
+                            encoding == current,
+                            ("set-enc-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.default_encoding = encoding;
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Default encoding", items)
+            }
+            SettingsPicker::Language => {
+                let current = Language::from_name(&self.settings_draft.default_language);
+                let table = LanguageTable::embedded();
+                let items = table
+                    .all()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, def)| {
+                        let language = Language::from_name(&def.name);
+                        menu_item(
+                            def.short_name.clone(),
+                            language == current,
+                            ("set-lang-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_draft.default_language = language.name().to_string();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        )
+                        .w(px(180.0))
+                        .into_any_element()
+                    })
+                    .collect();
+                ("Default language", items)
+            }
+            SettingsPicker::Font => {
+                let current = self.settings_font_input.read(cx).value().to_string();
+                let families = crate::fonts::available_families();
+                let items = families
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let family = name.clone();
+                        let selected = family.eq_ignore_ascii_case(&current);
+                        let family_for_input = family.clone();
+                        let family_for_draft = family.clone();
+                        let row = menu_item(
+                            family.clone(),
+                            selected,
+                            ("set-font-item", i),
+                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.settings_font_input.update(cx, |input, cx| {
+                                    input.set_value(family_for_input.clone(), cx);
+                                });
+                                this.settings_draft.font_name = family_for_draft.clone();
+                                this.settings_picker = SettingsPicker::None;
+                                cx.notify();
+                            }),
+                        );
+                        // Preview each family name in its own typeface.
+                        row.w_full()
+                            .font(gpui::Font {
+                                family: gpui::SharedString::from(name.clone()),
+                                ..gpui::Font::default()
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                ("Font family", items)
+            }
+            SettingsPicker::None => ("", Vec::new()),
+        };
+
+        let picker_width = match self.settings_picker {
+            SettingsPicker::Language => 780.0,
+            SettingsPicker::Font => 420.0,
+            _ => 320.0,
+        };
+        div()
+            .id("settings-picker-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.settings_picker = SettingsPicker::None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("dialog-content-6")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(picker_width))
+                    .h(relative(0.72))
+                    .max_h(px(520.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .p(px(10.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(theme::text_muted()))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .id("settings-picker-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(if self.settings_picker == SettingsPicker::Font {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .w_full()
+                                    .children(items)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(2.0))
+                                    .w_full()
+                                    .children(items)
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+    }
+}
