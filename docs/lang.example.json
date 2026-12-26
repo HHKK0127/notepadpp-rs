@@ -131,6 +131,7 @@
     "log.error": "エラー",
     "log.info": "情報",
     "log.debug": "デバッグ",
+    "settings.auto_completion_enter_confirm": "Enter で自動補完を確定",
     "settings.auto_completion_min_chars": "自動補完の最小文字数（1〜9）",
     "settings.backup_on_save": "保存時にバックアップを作成（.bak）",
     "settings.auto_save": "自動保存（クラッシュ復旧）",

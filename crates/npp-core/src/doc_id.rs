@@ -30,7 +30,7 @@ pub fn new_doc_id() -> String {
     mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     mixed ^= mixed >> 31;
 
-    format!("doc-{millis:x}-{:06x}", mixed & 0xFF_FFFF)
+    format!("doc-{millis:x}-{mixed:016x}")
 }
 
 #[cfg(test)]

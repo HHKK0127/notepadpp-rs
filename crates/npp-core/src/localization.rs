@@ -202,6 +202,10 @@ impl Localization {
             ("log.info", "Info"),
             ("log.debug", "Debug"),
             (
+                "settings.auto_completion_enter_confirm",
+                "Confirm autocomplete with Enter",
+            ),
+            (
                 "settings.auto_completion_min_chars",
                 "Autocomplete minimum characters (1-9)",
             ),
