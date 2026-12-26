@@ -246,7 +246,7 @@ fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) ->
 fn walk_files_inner(
     dir: &std::path::Path,
     visit: &mut impl FnMut(&std::path::Path) -> bool,
-    visited: &mut std::collections::HashSet<(u64, u64)>,
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
     depth: usize,
 ) -> bool {
     const MAX_DEPTH: usize = 64;
@@ -255,20 +255,9 @@ fn walk_files_inner(
         return true;
     }
 
-    // Track (device, inode) to detect symlink loops.
-    let tracked = std::fs::metadata(dir).ok().map(|m| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            (m.dev(), m.ino())
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = m;
-            (0u64, 0u64)
-        }
-    });
-    if let Some(key) = tracked
+    // Canonical paths resolve symlinks and uniquely identify directories on
+    // every platform (Windows has no stable device/inode pair in std).
+    if let Ok(key) = std::fs::canonicalize(dir)
         && !visited.insert(key)
     {
         return true;

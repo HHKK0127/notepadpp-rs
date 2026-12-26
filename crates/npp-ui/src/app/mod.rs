@@ -1233,7 +1233,14 @@ pub fn run(files: Vec<PathBuf>) {
                     app_id: Some("notepadpp-rs".to_string()),
                     ..Default::default()
                 },
-                move |_window, cx| cx.new(move |cx| NotepadApp::new(cx, files)),
+                move |window, cx| {
+                    let app = cx.new(move |cx| NotepadApp::new(cx, files));
+                    let handle = app.clone();
+                    window.on_window_should_close(cx, move |window, cx| {
+                        handle.update(cx, |app, cx| app.on_native_close(window, cx))
+                    });
+                    app
+                },
             );
 
             cx.spawn(async move |cx| {

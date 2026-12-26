@@ -21,9 +21,9 @@ use crate::oem::{OEM_PAGES, OemPage};
 
 /// Encoding of a document.
 ///
-/// `Ansi` mirrors Notepad++'s "ANSI" entry: the system code page, which we
-/// approximate with Windows-1252. `CodePage` carries an explicit Windows code
-/// page (932 = Shift_JIS, 936 = GB2312, 950 = Big5, …).
+/// `Ansi` mirrors Notepad++'s "ANSI" entry: the system code page (`GetACP()`
+/// on Windows, Windows-1252 on other platforms). `CodePage` carries an
+/// explicit Windows code page (932 = Shift_JIS, 936 = GB2312, 950 = Big5, …).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Encoding {
@@ -35,8 +35,26 @@ pub enum Encoding {
     CodePage(u16),
 }
 
-/// Code page used for [`Encoding::Ansi`] on this build (Windows-1252).
+/// Code page used for [`Encoding::Ansi`] on non-Windows platforms (1252).
+/// On Windows the active system code page (`GetACP()`) is used instead.
 pub const DEFAULT_ANSI_CODE_PAGE: u16 = 1252;
+
+/// Active ANSI code page: `GetACP()` on Windows, 1252 elsewhere.
+pub fn ansi_code_page() -> u16 {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetACP() -> u32;
+        }
+        let cp = unsafe { GetACP() };
+        u16::try_from(cp).unwrap_or(DEFAULT_ANSI_CODE_PAGE)
+    }
+    #[cfg(not(windows))]
+    {
+        DEFAULT_ANSI_CODE_PAGE
+    }
+}
 
 /// A code page entry: the Windows code page, the Notepad++ menu label and the
 /// `encoding_rs` implementation.
@@ -156,7 +174,15 @@ impl Encoding {
     /// `None` for the UTF variants and for unknown code pages.
     pub fn rs_encoding(self) -> Option<&'static RsEncoding> {
         match self {
-            Encoding::Ansi => code_page_info(DEFAULT_ANSI_CODE_PAGE).map(|i| i.encoding),
+            Encoding::Ansi => {
+                let cp = ansi_code_page();
+                if cp == 65001 {
+                    // Windows UTF-8 system locale.
+                    Some(encoding_rs::UTF_8)
+                } else {
+                    code_page_info(cp).map(|i| i.encoding)
+                }
+            }
             Encoding::CodePage(cp) => code_page_info(cp).map(|i| i.encoding),
             _ => None,
         }
@@ -579,11 +605,17 @@ mod tests {
     }
 
     #[test]
-    fn ansi_uses_windows_1252() {
-        let text = "caf\u{00E9}";
-        assert!(can_encode_ansi(text));
+    fn ansi_uses_the_system_code_page() {
+        let cp = ansi_code_page();
+        let text = if cp == 932 {
+            "日本語"
+        } else if cp == 1252 {
+            "caf\u{00E9}"
+        } else {
+            "ascii text"
+        };
         assert_eq!(decode(&encode(text, Encoding::Ansi), Encoding::Ansi), text);
-        assert!(!can_encode_ansi("日本語"));
+        assert!(can_encode_ansi(text));
     }
 
     #[test]

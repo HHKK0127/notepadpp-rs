@@ -565,6 +565,27 @@ impl NotepadApp {
         }
     }
 
+    /// Handler for the native window close button (WM_CLOSE on Windows,
+    /// desktop close requests on Linux). Returns `true` when the window may
+    /// close; returns `false` after opening the unsaved-changes prompt.
+    pub(super) fn on_native_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.pending_close.is_some() {
+            return false;
+        }
+        let first_dirty = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view.read(cx).state.is_dirty());
+        if let Some(index) = first_dirty {
+            self.pending_quit = true;
+            self.pending_close = Some(index);
+            cx.notify();
+            return false;
+        }
+        self.save_session(cx);
+        true
+    }
+
     /// Quit the application, prompting for unsaved changes first.
     pub(super) fn request_quit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         // If there is already a pending confirmation for a separate tab close,
