@@ -518,10 +518,10 @@ impl NotepadApp {
                 self.next_untitled += 1;
                 self.push_tab(view, untitled_id, cx);
             }
+            // Remove only the entry that was successfully recovered, so that
+            // failed-backup entries are not silently deleted.
+            let _ = self.backups.remove(&entry.key);
             recovered += 1;
-        }
-        if recovered > 0 {
-            let _ = self.backups.clear();
         }
         recovered
     }
@@ -1238,6 +1238,7 @@ impl NotepadApp {
             self.next_untitled += 1;
         }
         self.active = ws.active.min(self.tabs.len().max(1) - 1);
+        self.secondary = self.secondary.min(self.tabs.len().max(1) - 1);
         self.save_session(cx);
         self.status_message = Some(format!("Loaded workspace: {}", path.display()));
         cx.notify();
