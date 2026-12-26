@@ -102,3 +102,25 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyApp
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ConfigDir, MarkerPath: String;
+  Lang: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ConfigDir := ExpandConstant('{userappdata}\notepadpp-rs');
+    if not FileExists(ConfigDir + '\config.json') then
+    begin
+      ForceDirectories(ConfigDir);
+      if ActiveLanguage = 'japanese' then
+        Lang := 'ja'
+      else
+        Lang := 'en';
+      MarkerPath := ConfigDir + '\ui-language.txt';
+      SaveStringToFile(MarkerPath, Lang, False);
+    end;
+  end;
+end;

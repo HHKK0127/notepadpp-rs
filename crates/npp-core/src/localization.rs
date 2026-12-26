@@ -454,6 +454,62 @@ impl Localization {
     }
 }
 
+/// Default UI language for a fresh profile: prefer the language chosen in the
+/// Windows installer (`ui-language.txt`), otherwise follow the OS locale.
+/// Returns `""` for English (the built-in default) or a language id like `"ja"`.
+pub fn default_ui_language() -> String {
+    let marker = crate::config::Config::config_dir().join("ui-language.txt");
+    if let Ok(text) = fs::read_to_string(&marker) {
+        return normalize_installer_language(&text).to_string();
+    }
+    if os_locale_is_japanese() {
+        "ja".to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Map the installer language name written by Inno Setup to our language id.
+fn normalize_installer_language(text: &str) -> &'static str {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "ja" | "japanese" => "ja",
+        _ => "",
+    }
+}
+
+fn locale_is_japanese(locale: &str) -> bool {
+    let lower = locale.to_ascii_lowercase();
+    lower == "ja"
+        || lower.starts_with("ja_")
+        || lower.starts_with("ja-")
+        || lower.starts_with("ja.")
+}
+
+fn os_locale_is_japanese() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // LANGID primary language 0x11 is Japanese.
+        let langid = unsafe { GetUserDefaultUILanguage() };
+        (langid & 0x03ff) == 0x11
+    }
+    #[cfg(not(windows))]
+    {
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+            if let Some(value) = std::env::var_os(key) {
+                let value = value.to_string_lossy();
+                if !value.is_empty() {
+                    return locale_is_japanese(value.split(':').next().unwrap_or(""));
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Built-in translations bundled with the binary (available without any
 /// external `lang/*.json` file).
 const BUILTIN_LANGUAGES: &[(&str, &str)] =
@@ -522,6 +578,17 @@ mod tests {
         let loc = Localization::english();
         assert_eq!(loc.get("menu.file"), "File");
         assert_eq!(loc.get("button.apply"), "Apply");
+    }
+
+    #[test]
+    fn installer_and_locale_language_mapping() {
+        assert_eq!(normalize_installer_language("ja"), "ja");
+        assert_eq!(normalize_installer_language("Japanese\r\n"), "ja");
+        assert_eq!(normalize_installer_language("en"), "");
+        assert_eq!(normalize_installer_language(""), "");
+        assert!(locale_is_japanese("ja_JP.UTF-8"));
+        assert!(locale_is_japanese("ja-JP"));
+        assert!(!locale_is_japanese("en_US.UTF-8"));
     }
 
     #[test]

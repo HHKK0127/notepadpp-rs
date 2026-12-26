@@ -998,7 +998,7 @@ impl Render for NotepadApp {
             let name = v
                 .state
                 .file_name()
-                .unwrap_or_else(|| format!("new {}", tab.untitled_id));
+                .unwrap_or_else(|| format!("{} {}", self.loc.get("tab.new"), tab.untitled_id));
             let title = format!(
                 "{}{}{} - notepadpp-rs",
                 name,

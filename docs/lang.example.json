@@ -171,7 +171,7 @@
     "theme.dark": "ダーク",
     "theme.system": "システムに従う",
     "settings.spell_check": "スペルチェック",
-    "settings.edge_column": "右端マージン（文字数）",
+    "settings.edge_column": "右端マージン（文字数、0で非表示）",
     "settings.scroll_beyond_last_line": "最終行以降もスクロール",
     "settings.multi_line_tab": "タブを複数行表示",
     "settings.show_wrap_marker": "折り返しマーカーを表示",

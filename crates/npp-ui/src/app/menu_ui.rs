@@ -843,9 +843,9 @@ impl NotepadApp {
                     let (name, dirty) = {
                         let v = tab.view.read(cx);
                         (
-                            v.state
-                                .file_name()
-                                .unwrap_or_else(|| format!("new {}", tab.untitled_id)),
+                            v.state.file_name().unwrap_or_else(|| {
+                                format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
+                            }),
                             v.state.is_dirty(),
                         )
                     };

@@ -34,7 +34,7 @@ use crate::eol::Eol;
 /// Bump when an existing field changes meaning or is removed so loaders can
 /// distinguish old files. Missing `schema_version` in older JSON files is
 /// treated as the current version by [`default_config_schema_version`].
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 fn default_config_schema_version() -> u32 {
     CONFIG_SCHEMA_VERSION
@@ -199,7 +199,7 @@ impl Default for Config {
             show_whitespace: false,
             show_eol: false,
             auto_close_brackets: true,
-            edge_column: 80,
+            edge_column: 0,
             scroll_beyond_last_line: false,
             multi_line_tab: false,
             show_wrap_marker: true,
@@ -246,9 +246,14 @@ impl Config {
         match Self::load_from(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
-                // First run: no config file yet — silently use defaults.
+                // First run: no config file yet — pick the UI language from the
+                // installer's choice or the OS locale so the app matches the
+                // language the user selected during setup.
                 if e.kind() == io::ErrorKind::NotFound {
-                    return Self::default();
+                    return Self {
+                        lang: crate::localization::default_ui_language(),
+                        ..Self::default()
+                    };
                 }
                 eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
                 // Back up the broken file so the user's edits are not
@@ -271,8 +276,23 @@ impl Config {
     /// Load a config file. Returns an error if it cannot be read or parsed.
     pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
         let text = fs::read_to_string(path)?;
-        serde_json::from_str(&text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        let cfg: Self = serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(cfg.migrate())
+    }
+
+    /// Upgrade a config loaded from an older schema.
+    fn migrate(mut self) -> Self {
+        if self.schema_version < 2 {
+            // v1 shipped with the 80-column edge guide enabled by default; it
+            // looked like a stray vertical line in empty documents. Treat the
+            // old default as disabled while keeping any other custom column.
+            if self.edge_column == 80 {
+                self.edge_column = 0;
+            }
+            self.schema_version = CONFIG_SCHEMA_VERSION;
+        }
+        self
     }
 
     /// Save the config to the default path.
@@ -591,7 +611,7 @@ mod tests {
         assert_eq!(c.lang, "");
         assert_eq!(c.theme, ThemeMode::Light);
         assert!(!c.spell_check);
-        assert_eq!(c.edge_column, 80);
+        assert_eq!(c.edge_column, 0);
         assert!(!c.scroll_beyond_last_line);
     }
 
@@ -618,7 +638,7 @@ mod tests {
         let c: Config = serde_json::from_str("{\"tab_width\": 8}").unwrap();
         assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
         let round = serde_json::to_string(&c).unwrap();
-        assert!(round.contains("\"schema_version\":1"));
+        assert!(round.contains(&format!("\"schema_version\":{CONFIG_SCHEMA_VERSION}")));
     }
 
     #[test]
@@ -724,5 +744,21 @@ mod tests {
         assert!(c.word_wrap);
         assert!(!c.detect_encoding);
         assert!(!c.remember_last_session);
+    }
+
+    #[test]
+    fn v1_config_disables_default_edge_guide() {
+        let c: Config =
+            serde_json::from_str(r#"{"schema_version":1,"tab_width":4,"edge_column":80}"#).unwrap();
+        let c = c.migrate();
+        assert_eq!(c.edge_column, 0);
+        assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+
+        let custom = serde_json::from_str::<Config>(
+            r#"{"schema_version":1,"tab_width":4,"edge_column":120}"#,
+        )
+        .unwrap()
+        .migrate();
+        assert_eq!(custom.edge_column, 120);
     }
 }
