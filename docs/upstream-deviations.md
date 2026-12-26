@@ -48,8 +48,8 @@
 ### 残差（未実装）
 
 ```text
-- 上流ページ: Backup 詳細 / Auto-Completion 詳細 / Indentation 言語別 /
-  Editing 1・2 / Margins・Border・Edge 詳細 / Highlighting / Searching /
+- 上流ページ: Indentation 言語別 / Editing 1・2 /
+  Margins・Border・Edge 詳細 / Highlighting / Searching /
   Language / Recent Files 詳細 / Print / General / Toolbar /
   Multi-Instance & Date 詳細 / Delimiter / Performance / Cloud & Link / Search Engine
 - auto_indent の3値化（None/Basic/Advanced）、highlight_active_line の3値化
@@ -63,4 +63,7 @@
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
 - エディタフォントを config.json で保持（上流は stylers.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし
+- Backup on save (.bak) / Auto-Completion 詳細（候補ソース、最小文字数、
+  Enter 確定、ペア別自動挿入）を実装済み。パラメータヒントは上流の
+  プラグイン由来シグネチャ情報が本ポートに無いため未対応
 ```
