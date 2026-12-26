@@ -125,6 +125,7 @@
     "settings.default_language": "既定の言語",
     "settings.detect_encoding": "開くときに文字コードを検出",
     "section.logging": "ログ",
+    "settings.log_enabled": "ログをファイルへ出力",
     "settings.log_level": "ログレベル",
     "log.off": "オフ",
     "log.error": "エラー",

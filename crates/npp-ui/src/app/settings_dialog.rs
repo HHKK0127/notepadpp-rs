@@ -624,6 +624,24 @@ impl NotepadApp {
                             ))
                             .child(settings_section(self.loc.get("section.logging")))
                             .child(settings_row(
+                                self.loc.get("settings.log_enabled"),
+                                toggle_switch(
+                                    "set-log-enabled",
+                                    log_level != npp_core::LogLevel::Off,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.log_level =
+                                            if this.settings_draft.log_level
+                                                == npp_core::LogLevel::Off
+                                            {
+                                                npp_core::LogLevel::Info
+                                            } else {
+                                                npp_core::LogLevel::Off
+                                            };
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
                                 self.loc.get("settings.log_level"),
                                 div().flex().items_center().gap(px(4.0)).children(
                                     [
