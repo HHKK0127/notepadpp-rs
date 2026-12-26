@@ -45,16 +45,18 @@ impl NotepadApp {
             } else {
                 false
             };
-            // Restore the cursor.
+            // Restore the cursor and the view-level read-only flag.
             if restored && let Some(tab) = self.tabs.last() {
                 let view = tab.view.clone();
                 let line = saved.cursor_line;
                 let col = saved.cursor_col;
+                let read_only = saved.read_only;
                 view.update(cx, |v, _cx| {
                     if let Some((start, end)) = v.state.line_char_range(line) {
                         let idx = (start + col).min(end);
                         v.state.set_cursor(idx, false);
                     }
+                    v.state.set_read_only(read_only);
                 });
             }
         }
@@ -91,6 +93,7 @@ impl NotepadApp {
             let saved = match view.state.path() {
                 Some(path) => npp_core::SessionTab {
                     doc_id: tab.doc_id.clone(),
+                    read_only: view.state.is_read_only(),
                     path: Some(path.to_string_lossy().to_string()),
                     text: None,
                     cursor_line: line,
@@ -98,6 +101,7 @@ impl NotepadApp {
                 },
                 None => npp_core::SessionTab {
                     doc_id: tab.doc_id.clone(),
+                    read_only: view.state.is_read_only(),
                     path: None,
                     text: Some(view.state.text()),
                     cursor_line: line,
@@ -665,6 +669,11 @@ impl NotepadApp {
                 self.open_path(std::path::PathBuf::from(p), cx);
                 if self.tabs.len() > before {
                     self.adopt_doc_id(before, &tab.doc_id);
+                    if tab.read_only
+                        && let Some(view) = self.tabs.get(before).map(|t| t.view.clone())
+                    {
+                        view.update(cx, |v, _cx| v.state.set_read_only(true));
+                    }
                 }
             }
         }

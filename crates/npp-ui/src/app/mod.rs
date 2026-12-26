@@ -149,10 +149,16 @@ pub struct NotepadApp {
     pending_close: Option<usize>,
     /// Tab index waiting for the reload confirmation (discard unsaved changes).
     pending_reload: Option<usize>,
+    /// Tab index waiting for the "Move to Recycle Bin?" confirmation.
+    pending_delete: Option<usize>,
     /// Doc IDs queued for a multi-tab close (waits for each dirty-tab prompt).
     pending_close_queue: Vec<String>,
     /// Open tab context menu (tab index + window position).
     tab_menu: Option<tab_menu::TabMenu>,
+    /// Rename dialog state.
+    rename_open: bool,
+    rename_index: Option<usize>,
+    rename_input: gpui::Entity<TextInput>,
     /// When true, Quit will proceed after pending_close resolves.
     pending_quit: bool,
     /// When set, a workspace load waits for pending_close to resolve.
@@ -315,8 +321,12 @@ impl NotepadApp {
             external_change: None,
             pending_close: None,
             pending_reload: None,
+            pending_delete: None,
             pending_close_queue: Vec::new(),
             tab_menu: None,
+            rename_open: false,
+            rename_index: None,
+            rename_input: cx.new(|cx| TextInput::new("New file name", cx)),
             pending_quit: false,
             pending_workspace: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
@@ -726,8 +736,17 @@ impl NotepadApp {
         if self.tab_menu.is_some() {
             self.tab_menu = None;
             cx.notify();
+        } else if self.rename_open {
+            self.rename_open = false;
+            self.rename_index = None;
+            self.focus_active(window, cx);
+            cx.notify();
         } else if self.pending_reload.is_some() {
             self.pending_reload = None;
+            cx.notify();
+        } else if self.pending_delete.is_some() {
+            self.pending_delete = None;
+            self.focus_active(window, cx);
             cx.notify();
         } else if self.style_dialog_open {
             self.style_dialog_open = false;
@@ -955,9 +974,14 @@ impl Render for NotepadApp {
                 .file_name()
                 .unwrap_or_else(|| format!("new {}", tab.untitled_id));
             let title = format!(
-                "{}{} - notepadpp-rs",
+                "{}{}{} - notepadpp-rs",
                 name,
-                if v.state.is_dirty() { "*" } else { "" }
+                if v.state.is_dirty() { "*" } else { "" },
+                if v.state.is_read_only() {
+                    " [Read-Only]"
+                } else {
+                    ""
+                }
             );
             window.set_window_title(&title);
         }
@@ -968,6 +992,10 @@ impl Render for NotepadApp {
         let reload_dialog = self
             .pending_reload
             .map(|index| self.render_reload_confirm(index, cx));
+        let delete_dialog = self
+            .pending_delete
+            .map(|index| self.render_delete_confirm(index, cx));
+        let rename_dialog = self.rename_open.then(|| self.render_rename_dialog(cx));
         let show_tab_menu = self.tab_menu.is_some();
         let tab_menu = show_tab_menu.then(|| self.render_tab_menu(window, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
@@ -1115,6 +1143,8 @@ impl Render for NotepadApp {
             .children(char_dialog)
             .children(dialog)
             .children(reload_dialog)
+            .children(delete_dialog)
+            .children(rename_dialog)
             .children(tab_menu)
     }
 }

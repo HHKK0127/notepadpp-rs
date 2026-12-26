@@ -106,6 +106,8 @@ pub struct EditorState {
     changed_lines: BTreeSet<usize>,
     /// File content flags read with the document (tab width, wrap, mode).
     file_variables: FileVariables,
+    /// View-level read-only flag ("Read-Only in Notepad++").
+    read_only: bool,
 }
 
 impl EditorState {
@@ -134,6 +136,7 @@ impl EditorState {
             bookmarks: BTreeSet::new(),
             changed_lines: BTreeSet::new(),
             file_variables: FileVariables::default(),
+            read_only: false,
         }
     }
 
@@ -211,6 +214,9 @@ impl EditorState {
     }
 
     pub fn set_encoding(&mut self, encoding: Encoding) {
+        if self.read_only {
+            return;
+        }
         if self.encoding != encoding {
             self.encoding = encoding;
             self.dirty = true;
@@ -225,6 +231,9 @@ impl EditorState {
     /// The conversion is recorded on the undo stack (Ctrl+Z restores the
     /// previous per-line endings and the EOL mode).
     pub fn set_eol(&mut self, eol: Eol) {
+        if self.read_only {
+            return;
+        }
         if self.eol != eol || self.line_endings.iter().any(|&e| e != eol) {
             let old_endings = self.line_endings.clone();
             let new_endings = vec![eol; self.line_endings.len()];
@@ -318,6 +327,16 @@ impl EditorState {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Whether editing is blocked by the view-level read-only flag.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Toggle the view-level read-only flag (does not touch the file).
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
     }
 
     /// Monotonic counter bumped on every text change.
@@ -602,6 +621,9 @@ impl EditorState {
 
     /// Insert `text` at the cursor, replacing the selection.
     pub fn insert_str(&mut self, text: &str) {
+        if self.read_only {
+            return;
+        }
         let normalized = normalize_input(text);
         if normalized.is_empty() {
             return;
@@ -662,6 +684,9 @@ impl EditorState {
 
     /// Replace a character range with `text` and put the cursor after it.
     pub fn replace_chars(&mut self, start: usize, end: usize, text: &str) {
+        if self.read_only {
+            return;
+        }
         let normalized = normalize_input(text);
         let new_head = self.replace_range_internal(start, end, &normalized);
         self.anchor = new_head;
@@ -709,6 +734,9 @@ impl EditorState {
     }
 
     fn replace_range_internal(&mut self, start: usize, end: usize, inserted: &str) -> usize {
+        if self.read_only {
+            return start.min(self.char_len());
+        }
         let len = self.char_len();
         let start = start.min(len);
         let end = end.min(len).max(start);
@@ -1698,6 +1726,9 @@ impl EditorState {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(edit) = self.undo_stack.pop() else {
             return false;
         };
@@ -1738,6 +1769,9 @@ impl EditorState {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only {
+            return false;
+        }
         let Some(edit) = self.redo_stack.pop() else {
             return false;
         };
@@ -1951,6 +1985,26 @@ mod tests {
         assert_eq!(ed.text(), "if x {\n    ");
         assert!(ed.dedent_for_closing());
         assert_eq!(ed.text(), "if x {\n");
+    }
+
+    #[test]
+    fn read_only_blocks_edits_and_undo() {
+        let mut ed = EditorState::new();
+        ed.insert_str("hello");
+        assert_eq!(ed.text(), "hello");
+        ed.set_read_only(true);
+        ed.insert_str("X");
+        ed.replace_chars(0, 1, "Y");
+        ed.set_selection(0, 5);
+        ed.backspace();
+        assert!(!ed.undo());
+        assert_eq!(ed.text(), "hello");
+        ed.set_eol(Eol::CrLf);
+        // The document remains read-only until explicitly toggled.
+        assert!(ed.is_read_only());
+        ed.set_read_only(false);
+        ed.insert_str("!");
+        assert_eq!(ed.text(), "!hello");
     }
 
     #[test]

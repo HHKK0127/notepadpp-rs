@@ -288,4 +288,137 @@ impl NotepadApp {
                     ),
             )
     }
+
+    pub(super) fn render_rename_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .key_context("RenameDialog")
+            .id("rename-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.cancel_rename(window, cx);
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000055))
+            .child(
+                div()
+                    .id("dialog-stop-rename")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(400.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child("Rename file")
+                    .child(
+                        div()
+                            .h(px(text_input::INPUT_HEIGHT))
+                            .border_1()
+                            .border_color(rgb(theme::chrome_border()))
+                            .rounded_md()
+                            .overflow_hidden()
+                            .child(self.rename_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "rename-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_rename(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Rename".to_string(),
+                                "rename-ok",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.confirm_rename(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    pub(super) fn render_delete_confirm(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = self
+            .tabs
+            .get(index)
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                v.state
+                    .file_name()
+                    .unwrap_or_else(|| format!("new {}", tab.untitled_id))
+            })
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(format!(
+                        "Move {name} to the Recycle Bin? Unsaved changes will be discarded."
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "delete-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.cancel_trash_tab(window, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                "Move to Recycle Bin".to_string(),
+                                "delete-ok",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.confirm_trash_tab(index, window, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
 }
