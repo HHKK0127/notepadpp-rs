@@ -124,6 +124,8 @@ pub struct EditorState {
     read_only: bool,
     /// Original file bytes snapshot (preserves lossily decoded files on save).
     original: Option<npp_core::OriginalFile>,
+    /// Whether the last `save_as` fell back to UTF-8.
+    last_save_fell_back: bool,
 }
 
 impl EditorState {
@@ -155,6 +157,7 @@ impl EditorState {
             file_variables: FileVariables::default(),
             read_only: false,
             original: None,
+            last_save_fell_back: false,
         }
     }
 
@@ -203,7 +206,9 @@ impl EditorState {
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
         let mut doc = self.to_document();
+        let fell_back = doc.would_fallback_to_utf8();
         doc.save_to(path)?;
+        self.last_save_fell_back = fell_back;
         self.path = Some(path.to_path_buf());
         // Saving may fall back to UTF-8 for an unrepresentable code page.
         self.encoding = doc.encoding();
@@ -362,6 +367,17 @@ impl EditorState {
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
+    }
+
+    /// Mark the document as having unsaved changes (used by backup recovery).
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Whether the last `save_as` wrote UTF-8 because the selected code page
+    /// could not represent the document.
+    pub fn last_save_fell_back(&self) -> bool {
+        self.last_save_fell_back
     }
 
     /// Whether editing is blocked by the view-level read-only flag.

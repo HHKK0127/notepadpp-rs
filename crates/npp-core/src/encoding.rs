@@ -117,6 +117,8 @@ pub static CODE_PAGES: &[CodePageInfo] = &[
     cp!(28593, "ISO 8859-3", encoding_rs::ISO_8859_3),
     cp!(28599, "ISO 8859-9", encoding_rs::WINDOWS_1254),
     cp!(1254, "Windows-1254", encoding_rs::WINDOWS_1254),
+    // Vietnamese
+    cp!(1258, "Windows-1258", encoding_rs::WINDOWS_1258),
     // Western European
     cp!(28591, "ISO 8859-1", encoding_rs::WINDOWS_1252),
     cp!(28605, "ISO 8859-15", encoding_rs::ISO_8859_15),

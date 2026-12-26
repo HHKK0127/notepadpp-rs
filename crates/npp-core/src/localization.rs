@@ -504,12 +504,26 @@ fn os_locale_is_japanese() -> bool {
     }
     #[cfg(not(windows))]
     {
-        for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
-            if let Some(value) = std::env::var_os(key) {
-                let value = value.to_string_lossy();
-                if !value.is_empty() {
-                    return locale_is_japanese(value.split(':').next().unwrap_or(""));
+        // GNU gettext gives LANGUAGE priority for message translations, then
+        // LC_ALL / LC_MESSAGES / LANG. `C` and `POSIX` mean English.
+        let value_of = |key: &str| {
+            std::env::var_os(key)
+                .map(|v| v.to_string_lossy().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(language) = value_of("LANGUAGE")
+            && !matches!(language.as_str(), "C" | "POSIX")
+        {
+            return language
+                .split(':')
+                .any(|part| !matches!(part, "C" | "POSIX") && locale_is_japanese(part));
+        }
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Some(value) = value_of(key) {
+                if matches!(value.as_str(), "C" | "POSIX") {
+                    return false;
                 }
+                return locale_is_japanese(&value);
             }
         }
         false

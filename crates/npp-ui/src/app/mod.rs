@@ -30,6 +30,7 @@ mod remote_panel;
 mod search_actions;
 mod settings_actions;
 mod settings_dialog;
+mod shell_open;
 mod status_bar;
 mod style_dialog;
 mod tab_menu;
@@ -480,12 +481,33 @@ impl NotepadApp {
             }
         }
         app.start_autosave(cx);
+        app.start_wakeup_task(cx);
         let find_input = app.find_input.clone();
         app.subscriptions
             .push(cx.observe(&find_input, |this, _input, cx| {
                 this.on_find_input_changed(cx);
             }));
         app
+    }
+
+    /// Periodically wake the UI when IPC messages or watched files need
+    /// processing, since GPUI only re-renders on demand.
+    fn start_wakeup_task(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                smol::Timer::after(std::time::Duration::from_millis(250)).await;
+                let result = this.update(cx, |this, cx| {
+                    let has_ipc = IPC_QUEUE.lock().map(|q| !q.is_empty()).unwrap_or(false);
+                    if has_ipc || !this.file_watcher.is_empty() {
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Start (or restart) the periodic auto-save task.
@@ -512,6 +534,29 @@ impl NotepadApp {
             }
         })
         .detach();
+    }
+
+    /// Whether a modal dialog is open that should suppress global shortcuts.
+    pub(super) fn modal_dialog_open(&self) -> bool {
+        self.rename_open
+            || self.pending_close.is_some()
+            || self.pending_reload.is_some()
+            || self.pending_delete.is_some()
+            || self.settings_open
+            || self.ui_lang_open
+            || self.keys_open
+            || self.about_open
+            || self.column_open
+            || self.compare_open
+            || self.goto_open
+            || self.run_open
+            || self.stats_open
+            || self.macro_name_open
+            || self.macro_manage_open
+            || self.udl_manager_open
+            || self.print_settings_open
+            || self.print_preview_open
+            || self.style_dialog_open
     }
 
     /// Display name of the tab at `index`: file name, custom title for an
@@ -560,8 +605,19 @@ impl NotepadApp {
         let entries = self.backups.list().unwrap_or_default();
         let mut recovered = 0;
         for entry in entries {
-            let Some(text) = self.backups.read(&entry.key).ok().flatten() else {
-                continue;
+            let text = match self.backups.read(&entry.key) {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(err) => {
+                    npp_core::logging::error(
+                        "backup",
+                        format!(
+                            "failed to read backup {}: {err}",
+                            npp_core::logging::redact_path(&entry.path)
+                        ),
+                    );
+                    continue;
+                }
             };
             let path = PathBuf::from(&entry.key);
             // A file backup: replace the text of an already-open tab with the
@@ -578,6 +634,7 @@ impl NotepadApp {
                 });
             } else {
                 let mut state = self.editor_state_from_text(&text);
+                state.mark_dirty();
                 // If the backup key is an absolute file path, restore
                 // the association so the tab shows the original name and
                 // file-watching works.
@@ -791,6 +848,9 @@ impl NotepadApp {
     }
 
     fn on_quit_app(&mut self, _: &QuitApp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.request_quit(window, cx);
     }
 

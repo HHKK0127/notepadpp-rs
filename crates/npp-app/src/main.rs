@@ -24,6 +24,9 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<(bool, Vec<PathBuf>), Strin
                 return Err(format!("unknown option: {text}"));
             }
         }
+        if arg.is_empty() {
+            return Err("empty file path".to_string());
+        }
         files.push(PathBuf::from(arg));
     }
     Ok((force_new_instance, files))
@@ -55,6 +58,11 @@ fn main() {
         }
     }
 
+    // Load the config before parsing arguments so an explicit `log_level:
+    // off` also suppresses early argument-error logging.
+    let config = npp_core::Config::load();
+    npp_core::logging::set_level(config.log_level);
+
     // `--new-instance` forces a separate window (used by the tab menu's
     // "Move to New Instance" / "Open in New Instance").
     let (force_new_instance, files) = match parse_args(&args) {
@@ -65,12 +73,16 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Resolve relative paths against this process's CWD so forwarding them
+    // to an already-running instance opens the intended file.
+    let files: Vec<PathBuf> = files
+        .into_iter()
+        .map(|p| std::path::absolute(&p).unwrap_or(p))
+        .collect();
 
     // Single-instance IPC: if another instance is already running and
     // multi-instance is off, send files to it and exit.  With no files
     // to send, start a new instance anyway (the user wants a window).
-    let config = npp_core::Config::load();
-    npp_core::logging::set_level(config.log_level);
     npp_core::logging::info(
         "app",
         format!(
@@ -122,6 +134,12 @@ mod tests {
     fn rejects_unknown_options() {
         assert!(parse_args(&os(&["--bogus"])).is_err());
         assert!(parse_args(&os(&["-z", "a.txt"])).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_file_path() {
+        assert!(parse_args(&os(&[""])).is_err());
+        assert!(parse_args(&os(&["--", ""])).is_err());
     }
 
     #[test]

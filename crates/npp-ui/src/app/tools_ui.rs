@@ -239,6 +239,7 @@ impl NotepadApp {
                 byte_range,
             )
         };
+        let mut plugin_error: Option<String> = None;
         let new_text = {
             let pctx = npp_plugin::PluginContext {
                 text: &text,
@@ -247,25 +248,31 @@ impl NotepadApp {
                 selection,
                 selection_range,
             };
-            match self.plugins.run(plugin, command, &pctx) {
-                Ok(npp_plugin::PluginOutput::OverwriteDocument(t)) => Some(t),
-                Ok(npp_plugin::PluginOutput::ReplaceSelection(t)) => {
-                    if let Some((s, e)) = selection_byte_range {
-                        let mut buf = text;
-                        buf.replace_range(s..e, &t);
-                        Some(buf)
-                    } else {
-                        Some(t)
+            if self.plugins.has_plugin(plugin) {
+                match self.plugins.run(plugin, command, &pctx) {
+                    Ok(npp_plugin::PluginOutput::OverwriteDocument(t)) => Some(t),
+                    Ok(npp_plugin::PluginOutput::ReplaceSelection(t)) => {
+                        if let Some((s, e)) = selection_byte_range {
+                            let mut buf = text;
+                            buf.replace_range(s..e, &t);
+                            Some(buf)
+                        } else {
+                            Some(t)
+                        }
+                    }
+                    Ok(npp_plugin::PluginOutput::ShowInDialog(msg)) => {
+                        self.status_message = Some(format!("{plugin}: {msg}"));
+                        plugin_error = Some(String::new());
+                        None
+                    }
+                    Err(err) => {
+                        plugin_error = Some(err);
+                        None
                     }
                 }
-                Ok(npp_plugin::PluginOutput::ShowInDialog(msg)) => {
-                    self.status_message = Some(format!("{plugin}: {msg}"));
-                    None
-                }
-                Err(_) => {
-                    // Fall back to a dynamically loaded plugin.
-                    self.dynamic_plugins.run(plugin, command, &text)
-                }
+            } else {
+                // Not a built-in plugin: fall back to dynamic plugins.
+                self.dynamic_plugins.run(plugin, command, &text)
             }
         };
         match new_text {
@@ -277,7 +284,15 @@ impl NotepadApp {
                 });
                 self.status_message = Some(format!("Plugin {plugin}: {command}"));
             }
-            None => self.status_message = Some(format!("Plugin not found: {plugin}")),
+            None => {
+                if let Some(err) = plugin_error {
+                    if !err.is_empty() {
+                        self.status_message = Some(format!("Plugin {plugin}: {err}"));
+                    }
+                } else {
+                    self.status_message = Some(format!("Plugin not found: {plugin}"));
+                }
+            }
         }
         cx.notify();
     }
@@ -304,14 +319,20 @@ impl NotepadApp {
             let v = self.tabs[a_idx].view.read(cx);
             (
                 v.state.text(),
-                v.state.file_name().unwrap_or_else(|| "A".to_string()),
+                v.state
+                    .file_name()
+                    .or_else(|| self.tabs[a_idx].custom_title.clone())
+                    .unwrap_or_else(|| "A".to_string()),
             )
         };
         let (b_text, b_name) = {
             let v = self.tabs[b_idx].view.read(cx);
             (
                 v.state.text(),
-                v.state.file_name().unwrap_or_else(|| "B".to_string()),
+                v.state
+                    .file_name()
+                    .or_else(|| self.tabs[b_idx].custom_title.clone())
+                    .unwrap_or_else(|| "B".to_string()),
             )
         };
         let diff = npp_core::diff_lines(&a_text, &b_text);
@@ -623,12 +644,29 @@ impl NotepadApp {
                                         cx.listener(|this, _: &ClickEvent, window, cx| {
                                             let cmd = this.run_command.read(cx).value().to_string();
                                             if !cmd.is_empty() {
-                                                let _ = std::process::Command::new("sh")
+                                                #[cfg(target_os = "windows")]
+                                                let spawned = std::process::Command::new("cmd")
+                                                    .args(["/C", &cmd])
+                                                    .spawn();
+                                                #[cfg(not(target_os = "windows"))]
+                                                let spawned = std::process::Command::new("sh")
                                                     .arg("-c")
                                                     .arg(&cmd)
                                                     .spawn();
-                                                this.run_open = false;
-                                                this.focus_active(window, cx);
+                                                match spawned {
+                                                    Ok(_) => {
+                                                        this.run_open = false;
+                                                        this.focus_active(window, cx);
+                                                    }
+                                                    Err(err) => {
+                                                        npp_core::logging::error(
+                                                            "run",
+                                                            format!("failed to run command: {err}"),
+                                                        );
+                                                        this.status_message =
+                                                            Some(format!("Run failed: {err}"));
+                                                    }
+                                                }
                                                 cx.notify();
                                             }
                                         }),

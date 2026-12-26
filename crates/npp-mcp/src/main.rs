@@ -373,8 +373,14 @@ fn call_read_file(id: Option<Value>, args: &Value) -> Response {
     };
     if arg_bool(args, "line_numbers") {
         let mut out = String::new();
-        for (i, line) in text.lines().enumerate() {
-            out.push_str(&format!("{:>6}\t{}\n", i + 1, line));
+        let mut line_no = 1usize;
+        for segment in text.split_inclusive('\n') {
+            let line = segment.strip_suffix('\n').unwrap_or(segment);
+            out.push_str(&format!("{:>6}\t{}\n", line_no, line));
+            line_no += 1;
+        }
+        if text.is_empty() || text.ends_with('\n') {
+            out.push_str(&format!("{:>6}\t\n", line_no));
         }
         tool_text(id, out)
     } else {
@@ -417,11 +423,13 @@ fn call_replace_string(id: Option<Value>, args: &Value) -> Response {
         Ok(t) => t,
         Err(e) => return tool_error(id, e),
     };
-    let limit = args
-        .get("count")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-        .unwrap_or(usize::MAX);
+    let limit = match args.get("count") {
+        None | Some(Value::Null) => usize::MAX,
+        Some(v) => match v.as_u64() {
+            Some(n) => n as usize,
+            None => return tool_error(id, "'count' must be a non-negative integer"),
+        },
+    };
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     let mut count = 0usize;
@@ -705,7 +713,8 @@ fn call_open_file(id: Option<Value>, args: &Value) -> Response {
         Err(e) => return tool_error(id, e),
     };
     let config_dir = npp_core::Config::config_dir();
-    if npp_core::ipc::try_send_files(&config_dir, &[Path::new(&path).to_path_buf()]) {
+    let abs = std::path::absolute(Path::new(&path)).unwrap_or_else(|_| PathBuf::from(&path));
+    if npp_core::ipc::try_send_files(&config_dir, &[abs]) {
         tool_text(id, format!("Opened {path} in the running editor"))
     } else {
         tool_error(

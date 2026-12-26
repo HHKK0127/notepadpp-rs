@@ -27,7 +27,19 @@ impl NotepadApp {
     }
 
     pub(super) fn reset_settings(&mut self, cx: &mut Context<Self>) {
-        self.settings_draft = Config::default();
+        // Reset only fields editable in the dialog; keep session/history/
+        // UI language/keybindings that the dialog does not expose.
+        let draft = Config {
+            lang: self.config.lang.clone(),
+            recent_files: self.config.recent_files.clone(),
+            recent_workspaces: self.config.recent_workspaces.clone(),
+            keybindings: self.config.keybindings.clone(),
+            find_history: self.config.find_history.clone(),
+            replace_history: self.config.replace_history.clone(),
+            multi_instance: self.config.multi_instance,
+            ..Config::default()
+        };
+        self.settings_draft = draft;
         let font = self.settings_draft.font_name.clone();
         self.settings_font_input
             .update(cx, |input, cx| input.set_value(font, cx));

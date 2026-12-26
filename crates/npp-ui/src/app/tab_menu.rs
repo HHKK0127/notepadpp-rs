@@ -489,13 +489,7 @@ impl NotepadApp {
             cx.notify();
             return;
         };
-        #[cfg(target_os = "windows")]
-        let command = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(&path)
-            .spawn();
-        #[cfg(not(target_os = "windows"))]
-        let command = std::process::Command::new("xdg-open").arg(&path).spawn();
+        let command = super::shell_open::open_with_default_app(&path);
         match command {
             Ok(_) => {
                 self.status_message = Some(loc_format(
@@ -612,7 +606,7 @@ impl NotepadApp {
                 tab.custom_title = Some(new_name.clone());
             }
             self.save_session(cx);
-            npp_core::logging::info("file", format!("renamed untitled tab to {new_name}"));
+            npp_core::logging::info("file", "renamed untitled tab");
             self.rename_open = false;
             self.rename_index = None;
             self.status_message = Some(loc_format(self.loc.get("status.renamed_to"), &[&new_name]));
@@ -634,12 +628,33 @@ impl NotepadApp {
             return;
         }
         if new_path.exists() {
-            self.status_message = Some(loc_format(
-                self.loc.get("status.rename_exists"),
-                &[&new_path.display().to_string()],
-            ));
-            cx.notify();
-            return;
+            // On case-insensitive filesystems a case-only rename resolves to
+            // the same file; allow it instead of reporting "already exists".
+            let same_file = {
+                #[cfg(target_os = "windows")]
+                {
+                    old_path
+                        .canonicalize()
+                        .ok()
+                        .zip(new_path.canonicalize().ok())
+                        .is_some_and(|(a, b)| {
+                            a.to_string_lossy()
+                                .eq_ignore_ascii_case(&b.to_string_lossy())
+                        })
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    false
+                }
+            };
+            if !same_file {
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.rename_exists"),
+                    &[&new_path.display().to_string()],
+                ));
+                cx.notify();
+                return;
+            }
         }
         match std::fs::rename(&old_path, &new_path) {
             Ok(()) => {

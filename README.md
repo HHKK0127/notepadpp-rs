@@ -133,7 +133,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
     - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`Config::to_xml` は `config.xml` の `<GUIConfig name="DarkMode">` へ相互変換）
     - スペルチェック（Settings → Spell check）: 誤った単語に赤い下線を表示し、右クリックのコンテキストメニューに修正候補を表示。内蔵の英語基本辞書に加え、`~/.config/notepadpp-rs/spell/*.dic` / `spell.txt` と `/usr/share/dict/words`・Hunspell `en_US.dic` を読み込む。`.dic` と同じ場所に `.aff` があれば、その `SFX`/`PFX` 規則で活用形（`play`→`played`、`try`→`tried` 等）を展開する
-    - 右端マージン線（Display → Edge column）: 指定した桁に縦線を表示（既定 80、0 で非表示）
+    - 右端マージン線（Display → Edge column）: 指定した桁に縦線を表示（既定 0 で無効、任意の桁数を指定可能）
     - 最終行以降スクロール（Display → Scroll beyond last line）: 編集領域の最終行より下方向へ余裕をもってスクロール
     - 複数行タブ（Display → Multi-line tab bar）: タブ数が多いときにタブバーを複数行に折り返す。オフ時は 1 行に収めスクロール
     - 空白・行末の表示（View → Show Whitespace / Show End of Line）: スペース・タブを可視記号（·/→）で、行末を ¶ で表示

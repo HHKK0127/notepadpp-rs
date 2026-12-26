@@ -2,6 +2,40 @@
 
 use super::*;
 
+/// Make a user-supplied tab title safe to use as a suggested file name on
+/// every platform (strips Windows-reserved characters and trailing dots).
+fn sanitize_suggested_file_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return "untitled.txt".to_string();
+    }
+    let stem_upper = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|r| stem_upper == *r)
+        || ((stem_upper.starts_with("COM") || stem_upper.starts_with("LPT"))
+            && stem_upper.len() == 4
+            && stem_upper.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl NotepadApp {
     /// Restore saved tabs (shared by session and workspace loading).
     fn restore_saved_tabs(
@@ -182,6 +216,7 @@ impl NotepadApp {
         };
         self.active = remap(self.active);
         self.secondary = remap(self.secondary);
+        self.save_session(cx);
         cx.notify();
     }
 
@@ -265,7 +300,9 @@ impl NotepadApp {
         }
     }
 
-    /// Save tab `index`. Returns `true` when the file was written.
+    /// Save tab `index`. Returns `true` when the file was written
+    /// synchronously. When a destination dialog is required the dialog runs
+    /// asynchronously and this returns `false` (the save runs when it closes).
     pub(super) fn save_tab(
         &mut self,
         index: usize,
@@ -276,36 +313,62 @@ impl NotepadApp {
             return false;
         };
         let view = tab.view.clone();
-        let (existing_path, default_name, old_backup_key) = {
+        let (existing_path, default_name) = {
             let v = view.read(cx);
             (
                 v.state.path().map(|p| p.to_path_buf()),
-                v.state
-                    .file_name()
-                    .or_else(|| tab.custom_title.clone())
-                    .unwrap_or_else(|| "untitled.txt".to_string()),
-                self.backup_key(tab, cx),
+                sanitize_suggested_file_name(
+                    &v.state
+                        .file_name()
+                        .or_else(|| tab.custom_title.clone())
+                        .unwrap_or_else(|| "untitled.txt".to_string()),
+                ),
             )
         };
-        let target = if force_dialog || existing_path.is_none() {
+        if force_dialog || existing_path.is_none() {
             let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
             if !self.config.default_dir.is_empty() {
                 dialog = dialog.set_directory(&self.config.default_dir);
             }
-            super::file_dialogs::save_file(dialog)
-        } else {
-            existing_path.clone()
-        };
-        let Some(target) = target else {
+            let task = super::file_dialogs::save_file(cx, dialog);
+            let doc_id = self.tabs[index].doc_id.clone();
+            cx.spawn(async move |this, cx| {
+                let Some(path) = task.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(i) = this.tabs.iter().position(|tab| tab.doc_id == doc_id) {
+                        this.save_tab_to_path(i, path, cx);
+                    }
+                });
+            })
+            .detach();
+            return false;
+        }
+        self.save_tab_to_path(index, existing_path.unwrap_or_default(), cx)
+    }
+
+    /// Write tab `index` to `target` and update its watcher, backups and
+    /// session. Returns `true` on success.
+    pub(super) fn save_tab_to_path(
+        &mut self,
+        index: usize,
+        target: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.tabs.get(index) else {
             return false;
         };
+        let view = tab.view.clone();
+        let existing_path = view.read(cx).state.path().map(|p| p.to_path_buf());
+        let old_backup_key = self.backup_key(tab, cx);
         let mut result: std::io::Result<()> = Ok(());
         view.update(cx, |view, _cx| {
             result = view.state.save_as(&target);
         });
         match result {
             Ok(()) => {
-                let fell_back = view.read(cx).state.would_fallback_to_utf8();
+                let fell_back = view.read(cx).state.last_save_fell_back();
                 npp_core::logging::info(
                     "file",
                     format!("saved {}", npp_core::logging::redact_path(&target)),
@@ -416,14 +479,20 @@ impl NotepadApp {
         settings: npp_core::pdf::PrintSettings,
         cx: &mut Context<Self>,
     ) {
+        let index = self
+            .tabs
+            .iter()
+            .position(|tab| tab.view == view)
+            .unwrap_or(self.active_index());
         let (text, name) = {
             let v = view.read(cx);
-            (
-                v.state.text(),
-                v.state
-                    .file_name()
-                    .unwrap_or_else(|| "untitled.txt".to_string()),
-            )
+            let custom = self.tabs.get(index).and_then(|t| t.custom_title.clone());
+            let file_name = v
+                .state
+                .file_name()
+                .or(custom)
+                .unwrap_or_else(|| "untitled.txt".to_string());
+            (v.state.text(), sanitize_suggested_file_name(&file_name))
         };
         let pdf = npp_core::pdf::text_to_pdf(&text, &name, Some(&settings));
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
@@ -441,8 +510,16 @@ impl NotepadApp {
                     "print",
                     format!("printed to {}", npp_core::logging::redact_path(&path)),
                 );
-                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                self.status_message = Some(format!("Printed to {}", path.display()));
+                let opened = super::shell_open::open_with_default_app(&path);
+                if let Err(err) = opened {
+                    npp_core::logging::error("print", format!("failed to open PDF: {err}"));
+                    self.status_message = Some(format!(
+                        "Printed to {} (open failed: {err})",
+                        path.display()
+                    ));
+                } else {
+                    self.status_message = Some(format!("Printed to {}", path.display()));
+                }
             }
             Err(err) => {
                 npp_core::logging::error("print", format!("print failed: {err}"));
@@ -653,6 +730,7 @@ impl NotepadApp {
             self.pending_close = Some(index);
             cx.notify();
         } else {
+            self.save_session(cx);
             cx.quit();
         }
     }
@@ -663,7 +741,60 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let saved = self.save_tab(index, false, cx);
+        let needs_dialog = self
+            .tabs
+            .get(index)
+            .map(|tab| {
+                let v = tab.view.read(cx);
+                v.state.path().is_none()
+            })
+            .unwrap_or(false);
+        if !needs_dialog {
+            let saved = self.save_tab(index, false, cx);
+            self.finish_confirm_save_and_close(index, saved, window, cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let default_name = sanitize_suggested_file_name(
+            &tab.view
+                .read(cx)
+                .state
+                .file_name()
+                .or_else(|| tab.custom_title.clone())
+                .unwrap_or_else(|| "untitled.txt".to_string()),
+        );
+        let doc_id = tab.doc_id.clone();
+        let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
+        if !self.config.default_dir.is_empty() {
+            dialog = dialog.set_directory(&self.config.default_dir);
+        }
+        let task = super::file_dialogs::save_file(cx, dialog);
+        cx.spawn_in(window, async move |this, cx| {
+            let path = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(i) = this.tabs.iter().position(|tab| tab.doc_id == doc_id) else {
+                    return;
+                };
+                let saved = match path {
+                    Some(path) => this.save_tab_to_path(i, path, cx),
+                    None => false,
+                };
+                this.finish_confirm_save_and_close(i, saved, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Continue the close/quit/workspace sequence after a save attempt.
+    fn finish_confirm_save_and_close(
+        &mut self,
+        index: usize,
+        saved: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending_quit {
             if saved {
                 // Saving during quit/workspace load keeps the tab open in the
@@ -718,6 +849,9 @@ impl NotepadApp {
     // ---- action handlers -------------------------------------------------
 
     pub(super) fn on_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.new_tab(cx);
         self.focus_active(window, cx);
         cx.notify();
@@ -729,15 +863,25 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         let mut dialog = rfd::FileDialog::new();
         if !self.config.default_dir.is_empty() {
             dialog = dialog.set_directory(&self.config.default_dir);
         }
-        if let Some(path) = super::file_dialogs::pick_file(dialog) {
-            self.open_path(path, cx);
-            self.focus_active(window, cx);
-        }
-        cx.notify();
+        let task = super::file_dialogs::pick_file(cx, dialog);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = task.await else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.open_path(path, cx);
+                this.focus_active(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Open a file from an absolute path (used by IPC and CLI).
@@ -751,6 +895,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.save_active(false, cx);
     }
 
@@ -760,16 +907,25 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.save_active(true, cx);
     }
 
     pub(super) fn on_open_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let dialog = rfd::FileDialog::new().add_filter("Notepad++ Workspace", &["npp-work"]);
-        let path = super::file_dialogs::pick_file(dialog);
-        if let Some(path) = path {
-            self.load_workspace(path, cx);
-        }
-        cx.notify();
+        let task = super::file_dialogs::pick_file(cx, dialog);
+        cx.spawn(async move |this, cx| {
+            let Some(path) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.load_workspace(path, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn on_save_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -830,33 +986,57 @@ impl NotepadApp {
     pub(super) fn save_workspace(&mut self, cx: &mut Context<Self>) {
         // Build session from current app state
         let session = self.current_session(cx);
-        let suggested_name = self
-            .tabs
-            .get(self.active_index())
-            .and_then(|t| t.view.read(cx).state.file_name())
-            .unwrap_or_else(|| "untitled".to_string());
+        let suggested_name = sanitize_suggested_file_name(
+            &self
+                .tabs
+                .get(self.active_index())
+                .and_then(|t| {
+                    t.view
+                        .read(cx)
+                        .state
+                        .file_name()
+                        .or_else(|| t.custom_title.clone())
+                })
+                .unwrap_or_else(|| "untitled".to_string()),
+        );
         let dialog = rfd::FileDialog::new()
             .set_file_name(format!("{}.npp-work", suggested_name))
             .add_filter("Notepad++ Workspace", &["npp-work"]);
-        let path = super::file_dialogs::save_file(dialog);
-        if let Some(path) = path {
-            let ws = npp_core::workspace::Workspace::from_session(&session, &suggested_name);
-            if let Err(e) = ws.save_to(&path) {
-                npp_core::logging::error(
-                    "workspace",
-                    format!(
-                        "failed to save {}: {e}",
-                        npp_core::logging::redact_path(&path)
-                    ),
-                );
-                self.status_message = Some(format!("Failed to save workspace: {e}"));
-            } else {
-                npp_core::logging::info(
-                    "workspace",
-                    format!("saved {}", npp_core::logging::redact_path(&path)),
-                );
-                self.status_message = Some(format!("Saved workspace: {}", path.display()));
-            }
+        let task = super::file_dialogs::save_file(cx, dialog);
+        cx.spawn(async move |this, cx| {
+            let Some(path) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.finish_save_workspace(path, &session, &suggested_name, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_save_workspace(
+        &mut self,
+        path: PathBuf,
+        session: &npp_core::Session,
+        suggested_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = npp_core::workspace::Workspace::from_session(session, suggested_name);
+        if let Err(e) = ws.save_to(&path) {
+            npp_core::logging::error(
+                "workspace",
+                format!(
+                    "failed to save {}: {e}",
+                    npp_core::logging::redact_path(&path)
+                ),
+            );
+            self.status_message = Some(format!("Failed to save workspace: {e}"));
+        } else {
+            npp_core::logging::info(
+                "workspace",
+                format!("saved {}", npp_core::logging::redact_path(&path)),
+            );
+            self.status_message = Some(format!("Saved workspace: {}", path.display()));
         }
         cx.notify();
     }
@@ -873,11 +1053,17 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         let active = self.active_index();
         self.request_close_tab(active, window, cx);
     }
 
     pub(super) fn on_next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         if self.tabs.len() > 1 {
             let next = (self.active_index() + 1) % self.tabs.len();
             self.set_focused_index(next);
@@ -887,6 +1073,9 @@ impl NotepadApp {
     }
 
     pub(super) fn on_prev_tab(&mut self, _: &PrevTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_dialog_open() {
+            return;
+        }
         if self.tabs.len() > 1 {
             let prev = (self.active_index() + self.tabs.len() - 1) % self.tabs.len();
             self.set_focused_index(prev);

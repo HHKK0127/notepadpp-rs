@@ -32,12 +32,12 @@ use crate::eol::Eol;
 /// Current on-disk config schema version.
 ///
 /// Bump when an existing field changes meaning or is removed so loaders can
-/// distinguish old files. Missing `schema_version` in older JSON files is
-/// treated as the current version by [`default_config_schema_version`].
+/// distinguish old files. Files without `schema_version` are treated as v1
+/// (the first JSON schema) and upgraded by [`Config::migrate`].
 pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 fn default_config_schema_version() -> u32 {
-    CONFIG_SCHEMA_VERSION
+    1
 }
 
 /// UI colour theme selection.
@@ -450,6 +450,10 @@ impl Config {
             yesno(self.remember_last_session)
         ));
         out.push_str(&format!(
+            "    <GUIConfig name=\"Edge\" column=\"{}\" />\n",
+            self.edge_column
+        ));
+        out.push_str(&format!(
             "    <GUIConfig name=\"DarkMode\" enable=\"{}\">{}</GUIConfig>\n",
             yesno(self.theme == ThemeMode::Dark),
             match self.theme {
@@ -465,6 +469,11 @@ impl Config {
 
 fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events::BytesStart<'_>) {
     match name {
+        "Edge" => {
+            if let Ok(column) = xml_attr(e, b"column").parse::<usize>() {
+                config.edge_column = column;
+            }
+        }
         "TabSetting" => {
             if let Ok(size) = xml_attr(e, b"size").parse::<usize>()
                 && size > 0
@@ -650,11 +659,19 @@ mod tests {
     }
 
     #[test]
-    fn missing_schema_version_defaults_to_current() {
-        let c: Config = serde_json::from_str("{\"tab_width\": 8}").unwrap();
+    fn missing_schema_version_is_migrated_as_v1() {
+        let dir = std::env::temp_dir().join(format!("npp-cfg-mig-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"tab_width":8,"edge_column":80}"#).unwrap();
+        let c = Config::load_from(&path).unwrap();
+        assert_eq!(c.tab_width, 8);
+        assert_eq!(c.edge_column, 0);
         assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
-        let round = serde_json::to_string(&c).unwrap();
+        let round = serde_json::to_string(&Config::default()).unwrap();
         assert!(round.contains(&format!("\"schema_version\":{CONFIG_SCHEMA_VERSION}")));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

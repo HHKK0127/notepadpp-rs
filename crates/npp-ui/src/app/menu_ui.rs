@@ -120,13 +120,20 @@ impl NotepadApp {
             }
             MenuCommand::OpenFolder => {
                 let dialog = rfd::FileDialog::new();
-                if let Some(dir) = super::file_dialogs::pick_folder(dialog) {
-                    self.folder_expanded.clear();
-                    self.folder_expanded.insert(dir.clone());
-                    self.folder_root = Some(dir);
-                    self.folder_open = true;
-                }
-                cx.notify();
+                let task = super::file_dialogs::pick_folder(cx, dialog);
+                cx.spawn(async move |this, cx| {
+                    let Some(dir) = task.await else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.folder_expanded.clear();
+                        this.folder_expanded.insert(dir.clone());
+                        this.folder_root = Some(dir);
+                        this.folder_open = true;
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
             MenuCommand::ToggleFolderPanel => {
                 self.folder_open = !self.folder_open;

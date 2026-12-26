@@ -83,6 +83,15 @@ impl DynamicPlugins {
             } else {
                 CStr::from_ptr(vtable.name).to_string_lossy().into_owned()
             };
+            if vtable.command_id as usize == 0
+                || vtable.command_label as usize == 0
+                || vtable.run as usize == 0
+            {
+                return Err("vtable contains a null function pointer".to_string());
+            }
+            if vtable.command_count == 0 || vtable.command_count > 4096 {
+                return Err(format!("invalid command_count {}", vtable.command_count));
+            }
             let mut commands = Vec::new();
             for i in 0..vtable.command_count {
                 let id_ptr = (vtable.command_id)(i);

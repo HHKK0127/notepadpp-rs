@@ -90,13 +90,26 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
         .unwrap_or("file");
 
     // 1. Open, write and fsync the temporary.  Retry with a new name if a
-    //    stale temporary from a reused PID already occupies it.
+    //    stale temporary from a reused PID already occupies it.  On Unix an
+    //    existing target's mode is applied at creation time so a private
+    //    file never exists as world-readable while being written.
+    #[cfg(unix)]
+    let existing_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&canonical)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o7777)
+    };
     let mut tmp_path = None;
     let mut file = None;
     for _ in 0..100 {
         let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
-        match open_new_temp(&candidate, &mode_policy) {
+        #[cfg(unix)]
+        let result = open_new_temp(&candidate, &mode_policy, existing_mode);
+        #[cfg(not(unix))]
+        let result = open_new_temp(&candidate, &mode_policy);
+        match result {
             Ok(f) => {
                 tmp_path = Some(candidate);
                 file = Some(f);
@@ -152,18 +165,37 @@ fn do_atomic_write(path: &Path, data: &[u8], mode_policy: ModePolicy) -> io::Res
     Ok(())
 }
 
-/// Create a new temporary file, applying 0o600 at creation on Unix when the
-/// mode policy is private (so the file is never temporarily world-readable).
-fn open_new_temp(path: &Path, mode_policy: &ModePolicy) -> io::Result<std::fs::File> {
+/// Create a new temporary file. On Unix, `Private` files and replacements of
+/// an existing file adopt the final mode at creation (so there is no window
+/// where data is readable with a broader mode than the target).
+#[cfg(unix)]
+fn open_new_temp(
+    path: &Path,
+    mode_policy: &ModePolicy,
+    existing_mode: Option<u32>,
+) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let desired = match mode_policy {
+        ModePolicy::Private => Some(0o600),
+        ModePolicy::Umask => existing_mode,
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
-    #[cfg(unix)]
-    if matches!(mode_policy, ModePolicy::Private) {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    if let Some(mode) = desired {
+        opts.mode(mode);
     }
-    #[cfg(not(unix))]
+    let file = opts.open(path)?;
+    if let Some(mode) = desired {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(mode));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_new_temp(path: &Path, mode_policy: &ModePolicy) -> io::Result<std::fs::File> {
     let _ = mode_policy;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     opts.open(path)
 }
 

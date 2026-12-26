@@ -37,12 +37,21 @@ pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
 
 /// Write length-prefixed raw path bytes followed by a zero-length EOF marker.
 fn write_path_list(stream: &mut impl Write, files: &[PathBuf]) -> std::io::Result<()> {
+    if files.len() >= MAX_PATHS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "too many paths",
+        ));
+    }
     for file in files {
         let bytes = path_to_bytes(file);
-        let len: u32 = bytes
-            .len()
-            .try_into()
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path too long"))?;
+        if bytes.is_empty() || bytes.len() > MAX_PATH_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid path length",
+            ));
+        }
+        let len = bytes.len() as u32;
         stream.write_all(&len.to_le_bytes())?;
         stream.write_all(&bytes)?;
     }
@@ -97,8 +106,8 @@ fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn path_to_bytes(p: &Path) -> Vec<u8> {
-    // Encode as WTF-8 (which Rust strings use internally) so non-BMP and
-    // unpaired surrogates survive the round trip.
+    // Paths are sent as UTF-8; unpaired surrogates (not representable in
+    // UTF-8) are converted lossily to U+FFFD. Non-BMP characters survive.
     p.to_string_lossy().as_bytes().to_vec()
 }
 

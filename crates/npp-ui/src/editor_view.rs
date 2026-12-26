@@ -2176,6 +2176,21 @@ impl EditorView {
         }
     }
 
+    fn on_mouse_up_out(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_selecting || self.rect_selecting || self.scrollbar_drag.is_some() {
+            self.is_selecting = false;
+            self.rect_selecting = false;
+            self.scrollbar_drag = None;
+            window.refresh();
+            cx.notify();
+        }
+    }
+
     fn on_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.dragging_text {
             if let Some(idx) = self.char_index_for_point(event.position, window) {
@@ -2603,6 +2618,7 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_click))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .child(if self.show_markdown_preview {
                 div()
                     .flex()

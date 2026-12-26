@@ -253,6 +253,18 @@ impl TextInput {
         cx.notify();
     }
 
+    fn on_mouse_up_out(
+        &mut self,
+        _: &gpui::MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selecting {
+            self.selecting = false;
+            cx.notify();
+        }
+    }
+
     fn changed(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.clamp_cursor();
         window.notify_text_input_changed(&self.focus_handle);
@@ -451,6 +463,7 @@ impl Render for TextInput {
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up_out))
             .child(InputElement { view: cx.entity() })
     }
 }

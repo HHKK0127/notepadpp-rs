@@ -145,6 +145,11 @@ impl PluginRegistry {
         out
     }
 
+    /// Whether a built-in plugin with this name is registered.
+    pub fn has_plugin(&self, plugin_name: &str) -> bool {
+        self.plugins.iter().any(|p| p.name() == plugin_name)
+    }
+
     /// Run a command by plugin name and command id.
     pub fn run(
         &self,

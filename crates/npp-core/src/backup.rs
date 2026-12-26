@@ -67,12 +67,13 @@ impl BackupManager {
         crate::atomic::atomic_write_private_str(&self.file(key), &json)
     }
 
-    /// Read the backup for `key`, if present.
+    /// Read the backup for `key`, if present. A corrupt backup is an error
+    /// (the caller can report it and leave the file for manual recovery).
     pub fn read(&self, key: &str) -> io::Result<Option<String>> {
         match fs::read_to_string(self.file(key)) {
-            Ok(raw) => Ok(serde_json::from_str::<BackupFile>(&raw)
-                .ok()
-                .map(|b| b.text)),
+            Ok(raw) => serde_json::from_str::<BackupFile>(&raw)
+                .map(|b| Some(b.text))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
@@ -185,6 +186,17 @@ mod tests {
         mgr.remove("/tmp/a.txt").unwrap();
         assert_eq!(mgr.read("/tmp/a.txt").unwrap(), None);
         assert!(mgr.list().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backup_is_reported_as_error() {
+        let (mgr, dir) = temp_manager();
+        mgr.write("/tmp/broken.txt", "data").unwrap();
+        let file = mgr.file("/tmp/broken.txt");
+        fs::write(&file, "not-json").unwrap();
+        let err = mgr.read("/tmp/broken.txt").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let _ = fs::remove_dir_all(&dir);
     }
 

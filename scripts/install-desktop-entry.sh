@@ -31,7 +31,7 @@ fi
 
 # Make `Exec=notepadpp-rs %F` resolvable when a local build exists.
 bin_dir="$HOME/.local/bin"
-if [ ! -e "$bin_dir/notepadpp-rs" ]; then
+if [ ! -e "$bin_dir/notepadpp-rs" ] && [ ! -L "$bin_dir/notepadpp-rs" ]; then
     for candidate in "$root/target/release/notepadpp-rs" "$root/target/debug/notepadpp-rs"; do
         if [ -x "$candidate" ]; then
             mkdir -p "$bin_dir"

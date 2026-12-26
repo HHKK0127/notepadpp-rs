@@ -71,6 +71,8 @@ struct LoggerState {
 }
 
 static LOGGER: Mutex<Option<LoggerState>> = Mutex::new(None);
+/// Serializes rotation + append across UI, IPC worker and panic-hook threads.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
 static PANIC_HOOK: Once = Once::new();
 
 /// Path of the active log file under `<config_dir>/logs/notepadpp-rs.log`.
@@ -94,12 +96,13 @@ fn log_dir_default() -> PathBuf {
 
 /// Initialize logging into an explicit directory (used by tests).
 pub fn init_in(log_dir: &Path, level: LogLevel) {
-    if let Ok(mut guard) = LOGGER.lock() {
-        *guard = Some(LoggerState {
-            level,
-            path: log_dir.join("notepadpp-rs.log"),
-        });
-    }
+    let mut guard = LOGGER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(LoggerState {
+        level,
+        path: log_dir.join("notepadpp-rs.log"),
+    });
 }
 
 /// Change the active verbosity without changing the log file.
@@ -122,8 +125,9 @@ pub fn set_level(level: LogLevel) {
 pub fn level() -> LogLevel {
     LOGGER
         .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|state| state.level))
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .as_ref()
+        .map(|state| state.level)
         .unwrap_or(LogLevel::Off)
 }
 
@@ -182,8 +186,12 @@ fn try_log_panic(message: &str) {
         Err(std::sync::TryLockError::WouldBlock) => None,
     };
     if let Some(path) = path {
+        // Do not deadlock if the panic happened while holding the write lock.
+        let Ok(_guard) = WRITE_LOCK.try_lock() else {
+            return;
+        };
         let line = format_log_line(LogLevel::Error, "panic", message);
-        append_line(&path, &line);
+        append_line_unlocked(&path, &line);
     }
 }
 
@@ -231,18 +239,41 @@ pub fn redact_path(path: &Path) -> String {
                 continue;
             }
             let root = root.trim_end_matches(['/', '\\']);
-            if text == root {
+            if text.len() == root.len() && path_prefix_matches(&text, root) {
                 return token.to_string();
             }
             for sep in ['/', '\\'] {
                 let prefix = format!("{root}{sep}");
-                if let Some(rest) = text.strip_prefix(&prefix) {
+                if let Some(rest) = strip_path_prefix(&text, &prefix) {
                     return format!("{token}{sep}{rest}");
                 }
             }
         }
     }
     text
+}
+
+fn path_prefix_matches(text: &str, prefix: &str) -> bool {
+    if cfg!(windows) {
+        text.eq_ignore_ascii_case(prefix)
+    } else {
+        text == prefix
+    }
+}
+
+fn strip_path_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    if cfg!(windows) {
+        if text.len() >= prefix.len()
+            && text.is_char_boundary(prefix.len())
+            && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            Some(&text[prefix.len()..])
+        } else {
+            None
+        }
+    } else {
+        text.strip_prefix(prefix)
+    }
 }
 
 fn level_name(level: LogLevel) -> &'static str {
@@ -261,25 +292,62 @@ fn format_log_line(level: LogLevel, target: &str, message: &str) -> String {
 }
 
 fn append_line(path: &Path, line: &str) {
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    append_line_with_limits(path, line, MAX_LOG_BYTES, MAX_LOG_GENERATIONS);
+}
+
+fn append_line_unlocked(path: &Path, line: &str) {
     append_line_with_limits(path, line, MAX_LOG_BYTES, MAX_LOG_GENERATIONS);
 }
 
 fn append_line_with_limits(path: &Path, line: &str, max_bytes: u64, generations: usize) {
-    if let Some(parent) = path.parent()
-        && fs::create_dir_all(parent).is_err()
-    {
+    let Some(parent) = path.parent() else {
         return;
+    };
+    if !parent.exists() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let bytes = line.len() + 1;
     if let Ok(meta) = fs::metadata(path) {
         let current = meta.len();
         if current > 0 && current + bytes as u64 > max_bytes {
             rotate(path, generations);
+            if fs::metadata(path)
+                .map(|m| m.len() > 0 && m.len() + bytes as u64 > max_bytes)
+                .unwrap_or(false)
+            {
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(path);
+            }
         }
     }
-    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) else {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let Ok(mut file) = opts.open(path) else {
         return;
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     let _ = writeln!(file, "{line}");
 }
 
