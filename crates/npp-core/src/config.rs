@@ -29,6 +29,17 @@ use serde::{Deserialize, Serialize};
 use crate::encoding::Encoding;
 use crate::eol::Eol;
 
+/// Current on-disk config schema version.
+///
+/// Bump when an existing field changes meaning or is removed so loaders can
+/// distinguish old files. Missing `schema_version` in older JSON files is
+/// treated as the current version by [`default_config_schema_version`].
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_config_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
 /// UI colour theme selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,6 +70,9 @@ impl ThemeMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// On-disk schema version (see [`CONFIG_SCHEMA_VERSION`]).
+    #[serde(default = "default_config_schema_version")]
+    pub schema_version: u32,
     /// `<GUIConfig name="TabSetting" size>`.
     pub tab_width: usize,
     /// `<GUIConfig name="TabSetting" replaceBySpace>`.
@@ -155,6 +169,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
             tab_width: 4,
             use_spaces: false,
             backspace_unindent: true,
@@ -564,6 +579,14 @@ mod tests {
             Config::from_xml("<NotepadPlus><GUIConfig name=\"DarkMode\" enable=\"no\">system</GUIConfig></NotepadPlus>").theme,
             ThemeMode::System
         );
+    }
+
+    #[test]
+    fn missing_schema_version_defaults_to_current() {
+        let c: Config = serde_json::from_str("{\"tab_width\": 8}").unwrap();
+        assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+        let round = serde_json::to_string(&c).unwrap();
+        assert!(round.contains("\"schema_version\":1"));
     }
 
     #[test]
