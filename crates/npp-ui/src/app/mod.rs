@@ -4,9 +4,9 @@ use std::path::PathBuf;
 
 use gpui::{
     App, AppContext, Bounds, ClickEvent, Context, ExternalPaths, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription,
-    Window, WindowAppearance, WindowBounds, WindowOptions, actions, div, prelude::*, px, relative,
-    rgb, rgba, size, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, QuitMode, Render, Subscription, Window,
+    WindowAppearance, WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, rgba, size,
+    uniform_list,
 };
 use gpui_platform::application;
 use npp_core::config::ThemeMode;
@@ -14,6 +14,9 @@ use npp_core::{Config, Direction, Encoding, Eol, Language, LanguageTable, Search
 use npp_editor::EditorState;
 
 use crate::editor_view::{self, EditorView};
+pub mod actions;
+pub use actions::*;
+
 use crate::fonts;
 use crate::helpers::*;
 use crate::text_input::{self, TextInput};
@@ -26,44 +29,6 @@ pub(crate) static CLIP_HISTORY: std::sync::Mutex<std::collections::VecDeque<Stri
 
 static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
-
-actions!(
-    notepad,
-    [
-        NewTab,
-        OpenFile,
-        SaveFile,
-        SaveFileAs,
-        Print,
-        CloseTab,
-        QuitApp,
-        NextTab,
-        PrevTab,
-        OpenFind,
-        OpenReplace,
-        OpenGoToLine,
-        FindNext,
-        FindPrev,
-        ConfirmGoToLine,
-        ConfirmSaveMacro,
-        ToggleFullScreen,
-        OpenFindInFiles,
-        RunCommand,
-        ClosePanel,
-        OpenSettings,
-        ToggleSplit,
-        ToggleOutline,
-        OpenColumnEditor,
-        MacroRecord,
-        MacroPlay,
-        CompareFiles,
-        ToggleDocumentMap,
-        OpenWorkspace,
-        SaveWorkspace,
-        NavigateBack,
-        NavigateForward,
-    ]
-);
 
 pub struct Tab {
     pub view: gpui::Entity<EditorView>,
@@ -116,29 +81,6 @@ impl Render for TabDragPreview {
     }
 }
 
-/// Commands whose key binding can be changed in the UI: `(id, label key, default)`.
-const REBINDABLE_KEYS: &[(&str, &str, &str)] = &[
-    ("new", "menu.new", "ctrl-n"),
-    ("open", "menu.open", "ctrl-o"),
-    ("save", "menu.save", "ctrl-s"),
-    ("save_as", "menu.save_as", "ctrl-shift-s"),
-    ("close_tab", "menu.close_tab", "ctrl-w"),
-    ("quit", "menu.exit", "ctrl-q"),
-    ("find", "menu.find", "ctrl-f"),
-    ("replace", "menu.replace", "ctrl-h"),
-    ("goto", "menu.goto", "ctrl-g"),
-    ("settings", "menu.settings_item", "ctrl-,"),
-    ("split", "menu.split", "ctrl-\\"),
-    ("outline", "menu.function_list", "ctrl-shift-o"),
-    ("document_map", "menu.document_map", "ctrl-shift-m"),
-    ("column_editor", "menu.column_editor", "alt-c"),
-    ("macro_record", "menu.macro_record", "ctrl-shift-r"),
-    ("macro_play", "menu.macro_play", "ctrl-shift-p"),
-    ("compare", "menu.compare", "alt-d"),
-    ("find_next", "menu.find_next", "f3"),
-    ("find_prev", "menu.find_prev", "shift-f3"),
-];
-
 /// Accent colours cycled by the "Tab Color" command.
 const TAB_COLORS: &[u32] = &[0x2F6FDE, 0x2FA84F, 0xE0A020, 0xD04040, 0x8040C0, 0x20A0A0];
 
@@ -158,126 +100,6 @@ const MENU_KEYS: [&str; 13] = [
     "menu.window",
     "menu.help",
 ];
-
-/// A command runnable from a menu.
-#[derive(Clone, PartialEq, Eq)]
-#[allow(dead_code)]
-enum MenuCommand {
-    New,
-    Open,
-    Save,
-    SaveAs,
-    CloseTab,
-    NextTab,
-    PrevTab,
-    Quit,
-    Undo,
-    Redo,
-    Cut,
-    Copy,
-    Paste,
-    SelectAll,
-    DuplicateLine,
-    DeleteLine,
-    MoveLineUp,
-    MoveLineDown,
-    Indent,
-    Unindent,
-    Find,
-    Replace,
-    FindNext,
-    FindPrev,
-    GoToLine,
-    ToggleBookmark,
-    NextBookmark,
-    PrevBookmark,
-    ClearBookmarks,
-    NextChange,
-    PrevChange,
-    ClearChangeHistory,
-    /// Open the document statistics dialog.
-    DocStatistics,
-    MarkAll,
-    ClearMarks,
-    SaveMacro,
-    PlayMacro(usize),
-    ManageMacros,
-    OpenRecent(usize),
-    ClearRecent,
-    UiLanguage,
-    KeyBindings,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    ToggleTabPin,
-    CycleTabColor,
-    Print,
-    PrintPreview,
-    /// Activate the tab at this index (Window menu).
-    ActivateTab(usize),
-    /// Open the About dialog.
-    About,
-    /// Toggle word wrap for the active document.
-    ToggleWordWrap,
-    /// Toggle the line-number gutter for the active document.
-    ToggleLineNumbers,
-    ToggleShowWhitespace,
-    ToggleShowEol,
-    /// Toggle the split-pane Markdown preview.
-    ToggleMarkdownPreview,
-    /// Toggle OS full screen.
-    FullScreen,
-    /// Toggle distraction-free mode.
-    DistractionFree,
-    /// Minimize the window.
-    MinimizeWindow,
-    /// Toggle maximize / restore for the window.
-    MaximizeWindow,
-    /// Close the window.
-    CloseWindow,
-    /// Open the Find in Files panel.
-    FindInFiles,
-    /// Open a folder in the tree panel.
-    OpenFolder,
-    /// Toggle the folder tree panel.
-    ToggleFolderPanel,
-    /// Open the Style Configurator.
-    StyleConfigurator,
-    CharPanel,
-    RemotePanel,
-    /// Open the User Defined Language manager.
-    UdlManager,
-    ToggleSplit,
-    ToggleOutline,
-    ToggleDocumentMap,
-    ColumnEditor,
-    MacroRecord,
-    MacroPlay,
-    Compare,
-    Settings,
-    Eol(Eol),
-    Encoding(Encoding),
-    Language(Language),
-    /// A greyed-out, non-clickable entry.
-    Disabled,
-    /// A horizontal separator line.
-    Separator,
-    /// A plugin command `(plugin_name, command_id)`.
-    /// Open a workspace file.
-    OpenWorkspace,
-    /// Save the current session as a workspace.
-    SaveWorkspace,
-    Plugin(String, String),
-    /// Open the Run dialog.
-    Run,
-}
-
-/// Which find-panel history dropdown is open.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HistoryKind {
-    Find,
-    Replace,
-}
 
 /// Nested picker inside the settings dialog.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8124,65 +7946,6 @@ fn load_localization(config: &Config) -> npp_core::Localization {
     // Legacy single-file override.
     let path = npp_core::Config::config_dir().join("lang.json");
     npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
-}
-
-fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap<String, String>) {
-    let kb = |id: &str, default: &'static str| -> &'static str {
-        match overrides.get(id) {
-            Some(key) => {
-                let static_key = crate::helpers::cache_key(key.clone());
-                if gpui::Keystroke::parse(static_key).is_ok() {
-                    static_key
-                } else {
-                    default
-                }
-            }
-            None => default,
-        }
-    };
-    cx.bind_keys([
-        KeyBinding::new(kb("new", "ctrl-n"), NewTab, None),
-        KeyBinding::new(kb("open", "ctrl-o"), OpenFile, None),
-        KeyBinding::new(kb("save", "ctrl-s"), SaveFile, None),
-        KeyBinding::new(kb("save_as", "ctrl-shift-s"), SaveFileAs, None),
-        KeyBinding::new(kb("print", "ctrl-p"), Print, None),
-        KeyBinding::new(kb("close", "ctrl-w"), CloseTab, None),
-        KeyBinding::new(kb("quit", "ctrl-q"), QuitApp, None),
-        KeyBinding::new(kb("find", "ctrl-f"), OpenFind, None),
-        KeyBinding::new(kb("find_next", "f3"), FindNext, None),
-        KeyBinding::new(kb("find_prev", "shift-f3"), FindPrev, None),
-        KeyBinding::new(kb("replace", "ctrl-h"), OpenReplace, None),
-        KeyBinding::new(kb("find_in_files", "ctrl-shift-f"), OpenFindInFiles, None),
-        KeyBinding::new(kb("goto", "ctrl-g"), OpenGoToLine, None),
-        KeyBinding::new(kb("next_tab", "ctrl-tab"), NextTab, None),
-        KeyBinding::new(kb("prev_tab", "ctrl-shift-tab"), PrevTab, None),
-        KeyBinding::new(kb("select_all", "ctrl-a"), editor_view::SelectAll, None),
-        KeyBinding::new(kb("undo", "ctrl-z"), editor_view::Undo, None),
-        KeyBinding::new(kb("redo", "ctrl-y"), editor_view::Redo, None),
-        KeyBinding::new(kb("cut", "ctrl-x"), editor_view::Cut, None),
-        KeyBinding::new(kb("copy", "ctrl-c"), editor_view::Copy, None),
-        KeyBinding::new(kb("paste", "ctrl-v"), editor_view::Paste, None),
-        KeyBinding::new(
-            kb("duplicate_line", "ctrl-d"),
-            editor_view::DuplicateLine,
-            None,
-        ),
-        KeyBinding::new(kb("delete_line", "ctrl-l"), editor_view::DeleteLine, None),
-        KeyBinding::new(
-            kb("move_line_up", "ctrl-shift-up"),
-            editor_view::MoveLineUp,
-            None,
-        ),
-        KeyBinding::new(
-            kb("move_line_down", "ctrl-shift-down"),
-            editor_view::MoveLineDown,
-            None,
-        ),
-        KeyBinding::new(kb("zoom_in", "ctrl-plus"), editor_view::ZoomIn, None),
-        KeyBinding::new(kb("zoom_out", "ctrl-minus"), editor_view::ZoomOut, None),
-        KeyBinding::new(kb("zoom_reset", "ctrl-0"), editor_view::ZoomReset, None),
-        KeyBinding::new(kb("toggle_split", "ctrl-backslash"), ToggleSplit, None),
-    ]);
 }
 
 pub fn run(files: Vec<PathBuf>) {
