@@ -274,6 +274,11 @@ impl NotepadApp {
         if self.tabs.is_empty() {
             self.active = 0;
             self.secondary = 0;
+            if self.config.tab_quit_on_empty {
+                self.save_session(cx);
+                cx.quit();
+                return;
+            }
             self.new_tab(cx);
         } else {
             if index < self.active {

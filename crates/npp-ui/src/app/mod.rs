@@ -1271,7 +1271,7 @@ impl Render for NotepadApp {
             .text_color(rgb(theme::text()))
             .children((!self.zen_mode).then(|| self.render_menu_bar(window, cx)))
             .children((!self.zen_mode).then(|| self.render_toolbar(cx)))
-            .children((!self.zen_mode).then(|| self.render_tab_bar(cx)))
+            .children((!self.zen_mode && !self.config.tab_hide).then(|| self.render_tab_bar(cx)))
             .children(external_change_callout)
             .child(
                 div()

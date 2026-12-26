@@ -202,9 +202,12 @@ impl NotepadApp {
 
     pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let wrap = self.config.multi_line_tab;
+        let vertical = self.config.tab_vertical;
+        let compact_len = self.config.tab_compact_label_len;
         let mut row = div()
             .flex()
-            .when(wrap, |d| d.flex_wrap())
+            .when(vertical, |d| d.flex_col().items_start())
+            .when(wrap && !vertical, |d| d.flex_wrap())
             .items_center()
             .min_h(px(30.0))
             .bg(rgb(theme::chrome_bg()))
@@ -241,6 +244,18 @@ impl NotepadApp {
                 })
                 .collect()
         };
+        let tab_labels: Vec<String> = tab_labels
+            .into_iter()
+            .map(|label| {
+                if compact_len > 0 && label.chars().count() > compact_len {
+                    let mut truncated: String = label.chars().take(compact_len).collect();
+                    truncated.push('…');
+                    truncated
+                } else {
+                    label
+                }
+            })
+            .collect();
 
         let active_tab = self.active_index();
         let close_button_enabled = self.config.tab_close_button;

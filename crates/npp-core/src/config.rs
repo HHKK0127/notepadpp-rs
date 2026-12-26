@@ -178,6 +178,18 @@ pub struct Config {
     /// Use the first line of an untitled document as its tab name.
     #[serde(default)]
     pub use_first_line_as_tab_name: bool,
+    /// Lay out the tab bar vertically.
+    #[serde(default)]
+    pub tab_vertical: bool,
+    /// Hide the tab bar.
+    #[serde(default)]
+    pub tab_hide: bool,
+    /// Quit when the last tab is closed instead of opening a new tab.
+    #[serde(default)]
+    pub tab_quit_on_empty: bool,
+    /// Truncate tab labels to this many characters (0 = full label).
+    #[serde(default)]
+    pub tab_compact_label_len: usize,
     /// Whether wrapped lines show a continuation marker in the gutter.
     #[serde(default = "default_true")]
     pub show_wrap_marker: bool,
@@ -234,6 +246,10 @@ impl Default for Config {
             tab_double_click2_close: false,
             tab_drag_and_drop: true,
             use_first_line_as_tab_name: false,
+            tab_vertical: false,
+            tab_hide: false,
+            tab_quit_on_empty: false,
+            tab_compact_label_len: 0,
             show_wrap_marker: false,
             show_markdown_preview: true,
             multi_instance: false,
@@ -516,14 +532,18 @@ impl Config {
             yesno(self.remember_last_session)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"TabBar\" dragAndDrop=\"{}\" drawTopBar=\"yes\" drawInactiveTab=\"yes\" reduce=\"yes\" closeButton=\"{}\" pinButton=\"{}\" showOnlyPinnedButton=\"{}\" buttonsOninactiveTabs=\"{}\" doubleClick2Close=\"{}\" vertical=\"no\" multiLine=\"{}\" hide=\"no\" quitOnEmpty=\"no\" />\n",
+            "        <GUIConfig name=\"TabBar\" dragAndDrop=\"{}\" drawTopBar=\"yes\" drawInactiveTab=\"yes\" reduce=\"yes\" closeButton=\"{}\" pinButton=\"{}\" showOnlyPinnedButton=\"{}\" buttonsOninactiveTabs=\"{}\" doubleClick2Close=\"{}\" vertical=\"{}\" multiLine=\"{}\" hide=\"{}\" quitOnEmpty=\"{}\" tabCompactLabelLen=\"{}\" />\n",
             yesno(self.tab_drag_and_drop),
             yesno(self.tab_close_button),
             yesno(self.tab_pin_button),
             yesno(self.tab_show_only_pinned_button),
             yesno(self.tab_buttons_on_inactive_tabs),
             yesno(self.tab_double_click2_close),
-            yesno(self.multi_line_tab)
+            yesno(self.tab_vertical),
+            yesno(self.multi_line_tab),
+            yesno(self.tab_hide),
+            yesno(self.tab_quit_on_empty),
+            self.tab_compact_label_len
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"DarkMode\" enable=\"{}\" enableWindowsMode=\"{}\" />\n",
@@ -627,10 +647,16 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 ),
                 (b"doubleClick2Close", &mut config.tab_double_click2_close),
                 (b"multiLine", &mut config.multi_line_tab),
+                (b"vertical", &mut config.tab_vertical),
+                (b"hide", &mut config.tab_hide),
+                (b"quitOnEmpty", &mut config.tab_quit_on_empty),
             ] {
                 if let Some(v) = xml_bool(e, attr) {
                     *field = v;
                 }
+            }
+            if let Ok(len) = xml_attr(e, b"tabCompactLabelLen").parse::<usize>() {
+                config.tab_compact_label_len = len.min(256);
             }
         }
         "DarkMode" => {

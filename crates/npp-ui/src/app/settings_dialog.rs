@@ -31,6 +31,10 @@ impl NotepadApp {
         let tab_drag = self.settings_draft.tab_drag_and_drop;
         let multi_instance = self.settings_draft.multi_instance;
         let first_line_tab_name = self.settings_draft.use_first_line_as_tab_name;
+        let tab_vertical = self.settings_draft.tab_vertical;
+        let tab_hide = self.settings_draft.tab_hide;
+        let tab_quit_empty = self.settings_draft.tab_quit_on_empty;
+        let tab_compact_len = self.settings_draft.tab_compact_label_len;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
@@ -469,6 +473,63 @@ impl NotepadApp {
                                             !this.settings_draft.use_first_line_as_tab_name;
                                         cx.notify();
                                     }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_vertical"),
+                                toggle_switch(
+                                    "set-tab-vertical",
+                                    tab_vertical,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_vertical =
+                                            !this.settings_draft.tab_vertical;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_hide"),
+                                toggle_switch(
+                                    "set-tab-hide",
+                                    tab_hide,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_hide =
+                                            !this.settings_draft.tab_hide;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_quit_on_empty"),
+                                toggle_switch(
+                                    "set-tab-quit-empty",
+                                    tab_quit_empty,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_quit_on_empty =
+                                            !this.settings_draft.tab_quit_on_empty;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_compact_label_len"),
+                                stepper(
+                                    tab_compact_len.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_compact_label_len = this
+                                            .settings_draft
+                                            .tab_compact_label_len
+                                            .saturating_sub(8);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_compact_label_len =
+                                            (this.settings_draft.tab_compact_label_len + 8)
+                                                .min(256);
+                                        cx.notify();
+                                    }),
+                                    "set-tab-len-dec",
+                                    "set-tab-len-inc",
                                 ),
                             ))
                             .child(settings_section(self.loc.get("section.new_docs")))
