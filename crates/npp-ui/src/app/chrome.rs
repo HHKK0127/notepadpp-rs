@@ -170,6 +170,36 @@ impl NotepadApp {
             ))
     }
 
+    /// Ctrl+wheel switches tabs (Shift+Ctrl+wheel jumps to first/last), matching
+    /// upstream Notepad++ TabBar wheel handling where scrolling is available.
+    fn on_tab_bar_scroll(
+        &mut self,
+        event: &gpui::ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y = match event.delta {
+            gpui::ScrollDelta::Lines(p) => p.y,
+            gpui::ScrollDelta::Pixels(p) => p.y.as_f32(),
+        };
+        if delta_y == 0.0 || !event.modifiers.control || self.tabs.len() < 2 {
+            return;
+        }
+        let count = self.tabs.len();
+        let current = self.active_index();
+        let next = if event.modifiers.shift {
+            if delta_y < 0.0 { count - 1 } else { 0 }
+        } else if delta_y < 0.0 {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        self.set_focused_index(next);
+        self.focus_active(window, cx);
+        self.save_session(cx);
+        cx.notify();
+    }
+
     pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let wrap = self.config.multi_line_tab;
         let mut row = div()
@@ -181,7 +211,8 @@ impl NotepadApp {
             .border_b_1()
             .border_color(rgb(theme::chrome_border()))
             .text_sm()
-            .text_color(rgb(theme::text()));
+            .text_color(rgb(theme::text()))
+            .on_scroll(cx.listener(Self::on_tab_bar_scroll));
 
         // Disambiguate tab titles: when two tabs share a file name, show just
         // enough trailing path components to tell them apart.
