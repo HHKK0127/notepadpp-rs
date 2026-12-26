@@ -23,6 +23,12 @@ impl NotepadApp {
         let font_size = self.settings_draft.font_size;
         let theme_mode = self.settings_draft.theme;
         let log_level = self.settings_draft.log_level;
+        let tab_close = self.settings_draft.tab_close_button;
+        let tab_pin = self.settings_draft.tab_pin_button;
+        let tab_inactive = self.settings_draft.tab_buttons_on_inactive_tabs;
+        let tab_only_pinned = self.settings_draft.tab_show_only_pinned_button;
+        let tab_dbl = self.settings_draft.tab_double_click2_close;
+        let tab_drag = self.settings_draft.tab_drag_and_drop;
         let default_eol = self.settings_draft.default_eol;
         let default_encoding = self.settings_draft.default_encoding;
         let default_language_name = self.settings_draft.default_language.clone();
@@ -374,6 +380,79 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_wrap_marker =
                                             !this.settings_draft.show_wrap_marker;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.tabbar")))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_close_button"),
+                                toggle_switch(
+                                    "set-tab-close-btn",
+                                    tab_close,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_close_button =
+                                            !this.settings_draft.tab_close_button;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_pin_button"),
+                                toggle_switch(
+                                    "set-tab-pin-btn",
+                                    tab_pin,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_pin_button =
+                                            !this.settings_draft.tab_pin_button;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_buttons_on_inactive"),
+                                toggle_switch(
+                                    "set-tab-inactive-btns",
+                                    tab_inactive,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_buttons_on_inactive_tabs =
+                                            !this.settings_draft.tab_buttons_on_inactive_tabs;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_show_only_pinned"),
+                                toggle_switch(
+                                    "set-tab-only-pinned",
+                                    tab_only_pinned,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_show_only_pinned_button =
+                                            !this.settings_draft.tab_show_only_pinned_button;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_double_click"),
+                                toggle_switch(
+                                    "set-tab-dblclk",
+                                    tab_dbl,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_double_click2_close =
+                                            !this.settings_draft.tab_double_click2_close;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_drag_drop"),
+                                toggle_switch(
+                                    "set-tab-drag",
+                                    tab_drag,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_drag_and_drop =
+                                            !this.settings_draft.tab_drag_and_drop;
                                         cx.notify();
                                     }),
                                 ),

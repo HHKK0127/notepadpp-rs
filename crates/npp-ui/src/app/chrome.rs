@@ -267,20 +267,27 @@ impl NotepadApp {
                     .h(px(30.0))
                     .px(px(10.0))
                     .cursor_pointer()
-                    .on_drag(
-                        TabDrag {
-                            index: i,
-                            title: drag_title,
-                        },
-                        |drag, _offset, _window, cx| {
-                            cx.new(|_| TabDragPreview {
-                                title: drag.title.clone(),
-                            })
-                        },
-                    )
-                    .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _window, cx| {
-                        this.move_tab(drag.index, i, cx);
-                    }))
+                    .when(self.config.tab_drag_and_drop, {
+                        let cx_drag = &mut *cx;
+                        move |el| {
+                            el.on_drag(
+                                TabDrag {
+                                    index: i,
+                                    title: drag_title,
+                                },
+                                |drag, _offset, _window, cx| {
+                                    cx.new(|_| TabDragPreview {
+                                        title: drag.title.clone(),
+                                    })
+                                },
+                            )
+                            .on_drop::<TabDrag>(cx_drag.listener(
+                                move |this, drag: &TabDrag, _window, cx| {
+                                    this.move_tab(drag.index, i, cx);
+                                },
+                            ))
+                        }
+                    })
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.click_count() >= 2 && double_click_close {
                             this.request_close_tab(i, window, cx);

@@ -147,7 +147,7 @@ impl EditorState {
             tab_width: 4,
             use_spaces: false,
             auto_indent: true,
-            backspace_unindent: true,
+            backspace_unindent: false,
             version: 0,
             change_line: 0,
             rectangular: false,
@@ -192,6 +192,23 @@ impl EditorState {
 
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         Ok(Self::from_document(Document::load(path)?))
+    }
+
+    /// Load a file honoring the configured encoding-detection switch.
+    pub fn load_with_options(
+        path: impl AsRef<Path>,
+        detect_encoding: bool,
+        fallback_encoding: Encoding,
+    ) -> io::Result<Self> {
+        let path = path.as_ref();
+        if detect_encoding {
+            return Self::load(path);
+        }
+        let bytes = std::fs::read(path)?;
+        let doc = Document::from_bytes_with_encoding(&bytes, fallback_encoding);
+        let mut state = Self::from_document(doc);
+        state.path = Some(path.to_path_buf());
+        Ok(state)
     }
 
     /// Save to the current path. Fails if the document has never been saved.

@@ -74,6 +74,22 @@ impl Document {
             .as_deref()
             .and_then(filevars::encoding_from_tag)
             .unwrap_or_else(|| encoding::detect_encoding(bytes));
+        Self::from_bytes_decoded(bytes, file_variables, encoding)
+    }
+
+    /// Build a document from raw bytes using `fallback` when no encoding tag
+    /// is present (used when "Detect encoding" is disabled).
+    pub fn from_bytes_with_encoding(bytes: &[u8], fallback: Encoding) -> Self {
+        let file_variables = filevars::parse(bytes);
+        let encoding = file_variables
+            .encoding
+            .as_deref()
+            .and_then(filevars::encoding_from_tag)
+            .unwrap_or(fallback);
+        Self::from_bytes_decoded(bytes, file_variables, encoding)
+    }
+
+    fn from_bytes_decoded(bytes: &[u8], file_variables: FileVariables, encoding: Encoding) -> Self {
         let decoded = encoding::decode(bytes, encoding);
         let (text, line_endings) = eol::split_line_endings(&decoded);
         let eol = line_endings

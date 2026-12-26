@@ -819,7 +819,11 @@ impl NotepadApp {
     /// Open `path` without touching the recent-files list (used by session
     /// restore). Returns whether it opened.
     fn open_path_inner(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        match EditorState::load(&path) {
+        match EditorState::load_with_options(
+            &path,
+            self.config.detect_encoding,
+            self.config.default_encoding,
+        ) {
             Ok(mut state) => {
                 state.set_tab_width(self.config.tab_width);
                 state.set_use_spaces(self.config.use_spaces);

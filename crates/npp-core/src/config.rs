@@ -34,7 +34,7 @@ use crate::eol::Eol;
 /// Bump when an existing field changes meaning or is removed so loaders can
 /// distinguish old files. Files without `schema_version` are treated as v1
 /// (the first JSON schema) and upgraded by [`Config::migrate`].
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 
 fn default_config_schema_version() -> u32 {
     1
@@ -172,6 +172,9 @@ pub struct Config {
     /// Double-clicking a tab closes it.
     #[serde(default)]
     pub tab_double_click2_close: bool,
+    /// Allow drag-and-drop reordering of tabs.
+    #[serde(default = "default_true")]
+    pub tab_drag_and_drop: bool,
     /// Whether wrapped lines show a continuation marker in the gutter.
     #[serde(default = "default_true")]
     pub show_wrap_marker: bool,
@@ -190,7 +193,7 @@ impl Default for Config {
             schema_version: CONFIG_SCHEMA_VERSION,
             tab_width: 4,
             use_spaces: false,
-            backspace_unindent: true,
+            backspace_unindent: false,
             auto_indent: true,
             default_eol: Eol::default_for_platform(),
             default_encoding: Encoding::Utf8,
@@ -204,7 +207,7 @@ impl Default for Config {
             font_size: 14.0,
             detect_encoding: true,
             auto_save: true,
-            auto_save_interval_secs: 30,
+            auto_save_interval_secs: 7,
             remember_last_session: true,
             recent_files: Vec::new(),
             max_recent_files: 10,
@@ -217,16 +220,17 @@ impl Default for Config {
             spell_check: false,
             show_whitespace: false,
             show_eol: false,
-            auto_close_brackets: true,
+            auto_close_brackets: false,
             edge_column: 0,
-            scroll_beyond_last_line: false,
+            scroll_beyond_last_line: true,
             multi_line_tab: false,
             tab_close_button: true,
             tab_pin_button: true,
             tab_buttons_on_inactive_tabs: false,
             tab_show_only_pinned_button: false,
             tab_double_click2_close: false,
-            show_wrap_marker: true,
+            tab_drag_and_drop: true,
+            show_wrap_marker: false,
             show_markdown_preview: true,
             multi_instance: false,
             recent_workspaces: Vec::new(),
@@ -325,8 +329,27 @@ impl Config {
             if self.edge_column == 80 {
                 self.edge_column = 0;
             }
-            self.schema_version = CONFIG_SCHEMA_VERSION;
         }
+        if self.schema_version < 3 {
+            // v0.1.x used defaults that differed from upstream Notepad++.
+            // Convert the old defaults to the upstream-compatible values.
+            if self.backspace_unindent {
+                self.backspace_unindent = false;
+            }
+            if !self.scroll_beyond_last_line {
+                self.scroll_beyond_last_line = true;
+            }
+            if self.auto_close_brackets {
+                self.auto_close_brackets = false;
+            }
+            if self.show_wrap_marker {
+                self.show_wrap_marker = false;
+            }
+            if self.auto_save_interval_secs == 30 {
+                self.auto_save_interval_secs = 7;
+            }
+        }
+        self.schema_version = CONFIG_SCHEMA_VERSION;
         self
     }
 
@@ -440,11 +463,17 @@ impl Config {
             .iter()
             .position(|(model, ..)| *model == self.default_language)
             .unwrap_or(0);
+        let edge = if self.edge_column > 0 {
+            format!("{} ", self.edge_column)
+        } else {
+            String::new()
+        };
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
         out.push_str("<NotepadPlus>\n");
+        out.push_str("    <GUIConfigs>\n");
         out.push_str(&format!(
-            "    <GUIConfig name=\"TabSetting\" replaceBySpace=\"{}\" size=\"{}\" backspaceUnindent=\"{}\" />\n",
+            "        <GUIConfig name=\"TabSetting\" replaceBySpace=\"{}\" size=\"{}\" backspaceUnindent=\"{}\" />\n",
             yesno(self.use_spaces),
             self.tab_width,
             yesno(self.backspace_unindent)
@@ -454,34 +483,42 @@ impl Config {
             _ => -1,
         };
         out.push_str(&format!(
-            "    <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" />\n"
+            "        <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" />\n"
         ));
         out.push_str(&format!(
-            "    <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" />\n",
+            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" />\n",
             showhide(self.show_line_numbers),
-            yesno(self.word_wrap)
+            yesno(self.word_wrap),
+            yesno(self.scroll_beyond_last_line),
+            showhide(self.show_wrap_marker),
+            showhide(self.show_whitespace),
+            showhide(self.show_eol),
+            edge
         ));
         out.push_str(&format!(
-            "    <GUIConfig name=\"DetectEncoding\">{}</GUIConfig>\n",
+            "        <GUIConfig name=\"DetectEncoding\">{}</GUIConfig>\n",
             yesno(self.detect_encoding)
         ));
         out.push_str(&format!(
-            "    <GUIConfig name=\"MRU\">{}</GUIConfig>\n",
+            "        <GUIConfig name=\"RememberLastSession\">{}</GUIConfig>\n",
             yesno(self.remember_last_session)
         ));
         out.push_str(&format!(
-            "    <GUIConfig name=\"Edge\" column=\"{}\" />\n",
-            self.edge_column
+            "        <GUIConfig name=\"TabBar\" dragAndDrop=\"{}\" drawTopBar=\"yes\" drawInactiveTab=\"yes\" reduce=\"yes\" closeButton=\"{}\" pinButton=\"{}\" showOnlyPinnedButton=\"{}\" buttonsOninactiveTabs=\"{}\" doubleClick2Close=\"{}\" vertical=\"no\" multiLine=\"{}\" hide=\"no\" quitOnEmpty=\"no\" />\n",
+            yesno(self.tab_drag_and_drop),
+            yesno(self.tab_close_button),
+            yesno(self.tab_pin_button),
+            yesno(self.tab_show_only_pinned_button),
+            yesno(self.tab_buttons_on_inactive_tabs),
+            yesno(self.tab_double_click2_close),
+            yesno(self.multi_line_tab)
         ));
         out.push_str(&format!(
-            "    <GUIConfig name=\"DarkMode\" enable=\"{}\">{}</GUIConfig>\n",
+            "        <GUIConfig name=\"DarkMode\" enable=\"{}\" enableWindowsMode=\"{}\" />\n",
             yesno(self.theme == ThemeMode::Dark),
-            match self.theme {
-                ThemeMode::Light => "light",
-                ThemeMode::Dark => "dark",
-                ThemeMode::System => "system",
-            }
+            yesno(self.theme == ThemeMode::System)
         ));
+        out.push_str("    </GUIConfigs>\n");
         out.push_str("</NotepadPlus>\n");
         out
     }
@@ -537,9 +574,56 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Some(v) = xml_showhide(e, b"lineNumberMargin") {
                 config.show_line_numbers = v;
             }
+            if let Some(v) = xml_bool(e, b"scrollBeyondLastLine") {
+                config.scroll_beyond_last_line = v;
+            }
+            if let Some(v) = xml_showhide(e, b"wrapSymbolShow") {
+                config.show_wrap_marker = v;
+            }
+            if let Some(v) = xml_showhide(e, b"whiteSpaceShow") {
+                config.show_whitespace = v;
+            }
+            if let Some(v) = xml_showhide(e, b"eolShow") {
+                config.show_eol = v;
+            }
+            if let Some(column) = xml_attr(e, b"edgeMultiColumnPos")
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<usize>().ok())
+            {
+                config.edge_column = column;
+            }
+        }
+        "TabBar" => {
+            for (attr, field) in [
+                (
+                    b"dragAndDrop" as &[u8],
+                    &mut config.tab_drag_and_drop as &mut bool,
+                ),
+                (b"closeButton", &mut config.tab_close_button),
+                (b"pinButton", &mut config.tab_pin_button),
+                (
+                    b"showOnlyPinnedButton",
+                    &mut config.tab_show_only_pinned_button,
+                ),
+                (
+                    b"buttonsOninactiveTabs",
+                    &mut config.tab_buttons_on_inactive_tabs,
+                ),
+                (b"doubleClick2Close", &mut config.tab_double_click2_close),
+                (b"multiLine", &mut config.multi_line_tab),
+            ] {
+                if let Some(v) = xml_bool(e, attr) {
+                    *field = v;
+                }
+            }
         }
         "DarkMode" => {
-            if let Some(v) = xml_bool(e, b"enable") {
+            if let Some(v) = xml_bool(e, b"enableWindowsMode")
+                && v
+            {
+                config.theme = ThemeMode::System;
+            } else if let Some(v) = xml_bool(e, b"enable") {
                 config.theme = if v { ThemeMode::Dark } else { ThemeMode::Light };
             }
         }
@@ -550,7 +634,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
 fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
     match name {
         "DetectEncoding" => config.detect_encoding = parse_bool(text, config.detect_encoding),
-        "MRU" => config.remember_last_session = parse_bool(text, config.remember_last_session),
+        "RememberLastSession" => {
+            config.remember_last_session = parse_bool(text, config.remember_last_session)
+        }
         "DarkMode" => {
             if let Some(mode) = ThemeMode::from_str_loose(text) {
                 config.theme = mode;
@@ -657,7 +743,10 @@ mod tests {
         assert_eq!(c.theme, ThemeMode::Light);
         assert!(!c.spell_check);
         assert_eq!(c.edge_column, 0);
-        assert!(!c.scroll_beyond_last_line);
+        assert!(c.scroll_beyond_last_line);
+        assert!(!c.backspace_unindent);
+        assert!(!c.auto_close_brackets);
+        assert_eq!(c.auto_save_interval_secs, 7);
     }
 
     #[test]
@@ -785,7 +874,7 @@ mod tests {
     <GUIConfig name="NewDocDefaultSettings" format="2" encoding="1" lang="0" codepage="-1" />
     <GUIConfig name="ScintillaPrimaryView" lineNumberMargin="hide" Wrap="yes" />
     <GUIConfig name="DetectEncoding">no</GUIConfig>
-    <GUIConfig name="MRU">no</GUIConfig>
+    <GUIConfig name="RememberLastSession">no</GUIConfig>
 </NotepadPlus>"#;
         let c = Config::from_xml(xml);
         assert_eq!(c.tab_width, 8);
