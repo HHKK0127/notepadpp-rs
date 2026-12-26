@@ -157,9 +157,10 @@ impl UdlDef {
             if self.case_ignored { "yes" } else { "no" }
         ));
         out.push_str(&format!(
-            "      <Keywords name=\"Comments\">{}</Keywords>\n",
+            "      <Keywords name=\"Comments\">{}</Keywords>\n    </Settings>\n",
             xml_escape(&comments)
         ));
+        out.push_str("    <KeywordLists>\n");
         for (class, words) in &self.keywords {
             out.push_str(&format!(
                 "      <Keywords name=\"{}\">{}</Keywords>\n",
@@ -167,7 +168,7 @@ impl UdlDef {
                 xml_escape(words)
             ));
         }
-        out.push_str("    </Settings>\n  </UserLang>\n</NotepadPlus>\n");
+        out.push_str("    </KeywordLists>\n    <Styles />\n  </UserLang>\n</NotepadPlus>\n");
         out
     }
 }
@@ -192,21 +193,29 @@ fn xml_escape(text: &str) -> String {
 #[derive(Debug, Clone, Default)]
 pub struct UdlTable {
     langs: Vec<UdlDef>,
+    /// Source file for each UDL (used by `delete_udl`).
+    #[allow(dead_code)]
+    sources: Vec<(UdlDef, Option<PathBuf>)>,
 }
 
 impl UdlTable {
     pub fn from_defs(langs: Vec<UdlDef>) -> Self {
-        Self { langs }
+        Self {
+            langs,
+            sources: Vec::new(),
+        }
     }
 
     /// Load from `~/.config/notepadpp-rs/userDefineLang.xml` and every
     /// `~/.config/notepadpp-rs/udl/*.xml`.
     pub fn load() -> Self {
         let dir = Config::config_dir();
-        let mut langs = Vec::new();
+        let mut sources: Vec<(UdlDef, Option<PathBuf>)> = Vec::new();
         let main = dir.join("userDefineLang.xml");
         if let Ok(text) = std::fs::read_to_string(&main) {
-            langs.extend(UdlDef::parse(&text));
+            for def in UdlDef::parse(&text) {
+                sources.push((def, Some(main.clone())));
+            }
         }
         let udl_dir = dir.join("udl");
         if let Ok(entries) = std::fs::read_dir(&udl_dir) {
@@ -222,11 +231,14 @@ impl UdlTable {
             paths.sort();
             for path in paths {
                 if let Ok(text) = std::fs::read_to_string(&path) {
-                    langs.extend(UdlDef::parse(&text));
+                    for def in UdlDef::parse(&text) {
+                        sources.push((def, Some(path.clone())));
+                    }
                 }
             }
         }
-        Self { langs }
+        let langs: Vec<UdlDef> = sources.iter().map(|(def, _)| def.clone()).collect();
+        Self { langs, sources }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -253,15 +265,36 @@ impl UdlTable {
         std::fs::create_dir_all(&dir)?;
         let file = format!("{}.xml", sanitize_file_name(&def.name));
         let path = dir.join(file);
-        crate::atomic::atomic_write_str(&path, &def.to_xml())?;
+        crate::atomic::atomic_write_private_str(&path, &def.to_xml())?;
         Ok(path)
     }
 
-    /// Delete the UDL file for `name` from the `udl` directory.
+    /// Delete the UDL file for `name`.  Handles both individual UDL files
+    /// (`udl/<name>.xml`) and entries embedded in `userDefineLang.xml`.
     pub fn delete_udl(name: &str) -> std::io::Result<()> {
+        let dir = Config::config_dir();
+
+        // Try the individual file first.
         let path = Self::udl_dir().join(format!("{}.xml", sanitize_file_name(name)));
         if path.exists() {
-            std::fs::remove_file(path)?;
+            return std::fs::remove_file(path);
+        }
+
+        // If not in a separate file, filter it from userDefineLang.xml.
+        let main = dir.join("userDefineLang.xml");
+        if let Ok(text) = std::fs::read_to_string(&main) {
+            let all = UdlDef::parse(&text);
+            let original_count = all.len();
+            let defs: Vec<UdlDef> = all.into_iter().filter(|d| d.name != name).collect();
+            if defs.len() < original_count {
+                // Some were removed — rewrite the file.
+                let mut out = String::new();
+                for def in &defs {
+                    out.push_str(&def.to_xml());
+                }
+                crate::atomic::atomic_write_private_str(&main, &out)?;
+                return Ok(());
+            }
         }
         Ok(())
     }
