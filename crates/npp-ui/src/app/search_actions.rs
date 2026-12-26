@@ -1,0 +1,565 @@
+//! Find, replace and go-to-line actions.
+
+use super::*;
+
+impl NotepadApp {
+    // ---- search / replace / go-to-line -----------------------------------
+
+    pub(super) fn current_options(&self, direction: Direction) -> SearchOptions {
+        SearchOptions {
+            match_case: self.match_case,
+            whole_word: self.whole_word,
+            regex: self.regex,
+            wrap_around: self.wrap_around,
+            search_in_selection: self.in_selection,
+            direction,
+            fold_kana: self.fold_kana,
+        }
+    }
+
+    pub(super) fn pattern(&self, cx: &Context<Self>) -> String {
+        self.find_input.read(cx).value().to_string()
+    }
+
+    pub(super) fn replacement(&self, cx: &Context<Self>) -> String {
+        self.replace_input.read(cx).value().to_string()
+    }
+
+    pub(super) fn focus_find_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.find_input.focus_handle(cx), cx);
+    }
+
+    /// Capture the current selection as the search scope when "In selection"
+    /// is enabled and no scope has been established yet.
+    pub(super) fn ensure_search_scope(
+        &mut self,
+        opts: &SearchOptions,
+        view: &gpui::Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) {
+        if opts.search_in_selection {
+            if !self.search_scope_ready {
+                let (start, end) = view.read(cx).state.selection();
+                self.search_scope = if start != end {
+                    Some((start, end))
+                } else {
+                    None
+                };
+                self.search_scope_ready = true;
+            }
+        } else {
+            self.search_scope = None;
+            self.search_scope_ready = false;
+        }
+    }
+
+    pub(super) fn active_scope(&self, opts: &SearchOptions) -> Option<(usize, usize)> {
+        if opts.search_in_selection {
+            self.search_scope
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn do_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.record_nav(cx);
+        self.incr_anchor = None;
+        self.match_count = None;
+        let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Find: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let opts = self.current_options(if forward {
+            Direction::Forward
+        } else {
+            Direction::Backward
+        });
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let (result, (sel_start, sel_end)) = {
+            let v = view.read(cx);
+            (
+                v.state.find_all_in_range(&pattern, &opts, scope),
+                v.state.selection(),
+            )
+        };
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
+        };
+        if matches.is_empty() {
+            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            cx.notify();
+            return;
+        }
+        let index = if forward {
+            matches
+                .iter()
+                .position(|&(start, _)| start >= sel_end)
+                .unwrap_or(0)
+        } else {
+            matches
+                .iter()
+                .rposition(|&(_, end)| end <= sel_start)
+                .unwrap_or(matches.len() - 1)
+        };
+        let (match_start, match_end) = matches[index];
+        let total = matches.len();
+        view.update(cx, |v, cx| {
+            v.state.set_selection(match_start, match_end);
+            v.set_search_highlights(matches, Some(index), cx);
+            v.reveal_cursor(cx);
+        });
+        self.status_message = Some(format!(
+            "Match {} of {} for \"{pattern}\"",
+            index + 1,
+            total
+        ));
+        cx.notify();
+    }
+
+    /// React to edits in the find field (incremental search).
+    pub(super) fn on_find_input_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let query = self.pattern(cx);
+        if query == self.last_find_query {
+            return;
+        }
+        if self.last_find_query.is_empty() && !query.is_empty() {
+            // Re-anchor when the query starts from empty.
+            self.incr_anchor = None;
+        }
+        self.last_find_query = query;
+        self.incremental_find(cx);
+    }
+
+    /// Highlight and select the first match at/after the anchor (incremental).
+    pub(super) fn incremental_find(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        if pattern.is_empty() {
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            self.status_message = None;
+            cx.notify();
+            return;
+        }
+        let anchor = match self.incr_anchor {
+            Some(a) => a,
+            None => {
+                let a = view.read(cx).state.selection().0;
+                self.incr_anchor = Some(a);
+                a
+            }
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope);
+        let matches = match result {
+            Ok(matches) => matches,
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+                view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+                cx.notify();
+                return;
+            }
+        };
+        if matches.is_empty() {
+            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
+            cx.notify();
+            return;
+        }
+        let index = matches
+            .iter()
+            .position(|&(start, _)| start >= anchor)
+            .unwrap_or(0);
+        let (match_start, match_end) = matches[index];
+        let total = matches.len();
+        view.update(cx, |v, cx| {
+            v.state.set_selection(match_start, match_end);
+            v.set_search_highlights(matches, Some(index), cx);
+            v.reveal_cursor(cx);
+        });
+        self.status_message = Some(format!(
+            "Match {} of {} for \"{pattern}\"",
+            index + 1,
+            total
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn do_count(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Count: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope);
+        match result {
+            Ok(matches) => {
+                let count = matches.len();
+                self.match_count = Some(count);
+                view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
+                self.status_message = Some(format!("Count: {count} match(es) for \"{pattern}\""));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Find failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Highlight all matches of the current pattern (persistent marks).
+    pub(super) fn do_mark_all(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let _ = self.config.save();
+        }
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Mark: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        match view
+            .read(cx)
+            .state
+            .find_all_in_range(&pattern, &opts, scope)
+        {
+            Ok(matches) => {
+                let count = matches.len();
+                view.update(cx, |v, cx| v.set_marks(matches, cx));
+                self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Mark failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remove all persistent search marks.
+    pub(super) fn do_clear_marks(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        {
+            view.update(cx, |v, cx| v.clear_marks(cx));
+        }
+        self.status_message = Some("Marks cleared".to_string());
+        cx.notify();
+    }
+
+    pub(super) fn do_replace(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let replacement = self.replacement(cx);
+            if !replacement.is_empty() {
+                self.config.push_replace_history(&replacement);
+            }
+            let _ = self.config.save();
+        }
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Replace: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.replacement(cx);
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+
+        let (selection, selected_text) = {
+            let v = view.read(cx);
+            (v.state.selection(), v.state.selected_text())
+        };
+        let mut matched: Option<String> = None;
+        if selection.0 != selection.1 && !selected_text.is_empty() {
+            let mut o = opts.clone();
+            o.search_in_selection = false;
+            match npp_core::find::find_all(&selected_text, &pattern, &o, None) {
+                Ok(ms) if ms.len() == 1 && ms[0].start == 0 && ms[0].end == selected_text.len() => {
+                    if let Ok((text, 1)) = npp_core::find::replace_all(
+                        &selected_text,
+                        &pattern,
+                        &replacement,
+                        &o,
+                        None,
+                    ) {
+                        matched = Some(text);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.status_message = Some(format!("Replace failed: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(new_text) = matched {
+            let old_len = selection.1 - selection.0;
+            let new_len = new_text.chars().count();
+            view.update(cx, |v, cx| v.replace_selection(&new_text, cx));
+            if let Some((scope_start, scope_end)) = self.search_scope {
+                let adjusted = (scope_end as isize + new_len as isize - old_len as isize)
+                    .max(scope_start as isize) as usize;
+                self.search_scope = Some((scope_start, adjusted));
+            }
+            self.status_message = Some("Replaced 1 occurrence".to_string());
+            let forward = !self.backward;
+            self.do_find(forward, cx);
+        } else {
+            let forward = !self.backward;
+            self.do_find(forward, cx);
+        }
+    }
+
+    pub(super) fn do_replace_all(&mut self, cx: &mut Context<Self>) {
+        let pattern = self.pattern(cx);
+        if !pattern.is_empty() {
+            self.config.push_find_history(&pattern);
+            let replacement = self.replacement(cx);
+            if !replacement.is_empty() {
+                self.config.push_replace_history(&replacement);
+            }
+            let _ = self.config.save();
+        }
+        if pattern.is_empty() {
+            self.find_open = true;
+            self.status_message = Some("Replace: enter a search pattern".to_string());
+            cx.notify();
+            return;
+        }
+        let replacement = self.replacement(cx);
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let opts = self.current_options(Direction::Forward);
+        self.ensure_search_scope(&opts, &view, cx);
+        let scope = self.active_scope(&opts);
+        let result = view.update(cx, |v, cx| {
+            let result = v
+                .state
+                .replace_all_in_range(&pattern, &replacement, &opts, scope);
+            if matches!(result, Ok(n) if n > 0) {
+                v.clear_search_highlights(cx);
+                v.reveal_cursor(cx);
+            }
+            result
+        });
+        match result {
+            Ok(count) => {
+                self.search_scope = None;
+                self.search_scope_ready = false;
+                self.status_message = Some(format!("Replaced {count} occurrence(s)"));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Replace failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn confirm_goto(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let raw = self.goto_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.status_message = Some("Go to line: enter a line number".to_string());
+            cx.notify();
+            return;
+        }
+        let line_count = view.read(cx).state.line_count();
+        let parsed = raw.parse::<usize>();
+        let line = match parsed {
+            Ok(n) if n >= 1 && n <= line_count => n,
+            _ => {
+                self.status_message =
+                    Some(format!("Line \"{raw}\" is out of range (1..={line_count})"));
+                cx.notify();
+                return;
+            }
+        };
+        let target = view
+            .read(cx)
+            .state
+            .line_char_range(line - 1)
+            .map(|(s, _)| s);
+        if let Some(char_idx) = target {
+            view.update(cx, |v, cx| {
+                v.state.set_cursor(char_idx, false);
+                v.reveal_cursor(cx);
+            });
+            self.status_message = Some(format!("Go to line {line}"));
+        }
+        self.goto_open = false;
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_open_find(
+        &mut self,
+        _: &OpenFind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_open = true;
+        self.replace_mode = false;
+        self.goto_open = false;
+        self.search_scope = None;
+        self.search_scope_ready = false;
+        self.incr_anchor = None;
+        self.last_find_query = self.pattern(cx);
+        self.focus_find_input(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_open_replace(
+        &mut self,
+        _: &OpenReplace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.find_open = true;
+        self.replace_mode = true;
+        self.goto_open = false;
+        self.search_scope = None;
+        self.search_scope_ready = false;
+        self.incr_anchor = None;
+        self.last_find_query = self.pattern(cx);
+        self.focus_find_input(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_open_goto_line(
+        &mut self,
+        _: &OpenGoToLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.goto_open = true;
+        self.goto_input.update(cx, |input, cx| input.clear(cx));
+        window.focus(&self.goto_input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn on_find_next(
+        &mut self,
+        _: &FindNext,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let forward = !self.backward;
+        self.do_find(forward, cx);
+    }
+
+    pub(super) fn on_find_prev(
+        &mut self,
+        _: &FindPrev,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let forward = self.backward;
+        self.do_find(forward, cx);
+    }
+
+    pub(super) fn on_confirm_goto_line(
+        &mut self,
+        _: &ConfirmGoToLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_goto(window, cx);
+    }
+
+    pub(super) fn on_open_find_in_files(
+        &mut self,
+        _: &OpenFindInFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_menu_command(MenuCommand::FindInFiles, window, cx);
+        window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
+    }
+}

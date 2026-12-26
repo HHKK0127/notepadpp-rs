@@ -1,0 +1,313 @@
+//! Menu bar, toolbar and tab bar rendering.
+
+use super::*;
+
+impl NotepadApp {
+    // ---- rendering -------------------------------------------------------
+
+    pub(super) fn render_menu_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let maximized = window.is_maximized();
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(28.0))
+            .px(px(8.0))
+            .bg(rgb(theme::chrome_bg()))
+            .border_b_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(MENU_KEYS.iter().enumerate().map(|(i, key)| {
+                        let label = self.loc.get(key).to_string();
+                        let bg = if self.menu_open == Some(i) {
+                            rgb(theme::hover_bg())
+                        } else {
+                            rgb(theme::chrome_bg())
+                        };
+                        div()
+                            .id(("menu", i))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded_md()
+                            .bg(bg)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::hover_bg())))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                this.menu_open = if this.menu_open == Some(i) {
+                                    None
+                                } else {
+                                    Some(i)
+                                };
+                                cx.notify();
+                            }))
+                            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                                if this.menu_open.is_some() && this.menu_open != Some(i) {
+                                    this.menu_open = Some(i);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(label)
+                    })),
+            )
+            .child(window_drag_handle())
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(window_control_button(
+                        "—".to_string(),
+                        "wc-minimize",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.minimize_window();
+                        }),
+                    ))
+                    .child(window_control_button(
+                        if maximized {
+                            "▣".to_string()
+                        } else {
+                            "▢".to_string()
+                        },
+                        "wc-maximize",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.zoom_window();
+                        }),
+                    ))
+                    .child(window_control_button(
+                        "✕".to_string(),
+                        "wc-close",
+                        cx.listener(|_this, _: &ClickEvent, window, _cx| {
+                            window.remove_window();
+                        }),
+                    )),
+            )
+    }
+
+    /// Build a tooltip handler showing the localized command name and the
+    /// shortcut currently bound to `id` (falling back to `default`).
+    pub(super) fn tooltip_for(
+        &self,
+        id: &str,
+        label_key: &str,
+        default: &str,
+    ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static {
+        let title = self.loc.get(label_key).to_string();
+        let shortcut = crate::components::format_shortcut(&self.current_key(id, default));
+        crate::components::Tooltip::for_action(title, shortcut)
+    }
+
+    pub(super) fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(30.0))
+            .px(px(8.0))
+            .bg(rgb(theme::chrome_bg()))
+            .border_b_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()))
+            .child(toolbar_button(
+                "New",
+                "tb-new",
+                self.tooltip_for("new", "menu.new", "ctrl-n"),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_new_tab(&NewTab, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Open",
+                "tb-open",
+                self.tooltip_for("open", "menu.open", "ctrl-o"),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_open_file(&OpenFile, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Save",
+                "tb-save",
+                self.tooltip_for("save", "menu.save", "ctrl-s"),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_save_file(&SaveFile, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Save As",
+                "tb-save-as",
+                self.tooltip_for("save_as", "menu.save_as", "ctrl-shift-s"),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_save_file_as(&SaveFileAs, window, cx)
+                }),
+            ))
+            .child(toolbar_button(
+                "Settings",
+                "tb-settings",
+                self.tooltip_for("settings", "menu.settings_item", "ctrl-,"),
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_open_settings(&OpenSettings, window, cx)
+                }),
+            ))
+    }
+
+    pub(super) fn render_tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let wrap = self.config.multi_line_tab;
+        let mut row = div()
+            .flex()
+            .when(wrap, |d| d.flex_wrap())
+            .items_center()
+            .min_h(px(30.0))
+            .bg(rgb(theme::chrome_bg()))
+            .border_b_1()
+            .border_color(rgb(theme::chrome_border()))
+            .text_sm()
+            .text_color(rgb(theme::text()));
+
+        // Disambiguate tab titles: when two tabs share a file name, show just
+        // enough trailing path components to tell them apart.
+        let tab_labels: Vec<String> = {
+            let paths: Vec<Option<std::path::PathBuf>> = self
+                .tabs
+                .iter()
+                .map(|t| {
+                    t.view
+                        .read(cx)
+                        .state
+                        .path()
+                        .map(std::path::Path::to_path_buf)
+                })
+                .collect();
+            let with_path: Vec<&std::path::Path> =
+                paths.iter().filter_map(|p| p.as_deref()).collect();
+            let mut disambiguated =
+                npp_core::disambiguate::disambiguate_paths(&with_path).into_iter();
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| match p {
+                    Some(_) => disambiguated.next().unwrap_or_default(),
+                    None => format!("new {}", self.tabs[i].untitled_id),
+                })
+                .collect()
+        };
+
+        for i in 0..self.tabs.len() {
+            let dirty = self.tabs[i].view.read(cx).state.is_dirty();
+            let title = tab_labels[i].clone();
+            let is_active = i == self.active || (self.split_open && i == self.secondary);
+            let bg = if is_active {
+                theme::tab_active_bg()
+            } else {
+                theme::tab_inactive_bg()
+            };
+            let pinned = self.tabs[i].pinned;
+            let color = self.tabs[i].color;
+            let mut title_text = title;
+            if pinned {
+                title_text = format!("◆ {title_text}");
+            }
+            let drag_title = if dirty {
+                format!("{title_text} ●")
+            } else {
+                title_text.clone()
+            };
+            let mut container = div()
+                .relative()
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .bg(rgb(bg))
+                .border_r_1()
+                .border_color(rgb(theme::chrome_border()));
+            if let Some(c) = color {
+                let accent = TAB_COLORS[(c as usize).min(TAB_COLORS.len() - 1)];
+                container = container.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(3.0))
+                        .bg(rgb(accent)),
+                );
+            }
+            let mut container = container.child(
+                div()
+                    .id(("tab", i))
+                    .flex()
+                    .items_center()
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .cursor_pointer()
+                    .on_drag(
+                        TabDrag {
+                            index: i,
+                            title: drag_title,
+                        },
+                        |drag, _offset, _window, cx| {
+                            cx.new(|_| TabDragPreview {
+                                title: drag.title.clone(),
+                            })
+                        },
+                    )
+                    .on_drop::<TabDrag>(cx.listener(move |this, drag: &TabDrag, _window, cx| {
+                        this.move_tab(drag.index, i, cx);
+                    }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.activate_tab(i, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(title_text)
+                            .children(dirty.then(|| {
+                                crate::components::Indicator::dot().color(theme::change_mark())
+                            })),
+                    ),
+            );
+            if !pinned {
+                container = container.child(
+                    crate::components::IconButton::new(("tab-close", i), "×")
+                        .style(crate::components::ButtonStyle::Transparent)
+                        .size(crate::components::ButtonSize::Compact)
+                        .tooltip(crate::components::Tooltip::text("Close tab"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.request_close_tab(i, window, cx)
+                        })),
+                );
+            }
+            row = row.child(container);
+        }
+
+        row.child(
+            div()
+                .id("tab-new")
+                .flex()
+                .items_center()
+                .h(px(30.0))
+                .px(px(10.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::hover_bg())))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.on_new_tab(&NewTab, window, cx)
+                }))
+                .child("+"),
+        )
+        .child(window_drag_handle())
+    }
+}
