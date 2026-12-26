@@ -519,6 +519,59 @@ impl NotepadApp {
         cx.notify();
     }
 
+    /// Fill the Find field from the selected text or word under the caret.
+    fn fill_find_from_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.config.fill_find_with_selected && !self.config.fill_find_select_caret {
+            return;
+        }
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let max_chars = self.config.fill_find_threshold.max(1);
+        let selected = {
+            let view = view.read(cx);
+            view.state.selected_text()
+        };
+        let text = if !selected.is_empty()
+            && !selected.contains('\n')
+            && selected.chars().count() <= max_chars
+            && self.config.fill_find_with_selected
+        {
+            selected
+        } else if self.config.fill_find_select_caret {
+            let view = view.read(cx);
+            let state = &view.state;
+            let selection = state.selection();
+            let all = state.text();
+            let chars: Vec<char> = all.chars().collect();
+            let pos = selection.0.min(chars.len());
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            if pos < chars.len() && !is_word(chars[pos]) {
+                String::new()
+            } else {
+                let mut start = pos;
+                while start > 0 && is_word(chars[start - 1]) {
+                    start -= 1;
+                }
+                let mut end = pos;
+                while end < chars.len() && is_word(chars[end]) {
+                    end += 1;
+                }
+                chars[start..end].iter().collect()
+            }
+        } else {
+            String::new()
+        };
+        if !text.is_empty() && text.chars().count() <= max_chars {
+            self.find_input
+                .update(cx, |input, cx| input.set_value(text, cx));
+        }
+    }
+
     pub(super) fn on_open_find(
         &mut self,
         _: &OpenFind,
@@ -534,6 +587,7 @@ impl NotepadApp {
         self.search_scope = None;
         self.search_scope_ready = false;
         self.incr_anchor = None;
+        self.fill_find_from_selection(cx);
         self.last_find_query = self.pattern(cx);
         self.focus_find_input(window, cx);
         cx.notify();
@@ -554,6 +608,7 @@ impl NotepadApp {
         self.search_scope = None;
         self.search_scope_ready = false;
         self.incr_anchor = None;
+        self.fill_find_from_selection(cx);
         self.last_find_query = self.pattern(cx);
         self.focus_find_input(window, cx);
         cx.notify();

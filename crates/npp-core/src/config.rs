@@ -251,6 +251,10 @@ fn default_recent_custom_length() -> i32 {
     -1
 }
 
+fn default_fill_find_threshold() -> usize {
+    1024
+}
+
 /// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
 /// keeps config/session/logs next to the executable.
 fn portable_config_dir() -> Option<PathBuf> {
@@ -314,6 +318,39 @@ pub struct Config {
     pub word_wrap: bool,
     /// `<GUIConfig name="ScintillaPrimaryView" lineNumberMargin>`.
     pub show_line_numbers: bool,
+    /// Show the border/edge vertical line.
+    #[serde(default = "default_true")]
+    pub show_border_edge: bool,
+    /// Show the bookmark margin strip.
+    #[serde(default = "default_true")]
+    pub show_bookmark_margin: bool,
+    /// Show change-history margin markers.
+    #[serde(default = "default_true")]
+    pub show_change_history_margin: bool,
+    /// Show change-history line indicators.
+    #[serde(default)]
+    pub show_change_history_indicator: bool,
+    /// Expand line-number margin width with the largest line number.
+    #[serde(default = "default_true")]
+    pub line_number_dynamic_width: bool,
+    /// Mark-all case sensitivity.
+    #[serde(default)]
+    pub mark_all_case_sensitive: bool,
+    /// Mark-all whole-word-only matching.
+    #[serde(default = "default_true")]
+    pub mark_all_word_only: bool,
+    /// Enable smart highlighting of the selected word.
+    #[serde(default = "default_true")]
+    pub smart_highlighting: bool,
+    /// Smart highlighting case sensitivity.
+    #[serde(default)]
+    pub smart_highlight_case_sensitive: bool,
+    /// Smart highlighting whole-word-only matching.
+    #[serde(default = "default_true")]
+    pub smart_highlight_word_only: bool,
+    /// Take smart-highlight options from the Find dialog.
+    #[serde(default)]
+    pub smart_highlight_use_find_settings: bool,
     /// Highlight the caret's line.
     #[serde(default)]
     pub highlight_active_line: HighlightActiveLineMode,
@@ -358,6 +395,39 @@ pub struct Config {
     pub font_size: f32,
     /// `<GUIConfig name="DetectEncoding">`.
     pub detect_encoding: bool,
+    /// Fill Find with the selected text when opening Find.
+    #[serde(default = "default_true")]
+    pub fill_find_with_selected: bool,
+    /// Select word under caret when nothing is selected.
+    #[serde(default = "default_true")]
+    pub fill_find_select_caret: bool,
+    /// Maximum selection length auto-filled into Find.
+    #[serde(default = "default_fill_find_threshold")]
+    pub fill_find_threshold: usize,
+    /// Use a monospaced font in the Find dialog.
+    #[serde(default)]
+    pub find_monospaced_font: bool,
+    /// Keep the Find dialog open after searching.
+    #[serde(default)]
+    pub find_dialog_always_visible: bool,
+    /// Show only one search-results entry per found line.
+    #[serde(default = "default_true")]
+    pub find_show_once_per_found_line: bool,
+    /// Prefer on-disk content over open buffers in Find in Files.
+    #[serde(default)]
+    pub fif_prefer_disk: bool,
+    /// Fill Find in Files directory from the active document.
+    #[serde(default)]
+    pub fill_find_dir_from_active_doc: bool,
+    /// Compact language menu.
+    #[serde(default = "default_true")]
+    pub language_menu_compact: bool,
+    /// Languages hidden from the Language menu.
+    #[serde(default)]
+    pub excluded_languages: Vec<String>,
+    /// Treat backslash as escape character for SQL.
+    #[serde(default)]
+    pub backslash_escape_sql: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
     /// Keep a `<file>.bak` copy of the previous file contents on save.
@@ -524,6 +594,17 @@ impl Default for Config {
             default_language: "normal".to_string(),
             word_wrap: false,
             show_line_numbers: true,
+            show_border_edge: true,
+            show_bookmark_margin: true,
+            show_change_history_margin: true,
+            show_change_history_indicator: false,
+            line_number_dynamic_width: true,
+            mark_all_case_sensitive: false,
+            mark_all_word_only: true,
+            smart_highlighting: true,
+            smart_highlight_case_sensitive: false,
+            smart_highlight_word_only: true,
+            smart_highlight_use_find_settings: false,
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
@@ -540,6 +621,17 @@ impl Default for Config {
             font_name: "monospace".to_string(),
             font_size: 14.0,
             detect_encoding: true,
+            fill_find_with_selected: true,
+            fill_find_select_caret: true,
+            fill_find_threshold: 1024,
+            find_monospaced_font: false,
+            find_dialog_always_visible: false,
+            find_show_once_per_found_line: true,
+            fif_prefer_disk: false,
+            fill_find_dir_from_active_doc: false,
+            language_menu_compact: true,
+            excluded_languages: Vec::new(),
+            backslash_escape_sql: false,
             auto_save: true,
             backup_on_save: false,
             backup_use_custom_dir: false,
@@ -894,14 +986,17 @@ impl Config {
             yesno(self.use_first_line_as_tab_name)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" />\n",
+            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" />\n",
             showhide(self.show_line_numbers),
+            yesno(self.line_number_dynamic_width),
+            showhide(self.show_bookmark_margin),
             yesno(self.word_wrap),
             yesno(self.scroll_beyond_last_line),
             showhide(self.show_wrap_marker),
             showhide(self.show_whitespace),
             showhide(self.show_eol),
             edge,
+            yesno(self.show_border_edge),
             self.highlight_active_line.xml_value(),
             self.highlight_active_line_frame_width.clamp(1, 6)
         ));
@@ -937,6 +1032,27 @@ impl Config {
             xml_escape(&self.backup_dir),
             yesno(self.auto_save),
             self.auto_save_interval_secs.saturating_mul(1000)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"MarkAll\" matchCase=\"{}\" wholeWordOnly=\"{}\" />\n",
+            yesno(self.mark_all_case_sensitive),
+            yesno(self.mark_all_word_only)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"SmartHighLight\" matchCase=\"{}\" wholeWordOnly=\"{}\" useFindSettings=\"{}\" onAnotherView=\"no\">{}</GUIConfig>\n",
+            yesno(self.smart_highlight_case_sensitive),
+            yesno(self.smart_highlight_word_only),
+            yesno(self.smart_highlight_use_find_settings),
+            yesno(self.smart_highlighting)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"Searching\" monospacedFontFindDlg=\"{}\" fillFindFieldWithSelected=\"{}\" fillFindFieldSelectCaret=\"{}\" findDlgAlwaysVisible=\"{}\" fillFindWhatThreshold=\"{}\" fillDirFieldFromActiveDoc=\"{}\" />\n",
+            yesno(self.find_monospaced_font),
+            yesno(self.fill_find_with_selected),
+            yesno(self.fill_find_select_caret),
+            yesno(self.find_dialog_always_visible),
+            self.fill_find_threshold.clamp(1, 16383),
+            yesno(self.fill_find_dir_from_active_doc)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
@@ -1076,6 +1192,15 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Ok(width) = xml_attr(e, b"currentLineFrameWidth").trim().parse::<u8>() {
                 config.highlight_active_line_frame_width = width.clamp(1, 6);
             }
+            if let Some(v) = xml_bool(e, b"lineNumberDynamicWidth") {
+                config.line_number_dynamic_width = v;
+            }
+            if let Some(v) = xml_showhide(e, b"bookMarkMargin") {
+                config.show_bookmark_margin = v;
+            }
+            if let Some(v) = xml_bool(e, b"borderEdge") {
+                config.show_border_edge = v;
+            }
         }
         "openSaveDir" => {
             if let Some(mode) = OpenSaveDirMode::from_str_loose(&xml_attr(e, b"value")) {
@@ -1144,6 +1269,48 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 && ms > 0
             {
                 config.auto_save_interval_secs = (ms / 1000).max(1);
+            }
+        }
+        "MarkAll" => {
+            if let Some(v) = xml_bool(e, b"matchCase") {
+                config.mark_all_case_sensitive = v;
+            }
+            if let Some(v) = xml_bool(e, b"wholeWordOnly") {
+                config.mark_all_word_only = v;
+            }
+        }
+        "SmartHighLight" => {
+            if let Some(v) = xml_bool(e, b"matchCase") {
+                config.smart_highlight_case_sensitive = v;
+            }
+            if let Some(v) = xml_bool(e, b"wholeWordOnly") {
+                config.smart_highlight_word_only = v;
+            }
+            if let Some(v) = xml_bool(e, b"useFindSettings") {
+                config.smart_highlight_use_find_settings = v;
+            }
+        }
+        "Searching" => {
+            if let Some(v) = xml_bool(e, b"monospacedFontFindDlg") {
+                config.find_monospaced_font = v;
+            }
+            if let Some(v) = xml_bool(e, b"fillFindFieldWithSelected") {
+                config.fill_find_with_selected = v;
+            }
+            if let Some(v) = xml_bool(e, b"fillFindFieldSelectCaret") {
+                config.fill_find_select_caret = v;
+            }
+            if let Some(v) = xml_bool(e, b"findDlgAlwaysVisible") {
+                config.find_dialog_always_visible = v;
+            }
+            if let Ok(threshold) = xml_attr(e, b"fillFindWhatThreshold")
+                .trim()
+                .parse::<usize>()
+            {
+                config.fill_find_threshold = threshold.clamp(1, 16383);
+            }
+            if let Some(v) = xml_bool(e, b"fillDirFieldFromActiveDoc") {
+                config.fill_find_dir_from_active_doc = v;
             }
         }
         "TabBar" => {
@@ -1227,6 +1394,9 @@ fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
             if let Some(mode) = AutoIndentMode::from_str_loose(text) {
                 config.auto_indent = mode;
             }
+        }
+        "SmartHighLight" => {
+            config.smart_highlighting = parse_bool(text, config.smart_highlighting);
         }
         _ => {}
     }
@@ -1721,5 +1891,52 @@ mod tests {
         assert!(!p.check_history_files);
         assert_eq!(p.print_settings, c.print_settings);
         assert!(!Config::from_xml(&c.to_xml()).check_history_files);
+    }
+
+    #[test]
+    fn xml_margins_highlighting_searching_roundtrip() {
+        let c = Config {
+            show_border_edge: false,
+            show_bookmark_margin: false,
+            line_number_dynamic_width: false,
+            mark_all_case_sensitive: true,
+            mark_all_word_only: false,
+            smart_highlighting: false,
+            smart_highlight_case_sensitive: true,
+            smart_highlight_word_only: false,
+            smart_highlight_use_find_settings: true,
+            fill_find_with_selected: false,
+            fill_find_select_caret: false,
+            fill_find_threshold: 500,
+            find_monospaced_font: true,
+            find_dialog_always_visible: true,
+            fill_find_dir_from_active_doc: true,
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("bookMarkMargin=\"hide\""));
+        assert!(xml.contains("borderEdge=\"no\""));
+        assert!(xml.contains("lineNumberDynamicWidth=\"no\""));
+        assert!(xml.contains("name=\"MarkAll\" matchCase=\"yes\" wholeWordOnly=\"no\""));
+        assert!(xml.contains("name=\"SmartHighLight\" matchCase=\"yes\""));
+        assert!(xml.contains("useFindSettings=\"yes\""));
+        assert!(xml.contains(">no</GUIConfig>"));
+        assert!(xml.contains("fillFindWhatThreshold=\"500\""));
+        let p = Config::from_xml(&xml);
+        assert!(!p.show_border_edge);
+        assert!(!p.show_bookmark_margin);
+        assert!(!p.line_number_dynamic_width);
+        assert!(p.mark_all_case_sensitive);
+        assert!(!p.mark_all_word_only);
+        assert!(!p.smart_highlighting);
+        assert!(p.smart_highlight_case_sensitive);
+        assert!(!p.smart_highlight_word_only);
+        assert!(p.smart_highlight_use_find_settings);
+        assert!(!p.fill_find_with_selected);
+        assert!(!p.fill_find_select_caret);
+        assert_eq!(p.fill_find_threshold, 500);
+        assert!(p.find_monospaced_font);
+        assert!(p.find_dialog_always_visible);
+        assert!(p.fill_find_dir_from_active_doc);
     }
 }

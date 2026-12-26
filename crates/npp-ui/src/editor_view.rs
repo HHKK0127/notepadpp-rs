@@ -184,6 +184,20 @@ pub struct EditorView {
     style_overrides: npp_core::UserStyles,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
+    /// Show the border/edge vertical line.
+    show_border_edge: bool,
+    /// Show bookmark markers in the gutter.
+    show_bookmark_margin: bool,
+    /// Show change-history markers in the gutter.
+    show_change_history_margin: bool,
+    /// Show change-history line indicators.
+    show_change_history_indicator: bool,
+    /// Enable smart highlighting of the selected word.
+    smart_highlighting: bool,
+    /// Smart highlight matches case.
+    smart_highlight_case_sensitive: bool,
+    /// Smart highlight matches whole words only.
+    smart_highlight_word_only: bool,
     /// How the caret's line is highlighted.
     highlight_active_line: HighlightActiveLineMode,
     /// Frame width in pixels for [`HighlightActiveLineMode::Frame`].
@@ -381,6 +395,13 @@ impl EditorView {
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
+            show_border_edge: true,
+            show_bookmark_margin: true,
+            show_change_history_margin: true,
+            show_change_history_indicator: false,
+            smart_highlighting: true,
+            smart_highlight_case_sensitive: false,
+            smart_highlight_word_only: true,
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
@@ -514,8 +535,45 @@ impl EditorView {
         (start, self.state.text_in_char_range(start, head))
     }
 
+    /// Set margin and edge display options.
+    pub fn set_margin_options(
+        &mut self,
+        show_border_edge: bool,
+        show_bookmark_margin: bool,
+        show_change_history_margin: bool,
+        show_change_history_indicator: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_border_edge = show_border_edge;
+        self.show_bookmark_margin = show_bookmark_margin;
+        self.show_change_history_margin = show_change_history_margin;
+        self.show_change_history_indicator = show_change_history_indicator;
+        cx.notify();
+    }
+
+    /// Set smart-highlight matching options and recompute the highlight.
+    pub fn set_smart_highlight_options(
+        &mut self,
+        enabled: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.smart_highlighting = enabled;
+        self.smart_highlight_case_sensitive = case_sensitive;
+        self.smart_highlight_word_only = whole_word;
+        self.smart_cache = None;
+        self.refresh_smart_highlight();
+        cx.notify();
+    }
+
     /// Recompute the smart highlight (occurrences of the selected word).
     fn refresh_smart_highlight(&mut self) {
+        if !self.smart_highlighting {
+            self.smart_word = None;
+            self.smart_matches.clear();
+            return;
+        }
         let (start, end) = self.state.selection();
         if start == end || self.state.char_len() > 2_000_000 {
             self.smart_word = None;
@@ -541,8 +599,8 @@ impl EditorView {
             return;
         }
         let opts = npp_core::SearchOptions {
-            match_case: false,
-            whole_word: true,
+            match_case: self.smart_highlight_case_sensitive,
+            whole_word: self.smart_highlight_word_only,
             ..Default::default()
         };
         let matches = self.state.find_all(&text, &opts).unwrap_or_default();
@@ -3229,7 +3287,11 @@ impl Element for EditorElement {
                 }
             }
 
-            if start == 0 && view.state.is_changed(line) {
+            if start == 0
+                && view.state.is_changed(line)
+                && view.show_change_history_margin
+                && view.show_change_history_indicator
+            {
                 changed.push(fill(
                     Bounds::new(
                         point(bounds.left() + gutter - px(3.0), row_top),
@@ -3239,7 +3301,7 @@ impl Element for EditorElement {
                 ));
             }
 
-            if start == 0 && view.state.is_bookmarked(line) {
+            if start == 0 && view.state.is_bookmarked(line) && view.show_bookmark_margin {
                 bookmarks.push(fill(
                     Bounds::new(
                         point(
@@ -3554,7 +3616,11 @@ impl Element for EditorElement {
         for quad in prepaint.active_line_frame.drain(..) {
             window.paint_quad(quad);
         }
-        if self.view.read(cx).edge_column > 0 {
+        let edge_enabled = {
+            let view = self.view.read(cx);
+            view.edge_column > 0 && view.show_border_edge
+        };
+        if edge_enabled {
             let char_w = prepaint.char_width;
             let ec = self.view.read(cx).edge_column;
             let x = bounds.left() + prepaint.gutter + ec as f32 * char_w - prepaint.scroll_x;

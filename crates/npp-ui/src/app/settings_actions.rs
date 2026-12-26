@@ -131,6 +131,13 @@ impl NotepadApp {
         let font_size = self.config.font_size;
         let highlight_active_line = self.config.highlight_active_line;
         let highlight_frame_width = self.config.highlight_active_line_frame_width as usize;
+        let show_border_edge = self.config.show_border_edge;
+        let show_bookmark_margin = self.config.show_bookmark_margin;
+        let show_change_history_margin = self.config.show_change_history_margin;
+        let show_change_history_indicator = self.config.show_change_history_indicator;
+        let smart_highlighting = self.config.smart_highlighting;
+        let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
+        let smart_highlight_word_only = self.config.smart_highlight_word_only;
         let auto_completion = self.config.auto_completion;
         let auto_completion_min_chars = self.config.auto_completion_min_chars;
         let completion_enter_confirm = self.config.auto_completion_enter_confirm;
@@ -153,6 +160,19 @@ impl NotepadApp {
                 view.set_font(&font_name, font_size, cx);
                 view.set_highlight_active_line(highlight_active_line, cx);
                 view.set_highlight_active_line_frame_width(highlight_frame_width, cx);
+                view.set_margin_options(
+                    show_border_edge,
+                    show_bookmark_margin,
+                    show_change_history_margin,
+                    show_change_history_indicator,
+                    cx,
+                );
+                view.set_smart_highlight_options(
+                    smart_highlighting,
+                    smart_highlight_case_sensitive,
+                    smart_highlight_word_only,
+                    cx,
+                );
                 view.set_auto_completion(auto_completion, cx);
                 view.set_auto_completion_min_chars(auto_completion_min_chars, cx);
                 view.set_completion_enter_confirm(completion_enter_confirm, cx);

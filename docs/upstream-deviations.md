@@ -50,15 +50,23 @@
   印刷設定の永続化（用紙・フォントサイズ・余白）
 - config.xml の Backup / auto-completion / openSaveDir / History /
   CheckHistoryFiles の読み書き
+- Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定
+- Highlighting: MarkAll / SmartHighLight の大文字小文字・単語単位・検索設定連動
+- Searching: 選択/カーソル語の検索欄自動入力、閾値、等幅フォント、常時表示、
+  1行1件、ディスク優先、現在文書ディレクトリ補完の設定
+- Language: コンパクト表示・SQL バックスラッシュ・除外言語リスト設定
 ```
 
 ### 残差（未実装）
 
 ```text
 - 上流ページ: Indentation 言語別 / Editing 1・2 /
-  Margins・Border・Edge 詳細 / Highlighting / Searching /
-  Language / Multi-Instance & Date 詳細 / Delimiter / Performance /
+  Multi-Instance & Date 詳細 / Delimiter / Performance /
   Cloud & Link / Search Engine
+- Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画
+- Highlighting のタグマッチングハイライト
+- Searching の検索結果1行1件表示・例外オプションの一部挙動反映
+- Language の除外言語 UI と言語メニューへの反映
 - Recent Files のサブメニュー表示（設定は保存するがメニューはフラット表示）
 ```
 

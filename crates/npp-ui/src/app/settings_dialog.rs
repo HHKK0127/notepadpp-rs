@@ -67,6 +67,28 @@ impl NotepadApp {
         let print_paper = self.settings_draft.print_settings.paper;
         let print_font_size = self.settings_draft.print_settings.font_size;
         let print_margin = self.settings_draft.print_settings.margin_top;
+        let show_border_edge = self.settings_draft.show_border_edge;
+        let show_bookmark_margin = self.settings_draft.show_bookmark_margin;
+        let show_change_history_margin = self.settings_draft.show_change_history_margin;
+        let show_change_history_indicator = self.settings_draft.show_change_history_indicator;
+        let line_number_dynamic_width = self.settings_draft.line_number_dynamic_width;
+        let mark_all_case_sensitive = self.settings_draft.mark_all_case_sensitive;
+        let mark_all_word_only = self.settings_draft.mark_all_word_only;
+        let smart_highlighting = self.settings_draft.smart_highlighting;
+        let smart_highlight_case_sensitive = self.settings_draft.smart_highlight_case_sensitive;
+        let smart_highlight_word_only = self.settings_draft.smart_highlight_word_only;
+        let smart_highlight_use_find_settings =
+            self.settings_draft.smart_highlight_use_find_settings;
+        let fill_find_with_selected = self.settings_draft.fill_find_with_selected;
+        let fill_find_select_caret = self.settings_draft.fill_find_select_caret;
+        let fill_find_threshold = self.settings_draft.fill_find_threshold;
+        let find_monospaced_font = self.settings_draft.find_monospaced_font;
+        let find_dialog_always_visible = self.settings_draft.find_dialog_always_visible;
+        let find_show_once_per_found_line = self.settings_draft.find_show_once_per_found_line;
+        let fif_prefer_disk = self.settings_draft.fif_prefer_disk;
+        let fill_find_dir_from_active_doc = self.settings_draft.fill_find_dir_from_active_doc;
+        let language_menu_compact = self.settings_draft.language_menu_compact;
+        let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
 
         let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
             .iter()
@@ -580,6 +602,272 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_wrap_marker =
                                             !this.settings_draft.show_wrap_marker;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.margins_edge")))
+                            .child(settings_row(
+                                self.loc.get("settings.border_edge"),
+                                toggle_switch(
+                                    "set-border-edge",
+                                    show_border_edge,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_border_edge =
+                                            !this.settings_draft.show_border_edge;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.bookmark_margin"),
+                                toggle_switch(
+                                    "set-bookmark-margin",
+                                    show_bookmark_margin,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_bookmark_margin =
+                                            !this.settings_draft.show_bookmark_margin;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.change_margin"),
+                                toggle_switch(
+                                    "set-change-margin",
+                                    show_change_history_margin,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_change_history_margin =
+                                            !this.settings_draft.show_change_history_margin;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.change_indicator"),
+                                toggle_switch(
+                                    "set-change-indicator",
+                                    show_change_history_indicator,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.show_change_history_indicator =
+                                            !this.settings_draft.show_change_history_indicator;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.line_number_dynamic"),
+                                toggle_switch(
+                                    "set-linenum-dynamic",
+                                    line_number_dynamic_width,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.line_number_dynamic_width =
+                                            !this.settings_draft.line_number_dynamic_width;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.highlighting")))
+                            .child(settings_row(
+                                self.loc.get("settings.mark_all_case"),
+                                toggle_switch(
+                                    "set-markall-case",
+                                    mark_all_case_sensitive,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.mark_all_case_sensitive =
+                                            !this.settings_draft.mark_all_case_sensitive;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.mark_all_word"),
+                                toggle_switch(
+                                    "set-markall-word",
+                                    mark_all_word_only,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.mark_all_word_only =
+                                            !this.settings_draft.mark_all_word_only;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.smart_highlighting"),
+                                toggle_switch(
+                                    "set-smart-highlight",
+                                    smart_highlighting,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.smart_highlighting =
+                                            !this.settings_draft.smart_highlighting;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.smart_case"),
+                                toggle_switch(
+                                    "set-smart-case",
+                                    smart_highlight_case_sensitive,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.smart_highlight_case_sensitive =
+                                            !this.settings_draft.smart_highlight_case_sensitive;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.smart_word"),
+                                toggle_switch(
+                                    "set-smart-word",
+                                    smart_highlight_word_only,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.smart_highlight_word_only =
+                                            !this.settings_draft.smart_highlight_word_only;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.smart_find"),
+                                toggle_switch(
+                                    "set-smart-find",
+                                    smart_highlight_use_find_settings,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.smart_highlight_use_find_settings =
+                                            !this.settings_draft.smart_highlight_use_find_settings;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.searching")))
+                            .child(settings_row(
+                                self.loc.get("settings.fill_find_selected"),
+                                toggle_switch(
+                                    "set-fill-find-sel",
+                                    fill_find_with_selected,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fill_find_with_selected =
+                                            !this.settings_draft.fill_find_with_selected;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.fill_find_caret"),
+                                toggle_switch(
+                                    "set-fill-find-caret",
+                                    fill_find_select_caret,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fill_find_select_caret =
+                                            !this.settings_draft.fill_find_select_caret;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.fill_find_threshold"),
+                                stepper(
+                                    fill_find_threshold.to_string(),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fill_find_threshold = this
+                                            .settings_draft
+                                            .fill_find_threshold
+                                            .saturating_sub(100)
+                                            .clamp(1, 16383);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fill_find_threshold =
+                                            (this.settings_draft.fill_find_threshold + 100)
+                                                .clamp(1, 16383);
+                                        cx.notify();
+                                    }),
+                                    "set-fill-find-threshold-dec",
+                                    "set-fill-find-threshold-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.find_monospaced"),
+                                toggle_switch(
+                                    "set-find-mono",
+                                    find_monospaced_font,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.find_monospaced_font =
+                                            !this.settings_draft.find_monospaced_font;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.find_always_visible"),
+                                toggle_switch(
+                                    "set-find-always",
+                                    find_dialog_always_visible,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.find_dialog_always_visible =
+                                            !this.settings_draft.find_dialog_always_visible;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.find_once_per_line"),
+                                toggle_switch(
+                                    "set-find-once",
+                                    find_show_once_per_found_line,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.find_show_once_per_found_line =
+                                            !this.settings_draft.find_show_once_per_found_line;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.fif_prefer_disk"),
+                                toggle_switch(
+                                    "set-fif-disk",
+                                    fif_prefer_disk,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fif_prefer_disk =
+                                            !this.settings_draft.fif_prefer_disk;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.fill_dir_active_doc"),
+                                toggle_switch(
+                                    "set-fif-dir-active",
+                                    fill_find_dir_from_active_doc,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.fill_find_dir_from_active_doc =
+                                            !this.settings_draft.fill_find_dir_from_active_doc;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_section(self.loc.get("section.language")))
+                            .child(settings_row(
+                                self.loc.get("settings.language_menu_compact"),
+                                toggle_switch(
+                                    "set-lang-compact",
+                                    language_menu_compact,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.language_menu_compact =
+                                            !this.settings_draft.language_menu_compact;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backslash_sql"),
+                                toggle_switch(
+                                    "set-sql-backslash",
+                                    backslash_escape_sql,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.backslash_escape_sql =
+                                            !this.settings_draft.backslash_escape_sql;
                                         cx.notify();
                                     }),
                                 ),
