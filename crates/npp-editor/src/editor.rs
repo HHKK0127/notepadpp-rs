@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use npp_core::config::AutoIndentMode;
 use npp_core::filevars::FileVariables;
 use npp_core::find::{self, Direction, FindError, SearchOptions};
 use npp_core::{Document, Encoding, Eol, Language, detect_language};
@@ -103,7 +104,7 @@ pub struct EditorState {
     dirty: bool,
     tab_width: usize,
     use_spaces: bool,
-    auto_indent: bool,
+    auto_indent: AutoIndentMode,
     /// Backspace removes leading whitespace up to the previous tab stop.
     backspace_unindent: bool,
     /// Bumped on every text change (used to invalidate the syntax cache).
@@ -146,7 +147,7 @@ impl EditorState {
             dirty: false,
             tab_width: 4,
             use_spaces: false,
-            auto_indent: true,
+            auto_indent: AutoIndentMode::Advanced,
             backspace_unindent: false,
             version: 0,
             change_line: 0,
@@ -338,11 +339,13 @@ impl EditorState {
         self.use_spaces = use_spaces;
     }
 
-    pub fn auto_indent(&self) -> bool {
+    /// Current auto-indent mode.
+    pub fn auto_indent(&self) -> AutoIndentMode {
         self.auto_indent
     }
 
-    pub fn set_auto_indent(&mut self, auto_indent: bool) {
+    /// Set the auto-indent mode.
+    pub fn set_auto_indent(&mut self, auto_indent: AutoIndentMode) {
         self.auto_indent = auto_indent;
     }
 
@@ -1219,7 +1222,7 @@ impl EditorState {
         if self.read_only {
             return;
         }
-        if !self.auto_indent {
+        if self.auto_indent == AutoIndentMode::None {
             self.insert_str("\n");
             return;
         }
@@ -1234,8 +1237,9 @@ impl EditorState {
         // Python, a trailing colon).
         let last = before.trim_end().chars().last();
         let is_python = self.language.lexer() == "python";
-        let opens =
-            matches!(last, Some('{') | Some('[') | Some('(')) || (is_python && last == Some(':'));
+        let opens = self.auto_indent == AutoIndentMode::Advanced
+            && (matches!(last, Some('{') | Some('[') | Some('('))
+                || (is_python && last == Some(':')));
         let unit = self.indent_unit();
         // When a matching closer follows the caret (`{|}`), split the braces
         // onto their own lines and leave the caret on the indented middle line.
@@ -1277,7 +1281,7 @@ impl EditorState {
     /// typed on a line that otherwise contains only whitespace. Returns whether
     /// anything changed.
     pub fn dedent_for_closing(&mut self) -> bool {
-        if self.read_only || !self.auto_indent {
+        if self.read_only || self.auto_indent != AutoIndentMode::Advanced {
             return false;
         }
         let (line, col) = self.line_col();
@@ -3117,5 +3121,28 @@ mod tests {
         assert_eq!(decoded, "a\r\nb\r\n");
         // Changing EOL/encoding marks the document modified.
         assert!(ed.is_dirty());
+    }
+
+    #[test]
+    fn auto_indent_modes_none_basic_advanced() {
+        let mut ed = editor_with("    if (x) {");
+        ed.set_cursor(ed.text().len(), false);
+        ed.set_auto_indent(AutoIndentMode::None);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "    if (x) {\n");
+
+        let mut ed = editor_with("    if (x) {");
+        ed.set_cursor(ed.text().len(), false);
+        ed.set_auto_indent(AutoIndentMode::Basic);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "    if (x) {\n    ");
+
+        let mut ed = editor_with("    if (x) {");
+        ed.set_use_spaces(true);
+        ed.set_tab_width(4);
+        ed.set_cursor(ed.text().len(), false);
+        ed.set_auto_indent(AutoIndentMode::Advanced);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "    if (x) {\n        ");
     }
 }

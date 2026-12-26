@@ -346,8 +346,8 @@ impl NotepadApp {
         };
         if force_dialog || existing_path.is_none() {
             let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
-            if !self.config.default_dir.is_empty() {
-                dialog = dialog.set_directory(&self.config.default_dir);
+            if let Some(dir) = self.config.dialog_start_dir(existing_path.as_deref()) {
+                dialog = dialog.set_directory(dir);
             }
             let task = super::file_dialogs::save_file(cx, dialog);
             let doc_id = self.tabs[index].doc_id.clone();
@@ -453,6 +453,7 @@ impl NotepadApp {
                     tab.custom_title = None;
                 }
                 self.refresh_udl(index, cx);
+                self.config.remember_dialog_dir(&target);
                 self.save_session(cx);
                 cx.notify();
                 true
@@ -929,9 +930,10 @@ impl NotepadApp {
                 .unwrap_or_else(|| "untitled.txt".to_string()),
         );
         let doc_id = tab.doc_id.clone();
+        let current_path = tab.view.read(cx).state.path().map(|p| p.to_path_buf());
         let mut dialog = rfd::FileDialog::new().set_file_name(&default_name);
-        if !self.config.default_dir.is_empty() {
-            dialog = dialog.set_directory(&self.config.default_dir);
+        if let Some(dir) = self.config.dialog_start_dir(current_path.as_deref()) {
+            dialog = dialog.set_directory(dir);
         }
         let task = super::file_dialogs::save_file(cx, dialog);
         self.confirm_save_inflight = true;
@@ -1043,9 +1045,13 @@ impl NotepadApp {
         if self.modal_dialog_open() {
             return;
         }
+        let current_path = self
+            .tabs
+            .get(self.active_index())
+            .and_then(|tab| tab.view.read(cx).state.path().map(|p| p.to_path_buf()));
         let mut dialog = rfd::FileDialog::new();
-        if !self.config.default_dir.is_empty() {
-            dialog = dialog.set_directory(&self.config.default_dir);
+        if let Some(dir) = self.config.dialog_start_dir(current_path.as_deref()) {
+            dialog = dialog.set_directory(dir);
         }
         let task = super::file_dialogs::pick_file(cx, dialog);
         cx.spawn_in(window, async move |this, cx| {
@@ -1053,6 +1059,7 @@ impl NotepadApp {
                 return;
             };
             let _ = this.update_in(cx, |this, window, cx| {
+                this.config.remember_dialog_dir(&path);
                 this.open_path(path, cx);
                 this.focus_active(window, cx);
                 cx.notify();

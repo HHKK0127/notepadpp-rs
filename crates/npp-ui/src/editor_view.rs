@@ -14,6 +14,7 @@ use gpui::{
     ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
+use npp_core::config::HighlightActiveLineMode;
 use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
 use npp_editor::{EditorState, MacroStep, Motion};
 
@@ -183,8 +184,10 @@ pub struct EditorView {
     style_overrides: npp_core::UserStyles,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
-    /// Whether the caret's line is highlighted.
-    highlight_active_line: bool,
+    /// How the caret's line is highlighted.
+    highlight_active_line: HighlightActiveLineMode,
+    /// Frame width in pixels for [`HighlightActiveLineMode::Frame`].
+    highlight_active_line_frame_width: usize,
     /// Whether the autocomplete popup is enabled.
     auto_completion: bool,
     auto_completion_min_chars: usize,
@@ -376,7 +379,8 @@ impl EditorView {
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
-            highlight_active_line: true,
+            highlight_active_line: HighlightActiveLineMode::Highlight,
+            highlight_active_line_frame_width: 1,
             auto_completion: true,
             auto_completion_min_chars: 2,
             completion_enter_confirm: true,
@@ -943,9 +947,19 @@ impl EditorView {
         cx.notify();
     }
 
-    /// Enable/disable the caret-line highlight.
-    pub fn set_highlight_active_line(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.highlight_active_line = on;
+    /// Set the caret-line highlight style.
+    pub fn set_highlight_active_line(
+        &mut self,
+        mode: HighlightActiveLineMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.highlight_active_line = mode;
+        cx.notify();
+    }
+
+    /// Set the frame width for the caret-line outline (clamped to 1..=6).
+    pub fn set_highlight_active_line_frame_width(&mut self, width: usize, cx: &mut Context<Self>) {
+        self.highlight_active_line_frame_width = width.clamp(1, 6);
         cx.notify();
     }
 
@@ -2883,6 +2897,7 @@ struct PrepaintState {
     search_highlights: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     active_line: Option<PaintQuad>,
+    active_line_frame: Vec<PaintQuad>,
     char_width: Pixels,
     /// Line height used for this frame.
     line_height: Pixels,
@@ -3036,6 +3051,7 @@ impl Element for EditorElement {
         let mut search_highlights = Vec::new();
         let mut cursor = None;
         let mut active_line = None;
+        let mut active_line_frame = Vec::new();
         let mut extra_carets = Vec::new();
         let mut bookmarks = Vec::new();
         let mut changed = Vec::new();
@@ -3215,14 +3231,43 @@ impl Element for EditorElement {
                 ));
             }
 
-            if view.highlight_active_line && line == cursor_line {
-                active_line = Some(fill(
-                    Bounds::new(
-                        point(text_left, row_top),
-                        size((bounds.size.width - gutter).max(px(0.0)), line_height),
-                    ),
-                    rgba(theme::active_line()),
-                ));
+            if line == cursor_line {
+                let rect = Bounds::new(
+                    point(text_left, row_top),
+                    size((bounds.size.width - gutter).max(px(0.0)), line_height),
+                );
+                match view.highlight_active_line {
+                    HighlightActiveLineMode::Highlight => {
+                        active_line = Some(fill(rect, rgba(theme::active_line())));
+                    }
+                    HighlightActiveLineMode::Frame => {
+                        let width = px(view.highlight_active_line_frame_width.clamp(1, 6) as f32);
+                        let color = rgba(theme::accent());
+                        active_line_frame.push(fill(
+                            Bounds::new(rect.origin, size(rect.size.width, width)),
+                            color,
+                        ));
+                        active_line_frame.push(fill(
+                            Bounds::new(
+                                point(rect.origin.x, rect.origin.y + rect.size.height - width),
+                                size(rect.size.width, width),
+                            ),
+                            color,
+                        ));
+                        active_line_frame.push(fill(
+                            Bounds::new(rect.origin, size(width, rect.size.height)),
+                            color,
+                        ));
+                        active_line_frame.push(fill(
+                            Bounds::new(
+                                point(rect.origin.x + rect.size.width - width, rect.origin.y),
+                                size(width, rect.size.height),
+                            ),
+                            color,
+                        ));
+                    }
+                    HighlightActiveLineMode::None => {}
+                }
             }
 
             // Search match highlights (all matches; current one in orange).
@@ -3446,6 +3491,7 @@ impl Element for EditorElement {
             search_highlights,
             cursor,
             active_line,
+            active_line_frame,
             extra_carets,
             bookmarks,
             changed,
@@ -3483,6 +3529,9 @@ impl Element for EditorElement {
 
         if let Some(active) = prepaint.active_line.take() {
             window.paint_quad(active);
+        }
+        for quad in prepaint.active_line_frame.drain(..) {
+            window.paint_quad(quad);
         }
         if self.view.read(cx).edge_column > 0 {
             let char_w = prepaint.char_width;

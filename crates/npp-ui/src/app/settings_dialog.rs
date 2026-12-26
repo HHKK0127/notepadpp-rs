@@ -17,6 +17,7 @@ impl NotepadApp {
         let show_status_bar = self.settings_draft.show_status_bar;
         let show_line_numbers = self.settings_draft.show_line_numbers;
         let highlight_active_line = self.settings_draft.highlight_active_line;
+        let highlight_frame_width = self.settings_draft.highlight_active_line_frame_width;
         let auto_completion = self.settings_draft.auto_completion;
         let auto_completion_min = self.settings_draft.auto_completion_min_chars;
         let completion_enter = self.settings_draft.auto_completion_enter_confirm;
@@ -54,6 +55,7 @@ impl NotepadApp {
         let auto_save_secs = self.settings_draft.auto_save_interval_secs;
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
+        let open_save_dir = self.settings_draft.open_save_dir;
 
         let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
             .iter()
@@ -221,13 +223,30 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.auto_indent"),
-                                toggle_switch(
-                                    "set-autoindent",
-                                    auto_indent,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.auto_indent =
-                                            !this.settings_draft.auto_indent;
-                                        cx.notify();
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (npp_core::config::AutoIndentMode::None, "autoindent.none"),
+                                        (
+                                            npp_core::config::AutoIndentMode::Basic,
+                                            "autoindent.basic",
+                                        ),
+                                        (
+                                            npp_core::config::AutoIndentMode::Advanced,
+                                            "autoindent.advanced",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (mode, key))| {
+                                        toggle_chip(
+                                            self.loc.get(key).to_string(),
+                                            ("set-autoindent-mode", i),
+                                            auto_indent == mode,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.auto_indent = mode;
+                                                cx.notify();
+                                            }),
+                                        )
                                     }),
                                 ),
                             ))
@@ -294,14 +313,57 @@ impl NotepadApp {
                             ))
                             .child(settings_row(
                                 self.loc.get("settings.highlight_active_line"),
-                                toggle_switch(
-                                    "set-active-line",
-                                    highlight_active_line,
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (
+                                            npp_core::config::HighlightActiveLineMode::None,
+                                            "highlight.none",
+                                        ),
+                                        (
+                                            npp_core::config::HighlightActiveLineMode::Frame,
+                                            "highlight.frame",
+                                        ),
+                                        (
+                                            npp_core::config::HighlightActiveLineMode::Highlight,
+                                            "highlight.highlight",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (mode, key))| {
+                                        toggle_chip(
+                                            self.loc.get(key).to_string(),
+                                            ("set-active-line-mode", i),
+                                            highlight_active_line == mode,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.highlight_active_line = mode;
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.highlight_frame_width"),
+                                stepper(
+                                    highlight_frame_width.to_string(),
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.highlight_active_line =
-                                            !this.settings_draft.highlight_active_line;
+                                        this.settings_draft.highlight_active_line_frame_width =
+                                            this.settings_draft
+                                                .highlight_active_line_frame_width
+                                                .saturating_sub(1)
+                                                .clamp(1, 6);
                                         cx.notify();
                                     }),
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.highlight_active_line_frame_width =
+                                            (this.settings_draft.highlight_active_line_frame_width
+                                                + 1)
+                                            .clamp(1, 6);
+                                        cx.notify();
+                                    }),
+                                    "set-active-frame-dec",
+                                    "set-active-frame-inc",
                                 ),
                             ))
                             .child(settings_row(
@@ -846,6 +908,38 @@ impl NotepadApp {
                                         this.settings_draft.multi_instance =
                                             !this.settings_draft.multi_instance;
                                         cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.open_save_dir"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (
+                                            npp_core::config::OpenSaveDirMode::FollowCurrent,
+                                            "opensave.follow_current",
+                                        ),
+                                        (
+                                            npp_core::config::OpenSaveDirMode::RememberLast,
+                                            "opensave.remember_last",
+                                        ),
+                                        (
+                                            npp_core::config::OpenSaveDirMode::UserDefined,
+                                            "opensave.user_defined",
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (mode, key))| {
+                                        toggle_chip(
+                                            self.loc.get(key).to_string(),
+                                            ("set-opensave-mode", i),
+                                            open_save_dir == mode,
+                                            cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                this.settings_draft.open_save_dir = mode;
+                                                cx.notify();
+                                            }),
+                                        )
                                     }),
                                 ),
                             ))

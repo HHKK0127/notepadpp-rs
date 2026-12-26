@@ -43,6 +43,9 @@
 - max_recent_files 0..30
 - Tab Bar 設定 UI、1行目タブ名 UI、multi_instance UI
 - 先頭行タブ名（useContentAsTabName）
+- auto_indent 3値（None/Basic/Advanced、MaintainIndent 0/1/2）
+- highlight_active_line 3値（None/Highlight/Frame、currentLineIndicator）と枠線幅
+- Default Directory 3モード（現在文書追従/最後に使用/ユーザー指定、openSaveDir）
 ```
 
 ### 残差（未実装）
@@ -52,8 +55,6 @@
   Margins・Border・Edge 詳細 / Highlighting / Searching /
   Language / Recent Files 詳細 / Print / General / Toolbar /
   Multi-Instance & Date 詳細 / Delimiter / Performance / Cloud & Link / Search Engine
-- auto_indent の3値化（None/Basic/Advanced）、highlight_active_line の3値化
-- Default Directory の3モード（固定/現在文書/最近使用）
 - config.xml の Backup / AutoCompletion / openSaveDir / History 等
 ```
 

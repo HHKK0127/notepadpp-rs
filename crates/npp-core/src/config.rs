@@ -57,6 +57,196 @@ pub enum AutoCompletionSource {
     Both,
 }
 
+/// Auto-indent behavior (Notepad++ `MaintainIndent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoIndentMode {
+    /// Insert a newline with no inherited indentation.
+    None,
+    /// Copy the previous line's indentation.
+    Basic,
+    /// Copy the indentation and increase it after an opening brace/colon.
+    #[default]
+    Advanced,
+}
+
+impl AutoIndentMode {
+    /// Parse JSON/XML text (`none`, `basic`, `advanced`, `0`, `1`, `2`).
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "no" | "false" | "0" => Some(Self::None),
+            "basic" | "2" => Some(Self::Basic),
+            "advanced" | "yes" | "true" | "1" => Some(Self::Advanced),
+            _ => None,
+        }
+    }
+
+    /// Notepad++ `MaintainIndent` numeric value.
+    pub fn xml_value(self) -> &'static str {
+        match self {
+            Self::None => "0",
+            Self::Advanced => "1",
+            Self::Basic => "2",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for AutoIndentMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModeVisitor;
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = AutoIndentMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a boolean, 0..=2, or auto-indent mode name")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    AutoIndentMode::Advanced
+                } else {
+                    AutoIndentMode::None
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    0 => Ok(AutoIndentMode::None),
+                    1 => Ok(AutoIndentMode::Advanced),
+                    2 => Ok(AutoIndentMode::Basic),
+                    _ => Err(E::custom("invalid auto_indent value")),
+                }
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                if value >= 0 {
+                    self.visit_u64(value as u64)
+                } else {
+                    Err(E::custom("invalid auto_indent value"))
+                }
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                AutoIndentMode::from_str_loose(value)
+                    .ok_or_else(|| E::custom("invalid auto_indent mode"))
+            }
+        }
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
+/// Active-line highlight style (Notepad++ `lineHiliteMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HighlightActiveLineMode {
+    /// No active-line decoration.
+    None,
+    /// Outline the active line with a frame.
+    Frame,
+    /// Fill the active line background.
+    #[default]
+    Highlight,
+}
+
+impl HighlightActiveLineMode {
+    /// Parse JSON/XML text (`none`, `frame`, `highlight`, `0`, `1`, `2`).
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "no" | "false" | "0" => Some(Self::None),
+            "highlight" | "hilite" | "show" | "yes" | "true" | "1" => Some(Self::Highlight),
+            "frame" | "2" => Some(Self::Frame),
+            _ => None,
+        }
+    }
+
+    /// Notepad++ `currentLineIndicator` numeric value.
+    pub fn xml_value(self) -> &'static str {
+        match self {
+            Self::None => "0",
+            Self::Highlight => "1",
+            Self::Frame => "2",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HighlightActiveLineMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ModeVisitor;
+        impl serde::de::Visitor<'_> for ModeVisitor {
+            type Value = HighlightActiveLineMode;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a boolean, 0..=2, or highlight mode name")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(if value {
+                    HighlightActiveLineMode::Highlight
+                } else {
+                    HighlightActiveLineMode::None
+                })
+            }
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                match value {
+                    0 => Ok(HighlightActiveLineMode::None),
+                    1 => Ok(HighlightActiveLineMode::Highlight),
+                    2 => Ok(HighlightActiveLineMode::Frame),
+                    _ => Err(E::custom("invalid highlight_active_line value")),
+                }
+            }
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                if value >= 0 {
+                    self.visit_u64(value as u64)
+                } else {
+                    Err(E::custom("invalid highlight_active_line value"))
+                }
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                HighlightActiveLineMode::from_str_loose(value)
+                    .ok_or_else(|| E::custom("invalid highlight_active_line mode"))
+            }
+        }
+        deserializer.deserialize_any(ModeVisitor)
+    }
+}
+
+/// Directory used when opening or saving files (Notepad++ `openSaveDir`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenSaveDirMode {
+    /// Start in the current document's directory.
+    #[default]
+    FollowCurrent,
+    /// Start in the last directory used by an open/save dialog.
+    RememberLast,
+    /// Start in the user-defined `default_dir`.
+    UserDefined,
+}
+
+impl OpenSaveDirMode {
+    /// Parse stored value (`follow_current`, `remember_last`, `user_defined`, `0..=2`).
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "followcurrent" | "follow_current" | "current" | "0" => Some(Self::FollowCurrent),
+            "rememberlast" | "remember_last" | "last" | "1" => Some(Self::RememberLast),
+            "userdefined" | "user_defined" | "user" | "custom" | "2" => Some(Self::UserDefined),
+            _ => None,
+        }
+    }
+
+    /// Notepad++ `openSaveDir` value.
+    pub fn xml_value(self) -> &'static str {
+        match self {
+            Self::FollowCurrent => "0",
+            Self::RememberLast => "1",
+            Self::UserDefined => "2",
+        }
+    }
+}
+
+fn default_highlight_frame_width() -> u8 {
+    1
+}
+
 /// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
 /// keeps config/session/logs next to the executable.
 fn portable_config_dir() -> Option<PathBuf> {
@@ -108,7 +298,8 @@ pub struct Config {
     /// `<GUIConfig name="TabSetting" backspaceUnindent>`.
     pub backspace_unindent: bool,
     /// Auto-indent new lines.
-    pub auto_indent: bool,
+    #[serde(default)]
+    pub auto_indent: AutoIndentMode,
     /// `<GUIConfig name="NewDocDefaultSettings" format>`.
     pub default_eol: Eol,
     /// `<GUIConfig name="NewDocDefaultSettings" encoding>`.
@@ -120,8 +311,11 @@ pub struct Config {
     /// `<GUIConfig name="ScintillaPrimaryView" lineNumberMargin>`.
     pub show_line_numbers: bool,
     /// Highlight the caret's line.
-    #[serde(default = "default_true")]
-    pub highlight_active_line: bool,
+    #[serde(default)]
+    pub highlight_active_line: HighlightActiveLineMode,
+    /// Frame thickness in pixels for [`HighlightActiveLineMode::Frame`].
+    #[serde(default = "default_highlight_frame_width")]
+    pub highlight_active_line_frame_width: u8,
     /// Show the keyword autocomplete popup while typing.
     #[serde(default = "default_true")]
     pub auto_completion: bool,
@@ -134,9 +328,15 @@ pub struct Config {
     /// Candidate source for autocomplete.
     #[serde(default)]
     pub auto_completion_source: AutoCompletionSource,
-    /// Initial directory for open/save dialogs (empty = last used).
+    /// Directory mode for open/save dialogs.
+    #[serde(default)]
+    pub open_save_dir: OpenSaveDirMode,
+    /// Initial directory for [`OpenSaveDirMode::UserDefined`].
     #[serde(default)]
     pub default_dir: String,
+    /// Last directory used by open/save dialogs for [`OpenSaveDirMode::RememberLast`].
+    #[serde(default)]
+    pub last_used_dir: String,
     /// Editor font (native JSON only; maps to `stylers.xml` in Notepad++).
     pub font_name: String,
     pub font_size: f32,
@@ -270,18 +470,21 @@ impl Default for Config {
             tab_width: 4,
             use_spaces: false,
             backspace_unindent: false,
-            auto_indent: true,
+            auto_indent: AutoIndentMode::Advanced,
             default_eol: Eol::default_for_platform(),
             default_encoding: Encoding::Utf8,
             default_language: "normal".to_string(),
             word_wrap: false,
             show_line_numbers: true,
-            highlight_active_line: true,
+            highlight_active_line: HighlightActiveLineMode::Highlight,
+            highlight_active_line_frame_width: 1,
             auto_completion: true,
             auto_completion_min_chars: 2,
             auto_completion_enter_confirm: true,
             auto_completion_source: AutoCompletionSource::Both,
+            open_save_dir: OpenSaveDirMode::FollowCurrent,
             default_dir: String::new(),
+            last_used_dir: String::new(),
             font_name: "monospace".to_string(),
             font_size: 14.0,
             detect_encoding: true,
@@ -499,6 +702,31 @@ impl Config {
             .truncate(self.max_recent_files.min(30));
     }
 
+    /// Directory to start an open/save dialog in for `current_path`.
+    pub fn dialog_start_dir(&self, current_path: Option<&Path>) -> Option<PathBuf> {
+        let non_empty = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        match self.open_save_dir {
+            OpenSaveDirMode::FollowCurrent => current_path
+                .and_then(Path::parent)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf),
+            OpenSaveDirMode::RememberLast => non_empty(&self.last_used_dir),
+            OpenSaveDirMode::UserDefined => non_empty(&self.default_dir),
+        }
+    }
+
+    /// Remember the directory containing `path` for the last-used mode.
+    pub fn remember_dialog_dir(&mut self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.last_used_dir = parent.to_string_lossy().into_owned();
+        }
+    }
+
     /// Apply the settings that live in [`crate::document::Document`] to a new
     /// document (default EOL, encoding and language).
     pub fn apply_new_document(&self, doc: &mut crate::document::Document) {
@@ -589,14 +817,26 @@ impl Config {
             yesno(self.use_first_line_as_tab_name)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" />\n",
+            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" />\n",
             showhide(self.show_line_numbers),
             yesno(self.word_wrap),
             yesno(self.scroll_beyond_last_line),
             showhide(self.show_wrap_marker),
             showhide(self.show_whitespace),
             showhide(self.show_eol),
-            edge
+            edge,
+            self.highlight_active_line.xml_value(),
+            self.highlight_active_line_frame_width.clamp(1, 6)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"openSaveDir\" value=\"{}\" defaultDirPath=\"{}\" lastUsedDirPath=\"{}\" />\n",
+            self.open_save_dir.xml_value(),
+            xml_escape(&self.default_dir),
+            xml_escape(&self.last_used_dir)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
+            self.auto_indent.xml_value()
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"DetectEncoding\">{}</GUIConfig>\n",
@@ -703,6 +943,31 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             {
                 config.edge_column = column;
             }
+            if let Some(mode) = xml_attr(e, b"currentLineHilitingShow")
+                .strip_prefix("show")
+                .map(|_| HighlightActiveLineMode::Highlight)
+                .or_else(|| {
+                    HighlightActiveLineMode::from_str_loose(&xml_attr(e, b"currentLineIndicator"))
+                })
+            {
+                config.highlight_active_line = mode;
+            }
+            if let Ok(width) = xml_attr(e, b"currentLineFrameWidth").trim().parse::<u8>() {
+                config.highlight_active_line_frame_width = width.clamp(1, 6);
+            }
+        }
+        "openSaveDir" => {
+            if let Some(mode) = OpenSaveDirMode::from_str_loose(&xml_attr(e, b"value")) {
+                config.open_save_dir = mode;
+            }
+            let default_dir = xml_attr(e, b"defaultDirPath");
+            if !default_dir.is_empty() {
+                config.default_dir = default_dir;
+            }
+            let last_dir = xml_attr(e, b"lastUsedDirPath");
+            if !last_dir.is_empty() {
+                config.last_used_dir = last_dir;
+            }
         }
         "TabBar" => {
             for (attr, field) in [
@@ -758,6 +1023,11 @@ fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
                 config.theme = mode;
             }
         }
+        "MaintainIndent" | "MaitainIndent" => {
+            if let Some(mode) = AutoIndentMode::from_str_loose(text) {
+                config.auto_indent = mode;
+            }
+        }
         _ => {}
     }
 }
@@ -766,7 +1036,11 @@ fn xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> String {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == key)
-        .map(|a| String::from_utf8_lossy(&a.value).into_owned())
+        .map(|a| {
+            a.normalized_value(quick_xml::XmlVersion::default())
+                .map(|value| value.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned())
+        })
         .unwrap_or_default()
 }
 
@@ -802,6 +1076,14 @@ fn push_history(list: &mut Vec<String>, value: &str) {
     list.retain(|v| v != value);
     list.insert(0, value.to_string());
     list.truncate(20);
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 fn parse_bool(value: &str, default: bool) -> bool {
@@ -1071,5 +1353,82 @@ mod tests {
         assert!(!c.show_wrap_marker);
         assert_eq!(c.auto_save_interval_secs, 7);
         assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn auto_indent_and_highlight_modes_accept_legacy_bools() {
+        let c: Config =
+            serde_json::from_str(r#"{"auto_indent":false,"highlight_active_line":true}"#).unwrap();
+        assert_eq!(c.auto_indent, AutoIndentMode::None);
+        assert_eq!(c.highlight_active_line, HighlightActiveLineMode::Highlight);
+        let c: Config = serde_json::from_str(
+            r#"{"auto_indent":"basic","highlight_active_line":"frame","highlight_active_line_frame_width":4}"#,
+        )
+        .unwrap();
+        assert_eq!(c.auto_indent, AutoIndentMode::Basic);
+        assert_eq!(c.highlight_active_line, HighlightActiveLineMode::Frame);
+        assert_eq!(c.highlight_active_line_frame_width, 4);
+        let encoded = serde_json::to_string(&c).unwrap();
+        assert!(encoded.contains("\"auto_indent\":\"basic\""));
+    }
+
+    #[test]
+    fn xml_modes_and_open_save_directory_roundtrip() {
+        let c = Config {
+            auto_indent: AutoIndentMode::Basic,
+            highlight_active_line: HighlightActiveLineMode::Frame,
+            highlight_active_line_frame_width: 3,
+            open_save_dir: OpenSaveDirMode::RememberLast,
+            default_dir: "C:\\work & notes".to_string(),
+            last_used_dir: "C:\\last".to_string(),
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("name=\"MaintainIndent\">2</GUIConfig>"));
+        assert!(xml.contains("currentLineIndicator=\"2\""));
+        assert!(xml.contains("currentLineFrameWidth=\"3\""));
+        assert!(xml.contains("openSaveDir\" value=\"1\""));
+        assert!(xml.contains("defaultDirPath=\"C:\\work &amp; notes\""));
+        let p = Config::from_xml(&xml);
+        assert_eq!(p.auto_indent, AutoIndentMode::Basic);
+        assert_eq!(p.highlight_active_line, HighlightActiveLineMode::Frame);
+        assert_eq!(p.highlight_active_line_frame_width, 3);
+        assert_eq!(p.open_save_dir, OpenSaveDirMode::RememberLast);
+        assert_eq!(p.default_dir, "C:\\work & notes");
+        assert_eq!(p.last_used_dir, "C:\\last");
+        // Legacy MaintainIndent yes/no values map to advanced/none.
+        let legacy = Config::from_xml(
+            "<NotepadPlus><GUIConfigs>\
+             <GUIConfig name=\"MaintainIndent\">no</GUIConfig>\
+             </GUIConfigs></NotepadPlus>",
+        );
+        assert_eq!(legacy.auto_indent, AutoIndentMode::None);
+    }
+
+    #[test]
+    fn dialog_start_dir_modes() {
+        let mut c = Config {
+            open_save_dir: OpenSaveDirMode::FollowCurrent,
+            ..Config::default()
+        };
+        assert_eq!(
+            c.dialog_start_dir(Some(Path::new("/work/doc/a.txt"))),
+            Some(PathBuf::from("/work/doc"))
+        );
+        assert_eq!(c.dialog_start_dir(None), None);
+        c.open_save_dir = OpenSaveDirMode::RememberLast;
+        c.last_used_dir = "/last/used".to_string();
+        assert_eq!(
+            c.dialog_start_dir(Some(Path::new("/work/document.txt"))),
+            Some(PathBuf::from("/last/used"))
+        );
+        c.open_save_dir = OpenSaveDirMode::UserDefined;
+        c.default_dir = "/fixed".to_string();
+        assert_eq!(
+            c.dialog_start_dir(Some(Path::new("/work/doc/a.txt"))),
+            Some(PathBuf::from("/fixed"))
+        );
+        c.remember_dialog_dir(Path::new("/other/file.txt"));
+        assert_eq!(c.last_used_dir, "/other");
     }
 }

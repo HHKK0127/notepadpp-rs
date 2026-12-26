@@ -768,6 +768,7 @@ impl NotepadApp {
         let font_size = self.config.font_size;
         view.update(cx, |v, cx| v.set_font(&font_name, font_size, cx));
         let highlight_active_line = self.config.highlight_active_line;
+        let highlight_frame_width = self.config.highlight_active_line_frame_width as usize;
         let auto_completion = self.config.auto_completion;
         let auto_completion_min_chars = self.config.auto_completion_min_chars;
         let completion_enter_confirm = self.config.auto_completion_enter_confirm;
@@ -781,6 +782,7 @@ impl NotepadApp {
         view.update(cx, |v, cx| {
             v.set_show_line_numbers(show_line_numbers, cx);
             v.set_highlight_active_line(highlight_active_line, cx);
+            v.set_highlight_active_line_frame_width(highlight_frame_width, cx);
             v.set_auto_completion(auto_completion, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);
             v.set_completion_enter_confirm(completion_enter_confirm, cx);
