@@ -284,9 +284,9 @@ impl NotepadApp {
                             this.open_tab_menu(i, event.position, cx);
                         }),
                     )
-                    .on_mouse_down(
+                    .on_mouse_up(
                         MouseButton::Middle,
-                        cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                        cx.listener(move |this, _: &gpui::MouseUpEvent, window, cx| {
                             this.request_close_tab(i, window, cx);
                         }),
                     )
