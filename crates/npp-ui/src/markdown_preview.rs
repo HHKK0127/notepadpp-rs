@@ -4,9 +4,12 @@
 //! in a read-only pane beside the source. This module converts the parser's
 //! event stream into a GPUI element tree for that split-pane preview.
 
+use std::ops::Range;
+
 use gpui::{
-    Div, Font, FontFallbacks, FontStyle, FontWeight, Hsla, ParentElement, Pixels, SharedString,
-    StrikethroughStyle, Styled, StyledText, TextRun, UnderlineStyle, div, px, rgb,
+    Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveText,
+    ParentElement, Pixels, SharedString, StrikethroughStyle, Styled, StyledText, TextRun,
+    UnderlineStyle, div, px, rgb,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -22,8 +25,8 @@ pub fn render_markdown(text: &str, font_family: &str) -> Div {
     let fallbacks = crate::editor_view::fallback_fonts();
 
     let mut root = div().flex().flex_col().p(px(16.0));
-    for block in blocks {
-        root = root.child(render_block(&block, &family, &fallbacks));
+    for (index, block) in blocks.into_iter().enumerate() {
+        root = root.child(render_block(&block, index, &family, &fallbacks));
     }
     root
 }
@@ -47,6 +50,8 @@ struct InlineStyle {
 struct Run {
     text: String,
     style: InlineStyle,
+    /// Destination URL when this run is a clickable link.
+    url: Option<String>,
 }
 
 impl Run {
@@ -54,6 +59,7 @@ impl Run {
         Self {
             text: text.into(),
             style: InlineStyle::default(),
+            url: None,
         }
     }
 
@@ -61,6 +67,7 @@ impl Run {
         Self {
             text: text.into(),
             style,
+            url: None,
         }
     }
 }
@@ -141,11 +148,24 @@ struct RenderCtx {
     in_image: bool,
     image_alt: String,
     image_url: String,
+    /// Destination of the link currently being parsed.
+    current_url: Option<String>,
+    /// Label of the footnote definition whose first paragraph comes next.
+    footnote_label: Option<String>,
 }
 
 fn parse_markdown(text: &str) -> Vec<MdBlock> {
-    let mut options = Options::all();
-    options.remove(Options::ENABLE_SMART_PUNCTUATION);
+    // Enable only the extensions the preview renderer implements.
+    // `Options::all()` also enables `ENABLE_OLD_FOOTNOTES`, which overrides
+    // GitHub-style footnotes (`[^1]`) — footnote definitions disappeared.
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_HEADING_ATTRIBUTES);
+    options.insert(Options::ENABLE_MATH);
+    options.insert(Options::ENABLE_GFM);
     let mut ctx = RenderCtx::default();
     for event in Parser::new_ext(text, options) {
         ctx.push_event(event);
@@ -214,7 +234,12 @@ impl RenderCtx {
 
     fn start_tag(&mut self, tag: Tag<'_>) {
         match tag {
-            Tag::Paragraph => self.flush_inline(),
+            Tag::Paragraph => {
+                self.flush_inline();
+                if let Some(label) = self.footnote_label.take() {
+                    self.push_inline(&format!("[^{label}]: "), self.style);
+                }
+            }
             Tag::Heading { level, .. } => {
                 self.flush_inline();
                 self.heading_level = Some(heading_level(level));
@@ -284,7 +309,14 @@ impl RenderCtx {
             Tag::Emphasis => self.style.italic = true,
             Tag::Strong => self.style.bold = true,
             Tag::Strikethrough => self.style.strike = true,
-            Tag::Link { .. } => self.style.link = true,
+            Tag::Link { dest_url, .. } => {
+                self.style.link = true;
+                self.current_url = Some(dest_url.to_string());
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush_inline();
+                self.footnote_label = Some(label.to_string());
+            }
             Tag::Image { dest_url, .. } => {
                 self.in_image = true;
                 self.image_alt.clear();
@@ -342,7 +374,14 @@ impl RenderCtx {
             TagEnd::Emphasis => self.style.italic = false,
             TagEnd::Strong => self.style.bold = false,
             TagEnd::Strikethrough => self.style.strike = false,
-            TagEnd::Link => self.style.link = false,
+            TagEnd::Link => {
+                self.style.link = false;
+                self.current_url = None;
+            }
+            TagEnd::FootnoteDefinition => {
+                self.flush_inline();
+                self.footnote_label = None;
+            }
             TagEnd::Image => {
                 self.in_image = false;
                 let alt = self.image_alt.trim().to_string();
@@ -393,13 +432,23 @@ impl RenderCtx {
         if text.is_empty() {
             return;
         }
+        let url = if style.link {
+            self.current_url.clone()
+        } else {
+            None
+        };
         if let Some(last) = self.inline.last_mut()
             && last.style == style
+            && last.url == url
         {
             last.text.push_str(text);
             return;
         }
-        self.inline.push(Run::styled(text, style));
+        self.inline.push(Run {
+            text: text.to_string(),
+            style,
+            url,
+        });
     }
 
     fn flush_inline(&mut self) {
@@ -458,7 +507,7 @@ fn heading_level(level: HeadingLevel) -> u8 {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div {
+fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFallbacks) -> Div {
     let fg = color(theme::text());
     let muted = color(theme::text_muted());
     match block {
@@ -466,18 +515,30 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
             .mt(px(12.0))
             .mb(px(6.0))
             .text_size(heading_px(*level))
-            .child(styled_text(runs, family, fallbacks, fg, true)),
-        MdBlock::Paragraph(runs) => div()
-            .mb(px(6.0))
-            .text_size(px(14.0))
-            .child(styled_text(runs, family, fallbacks, fg, false)),
+            .child(linkified_text(
+                id_for(format!("md-{index}-heading")),
+                runs,
+                family,
+                fallbacks,
+                fg,
+                true,
+            )),
+        MdBlock::Paragraph(runs) => div().mb(px(6.0)).text_size(px(14.0)).child(linkified_text(
+            id_for(format!("md-{index}-paragraph")),
+            runs,
+            family,
+            fallbacks,
+            fg,
+            false,
+        )),
         MdBlock::CodeBlock { lang, text } => {
             let code = div()
                 .px(px(12.0))
                 .py(px(8.0))
                 .bg(color(theme::panel_bg()))
                 .text_size(px(13.0))
-                .child(styled_text(
+                .child(linkified_text(
+                    id_for(format!("md-{index}-code")),
                     &[Run::styled(
                         text.trim_end(),
                         InlineStyle {
@@ -522,12 +583,14 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
                     .text_color(muted)
                     .child(marker.clone()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(styled_text(runs, family, fallbacks, fg, false)),
-            ),
+            .child(div().flex_1().min_w_0().child(linkified_text(
+                id_for(format!("md-{index}-item")),
+                runs,
+                family,
+                fallbacks,
+                fg,
+                false,
+            ))),
         MdBlock::Quote(paragraphs) => div()
             .flex()
             .flex_row()
@@ -546,23 +609,35 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
                     .flex_1()
                     .min_w_0()
                     .text_size(px(14.0))
-                    .children(paragraphs.iter().map(|runs| {
-                        div()
-                            .mb(px(2.0))
-                            .child(styled_text(runs, family, fallbacks, muted, false))
+                    .children(paragraphs.iter().enumerate().map(|(p, runs)| {
+                        div().mb(px(2.0)).child(linkified_text(
+                            id_for(format!("md-{index}-quote-{p}")),
+                            runs,
+                            family,
+                            fallbacks,
+                            muted,
+                            false,
+                        ))
                     })),
             ),
         MdBlock::Table(rows) => {
             let mut column = div().flex().flex_col().my(px(8.0)).text_size(px(13.0));
-            for row in rows {
+            for (r, row) in rows.iter().enumerate() {
                 column = column.child(div().flex().flex_row().w_full().children(
-                    row.cells.iter().map(|cell| {
+                    row.cells.iter().enumerate().map(|(c, cell)| {
                         div()
                             .flex_1()
                             .min_w_0()
                             .px(px(8.0))
                             .py(px(4.0))
-                            .child(styled_text(cell, family, fallbacks, fg, row.header))
+                            .child(linkified_text(
+                                id_for(format!("md-{index}-cell-{r}-{c}")),
+                                cell,
+                                family,
+                                fallbacks,
+                                fg,
+                                row.header,
+                            ))
                     }),
                 ));
                 column = column.child(div().w_full().h(px(1.0)).bg(color(theme::chrome_border())));
@@ -577,15 +652,53 @@ fn render_block(block: &MdBlock, family: &str, fallbacks: &FontFallbacks) -> Div
     }
 }
 
-fn styled_text(
+fn id_for(name: String) -> ElementId {
+    ElementId::from(SharedString::from(name))
+}
+
+fn linkified_text(
+    id: ElementId,
     runs: &[Run],
     family: &str,
     fallbacks: &FontFallbacks,
     color: Hsla,
     force_bold: bool,
-) -> StyledText {
+) -> InteractiveText {
+    let (styled, links) = build_styled_text(runs, family, fallbacks, color, force_bold);
+    if links.is_empty() {
+        InteractiveText::new(id, styled)
+    } else {
+        let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
+        let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
+        InteractiveText::new(id, styled).on_click(ranges, move |index, _window, cx| {
+            if let Some(url) = urls.get(index)
+                && is_safe_link_url(url)
+            {
+                cx.open_url(url);
+            }
+        })
+    }
+}
+
+/// Whether a Markdown link target may be handed to the OS URL opener.
+fn is_safe_link_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ftp://")
+}
+
+fn build_styled_text(
+    runs: &[Run],
+    family: &str,
+    fallbacks: &FontFallbacks,
+    color: Hsla,
+    force_bold: bool,
+) -> (StyledText, Vec<(Range<usize>, String)>) {
     let mut text = String::new();
     let mut text_runs = Vec::new();
+    let mut links = Vec::new();
     for run in runs {
         if run.text.is_empty() {
             continue;
@@ -631,7 +744,13 @@ fn styled_text(
                 color: Some(run_color),
             }),
         });
+        let start = text.len();
         text.push_str(&run.text);
+        if let Some(url) = &run.url
+            && !url.is_empty()
+        {
+            links.push((start..text.len(), url.clone()));
+        }
     }
     if text.is_empty() {
         text.push(' ');
@@ -650,7 +769,7 @@ fn styled_text(
             strikethrough: None,
         });
     }
-    StyledText::new(text).with_runs(text_runs)
+    (StyledText::new(text).with_runs(text_runs), links)
 }
 
 fn heading_px(level: u8) -> Pixels {
@@ -782,6 +901,40 @@ mod tests {
             }
             other => panic!("expected image paragraph, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn renders_github_footnotes() {
+        let blocks = parse_markdown("Text[^1].\n\n[^1]: note here\n\nAfter.");
+        assert!(matches!(
+            &blocks[0],
+            MdBlock::Paragraph(runs) if runs.iter().any(|r| r.text.contains("[^1]"))
+        ));
+        let has_note = blocks.iter().any(|b| match b {
+            MdBlock::Paragraph(runs) => {
+                let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+                text.contains("[^1]:") && text.contains("note here")
+            }
+            _ => false,
+        });
+        assert!(has_note, "{blocks:?}");
+    }
+
+    #[test]
+    fn link_runs_keep_their_url_and_only_safe_urls_open() {
+        let blocks = parse_markdown("[site](https://example.com)\n");
+        match &blocks[0] {
+            MdBlock::Paragraph(runs) => {
+                let link = runs.iter().find(|r| r.style.link).unwrap();
+                assert_eq!(link.text, "site");
+                assert_eq!(link.url.as_deref(), Some("https://example.com"));
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        assert!(is_safe_link_url("https://example.com"));
+        assert!(is_safe_link_url("mailto:a@b.example"));
+        assert!(!is_safe_link_url("javascript:alert(1)"));
+        assert!(!is_safe_link_url("file:///etc/passwd"));
     }
 
     #[test]

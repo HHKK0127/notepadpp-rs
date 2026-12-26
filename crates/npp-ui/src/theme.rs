@@ -243,6 +243,13 @@ pub fn spell_error() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises tests that mutate the process-global active palette.
+    fn palette_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     #[test]
     fn mode_resolution() {
@@ -254,6 +261,7 @@ mod tests {
 
     #[test]
     fn palette_switch_updates_accessors() {
+        let _guard = palette_lock();
         // This test mutates process-global state; restore the default after.
         apply(ThemeMode::Dark, false);
         assert!(is_dark());
@@ -266,6 +274,7 @@ mod tests {
 
     #[test]
     fn syntax_colors_brighten_only_in_dark_mode() {
+        let _guard = palette_lock();
         apply(ThemeMode::Light, false);
         assert_eq!(adapt_syntax_color(0x000080), 0x000080);
         apply(ThemeMode::Dark, false);

@@ -2155,8 +2155,9 @@ impl EditorView {
                 &row_text,
                 &[],
                 window,
-                crate::fonts::mono_font(),
+                editor_font(&self.font_family),
                 rgb(theme::editor_fg()).into(),
+                px(self.font_size * self.zoom),
             );
             let byte_idx = shaped.closest_index_for_x(rel_x);
             row_text
@@ -2175,6 +2176,7 @@ fn shape_line(
     window: &mut Window,
     font: Font,
     color: Hsla,
+    font_size: Pixels,
 ) -> ShapedLine {
     let fallback;
     let runs = if runs.is_empty() && !text.is_empty() {
@@ -2190,12 +2192,21 @@ fn shape_line(
     } else {
         runs
     };
-    window.text_system().shape_line(
-        SharedString::from(text.to_owned()),
-        px(FONT_SIZE),
-        runs,
-        None,
-    )
+    window
+        .text_system()
+        .shape_line(SharedString::from(text.to_owned()), font_size, runs, None)
+}
+
+/// Editor font family/fallbacks for the given configured family name.
+/// Shared by rendering and hit-testing so shaping matches.
+fn editor_font(family: &str) -> Font {
+    Font {
+        family: crate::fonts::resolve_family(family),
+        features: gpui::FontFeatures::default(),
+        weight: gpui::FontWeight::default(),
+        style: gpui::FontStyle::default(),
+        fallbacks: Some(fallback_fonts()),
+    }
 }
 
 impl Focusable for EditorView {
@@ -2759,13 +2770,8 @@ impl Element for EditorElement {
         });
         let view = self.view.read(cx);
         let line_height = view.line_height();
-        let editor_font = Font {
-            family: crate::fonts::resolve_family(&view.font_family),
-            features: gpui::FontFeatures::default(),
-            weight: gpui::FontWeight::default(),
-            style: gpui::FontStyle::default(),
-            fallbacks: Some(fallback_fonts()),
-        };
+        let editor_font = editor_font(&view.font_family);
+        let font_size = px(view.font_size * view.zoom);
         let content_height = line_height * total_rows as f32;
         let word_wrap = cpr != usize::MAX;
         let scroll_x = if word_wrap {
@@ -2807,15 +2813,22 @@ impl Element for EditorElement {
         });
         let lexer_style = overridden.as_ref().or(base_style);
 
-        let measure = shape_line("MMMMMMMMMM", &[], window, editor_font.clone(), text_color);
+        let measure = shape_line(
+            "MMMMMMMMMM",
+            &[],
+            window,
+            editor_font.clone(),
+            text_color,
+            font_size,
+        );
         let char_width = measure.width() / 10.0;
         // Symbols for whitespace / EOL display (shaped once per frame).
         let ws_symbols = if view.show_whitespace || view.show_eol {
             let ws_color: Hsla = rgb(theme::text_muted()).into();
             Some((
-                shape_line("·", &[], window, editor_font.clone(), ws_color),
-                shape_line("→", &[], window, editor_font.clone(), ws_color),
-                shape_line("¶", &[], window, editor_font.clone(), ws_color),
+                shape_line("·", &[], window, editor_font.clone(), ws_color, font_size),
+                shape_line("→", &[], window, editor_font.clone(), ws_color, font_size),
+                shape_line("¶", &[], window, editor_font.clone(), ws_color, font_size),
             ))
         } else {
             None
@@ -2899,7 +2912,14 @@ impl Element for EditorElement {
                 &editor_font,
                 text_color,
             );
-            let shaped = shape_line(&row_text, &runs, window, editor_font.clone(), text_color);
+            let shaped = shape_line(
+                &row_text,
+                &runs,
+                window,
+                editor_font.clone(),
+                text_color,
+                font_size,
+            );
 
             let number_shaped = if start == 0 {
                 let number_text = (line + 1).to_string();
@@ -2914,6 +2934,7 @@ impl Element for EditorElement {
                     window,
                     editor_font.clone(),
                     number_color,
+                    font_size,
                 ))
             } else {
                 None
@@ -2927,7 +2948,14 @@ impl Element for EditorElement {
                 };
                 fold_markers.push((
                     row_index,
-                    shape_line(marker, &[], window, editor_font.clone(), gutter_color),
+                    shape_line(
+                        marker,
+                        &[],
+                        window,
+                        editor_font.clone(),
+                        gutter_color,
+                        font_size,
+                    ),
                 ));
             }
 

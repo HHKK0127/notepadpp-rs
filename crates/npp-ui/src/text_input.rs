@@ -40,6 +40,8 @@ pub struct TextInput {
     placeholder: SharedString,
     last_bounds: Option<Bounds<Pixels>>,
     last_char_width: Pixels,
+    /// Character range of the active IME composition text.
+    marked_range: Option<Range<usize>>,
 }
 
 impl TextInput {
@@ -52,6 +54,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             last_bounds: None,
             last_char_width: px(8.0),
+            marked_range: None,
         }
     }
 
@@ -63,6 +66,7 @@ impl TextInput {
         self.value = value.into();
         self.cursor = self.value.chars().count();
         self.anchor = self.cursor;
+        self.marked_range = None;
         cx.notify();
     }
 
@@ -97,6 +101,7 @@ impl TextInput {
     }
 
     fn on_backspace(&mut self, _: &InputBackspace, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         let (start, end) = self.selection();
         if start != end {
             self.replace_chars(start, end, "");
@@ -107,6 +112,7 @@ impl TextInput {
     }
 
     fn on_delete(&mut self, _: &InputDelete, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_range = None;
         let (start, end) = self.selection();
         if start != end {
             self.replace_chars(start, end, "");
@@ -261,10 +267,16 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        None
+        self.marked_range
+            .as_ref()
+            .map(|r| char_to_utf16(&self.value, r.start)..char_to_utf16(&self.value, r.end))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.marked_range.take().is_some() {
+            cx.notify();
+        }
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -280,6 +292,7 @@ impl EntityInputHandler for TextInput {
             ),
             None => self.selection(),
         };
+        self.marked_range = None;
         self.replace_chars(start, end, new_text);
         self.changed(window, cx);
     }
@@ -288,11 +301,35 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _new_selected_range_utf16: Option<Range<usize>>,
+        new_selected_range_utf16: Option<Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace_text_in_range(range_utf16, new_text, window, cx);
+        let (start, end) = if let Some(range) = range_utf16 {
+            (
+                utf16_to_char(&self.value, range.start),
+                utf16_to_char(&self.value, range.end),
+            )
+        } else if let Some(marked) = self.marked_range.clone() {
+            (marked.start, marked.end)
+        } else {
+            self.selection()
+        };
+        let clean = strip_line_breaks(new_text);
+        self.replace_chars(start, end, &clean);
+        let inserted_chars = clean.chars().count();
+        self.marked_range = if inserted_chars > 0 {
+            Some(start..start + inserted_chars)
+        } else {
+            None
+        };
+        if let Some(sel) = new_selected_range_utf16 {
+            let s = start + utf16_to_char(&clean, sel.start);
+            let e = start + utf16_to_char(&clean, sel.end);
+            self.anchor = s.min(self.value.chars().count());
+            self.cursor = e.min(self.value.chars().count());
+        }
+        self.changed(window, cx);
     }
 
     fn bounds_for_range(
@@ -313,11 +350,24 @@ impl EntityInputHandler for TextInput {
 
     fn character_index_for_point(
         &mut self,
-        _position: Point<Pixels>,
-        _window: &mut Window,
+        position: Point<Pixels>,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        None
+        let bounds = self.last_bounds?;
+        let rel_x = position.x - bounds.left() - px(4.0);
+        if self.value.is_empty() || rel_x <= px(0.0) {
+            return Some(0);
+        }
+        let font = crate::fonts::mono_font();
+        let shaped = shape_input(&self.value, &font, rgb(theme::text()).into(), window);
+        let byte_idx = shaped.closest_index_for_x(rel_x);
+        let char_idx = self
+            .value
+            .get(..byte_idx.min(self.value.len()))
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        Some(char_to_utf16(&self.value, char_idx))
     }
 }
 
@@ -520,6 +570,11 @@ fn shape_input(text: &str, font: &Font, color: Hsla, window: &mut Window) -> Sha
     )
 }
 
+/// Remove line breaks so a single-line input never holds multi-line text.
+fn strip_line_breaks(text: &str) -> String {
+    text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+}
+
 fn char_to_byte(text: &str, char_idx: usize) -> usize {
     text.char_indices()
         .nth(char_idx)
@@ -540,4 +595,29 @@ fn utf16_to_char(text: &str, utf16_idx: usize) -> usize {
         utf16 += ch.len_utf16();
     }
     text.chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_line_breaks_from_composition_text() {
+        assert_eq!(strip_line_breaks("ab\r\nc\nd"), "abcd");
+        assert_eq!(strip_line_breaks("漢字"), "漢字");
+    }
+
+    #[test]
+    fn utf16_and_char_offsets_round_trip_with_surrogate_pairs() {
+        let text = "a漢😀b";
+        let total_utf16: usize = text.chars().map(char::len_utf16).sum();
+        assert_eq!(total_utf16, 5);
+        for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+            assert_eq!(char_to_byte(text, char_idx), byte_idx);
+            let u16 = char_to_utf16(text, char_idx);
+            assert_eq!(utf16_to_char(text, u16), char_idx);
+        }
+        assert_eq!(utf16_to_char(text, 4), 3);
+        assert_eq!(utf16_to_char(text, 999), 4);
+    }
 }
