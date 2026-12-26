@@ -81,7 +81,6 @@ jobs:
   # Windows .exe build — the binary is uploaded as a CI artifact.
   windows-build:
     runs-on: windows-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 

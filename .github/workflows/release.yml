@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  package:
+  linux-package:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -29,14 +29,44 @@ jobs:
       - name: Build tarball
         run: bash scripts/package-tarball.sh
 
-      - name: Upload artifact
+      - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: notepadpp-rs-linux-tarball
           path: target/package/*.tar.gz
 
+  windows-package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows binary
+        run: cargo build --release --features windows -p npp-app
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadpp-rs-windows-exe
+          path: target/release/notepadpp-rs.exe
+
+  publish:
+    needs: [linux-package, windows-package]
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/package/*.tar.gz
+          files: |
+            notepadpp-rs-linux-tarball/*.tar.gz
+            notepadpp-rs-windows-exe/notepadpp-rs.exe
