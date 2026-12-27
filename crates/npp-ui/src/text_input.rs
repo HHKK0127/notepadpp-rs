@@ -221,6 +221,40 @@ impl TextInput {
         }
     }
 
+    /// Fallback for platforms where modified keys are routed to character
+    /// input instead of key bindings (notably Ctrl+V on Windows).
+    fn on_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.keystroke.modifiers;
+        let primary = modifiers.control || modifiers.platform;
+        if !primary || modifiers.alt {
+            return;
+        }
+        match event.keystroke.key.to_ascii_lowercase().as_str() {
+            "v" => {
+                self.on_paste(&InputPaste, window, cx);
+                cx.stop_propagation();
+            }
+            "c" => {
+                self.on_copy(&InputCopy, window, cx);
+                cx.stop_propagation();
+            }
+            "x" => {
+                self.on_cut(&InputCut, window, cx);
+                cx.stop_propagation();
+            }
+            "a" => {
+                self.on_select_all(&InputSelectAll, window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
     fn set_cursor_from_point(
         &mut self,
         position: Point<Pixels>,
@@ -485,6 +519,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::on_copy))
             .on_action(cx.listener(Self::on_cut))
             .on_action(cx.listener(Self::on_paste))
+            .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui::MouseButton::Left, cx.listener(Self::on_mouse_up))
