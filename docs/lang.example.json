@@ -96,6 +96,8 @@
     "find.count": "件数",
     "fif.folder": "フォルダ",
     "fif.filter": "フィルタ (例: *.rs !*.bak)",
+    "fif.recursive": "サブフォルダも検索",
+    "fif.include_hidden": "隠しフォルダも検索",
     "fif.find_all": "すべて検索",
     "find.mark_all": "すべてマーク",
     "find.clear_marks": "マーク解除",

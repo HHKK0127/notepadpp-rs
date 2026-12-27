@@ -593,6 +593,12 @@ pub struct Config {
     /// Fill Find in Files directory from the active document.
     #[serde(default)]
     pub fill_find_dir_from_active_doc: bool,
+    /// Find in Files: search sub-folders recursively.
+    #[serde(default = "default_true")]
+    pub fif_recursive: bool,
+    /// Find in Files: include hidden files and folders.
+    #[serde(default)]
+    pub fif_include_hidden: bool,
     /// Compact language menu.
     #[serde(default = "default_true")]
     pub language_menu_compact: bool,
@@ -872,6 +878,8 @@ impl Default for Config {
             find_show_once_per_found_line: true,
             fif_prefer_disk: false,
             fill_find_dir_from_active_doc: false,
+            fif_recursive: true,
+            fif_include_hidden: false,
             language_menu_compact: true,
             excluded_languages: Vec::new(),
             backslash_escape_sql: true,
@@ -1285,6 +1293,7 @@ impl Config {
                         in_history = true;
                         apply_history_attrs(&mut config, &e);
                     }
+                    b"FindHistory" => apply_find_history_attrs(&mut config, &e),
                     b"File" if in_history => {
                         apply_history_file(&mut config, &e);
                     }
@@ -1296,6 +1305,7 @@ impl Config {
                         apply_guiconfig_attrs(&mut config, &name, &e);
                     }
                     b"History" => apply_history_attrs(&mut config, &e),
+                    b"FindHistory" => apply_find_history_attrs(&mut config, &e),
                     b"File" if in_history => apply_history_file(&mut config, &e),
                     _ => {}
                 },
@@ -1640,6 +1650,11 @@ impl Config {
             ));
         }
         out.push_str("    </History>\n");
+        out.push_str(&format!(
+            "    <FindHistory fifRecuisive=\"{}\" fifInHiddenFolder=\"{}\" />\n",
+            yesno(self.fif_recursive),
+            yesno(self.fif_include_hidden)
+        ));
         out.push_str("</NotepadPlus>\n");
         out
     }
@@ -2093,6 +2108,15 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
         }
         _ => {}
+    }
+}
+
+fn apply_find_history_attrs(config: &mut Config, e: &quick_xml::events::BytesStart<'_>) {
+    if let Some(v) = xml_bool(e, b"fifRecuisive") {
+        config.fif_recursive = v;
+    }
+    if let Some(v) = xml_bool(e, b"fifInHiddenFolder") {
+        config.fif_include_hidden = v;
     }
 }
 
@@ -2975,6 +2999,23 @@ mod tests {
         assert!(huge.needs_huge_file_warning(i32::MAX as u64));
         huge.large_file_suppress_2gb_warning = true;
         assert!(!huge.needs_huge_file_warning(u64::MAX));
+    }
+
+    #[test]
+    fn xml_find_history_options_roundtrip() {
+        let c = Config {
+            fif_recursive: false,
+            fif_include_hidden: true,
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("<FindHistory fifRecuisive=\"no\" fifInHiddenFolder=\"yes\" />"));
+        let p = Config::from_xml(&xml);
+        assert!(!p.fif_recursive);
+        assert!(p.fif_include_hidden);
+        let legacy = Config::from_xml("<NotepadPlus><FindHistory /></NotepadPlus>");
+        assert!(legacy.fif_recursive);
+        assert!(!legacy.fif_include_hidden);
     }
 
     #[test]

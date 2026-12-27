@@ -177,6 +177,39 @@ pub struct FileMatch {
     pub text: String,
 }
 
+/// Find in Files traversal options (`isRecursive` / `isInHiddenDir` in upstream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WalkOptions {
+    /// Descend into sub-folders.
+    pub recursive: bool,
+    /// Include hidden files and folders (dot-prefixed names).
+    pub include_hidden: bool,
+}
+
+impl Default for WalkOptions {
+    fn default() -> Self {
+        Self {
+            recursive: true,
+            include_hidden: false,
+        }
+    }
+}
+
+impl WalkOptions {
+    /// Whether a path relative to the search root passes the walk options.
+    pub fn allows_relative_path(&self, relative: &std::path::Path) -> bool {
+        let mut components = 0usize;
+        for component in relative.components() {
+            let name = component.as_os_str().to_string_lossy();
+            components += 1;
+            if !self.include_hidden && name.starts_with('.') {
+                return false;
+            }
+        }
+        self.recursive || components <= 1
+    }
+}
+
 /// Find in Files include/exclude filter parsed from the dialog filter text.
 ///
 /// Mirrors upstream `matchInList` / `matchInExcludeDirList`
@@ -331,12 +364,33 @@ pub fn find_in_files_filtered(
     max_files: usize,
     max_results: usize,
 ) -> Vec<FileMatch> {
+    find_in_files_filtered_with_options(
+        root,
+        pattern,
+        opts,
+        filters,
+        WalkOptions::default(),
+        max_files,
+        max_results,
+    )
+}
+
+/// Like [`find_in_files_filtered`] with traversal options.
+pub fn find_in_files_filtered_with_options(
+    root: &std::path::Path,
+    pattern: &str,
+    opts: &SearchOptions,
+    filters: &FileFilter,
+    walk: WalkOptions,
+    max_files: usize,
+    max_results: usize,
+) -> Vec<FileMatch> {
     let mut out = Vec::new();
     let mut files = 0usize;
     if pattern.is_empty() {
         return out;
     }
-    walk_files(root, filters, &mut |path| {
+    walk_files(root, filters, walk, &mut |path| {
         if out.len() >= max_results || files >= max_files {
             return false;
         }
@@ -384,11 +438,13 @@ pub fn find_in_files_filtered(
 fn walk_files(
     dir: &std::path::Path,
     filters: &FileFilter,
+    walk: WalkOptions,
     visit: &mut impl FnMut(&std::path::Path) -> bool,
 ) -> bool {
     walk_files_inner(
         dir,
         filters,
+        walk,
         visit,
         &mut std::collections::HashSet::new(),
         0,
@@ -399,6 +455,7 @@ fn walk_files(
 fn walk_files_inner(
     dir: &std::path::Path,
     filters: &FileFilter,
+    walk: WalkOptions,
     visit: &mut impl FnMut(&std::path::Path) -> bool,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
     depth: usize,
@@ -428,7 +485,7 @@ fn walk_files_inner(
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
-        // Skip `.` / `..` and VCS metadata; allow other dotfiles like .env, .github.
+        // Skip `.` / `..` and VCS metadata.
         if name == "."
             || name == ".."
             || name == ".git"
@@ -438,12 +495,18 @@ fn walk_files_inner(
         {
             continue;
         }
+        if !walk.include_hidden && name.starts_with('.') {
+            continue;
+        }
         if path.is_dir() {
+            if !walk.recursive {
+                continue;
+            }
             let child_level = level + 1;
             if filters.excludes_dir_name(&name, child_level) {
                 continue;
             }
-            if !walk_files_inner(&path, filters, visit, visited, depth + 1, child_level) {
+            if !walk_files_inner(&path, filters, walk, visit, visited, depth + 1, child_level) {
                 return false;
             }
         } else if filters.allows_file_name(&name) && !visit(&path) {
@@ -879,6 +942,64 @@ mod tests {
         let matches = find_in_files_filtered(&dir, "needle", &opts, &only_excl, 100, 100);
         assert_eq!(matches.len(), 4, "{matches:?}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn walk_options_control_recursion_and_hidden_entries() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join("a.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join(".dot.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join(".hidden/c.txt"), "needle\n").unwrap();
+        let opts = SearchOptions::default();
+        let filters = FileFilter::parse("");
+
+        let default = find_in_files_filtered_with_options(
+            &dir,
+            "needle",
+            &opts,
+            &filters,
+            WalkOptions::default(),
+            100,
+            100,
+        );
+        assert_eq!(default.len(), 2, "{default:?}");
+        assert!(default.iter().all(
+            |m| !m.path.to_string_lossy().contains(".hidden") && !m.path.ends_with(".dot.txt")
+        ));
+
+        let hidden = find_in_files_filtered_with_options(
+            &dir,
+            "needle",
+            &opts,
+            &filters,
+            WalkOptions {
+                recursive: true,
+                include_hidden: true,
+            },
+            100,
+            100,
+        );
+        assert_eq!(hidden.len(), 4, "{hidden:?}");
+
+        let non_recursive = find_in_files_filtered_with_options(
+            &dir,
+            "needle",
+            &opts,
+            &filters,
+            WalkOptions {
+                recursive: false,
+                include_hidden: false,
+            },
+            100,
+            100,
+        );
+        assert_eq!(non_recursive.len(), 1, "{non_recursive:?}");
+        assert!(non_recursive[0].path.ends_with("a.txt"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -303,6 +303,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
 
+### M27: Find in Files 走査オプション
+- `WalkOptions`（サブフォルダ検索・隠しフォルダ検索）を追加し、`find_in_files_filtered_with_options` で走査。Find in Files パネルにトグルを追加し、未保存バッファの検索にも適用。`config.xml` の `<FindHistory fifRecuisive fifInHiddenFolder>` と相互変換。
+
 ### M26: 言語メニューのコンパクト表示
 - Language メニューのコンパクト表示を上流同様、言語の先頭文字ごとのサブメニュー（A〜Z）にグループ化。グループ内は表示名のアルファベット順（大小文字無視）で、除外言語リストを反映して空になったグループは表示しない。非コンパクト時は従来のフラット一覧。長いメニューはスクロール可能。
 

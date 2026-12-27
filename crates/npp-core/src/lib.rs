@@ -49,8 +49,8 @@ pub use document::{Document, OriginalFile};
 pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
 pub use find::{
-    Direction, FileFilter, FileMatch, FindError, Match, SearchOptions, find_in_files,
-    find_in_files_filtered,
+    Direction, FileFilter, FileMatch, FindError, Match, SearchOptions, WalkOptions, find_in_files,
+    find_in_files_filtered, find_in_files_filtered_with_options,
 };
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};

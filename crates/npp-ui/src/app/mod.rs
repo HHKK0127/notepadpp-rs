@@ -326,6 +326,8 @@ pub struct NotepadApp {
     fif_running: bool,
     /// Generation counter so stale background Find in Files results are ignored.
     fif_generation: u64,
+    fif_recursive: bool,
+    fif_include_hidden: bool,
     /// Search match count from the last Count action.
     match_count: Option<usize>,
     // ---- folder tree -----------------------------------------------------
@@ -368,6 +370,8 @@ pub struct LaunchOptions {
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>, options: LaunchOptions) -> Self {
         let config = Config::load();
+        let fif_recursive = config.fif_recursive;
+        let fif_include_hidden = config.fif_include_hidden;
         npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         theme::apply(config.theme, system_is_dark(cx));
         let loc = load_localization(&config);
@@ -500,6 +504,8 @@ impl NotepadApp {
             fif_status: String::new(),
             fif_running: false,
             fif_generation: 0,
+            fif_recursive,
+            fif_include_hidden,
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,

@@ -15,6 +15,10 @@ impl NotepadApp {
             return;
         }
         let filters = npp_core::FileFilter::parse(&filter_spec);
+        let walk = npp_core::WalkOptions {
+            recursive: self.fif_recursive,
+            include_hidden: self.fif_include_hidden,
+        };
         self.config.push_find_history(&pattern);
         let _ = self.config.save();
         let opts = self.current_options(Direction::Forward);
@@ -27,6 +31,7 @@ impl NotepadApp {
         let pattern_for_fif = pattern.clone();
         let opts_for_fif = opts.clone();
         let filters_for_fif = filters.clone();
+        let walk_for_fif = walk;
         let root_for_update = std::fs::canonicalize(&dir).unwrap_or_else(|_| {
             std::path::absolute(&dir).unwrap_or_else(|_| std::path::PathBuf::from(&dir))
         });
@@ -34,11 +39,12 @@ impl NotepadApp {
             let matches = cx
                 .background_executor()
                 .spawn(async move {
-                    npp_core::find_in_files_filtered(
+                    npp_core::find_in_files_filtered_with_options(
                         std::path::Path::new(&dir),
                         &pattern_for_fif,
                         &opts_for_fif,
                         &filters_for_fif,
+                        walk_for_fif,
                         2000,
                         500,
                     )
@@ -66,6 +72,9 @@ impl NotepadApp {
                             let path = normalize(view.state.path()?);
                             let relative = path.strip_prefix(&root_for_update).ok()?.to_path_buf();
                             if !filters.allows_relative_path(&relative) {
+                                return None;
+                            }
+                            if !walk.allows_relative_path(&relative) {
                                 return None;
                             }
                             Some((path, view.state.text()))
@@ -314,6 +323,35 @@ impl NotepadApp {
                 self.loc.get("fif.filter"),
                 input_box(self.fif_filter_input.clone()).into_any_element(),
             ))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(64.0)).flex_shrink_0())
+                    .child(toggle_chip(
+                        self.loc.get("fif.recursive").to_string(),
+                        "fif-recursive",
+                        self.fif_recursive,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.fif_recursive = !this.fif_recursive;
+                            this.config.fif_recursive = this.fif_recursive;
+                            let _ = this.config.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toggle_chip(
+                        self.loc.get("fif.include_hidden").to_string(),
+                        "fif-hidden",
+                        self.fif_include_hidden,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.fif_include_hidden = !this.fif_include_hidden;
+                            this.config.fif_include_hidden = this.fif_include_hidden;
+                            let _ = this.config.save();
+                            cx.notify();
+                        }),
+                    )),
+            )
             .child(row(
                 self.loc.get("fif.folder"),
                 div()

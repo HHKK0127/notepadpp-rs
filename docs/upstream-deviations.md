@@ -108,6 +108,9 @@
   matchInExcludeDirList 相当）: 空白区切りのファイル名ワイルドカード、
   ! で除外、!\dir で第1階層ディレクトリ除外、!+\dir で全階層の
   ディレクトリ除外、除外のみ指定時は *.* を補完
+- Find in Files の走査オプション: サブフォルダ検索（fifRecuisive、既定 ON）と
+  隠しフォルダ検索（fifInHiddenFolder、既定 OFF、未保存バッファにも適用）を
+  パネルのトグルと config.xml の <FindHistory> へ対応
 ```
 
 ### 残差（未実装）
