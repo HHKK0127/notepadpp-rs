@@ -855,12 +855,32 @@ impl NotepadApp {
         cx.notify();
     }
 
+    fn discard_all_backups(&mut self, cx: &Context<Self>) {
+        let entries: Vec<(String, Option<PathBuf>)> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    self.backup_key(tab, cx),
+                    tab.view.read(cx).state.path().map(|p| p.to_path_buf()),
+                )
+            })
+            .collect();
+        for (key, path) in entries {
+            let _ = self.backups.remove(&key);
+            if let Some(path) = path {
+                self.file_watcher.unwatch(&path);
+            }
+        }
+    }
+
     /// Discard every pending dirty tab and finish the close/quit flow.
     pub(super) fn discard_all_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_close = None;
         if self.pending_quit {
             self.pending_quit = false;
             self.pending_close_queue.clear();
+            self.discard_all_backups(cx);
             if let Some(ws_path) = self.pending_workspace.take() {
                 self.do_load_workspace(ws_path, cx);
             } else {
@@ -1192,6 +1212,7 @@ impl NotepadApp {
                 return;
             }
         };
+        self.discard_all_backups(cx);
         self.tabs.clear();
         let restored = self.restore_saved_tabs(&ws.tabs, cx);
         // Add at least one untitled tab if none loaded.

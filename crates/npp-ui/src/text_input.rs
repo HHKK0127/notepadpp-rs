@@ -424,15 +424,21 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range_utf16: Range<usize>,
         _bounds: Bounds<Pixels>,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_bounds = self.last_bounds?;
         let start = utf16_to_char(&self.value, range_utf16.start);
-        let x = last_bounds.left() + self.last_char_width * start as f32;
+        let end = utf16_to_char(&self.value, range_utf16.end);
+        let font = self.input_font();
+        let shaped = shape_input(&self.value, &font, rgb(theme::text()).into(), window);
+        let b1 = char_to_byte(&self.value, start);
+        let b2 = char_to_byte(&self.value, end);
+        let x1 = last_bounds.left() + px(4.0) + shaped.x_for_index(b1);
+        let x2 = last_bounds.left() + px(4.0) + shaped.x_for_index(b2);
         Some(Bounds::new(
-            point(x, last_bounds.top()),
-            size(self.last_char_width, last_bounds.size.height),
+            point(x1, last_bounds.top()),
+            size((x2 - x1).max(px(1.0)), last_bounds.size.height),
         ))
     }
 

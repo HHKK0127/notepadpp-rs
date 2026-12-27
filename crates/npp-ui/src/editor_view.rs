@@ -1595,9 +1595,18 @@ impl EditorView {
         let (start, end) = self.state.selection();
         self.state.replace_chars(start, end, text);
         self.marked_range = None;
+        self.after_programmatic_change(cx);
+    }
+
+    /// Invalidate caches after a programmatic text modification.
+    pub fn after_programmatic_change(&mut self, cx: &mut Context<Self>) {
+        self.completion = None;
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
+        self.collapsed.clear();
+        self.fold_rev += 1;
+        self.refresh_smart_highlight();
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -2473,13 +2482,12 @@ impl EditorView {
                 if !self.delimiter_on_entire_document {
                     let line_chars: Vec<char> = line_text.chars().collect();
                     let pos_in_line = col.min(line_chars.len().saturating_sub(1));
-                    let left = (0..=pos_in_line)
-                        .rev()
-                        .find(|&i| line_chars.get(i) == Some(&self.delimiter_left));
-                    if let Some(left) = left
-                        && let Some(right) = ((left + 1)..line_chars.len())
-                            .find(|&i| line_chars.get(i) == Some(&self.delimiter_right))
-                    {
+                    if let Some((left, right)) = find_enclosing_delimiter(
+                        &line_chars,
+                        pos_in_line,
+                        self.delimiter_left,
+                        self.delimiter_right,
+                    ) {
                         self.state
                             .set_selection(line_start + left, line_start + right + 1);
                         self.after_edit(window, cx);
@@ -2488,14 +2496,13 @@ impl EditorView {
                 } else {
                     let all: Vec<char> = self.state.text().chars().collect();
                     let pos = idx.min(all.len().saturating_sub(1));
-                    let left_pos = (0..=pos)
-                        .rev()
-                        .find(|&i| all.get(i) == Some(&self.delimiter_left));
-                    if let Some(left_pos) = left_pos
-                        && let Some(right_pos) = ((left_pos + 1)..all.len())
-                            .find(|&i| all.get(i) == Some(&self.delimiter_right))
-                    {
-                        self.state.set_selection(left_pos, right_pos + 1);
+                    if let Some((left, right)) = find_enclosing_delimiter(
+                        &all,
+                        pos,
+                        self.delimiter_left,
+                        self.delimiter_right,
+                    ) {
+                        self.state.set_selection(left, right + 1);
                         self.after_edit(window, cx);
                         return;
                     }
@@ -4205,6 +4212,44 @@ fn utf16_offset_to_char(text: &str, utf16_idx: usize) -> usize {
         utf16 += ch.len_utf16();
     }
     text.chars().count()
+}
+
+fn find_enclosing_delimiter(
+    chars: &[char],
+    pos: usize,
+    left: char,
+    right: char,
+) -> Option<(usize, usize)> {
+    if chars.is_empty() {
+        return None;
+    }
+    let pos = pos.min(chars.len() - 1);
+    let mut depth = 0usize;
+    let mut left_pos = None;
+    for index in (0..=pos).rev() {
+        if chars[index] == right {
+            depth += 1;
+        } else if chars[index] == left {
+            if depth == 0 {
+                left_pos = Some(index);
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let left_pos = left_pos?;
+    let mut depth = 1usize;
+    for (index, &ch) in chars.iter().enumerate().skip(left_pos + 1) {
+        if ch == left {
+            depth += 1;
+        } else if ch == right {
+            depth -= 1;
+            if depth == 0 {
+                return (index >= pos).then_some((left_pos, index));
+            }
+        }
+    }
+    None
 }
 
 fn find_url_spans(text: &str, schemes: &[String]) -> Vec<(usize, usize)> {

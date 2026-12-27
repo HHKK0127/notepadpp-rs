@@ -609,7 +609,6 @@ impl NotepadApp {
     /// Whether a modal dialog is open that should suppress global shortcuts.
     pub(super) fn modal_dialog_open(&self) -> bool {
         self.confirm_save_inflight
-            || self.fif_open
             || self.remote_open
             || self.rename_open
             || self.pending_close.is_some()
@@ -1005,7 +1004,28 @@ impl NotepadApp {
         self.save_session(cx);
     }
 
+    fn find_open_tab(&self, path: &std::path::Path, cx: &Context<Self>) -> Option<usize> {
+        let target = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.tabs.iter().position(|tab| {
+            tab.view.read(cx).state.path().is_some_and(|open| {
+                std::path::absolute(open).unwrap_or_else(|_| open.to_path_buf()) == target
+            })
+        })
+    }
+
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(index) = self.find_open_tab(&path, cx) {
+            self.active = index;
+            self.focused_pane = Pane::Primary;
+            if let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) {
+                view.update(cx, |v, cx| v.reveal_cursor(cx));
+            }
+            self.config.push_recent(&path);
+            let _ = self.config.save();
+            self.save_session(cx);
+            cx.notify();
+            return;
+        }
         if self.open_path_inner(path.clone(), cx) {
             self.config.push_recent(&path);
             let _ = self.config.save();
@@ -1337,13 +1357,11 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         self.record_nav(cx);
-        let existing = self
-            .tabs
-            .iter()
-            .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
+        let existing = self.find_open_tab(&path, cx);
         let index = match existing {
             Some(i) => {
                 self.active = i;
+                self.focused_pane = Pane::Primary;
                 i
             }
             None => {
@@ -1382,8 +1400,12 @@ impl Render for NotepadApp {
             let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             q.drain(..).collect()
         };
+        let had_requests = !pending_requests.is_empty();
         for request in pending_requests {
             self.handle_launch_request(request, cx);
+        }
+        if had_requests {
+            self.focus_active(window, cx);
         }
         if self.tabs.get(self.active_index()).is_some() {
             let name = self.display_tab_name(self.active_index(), cx);

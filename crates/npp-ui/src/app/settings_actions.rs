@@ -101,11 +101,15 @@ impl NotepadApp {
             .read(cx)
             .value()
             .to_string();
-        self.config = self.settings_draft.clone();
-        npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
-        if let Err(err) = npp_core::Config::set_cloud_choice(&self.config.cloud_path) {
+        if let Err(err) = npp_core::Config::set_cloud_choice(&self.settings_draft.cloud_path) {
             npp_core::logging::error("settings", format!("failed to update cloud choice: {err}"));
+            self.status_message = Some(format!("Cloud path error: {err}"));
+            cx.notify();
+            return;
         }
+        self.config = self.settings_draft.clone();
+        self.backups = npp_core::BackupManager::new_default();
+        npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
         let max_recent = self.config.max_recent_files.min(30);
         self.config.recent_files.truncate(max_recent);
         self.config.recent_workspaces.truncate(max_recent);

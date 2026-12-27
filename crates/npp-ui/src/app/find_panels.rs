@@ -24,6 +24,9 @@ impl NotepadApp {
         cx.notify();
         let pattern_for_fif = pattern.clone();
         let opts_for_fif = opts.clone();
+        let root_for_update = std::fs::canonicalize(&dir).unwrap_or_else(|_| {
+            std::path::absolute(&dir).unwrap_or_else(|_| std::path::PathBuf::from(&dir))
+        });
         cx.spawn(async move |this, cx| {
             let matches = cx
                 .background_executor()
@@ -44,7 +47,9 @@ impl NotepadApp {
                 let mut matches = matches;
                 if !this.config.fif_prefer_disk {
                     let normalize = |path: &std::path::Path| {
-                        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+                        std::fs::canonicalize(path).unwrap_or_else(|_| {
+                            std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+                        })
                     };
                     let open_tabs: Vec<(std::path::PathBuf, String)> = this
                         .tabs
@@ -55,6 +60,9 @@ impl NotepadApp {
                                 return None;
                             }
                             let path = normalize(view.state.path()?);
+                            if !path.starts_with(&root_for_update) {
+                                return None;
+                            }
                             Some((path, view.state.text()))
                         })
                         .collect();
@@ -412,8 +420,8 @@ impl NotepadApp {
             .child(panel_button(
                 self.loc.get("find.mark_all").to_string(),
                 "find-mark-all",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.do_mark_all(cx);
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.do_mark_all(window, cx);
                 }),
             ))
             .child(panel_button(
@@ -468,8 +476,8 @@ impl NotepadApp {
             .child(panel_button(
                 self.loc.get("find.replace_all").to_string(),
                 "replace-all",
-                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    this.do_replace_all(cx);
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.do_replace_all(window, cx);
                 }),
             ));
 

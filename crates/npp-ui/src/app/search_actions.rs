@@ -285,7 +285,21 @@ impl NotepadApp {
     }
 
     /// Highlight all matches of the current pattern (persistent marks).
-    pub(super) fn do_mark_all(&mut self, cx: &mut Context<Self>) {
+    fn close_find_panel_if_configured(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.config.find_dialog_always_visible {
+            self.find_open = false;
+            if let Some(view) = self
+                .tabs
+                .get(self.active_index())
+                .map(|tab| tab.view.clone())
+            {
+                view.update(cx, |v, cx| v.clear_search_highlights(cx));
+            }
+            self.focus_active(window, cx);
+        }
+    }
+
+    pub(super) fn do_mark_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
         if !pattern.is_empty() {
             self.config.push_find_history(&pattern);
@@ -317,9 +331,7 @@ impl NotepadApp {
             Ok(matches) => {
                 let count = matches.len();
                 view.update(cx, |v, cx| v.set_marks(matches, cx));
-                if !self.config.find_dialog_always_visible {
-                    self.find_open = false;
-                }
+                self.close_find_panel_if_configured(window, cx);
                 self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
             }
             Err(err) => {
@@ -420,7 +432,7 @@ impl NotepadApp {
         }
     }
 
-    pub(super) fn do_replace_all(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn do_replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pattern = self.pattern(cx);
         if !pattern.is_empty() {
             self.config.push_find_history(&pattern);
@@ -458,8 +470,7 @@ impl NotepadApp {
                 .state
                 .replace_all_in_range(&pattern, &replacement, &opts, scope);
             if matches!(result, Ok(n) if n > 0) {
-                v.clear_search_highlights(cx);
-                v.reveal_cursor(cx);
+                v.after_programmatic_change(cx);
             }
             result
         });
@@ -474,9 +485,7 @@ impl NotepadApp {
                     self.search_scope = Some((scope_start, adjusted));
                 }
                 self.status_message = Some(format!("Replaced {count} occurrence(s)"));
-                if !self.config.find_dialog_always_visible {
-                    self.find_open = false;
-                }
+                self.close_find_panel_if_configured(window, cx);
             }
             Err(err) => {
                 self.status_message = Some(format!("Replace failed: {err}"));
@@ -751,16 +760,23 @@ impl NotepadApp {
         else {
             return;
         };
+        if view.read(cx).state.is_read_only() {
+            self.status_message = Some(self.loc.get("status.read_only").to_string());
+            cx.notify();
+            return;
+        }
         let mut template = if self.config.date_time_format.trim().is_empty() {
             "yyyy-MM-dd HH:mm:ss".to_string()
         } else {
             self.config.date_time_format.trim().to_string()
         };
-        if self.config.date_time_reverse_order
-            && let Some((left, right)) = template.split_once(' ')
-            && !right.starts_with(['H', 'h', 'm', 's'])
-        {
-            template = format!("{right} {left}");
+        if self.config.date_time_reverse_order {
+            template = match template.as_str() {
+                "yyyy-MM-dd HH:mm:ss" => "HH:mm:ss yyyy-MM-dd".to_string(),
+                "dd/MM/yyyy HH:mm:ss" => "HH:mm:ss dd/MM/yyyy".to_string(),
+                "MMM d, yyyy HH:mm:ss" => "HH:mm:ss MMM d, yyyy".to_string(),
+                _ => template,
+            };
         }
         let text = format_datetime_local(&template);
         view.update(cx, |v, cx| v.replace_selection(&text, cx));

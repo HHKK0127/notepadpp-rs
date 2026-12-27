@@ -10,6 +10,7 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         self.menu_open = None;
+        let is_fif = matches!(cmd, MenuCommand::FindInFiles);
         match cmd {
             MenuCommand::New => self.on_new_tab(&NewTab, window, cx),
             MenuCommand::Open => self.on_open_file(&OpenFile, window, cx),
@@ -71,7 +72,7 @@ impl NotepadApp {
                 self.stats_open = true;
                 cx.notify();
             }
-            MenuCommand::MarkAll => self.do_mark_all(cx),
+            MenuCommand::MarkAll => self.do_mark_all(window, cx),
             MenuCommand::ClearMarks => self.do_clear_marks(cx),
             MenuCommand::SaveMacro => self.on_open_save_macro(window, cx),
             MenuCommand::PlayMacro(index) => self.play_named_macro(index, window, cx),
@@ -163,6 +164,8 @@ impl NotepadApp {
                 self.fif_open = true;
                 self.fif_results.clear();
                 self.fif_status.clear();
+                self.fif_running = false;
+                self.fif_generation = self.fif_generation.wrapping_add(1);
                 let dir = self
                     .tabs
                     .get(self.active_index())
@@ -174,6 +177,7 @@ impl NotepadApp {
                     self.fif_dir_input
                         .update(cx, |input, cx| input.set_value(dir, cx));
                 }
+                window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
                 cx.notify();
             }
             MenuCommand::MinimizeWindow => window.minimize_window(),
@@ -244,7 +248,9 @@ impl NotepadApp {
             MenuCommand::Disabled => {}
             MenuCommand::Separator => {}
         }
-        self.focus_active(window, cx);
+        if !is_fif {
+            self.focus_active(window, cx);
+        }
         cx.notify();
     }
 
