@@ -301,7 +301,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目と総ページ数を表示。
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
-- 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
+- ヘッダー/フッターフォント名・スタイルを標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic）へマップし、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は CJK Type0 フォールバックで描画。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
+- printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
+- 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
 
 ### M30: 言語別インデントの langs.xml 相互変換
 - 上流の言語別インデントは `stylers.xml` ではなくユーザー `langs.xml` の `<Language tabSettings="0x80|size">`（モデル既定は `langs.model.xml`、`Lang::setTabInfo` / `NppParameters::insertTabInfo`）に保存される。`LanguageDef` に `tab_width` / `use_spaces` / `backspace_unindent` を追加し、`tabSettings` のデコード・エンコード（`0x80` = スペース、下位 7bit = タブ幅、0/負値は設定上書きなし）を実装。実効インデントはユーザー上書き → 同梱モデル既定（python/yaml は 4 スペース）→ グローバルの順。

@@ -221,6 +221,35 @@ impl NotepadApp {
                         input_box(self.print_footer_right_input.clone()),
                     ))
                     .child(settings_row(
+                        self.loc.get("print.header_font_name"),
+                        input_box(self.print_header_font_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header_font_style"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(toggle_chip(
+                                self.loc.get("print.font_bold").to_string(),
+                                "set-print-hbold",
+                                ps.header_font_style & 1 != 0,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.print_settings_draft.header_font_style ^= 1;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                self.loc.get("print.font_italic").to_string(),
+                                "set-print-hitalic",
+                                ps.header_font_style & 2 != 0,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.print_settings_draft.header_font_style ^= 2;
+                                    cx.notify();
+                                }),
+                            )),
+                    ))
+                    .child(settings_row(
                         self.loc.get("print.header_font_size"),
                         stepper(
                             header_size_label,
@@ -237,6 +266,35 @@ impl NotepadApp {
                             "set-print-hfont-dec",
                             "set-print-hfont-inc",
                         ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_font_name"),
+                        input_box(self.print_footer_font_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_font_style"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(toggle_chip(
+                                self.loc.get("print.font_bold").to_string(),
+                                "set-print-fbold",
+                                ps.footer_font_style & 1 != 0,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.print_settings_draft.footer_font_style ^= 1;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                self.loc.get("print.font_italic").to_string(),
+                                "set-print-fitalic",
+                                ps.footer_font_style & 2 != 0,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.print_settings_draft.footer_font_style ^= 2;
+                                    cx.notify();
+                                }),
+                            )),
                     ))
                     .child(settings_row(
                         self.loc.get("print.footer_font_size"),
@@ -284,6 +342,18 @@ impl NotepadApp {
                                         this.print_header_middle_input.read(cx).value().to_string();
                                     settings.header_right =
                                         this.print_header_right_input.read(cx).value().to_string();
+                                    settings.header_font_name = this
+                                        .print_header_font_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
+                                    settings.footer_font_name = this
+                                        .print_footer_font_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_string();
                                     settings.footer_left =
                                         this.print_footer_left_input.read(cx).value().to_string();
                                     settings.footer_middle =

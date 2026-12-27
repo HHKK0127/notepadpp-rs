@@ -203,6 +203,8 @@ impl NotepadApp {
             self.print_header_left_input.clone(),
             self.print_header_middle_input.clone(),
             self.print_header_right_input.clone(),
+            self.print_header_font_input.clone(),
+            self.print_footer_font_input.clone(),
             self.print_footer_left_input.clone(),
             self.print_footer_middle_input.clone(),
             self.print_footer_right_input.clone(),

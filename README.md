@@ -203,7 +203,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
-  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・ヘッダーをダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）
+  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。ヘッダー/フッターは標準 PDF フォントへ代替し、非 Latin-1 は CJK フォールバック。フォントファイルの実埋め込みと構文トークン単位の色分けは未対応
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）

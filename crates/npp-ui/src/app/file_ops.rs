@@ -657,6 +657,9 @@ impl NotepadApp {
             short_date: &short_date,
             long_date: &long_date,
             time: &time,
+            screen_fg: theme::editor_fg(),
+            screen_bg: theme::editor_bg(),
+            line_number_fg: theme::gutter_fg(),
         };
         let pdf = npp_core::pdf::text_to_pdf_with_context_range(
             &text,
@@ -731,6 +734,9 @@ impl NotepadApp {
             short_date: &short_date,
             long_date: &long_date,
             time: &time,
+            screen_fg: theme::editor_fg(),
+            screen_bg: theme::editor_bg(),
+            line_number_fg: theme::gutter_fg(),
         };
         let preview =
             npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);
@@ -1432,6 +1438,14 @@ impl NotepadApp {
             (&self.print_header_left_input, draft.header_left.clone()),
             (&self.print_header_middle_input, draft.header_middle.clone()),
             (&self.print_header_right_input, draft.header_right.clone()),
+            (
+                &self.print_header_font_input,
+                draft.header_font_name.clone(),
+            ),
+            (
+                &self.print_footer_font_input,
+                draft.footer_font_name.clone(),
+            ),
             (&self.print_footer_left_input, draft.footer_left.clone()),
             (&self.print_footer_middle_input, draft.footer_middle.clone()),
             (&self.print_footer_right_input, draft.footer_right.clone()),

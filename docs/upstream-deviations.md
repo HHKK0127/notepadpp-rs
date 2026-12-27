@@ -58,7 +58,12 @@
   $(FULL_CURRENT_PATH) / $(FILE_NAME) / $(NAME_PART) / $(EXT_PART) /
   $(CURRENT_DIRECTORY) / $(CURRENT_PRINTING_PAGE) / $(SHORT_DATE) /
   $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページ、ページ範囲指定
-  （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映
+  （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映。
+  ヘッダー/フッターのフォント名・スタイルは標準 PDF Type1 フォント
+  （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding、
+  非 Latin-1 は CJK Type0 フォールバック）へ代替。printOption 0..3 は
+  Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
+  PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
   CheckHistoryFiles / langsExcluded（gr0..gr12 ビットマスク）の読み書き
 - Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定、
@@ -111,10 +116,15 @@
 ```text
 - Editing のスムーズフォント/仮想空白の実描画（設定は保存。GPUI のテキスト描画に
   フォント品質指定が無く、独自キャレットモデルは行末を越える仮想キャレットを持たない）
-- 印刷のヘッダー/フッターのフォント名・スタイルは設定として保持するが、PDF は
-  単一のフォールバックフォントで描画（フォント埋め込みなし）。printOption は保持のみで
-  PDF は常に白地黒文字。用紙・フォントサイズは config.xml の Print 要素に存在しないため
-  JSON のみ
+- 印刷のフォントファイル実埋め込み・サブセットは未対応。ヘッダー/フッターは
+  設定されたフォント名を標準 PDF Type1 フォント（Helvetica / Times / Courier 系 +
+  Bold/Italic）へ代替し、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は既存の
+  CJK Type0 フォールバック（本文と同じ）で描画する。printOption 0..3 は
+  Scintilla と同じ意味（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）で
+  PDF のページ背景・本文色・行番号色へ反映し、ヘッダー/フッターは常に黒で描画する。
+  用紙・フォントサイズは config.xml の Print 要素に存在しないため JSON のみ。
+  printOption 0/3 の本文色はテーマの単一前景色で、構文トークン単位の前景色は
+  未反映（Scintilla の構文色付き印刷とはここが異なる）
 ```
 
 ## 検索 / Find in Files

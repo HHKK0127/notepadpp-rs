@@ -4,26 +4,49 @@
 //! multi-page PDF that is written to disk and handed to the system
 //! viewer. This is a small, dependency-free PDF 1.4 writer.
 //!
-//! The font uses `/Type0` with `/Identity-H` encoding and a common CJK
-//! font name (`/HeiseiMin-W3`). Latin-1 characters are written as 1-byte
-//! literals; CJK characters are written as UTF-16BE hex strings. Most PDF
-//! viewers have a CJK fallback font, so no font subset is embedded.
+//! Body text uses `/Type0` with `/Identity-H` encoding and a common CJK
+//! font name (`/HeiseiMin-W3`); CJK characters are written as UTF-16BE hex
+//! strings. Header/footer text uses the configured font name/style mapped to
+//! PDF standard Type1 fonts (Helvetica/Times/Courier families with Bold and
+//! Italic variants) whenever it is ASCII/Latin-1, and falls back to the CJK
+//! Type0 font otherwise.
 //!
-//! # Limitations
-//!
-//! - No embedded font subset — the viewer must have a CJK font available.
-//! - Header/footer font names and styles are stored for `config.xml` parity but
-//!   the PDF writer uses the single embedded fallback font for all text.
+//! `print_option` follows Scintilla's print colour modes (`EditView.cxx`):
+//! 0 = current screen colours, 1 = InvertLight (invert light component),
+//! 2 = black on white, 3 = colour/foreground on white. Page backgrounds follow
+//! the mode, body text uses the screen foreground (or black/white), and the
+//! line-number gutter uses the theme gutter colour on a white strip (matching
+//! Scintilla). Header/footer text always prints black on the white page. No font files are embedded: standard PDF Type1 fonts are used
+//! for header/footer text and CJK viewers supply the body CJK fallback.
 
 use std::path::Path;
 
-/// Header/footer expansion context (path and localized date/time strings).
-#[derive(Debug, Clone, Copy, Default)]
+/// Header/footer expansion context and screen palette used by `printOption`.
+#[derive(Debug, Clone, Copy)]
 pub struct PrintContext<'a> {
     pub file_path: Option<&'a Path>,
     pub short_date: &'a str,
     pub long_date: &'a str,
     pub time: &'a str,
+    /// Current screen foreground/background and line-number colours
+    /// (`0xRRGGBB`) used when `print_option` selects screen-based modes.
+    pub screen_fg: u32,
+    pub screen_bg: u32,
+    pub line_number_fg: u32,
+}
+
+impl Default for PrintContext<'_> {
+    fn default() -> Self {
+        Self {
+            file_path: None,
+            short_date: "",
+            long_date: "",
+            time: "",
+            screen_fg: 0x000000,
+            screen_bg: 0xFFFFFF,
+            line_number_fg: 0x606060,
+        }
+    }
 }
 
 /// Print settings: paper size, margins, font size, headers/footers and
@@ -198,6 +221,220 @@ impl PrintPageRange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontFamily {
+    Helvetica,
+    Times,
+    Courier,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StandardFont {
+    family: FontFamily,
+    bold: bool,
+    italic: bool,
+}
+
+impl StandardFont {
+    fn from_settings(name: &str, style: i32) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        let family = if lower.contains("courier")
+            || lower.contains("mono")
+            || lower.contains("consolas")
+            || lower.contains("menlo")
+            || lower.contains("ibmpc")
+        {
+            FontFamily::Courier
+        } else if lower.contains("times")
+            || (lower.contains("serif") && !lower.contains("sans"))
+            || lower.contains("georgia")
+            || lower.contains("cambria")
+            || lower.contains("garamond")
+        {
+            FontFamily::Times
+        } else {
+            FontFamily::Helvetica
+        };
+        Self {
+            family,
+            bold: style & 1 != 0,
+            italic: style & 2 != 0,
+        }
+    }
+
+    fn base_name(self) -> &'static str {
+        match (self.family, self.bold, self.italic) {
+            (FontFamily::Helvetica, false, false) => "Helvetica",
+            (FontFamily::Helvetica, true, false) => "Helvetica-Bold",
+            (FontFamily::Helvetica, false, true) => "Helvetica-Oblique",
+            (FontFamily::Helvetica, true, true) => "Helvetica-BoldOblique",
+            (FontFamily::Times, false, false) => "Times-Roman",
+            (FontFamily::Times, true, false) => "Times-Bold",
+            (FontFamily::Times, false, true) => "Times-Italic",
+            (FontFamily::Times, true, true) => "Times-BoldItalic",
+            (FontFamily::Courier, false, false) => "Courier",
+            (FontFamily::Courier, true, false) => "Courier-Bold",
+            (FontFamily::Courier, false, true) => "Courier-Oblique",
+            (FontFamily::Courier, true, true) => "Courier-BoldOblique",
+        }
+    }
+
+    fn dictionary(self) -> String {
+        format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
+            self.base_name()
+        )
+    }
+
+    fn width_1000(self, ch: char) -> u16 {
+        if self.family == FontFamily::Courier {
+            return 600;
+        }
+        let table: &[u16; 95] = match (self.family, self.bold, self.italic) {
+            (FontFamily::Helvetica, false, _) => &HELVETICA_WIDTHS,
+            (FontFamily::Helvetica, true, _) => &HELVETICA_BOLD_WIDTHS,
+            (FontFamily::Times, false, false) => &TIMES_ROMAN_WIDTHS,
+            (FontFamily::Times, true, false) => &TIMES_BOLD_WIDTHS,
+            (FontFamily::Times, true, true) => &TIMES_BOLD_WIDTHS,
+            (FontFamily::Times, false, true) => &TIMES_ITALIC_WIDTHS,
+            (FontFamily::Courier, ..) => unreachable!(),
+        };
+        let code = ch as u32;
+        if (0x20..=0x7E).contains(&code) {
+            return table[(code - 0x20) as usize];
+        }
+        // Latin-1 accented letters share the base letter's advance width.
+        let base = match ch {
+            'À'..='Å' => Some('A'),
+            'Ç' => Some('C'),
+            'È'..='Ë' => Some('E'),
+            'Ì'..='Ï' => Some('I'),
+            'Ñ' => Some('N'),
+            'Ò'..='Ö' | 'Ø' => Some('O'),
+            'Ù'..='Ü' => Some('U'),
+            'Ý' => Some('Y'),
+            'à'..='å' => Some('a'),
+            'ç' => Some('c'),
+            'è'..='ë' => Some('e'),
+            'ì'..='ï' => Some('i'),
+            'ñ' => Some('n'),
+            'ò'..='ö' | 'ø' => Some('o'),
+            'ù'..='ü' => Some('u'),
+            'ý' | 'ÿ' => Some('y'),
+            _ => None,
+        };
+        if let Some(base) = base {
+            return table[(base as u32 - 0x20) as usize];
+        }
+        match self.family {
+            FontFamily::Helvetica => 556,
+            FontFamily::Times => 500,
+            FontFamily::Courier => 600,
+        }
+    }
+
+    fn text_width(self, text: &str, size: i32) -> f32 {
+        text.chars()
+            .map(|ch| self.width_1000(ch) as f32 / 1000.0 * size as f32)
+            .sum()
+    }
+}
+
+// Standard-14 AFM advance widths in 1/1000 em for U+0020..=U+007E.
+const HELVETICA_WIDTHS: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+
+const HELVETICA_BOLD_WIDTHS: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+
+const TIMES_ROMAN_WIDTHS: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611,
+    556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722,
+    722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500,
+    278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+];
+
+const TIMES_BOLD_WIDTHS: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667,
+    611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722,
+    722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556,
+    278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+];
+
+const TIMES_ITALIC_WIDTHS: [u16; 95] = [
+    250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611,
+    611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611,
+    556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444,
+    278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
+];
+
+/// Encode text for a standard PDF font's WinAnsiEncoding. Returns `None` for
+/// characters outside ASCII/Latin-1 so the caller can fall back to the CJK
+/// Type0 font.
+fn encode_standard_text(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len());
+    for ch in text.chars() {
+        let code = ch as u32;
+        if code <= 0x7F || (0xA0..=0xFF).contains(&code) {
+            bytes.push(code as u8);
+        } else {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
+fn rgb_fill(color: u32) -> String {
+    format!(
+        "{:.4} {:.4} {:.4} rg",
+        ((color >> 16) & 0xFF) as f32 / 255.0,
+        ((color >> 8) & 0xFF) as f32 / 255.0,
+        (color & 0xFF) as f32 / 255.0
+    )
+}
+
+/// Scintilla's `InvertedLight` (`EditView.cxx`): invert the light component
+/// and scale RGB so dark screen colours become printable light colours.
+fn inverted_light(color: u32) -> u32 {
+    let r = (color >> 16) & 0xFF;
+    let g = (color >> 8) & 0xFF;
+    let b = color & 0xFF;
+    let l = (r + g + b) / 3;
+    if l == 0 {
+        return 0xFFFFFF;
+    }
+    let il = 0xFF - l;
+    let scale = |channel: u32| ((channel * il) / l).min(0xFF);
+    (scale(r) << 16) | (scale(g) << 8) | scale(b)
+}
+
+fn print_colours(settings: &PrintSettings, context: &PrintContext<'_>) -> (u32, u32, u32) {
+    // Returns (body foreground, page background, line-number foreground).
+    match settings.print_option {
+        0 => (context.screen_fg, context.screen_bg, context.line_number_fg),
+        1 => (
+            inverted_light(context.screen_fg),
+            inverted_light(context.screen_bg),
+            inverted_light(context.line_number_fg),
+        ),
+        2 => (0x000000, 0xFFFFFF, 0x000000),
+        _ => (context.screen_fg, 0xFFFFFF, context.line_number_fg),
+    }
+}
+
 struct PageGeometry {
     pw: i32,
     ph: i32,
@@ -369,9 +606,13 @@ pub fn text_to_pdf_with_context_range(
         stream.extend_from_slice(&content);
         stream.extend_from_slice(b"\nendstream");
         write_obj(&mut out, &mut offsets, content_num, &stream);
+        let header_font = StandardFont::from_settings(&s.header_font_name, s.header_font_style);
+        let footer_font = StandardFont::from_settings(&s.footer_font_name, s.footer_font_style);
         let page_body = format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] \
-             /Resources << /Font << /F1 3 0 R >> >> /Contents {content_num} 0 R >>",
+             /Resources << /Font << /F1 3 0 R /F2 {} /F3 {} >> >> /Contents {content_num} 0 R >>",
+            header_font.dictionary(),
+            footer_font.dictionary(),
             pw = g.pw,
             ph = g.ph
         );
@@ -659,11 +900,61 @@ fn content_stream(
 ) -> Vec<u8> {
     debug_assert!(g.content_top >= g.content_bottom);
     let mut buf: Vec<u8> = Vec::new();
+    let (body_fg, page_bg, gutter_fg) = print_colours(settings, context);
+    // Paper background is always white (header/footer print black on white).
+    buf.extend_from_slice(
+        format!("1.0000 1.0000 1.0000 rg 0 0 {} {} re f\n", g.pw, g.ph).as_bytes(),
+    );
+    let bg_left = settings.margin_left as f32 - 2.0;
+    let bg_right = (g.pw - settings.margin_right) as f32 + 2.0;
+    let bg_bottom = (g.content_bottom - 2.0).max(0.0);
+    let mut bg_top = (g.content_top + settings.font_size as f32 * 0.8 + 2.0).min(g.ph as f32);
+    if g.header_present {
+        bg_top = bg_top.min((g.header_y - g.header_fs as f32 * 0.2).max(0.0));
+    }
+    if page_bg != 0xFFFFFF && bg_right > bg_left && bg_top > bg_bottom {
+        // Only the document area gets the screen background; paper margins and
+        // the header/footer bands stay white like Scintilla's print output.
+        buf.extend_from_slice(
+            format!(
+                "{} {:.2} {:.2} {:.2} {:.2} re f\n",
+                rgb_fill(page_bg),
+                bg_left,
+                bg_bottom,
+                bg_right - bg_left,
+                bg_top - bg_bottom
+            )
+            .as_bytes(),
+        );
+        // Scintilla prints the line-number margin on a white background for
+        // all Notepad++ print options (0..=3).
+        if g.gutter_width > 0 {
+            let gutter_right =
+                (bg_left + 2.0 + g.gutter_width as f32 * settings.font_size as f32 * 0.6)
+                    .min(bg_right);
+            if gutter_right > bg_left {
+                buf.extend_from_slice(
+                    format!(
+                        "1.0000 1.0000 1.0000 rg {:.2} {:.2} {:.2} {:.2} re f\n",
+                        bg_left,
+                        bg_bottom,
+                        gutter_right - bg_left,
+                        bg_top - bg_bottom
+                    )
+                    .as_bytes(),
+                );
+            }
+        }
+    }
     // Body text.
     buf.extend_from_slice(
         format!(
-            "BT\n/F1 {} Tf\n{:.1} TL\n{} {:.2} Td\n",
-            settings.font_size, g.leading, settings.margin_left, g.content_top
+            "BT\n/F1 {} Tf\n{:.1} TL\n{} {} {:.2} Td\n",
+            settings.font_size,
+            g.leading,
+            rgb_fill(body_fg),
+            settings.margin_left,
+            g.content_top
         )
         .as_bytes(),
     );
@@ -671,13 +962,29 @@ fn content_stream(
         if i > 0 {
             buf.extend_from_slice(b"T*\n");
         }
-        push_hex_tj(&mut buf, line);
+        if g.gutter_width > 0 {
+            let mut chars = line.chars();
+            let prefix: String = chars.by_ref().take(g.gutter_width).collect();
+            let rest: String = chars.collect();
+            buf.extend_from_slice(format!("{}\n", rgb_fill(gutter_fg)).as_bytes());
+            push_hex_tj(&mut buf, &prefix);
+            buf.extend_from_slice(format!("{}\n", rgb_fill(body_fg)).as_bytes());
+            if !rest.is_empty() {
+                push_hex_tj(&mut buf, &rest);
+            }
+        } else {
+            push_hex_tj(&mut buf, line);
+        }
     }
     buf.extend_from_slice(b"ET\n");
 
     let left = settings.margin_left as f32 + 5.0;
     let right = (g.pw - settings.margin_right) as f32;
     let center = (left + right) / 2.0;
+    let header_font =
+        StandardFont::from_settings(&settings.header_font_name, settings.header_font_style);
+    let footer_font =
+        StandardFont::from_settings(&settings.footer_font_name, settings.footer_font_style);
     if g.header_present {
         let parts = [
             (&settings.header_left, TextAnchor::Left, 0.0f32),
@@ -689,13 +996,14 @@ fn content_stream(
             if text.is_empty() {
                 continue;
             }
-            let width = approx_text_width(&text, g.header_fs);
+            let standard = encode_standard_text(&text).map(|_| header_font);
+            let width = approx_text_width(&text, g.header_fs, standard);
             let x = match anchor {
                 TextAnchor::Left => left,
                 TextAnchor::Center => center - width / 2.0,
                 TextAnchor::Right => right - width,
             };
-            push_text_at(&mut buf, x, g.header_y, g.header_fs, &text);
+            push_text_at(&mut buf, x, g.header_y, g.header_fs, &text, "F2", standard);
         }
     }
     if g.footer_present {
@@ -709,13 +1017,14 @@ fn content_stream(
             if text.is_empty() {
                 continue;
             }
-            let width = approx_text_width(&text, g.footer_fs);
+            let standard = encode_standard_text(&text).map(|_| footer_font);
+            let width = approx_text_width(&text, g.footer_fs, standard);
             let x = match anchor {
                 TextAnchor::Left => left,
                 TextAnchor::Center => center - width / 2.0,
                 TextAnchor::Right => right - width,
             };
-            push_text_at(&mut buf, x, g.footer_y, g.footer_fs, &text);
+            push_text_at(&mut buf, x, g.footer_y, g.footer_fs, &text, "F3", standard);
         }
     }
     buf
@@ -727,11 +1036,44 @@ enum TextAnchor {
     Right,
 }
 
-fn push_text_at(buf: &mut Vec<u8>, x: f32, y: f32, size: i32, text: &str) {
+fn push_text_at(
+    buf: &mut Vec<u8>,
+    x: f32,
+    y: f32,
+    size: i32,
+    text: &str,
+    font_resource: &str,
+    standard: Option<StandardFont>,
+) {
     if text.is_empty() {
         return;
     }
-    buf.extend_from_slice(format!("BT\n/F1 {} Tf\n{:.2} {:.2} Td\n", size.max(1), x, y).as_bytes());
+    if let (Some(_font), Some(bytes)) = (standard, encode_standard_text(text)) {
+        buf.extend_from_slice(
+            format!(
+                "BT\n0 0 0 rg\n/{} {} Tf\n{:.2} {:.2} Td\n<",
+                font_resource,
+                size.max(1),
+                x,
+                y
+            )
+            .as_bytes(),
+        );
+        for byte in bytes {
+            buf.extend_from_slice(format!("{:02X}", byte).as_bytes());
+        }
+        buf.extend_from_slice(b"> Tj\nET\n");
+        return;
+    }
+    buf.extend_from_slice(
+        format!(
+            "BT\n0 0 0 rg\n/F1 {} Tf\n{:.2} {:.2} Td\n",
+            size.max(1),
+            x,
+            y
+        )
+        .as_bytes(),
+    );
     push_hex_tj(buf, text);
     buf.extend_from_slice(b"ET\n");
 }
@@ -746,7 +1088,10 @@ fn push_hex_tj(buf: &mut Vec<u8>, text: &str) {
     buf.extend_from_slice(b"> Tj\n");
 }
 
-fn approx_text_width(text: &str, size: i32) -> f32 {
+fn approx_text_width(text: &str, size: i32, standard: Option<StandardFont>) -> f32 {
+    if let Some(font) = standard {
+        return font.text_width(text, size);
+    }
     text.chars()
         .map(|ch| {
             if ch.is_ascii() {
@@ -803,6 +1148,15 @@ mod tests {
         format!("<{out}> Tj")
     }
 
+    fn std_hex_text(text: &str) -> String {
+        let bytes = encode_standard_text(text).expect("ascii/latin1 text");
+        let mut out = String::new();
+        for byte in bytes {
+            out.push_str(&format!("{:02X}", byte));
+        }
+        format!("<{out}> Tj")
+    }
+
     #[test]
     fn produces_a_pdf_with_a_page_per_chunk() {
         let text = "line one\nline two\n";
@@ -837,13 +1191,16 @@ mod tests {
             short_date: "2026-12-27",
             long_date: "December 27, 2026",
             time: "21:00",
+            ..PrintContext::default()
         };
         let pdf = text_to_pdf_with_context(text, "doc.txt", &context, Some(&settings));
         let s = String::from_utf8_lossy(&pdf);
-        assert!(s.contains(&hex_text("1 alpha")), "{s}");
-        assert!(s.contains(&hex_text("2 beta")), "{s}");
-        assert!(s.contains(&hex_text("/work/doc.txt")), "{s}");
-        assert!(s.contains(&hex_text("-1-")), "{s}");
+        assert!(s.contains(&hex_text("1 ")), "{s}");
+        assert!(s.contains(&hex_text("alpha")), "{s}");
+        assert!(s.contains(&hex_text("2 ")), "{s}");
+        assert!(s.contains(&hex_text("beta")), "{s}");
+        assert!(s.contains(&std_hex_text("/work/doc.txt")), "{s}");
+        assert!(s.contains(&std_hex_text("-1-")), "{s}");
     }
 
     #[test]
@@ -868,6 +1225,7 @@ mod tests {
             short_date: "27/12/2026",
             long_date: "December 27, 2026",
             time: "21:00",
+            ..PrintContext::default()
         };
         assert_eq!(
             expand_tokens("$(FILE_NAME)", 1, "sample.txt", &context),
@@ -995,8 +1353,8 @@ mod tests {
         let pdf = text_to_pdf(&text, "multi", Some(&settings));
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Count 2"), "{s}");
-        assert!(s.contains(&hex_text("p1")));
-        assert!(s.contains(&hex_text("p2")));
+        assert!(s.contains(&std_hex_text("p1")));
+        assert!(s.contains(&std_hex_text("p2")));
     }
 
     #[test]
@@ -1033,10 +1391,10 @@ mod tests {
         );
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Count 2"), "{s}");
-        assert!(s.contains(&hex_text("p2")));
-        assert!(s.contains(&hex_text("p3")));
-        assert!(!s.contains(&hex_text("p1")));
-        assert!(!s.contains(&hex_text("p4")));
+        assert!(s.contains(&std_hex_text("p2")));
+        assert!(s.contains(&std_hex_text("p3")));
+        assert!(!s.contains(&std_hex_text("p1")));
+        assert!(!s.contains(&std_hex_text("p4")));
         // Swapped bounds are normalized; open-ended ranges work.
         assert_eq!(PrintPageRange::new(Some(3), Some(2)).select(4), 1..3);
         assert_eq!(PrintPageRange::new(Some(2), None).select(4), 1..4);
@@ -1053,6 +1411,187 @@ mod tests {
             None,
         );
         assert!(String::from_utf8_lossy(&all).contains("/Count 4"));
+    }
+
+    #[test]
+    fn header_footer_fonts_map_to_standard_pdf_fonts_with_cjk_fallback() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            header_left: "H".to_string(),
+            header_middle: "日本".to_string(),
+            footer_right: "F".to_string(),
+            header_font_name: "Times New Roman".to_string(),
+            header_font_style: 3, // bold + italic
+            footer_font_name: "Courier New".to_string(),
+            footer_font_style: 1, // bold
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf("body", "t", Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/BaseFont /Times-BoldItalic"), "{s}");
+        assert!(s.contains("/BaseFont /Courier-Bold"), "{s}");
+        // ASCII header/footer use their standard resource fonts.
+        assert!(s.contains("/F2 9 Tf"), "{s}");
+        assert!(s.contains("/F3 9 Tf"), "{s}");
+        assert!(s.contains(&std_hex_text("H")), "{s}");
+        assert!(s.contains(&std_hex_text("F")), "{s}");
+        assert!(s.contains("BT\n0 0 0 rg\n/F2 9 Tf"), "{s}");
+        // Non-Latin header falls back to the Type0 CJK font with UTF-16BE hex.
+        assert!(s.contains("/F1 9 Tf"), "{s}");
+        assert!(s.contains(&hex_text("日本")), "{s}");
+
+        // Empty name defaults to Helvetica; bold/italic bits are honoured.
+        let defaults = PrintSettings {
+            line_numbers: false,
+            header_left: "A".to_string(),
+            header_font_style: 2,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf("body", "t", Some(&defaults));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/BaseFont /Helvetica-Oblique"), "{s}");
+    }
+
+    #[test]
+    fn print_option_applies_screen_colors_and_invert_light() {
+        let context = PrintContext {
+            screen_fg: 0xEEEEEE,
+            screen_bg: 0x101010,
+            line_number_fg: 0x808080,
+            ..PrintContext::default()
+        };
+        let text = "line";
+
+        let normal = PrintSettings {
+            line_numbers: false,
+            print_option: 0,
+            ..PrintSettings::default()
+        };
+        let s = String::from_utf8_lossy(&text_to_pdf_with_context(
+            text,
+            "t",
+            &context,
+            Some(&normal),
+        ))
+        .into_owned();
+        assert!(s.contains(&rgb_fill(context.screen_bg)), "{s}");
+        assert!(s.contains(&rgb_fill(context.screen_fg)), "{s}");
+
+        let inverted = PrintSettings {
+            line_numbers: false,
+            print_option: 1,
+            ..PrintSettings::default()
+        };
+        let s = String::from_utf8_lossy(&text_to_pdf_with_context(
+            text,
+            "t",
+            &context,
+            Some(&inverted),
+        ))
+        .into_owned();
+        assert!(
+            s.contains(&rgb_fill(inverted_light(context.screen_bg))),
+            "{s}"
+        );
+        assert!(
+            s.contains(&rgb_fill(inverted_light(context.screen_fg))),
+            "{s}"
+        );
+        assert!(!s.contains(&rgb_fill(context.screen_bg)), "{s}");
+
+        let black = PrintSettings {
+            line_numbers: false,
+            print_option: 2,
+            ..PrintSettings::default()
+        };
+        let s =
+            String::from_utf8_lossy(&text_to_pdf_with_context(text, "t", &context, Some(&black)))
+                .into_owned();
+        assert!(s.contains("0.0000 0.0000 0.0000 rg"), "{s}");
+        assert!(!s.contains(&rgb_fill(context.screen_bg)), "{s}");
+
+        let color = PrintSettings {
+            line_numbers: true,
+            print_option: 3,
+            ..PrintSettings::default()
+        };
+        let s =
+            String::from_utf8_lossy(&text_to_pdf_with_context(text, "t", &context, Some(&color)))
+                .into_owned();
+        assert!(s.contains(&rgb_fill(context.screen_fg)), "{s}");
+        assert!(s.contains(&rgb_fill(context.line_number_fg)), "{s}");
+        assert!(!s.contains(&rgb_fill(context.screen_bg)), "{s}");
+        // Header/footer always print black on white.
+        let header = PrintSettings {
+            line_numbers: false,
+            print_option: 0,
+            header_left: "H".to_string(),
+            ..PrintSettings::default()
+        };
+        let s = String::from_utf8_lossy(&text_to_pdf_with_context(
+            text,
+            "t",
+            &context,
+            Some(&header),
+        ))
+        .into_owned();
+        assert_eq!(inverted_light(0), 0xFFFFFF);
+        assert_eq!(inverted_light(0x101010), {
+            let c = 0x10u32;
+            let l = c;
+            let il = 0xFF - l;
+            let v = ((c * il) / l).min(0xFF);
+            (v << 16) | (v << 8) | v
+        });
+        assert!(s.contains(&rgb_fill(context.screen_bg)), "{s}");
+    }
+
+    #[test]
+    fn standard_font_metrics_match_afm_advance_widths() {
+        let helv = StandardFont::from_settings("Arial", 0);
+        assert_eq!(helv.width_1000('a'), 556);
+        assert_eq!(helv.width_1000('W'), 944);
+        assert_eq!(helv.width_1000('é'), 556);
+        assert_eq!(helv.width_1000('0'), 556);
+        assert!((helv.text_width("abc", 10) - 16.12).abs() < 0.001);
+        let bold = StandardFont::from_settings("Arial", 1);
+        assert_eq!(bold.width_1000('b'), 611);
+        let times = StandardFont::from_settings("Times New Roman", 0);
+        assert_eq!(times.width_1000('W'), 944);
+        assert_eq!(times.width_1000('i'), 278);
+        let courier = StandardFont::from_settings("IBMPC", 0);
+        assert_eq!(courier.family, FontFamily::Courier);
+        assert_eq!(courier.width_1000('W'), 600);
+        assert_eq!(courier.width_1000('i'), 600);
+        let sans_serif = StandardFont::from_settings("Microsoft Sans Serif", 0);
+        assert_eq!(sans_serif.family, FontFamily::Helvetica);
+    }
+
+    #[test]
+    fn print_colour_modes_match_scintilla_definitions() {
+        let context = PrintContext {
+            screen_fg: 0x112233,
+            screen_bg: 0x445566,
+            line_number_fg: 0x778899,
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings::default();
+        assert_eq!(
+            print_colours(&settings, &context),
+            (0x112233, 0xFFFFFF, 0x778899)
+        );
+        let inverted = PrintSettings {
+            print_option: 1,
+            ..PrintSettings::default()
+        };
+        assert_eq!(
+            print_colours(&inverted, &context),
+            (
+                inverted_light(0x112233),
+                inverted_light(0x445566),
+                inverted_light(0x778899)
+            )
+        );
     }
 
     #[test]
