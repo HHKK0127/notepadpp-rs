@@ -208,6 +208,7 @@ impl TextInput {
                 .take(end - start)
                 .collect::<String>();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.marked_range = None;
             self.replace_chars(start, end, "");
             self.changed(window, cx);
         }
@@ -216,6 +217,7 @@ impl TextInput {
     fn on_paste(&mut self, _: &InputPaste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let (start, end) = self.selection();
+            self.marked_range = None;
             self.replace_chars(start, end, &text);
             self.changed(window, cx);
         }
@@ -230,8 +232,8 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         let modifiers = event.keystroke.modifiers;
-        let primary = modifiers.control || modifiers.platform;
-        if !primary || modifiers.alt {
+        let primary = modifiers.secondary(cx);
+        if !primary || modifiers.alt || modifiers.shift {
             return;
         }
         match event.keystroke.key.to_ascii_lowercase().as_str() {
