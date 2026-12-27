@@ -43,6 +43,9 @@ impl NotepadApp {
                 }
                 let mut matches = matches;
                 if !this.config.fif_prefer_disk {
+                    let normalize = |path: &std::path::Path| {
+                        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+                    };
                     let open_tabs: Vec<(std::path::PathBuf, String)> = this
                         .tabs
                         .iter()
@@ -51,20 +54,23 @@ impl NotepadApp {
                             if !view.state.is_dirty() {
                                 return None;
                             }
-                            let path = view.state.path()?.to_path_buf();
+                            let path = normalize(view.state.path()?);
                             Some((path, view.state.text()))
                         })
                         .collect();
                     if !open_tabs.is_empty() {
-                        matches
-                            .retain(|item| !open_tabs.iter().any(|(path, _)| path == &item.path));
+                        matches.retain(|item| {
+                            let disk_path = normalize(&item.path);
+                            !open_tabs.iter().any(|(path, _)| path == &disk_path)
+                        });
+                        let mut buffer_matches = Vec::new();
                         for (path, text) in open_tabs {
                             for (index, line) in text.lines().enumerate() {
                                 if let Ok(found) =
                                     npp_core::find::find_all(line, &pattern, &opts, None)
                                     && !found.is_empty()
                                 {
-                                    matches.push(npp_core::FileMatch {
+                                    buffer_matches.push(npp_core::FileMatch {
                                         path: path.clone(),
                                         line: index,
                                         text: line.trim_end().chars().take(200).collect(),
@@ -72,6 +78,8 @@ impl NotepadApp {
                                 }
                             }
                         }
+                        matches.truncate(500usize.saturating_sub(buffer_matches.len()));
+                        matches.extend(buffer_matches);
                         matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
                         matches.truncate(500);
                     }

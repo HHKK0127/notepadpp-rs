@@ -360,7 +360,7 @@ impl Lexer {
             csharp_strings: language.name() == "cs",
             php_heredoc: language.name() == "php",
             lua_long: language.name().starts_with("lua"),
-            sql_dollar: language.name().starts_with("sql"),
+            sql_dollar: language.name().starts_with("sql") || language.name() == "mssql",
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             backtick_raw: matches!(

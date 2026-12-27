@@ -652,7 +652,25 @@ impl EditorView {
         self.clickable_link_enabled = enabled;
         self.clickable_link_no_underline = no_underline;
         self.clickable_link_fullbox = fullbox;
-        self.uri_schemes = schemes;
+        let mut combined = vec![
+            "http://".to_string(),
+            "https://".to_string(),
+            "ftp://".to_string(),
+        ];
+        for scheme in schemes {
+            if !scheme.is_empty() && !combined.iter().any(|s| s == &scheme) {
+                combined.push(scheme);
+            }
+        }
+        self.uri_schemes = combined;
+        cx.notify();
+    }
+
+    /// Force re-tokenization (e.g. after lexer-affecting settings change).
+    pub fn invalidate_lex_cache(&mut self, cx: &mut Context<Self>) {
+        self.lex_cache.version = u64::MAX;
+        self.lex_cache.udl_rev = u64::MAX;
+        self.lex_cache.states.clear();
         cx.notify();
     }
 
@@ -2447,38 +2465,40 @@ impl EditorView {
                 }
             }
             if event.click_count >= 2 {
-                let all: Vec<char> = self.state.text().chars().collect();
-                let pos = idx.min(all.len().saturating_sub(1));
                 let line_start = self
                     .state
                     .line_char_range(line)
                     .map(|(start, _)| start)
                     .unwrap_or(0);
-                let line_end = self
-                    .state
-                    .line_char_range(line)
-                    .map(|(_, end)| end)
-                    .unwrap_or(all.len());
-                let lower_bound = if self.delimiter_on_entire_document {
-                    0
+                if !self.delimiter_on_entire_document {
+                    let line_chars: Vec<char> = line_text.chars().collect();
+                    let pos_in_line = col.min(line_chars.len().saturating_sub(1));
+                    let left = (0..=pos_in_line)
+                        .rev()
+                        .find(|&i| line_chars.get(i) == Some(&self.delimiter_left));
+                    if let Some(left) = left
+                        && let Some(right) = ((left + 1)..line_chars.len())
+                            .find(|&i| line_chars.get(i) == Some(&self.delimiter_right))
+                    {
+                        self.state
+                            .set_selection(line_start + left, line_start + right + 1);
+                        self.after_edit(window, cx);
+                        return;
+                    }
                 } else {
-                    line_start
-                };
-                let upper_bound = if self.delimiter_on_entire_document {
-                    all.len()
-                } else {
-                    line_end
-                };
-                let left_pos = (lower_bound..=pos)
-                    .rev()
-                    .find(|&i| all.get(i) == Some(&self.delimiter_left));
-                if let Some(left_pos) = left_pos
-                    && let Some(right_pos) = ((left_pos + 1)..upper_bound)
-                        .find(|&i| all.get(i) == Some(&self.delimiter_right))
-                {
-                    self.state.set_selection(left_pos, right_pos + 1);
-                    self.after_edit(window, cx);
-                    return;
+                    let all: Vec<char> = self.state.text().chars().collect();
+                    let pos = idx.min(all.len().saturating_sub(1));
+                    let left_pos = (0..=pos)
+                        .rev()
+                        .find(|&i| all.get(i) == Some(&self.delimiter_left));
+                    if let Some(left_pos) = left_pos
+                        && let Some(right_pos) = ((left_pos + 1)..all.len())
+                            .find(|&i| all.get(i) == Some(&self.delimiter_right))
+                    {
+                        self.state.set_selection(left_pos, right_pos + 1);
+                        self.after_edit(window, cx);
+                        return;
+                    }
                 }
             }
         }
@@ -4214,23 +4234,31 @@ fn find_url_spans(text: &str, schemes: &[String]) -> Vec<(usize, usize)> {
         };
         let end = text[at..]
             .char_indices()
-            .find(|&(_, c)| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
-            })
+            .find(|&(_, c)| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .map(|(offset, _)| at + offset)
             .unwrap_or(text.len());
         let mut trimmed = end;
-        while trimmed > at
-            && matches!(
-                text[..trimmed].chars().next_back(),
-                Some('.' | ',' | ';' | ':' | '!' | '?' | ')')
-            )
-        {
-            trimmed -= text[..trimmed]
-                .chars()
-                .next_back()
-                .map(char::len_utf8)
-                .unwrap_or(1);
+        while let Some(last) = text[..trimmed].chars().next_back() {
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => {
+                    let slice = &text[at..trimmed];
+                    slice.matches(')').count() > slice.matches('(').count()
+                }
+                ']' => {
+                    let slice = &text[at..trimmed];
+                    slice.matches(']').count() > slice.matches('[').count()
+                }
+                '}' => {
+                    let slice = &text[at..trimmed];
+                    slice.matches('}').count() > slice.matches('{').count()
+                }
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            trimmed -= last.len_utf8();
         }
         if trimmed > at + 4 {
             spans.push((at, trimmed));

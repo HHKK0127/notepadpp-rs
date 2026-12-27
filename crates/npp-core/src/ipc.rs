@@ -491,7 +491,8 @@ mod transport {
                                     if let Some(request) = request
                                         && (!request.files.is_empty()
                                             || request.goto.is_some()
-                                            || request.diff.is_some())
+                                            || request.diff.is_some()
+                                            || request.encoding.is_some())
                                     {
                                         on_files(request);
                                     }
@@ -645,7 +646,21 @@ mod transport {
             return;
         }
         if !acquire_start_lock(&lock_file) {
-            if probe_server(config_dir) {
+            let mut alive = false;
+            for _ in 0..20 {
+                if probe_server(config_dir) {
+                    alive = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive {
+                return;
+            }
+            if let Ok(contents) = std::fs::read_to_string(&lock_file)
+                && let Ok(pid) = contents.trim().parse::<u32>()
+                && pid == std::process::id()
+            {
                 return;
             }
             let _ = std::fs::remove_file(&lock_file);
@@ -711,7 +726,8 @@ mod transport {
                                     if let Some(request) = request
                                         && (!request.files.is_empty()
                                             || request.goto.is_some()
-                                            || request.diff.is_some())
+                                            || request.diff.is_some()
+                                            || request.encoding.is_some())
                                     {
                                         on_files(request);
                                     }
@@ -728,7 +744,13 @@ mod transport {
                         }
                     }
                 }
-                let _ = std::fs::remove_file(&lock_cleanup);
+                if std::fs::read_to_string(&lock_cleanup)
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok())
+                    == Some(std::process::id())
+                {
+                    let _ = std::fs::remove_file(&lock_cleanup);
+                }
                 if port_and_token(&port_dir).is_none_or(|(p, t)| p != port || t != token) {
                     return;
                 }

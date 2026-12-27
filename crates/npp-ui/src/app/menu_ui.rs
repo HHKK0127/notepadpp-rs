@@ -705,7 +705,7 @@ impl NotepadApp {
                         let label = if self.config.language_menu_compact {
                             def.short_name.clone()
                         } else {
-                            def.name.clone()
+                            def.long_name.clone()
                         };
                         (
                             MenuCommand::Language(Language::from_name(&def.name)),

@@ -284,6 +284,7 @@ impl NotepadApp {
                     find_whole_word,
                     cx,
                 );
+                view.invalidate_lex_cache(cx);
                 view.set_markdown_preview(show_markdown_preview, cx);
                 view.set_show_wrap_marker(show_wrap_marker, cx);
                 view.set_delimiter_options(&delimiter_left, &delimiter_right, delimiter_entire, cx);

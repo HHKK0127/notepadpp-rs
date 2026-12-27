@@ -474,6 +474,9 @@ impl NotepadApp {
                     self.search_scope = Some((scope_start, adjusted));
                 }
                 self.status_message = Some(format!("Replaced {count} occurrence(s)"));
+                if !self.config.find_dialog_always_visible {
+                    self.find_open = false;
+                }
             }
             Err(err) => {
                 self.status_message = Some(format!("Replace failed: {err}"));
@@ -680,12 +683,19 @@ impl NotepadApp {
                 let chars: Vec<char> = all.chars().collect();
                 let pos = selection.0.min(chars.len());
                 let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                if pos < chars.len() && is_word(chars[pos]) {
-                    let mut start = pos;
+                let anchor = if pos < chars.len() && is_word(chars[pos]) {
+                    Some(pos)
+                } else if pos > 0 && is_word(chars[pos - 1]) {
+                    Some(pos - 1)
+                } else {
+                    None
+                };
+                if let Some(anchor) = anchor {
+                    let mut start = anchor;
                     while start > 0 && is_word(chars[start - 1]) {
                         start -= 1;
                     }
-                    let mut end = pos;
+                    let mut end = anchor + 1;
                     while end < chars.len() && is_word(chars[end]) {
                         end += 1;
                     }
@@ -741,12 +751,18 @@ impl NotepadApp {
         else {
             return;
         };
-        let template = if self.config.date_time_format.trim().is_empty() {
-            "yyyy-MM-dd HH:mm:ss"
+        let mut template = if self.config.date_time_format.trim().is_empty() {
+            "yyyy-MM-dd HH:mm:ss".to_string()
         } else {
-            self.config.date_time_format.trim()
+            self.config.date_time_format.trim().to_string()
         };
-        let text = format_datetime_local(template);
+        if self.config.date_time_reverse_order
+            && let Some((left, right)) = template.split_once(' ')
+            && !right.starts_with(['H', 'h', 'm', 's'])
+        {
+            template = format!("{right} {left}");
+        }
+        let text = format_datetime_local(&template);
         view.update(cx, |v, cx| v.replace_selection(&text, cx));
         cx.notify();
     }
@@ -785,18 +801,16 @@ fn format_datetime_local(template: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
+    let time_value: libc::time_t = seconds as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ok = {
         #[cfg(unix)]
         {
-            !unsafe { libc::localtime_r(&seconds as *const i64 as *const libc::time_t, &mut tm) }
-                .is_null()
+            !unsafe { libc::localtime_r(&time_value as *const libc::time_t, &mut tm) }.is_null()
         }
         #[cfg(windows)]
         {
-            unsafe {
-                libc::localtime_s(&mut tm, &seconds as *const i64 as *const libc::time_t) == 0
-            }
+            unsafe { libc::localtime_s(&mut tm, &time_value as *const libc::time_t) == 0 }
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -856,6 +870,20 @@ fn format_datetime_local(template: &str) -> String {
             if hour < 12 { "AM" } else { "PM" },
         )
     };
+    let weekdays = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let weekday_name = weekdays[(tm.tm_wday.clamp(0, 6)) as usize];
+    #[cfg(unix)]
+    let tz_offset_minutes = (tm.tm_gmtoff / 60) as i32;
+    #[cfg(not(unix))]
+    let tz_offset_minutes = 0i32;
     let mut out = String::new();
     let chars: Vec<char> = template.chars().collect();
     let mut i = 0;
@@ -888,11 +916,27 @@ fn format_datetime_local(template: &str) -> String {
                 i += n;
             }
             'd' => {
-                let n = token(&chars, i, 'd').min(2);
-                if n == 2 {
+                let n = token(&chars, i, 'd').min(4);
+                if n >= 4 {
+                    out.push_str(weekday_name);
+                } else if n == 3 {
+                    out.push_str(&weekday_name[..3]);
+                } else if n == 2 {
                     out.push_str(&format!("{day:02}"));
                 } else {
                     out.push_str(&day.to_string());
+                }
+                i += n;
+            }
+            'z' => {
+                let n = token(&chars, i, 'z').min(3);
+                let sign = if tz_offset_minutes < 0 { '-' } else { '+' };
+                let abs = tz_offset_minutes.unsigned_abs();
+                let (hh, mm) = (abs / 60, abs % 60);
+                match n {
+                    3 => out.push_str(&format!("{sign}{hh:02}:{mm:02}")),
+                    2 => out.push_str(&format!("{sign}{hh:02}")),
+                    _ => out.push_str(&format!("{sign}{hh}")),
                 }
                 i += n;
             }

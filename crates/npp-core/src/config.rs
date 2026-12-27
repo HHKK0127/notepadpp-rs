@@ -898,7 +898,14 @@ impl Config {
 
     /// Store or clear the cloud settings directory choice.
     pub fn set_cloud_choice(path: &str) -> io::Result<()> {
-        let choice = default_config_dir().join("cloud").join("choice");
+        let base = if let Some(dir) = std::env::var_os("NPP_CONFIG_DIR") {
+            PathBuf::from(dir)
+        } else if let Some(dir) = portable_config_dir() {
+            dir
+        } else {
+            default_config_dir()
+        };
+        let choice = base.join("cloud").join("choice");
         let trimmed = path.trim();
         if trimmed.is_empty() {
             return match fs::remove_file(&choice) {
@@ -906,6 +913,13 @@ impl Config {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
                 Err(err) => Err(err),
             };
+        }
+        let candidate = Path::new(trimmed);
+        if !candidate.is_absolute() || !candidate.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cloud path must be an existing absolute directory",
+            ));
         }
         if let Some(parent) = choice.parent() {
             fs::create_dir_all(parent)?;
