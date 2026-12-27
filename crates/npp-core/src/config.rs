@@ -697,24 +697,6 @@ pub struct Config {
     /// Show the menu bar.
     #[serde(default = "default_true")]
     pub show_menu_bar: bool,
-    /// Show the toolbar.
-    #[serde(default = "default_true")]
-    pub show_toolbar: bool,
-    /// Show the New button on the toolbar.
-    #[serde(default = "default_true")]
-    pub toolbar_show_new: bool,
-    /// Show the Open button on the toolbar.
-    #[serde(default = "default_true")]
-    pub toolbar_show_open: bool,
-    /// Show the Save button on the toolbar.
-    #[serde(default = "default_true")]
-    pub toolbar_show_save: bool,
-    /// Show the Save As button on the toolbar.
-    #[serde(default = "default_true")]
-    pub toolbar_show_save_as: bool,
-    /// Show the Settings button on the toolbar.
-    #[serde(default = "default_true")]
-    pub toolbar_show_settings: bool,
     /// Show the status bar.
     #[serde(default = "default_true")]
     pub show_status_bar: bool,
@@ -862,12 +844,6 @@ impl Default for Config {
             use_first_line_as_tab_name: false,
             hot_exit: false,
             show_menu_bar: true,
-            show_toolbar: true,
-            toolbar_show_new: true,
-            toolbar_show_open: true,
-            toolbar_show_save: true,
-            toolbar_show_save_as: true,
-            toolbar_show_settings: true,
             show_status_bar: true,
             tab_vertical: false,
             tab_hide: false,
@@ -2357,10 +2333,8 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_print_and_history_fields_roundtrip_json() {
+    fn print_and_history_fields_roundtrip_json() {
         let c = Config {
-            toolbar_show_new: false,
-            toolbar_show_settings: false,
             check_history_files: false,
             print_settings: crate::pdf::PrintSettings {
                 paper: crate::pdf::PaperSize::Letter,
@@ -2374,11 +2348,18 @@ mod tests {
         };
         let json = serde_json::to_string(&c).unwrap();
         let p: Config = serde_json::from_str(&json).unwrap();
-        assert!(!p.toolbar_show_new);
-        assert!(!p.toolbar_show_settings);
         assert!(!p.check_history_files);
         assert_eq!(p.print_settings, c.print_settings);
         assert!(!Config::from_xml(&c.to_xml()).check_history_files);
+    }
+
+    #[test]
+    fn legacy_toolbar_fields_are_ignored() {
+        let p: Config = serde_json::from_str(
+            r#"{"show_toolbar":true,"toolbar_show_new":true,"check_history_files":false}"#,
+        )
+        .unwrap();
+        assert!(!p.check_history_files);
     }
 
     #[test]

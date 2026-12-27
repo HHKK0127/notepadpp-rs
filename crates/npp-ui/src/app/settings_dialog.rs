@@ -13,7 +13,6 @@ impl NotepadApp {
         let backspace_unindent = self.settings_draft.backspace_unindent;
         let hot_exit = self.settings_draft.hot_exit;
         let show_menu_bar = self.settings_draft.show_menu_bar;
-        let show_toolbar = self.settings_draft.show_toolbar;
         let show_status_bar = self.settings_draft.show_status_bar;
         let show_line_numbers = self.settings_draft.show_line_numbers;
         let highlight_active_line = self.settings_draft.highlight_active_line;
@@ -74,11 +73,6 @@ impl NotepadApp {
         let remember_last_session = self.settings_draft.remember_last_session;
         let max_recent_files = self.settings_draft.max_recent_files;
         let open_save_dir = self.settings_draft.open_save_dir;
-        let toolbar_new = self.settings_draft.toolbar_show_new;
-        let toolbar_open = self.settings_draft.toolbar_show_open;
-        let toolbar_save = self.settings_draft.toolbar_show_save;
-        let toolbar_save_as = self.settings_draft.toolbar_show_save_as;
-        let toolbar_settings = self.settings_draft.toolbar_show_settings;
         let recent_in_submenu = self.settings_draft.recent_files_in_submenu;
         let check_history = self.settings_draft.check_history_files;
         let recent_custom_len = self.settings_draft.recent_file_custom_length;
@@ -263,18 +257,6 @@ impl NotepadApp {
                                 ),
                             ))
                             .child(settings_row(
-                                self.loc.get("settings.show_toolbar"),
-                                toggle_switch(
-                                    "set-toolbar",
-                                    show_toolbar,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.show_toolbar =
-                                            !this.settings_draft.show_toolbar;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_row(
                                 self.loc.get("settings.show_status_bar"),
                                 toggle_switch(
                                     "set-status-bar",
@@ -282,67 +264,6 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_status_bar =
                                             !this.settings_draft.show_status_bar;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_section(self.loc.get("section.toolbar")))
-                            .child(settings_row(
-                                self.loc.get("settings.toolbar_new"),
-                                toggle_switch(
-                                    "set-tb-new",
-                                    toolbar_new,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.toolbar_show_new =
-                                            !this.settings_draft.toolbar_show_new;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_row(
-                                self.loc.get("settings.toolbar_open"),
-                                toggle_switch(
-                                    "set-tb-open",
-                                    toolbar_open,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.toolbar_show_open =
-                                            !this.settings_draft.toolbar_show_open;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_row(
-                                self.loc.get("settings.toolbar_save"),
-                                toggle_switch(
-                                    "set-tb-save",
-                                    toolbar_save,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.toolbar_show_save =
-                                            !this.settings_draft.toolbar_show_save;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_row(
-                                self.loc.get("settings.toolbar_save_as"),
-                                toggle_switch(
-                                    "set-tb-save-as",
-                                    toolbar_save_as,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.toolbar_show_save_as =
-                                            !this.settings_draft.toolbar_show_save_as;
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(settings_row(
-                                self.loc.get("settings.toolbar_settings"),
-                                toggle_switch(
-                                    "set-tb-settings",
-                                    toolbar_settings,
-                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                        this.settings_draft.toolbar_show_settings =
-                                            !this.settings_draft.toolbar_show_settings;
                                         cx.notify();
                                     }),
                                 ),

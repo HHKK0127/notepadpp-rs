@@ -46,7 +46,7 @@
 - auto_indent 3値（None/Basic/Advanced、MaintainIndent 0/1/2）
 - highlight_active_line 3値（None/Highlight/Frame、currentLineIndicator）と枠線幅
 - Default Directory 3モード（現在文書追従/最後に使用/ユーザー指定、openSaveDir）
-- Toolbar ボタン表示切替、Recent Files 履歴設定（最大件数・存在確認・表示長）、
+- Recent Files 履歴設定（最大件数・存在確認・表示長）、
   印刷設定の永続化（用紙・フォントサイズ・余白）
 - config.xml の Backup / auto-completion / openSaveDir / History /
   CheckHistoryFiles の読み書き
@@ -83,6 +83,7 @@
 ## 意図的な独自差分
 
 ```text
+- ツールバーは設けない（上流のアイコンツールバーと Show Toolbar / ボタン表示設定は削除）
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
 - エディタフォントを config.json で保持（上流は stylers.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし

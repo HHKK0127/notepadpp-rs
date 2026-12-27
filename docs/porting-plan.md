@@ -49,7 +49,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - Cargo ワークスペース、GPL-3.0 ライセンス、README、移植計画
 - `npp-core`: 文書モデル、文字コード検出・変換、EOL、言語判定
 - `npp-editor`: Rope ベースのバッファ、キャレット・選択、Undo/Redo、基本モーション
-- `npp-ui`: GPUI ウィンドウ、メニューバー（表示）、ツールバー、タブバー、エディタ、ステータスバー
+- `npp-ui`: GPUI ウィンドウ、メニューバー（表示）、タブバー、エディタ、ステータスバー
 - ファイル開く・保存・名前を付けて保存（`rfd` GTK3 ダイアログ）
 - ユニットテスト（コア・編集モデル）
 

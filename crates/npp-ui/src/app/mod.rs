@@ -1787,7 +1787,6 @@ impl Render for NotepadApp {
                 (!self.zen_mode && self.config.show_menu_bar)
                     .then(|| self.render_menu_bar(window, cx)),
             )
-            .children((!self.zen_mode && self.config.show_toolbar).then(|| self.render_toolbar(cx)))
             .children((!self.zen_mode && !self.config.tab_hide).then(|| self.render_tab_bar(cx)))
             .children(external_change_callout)
             .child(

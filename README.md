@@ -12,7 +12,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 ## Status (M0–M22 complete)
 
 - Workspace crates: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
-- Notepad++-style GPUI window: menu bar, toolbar, tab bar, virtualized editor, status bar
+- Notepad++-style GPUI window: menu bar, tab bar, virtualized editor, status bar
 - Simplified syntax highlighting for **85 of 97 languages** via 5 generic tokenizers, plus a UDL manager
 - Find/Replace (literal + regex), Find in Files, bookmarks, marks, incremental search
 - Multi-cursor, column selection, folding, autocompletion, brace matching, smart indent
@@ -43,7 +43,6 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
   - メニューバー（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help。クリックでドロップダウンを開き、既存アクションを実行。Run（F5 / Run メニュー））
-  - ツールバー（New / Open / Save / Save As）
   - タブバー（複数タブ、切り替え、閉じる、新規タブ。同名ファイルを複数開いたときは末尾のパス要素を足してタブ名を区別）
   - エディタ（行番号、複数行編集、キャレット、選択、マウス操作、IME 入力フック）
   - 可視行のみを整形・描画する仮想化、縦横スクロール、スクロールバー、キャレット自動スクロール
@@ -64,7 +63,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ブックマーク: 行のブックマーク（ガター左の青い印をクリック、または Ctrl+F2）。F2 / Shift+F2 で前後のブックマークへ移動、検索メニューから全解除
   - 検索マーク: 「Mark All」で全一致を黄色くマーク（持続表示）、「Clear Marks」または検索メニューから解除。編集すると自動で消える
   - 検索履歴: Find / Replace の▼ボタンで直近の検索語・置換語（各 20 件）を表示し、クリックで入力欄へ反映（`config.find_history` / `replace_history`）
-  - Find in Files（Ctrl+Shift+F / Search メニュー）: フォルダを再帰走査して一致行を一覧表示し、クリックで該当ファイルの該当行へ（`npp-core::find_in_files`。バイナリ・5MB 超は除外。VCS ディレクトリ `.git`/`.svn`/`.hg`/`.bzr` はスキップ。検索は行単位のため、複数行にまたがる正規表現はヒットしない）。検索はバックグラウンドで実行し、実行中はスピナーを表示（UI は固まらない）。一致件数はバッジ表示（`npp-ui::components`）。結果一覧は仮想化リスト（`uniform_list`）で表示中の行のみ描画。ツールバーとステータスバーの各項目にはホバーでツールチップ（ショートカット付き）を表示
+  - Find in Files（Ctrl+Shift+F / Search メニュー）: フォルダを再帰走査して一致行を一覧表示し、クリックで該当ファイルの該当行へ（`npp-core::find_in_files`。バイナリ・5MB 超は除外。VCS ディレクトリ `.git`/`.svn`/`.hg`/`.bzr` はスキップ。検索は行単位のため、複数行にまたがる正規表現はヒットしない）。検索はバックグラウンドで実行し、実行中はスピナーを表示（UI は固まらない）。一致件数はバッジ表示（`npp-ui::components`）。結果一覧は仮想化リスト（`uniform_list`）で表示中の行のみ描画。ステータスバーの各項目にはホバーでツールチップ（ショートカット付き）を表示
 - Go To Line ダイアログ
 - 文字コード検出・変換（UTF-8 / UTF-8-BOM / UTF-16 LE/BE / ANSI / 全コードページ）
   - BOM 検出に加え、**BOM なし UTF-16** を自動判定（notepad4 の `DetectUTF16LatinExt` ヒューリスティックを移植）。多バイトコードページ（Shift_JIS / GBK / Big5 / EUC-KR）は誤検出しやすいため自動判定せず、ステータスバーの文字コードメニューから明示的に選択する
@@ -128,7 +127,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
 
 - エディタ UI 拡張（M5、一部持ち越し）
-  - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / ツールバー「Settings」）
+  - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / メニュー「Settings」）
     - タブ幅・スペース・自動インデント・Backspace アンインデント・行番号表示・現在行ハイライト・自動補完・折り返し・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・自動保存（間隔）・セッション記憶・最近使ったファイル数・既定ディレクトリを編集し `npp-core::config` へ保存
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
     - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。UI 全体とエディタの構文色をダーク用パレットへ切り替え、`config.json` の `theme` に保存（`Config::to_xml` は `config.xml` の `<GUIConfig name="DarkMode">` へ相互変換）
@@ -165,7 +164,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 変更履歴マーク: 未保存の変更行をガター右端にオレンジのバーで表示（保存でクリア）
   - 外部変更の検知: 開いているファイルが別プログラムから変更されると、タブバー下に警告の Callout（「File changed externally」・パス・Dismiss）を表示（保存すると自動で消える）
   - スクロールバーのドラッグ: 縦スクロールバーのつまみをドラッグ、トラックのクリックでその位置へジャンプ
-  - 全画面（F11 / View メニュー）と集中モード（メニュー・ツールバー・タブ・ステータス・パネルを隠す）
+  - 全画面（F11 / View メニュー）と集中モード（メニュー・タブ・ステータス・パネルを隠す）
   - ウィンドウ操作: タイトルバー右の最小化（—）/ 最大化・復元（▢ / ▣）/ 閉じる（✕）ボタン、および Window メニューの最小化・最大化・閉じる
   - フォルダツリー（View メニュー「フォルダを開く…」）: 左パネルにフォルダ内容をツリー表示し、ディレクトリは開閉、ファイルはクリックで開く
   - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存

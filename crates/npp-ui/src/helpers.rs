@@ -183,18 +183,6 @@ pub fn window_control_button(
         .on_click(on_click)
 }
 
-pub fn toolbar_button(
-    label: impl Into<gpui::SharedString>,
-    id: &'static str,
-    tooltip: impl Fn(&mut Window, &mut App) -> gpui::AnyView + 'static,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    crate::components::Button::new(id, label)
-        .style(crate::components::ButtonStyle::Outlined)
-        .tooltip(tooltip)
-        .on_click(on_click)
-}
-
 pub fn window_drag_handle() -> gpui::Div {
     div()
         .flex_1()
