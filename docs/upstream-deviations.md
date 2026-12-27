@@ -73,15 +73,16 @@
 - Indentation 言語別設定の XML 相互変換（JSON のみ）
 - Large File Restriction の実際の適用（サイズ超過時の機能制限）
 - 日時挿入・区切り文字選択・クリック可能リンク・クラウドパス・検索エンジン・
-  SQL バックスラッシュ・Find 等幅フォント/常時表示/1行1件/ディスク優先・
+  SQL バックスラッシュ・Find 等幅フォント/常時表示/ディスク優先・
   言語メニューコンパクトの実挙動反映（設定 UI と保存のみ）
 - Print 設定・除外言語リストなど一部設定が config.xml 未対応
 - Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画
 - ブックマーク余白 OFF 時の余白幅詰め（クリックは無効化済み）
 - Highlighting のタグマッチングハイライト
 - Recent Files のサブメニュー表示（設定は保存するがメニューはフラット表示）
-- CLI の --diff/--goto/--encoding 指定は既存インスタンスへ完全転送されない
-  （path の転送と行ジャンプは新規インスタンス起動時のみ）
+- Preferences ピッカー見出し・一部ステータス文言の英語固定
+- show_wrap_marker / auto_completion_brief の実動作
+- Windows の同時起動時 IPC 排他の完全な原子性
 ```
 
 ## 意図的な独自差分

@@ -222,6 +222,7 @@
     "settings.auto_completion_tab_confirm": "Tab で自動補完を確定",
     "settings.auto_completion_brief": "自動補完候補を簡易表示",
     "settings.auto_completion_func_params": "関数の引数ヒントを表示",
+    "settings.backup_verbose": "詳細バックアップ（連番 .bak ファイル）",
     "settings.backup_use_custom_dir": "カスタムバックアップディレクトリを使う",
     "settings.backup_dir": "バックアップディレクトリ",
     "settings.delimiter_chars_added": "追加する単語文字",

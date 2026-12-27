@@ -33,6 +33,11 @@ impl NotepadApp {
                 if this.fif_generation != generation {
                     return;
                 }
+                let mut matches = matches;
+                if this.config.find_show_once_per_found_line {
+                    let mut seen = std::collections::HashSet::new();
+                    matches.retain(|item| seen.insert((item.path.clone(), item.line)));
+                }
                 this.fif_status = format!("{} match(es)", matches.len());
                 this.fif_results = matches;
                 this.fif_running = false;

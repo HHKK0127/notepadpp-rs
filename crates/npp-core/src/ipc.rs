@@ -19,6 +19,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
+use crate::encoding::Encoding;
+
 /// Read timeout for the IPC server.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum accepted length of a single serialized path.
@@ -29,16 +33,40 @@ const MAX_PATHS: usize = 10_000;
 const READ_DEADLINE: Duration = Duration::from_secs(10);
 
 const HANDSHAKE_PREFIX: &str = "NPPL1 ";
+const HANDSHAKE_PREFIX_V2: &str = "NPPL2 ";
 const MAX_HANDSHAKE_BYTES: usize = 128;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
-fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> {
-    stream.write_all(HANDSHAKE_PREFIX.as_bytes())?;
+/// Launch request sent to an already-running instance.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchRequest {
+    pub files: Vec<PathBuf>,
+    pub goto: Option<(PathBuf, usize, usize)>,
+    pub diff: Option<(PathBuf, PathBuf)>,
+    pub encoding: Option<Encoding>,
+}
+
+fn write_handshake_version(
+    stream: &mut impl Write,
+    version: u8,
+    token: &str,
+) -> std::io::Result<()> {
+    let prefix = if version == 2 {
+        HANDSHAKE_PREFIX_V2
+    } else {
+        HANDSHAKE_PREFIX
+    };
+    stream.write_all(prefix.as_bytes())?;
     stream.write_all(token.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()
 }
 
-fn read_handshake(stream: &mut impl Read) -> Option<String> {
+fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> {
+    write_handshake_version(stream, 1, token)
+}
+
+fn read_handshake(stream: &mut impl Read) -> Option<(u8, String)> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     let mut complete = false;
@@ -54,7 +82,143 @@ fn read_handshake(stream: &mut impl Read) -> Option<String> {
         return None;
     }
     let text = String::from_utf8(line).ok()?;
-    text.strip_prefix(HANDSHAKE_PREFIX).map(str::to_string)
+    if let Some(token) = text.strip_prefix(HANDSHAKE_PREFIX_V2) {
+        return Some((2, token.to_string()));
+    }
+    text.strip_prefix(HANDSHAKE_PREFIX)
+        .map(|token| (1, token.to_string()))
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_to_bytes(text: &str) -> Option<Vec<u8>> {
+    let bytes = text.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.as_chunks::<2>().0 {
+        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Some(out)
+}
+
+fn path_to_wire(path: &Path) -> String {
+    bytes_to_hex(&path_to_bytes(path))
+}
+
+fn path_from_wire(text: &str) -> Option<PathBuf> {
+    bytes_to_path(&hex_to_bytes(text)?)
+}
+
+fn encoding_to_wire(encoding: Encoding) -> String {
+    match encoding {
+        Encoding::Utf8 => "utf8".to_string(),
+        Encoding::Utf8Bom => "utf8bom".to_string(),
+        Encoding::Utf16Le => "utf16le".to_string(),
+        Encoding::Utf16Be => "utf16be".to_string(),
+        Encoding::Ansi => "ansi".to_string(),
+        Encoding::CodePage(cp) => format!("cp{cp}"),
+    }
+}
+
+fn encoding_from_wire(text: &str) -> Option<Encoding> {
+    match text {
+        "utf8" => Some(Encoding::Utf8),
+        "utf8bom" => Some(Encoding::Utf8Bom),
+        "utf16le" => Some(Encoding::Utf16Le),
+        "utf16be" => Some(Encoding::Utf16Be),
+        "ansi" => Some(Encoding::Ansi),
+        _ => text
+            .strip_prefix("cp")
+            .and_then(|cp| cp.parse::<u16>().ok())
+            .map(Encoding::CodePage),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRequest {
+    files: Vec<String>,
+    goto: Option<(String, usize, usize)>,
+    diff: Option<(String, String)>,
+    encoding: Option<String>,
+}
+
+fn write_request_payload(stream: &mut impl Write, request: &LaunchRequest) -> std::io::Result<()> {
+    let wire = WireRequest {
+        files: request.files.iter().map(|p| path_to_wire(p)).collect(),
+        goto: request
+            .goto
+            .as_ref()
+            .map(|(p, line, col)| (path_to_wire(p), *line, *col)),
+        diff: request
+            .diff
+            .as_ref()
+            .map(|(a, b)| (path_to_wire(a), path_to_wire(b))),
+        encoding: request.encoding.map(encoding_to_wire),
+    };
+    let data = serde_json::to_vec(&wire)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if data.len() > MAX_REQUEST_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request too large",
+        ));
+    }
+    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    stream.write_all(&data)?;
+    stream.flush()
+}
+
+fn read_request_payload(stream: &mut impl Read) -> Option<LaunchRequest> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).ok()?;
+    let len = u32::from_le_bytes(header) as usize;
+    if len > MAX_REQUEST_BYTES {
+        return None;
+    }
+    let mut data = vec![0u8; len];
+    stream.read_exact(&mut data).ok()?;
+    let wire: WireRequest = serde_json::from_slice(&data).ok()?;
+    let files = wire
+        .files
+        .iter()
+        .map(|p| path_from_wire(p))
+        .collect::<Option<Vec<_>>>()?;
+    let goto = match wire.goto {
+        Some((p, line, col)) => Some((path_from_wire(&p)?, line, col)),
+        None => None,
+    };
+    let diff = match wire.diff {
+        Some((a, b)) => Some((path_from_wire(&a)?, path_from_wire(&b)?)),
+        None => None,
+    };
+    let encoding = match wire.encoding {
+        Some(enc) => Some(encoding_from_wire(&enc)?),
+        None => None,
+    };
+    Some(LaunchRequest {
+        files,
+        goto,
+        diff,
+        encoding,
+    })
 }
 
 fn send_ack(stream: &mut impl Write) {
@@ -67,8 +231,8 @@ fn receive_ack(stream: &mut impl Read) -> bool {
     stream.read_exact(&mut byte).is_ok() && byte[0] == b'K'
 }
 
-/// Callback invoked when another instance sends file paths.
-pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + Sync + 'static>;
+/// Callback invoked when another instance sends a launch request.
+pub type FileReceiver = Box<dyn Fn(LaunchRequest) + Send + Sync + 'static>;
 
 // ---------------------------------------------------------------------------
 // Platform-independent path serialisation
@@ -185,6 +349,22 @@ mod transport {
         receive_ack(&mut stream)
     }
 
+    pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
+        let sock_path = socket_path(config_dir);
+        let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        if write_handshake_version(&mut stream, 2, "").is_err() {
+            return false;
+        }
+        if write_request_payload(&mut stream, request).is_err() {
+            return false;
+        }
+        receive_ack(&mut stream)
+    }
+
     fn acquire_lock(lock_path: &Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt;
         match std::fs::OpenOptions::new()
@@ -292,16 +472,28 @@ mod transport {
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
                                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                                    let Some(token) = read_handshake(&mut stream) else {
+                                    let Some((version, token)) = read_handshake(&mut stream) else {
                                         return;
                                     };
                                     if !token.is_empty() {
                                         return;
                                     }
                                     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-                                    let files = read_path_list(&mut stream);
-                                    if !files.is_empty() {
-                                        on_files(files);
+                                    let request = if version == 2 {
+                                        read_request_payload(&mut stream)
+                                    } else {
+                                        let files = read_path_list(&mut stream);
+                                        (!files.is_empty()).then_some(LaunchRequest {
+                                            files,
+                                            ..LaunchRequest::default()
+                                        })
+                                    };
+                                    if let Some(request) = request
+                                        && (!request.files.is_empty()
+                                            || request.goto.is_some()
+                                            || request.diff.is_some())
+                                    {
+                                        on_files(request);
                                     }
                                     send_ack(&mut stream);
                                 });
@@ -390,18 +582,9 @@ mod transport {
     }
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
-        let port_file = port_path(config_dir);
-        let Ok(port_str) = std::fs::read_to_string(&port_file) else {
+        let Some((port, token)) = port_and_token(config_dir) else {
             return false;
         };
-        let mut lines = port_str.lines();
-        let Ok(port) = lines.next().unwrap_or("").trim().parse::<u16>() else {
-            return false;
-        };
-        let token = lines.next().unwrap_or("").trim().to_string();
-        if token.is_empty() {
-            return false;
-        }
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
             return false;
@@ -412,6 +595,25 @@ mod transport {
             return false;
         }
         if write_path_list(&mut stream, files).is_err() {
+            return false;
+        }
+        receive_ack(&mut stream)
+    }
+
+    pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
+        let Some((port, token)) = port_and_token(config_dir) else {
+            return false;
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        if write_handshake_version(&mut stream, 2, &token).is_err() {
+            return false;
+        }
+        if write_request_payload(&mut stream, request).is_err() {
             return false;
         }
         receive_ack(&mut stream)
@@ -458,16 +660,28 @@ mod transport {
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
                                     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                                    let Some(got) = read_handshake(&mut stream) else {
+                                    let Some((version, got)) = read_handshake(&mut stream) else {
                                         return;
                                     };
                                     if got != token {
                                         return;
                                     }
                                     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-                                    let files = read_path_list(&mut stream);
-                                    if !files.is_empty() {
-                                        on_files(files);
+                                    let request = if version == 2 {
+                                        read_request_payload(&mut stream)
+                                    } else {
+                                        let files = read_path_list(&mut stream);
+                                        (!files.is_empty()).then_some(LaunchRequest {
+                                            files,
+                                            ..LaunchRequest::default()
+                                        })
+                                    };
+                                    if let Some(request) = request
+                                        && (!request.files.is_empty()
+                                            || request.goto.is_some()
+                                            || request.diff.is_some())
+                                    {
+                                        on_files(request);
                                     }
                                     send_ack(&mut stream);
                                 });
@@ -502,6 +716,10 @@ mod transport {
         false
     }
 
+    pub fn try_send_request(_config_dir: &Path, _request: &LaunchRequest) -> bool {
+        false
+    }
+
     pub fn start_server(_config_dir: &Path, _on_files: FileReceiver) {
         // No-op.
     }
@@ -528,6 +746,10 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
 /// `on_files` is called from the server thread for each batch of received
 /// paths.  The caller must forward them to the main loop (e.g. via a
 /// channel).
+pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
+    transport::try_send_request(config_dir, request)
+}
+
 pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
     transport::start_server(config_dir, on_files);
 }
@@ -668,5 +890,23 @@ mod tests {
         // The empty list should produce just the 4-byte zero-length EOF.
         assert_eq!(writer.data.len(), 4);
         assert_eq!(writer.data, &[0u8, 0, 0, 0]);
+    }
+
+    #[test]
+    fn launch_request_roundtrips_through_payload() {
+        let request = LaunchRequest {
+            files: vec![PathBuf::from("/tmp/a.txt")],
+            goto: Some((PathBuf::from("/tmp/b.txt"), 12, 3)),
+            diff: Some((PathBuf::from("/tmp/c.txt"), PathBuf::from("/tmp/d.txt"))),
+            encoding: Some(Encoding::CodePage(932)),
+        };
+        let mut buffer = std::io::Cursor::new(Vec::new());
+        write_request_payload(&mut buffer, &request).unwrap();
+        buffer.set_position(0);
+        let decoded = read_request_payload(&mut buffer).unwrap();
+        assert_eq!(decoded.files, request.files);
+        assert_eq!(decoded.goto, request.goto);
+        assert_eq!(decoded.diff, request.diff);
+        assert_eq!(decoded.encoding, request.encoding);
     }
 }

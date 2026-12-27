@@ -389,6 +389,10 @@ impl Localization {
                 "Function parameter hints",
             ),
             (
+                "settings.backup_verbose",
+                "Verbose backup (numbered .bak files)",
+            ),
+            (
                 "settings.backup_use_custom_dir",
                 "Use custom backup directory",
             ),

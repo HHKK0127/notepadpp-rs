@@ -385,7 +385,7 @@ impl NotepadApp {
         let existing_path = view.read(cx).state.path().map(|p| p.to_path_buf());
         let old_backup_key = self.backup_key(tab, cx);
         if self.config.backup_on_save && target.exists() {
-            let backup =
+            let base_backup =
                 if self.config.backup_use_custom_dir && !self.config.backup_dir.trim().is_empty() {
                     let dir = PathBuf::from(self.config.backup_dir.trim());
                     let _ = std::fs::create_dir_all(&dir);
@@ -399,6 +399,20 @@ impl NotepadApp {
                     backup.push(".bak");
                     PathBuf::from(backup)
                 };
+            let backup = if self.config.backup_verbose && base_backup.exists() {
+                let mut index = 1usize;
+                loop {
+                    let mut candidate = base_backup.clone().into_os_string();
+                    candidate.push(format!(".{index}"));
+                    let candidate = PathBuf::from(candidate);
+                    if !candidate.exists() {
+                        break candidate;
+                    }
+                    index = index.saturating_add(1);
+                }
+            } else {
+                base_backup
+            };
             if let Err(err) = std::fs::copy(&target, &backup) {
                 npp_core::logging::error(
                     "backup",

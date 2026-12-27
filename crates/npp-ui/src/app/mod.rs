@@ -48,7 +48,7 @@ use crate::theme;
 pub(crate) static CLIP_HISTORY: std::sync::Mutex<std::collections::VecDeque<String>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
-static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<std::path::PathBuf>>> =
+static IPC_QUEUE: std::sync::LazyLock<std::sync::Mutex<Vec<npp_core::ipc::LaunchRequest>>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 pub struct Tab {
@@ -490,33 +490,7 @@ impl NotepadApp {
             app.open_at_line(path, line, col, cx);
         }
         if let Some((a, b)) = options.diff {
-            let before_a = app.tabs.len();
-            app.open_path(a.clone(), cx);
-            let index_a = if app.tabs.len() > before_a {
-                Some(before_a)
-            } else {
-                app.tabs
-                    .iter()
-                    .position(|tab| tab.view.read(cx).state.path() == Some(a.as_path()))
-            };
-            let before_b = app.tabs.len();
-            app.open_path(b.clone(), cx);
-            let index_b = if app.tabs.len() > before_b {
-                Some(before_b)
-            } else {
-                app.tabs
-                    .iter()
-                    .position(|tab| tab.view.read(cx).state.path() == Some(b.as_path()))
-            };
-            if let (Some(ia), Some(ib)) = (index_a, index_b)
-                && ia != ib
-            {
-                app.active = ia;
-                app.secondary = ib;
-                app.split_open = true;
-                app.focused_pane = Pane::Primary;
-                app.open_compare(cx);
-            }
+            app.open_diff_pair(a, b, cx);
         }
         if app.config.auto_save || app.config.hot_exit {
             let recovered = app.recover_backups(cx);
@@ -1269,6 +1243,57 @@ impl NotepadApp {
             .into_any_element()
     }
 
+    fn open_diff_pair(&mut self, a: PathBuf, b: PathBuf, cx: &mut Context<Self>) {
+        let before_a = self.tabs.len();
+        self.open_path(a.clone(), cx);
+        let index_a = if self.tabs.len() > before_a {
+            Some(before_a)
+        } else {
+            self.tabs
+                .iter()
+                .position(|tab| tab.view.read(cx).state.path() == Some(a.as_path()))
+        };
+        let before_b = self.tabs.len();
+        self.open_path(b.clone(), cx);
+        let index_b = if self.tabs.len() > before_b {
+            Some(before_b)
+        } else {
+            self.tabs
+                .iter()
+                .position(|tab| tab.view.read(cx).state.path() == Some(b.as_path()))
+        };
+        if let (Some(ia), Some(ib)) = (index_a, index_b)
+            && ia != ib
+        {
+            self.active = ia;
+            self.secondary = ib;
+            self.split_open = true;
+            self.focused_pane = Pane::Primary;
+            self.open_compare(cx);
+        }
+    }
+
+    fn handle_launch_request(
+        &mut self,
+        request: npp_core::ipc::LaunchRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_encoding = self.launch_encoding_override;
+        if request.encoding.is_some() {
+            self.launch_encoding_override = request.encoding;
+        }
+        for path in request.files {
+            self.open_path(path, cx);
+        }
+        if let Some((path, line, col)) = request.goto {
+            self.open_at_line(path, line, col, cx);
+        }
+        if let Some((a, b)) = request.diff {
+            self.open_diff_pair(a, b, cx);
+        }
+        self.launch_encoding_override = previous_encoding;
+    }
+
     /// Open `path` (or activate its tab) and move the caret to `line`.
     fn open_at_line(
         &mut self,
@@ -1319,12 +1344,12 @@ impl Render for NotepadApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(cx);
         // Drain IPC queue (files from secondary instances).
-        let pending_paths: Vec<PathBuf> = {
+        let pending_requests: Vec<npp_core::ipc::LaunchRequest> = {
             let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             q.drain(..).collect()
         };
-        for path in pending_paths {
-            self.open_path(path, cx);
+        for request in pending_requests {
+            self.handle_launch_request(request, cx);
         }
         if self.tabs.get(self.active_index()).is_some() {
             let name = self.display_tab_name(self.active_index(), cx);
@@ -1552,9 +1577,9 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
         if !config.multi_instance {
             npp_core::ipc::start_server(
                 &npp_core::Config::config_dir(),
-                Box::new(move |paths| {
+                Box::new(move |request| {
                     let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    q.extend(paths);
+                    q.push(request);
                 }),
             );
         }

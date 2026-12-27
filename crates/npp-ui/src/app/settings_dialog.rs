@@ -57,6 +57,7 @@ impl NotepadApp {
         let auto_save = self.settings_draft.auto_save;
         let backup_on_save = self.settings_draft.backup_on_save;
         let backup_use_custom_dir = self.settings_draft.backup_use_custom_dir;
+        let backup_verbose = self.settings_draft.backup_verbose;
         let excluded_language_selected = self
             .settings_draft
             .excluded_languages
@@ -1996,6 +1997,18 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.backup_on_save =
                                             !this.settings_draft.backup_on_save;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.backup_verbose"),
+                                toggle_switch(
+                                    "set-backup-verbose",
+                                    backup_verbose,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.backup_verbose =
+                                            !this.settings_draft.backup_verbose;
                                         cx.notify();
                                     }),
                                 ),

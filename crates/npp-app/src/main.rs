@@ -324,17 +324,30 @@ fn main() {
             files.len()
         ),
     );
-    let mut forward_files = files.clone();
-    if let Some((path, _, _)) = &goto
-        && !forward_files.contains(path)
-    {
-        forward_files.push(path.clone());
-    }
-    if !force_new_instance
+    let has_options = goto.is_some() || diff.is_some() || encoding.is_some();
+    let request = npp_core::ipc::LaunchRequest {
+        files: if diff.is_some() {
+            Vec::new()
+        } else {
+            files.clone()
+        },
+        goto: goto.clone(),
+        diff: diff.clone(),
+        encoding,
+    };
+    let should_forward = !force_new_instance
         && !config.multi_instance
-        && !forward_files.is_empty()
-        && npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &forward_files)
-    {
+        && (!files.is_empty() || goto.is_some() || diff.is_some() || encoding.is_some());
+    let forwarded = if should_forward {
+        if has_options {
+            npp_core::ipc::try_send_request(&npp_core::Config::config_dir(), &request)
+        } else {
+            npp_core::ipc::try_send_files(&npp_core::Config::config_dir(), &files)
+        }
+    } else {
+        false
+    };
+    if forwarded {
         if wait {
             while npp_core::ipc::is_server_running(&npp_core::Config::config_dir()) {
                 std::thread::sleep(std::time::Duration::from_millis(200));

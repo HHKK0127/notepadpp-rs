@@ -501,6 +501,9 @@ pub struct Config {
     /// Keep a `<file>.bak` copy of the previous file contents on save.
     #[serde(default)]
     pub backup_on_save: bool,
+    /// Use verbose (numbered) backups instead of overwriting a single .bak.
+    #[serde(default)]
+    pub backup_verbose: bool,
     /// Use a custom directory for backups.
     #[serde(default)]
     pub backup_use_custom_dir: bool,
@@ -776,6 +779,7 @@ impl Default for Config {
             backslash_escape_sql: true,
             auto_save: true,
             backup_on_save: false,
+            backup_verbose: false,
             backup_use_custom_dir: false,
             backup_dir: String::new(),
             auto_save_interval_secs: 7,
@@ -1250,9 +1254,16 @@ impl Config {
             yesno(self.auto_completion_brief),
             yesno(self.auto_completion_func_params)
         ));
+        let backup_action = if !self.backup_on_save {
+            0
+        } else if self.backup_verbose {
+            2
+        } else {
+            1
+        };
         out.push_str(&format!(
             "        <GUIConfig name=\"Backup\" action=\"{}\" useCustumDir=\"{}\" dir=\"{}\" isSnapshotMode=\"{}\" snapshotBackupTiming=\"{}\" />\n",
-            if self.backup_on_save { 1 } else { 0 },
+            backup_action,
             yesno(self.backup_use_custom_dir),
             xml_escape(&self.backup_dir),
             yesno(self.auto_save),
@@ -1584,6 +1595,7 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
         "Backup" => {
             if let Ok(action) = xml_attr(e, b"action").trim().parse::<u8>() {
                 config.backup_on_save = action != 0;
+                config.backup_verbose = action >= 2;
             }
             if let Some(v) = xml_bool(e, b"useCustumDir") {
                 config.backup_use_custom_dir = v;
