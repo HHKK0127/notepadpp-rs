@@ -1689,7 +1689,8 @@ impl EditorView {
     ) {
         if let Some(idx) = self.char_index_for_point(event.position, window) {
             let (s, e) = self.state.selection();
-            if !(s != e && idx >= s && idx <= e) && !self.right_click_keeps_selection {
+            let keep = s != e && self.right_click_keeps_selection;
+            if !(s != e && idx >= s && idx <= e) && !keep {
                 self.state.set_cursor(idx, false);
             }
         }
@@ -2351,7 +2352,7 @@ impl EditorView {
         }
         let (sel_start, sel_end) = self.state.selection();
         let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
-        if event.modifiers.alt && self.multi_editing && self.column_to_multi_editing {
+        if event.modifiers.alt {
             // Alt+drag starts a rectangular (column-mode) selection.
             self.state.set_rect_selection(idx, idx);
             self.drag_start = None;

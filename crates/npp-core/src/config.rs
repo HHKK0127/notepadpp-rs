@@ -974,6 +974,9 @@ impl Config {
                 self.open_save_dir = OpenSaveDirMode::UserDefined;
             }
         }
+        if self.show_change_history_indicator && !self.show_change_history_margin {
+            self.show_change_history_margin = true;
+        }
         self.print_settings = self.print_settings.sanitized();
         self.schema_version = CONFIG_SCHEMA_VERSION;
         self

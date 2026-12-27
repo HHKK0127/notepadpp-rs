@@ -891,6 +891,10 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_change_history_margin =
                                             !this.settings_draft.show_change_history_margin;
+                                        if !this.settings_draft.show_change_history_margin {
+                                            this.settings_draft.show_change_history_indicator =
+                                                false;
+                                        }
                                         cx.notify();
                                     }),
                                 ),
@@ -903,6 +907,9 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.show_change_history_indicator =
                                             !this.settings_draft.show_change_history_indicator;
+                                        if this.settings_draft.show_change_history_indicator {
+                                            this.settings_draft.show_change_history_margin = true;
+                                        }
                                         cx.notify();
                                     }),
                                 ),

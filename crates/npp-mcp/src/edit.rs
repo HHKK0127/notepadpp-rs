@@ -665,6 +665,11 @@ pub fn edit_text(
     }
     replaced.push_str(&source[cursor..]);
     if replacements == 0 {
+        if endings_only && !find_occurrences(source, old_string).is_empty() {
+            return Err(format!(
+                "No changes to apply: {path} already has those line endings."
+            ));
+        }
         let hint = miss_hint(source, old_string, new_string);
         let mut message = format!(
             "Could not find oldString in {path}. It must match exactly, including whitespace and indentation."

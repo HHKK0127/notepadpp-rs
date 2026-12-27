@@ -197,9 +197,7 @@ impl NotepadApp {
                 a
             }
         };
-        let mut opts = self.current_options(Direction::Forward);
-        opts.match_case = self.config.mark_all_case_sensitive;
-        opts.whole_word = self.config.mark_all_word_only;
+        let opts = self.current_options(Direction::Forward);
         self.ensure_search_scope(&opts, &view, cx);
         let scope = self.active_scope(&opts);
         let result = view
@@ -306,7 +304,9 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let opts = self.current_options(Direction::Forward);
+        let mut opts = self.current_options(Direction::Forward);
+        opts.match_case = self.config.mark_all_case_sensitive;
+        opts.whole_word = self.config.mark_all_word_only;
         self.ensure_search_scope(&opts, &view, cx);
         let scope = self.active_scope(&opts);
         match view
