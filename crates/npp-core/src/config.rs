@@ -34,7 +34,7 @@ use crate::eol::Eol;
 /// Bump when an existing field changes meaning or is removed so loaders can
 /// distinguish old files. Files without `schema_version` are treated as v1
 /// (the first JSON schema) and upgraded by [`Config::migrate`].
-pub const CONFIG_SCHEMA_VERSION: u32 = 4;
+pub const CONFIG_SCHEMA_VERSION: u32 = 5;
 
 fn default_config_schema_version() -> u32 {
     1
@@ -572,7 +572,7 @@ pub struct Config {
     #[serde(default)]
     pub theme: ThemeMode,
     /// Whether the Markdown split-pane preview is shown.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_markdown_preview: bool,
     /// Underline misspelled words in the editor.
     #[serde(default)]
@@ -850,7 +850,7 @@ impl Default for Config {
             tab_quit_on_empty: false,
             tab_compact_label_len: 0,
             show_wrap_marker: false,
-            show_markdown_preview: true,
+            show_markdown_preview: false,
             multi_instance: false,
             recent_workspaces: Vec::new(),
             print_settings: crate::pdf::PrintSettings::default(),
@@ -1026,6 +1026,13 @@ impl Config {
             {
                 self.open_save_dir = OpenSaveDirMode::UserDefined;
             }
+        }
+        if self.schema_version < 5 {
+            // The old config default enabled Markdown preview, but it was not
+            // applied to editor views until v0.1.5 (where it showed a blank
+            // split preview on every plain-text document). Reset that old
+            // default while keeping the feature opt-in via View/Alt+P.
+            self.show_markdown_preview = false;
         }
         self.tab_width = self.tab_width.clamp(1, 16);
         self.print_settings = self.print_settings.sanitized();
@@ -2175,10 +2182,13 @@ mod tests {
         assert_eq!(saved.edge_column, 0);
         assert_eq!(saved.schema_version, CONFIG_SCHEMA_VERSION);
 
-        let future = r#"{"schema_version":5,"edge_column":200}"#;
-        fs::write(&path, future).unwrap();
+        let future = format!(
+            r#"{{"schema_version":{},"edge_column":200}}"#,
+            CONFIG_SCHEMA_VERSION + 1
+        );
+        fs::write(&path, &future).unwrap();
         let cfg = Config::load_and_persist_from(&path).unwrap();
-        assert_eq!(cfg.schema_version, 5);
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION + 1);
         assert_eq!(cfg.edge_column, 200);
         assert_eq!(fs::read_to_string(&path).unwrap(), future);
         let _ = fs::remove_dir_all(&dir);
@@ -2530,6 +2540,16 @@ mod tests {
         );
         assert_eq!(p.uri_customized_schemes, "git:// ssh://");
         assert!(p.backslash_escape_sql);
+    }
+
+    #[test]
+    fn schema4_disables_previously_unapplied_markdown_preview() {
+        let c: Config =
+            serde_json::from_str(r#"{"schema_version":4,"show_markdown_preview":true}"#).unwrap();
+        let c = c.migrate();
+        assert!(!c.show_markdown_preview);
+        assert_eq!(c.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(!Config::default().show_markdown_preview);
     }
 
     #[test]
