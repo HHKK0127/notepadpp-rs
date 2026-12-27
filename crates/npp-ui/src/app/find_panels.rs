@@ -8,11 +8,13 @@ impl NotepadApp {
     pub(super) fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
         let pattern = self.fif_pattern_input.read(cx).value().to_string();
         let dir = self.fif_dir_input.read(cx).value().trim().to_string();
+        let filter_spec = self.fif_filter_input.read(cx).value().to_string();
         if pattern.trim().is_empty() || dir.is_empty() {
             self.fif_status = "Enter a pattern and a folder".to_string();
             cx.notify();
             return;
         }
+        let filters = npp_core::FileFilter::parse(&filter_spec);
         self.config.push_find_history(&pattern);
         let _ = self.config.save();
         let opts = self.current_options(Direction::Forward);
@@ -24,6 +26,7 @@ impl NotepadApp {
         cx.notify();
         let pattern_for_fif = pattern.clone();
         let opts_for_fif = opts.clone();
+        let filters_for_fif = filters.clone();
         let root_for_update = std::fs::canonicalize(&dir).unwrap_or_else(|_| {
             std::path::absolute(&dir).unwrap_or_else(|_| std::path::PathBuf::from(&dir))
         });
@@ -31,10 +34,11 @@ impl NotepadApp {
             let matches = cx
                 .background_executor()
                 .spawn(async move {
-                    npp_core::find_in_files(
+                    npp_core::find_in_files_filtered(
                         std::path::Path::new(&dir),
                         &pattern_for_fif,
                         &opts_for_fif,
+                        &filters_for_fif,
                         2000,
                         500,
                     )
@@ -60,7 +64,8 @@ impl NotepadApp {
                                 return None;
                             }
                             let path = normalize(view.state.path()?);
-                            if !path.starts_with(&root_for_update) {
+                            let relative = path.strip_prefix(&root_for_update).ok()?.to_path_buf();
+                            if !filters.allows_relative_path(&relative) {
                                 return None;
                             }
                             Some((path, view.state.text()))
@@ -304,6 +309,10 @@ impl NotepadApp {
             .child(row(
                 self.loc.get("find.label"),
                 input_box(self.fif_pattern_input.clone()).into_any_element(),
+            ))
+            .child(row(
+                self.loc.get("fif.filter"),
+                input_box(self.fif_filter_input.clone()).into_any_element(),
             ))
             .child(row(
                 self.loc.get("fif.folder"),

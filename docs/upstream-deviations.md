@@ -18,14 +18,16 @@
 - ピン/色のセッション保存、タブ色5色
 - Ctrl+PageUp/Down で前後タブ
 - 1行目をタブ名に使う設定（useContentAsTabName、既定 OFF）
+- タブバーホイール（Ctrl=前後切替、Ctrl+Shift=先頭/末尾、Shift=移動/前後）
+- 一括クローズの Yes to All / No to All 相当（Save All / Don't Save All、
+  NppIO.cpp:1443-1473 の IDRETRY / IDIGNORE と同じ処理）
+- タブバー上級設定（vertical / hide / multiLine / quitOnEmpty /
+  drawTopBar / reduce / tabCompactLabelLen）
 ```
 
 ### 残差（未実装）
 
 ```text
-- タブバーホイール（横スクロール、Ctrl+ホイールでタブ切替、Shift+ホイールで移動）
-- 一括クローズの Yes to All / No to All（NppIO.cpp:1443-1473）
-- タブバー上級設定（vertical / hide / quitOnEmpty / drawTopBar / reduce 等）
 - 既定メニューの独自扱いを一部維持（カスタム tabContextMenu.xml の Doc ID 対応）
 ```
 
@@ -37,8 +39,8 @@
 - backspace_unindent=false, scroll_beyond_last_line=true,
   auto_close_brackets=false, show_wrap_marker=false, auto-save=7秒
 - config.xml: <GUIConfigs> ルート、RememberLastSession、ScintillaPrimaryView の
-  whiteSpaceShow/eolShow/wrapSymbolShow/scrollBeyondLastLine/edgeMultiColumnPos、
-  TabBar GUIConfig、DarkMode enableWindowsMode
+  whiteSpaceShow/eolShow/wrapSymbolShow/scrollBeyondLastLine/edgeMultiColumnPos/
+  folderMarkStyle、TabBar GUIConfig（drawTopBar/reduce 含む）、DarkMode enableWindowsMode
 - detect_encoding=false で default_encoding を使用
 - max_recent_files 0..30
 - Tab Bar 設定 UI、1行目タブ名 UI、multi_instance UI
@@ -46,38 +48,63 @@
 - auto_indent 3値（None/Basic/Advanced、MaintainIndent 0/1/2）
 - highlight_active_line 3値（None/Highlight/Frame、currentLineIndicator）と枠線幅
 - Default Directory 3モード（現在文書追従/最後に使用/ユーザー指定、openSaveDir）
-- Recent Files 履歴設定（最大件数・存在確認・表示長）、
-  印刷設定の永続化（用紙・フォントサイズ・余白）
+- Recent Files 履歴設定（最大件数・存在確認・表示長）、History のサブメニュー表示
+  （inSubMenu、File メニュー内の Recent Files ▸ サブメニュー）
+- 印刷設定の永続化（用紙・フォントサイズ・余白）と config.xml の Print 要素
+  （marge* 余白の相互変換。用紙・フォントサイズは JSON のみ、上流の
+  ヘッダー/フッター等は未対応）
 - config.xml の Backup / auto-completion / openSaveDir / History /
-  CheckHistoryFiles の読み書き
-- Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定
-- Highlighting: MarkAll / SmartHighLight の大文字小文字・単語単位・検索設定連動
+  CheckHistoryFiles / langsExcluded（gr0..gr12 ビットマスク）の読み書き
+- Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定、
+  動的行番号幅の実描画、ブックマーク余白 OFF 時の幅詰め、フォルダマーカー種別
+  （box/simple/arrow/circle/none、既定 box）
+- Highlighting: MarkAll / SmartHighLight の大文字小文字・単語単位・検索設定連動、
+  TagsMatchHighLight（タグ一致・属性ハイライト・HighLightNonHtmlZone、既定 ON）
 - Searching: 選択/カーソル語の検索欄自動入力、閾値、等幅フォント、常時表示、
   1行1件、ディスク優先、現在文書ディレクトリ補完の設定
 - Language: コンパクト表示・SQL バックスラッシュ・除外言語リスト設定
 - Editing 1/2: 右クリック選択維持・未選択行コピー/カット・選択ドラッグ無効・
-  マルチ編集/矩形選択・スムーズフォント・仮想空白の設定
+  マルチ編集/矩形選択・スムーズフォント・仮想空白の設定（後者2つは設定のみ）
 - Indentation: 言語別のタブ幅/スペース設定、言語変更・再読込時の適用
 - Multi-Instance & Date: 日時フォーマット・順序反転の設定
 - Delimiter: 単語文字デフォルト/追加、区切り文字ペア、文書全体指定の設定
-- Performance: Large File Restriction のサイズ・許可項目・警告抑制設定
+- Performance: Large File Restriction のサイズ・許可項目・警告抑制設定と実適用
+  （閾値超過時: 構文着色/折り返し/自動補完/括弧一致/スマートハイライト/リンクを
+  Buffer.cpp:803-821,998-1006 と同じ条件で制限）
 - Cloud & Link: クリック可能リンク・下線・フルボックス・URI スキーム設定
 - Search Engine: DuckDuckGo/Google/Yahoo!/Stack Overflow/カスタム設定
 - 上記ページの config.xml 相互変換
+- EOL 記号（¶）・空白記号（·/→）の表示
 ```
 
 ### 残差（未実装）
 
 ```text
-- Editing の EOL 非表示文字/スムーズフォント/仮想空白の実描画反映
-- Indentation 言語別設定の XML 相互変換（JSON のみ）
-- Large File Restriction の実際の適用（サイズ超過時の機能制限）
+- Editing のスムーズフォント/仮想空白の実描画（設定は保存。GPUI のテキスト描画に
+  フォント品質指定が無く、独自キャレットモデルは行末を越える仮想キャレットを持たない）
+- Indentation 言語別設定の XML 相互変換（上流は stylers.xml 側に保持するため、
+  本ポートは stylers.json / config.json のみ）
 - 言語メニューのコンパクト表示は略称/完全名の切替で近似
-- Print 設定・除外言語リストなど一部設定が config.xml 未対応
-- Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画
-- ブックマーク余白 OFF 時の余白幅詰め（クリックは無効化済み）
-- Highlighting のタグマッチングハイライト
-- Recent Files のサブメニュー表示（設定は保存するがメニューはフラット表示）
+- 印刷のヘッダー/フッター/行番号/フォームフィード設定と config.xml 相互変換
+  （用紙・フォントサイズも JSON のみ）
+- Large File Restriction の 2GB 警告表示（サイズ制限自体は実適用済み）
+```
+
+## 検索 / Find in Files
+
+```text
+一致させた項目
+- Find in Files のフィルタ（Common.cpp:1085-1123 の matchInList /
+  matchInExcludeDirList 相当）: 空白区切りのファイル名ワイルドカード、
+  ! で除外、!\dir で第1階層ディレクトリ除外、!+\dir で全階層の
+  ディレクトリ除外、除外のみ指定時は *.* を補完
+```
+
+### 残差（未実装）
+
+```text
+- Project Panel 1/2/3 とプロジェクト横断検索（ProjectPanel）
+- Find in Files の置換・マーカー等の一部オプション
 ```
 
 ## 意図的な独自差分
@@ -90,4 +117,5 @@
 - Backup on save (.bak) / Auto-Completion 詳細（候補ソース、最小文字数、
   Enter 確定、ペア別自動挿入）を実装済み。パラメータヒントは上流の
   プラグイン由来シグネチャ情報が本ポートに無いため未対応
+- タブバーのアクティブ上部バー色はテーマのアクセント色を使用（上流は固定色）
 ```

@@ -108,6 +108,8 @@ pub enum MenuCommand {
     ManageMacros,
     OpenRecent(usize),
     ClearRecent,
+    /// Hover/click target that opens the Recent Files submenu.
+    RecentSubmenu,
     UiLanguage,
     KeyBindings,
     ZoomIn,

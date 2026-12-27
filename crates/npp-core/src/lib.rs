@@ -36,6 +36,7 @@ pub mod session;
 pub mod spell;
 pub mod style;
 pub mod tabmenu;
+pub mod tag_match;
 pub mod udl;
 pub mod updater;
 pub mod workspace;
@@ -47,7 +48,10 @@ pub use doc_id::new_doc_id;
 pub use document::{Document, OriginalFile};
 pub use encoding::{CODE_PAGES, CodePageInfo, Encoding};
 pub use eol::Eol;
-pub use find::{Direction, FileMatch, FindError, Match, SearchOptions, find_in_files};
+pub use find::{
+    Direction, FileFilter, FileMatch, FindError, Match, SearchOptions, find_in_files,
+    find_in_files_filtered,
+};
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};
 pub use localization::{Localization, available_languages};
@@ -58,3 +62,4 @@ pub use style::{
     LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, load_user_styles, save_user_styles,
 };
 pub use tabmenu::{TabContextMenuItem, load_tab_context_menu, parse_tab_context_menu};
+pub use tag_match::{TagMatch, match_tags_at, match_tags_at_for_language};

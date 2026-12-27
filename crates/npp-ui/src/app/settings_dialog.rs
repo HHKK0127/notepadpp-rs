@@ -40,6 +40,8 @@ impl NotepadApp {
         let tab_only_pinned = self.settings_draft.tab_show_only_pinned_button;
         let tab_dbl = self.settings_draft.tab_double_click2_close;
         let tab_drag = self.settings_draft.tab_drag_and_drop;
+        let tab_draw_top_bar = self.settings_draft.tab_draw_top_bar;
+        let tab_reduce = self.settings_draft.tab_reduce;
         let multi_instance = self.settings_draft.multi_instance;
         let first_line_tab_name = self.settings_draft.use_first_line_as_tab_name;
         let tab_vertical = self.settings_draft.tab_vertical;
@@ -91,6 +93,10 @@ impl NotepadApp {
         let smart_highlight_word_only = self.settings_draft.smart_highlight_word_only;
         let smart_highlight_use_find_settings =
             self.settings_draft.smart_highlight_use_find_settings;
+        let tag_match_highlight = self.settings_draft.tag_match_highlight;
+        let tag_attr_highlight = self.settings_draft.tag_attr_highlight;
+        let highlight_non_html_zone = self.settings_draft.highlight_non_html_zone;
+        let folder_style = self.settings_draft.folder_style;
         let fill_find_with_selected = self.settings_draft.fill_find_with_selected;
         let fill_find_select_caret = self.settings_draft.fill_find_select_caret;
         let fill_find_threshold = self.settings_draft.fill_find_threshold;
@@ -848,6 +854,33 @@ impl NotepadApp {
                                     }),
                                 ),
                             ))
+                            .child(settings_row(
+                                self.loc.get("settings.folder_style"),
+                                div().flex().items_center().gap(px(4.0)).children(
+                                    [
+                                        (npp_core::config::FolderStyle::Box, "folder.box"),
+                                        (npp_core::config::FolderStyle::Simple, "folder.simple"),
+                                        (npp_core::config::FolderStyle::Arrow, "folder.arrow"),
+                                        (npp_core::config::FolderStyle::Circle, "folder.circle"),
+                                        (npp_core::config::FolderStyle::None, "folder.none"),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(
+                                        |(i, (style, key))| {
+                                            toggle_chip(
+                                                self.loc.get(key).to_string(),
+                                                ("set-folder-style", i),
+                                                folder_style == style,
+                                                cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                                    this.settings_draft.folder_style = style;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        },
+                                    ),
+                                ),
+                            ))
                             .child(settings_section(self.loc.get("section.highlighting")))
                             .child(settings_row(
                                 self.loc.get("settings.mark_all_case"),
@@ -917,6 +950,42 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.smart_highlight_use_find_settings =
                                             !this.settings_draft.smart_highlight_use_find_settings;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tag_match_highlight"),
+                                toggle_switch(
+                                    "set-tag-match",
+                                    tag_match_highlight,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tag_match_highlight =
+                                            !this.settings_draft.tag_match_highlight;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tag_attr_highlight"),
+                                toggle_switch(
+                                    "set-tag-attr",
+                                    tag_attr_highlight,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tag_attr_highlight =
+                                            !this.settings_draft.tag_attr_highlight;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tag_non_html_zone"),
+                                toggle_switch(
+                                    "set-tag-nonhtml",
+                                    highlight_non_html_zone,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.highlight_non_html_zone =
+                                            !this.settings_draft.highlight_non_html_zone;
                                         cx.notify();
                                     }),
                                 ),
@@ -1478,6 +1547,30 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.tab_drag_and_drop =
                                             !this.settings_draft.tab_drag_and_drop;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_draw_top_bar"),
+                                toggle_switch(
+                                    "set-tab-topbar",
+                                    tab_draw_top_bar,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_draw_top_bar =
+                                            !this.settings_draft.tab_draw_top_bar;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.tab_reduce"),
+                                toggle_switch(
+                                    "set-tab-reduce",
+                                    tab_reduce,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.tab_reduce =
+                                            !this.settings_draft.tab_reduce;
                                         cx.notify();
                                     }),
                                 ),

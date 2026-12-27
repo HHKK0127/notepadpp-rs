@@ -51,11 +51,13 @@ impl NotepadApp {
                                 } else {
                                     Some(i)
                                 };
+                                this.recent_submenu_open = false;
                                 cx.notify();
                             }))
                             .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
                                 if this.menu_open.is_some() && this.menu_open != Some(i) {
                                     this.menu_open = Some(i);
+                                    this.recent_submenu_open = false;
                                     cx.notify();
                                 }
                             }))
@@ -169,12 +171,14 @@ impl NotepadApp {
         let wrap = self.config.multi_line_tab;
         let vertical = self.config.tab_vertical;
         let compact_len = self.config.tab_compact_label_len;
+        let tab_height = if self.config.tab_reduce { 30.0 } else { 36.0 };
+        let draw_top_bar = self.config.tab_draw_top_bar;
         let mut row = div()
             .flex()
             .when(vertical, |d| d.flex_col().items_start())
             .when(wrap && !vertical, |d| d.flex_wrap())
             .items_center()
-            .min_h(px(30.0))
+            .min_h(px(tab_height))
             .bg(rgb(theme::chrome_bg()))
             .border_b_1()
             .border_color(rgb(theme::chrome_border()))
@@ -252,7 +256,7 @@ impl NotepadApp {
                 .relative()
                 .flex()
                 .items_center()
-                .h(px(30.0))
+                .h(px(tab_height))
                 .bg(rgb(bg))
                 .border_r_1()
                 .border_color(rgb(theme::chrome_border()));
@@ -267,13 +271,23 @@ impl NotepadApp {
                         .h(px(3.0))
                         .bg(rgb(accent)),
                 );
+            } else if is_active && draw_top_bar {
+                container = container.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(3.0))
+                        .bg(rgb(theme::accent())),
+                );
             }
             let mut container = container.child(
                 div()
                     .id(("tab", i))
                     .flex()
                     .items_center()
-                    .h(px(30.0))
+                    .h(px(tab_height))
                     .px(px(10.0))
                     .cursor_pointer()
                     .when(self.config.tab_drag_and_drop, {

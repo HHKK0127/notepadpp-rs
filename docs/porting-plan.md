@@ -287,6 +287,14 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **括弧自動補完の設定トグル**: `auto_close_brackets`（既定オン）。
 - **MCP サーバ（`npp-mcp`）**: ファイルを直接編集する JSON-RPC/stdio サーバ。`read_file` / `write_file` / `edit` / `replace_string` / `replace_lines` / `replace_range` / `insert_at` / `search` / `list_dir` / `open_file` を提供し、ツールの `annotations` で mcpproxy の read/write/destructive に振り分けられる。`edit` は OpenCode の edit ツールの一致・正規化・EOL保持アルゴリズムを移植したもの。AI エージェントがシェルエスケープを避けて編集するために使う。
 
+### M23: 上流差分の追補（設定・描画・検索）
+- **Large File Restriction の実適用**: `Config::large_file_policy_for` を追加し、閾値超過ファイルでは構文着色・折り返し・自動補完・括弧一致・スマートハイライト・クリック可能リンクを上流 `Buffer.cpp` と同じ条件で制限（`EditorView::set_large_file_policy`、開く/保存/名前を付けて保存/再読込/設定適用で再評価）。
+- **エディタ描画**: 動的行番号幅（`line_number_dynamic_width`）、ブックマーク余白 OFF 時のガター幅詰め、フォルダマーカー種別（box/simple/arrow/circle/none）、XML/HTML のタグ・属性一致ハイライト（`npp-core::tag_match`、`tag_match_highlight` / `tag_attr_highlight`）。
+- **タブバー上級設定**: `Draw top bar`（アクティブタブ上部のバー）と `Reduce`（タブバー高さ）を設定 UI・`config.xml` に追加。
+- **設定 / config.xml 相互変換**: `langsExcluded` の `gr0..gr12` ビットマスク、`Print` 要素の余白、`TagsMatchHighLight`（`HighLightNonHtmlZone` 含む）、`folderMarkStyle`、`TabBar drawTopBar/reduce` を読み書き。
+- **Recent Files サブメニュー**: `recent_files_in_submenu` 有効時、File メニュー内にホバー/クリックで開く `Recent Files ▸` サブメニューを表示。
+- **Find in Files フィルタ**: `npp-core::find::FileFilter` を追加（`*.rs !*.bak`、`!\dir`、`!+\dir` 相当）。Find in Files パネルにフィルタ欄を追加し、ディスク走査と未保存バッファの両方に適用。
+
 ### 持ち越し（構造的制約）
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。

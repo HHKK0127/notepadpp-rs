@@ -233,6 +233,8 @@ pub struct NotepadApp {
     outline_cache: Option<(String, u64, npp_core::Language, Vec<npp_core::OutlineEntry>)>,
     /// Index of the open top-level menu, if any.
     menu_open: Option<usize>,
+    /// Whether the Recent Files submenu inside the File menu is open.
+    recent_submenu_open: bool,
     /// UI string table.
     loc: npp_core::Localization,
     /// Registered plugins.
@@ -303,6 +305,7 @@ pub struct NotepadApp {
     fif_open: bool,
     fif_pattern_input: gpui::Entity<TextInput>,
     fif_dir_input: gpui::Entity<TextInput>,
+    fif_filter_input: gpui::Entity<TextInput>,
     fif_results: Vec<npp_core::FileMatch>,
     fif_status: String,
     /// Whether a Find in Files search is running in the background.
@@ -416,6 +419,7 @@ impl NotepadApp {
             map_cache: None,
             outline_cache: None,
             menu_open: None,
+            recent_submenu_open: false,
             loc,
             plugins: npp_plugin::registry_with_builtins(),
             dynamic_plugins: npp_plugin::dynamic::DynamicPlugins::load_dir(
@@ -466,6 +470,7 @@ impl NotepadApp {
             fif_open: false,
             fif_pattern_input: cx.new(|cx| TextInput::new("Find what", cx)),
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
+            fif_filter_input: cx.new(|cx| TextInput::new("Filters", cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
             fif_running: false,
@@ -493,6 +498,7 @@ impl NotepadApp {
             app.replace_input.clone(),
             app.fif_pattern_input.clone(),
             app.fif_dir_input.clone(),
+            app.fif_filter_input.clone(),
         ] {
             input.update(cx, |input, cx| input.set_monospace(find_mono, cx));
         }
@@ -858,6 +864,7 @@ impl NotepadApp {
                 cx.notify();
             });
         }
+        self.refresh_large_file_policy_with_size(index, raw.len() as u64, cx);
     }
 
     /// Restore backups left over from a crash. Returns how many were recovered
@@ -1027,6 +1034,8 @@ impl NotepadApp {
                 .filter(|id| !self.tabs.iter().any(|tab| tab.doc_id == *id))
                 .unwrap_or_else(npp_core::new_doc_id);
             self.push_tab(view, untitled_id, doc_id, cx);
+            let new_index = self.tabs.len() - 1;
+            self.refresh_large_file_policy_with_size(new_index, raw.len() as u64, cx);
             if let Some(base) = untitled_base {
                 let index = self.tabs.len() - 1;
                 used_untitled.insert(index);
@@ -1107,8 +1116,23 @@ impl NotepadApp {
         let backspace_unindent = self.config.backspace_unindent;
         let spell_check = self.config.spell_check;
         let show_line_numbers = self.config.show_line_numbers;
+        let line_number_dynamic_width = self.config.line_number_dynamic_width;
+        let folder_style = self.config.folder_style;
+        let tag_match_highlight = self.config.tag_match_highlight;
+        let tag_attr_highlight = self.config.tag_attr_highlight;
+        let file_size = view
+            .read(cx)
+            .state
+            .path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let large_file_policy = self.config.large_file_policy_for(file_size);
         view.update(cx, |v, cx| {
             v.set_show_line_numbers(show_line_numbers, cx);
+            v.set_line_number_dynamic_width(line_number_dynamic_width, cx);
+            v.set_folder_style(folder_style, cx);
+            v.set_tag_highlight_options(tag_match_highlight, tag_attr_highlight, cx);
             v.set_highlight_active_line(highlight_active_line, cx);
             v.set_highlight_active_line_frame_width(highlight_frame_width, cx);
             v.set_editing_options(
@@ -1158,6 +1182,7 @@ impl NotepadApp {
             v.set_auto_close_pairs(auto_close_parens, auto_close_square, auto_close_braces);
             v.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
             v.set_edge_column(self.config.edge_column, cx);
+            v.set_large_file_policy(large_file_policy, cx);
             v.state.set_backspace_unindent(backspace_unindent);
         });
         let udl = self.udl_for_view(&view, cx);
@@ -1380,6 +1405,7 @@ impl NotepadApp {
             cx.notify();
         } else if self.menu_open.is_some() {
             self.menu_open = None;
+            self.recent_submenu_open = false;
             cx.notify();
         } else if self.macro_name_open {
             self.macro_name_open = false;

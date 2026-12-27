@@ -192,6 +192,8 @@ pub struct EditorView {
     delimiter_on_entire_document: bool,
     /// Clickable link options.
     clickable_link_enabled: bool,
+    /// Requested clickable-link setting before large-file restrictions.
+    clickable_link_requested: bool,
     clickable_link_no_underline: bool,
     clickable_link_fullbox: bool,
     uri_schemes: Vec<String>,
@@ -199,12 +201,24 @@ pub struct EditorView {
     show_border_edge: bool,
     /// Show bookmark markers in the gutter.
     show_bookmark_margin: bool,
+    /// Expand the line-number margin with the current line count.
+    line_number_dynamic_width: bool,
+    /// Folding margin marker style.
+    folder_style: npp_core::config::FolderStyle,
+    /// Highlight matching XML/HTML tags around the caret.
+    tag_match_highlight: bool,
+    /// Highlight attributes of matched tags.
+    tag_attr_highlight: bool,
+    /// Cache for tag match spans `(version, caret, language, match)`.
+    tag_match_cache: Option<(u64, usize, &'static str, npp_core::TagMatch)>,
     /// Show change-history markers in the gutter.
     show_change_history_margin: bool,
     /// Show change-history line indicators.
     show_change_history_indicator: bool,
     /// Enable smart highlighting of the selected word.
     smart_highlighting: bool,
+    /// Requested smart-highlight setting before large-file restrictions.
+    smart_highlight_requested: bool,
     /// Smart highlight matches case.
     smart_highlight_case_sensitive: bool,
     /// Smart highlight matches whole words only.
@@ -231,6 +245,8 @@ pub struct EditorView {
     highlight_active_line_frame_width: usize,
     /// Whether the autocomplete popup is enabled.
     auto_completion: bool,
+    /// Requested autocomplete setting before large-file restrictions.
+    auto_completion_requested: bool,
     auto_completion_min_chars: usize,
     completion_enter_confirm: bool,
     completion_tab_confirm: bool,
@@ -244,6 +260,10 @@ pub struct EditorView {
     edge_column: usize,
     /// Whether long lines wrap to the viewport width.
     word_wrap: bool,
+    /// Requested word-wrap setting before large-file restrictions.
+    word_wrap_requested: bool,
+    /// Effective large-file feature policy (all allowed by default).
+    large_file_policy: npp_core::config::LargeFilePolicy,
     /// UI localization shared from the application.
     loc: npp_core::Localization,
     /// Whether the Markdown split-pane preview is shown.
@@ -429,6 +449,7 @@ impl EditorView {
             delimiter_right: ')',
             delimiter_on_entire_document: false,
             clickable_link_enabled: false,
+            clickable_link_requested: false,
             clickable_link_no_underline: false,
             clickable_link_fullbox: false,
             uri_schemes: vec![
@@ -438,9 +459,15 @@ impl EditorView {
             ],
             show_border_edge: true,
             show_bookmark_margin: true,
+            line_number_dynamic_width: true,
+            folder_style: npp_core::config::FolderStyle::Box,
+            tag_match_highlight: true,
+            tag_attr_highlight: true,
+            tag_match_cache: None,
             show_change_history_margin: true,
             show_change_history_indicator: false,
             smart_highlighting: true,
+            smart_highlight_requested: true,
             smart_highlight_case_sensitive: false,
             smart_highlight_word_only: true,
             smart_use_find_settings: false,
@@ -454,6 +481,7 @@ impl EditorView {
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
+            auto_completion_requested: true,
             auto_completion_min_chars: 2,
             completion_enter_confirm: true,
             completion_tab_confirm: true,
@@ -461,6 +489,8 @@ impl EditorView {
             completion_source: npp_core::config::AutoCompletionSource::Both,
             completion_brief: false,
             word_wrap: false,
+            word_wrap_requested: false,
+            large_file_policy: npp_core::config::LargeFilePolicy::unrestricted(),
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
             clipboard: None,
@@ -510,6 +540,7 @@ impl EditorView {
         self.wrap_cache = None;
         self.lex_cache = LexCache::default();
         self.word_cache = None;
+        self.tag_match_cache = None;
         self.scrollbar_drag = None;
         cx.notify();
     }
@@ -649,7 +680,8 @@ impl EditorView {
         schemes: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.clickable_link_enabled = enabled;
+        self.clickable_link_requested = enabled;
+        self.clickable_link_enabled = enabled && self.large_file_policy.clickable_link_allowed;
         self.clickable_link_no_underline = no_underline;
         self.clickable_link_fullbox = fullbox;
         let mut combined = vec![
@@ -701,7 +733,8 @@ impl EditorView {
         find_whole_word: bool,
         cx: &mut Context<Self>,
     ) {
-        self.smart_highlighting = enabled;
+        self.smart_highlight_requested = enabled;
+        self.smart_highlighting = enabled && self.large_file_policy.smart_highlight_allowed;
         self.smart_highlight_case_sensitive = case_sensitive;
         self.smart_highlight_word_only = whole_word;
         self.smart_use_find_settings = use_find_settings;
@@ -709,6 +742,70 @@ impl EditorView {
         self.find_whole_word = find_whole_word;
         self.smart_cache = None;
         self.refresh_smart_highlight();
+        cx.notify();
+    }
+
+    /// Apply the effective large-file feature policy.
+    pub fn set_large_file_policy(
+        &mut self,
+        policy: npp_core::config::LargeFilePolicy,
+        cx: &mut Context<Self>,
+    ) {
+        if self.large_file_policy == policy {
+            return;
+        }
+        self.large_file_policy = policy;
+        let wrap = self.word_wrap_requested && policy.word_wrap_allowed;
+        if self.word_wrap != wrap {
+            self.word_wrap = wrap;
+            self.scroll_x = px(0.0);
+            self.wrap_cache = None;
+        }
+        let auto_completion = self.auto_completion_requested && policy.auto_completion_allowed;
+        if self.auto_completion != auto_completion {
+            self.auto_completion = auto_completion;
+            if !auto_completion {
+                self.completion = None;
+            }
+        }
+        self.clickable_link_enabled =
+            self.clickable_link_requested && policy.clickable_link_allowed;
+        let smart = self.smart_highlight_requested && policy.smart_highlight_allowed;
+        if self.smart_highlighting != smart {
+            self.smart_highlighting = smart;
+            self.refresh_smart_highlight();
+        }
+        self.lex_cache = LexCache::default();
+        self.tag_match_cache = None;
+        cx.notify();
+    }
+
+    /// Set whether the line-number margin grows with the line count.
+    pub fn set_line_number_dynamic_width(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.line_number_dynamic_width = on;
+        cx.notify();
+    }
+
+    /// Set the folding-margin marker style.
+    pub fn set_folder_style(
+        &mut self,
+        style: npp_core::config::FolderStyle,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_style = style;
+        cx.notify();
+    }
+
+    /// Enable/disable XML/HTML tag and attribute matching highlights.
+    pub fn set_tag_highlight_options(
+        &mut self,
+        tag_match: bool,
+        tag_attr: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.tag_match_highlight = tag_match;
+        self.tag_attr_highlight = tag_attr;
+        self.tag_match_cache = None;
         cx.notify();
     }
 
@@ -997,13 +1094,36 @@ impl EditorView {
         }
     }
 
-    /// Width of the line-number gutter (0 when hidden).
-    fn gutter_width(&self) -> Pixels {
-        if self.show_line_numbers {
-            px(GUTTER_WIDTH)
+    /// Width of the bookmark strip (collapses when hidden).
+    fn bookmark_margin_width(&self) -> Pixels {
+        if self.show_bookmark_margin {
+            px(BOOKMARK_WIDTH)
         } else {
             px(0.0)
         }
+    }
+
+    /// Width of the line-number gutter (0 when hidden).
+    fn gutter_width(&self) -> Pixels {
+        self.gutter_width_with(self.last_char_width)
+    }
+
+    /// Width of the gutter for a measured character width.
+    fn gutter_width_with(&self, char_width: Pixels) -> Pixels {
+        if !self.show_line_numbers {
+            return px(0.0);
+        }
+        let bookmark = self.bookmark_margin_width();
+        let cw = char_width.max(px(1.0));
+        let number_area = if self.line_number_dynamic_width {
+            let digits = self.state.line_count().max(1).to_string().len();
+            (cw * digits as f32 + px(12.0)).max(px(24.0))
+        } else {
+            // Fixed width fits five digits even after the bookmark strip
+            // collapses, without growing with the line count.
+            (cw * 5.0 + px(12.0)).max(px(24.0))
+        };
+        bookmark + px(FOLD_MARKER_WIDTH) + number_area
     }
 
     /// Vertical scrollbar geometry `(thumb_top, thumb_h, max_scroll)` in the
@@ -1150,6 +1270,11 @@ impl EditorView {
         self.word_wrap
     }
 
+    /// Configured word-wrap preference before large-file restrictions.
+    pub fn word_wrap_requested(&self) -> bool {
+        self.word_wrap_requested
+    }
+
     /// Whether the line-number gutter is shown.
     pub fn show_line_numbers(&self) -> bool {
         self.show_line_numbers
@@ -1190,8 +1315,9 @@ impl EditorView {
 
     /// Enable/disable the keyword autocomplete popup.
     pub fn set_auto_completion(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.auto_completion = on;
-        if !on {
+        self.auto_completion_requested = on;
+        self.auto_completion = on && self.large_file_policy.auto_completion_allowed;
+        if !self.auto_completion {
             self.completion = None;
         }
         cx.notify();
@@ -1279,9 +1405,13 @@ impl EditorView {
 
     /// Turn word wrap on or off.
     pub fn set_word_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.word_wrap = on;
-        self.scroll_x = px(0.0);
-        self.wrap_cache = None;
+        self.word_wrap_requested = on;
+        let effective = on && self.large_file_policy.word_wrap_allowed;
+        if self.word_wrap != effective {
+            self.word_wrap = effective;
+            self.scroll_x = px(0.0);
+            self.wrap_cache = None;
+        }
         cx.notify();
     }
 
@@ -1492,6 +1622,9 @@ impl EditorView {
     /// Tokenize lines `first..=last` (inclusive), using the cached line states.
     /// Extends the cache as needed; only re-lexes from the last changed line.
     fn lex_lines(&mut self, first: usize, last: usize) -> Vec<Vec<Token>> {
+        if !self.large_file_policy.styling_allowed {
+            return vec![Vec::new(); last.saturating_sub(first) + 1];
+        }
         let language = self.state.language();
         let version = self.state.version();
         let change_line = self.state.change_line();
@@ -1550,6 +1683,35 @@ impl EditorView {
                 })
             })
             .collect()
+    }
+
+    /// Character ranges for the current XML/HTML tag match highlight.
+    fn tag_match(&mut self) -> npp_core::TagMatch {
+        if !self.tag_match_highlight || !self.large_file_policy.styling_allowed {
+            return npp_core::TagMatch::default();
+        }
+        let name = self.state.language().name();
+        if !matches!(name, "xml" | "html" | "php" | "asp" | "jsp") {
+            return npp_core::TagMatch::default();
+        }
+        let version = self.state.version();
+        let caret = self.state.head();
+        let mut result = if let Some((v, c, lang, cached)) = &self.tag_match_cache
+            && *v == version
+            && *c == caret
+            && *lang == name
+        {
+            cached.clone()
+        } else {
+            let text = self.state.text();
+            let result = npp_core::match_tags_at_for_language(&text, caret, name);
+            self.tag_match_cache = Some((version, caret, name, result.clone()));
+            result
+        };
+        if !self.tag_attr_highlight {
+            result.attr_spans.clear();
+        }
+        result
     }
 
     pub fn set_search_highlights(
@@ -2429,18 +2591,20 @@ impl EditorView {
             && self.show_line_numbers
         {
             let rel_x = event.position.x - bounds.left();
-            if rel_x >= px(0.0) && rel_x < px(BOOKMARK_WIDTH + FOLD_MARKER_WIDTH) {
+            let bookmark_w = self.bookmark_margin_width();
+            let strips_w = bookmark_w + px(FOLD_MARKER_WIDTH);
+            if rel_x >= px(0.0) && rel_x < strips_w {
                 let rel_y = event.position.y - bounds.top() + self.scroll_y;
                 let row = (rel_y / self.line_height()).floor().max(0.0) as usize;
                 if let Some(line) = self.line_at_row(row) {
-                    if rel_x < px(BOOKMARK_WIDTH) {
-                        if self.show_bookmark_margin {
-                            self.state.toggle_bookmark(line);
-                            cx.notify();
-                        }
+                    if rel_x < bookmark_w {
+                        self.state.toggle_bookmark(line);
+                        cx.notify();
                         return;
                     }
-                    if self.is_fold_start(line) {
+                    if self.folder_style != npp_core::config::FolderStyle::None
+                        && self.is_fold_start(line)
+                    {
                         self.toggle_fold(line, cx);
                         return;
                     }
@@ -2682,6 +2846,21 @@ impl EditorView {
         };
         let _ = line_end;
         Some(line_start + (start + char_col).min(line_char_len))
+    }
+}
+
+/// Glyph used for a folding-margin marker in `style`.
+fn fold_marker_glyph(
+    style: npp_core::config::FolderStyle,
+    collapsed: bool,
+) -> Option<&'static str> {
+    use npp_core::config::FolderStyle;
+    match style {
+        FolderStyle::None => None,
+        FolderStyle::Simple => Some(if collapsed { "+" } else { "-" }),
+        FolderStyle::Arrow => Some(if collapsed { "▸" } else { "▾" }),
+        FolderStyle::Circle => Some(if collapsed { "⊕" } else { "⊖" }),
+        FolderStyle::Box => Some(if collapsed { "⊞" } else { "⊟" }),
     }
 }
 
@@ -3223,6 +3402,10 @@ struct PrepaintState {
     marks: Vec<PaintQuad>,
     /// Smart-highlight quads.
     smart_highlights: Vec<PaintQuad>,
+    /// Matching-tag highlight quads.
+    tag_highlights: Vec<PaintQuad>,
+    /// Matching-tag attribute highlight quads.
+    tag_attr_highlights: Vec<PaintQuad>,
     /// Misspelled-word underline quads.
     spell_underlines: Vec<PaintQuad>,
     /// Clickable link decoration quads.
@@ -3243,6 +3426,7 @@ struct PrepaintState {
     viewport_height: Pixels,
     viewport_width: Pixels,
     gutter: Pixels,
+    bookmark_width: Pixels,
     show_line_numbers: bool,
 }
 
@@ -3330,6 +3514,7 @@ impl Element for EditorElement {
         let tokens_per_line = self
             .view
             .update(cx, |view, _cx| view.lex_lines(first_line, last_line));
+        let tag_match = self.view.update(cx, |view, _cx| view.tag_match());
 
         let view = self.view.read(cx);
         let state = &view.state;
@@ -3338,12 +3523,13 @@ impl Element for EditorElement {
         let (sel_start, sel_end) = state.selection();
         let has_selection = sel_start != sel_end;
         let rect = state.rect_bounds();
-        let brackets = state.matching_bracket();
+        let brackets = if view.large_file_policy.brace_match_allowed {
+            state.matching_bracket()
+        } else {
+            None
+        };
         let (cursor_line, cursor_col) = state.line_col();
         let marked = view.marked_range.clone();
-        let gutter = view.gutter_width();
-        let text_left = bounds.left() + gutter;
-        let text_origin_x = text_left - scroll_x;
         let udl_style = view.udl.as_ref().map(LexerStyle::from_udl);
         let base_style = udl_style
             .as_ref()
@@ -3366,6 +3552,10 @@ impl Element for EditorElement {
             font_size,
         );
         let char_width = measure.width() / 10.0;
+        let gutter = view.gutter_width_with(char_width);
+        let bookmark_width = view.bookmark_margin_width();
+        let text_left = bounds.left() + gutter;
+        let text_origin_x = text_left - scroll_x;
         // Symbols for whitespace / EOL display (shaped once per frame).
         let ws_symbols = if view.show_whitespace || view.show_eol {
             let ws_color: Hsla = rgb(theme::text_muted()).into();
@@ -3392,6 +3582,8 @@ impl Element for EditorElement {
         let mut changed = Vec::new();
         let mut marks = Vec::new();
         let mut smart_highlights = Vec::new();
+        let mut tag_highlights = Vec::new();
+        let mut tag_attr_highlights = Vec::new();
         let mut spell_underlines = Vec::new();
         let mut url_marks = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
@@ -3501,22 +3693,20 @@ impl Element for EditorElement {
             }
 
             if start == 0 && view.is_fold_start(line) {
-                let marker = if view.collapsed.contains(&line) {
-                    "▸"
-                } else {
-                    "▾"
-                };
-                fold_markers.push((
-                    row_index,
-                    shape_line(
-                        marker,
-                        &[],
-                        window,
-                        editor_font.clone(),
-                        gutter_color,
-                        font_size,
-                    ),
-                ));
+                let collapsed = view.collapsed.contains(&line);
+                if let Some(marker) = fold_marker_glyph(view.folder_style, collapsed) {
+                    fold_markers.push((
+                        row_index,
+                        shape_line(
+                            marker,
+                            &[],
+                            window,
+                            editor_font.clone(),
+                            gutter_color,
+                            font_size,
+                        ),
+                    ));
+                }
             }
 
             let row_top = bounds.top() + line_height * row_index as f32 - scroll_y;
@@ -3831,6 +4021,41 @@ impl Element for EditorElement {
                 }
             }
 
+            // XML/HTML matching tag and attribute highlights.
+            for &(target_spans, is_attr) in
+                &[(&tag_match.tag_spans, false), (&tag_match.attr_spans, true)]
+            {
+                for &(m_start, m_end) in target_spans {
+                    if m_start >= row_abs_end || m_end <= row_abs_start || m_start >= m_end {
+                        continue;
+                    }
+                    let cs = m_start.max(row_abs_start).min(row_abs_end);
+                    let ce = m_end.min(row_abs_end).max(cs);
+                    let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                    let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
+                    let x1 = shaped.x_for_index(b1);
+                    let x2 = shaped.x_for_index(b2);
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        let color = if is_attr {
+                            rgba(0x2F6FDE40)
+                        } else {
+                            rgba(0x33CC3380)
+                        };
+                        let quad = fill(
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
+                            color,
+                        );
+                        if is_attr {
+                            tag_attr_highlights.push(quad);
+                        } else {
+                            tag_highlights.push(quad);
+                        }
+                    }
+                }
+            }
+
             lines.push(shaped);
             numbers.push(number_shaped);
         }
@@ -3876,6 +4101,8 @@ impl Element for EditorElement {
             changed,
             marks,
             smart_highlights,
+            tag_highlights,
+            tag_attr_highlights,
             spell_underlines,
             url_marks,
             char_width,
@@ -3887,6 +4114,7 @@ impl Element for EditorElement {
             viewport_height,
             viewport_width,
             gutter,
+            bookmark_width,
             show_line_numbers: view.show_line_numbers,
         }
     }
@@ -3932,6 +4160,12 @@ impl Element for EditorElement {
             }
         }
         for quad in prepaint.smart_highlights.drain(..) {
+            window.paint_quad(quad);
+        }
+        for quad in prepaint.tag_highlights.drain(..) {
+            window.paint_quad(quad);
+        }
+        for quad in prepaint.tag_attr_highlights.drain(..) {
             window.paint_quad(quad);
         }
         for quad in prepaint.marks.drain(..) {
@@ -3983,7 +4217,7 @@ impl Element for EditorElement {
                     point(bounds.left(), top),
                     line_height,
                     TextAlign::Right,
-                    Some(px(GUTTER_WIDTH - 8.0)),
+                    Some((prepaint.gutter - px(8.0)).max(px(8.0))),
                     window,
                     cx,
                 );
@@ -3991,7 +4225,7 @@ impl Element for EditorElement {
             for (row_index, marker) in &prepaint.fold_markers {
                 let top = bounds.top() + line_height * *row_index as f32 - scroll_y;
                 let _ = marker.paint(
-                    point(bounds.left() + px(BOOKMARK_WIDTH + 2.0), top),
+                    point(bounds.left() + prepaint.bookmark_width + px(2.0), top),
                     line_height,
                     TextAlign::Left,
                     None,
@@ -4414,5 +4648,22 @@ mod tests {
         let doc = lines("a:\n    b\n\n    c\nd:");
         let regions = compute_fold_regions(&doc);
         assert!(regions.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn folder_styles_produce_distinct_markers() {
+        use npp_core::config::FolderStyle;
+        assert_eq!(fold_marker_glyph(FolderStyle::None, false), None);
+        assert_eq!(fold_marker_glyph(FolderStyle::None, true), None);
+        assert_eq!(fold_marker_glyph(FolderStyle::Simple, false), Some("-"));
+        assert_eq!(fold_marker_glyph(FolderStyle::Simple, true), Some("+"));
+        assert_ne!(
+            fold_marker_glyph(FolderStyle::Box, false),
+            fold_marker_glyph(FolderStyle::Arrow, false)
+        );
+        assert_ne!(
+            fold_marker_glyph(FolderStyle::Circle, false),
+            fold_marker_glyph(FolderStyle::Box, false)
+        );
     }
 }

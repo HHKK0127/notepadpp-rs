@@ -177,6 +177,129 @@ pub struct FileMatch {
     pub text: String,
 }
 
+/// Find in Files include/exclude filter parsed from the dialog filter text.
+///
+/// Mirrors upstream `matchInList` / `matchInExcludeDirList`
+/// (`PowerEditor/src/MISC/Common/Common.cpp:1085-1123`): space-separated
+/// filename wildcards; a leading `!` excludes, `!\name` excludes a first-level
+/// directory, and `!+\name` excludes matching directories at any depth.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileFilter {
+    includes: Vec<String>,
+    excludes: Vec<String>,
+    excluded_dirs: Vec<String>,
+    recursive_excluded_dirs: Vec<String>,
+}
+
+impl FileFilter {
+    /// Parse a filter expression (empty = all files).
+    pub fn parse(spec: &str) -> Self {
+        let mut filter = Self::default();
+        for token in spec.split_whitespace() {
+            if token.is_empty() {
+                continue;
+            }
+            if let Some(rest) = token.strip_prefix('!') {
+                if let Some(rec) = rest.strip_prefix('+') {
+                    if let Some(dir) = rec.strip_prefix('\\').or_else(|| rec.strip_prefix('/'))
+                        && !dir.is_empty()
+                    {
+                        filter.recursive_excluded_dirs.push(dir.to_string());
+                    } else {
+                        filter.excludes.push(rest.to_string());
+                    }
+                } else if let Some(dir) = rest.strip_prefix('\\').or_else(|| rest.strip_prefix('/'))
+                    && !dir.is_empty()
+                {
+                    filter.excluded_dirs.push(dir.to_string());
+                } else {
+                    filter.excludes.push(rest.to_string());
+                }
+            } else {
+                filter.includes.push(token.to_string());
+            }
+        }
+        let has_exclusions = !filter.excludes.is_empty()
+            || !filter.excluded_dirs.is_empty()
+            || !filter.recursive_excluded_dirs.is_empty();
+        if filter.includes.is_empty() && has_exclusions {
+            filter.includes.push("*.*".to_string());
+        }
+        filter
+    }
+
+    /// Whether a path relative to the search root passes the filters.
+    pub fn allows_relative_path(&self, relative: &std::path::Path) -> bool {
+        let mut level = 0usize;
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
+            let name = component.as_os_str().to_string_lossy();
+            if components.peek().is_some() {
+                level += 1;
+                if self.excludes_dir_name(&name, level) {
+                    return false;
+                }
+            } else {
+                return self.allows_file_name(&name);
+            }
+        }
+        true
+    }
+
+    /// Whether `name` passes the include/exclude patterns.
+    pub fn allows_file_name(&self, name: &str) -> bool {
+        if self.excludes.iter().any(|p| wildcard_match(name, p)) {
+            return false;
+        }
+        if self.includes.is_empty() && self.excludes.is_empty() {
+            return true;
+        }
+        self.includes.iter().any(|p| wildcard_match(name, p))
+    }
+
+    fn excludes_dir_name(&self, name: &str, level: usize) -> bool {
+        if self
+            .recursive_excluded_dirs
+            .iter()
+            .any(|p| wildcard_match(name, p))
+        {
+            return true;
+        }
+        level <= 1 && self.excluded_dirs.iter().any(|p| wildcard_match(name, p))
+    }
+}
+
+/// Case-insensitive `*` / `?` wildcard match for a single file or folder name.
+fn wildcard_match(name: &str, pattern: &str) -> bool {
+    if pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let name: Vec<char> = name.to_lowercase().chars().collect();
+    let pattern: Vec<char> = pattern.to_lowercase().chars().collect();
+    let (mut ni, mut pi) = (0usize, 0usize);
+    let (mut star, mut mark) = (None, 0usize);
+    while ni < name.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == name[ni]) {
+            ni += 1;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            mark = ni;
+            pi += 1;
+        } else if let Some(star_pos) = star {
+            pi = star_pos + 1;
+            mark += 1;
+            ni = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 /// Search every text file under `root` (recursively) for `pattern`.
 ///
 /// `max_files` and `max_results` bound the work; hidden entries and files with
@@ -189,12 +312,31 @@ pub fn find_in_files(
     max_files: usize,
     max_results: usize,
 ) -> Vec<FileMatch> {
+    find_in_files_filtered(
+        root,
+        pattern,
+        opts,
+        &FileFilter::default(),
+        max_files,
+        max_results,
+    )
+}
+
+/// Like [`find_in_files`], restricted by a [`FileFilter`].
+pub fn find_in_files_filtered(
+    root: &std::path::Path,
+    pattern: &str,
+    opts: &SearchOptions,
+    filters: &FileFilter,
+    max_files: usize,
+    max_results: usize,
+) -> Vec<FileMatch> {
     let mut out = Vec::new();
     let mut files = 0usize;
     if pattern.is_empty() {
         return out;
     }
-    walk_files(root, &mut |path| {
+    walk_files(root, filters, &mut |path| {
         if out.len() >= max_results || files >= max_files {
             return false;
         }
@@ -239,15 +381,28 @@ pub fn find_in_files(
 /// Depth-first walk of `dir`, calling `visit` for each file. `visit` returns
 /// `false` to stop the walk. Hidden entries and VCS directories are skipped.
 /// Symlinks are followed but a visited-inode set prevents infinite loops.
-fn walk_files(dir: &std::path::Path, visit: &mut impl FnMut(&std::path::Path) -> bool) -> bool {
-    walk_files_inner(dir, visit, &mut std::collections::HashSet::new(), 0)
+fn walk_files(
+    dir: &std::path::Path,
+    filters: &FileFilter,
+    visit: &mut impl FnMut(&std::path::Path) -> bool,
+) -> bool {
+    walk_files_inner(
+        dir,
+        filters,
+        visit,
+        &mut std::collections::HashSet::new(),
+        0,
+        0,
+    )
 }
 
 fn walk_files_inner(
     dir: &std::path::Path,
+    filters: &FileFilter,
     visit: &mut impl FnMut(&std::path::Path) -> bool,
     visited: &mut std::collections::HashSet<std::path::PathBuf>,
     depth: usize,
+    level: usize,
 ) -> bool {
     const MAX_DEPTH: usize = 64;
 
@@ -284,10 +439,14 @@ fn walk_files_inner(
             continue;
         }
         if path.is_dir() {
-            if !walk_files_inner(&path, visit, visited, depth + 1) {
+            let child_level = level + 1;
+            if filters.excludes_dir_name(&name, child_level) {
+                continue;
+            }
+            if !walk_files_inner(&path, filters, visit, visited, depth + 1, child_level) {
                 return false;
             }
-        } else if !visit(&path) {
+        } else if filters.allows_file_name(&name) && !visit(&path) {
             return false;
         }
     }
@@ -681,5 +840,57 @@ mod tests {
                 .all(|m| m.path.to_string_lossy().ends_with(".txt"))
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn file_filters_include_exclude_and_dirs() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("sub/logs")).unwrap();
+        std::fs::write(dir.join("a.rs"), "needle\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "needle\n").unwrap();
+        std::fs::write(dir.join("tests/c.rs"), "needle\n").unwrap();
+        std::fs::write(dir.join("sub/d.rs"), "needle\n").unwrap();
+        std::fs::write(dir.join("sub/logs/e.rs"), "needle\n").unwrap();
+        let opts = SearchOptions::default();
+
+        let only_rs = FileFilter::parse("*.rs");
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_rs, 100, 100);
+        assert_eq!(matches.len(), 4, "{matches:?}");
+        assert!(matches.iter().all(|m| !m.path.ends_with("b.txt")));
+
+        let exclude_rs = FileFilter::parse("*.rs !d.rs");
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &exclude_rs, 100, 100);
+        assert_eq!(matches.len(), 3, "{matches:?}");
+        assert!(matches.iter().all(|m| !m.path.ends_with("d.rs")));
+
+        let excl_root_dir = FileFilter::parse("*.rs !\\tests");
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &excl_root_dir, 100, 100);
+        assert_eq!(matches.len(), 3, "{matches:?}");
+        assert!(matches.iter().all(|m| !m.path.ends_with("c.rs")));
+
+        let excl_recursive = FileFilter::parse("*.rs !+\\logs");
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &excl_recursive, 100, 100);
+        assert_eq!(matches.len(), 3, "{matches:?}");
+        assert!(matches.iter().all(|m| !m.path.ends_with("e.rs")));
+
+        let only_excl = FileFilter::parse("!*.txt");
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_excl, 100, 100);
+        assert_eq!(matches.len(), 4, "{matches:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_filter_matching() {
+        let f = FileFilter::parse("*.cpp *.h");
+        assert!(f.allows_file_name("main.cpp"));
+        assert!(f.allows_file_name("MAIN.H"));
+        assert!(!f.allows_file_name("main.rs"));
+        let f = FileFilter::parse("*.* !*.log");
+        assert!(f.allows_file_name("Makefile"));
+        assert!(f.allows_file_name("a.txt"));
+        assert!(!f.allows_file_name("a.log"));
     }
 }

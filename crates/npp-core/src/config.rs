@@ -256,6 +256,74 @@ pub enum SearchEngineChoice {
     StackOverflow,
 }
 
+/// Folding-margin marker style (`ScintillaPrimaryView folderMarkStyle`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FolderStyle {
+    #[default]
+    Box,
+    Simple,
+    Arrow,
+    Circle,
+    None,
+}
+
+impl FolderStyle {
+    /// Parse a `folderMarkStyle` / stored value (`box`, `simple`, ...).
+    pub fn from_str_loose(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "box" => Some(Self::Box),
+            "simple" => Some(Self::Simple),
+            "arrow" => Some(Self::Arrow),
+            "circle" => Some(Self::Circle),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    /// Notepad++ `folderMarkStyle` attribute value.
+    pub fn xml_value(self) -> &'static str {
+        match self {
+            Self::Box => "box",
+            Self::Simple => "simple",
+            Self::Arrow => "arrow",
+            Self::Circle => "circle",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Effective editor feature switches for a document size.
+///
+/// Mirrors upstream `Buffer::isLargeFile()` and the `allow*` helpers in
+/// `PowerEditor/src/ScintillaComponent/Buffer.cpp`: a file at or above the
+/// configured threshold disables expensive editor features unless explicitly
+/// allowed. When the restriction is off all fields are `true`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LargeFilePolicy {
+    /// Syntax tokenization / styling is disabled for large files.
+    pub styling_allowed: bool,
+    pub word_wrap_allowed: bool,
+    pub auto_completion_allowed: bool,
+    pub brace_match_allowed: bool,
+    pub smart_highlight_allowed: bool,
+    pub clickable_link_allowed: bool,
+}
+
+impl LargeFilePolicy {
+    /// Policy when the document is not treated as a large file.
+    pub const fn unrestricted() -> Self {
+        Self {
+            styling_allowed: true,
+            word_wrap_allowed: true,
+            auto_completion_allowed: true,
+            brace_match_allowed: true,
+            smart_highlight_allowed: true,
+            clickable_link_allowed: true,
+        }
+    }
+}
+
 fn default_highlight_frame_width() -> u8 {
     1
 }
@@ -445,6 +513,18 @@ pub struct Config {
     /// Take smart-highlight options from the Find dialog.
     #[serde(default)]
     pub smart_highlight_use_find_settings: bool,
+    /// Highlight matching XML/HTML tags around the caret.
+    #[serde(default = "default_true")]
+    pub tag_match_highlight: bool,
+    /// Highlight attribute names in matched tags.
+    #[serde(default = "default_true")]
+    pub tag_attr_highlight: bool,
+    /// Highlight tags inside comments / PHP / ASP zones.
+    #[serde(default)]
+    pub highlight_non_html_zone: bool,
+    /// Folding margin marker style.
+    #[serde(default)]
+    pub folder_style: FolderStyle,
     /// Highlight the caret's line.
     #[serde(default)]
     pub highlight_active_line: HighlightActiveLineMode,
@@ -688,6 +768,12 @@ pub struct Config {
     /// Allow drag-and-drop reordering of tabs.
     #[serde(default = "default_true")]
     pub tab_drag_and_drop: bool,
+    /// Draw the active top bar on the selected tab.
+    #[serde(default = "default_true")]
+    pub tab_draw_top_bar: bool,
+    /// Use the reduced tab bar height.
+    #[serde(default = "default_true")]
+    pub tab_reduce: bool,
     /// Use the first line of an untitled document as its tab name.
     #[serde(default)]
     pub use_first_line_as_tab_name: bool,
@@ -758,6 +844,10 @@ impl Default for Config {
             smart_highlight_case_sensitive: false,
             smart_highlight_word_only: true,
             smart_highlight_use_find_settings: false,
+            tag_match_highlight: true,
+            tag_attr_highlight: true,
+            highlight_non_html_zone: false,
+            folder_style: FolderStyle::Box,
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
@@ -841,6 +931,8 @@ impl Default for Config {
             tab_show_only_pinned_button: false,
             tab_double_click2_close: false,
             tab_drag_and_drop: true,
+            tab_draw_top_bar: true,
+            tab_reduce: true,
             use_first_line_as_tab_name: false,
             hot_exit: false,
             show_menu_bar: true,
@@ -1116,6 +1208,30 @@ impl Config {
         }
     }
 
+    /// Whether `size_bytes` exceeds the configured large-file threshold.
+    pub fn is_large_file_size(&self, size_bytes: u64) -> bool {
+        if !self.large_file_restriction {
+            return false;
+        }
+        let limit = self.large_file_size_mb.clamp(1, 4096) as u64 * 1024 * 1024;
+        size_bytes >= limit
+    }
+
+    /// Effective editor feature policy for a file of `size_bytes`.
+    pub fn large_file_policy_for(&self, size_bytes: u64) -> LargeFilePolicy {
+        if !self.is_large_file_size(size_bytes) {
+            return LargeFilePolicy::unrestricted();
+        }
+        LargeFilePolicy {
+            styling_allowed: false,
+            word_wrap_allowed: !self.large_file_deactivate_word_wrap,
+            auto_completion_allowed: self.large_file_allow_autocompletion,
+            brace_match_allowed: self.large_file_allow_brace_match,
+            smart_highlight_allowed: self.large_file_allow_smart_highlight,
+            clickable_link_allowed: self.large_file_allow_clickable_link,
+        }
+    }
+
     /// Effective indentation `(tab_width, use_spaces)` for a language.
     pub fn indentation_for(&self, language: &str) -> (usize, bool) {
         self.language_indents
@@ -1262,10 +1378,11 @@ impl Config {
             (true, true) => 3,
         };
         out.push_str(&format!(
-            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" isChangeHistoryEnabled=\"{}\" rightClickKeepsSelection=\"{}\" lineCopyCutWithoutSelection=\"{}\" disableSelectedTextDragDrop=\"{}\" multiSelection=\"{}\" columnSel2MultiEdit=\"{}\" smoothFont=\"{}\" virtualSpace=\"{}\" />\n",
+            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" folderMarkStyle=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" isChangeHistoryEnabled=\"{}\" rightClickKeepsSelection=\"{}\" lineCopyCutWithoutSelection=\"{}\" disableSelectedTextDragDrop=\"{}\" multiSelection=\"{}\" columnSel2MultiEdit=\"{}\" smoothFont=\"{}\" virtualSpace=\"{}\" />\n",
             showhide(self.show_line_numbers),
             yesno(self.line_number_dynamic_width),
             showhide(self.show_bookmark_margin),
+            self.folder_style.xml_value(),
             yesno(self.word_wrap),
             yesno(self.scroll_beyond_last_line),
             showhide(self.show_wrap_marker),
@@ -1337,6 +1454,12 @@ impl Config {
             yesno(self.smart_highlighting)
         ));
         out.push_str(&format!(
+            "        <GUIConfig name=\"TagsMatchHighLight\" TagAttrHighLight=\"{}\" HighLightNonHtmlZone=\"{}\">{}</GUIConfig>\n",
+            yesno(self.tag_attr_highlight),
+            yesno(self.highlight_non_html_zone),
+            yesno(self.tag_match_highlight)
+        ));
+        out.push_str(&format!(
             "        <GUIConfig name=\"Searching\" monospacedFontFindDlg=\"{}\" fillFindFieldWithSelected=\"{}\" fillFindFieldSelectCaret=\"{}\" findDlgAlwaysVisible=\"{}\" fillFindWhatThreshold=\"{}\" fillDirFieldFromActiveDoc=\"{}\" />\n",
             yesno(self.find_monospaced_font),
             yesno(self.fill_find_with_selected),
@@ -1350,9 +1473,33 @@ impl Config {
             yesno(self.find_show_once_per_found_line),
             yesno(self.fif_prefer_disk)
         ));
+        let mut groups = [0u32; 13];
+        for name in &self.excluded_languages {
+            if let Some(index) = crate::LANG_NAMES
+                .iter()
+                .position(|(model, ..)| model == name)
+            {
+                let group = index / 8;
+                if group < groups.len() {
+                    groups[group] |= 1 << (index % 8);
+                }
+            }
+        }
+        let gr_attrs: String = groups
+            .iter()
+            .enumerate()
+            .map(|(i, mask)| format!(" gr{i}=\"{mask}\""))
+            .collect();
         out.push_str(&format!(
-            "        <GUIConfig name=\"langsExcluded\" langMenuCompact=\"{}\" />\n",
+            "        <GUIConfig name=\"langsExcluded\"{gr_attrs} langMenuCompact=\"{}\" />\n",
             yesno(self.language_menu_compact)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"Print\" lineNumber=\"no\" formFeedPageBreak=\"no\" printOption=\"0\" headerLeft=\"\" headerMiddle=\"\" headerRight=\"\" footerLeft=\"\" footerMiddle=\"\" footerRight=\"\" headerFontName=\"\" headerFontStyle=\"0\" headerFontSize=\"0\" footerFontName=\"\" footerFontStyle=\"0\" footerFontSize=\"0\" margeLeft=\"{}\" margeRight=\"{}\" margeTop=\"{}\" margeBottom=\"{}\" />\n",
+            self.print_settings.margin_left,
+            self.print_settings.margin_right,
+            self.print_settings.margin_top,
+            self.print_settings.margin_bottom
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"insertDateTime\" customizedFormat=\"{}\" reverseDefaultOrder=\"{}\" />\n",
@@ -1431,8 +1578,10 @@ impl Config {
             yesno(self.remember_last_session)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"TabBar\" dragAndDrop=\"{}\" drawTopBar=\"yes\" drawInactiveTab=\"yes\" reduce=\"yes\" closeButton=\"{}\" pinButton=\"{}\" showOnlyPinnedButton=\"{}\" buttonsOninactiveTabs=\"{}\" doubleClick2Close=\"{}\" vertical=\"{}\" multiLine=\"{}\" hide=\"{}\" quitOnEmpty=\"{}\" tabCompactLabelLen=\"{}\" />\n",
+            "        <GUIConfig name=\"TabBar\" dragAndDrop=\"{}\" drawTopBar=\"{}\" drawInactiveTab=\"yes\" reduce=\"{}\" closeButton=\"{}\" pinButton=\"{}\" showOnlyPinnedButton=\"{}\" buttonsOninactiveTabs=\"{}\" doubleClick2Close=\"{}\" vertical=\"{}\" multiLine=\"{}\" hide=\"{}\" quitOnEmpty=\"{}\" tabCompactLabelLen=\"{}\" />\n",
             yesno(self.tab_drag_and_drop),
+            yesno(self.tab_draw_top_bar),
+            yesno(self.tab_reduce),
             yesno(self.tab_close_button),
             yesno(self.tab_pin_button),
             yesno(self.tab_show_only_pinned_button),
@@ -1561,6 +1710,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Some(v) = xml_showhide(e, b"bookMarkMargin") {
                 config.show_bookmark_margin = v;
             }
+            if let Some(style) = FolderStyle::from_str_loose(&xml_attr(e, b"folderMarkStyle")) {
+                config.folder_style = style;
+            }
             if let Some(v) = xml_bool(e, b"borderEdge") {
                 config.show_border_edge = v;
             }
@@ -1687,6 +1839,14 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 config.smart_highlight_use_find_settings = v;
             }
         }
+        "TagsMatchHighLight" => {
+            if let Some(v) = xml_bool(e, b"TagAttrHighLight") {
+                config.tag_attr_highlight = v;
+            }
+            if let Some(v) = xml_bool(e, b"HighLightNonHtmlZone") {
+                config.highlight_non_html_zone = v;
+            }
+        }
         "Searching" => {
             if let Some(v) = xml_bool(e, b"monospacedFontFindDlg") {
                 config.find_monospaced_font = v;
@@ -1801,6 +1961,38 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Some(v) = xml_bool(e, b"langMenuCompact") {
                 config.language_menu_compact = v;
             }
+            let mut excluded = Vec::new();
+            for group in 0..13usize {
+                let key = format!("gr{group}");
+                if let Ok(mask) = xml_attr(e, key.as_bytes()).trim().parse::<u32>() {
+                    for bit in 0..8usize {
+                        if mask & (1 << bit) != 0 {
+                            let index = group * 8 + bit;
+                            if let Some((model, ..)) = crate::LANG_NAMES.get(index)
+                                && !excluded.iter().any(|name: &String| name == model)
+                            {
+                                excluded.push((*model).to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            config.excluded_languages = excluded;
+        }
+        "Print" => {
+            if let Ok(v) = xml_attr(e, b"margeLeft").trim().parse::<i32>() {
+                config.print_settings.margin_left = v;
+            }
+            if let Ok(v) = xml_attr(e, b"margeRight").trim().parse::<i32>() {
+                config.print_settings.margin_right = v;
+            }
+            if let Ok(v) = xml_attr(e, b"margeTop").trim().parse::<i32>() {
+                config.print_settings.margin_top = v;
+            }
+            if let Ok(v) = xml_attr(e, b"margeBottom").trim().parse::<i32>() {
+                config.print_settings.margin_bottom = v;
+            }
+            config.print_settings = config.print_settings.sanitized();
         }
         "TabBar" => {
             for (attr, field) in [
@@ -1819,6 +2011,8 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                     &mut config.tab_buttons_on_inactive_tabs,
                 ),
                 (b"doubleClick2Close", &mut config.tab_double_click2_close),
+                (b"drawTopBar", &mut config.tab_draw_top_bar),
+                (b"reduce", &mut config.tab_reduce),
                 (b"multiLine", &mut config.multi_line_tab),
                 (b"vertical", &mut config.tab_vertical),
                 (b"hide", &mut config.tab_hide),
@@ -1886,6 +2080,9 @@ fn apply_guiconfig_text(config: &mut Config, name: &str, text: &str) {
         }
         "SmartHighLight" => {
             config.smart_highlighting = parse_bool(text, config.smart_highlighting);
+        }
+        "TagsMatchHighLight" => {
+            config.tag_match_highlight = parse_bool(text, config.tag_match_highlight);
         }
         "uriCustomizedSchemes" if !text.is_empty() => {
             config.uri_customized_schemes = text.to_string();
@@ -2663,5 +2860,79 @@ mod tests {
             assert_eq!(p.show_change_history_indicator, indicator);
             assert_eq!(p.search_engine, SearchEngineChoice::Bing);
         }
+    }
+    #[test]
+    fn large_file_policy_follows_threshold_and_allow_flags() {
+        let mut c = Config::default();
+        let threshold = c.large_file_size_mb as u64 * 1024 * 1024;
+        assert!(!c.is_large_file_size(threshold - 1));
+        assert!(c.is_large_file_size(threshold));
+        let small = c.large_file_policy_for(threshold - 1);
+        assert_eq!(small, LargeFilePolicy::unrestricted());
+        let large = c.large_file_policy_for(threshold);
+        assert!(!large.styling_allowed);
+        assert!(!large.word_wrap_allowed);
+        assert!(!large.auto_completion_allowed);
+        assert!(!large.brace_match_allowed);
+        assert!(!large.smart_highlight_allowed);
+        assert!(!large.clickable_link_allowed);
+
+        c.large_file_deactivate_word_wrap = false;
+        c.large_file_allow_autocompletion = true;
+        c.large_file_allow_brace_match = true;
+        c.large_file_allow_smart_highlight = true;
+        c.large_file_allow_clickable_link = true;
+        let allowed = c.large_file_policy_for(threshold);
+        assert!(!allowed.styling_allowed);
+        assert!(allowed.word_wrap_allowed);
+        assert!(allowed.auto_completion_allowed);
+        assert!(allowed.brace_match_allowed);
+        assert!(allowed.smart_highlight_allowed);
+        assert!(allowed.clickable_link_allowed);
+
+        c.large_file_restriction = false;
+        assert!(!c.is_large_file_size(u64::MAX));
+        assert_eq!(
+            c.large_file_policy_for(u64::MAX),
+            LargeFilePolicy::unrestricted()
+        );
+    }
+
+    #[test]
+    fn xml_tags_folder_excluded_and_print_roundtrip() {
+        let c = Config {
+            tag_match_highlight: false,
+            tag_attr_highlight: false,
+            highlight_non_html_zone: true,
+            folder_style: FolderStyle::Circle,
+            excluded_languages: vec!["html".to_string(), "cpp".to_string()],
+            print_settings: crate::pdf::PrintSettings {
+                paper: crate::pdf::PaperSize::A4,
+                margin_top: 20,
+                margin_bottom: 25,
+                margin_left: 30,
+                margin_right: 35,
+                font_size: 10,
+            },
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains("folderMarkStyle=\"circle\""));
+        assert!(xml.contains("name=\"TagsMatchHighLight\" TagAttrHighLight=\"no\" HighLightNonHtmlZone=\"yes\">no</GUIConfig>"));
+        // html = lang index 8 (gr1 bit 0), cpp = index 3 (gr0 bit 3).
+        assert!(xml.contains("name=\"langsExcluded\" gr0=\"8\" gr1=\"1\""));
+        assert!(xml.contains("name=\"Print\""));
+        assert!(
+            xml.contains("margeLeft=\"30\" margeRight=\"35\" margeTop=\"20\" margeBottom=\"25\"")
+        );
+        assert!(!xml.contains("paper="));
+        assert!(!xml.contains("fontSize="));
+        let p = Config::from_xml(&xml);
+        assert!(!p.tag_match_highlight);
+        assert!(!p.tag_attr_highlight);
+        assert!(p.highlight_non_html_zone);
+        assert_eq!(p.folder_style, FolderStyle::Circle);
+        assert_eq!(p.excluded_languages, vec!["cpp", "html"]);
+        assert_eq!(p.print_settings, c.print_settings);
     }
 }

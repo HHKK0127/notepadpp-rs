@@ -560,6 +560,7 @@ impl NotepadApp {
                     tab.custom_title = None;
                 }
                 self.refresh_udl(index, cx);
+                self.refresh_large_file_policy(index, cx);
                 self.config.remember_dialog_dir(&target);
                 if let Err(err) = self.config.save() {
                     npp_core::logging::error(

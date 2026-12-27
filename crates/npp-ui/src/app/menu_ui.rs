@@ -10,6 +10,7 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         self.menu_open = None;
+        self.recent_submenu_open = false;
         let is_fif = matches!(cmd, MenuCommand::FindInFiles);
         match cmd {
             MenuCommand::New => self.on_new_tab(&NewTab, window, cx),
@@ -89,6 +90,10 @@ impl NotepadApp {
                 self.config.recent_files.clear();
                 let _ = self.config.save();
                 self.status_message = Some("Recent files cleared".to_string());
+                cx.notify();
+            }
+            MenuCommand::RecentSubmenu => {
+                self.recent_submenu_open = true;
                 cx.notify();
             }
             MenuCommand::UiLanguage => {
@@ -193,7 +198,7 @@ impl NotepadApp {
             }
             MenuCommand::ToggleWordWrap => {
                 if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
-                    let on = !view.read(cx).word_wrap();
+                    let on = !view.read(cx).word_wrap_requested();
                     view.update(cx, |v, cx| v.set_word_wrap(on, cx));
                     self.config.word_wrap = on;
                     let _ = self.config.save();
@@ -272,7 +277,7 @@ impl NotepadApp {
                 return self
                     .tabs
                     .get(self.active_index())
-                    .map(|t| t.view.read(cx).word_wrap())
+                    .map(|t| t.view.read(cx).word_wrap_requested())
                     .unwrap_or(false);
             }
             MenuCommand::ToggleLineNumbers => {
@@ -383,19 +388,27 @@ impl NotepadApp {
                     })
                     .collect();
                 if !recent_entries.is_empty() {
-                    items.push((
-                        MenuCommand::Disabled,
-                        self.loc.get("menu.recent_files").to_string(),
-                        "",
-                    ));
-                    for (i, name) in recent_entries {
-                        items.push((MenuCommand::OpenRecent(i), name, ""));
+                    if self.config.recent_files_in_submenu {
+                        items.push((
+                            MenuCommand::RecentSubmenu,
+                            format!("{} ▸", self.loc.get("menu.recent_files")),
+                            "",
+                        ));
+                    } else {
+                        items.push((
+                            MenuCommand::Disabled,
+                            self.loc.get("menu.recent_files").to_string(),
+                            "",
+                        ));
+                        for (i, name) in recent_entries {
+                            items.push((MenuCommand::OpenRecent(i), name, ""));
+                        }
+                        items.push((
+                            MenuCommand::ClearRecent,
+                            self.loc.get("menu.clear_recent").to_string(),
+                            "",
+                        ));
                     }
-                    items.push((
-                        MenuCommand::ClearRecent,
-                        self.loc.get("menu.clear_recent").to_string(),
-                        "",
-                    ));
                 }
                 items
             }
@@ -930,11 +943,19 @@ impl NotepadApp {
             rows
         };
 
+        let recent_row_index = rows
+            .iter()
+            .position(|(cmd, ..)| *cmd == MenuCommand::RecentSubmenu);
+        let show_recent_submenu = index == 0
+            && self.config.recent_files_in_submenu
+            && self.recent_submenu_open
+            && recent_row_index.is_some();
+        let file_submenu_mode = index == 0 && self.config.recent_files_in_submenu;
         let items: Vec<gpui::AnyElement> = rows
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(i, (cmd, label, shortcut))| {
-                if cmd == MenuCommand::Separator {
+                if *cmd == MenuCommand::Separator {
                     return div()
                         .w_full()
                         .h(px(1.0))
@@ -942,27 +963,34 @@ impl NotepadApp {
                         .bg(rgb(theme::chrome_border()))
                         .into_any_element();
                 }
-                let disabled = cmd == MenuCommand::Disabled;
-                let checked = self.menu_checked(&cmd, cx);
+                let disabled = *cmd == MenuCommand::Disabled;
+                let checked = self.menu_checked(cmd, cx);
                 let fg = if disabled {
                     theme::text_muted()
                 } else {
                     theme::text()
                 };
-                div()
+                let is_parent_row = *cmd == MenuCommand::RecentSubmenu;
+                let cmd = cmd.clone();
+                let label = label.clone();
+                let shortcut = *shortcut;
+                let row = div()
                     .id(("menu-item", index * 100 + i))
                     .w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .px(px(8.0))
-                    .py(px(3.0))
+                    .h(px(22.0))
                     .rounded_md()
                     .text_color(rgb(fg))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        if cmd != MenuCommand::Disabled {
+                        if is_parent_row {
+                            this.recent_submenu_open = true;
+                            cx.notify();
+                        } else if cmd != MenuCommand::Disabled {
                             this.run_menu_command(cmd.clone(), window, cx);
                         }
                     }))
@@ -980,18 +1008,28 @@ impl NotepadApp {
                     .children(
                         (!shortcut.is_empty())
                             .then(|| crate::components::KeybindingHint::new(shortcut)),
-                    )
-                    .into_any_element()
+                    );
+                if file_submenu_mode {
+                    let is_parent = is_parent_row;
+                    let row =
+                        row.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                            if this.recent_submenu_open != is_parent {
+                                this.recent_submenu_open = is_parent;
+                                cx.notify();
+                            }
+                        }));
+                    row.into_any_element()
+                } else {
+                    row.into_any_element()
+                }
             })
             .collect();
 
         let labels: Vec<&str> = MENU_KEYS.iter().map(|k| self.loc.get(k)).collect();
-        div()
+        let menu_left = menu_x(index, &labels);
+        let popup = div()
             .id("menu-dropdown")
-            .absolute()
-            .top(px(28.0))
-            .left(px(menu_x(index, &labels)))
-            .min_w(px(240.0))
+            .w(px(240.0))
             .max_h(px(560.0))
             .overflow_hidden()
             .flex()
@@ -1004,7 +1042,119 @@ impl NotepadApp {
             .text_sm()
             .text_color(rgb(theme::text()))
             .occlude()
-            .children(items)
+            .children(items);
+        let submenu = if show_recent_submenu {
+            let mut sub_items: Vec<gpui::AnyElement> = Vec::new();
+            let recent_entries: Vec<(usize, String)> = self
+                .config
+                .recent_files
+                .iter()
+                .enumerate()
+                .take(self.config.max_recent_files.min(30))
+                .filter(|(_, path)| !self.config.check_history_files || path.exists())
+                .map(|(i, path)| {
+                    (
+                        i,
+                        format_recent_file(path, self.config.recent_file_custom_length),
+                    )
+                })
+                .collect();
+            for (entry_i, (file_index, name)) in recent_entries.into_iter().enumerate() {
+                sub_items.push(
+                    div()
+                        .id(("recent-file-item", entry_i))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.run_menu_command(MenuCommand::OpenRecent(file_index), window, cx);
+                        }))
+                        .child(
+                            crate::components::Label::new(name)
+                                .color(theme::text())
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .into_any_element(),
+                );
+            }
+            sub_items.push(
+                div()
+                    .w_full()
+                    .h(px(1.0))
+                    .my(px(3.0))
+                    .bg(rgb(theme::chrome_border()))
+                    .into_any_element(),
+            );
+            sub_items.push(
+                div()
+                    .id("recent-clear-item")
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::hover_bg())))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.run_menu_command(MenuCommand::ClearRecent, window, cx);
+                    }))
+                    .child(
+                        crate::components::Label::new(self.loc.get("menu.clear_recent"))
+                            .color(theme::text())
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .into_any_element(),
+            );
+            let offset = 4.0
+                + rows[..recent_row_index.unwrap_or(0)]
+                    .iter()
+                    .map(|(cmd, ..)| {
+                        if *cmd == MenuCommand::Separator {
+                            7.0
+                        } else {
+                            22.0
+                        }
+                    })
+                    .sum::<f32>();
+            Some(
+                div()
+                    .id("recent-submenu")
+                    .absolute()
+                    .top(px(offset))
+                    .left(px(244.0))
+                    .min_w(px(240.0))
+                    .max_h(px(420.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .p(px(4.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .occlude()
+                    .children(sub_items),
+            )
+        } else {
+            None
+        };
+        div()
+            .absolute()
+            .top(px(28.0))
+            .left(px(menu_left))
+            .child(popup)
+            .children(submenu)
     }
 }
 

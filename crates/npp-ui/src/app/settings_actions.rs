@@ -131,6 +131,7 @@ impl NotepadApp {
             self.replace_input.clone(),
             self.fif_pattern_input.clone(),
             self.fif_dir_input.clone(),
+            self.fif_filter_input.clone(),
         ] {
             input.update(cx, |input, cx| input.set_monospace(find_mono, cx));
         }
@@ -181,6 +182,7 @@ impl NotepadApp {
             self.run_command.clone(),
             self.fif_pattern_input.clone(),
             self.fif_dir_input.clone(),
+            self.fif_filter_input.clone(),
             self.keys_input.clone(),
             self.style_color_input.clone(),
         ];
@@ -240,6 +242,10 @@ impl NotepadApp {
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
         let show_change_history_indicator = self.config.show_change_history_indicator;
+        let line_number_dynamic_width = self.config.line_number_dynamic_width;
+        let folder_style = self.config.folder_style;
+        let tag_match_highlight = self.config.tag_match_highlight;
+        let tag_attr_highlight = self.config.tag_attr_highlight;
         let smart_highlighting = self.config.smart_highlighting;
         let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
         let smart_highlight_word_only = self.config.smart_highlight_word_only;
@@ -259,6 +265,15 @@ impl NotepadApp {
         let spell_check = self.config.spell_check;
         for tab in &self.tabs {
             let language_name = tab.view.read(cx).state.language().name().to_string();
+            let file_size = tab
+                .view
+                .read(cx)
+                .state
+                .path()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            let large_file_policy = self.config.large_file_policy_for(file_size);
             let (tab_width, use_spaces) = self
                 .config
                 .language_indents
@@ -271,6 +286,9 @@ impl NotepadApp {
                 view.state.set_auto_indent(auto_indent);
                 view.state.set_backspace_unindent(backspace_unindent);
                 view.set_show_line_numbers(show_line_numbers, cx);
+                view.set_line_number_dynamic_width(line_number_dynamic_width, cx);
+                view.set_folder_style(folder_style, cx);
+                view.set_tag_highlight_options(tag_match_highlight, tag_attr_highlight, cx);
                 view.set_word_wrap(word_wrap, cx);
                 view.set_font(&font_name, font_size, cx);
                 view.set_highlight_active_line(highlight_active_line, cx);
@@ -323,8 +341,37 @@ impl NotepadApp {
                 view.set_auto_close_pairs(auto_close_parens, auto_close_square, auto_close_braces);
                 view.set_scroll_beyond_last_line(self.config.scroll_beyond_last_line);
                 view.set_edge_column(self.config.edge_column, cx);
+                view.set_large_file_policy(large_file_policy, cx);
             });
         }
+    }
+
+    /// Re-evaluate the large-file policy for tab `index` from its on-disk size.
+    pub(super) fn refresh_large_file_policy(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.refresh_large_file_policy_with_size(index, 0, cx);
+    }
+
+    /// Re-evaluate the large-file policy using the larger of the on-disk size
+    /// and `extra_bytes` (e.g. restored backup text held in memory).
+    pub(super) fn refresh_large_file_policy_with_size(
+        &mut self,
+        index: usize,
+        extra_bytes: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) else {
+            return;
+        };
+        let size = view
+            .read(cx)
+            .state
+            .path()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+            .max(extra_bytes);
+        let policy = self.config.large_file_policy_for(size);
+        view.update(cx, |view, cx| view.set_large_file_policy(policy, cx));
     }
 
     /// Recompute smart highlighting after Find dialog options change.

@@ -733,6 +733,7 @@ impl NotepadApp {
                     let _ = self.config.save();
                 }
                 self.refresh_udl(index, cx);
+                self.refresh_large_file_policy(index, cx);
                 self.save_session(cx);
                 self.rename_open = false;
                 self.rename_index = None;
@@ -953,6 +954,7 @@ impl NotepadApp {
                         v.set_word_wrap(wrap, cx);
                     }
                 });
+                self.refresh_large_file_policy(index, cx);
                 self.file_watcher.watch(&path);
                 if self.external_change.as_deref() == Some(path.as_path()) {
                     self.external_change = None;
