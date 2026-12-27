@@ -99,6 +99,16 @@ pub struct Session {
     pub active: usize,
     pub split_open: bool,
     pub secondary: usize,
+    /// Nanoseconds since the Unix epoch of the last session save.
+    #[serde(default)]
+    pub saved_at: u64,
+}
+
+fn now_nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 impl Session {
@@ -131,9 +141,19 @@ impl Session {
     }
 
     pub fn load_from(path: impl AsRef<std::path::Path>) -> io::Result<Session> {
+        let path = path.as_ref();
         let text = fs::read_to_string(path)?;
-        serde_json::from_str(&text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+        let mut session: Session = serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        if session.saved_at == 0 {
+            session.saved_at = fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+        }
+        Ok(session)
     }
 
     /// Save the session to the default path.
@@ -146,7 +166,9 @@ impl Session {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_vec(self)
+        let mut snapshot = self.clone();
+        snapshot.saved_at = now_nanos();
+        let text = serde_json::to_vec(&snapshot)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         crate::atomic::atomic_write_private(path, &text)?;
         Ok(())
@@ -184,10 +206,15 @@ mod tests {
             active: 1,
             split_open: true,
             secondary: 0,
+            saved_at: 0,
         };
         session.save_to(&path).unwrap();
         let loaded = Session::load_from(&path).unwrap();
-        assert_eq!(loaded, session);
+        assert_eq!(loaded.tabs, session.tabs);
+        assert_eq!(loaded.active, session.active);
+        assert_eq!(loaded.split_open, session.split_open);
+        assert_eq!(loaded.secondary, session.secondary);
+        assert!(loaded.saved_at > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 

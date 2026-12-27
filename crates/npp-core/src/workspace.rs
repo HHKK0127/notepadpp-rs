@@ -45,6 +45,7 @@ impl Workspace {
             active: self.active,
             split_open: self.split_open,
             secondary: self.secondary,
+            saved_at: 0,
         }
     }
 

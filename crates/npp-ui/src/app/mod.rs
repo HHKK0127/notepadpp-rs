@@ -174,7 +174,7 @@ pub struct NotepadApp {
     /// Whether shared session/backup files must not be read or modified
     /// (--new-instance, or another live instance owns the IPC lock).
     isolated_state: bool,
-    /// Unix-ms mtime of the session file restored at startup.
+    /// Unix-ns save timestamp of the session restored at startup.
     session_saved_at: u64,
     /// A native save dialog opened from the unsaved-change prompt is active.
     confirm_save_inflight: bool,
@@ -873,10 +873,12 @@ impl NotepadApp {
                         .and_then(|meta| meta.modified())
                         .ok()
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                        .map(|duration| duration.as_nanos().min(u64::MAX as u128) as u64)
                         .unwrap_or(0);
-                    let stamp = if record.saved_at != 0 {
-                        record.saved_at
+                    let stamp = if record.saved_at_nanos != 0 {
+                        record.saved_at_nanos
+                    } else if record.saved_at != 0 {
+                        record.saved_at.saturating_mul(1_000_000)
                     } else {
                         mtime
                     };
@@ -909,6 +911,12 @@ impl NotepadApp {
                 None => (record.key.as_str(), None),
             };
             let untitled_base = (!path.is_absolute()).then(|| key_base.to_string());
+            if !path.is_absolute() && self.session_saved_at > 0 && stamp < self.session_saved_at {
+                // The session already holds newer text than this untitled
+                // backup; discard it instead of creating a stale ghost tab.
+                old_entries.push(entry_path);
+                continue;
+            }
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
             let existing = key_doc_id
@@ -963,12 +971,6 @@ impl NotepadApp {
                         })
                     });
                 if let Some(index) = matched {
-                    if self.session_saved_at > 0 && stamp <= self.session_saved_at {
-                        // The session already holds newer text than this old
-                        // backup; discard it instead of reverting the tab.
-                        old_entries.push(entry_path);
-                        continue;
-                    }
                     self.replace_tab_text(index, &raw, cx);
                     if let Some(doc_id) = key_doc_id
                         && !self
@@ -1898,7 +1900,10 @@ pub fn run_with_options(files: Vec<PathBuf>, mut options: LaunchOptions) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             match npp_core::ipc::start_server(&config_dir, ipc_receiver()) {
-                npp_core::ipc::ServerStart::Started => break,
+                npp_core::ipc::ServerStart::Started => {
+                    other_instance_running = false;
+                    break;
+                }
                 npp_core::ipc::ServerStart::Failed => {
                     npp_core::logging::error(
                         "ipc",

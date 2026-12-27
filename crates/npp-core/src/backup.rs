@@ -20,6 +20,8 @@ struct BackupFile {
     text: String,
     #[serde(default)]
     saved_at: u64,
+    #[serde(default)]
+    saved_at_nanos: u64,
 }
 
 /// A backup read directly from a `.bak` path, including its save timestamp.
@@ -27,14 +29,20 @@ struct BackupFile {
 pub struct BackupRecord {
     pub key: String,
     pub text: String,
+    /// Milliseconds since the Unix epoch (legacy field).
     pub saved_at: u64,
+    /// Nanoseconds since the Unix epoch when available.
+    pub saved_at_nanos: u64,
 }
 
-fn now_millis() -> u64 {
-    std::time::SystemTime::now()
+fn now_unix() -> (u64, u64) {
+    let duration = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-        .unwrap_or(0)
+        .unwrap_or_default();
+    (
+        duration.as_millis().min(u64::MAX as u128) as u64,
+        duration.as_nanos().min(u64::MAX as u128) as u64,
+    )
 }
 
 /// One backup on disk.
@@ -80,10 +88,12 @@ impl BackupManager {
     /// Write (or overwrite) the backup for `key`.
     pub fn write(&self, key: &str, text: &str) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        let (saved_at, saved_at_nanos) = now_unix();
         let payload = BackupFile {
             key: key.to_string(),
             text: text.to_string(),
-            saved_at: now_millis(),
+            saved_at,
+            saved_at_nanos,
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -145,6 +155,7 @@ impl BackupManager {
                 key: b.key,
                 text: b.text,
                 saved_at: b.saved_at,
+                saved_at_nanos: b.saved_at_nanos,
             })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
@@ -330,6 +341,7 @@ mod tests {
         assert_eq!(record.key, "/tmp/stamped.txt");
         assert_eq!(record.text, "data");
         assert!(record.saved_at > 0);
+        assert!(record.saved_at_nanos > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -107,16 +107,10 @@ impl NotepadApp {
         if self.isolated_state {
             return false;
         }
-        let session_path = npp_core::Session::default_path();
         let Some(session) = npp_core::Session::load() else {
             return false;
         };
-        self.session_saved_at = std::fs::metadata(&session_path)
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
-            .unwrap_or(0);
+        self.session_saved_at = session.saved_at;
         if session.is_empty() {
             return false;
         }
@@ -153,17 +147,50 @@ impl NotepadApp {
         if !self.config.remember_last_session || self.isolated_state {
             return true;
         }
-        let excluded: std::collections::HashSet<String> = self
-            .tabs
-            .iter()
-            .filter(|tab| {
-                let view = tab.view.read(cx);
-                view.state.path().is_none() && view.state.is_dirty()
-            })
-            .map(|tab| tab.doc_id.clone())
-            .collect();
+        let mut excluded_flags = Vec::with_capacity(self.tabs.len());
+        let mut mapping = Vec::with_capacity(self.tabs.len());
+        let mut next = 0usize;
+        for tab in &self.tabs {
+            let view = tab.view.read(cx);
+            let excluded = view.state.path().is_none() && view.state.is_dirty();
+            excluded_flags.push(excluded);
+            if excluded {
+                mapping.push(None);
+            } else {
+                mapping.push(Some(next));
+                next += 1;
+            }
+        }
+        let remap = |old: usize| -> usize {
+            if next == 0 {
+                return 0;
+            }
+            if let Some(Some(mapped)) = mapping.get(old) {
+                return *mapped;
+            }
+            for i in (0..old).rev() {
+                if let Some(Some(mapped)) = mapping.get(i) {
+                    return *mapped;
+                }
+            }
+            for i in old + 1..mapping.len() {
+                if let Some(Some(mapped)) = mapping.get(i) {
+                    return *mapped;
+                }
+            }
+            0
+        };
+        let active = remap(self.active);
+        let secondary = remap(self.secondary);
         let mut session = self.current_session(cx);
-        session.tabs.retain(|tab| !excluded.contains(&tab.doc_id));
+        let mut index = 0usize;
+        session.tabs.retain(|_| {
+            let keep = !excluded_flags.get(index).copied().unwrap_or(false);
+            index += 1;
+            keep
+        });
+        session.active = active;
+        session.secondary = secondary;
         if let Err(err) = session.save() {
             npp_core::logging::error("session", format!("failed to save session: {err}"));
             let message = self.loc.get("status.session_save_failed").to_string();
@@ -192,6 +219,7 @@ impl NotepadApp {
             active: self.active,
             split_open: self.split_open,
             secondary: self.secondary,
+            saved_at: 0,
         };
         for tab in &self.tabs {
             let view = tab.view.read(cx);

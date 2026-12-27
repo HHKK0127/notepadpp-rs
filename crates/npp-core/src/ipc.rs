@@ -69,22 +69,26 @@ pub enum ServerStart {
     Failed,
 }
 
-static SERVER_STOP: AtomicBool = AtomicBool::new(false);
-static SERVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+struct ServerRuntime {
+    stop: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
 
-fn register_server_thread(handle: std::thread::JoinHandle<()>) {
-    if let Ok(mut slot) = SERVER_THREAD.lock() {
-        *slot = Some(handle);
+static SERVER_RUNTIME: Mutex<Option<ServerRuntime>> = Mutex::new(None);
+
+fn register_server_thread(stop: Arc<AtomicBool>, thread: std::thread::JoinHandle<()>) {
+    if let Ok(mut slot) = SERVER_RUNTIME.lock() {
+        *slot = Some(ServerRuntime { stop, thread });
     }
 }
 
-/// Stop the IPC server (if any) and wait for its thread to finish. The server
-/// thread removes its own socket/port file while still holding the OS lock.
+/// Stop the IPC server (if any) and wait for its accept thread to finish.
+/// The server thread removes its own socket/port file while holding the lock.
 pub fn shutdown() {
-    SERVER_STOP.store(true, Ordering::SeqCst);
-    let handle = SERVER_THREAD.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(handle) = handle {
-        let _ = handle.join();
+    let runtime = SERVER_RUNTIME.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(runtime) = runtime {
+        runtime.stop.store(true, Ordering::SeqCst);
+        let _ = runtime.thread.join();
     }
 }
 
@@ -684,7 +688,8 @@ mod transport {
                 crate::logging::redact_path(&sock_path)
             ),
         );
-        SERVER_STOP.store(false, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let on_files = Arc::new(on_files);
         let active = Arc::new(AtomicUsize::new(0));
         let cleanup_sock = sock_path.clone();
@@ -692,7 +697,7 @@ mod transport {
             .name("npp-ipc-server".to_string())
             .spawn(move || {
                 let _lock_file = lock_file;
-                while !SERVER_STOP.load(Ordering::SeqCst) {
+                while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
@@ -701,6 +706,7 @@ mod transport {
                             active.fetch_add(1, Ordering::AcqRel);
                             let guard = ConnectionGuard(Arc::clone(&active));
                             let on_files = Arc::clone(&on_files);
+                            let conn_stop = Arc::clone(&thread_stop);
                             let _ = std::thread::Builder::new()
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
@@ -723,7 +729,7 @@ mod transport {
                                             ..LaunchRequest::default()
                                         })
                                     };
-                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                    if conn_stop.load(Ordering::SeqCst) {
                                         return;
                                     }
                                     if let Some(request) = request
@@ -734,7 +740,7 @@ mod transport {
                                     {
                                         on_files(request);
                                     }
-                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                    if conn_stop.load(Ordering::SeqCst) {
                                         return;
                                     }
                                     send_ack(&mut stream);
@@ -759,7 +765,7 @@ mod transport {
             });
         match spawn_result {
             Ok(handle) => {
-                register_server_thread(handle);
+                register_server_thread(stop, handle);
                 ServerStart::Started
             }
             Err(err) => {
@@ -1065,7 +1071,8 @@ mod transport {
             let _ = std::fs::remove_file(&port_file);
             return ServerStart::Failed;
         }
-        SERVER_STOP.store(false, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
         let _ = listener.set_nonblocking(true);
         let on_files = Arc::new(on_files);
         let active = Arc::new(AtomicUsize::new(0));
@@ -1074,7 +1081,7 @@ mod transport {
             .name("npp-ipc-server".to_string())
             .spawn(move || {
                 let _lock_file = lock_file;
-                while !SERVER_STOP.load(Ordering::SeqCst) {
+                while !thread_stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
@@ -1084,6 +1091,7 @@ mod transport {
                             let guard = ConnectionGuard(Arc::clone(&active));
                             let on_files = Arc::clone(&on_files);
                             let token = token.clone();
+                            let conn_stop = Arc::clone(&thread_stop);
                             let _ = std::thread::Builder::new()
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
@@ -1104,7 +1112,7 @@ mod transport {
                                             ..LaunchRequest::default()
                                         })
                                     };
-                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                    if conn_stop.load(Ordering::SeqCst) {
                                         return;
                                     }
                                     if let Some(request) = request
@@ -1115,7 +1123,7 @@ mod transport {
                                     {
                                         on_files(request);
                                     }
-                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                    if conn_stop.load(Ordering::SeqCst) {
                                         return;
                                     }
                                     send_ack(&mut stream);
@@ -1140,7 +1148,7 @@ mod transport {
             });
         match spawn_result {
             Ok(handle) => {
-                register_server_thread(handle);
+                register_server_thread(stop, handle);
                 ServerStart::Started
             }
             Err(err) => {
