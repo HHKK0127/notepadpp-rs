@@ -80,8 +80,6 @@
 - ブックマーク余白 OFF 時の余白幅詰め（クリックは無効化済み）
 - Highlighting のタグマッチングハイライト
 - Recent Files のサブメニュー表示（設定は保存するがメニューはフラット表示）
-- Preferences ピッカー見出し・一部ステータス文言の英語固定
-- show_wrap_marker / auto_completion_brief の実動作
 - Windows の同時起動時 IPC 排他の完全な原子性
 ```
 

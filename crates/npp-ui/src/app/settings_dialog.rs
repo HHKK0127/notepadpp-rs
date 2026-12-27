@@ -2262,7 +2262,7 @@ impl NotepadApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let (title, items): (&str, Vec<gpui::AnyElement>) = match self.settings_picker {
+        let (title, items): (String, Vec<gpui::AnyElement>) = match self.settings_picker {
             SettingsPicker::Encoding => {
                 let current = self.settings_draft.default_encoding;
                 let mut options = vec![
@@ -2299,7 +2299,7 @@ impl NotepadApp {
                         .into_any_element()
                     })
                     .collect();
-                ("Default encoding", items)
+                (self.loc.get("settings.default_encoding").to_string(), items)
             }
             SettingsPicker::Language => {
                 let current = Language::from_name(&self.settings_draft.default_language);
@@ -2324,7 +2324,7 @@ impl NotepadApp {
                         .into_any_element()
                     })
                     .collect();
-                ("Default language", items)
+                (self.loc.get("settings.default_language").to_string(), items)
             }
             SettingsPicker::IndentLanguage => {
                 let current = Language::from_name(&self.settings_indent_language);
@@ -2349,7 +2349,7 @@ impl NotepadApp {
                         .into_any_element()
                     })
                     .collect();
-                ("Indentation language", items)
+                (self.loc.get("picker.indent_language").to_string(), items)
             }
             SettingsPicker::ExcludeLanguage => {
                 let current = Language::from_name(&self.settings_excluded_language);
@@ -2374,7 +2374,7 @@ impl NotepadApp {
                         .into_any_element()
                     })
                     .collect();
-                ("Language to hide from menu", items)
+                (self.loc.get("picker.exclude_language").to_string(), items)
             }
             SettingsPicker::Font => {
                 let current = self.settings_font_input.read(cx).value().to_string();
@@ -2409,9 +2409,9 @@ impl NotepadApp {
                             .into_any_element()
                     })
                     .collect();
-                ("Font family", items)
+                (self.loc.get("settings.font_family").to_string(), items)
             }
-            SettingsPicker::None => ("", Vec::new()),
+            SettingsPicker::None => (String::new(), Vec::new()),
         };
 
         let picker_width = match self.settings_picker {

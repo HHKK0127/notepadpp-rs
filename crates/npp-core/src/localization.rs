@@ -411,6 +411,13 @@ impl Localization {
             ("settings.search_engine_custom", "Custom search URL"),
             ("section.logging", "Logging"),
             ("settings.log_enabled", "Write log file"),
+            ("settings.saved", "Settings saved"),
+            (
+                "settings.applied_not_saved",
+                "Settings applied but not saved",
+            ),
+            ("picker.indent_language", "Indentation language"),
+            ("picker.exclude_language", "Language to hide from menu"),
             ("settings.log_level", "Log level"),
             ("log.off", "Off"),
             ("log.error", "Error"),

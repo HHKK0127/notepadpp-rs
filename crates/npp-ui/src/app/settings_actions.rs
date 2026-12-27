@@ -122,8 +122,8 @@ impl NotepadApp {
         self.settings_open = false;
         self.settings_picker = SettingsPicker::None;
         self.status_message = Some(match saved {
-            Ok(()) => "Settings saved".to_string(),
-            Err(err) => format!("Settings applied but not saved: {err}"),
+            Ok(()) => self.loc.get("settings.saved").to_string(),
+            Err(err) => format!("{}: {err}", self.loc.get("settings.applied_not_saved")),
         });
         self.focus_active(window, cx);
         cx.refresh_windows();
@@ -184,6 +184,8 @@ impl NotepadApp {
         let auto_indent = self.config.auto_indent;
         let show_line_numbers = self.config.show_line_numbers;
         let show_markdown_preview = self.config.show_markdown_preview;
+        let show_wrap_marker = self.config.show_wrap_marker;
+        let completion_brief = self.config.auto_completion_brief;
         let word_wrap = self.config.word_wrap;
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
@@ -258,7 +260,9 @@ impl NotepadApp {
                     cx,
                 );
                 view.set_markdown_preview(show_markdown_preview, cx);
+                view.set_show_wrap_marker(show_wrap_marker, cx);
                 view.set_auto_completion(auto_completion, cx);
+                view.set_completion_brief(completion_brief, cx);
                 view.set_auto_completion_min_chars(auto_completion_min_chars, cx);
                 view.set_completion_enter_confirm(completion_enter_confirm, cx);
                 view.set_completion_tab_confirm(completion_tab_confirm, cx);

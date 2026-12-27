@@ -832,6 +832,8 @@ impl NotepadApp {
         let show_change_history_margin = self.config.show_change_history_margin;
         let show_change_history_indicator = self.config.show_change_history_indicator;
         let show_markdown_preview = self.config.show_markdown_preview;
+        let show_wrap_marker = self.config.show_wrap_marker;
+        let completion_brief = self.config.auto_completion_brief;
         let smart_highlighting = self.config.smart_highlighting;
         let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
         let smart_highlight_word_only = self.config.smart_highlight_word_only;
@@ -876,7 +878,9 @@ impl NotepadApp {
                 cx,
             );
             v.set_markdown_preview(show_markdown_preview, cx);
+            v.set_show_wrap_marker(show_wrap_marker, cx);
             v.set_auto_completion(auto_completion, cx);
+            v.set_completion_brief(completion_brief, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);
             v.set_completion_enter_confirm(completion_enter_confirm, cx);
             v.set_completion_tab_confirm(completion_tab_confirm, cx);

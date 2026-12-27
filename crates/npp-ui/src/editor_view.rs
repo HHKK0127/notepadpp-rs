@@ -184,6 +184,8 @@ pub struct EditorView {
     style_overrides: npp_core::UserStyles,
     /// Whether the line-number gutter is shown.
     show_line_numbers: bool,
+    /// Show continuation markers on wrapped rows.
+    show_wrap_marker: bool,
     /// Show the border/edge vertical line.
     show_border_edge: bool,
     /// Show bookmark markers in the gutter.
@@ -225,6 +227,8 @@ pub struct EditorView {
     completion_tab_confirm: bool,
     completion_ignore_numbers: bool,
     completion_source: npp_core::config::AutoCompletionSource,
+    /// Show a brief autocomplete candidate list.
+    completion_brief: bool,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
     /// Column number for the edge/print-margin indicator (0 = disabled).
@@ -411,6 +415,7 @@ impl EditorView {
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
+            show_wrap_marker: false,
             show_border_edge: true,
             show_bookmark_margin: true,
             show_change_history_margin: true,
@@ -434,6 +439,7 @@ impl EditorView {
             completion_tab_confirm: true,
             completion_ignore_numbers: true,
             completion_source: npp_core::config::AutoCompletionSource::Both,
+            completion_brief: false,
             word_wrap: false,
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
@@ -596,6 +602,21 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Show or hide wrapped-row continuation markers.
+    pub fn set_show_wrap_marker(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.show_wrap_marker = on;
+        cx.notify();
+    }
+
+    /// Enable or disable the brief autocomplete candidate list.
+    pub fn set_completion_brief(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.completion_brief = on;
+        if on {
+            self.completion = None;
+        }
+        cx.notify();
+    }
+
     /// Set smart-highlight matching options and recompute the highlight.
     #[allow(clippy::too_many_arguments)]
     pub fn set_smart_highlight_options(
@@ -718,9 +739,14 @@ impl EditorView {
                     })
                     .collect();
                 scored.sort_by_key(|&(score, _)| std::cmp::Reverse(score));
+                let limit = if self.completion_brief {
+                    5
+                } else {
+                    MAX_COMPLETION
+                };
                 scored
                     .into_iter()
-                    .take(MAX_COMPLETION)
+                    .take(limit)
                     .map(|(_, w)| w.clone())
                     .collect()
             }
@@ -3316,6 +3342,20 @@ impl Element for EditorElement {
             } else {
                 None
             };
+
+            if start > 0 && view.show_wrap_marker {
+                fold_markers.push((
+                    row_index,
+                    shape_line(
+                        "↪",
+                        &[],
+                        window,
+                        editor_font.clone(),
+                        gutter_color,
+                        font_size,
+                    ),
+                ));
+            }
 
             if start == 0 && view.is_fold_start(line) {
                 let marker = if view.collapsed.contains(&line) {
