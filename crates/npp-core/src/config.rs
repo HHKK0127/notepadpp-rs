@@ -919,8 +919,16 @@ impl Config {
     /// Load the config from the default path, falling back to defaults.
     pub fn load() -> Self {
         let path = Self::default_path();
-        match Self::load_from(&path) {
-            Ok(cfg) => cfg,
+        match Self::load_from_with_migration(&path) {
+            Ok((cfg, migrated)) => {
+                if migrated && let Err(err) = cfg.save_to(&path) {
+                    crate::logging::error(
+                        "config",
+                        format!("failed to persist migrated config: {err}"),
+                    );
+                }
+                cfg
+            }
             Err(e) => {
                 // First run: no config file yet — pick the UI language from the
                 // installer's choice or the OS locale so the app matches the
@@ -962,10 +970,15 @@ impl Config {
 
     /// Load a config file. Returns an error if it cannot be read or parsed.
     pub fn load_from(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::load_from_with_migration(path.as_ref()).map(|(cfg, _)| cfg)
+    }
+
+    fn load_from_with_migration(path: &Path) -> io::Result<(Self, bool)> {
         let text = fs::read_to_string(path)?;
         let cfg: Self = serde_json::from_str(&text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        Ok(cfg.migrate())
+        let migrated = cfg.schema_version != CONFIG_SCHEMA_VERSION;
+        Ok((cfg.migrate(), migrated))
     }
 
     /// Upgrade a config loaded from an older schema.

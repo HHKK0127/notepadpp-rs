@@ -420,7 +420,7 @@ impl EditorView {
             auto_close_square: true,
             auto_close_braces: true,
             scroll_beyond_last_line: false,
-            edge_column: 80,
+            edge_column: 0,
             scrollbar_drag: None,
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
