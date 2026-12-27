@@ -857,6 +857,7 @@ impl NotepadApp {
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
         let show_change_history_indicator = self.config.show_change_history_indicator;
+        let show_markdown_preview = self.config.show_markdown_preview;
         let smart_highlighting = self.config.smart_highlighting;
         let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
         let smart_highlight_word_only = self.config.smart_highlight_word_only;
@@ -900,6 +901,7 @@ impl NotepadApp {
                 find_whole_word,
                 cx,
             );
+            v.set_markdown_preview(show_markdown_preview, cx);
             v.set_auto_completion(auto_completion, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);
             v.set_completion_enter_confirm(completion_enter_confirm, cx);
@@ -1128,6 +1130,10 @@ impl NotepadApp {
             cx.notify();
         } else if self.keys_open {
             self.keys_open = false;
+            self.focus_active(window, cx);
+            cx.notify();
+        } else if self.print_settings_open {
+            self.print_settings_open = false;
             self.focus_active(window, cx);
             cx.notify();
         } else if self.print_preview_open {
@@ -1526,7 +1532,11 @@ fn load_localization(config: &Config) -> npp_core::Localization {
     if !config.lang.is_empty() {
         return npp_core::Localization::load_named(&config.lang);
     }
-    // Legacy single-file override.
+    // Legacy single-file override only before a config file exists, so an
+    // explicit English selection (lang = "") is not overridden on restart.
+    if npp_core::Config::default_path().exists() {
+        return npp_core::Localization::english();
+    }
     let path = npp_core::Config::config_dir().join("lang.json");
     npp_core::Localization::load(path).unwrap_or_else(|_| npp_core::Localization::english())
 }

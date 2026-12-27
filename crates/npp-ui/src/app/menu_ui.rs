@@ -205,6 +205,8 @@ impl NotepadApp {
                 if let Some(view) = self.tabs.get(self.active_index()).map(|t| t.view.clone()) {
                     let on = !view.read(cx).markdown_preview();
                     view.update(cx, |v, cx| v.set_markdown_preview(on, cx));
+                    self.config.show_markdown_preview = on;
+                    let _ = self.config.save();
                 }
             }
             MenuCommand::ToggleShowWhitespace => {
@@ -363,6 +365,7 @@ impl NotepadApp {
                     .recent_files
                     .iter()
                     .enumerate()
+                    .take(self.config.max_recent_files.min(30))
                     .filter(|(_, path)| !self.config.check_history_files || path.exists())
                     .map(|(i, path)| {
                         (

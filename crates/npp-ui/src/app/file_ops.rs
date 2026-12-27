@@ -468,6 +468,12 @@ impl NotepadApp {
                 }
                 self.refresh_udl(index, cx);
                 self.config.remember_dialog_dir(&target);
+                if let Err(err) = self.config.save() {
+                    npp_core::logging::error(
+                        "settings",
+                        format!("failed to save last used directory: {err}"),
+                    );
+                }
                 self.save_session(cx);
                 cx.notify();
                 true

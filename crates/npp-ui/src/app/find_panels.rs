@@ -6,9 +6,9 @@ impl NotepadApp {
     /// Run Find in Files over the entered folder, in the background so the UI
     /// stays responsive (a spinner is shown while it runs).
     pub(super) fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
-        let pattern = self.fif_pattern_input.read(cx).value().trim().to_string();
+        let pattern = self.fif_pattern_input.read(cx).value().to_string();
         let dir = self.fif_dir_input.read(cx).value().trim().to_string();
-        if pattern.is_empty() || dir.is_empty() {
+        if pattern.trim().is_empty() || dir.is_empty() {
             self.fif_status = "Enter a pattern and a folder".to_string();
             cx.notify();
             return;

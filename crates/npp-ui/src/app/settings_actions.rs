@@ -57,7 +57,7 @@ impl NotepadApp {
             keybindings: self.config.keybindings.clone(),
             find_history: self.config.find_history.clone(),
             replace_history: self.config.replace_history.clone(),
-            multi_instance: self.config.multi_instance,
+            last_used_dir: self.config.last_used_dir.clone(),
             show_markdown_preview: self.config.show_markdown_preview,
             ..Config::default()
         };
@@ -102,6 +102,9 @@ impl NotepadApp {
             .value()
             .to_string();
         self.config = self.settings_draft.clone();
+        let max_recent = self.config.max_recent_files.min(30);
+        self.config.recent_files.truncate(max_recent);
+        self.config.recent_workspaces.truncate(max_recent);
         let saved = self.config.save();
         npp_core::logging::set_level(self.config.log_level);
         if let Err(err) = &saved {
@@ -176,10 +179,11 @@ impl NotepadApp {
     }
 
     pub(super) fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
-        let default_tab_width = self.config.tab_width;
+        let default_tab_width = self.config.tab_width.clamp(1, 16);
         let default_use_spaces = self.config.use_spaces;
         let auto_indent = self.config.auto_indent;
         let show_line_numbers = self.config.show_line_numbers;
+        let show_markdown_preview = self.config.show_markdown_preview;
         let word_wrap = self.config.word_wrap;
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
@@ -253,6 +257,7 @@ impl NotepadApp {
                     find_whole_word,
                     cx,
                 );
+                view.set_markdown_preview(show_markdown_preview, cx);
                 view.set_auto_completion(auto_completion, cx);
                 view.set_auto_completion_min_chars(auto_completion_min_chars, cx);
                 view.set_completion_enter_confirm(completion_enter_confirm, cx);

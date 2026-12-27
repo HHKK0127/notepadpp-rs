@@ -41,7 +41,7 @@ fn default_config_schema_version() -> u32 {
 }
 
 fn default_auto_completion_min_chars() -> usize {
-    2
+    1
 }
 
 /// Candidate source for the autocomplete popup.
@@ -251,6 +251,7 @@ pub enum SearchEngineChoice {
     DuckDuckGo,
     #[default]
     Google,
+    Bing,
     Yahoo,
     StackOverflow,
 }
@@ -352,10 +353,10 @@ pub struct Config {
     #[serde(default)]
     pub language_indents: std::collections::HashMap<String, LanguageIndent>,
     /// Right-click outside a selection keeps the selection.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub editing_right_click_keeps_selection: bool,
     /// Copy/Cut acts on the current line when there is no selection.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub editing_line_cut_copy_without_selection: bool,
     /// Disable drag-and-drop of selected text.
     #[serde(default)]
@@ -493,7 +494,7 @@ pub struct Config {
     #[serde(default)]
     pub excluded_languages: Vec<String>,
     /// Treat backslash as escape character for SQL.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub backslash_escape_sql: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
@@ -517,7 +518,7 @@ pub struct Config {
     #[serde(default)]
     pub recent_files_in_submenu: bool,
     /// Skip recent files that no longer exist on disk.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub check_history_files: bool,
     /// Recent-file menu display length: `< 0` full path, `0` file name only, `> 0` limit.
     #[serde(default = "default_recent_custom_length")]
@@ -620,22 +621,22 @@ pub struct Config {
     #[serde(default)]
     pub show_eol: bool,
     /// Auto-close brackets and quotes while typing.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_close_brackets: bool,
     /// Auto-close parentheses when the master switch is on.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_close_parentheses: bool,
     /// Auto-close square brackets when the master switch is on.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_close_square_brackets: bool,
     /// Auto-close braces when the master switch is on.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_close_braces: bool,
     /// Column where a right-edge indicator is drawn (0 = disabled).
     #[serde(default)]
     pub edge_column: usize,
     /// Whether the user can scroll the view past the last line.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub scroll_beyond_last_line: bool,
     /// Whether the tab bar wraps to multiple lines (single-line scrolls).
     #[serde(default)]
@@ -701,7 +702,7 @@ pub struct Config {
     #[serde(default)]
     pub tab_compact_label_len: usize,
     /// Whether wrapped lines show a continuation marker in the gutter.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub show_wrap_marker: bool,
     /// Allow multiple instances (no IPC socket). Off by default (single
     /// instance: files open in the running window).
@@ -722,8 +723,8 @@ impl Default for Config {
             use_spaces: false,
             backspace_unindent: false,
             language_indents: std::collections::HashMap::new(),
-            editing_right_click_keeps_selection: true,
-            editing_line_cut_copy_without_selection: false,
+            editing_right_click_keeps_selection: false,
+            editing_line_cut_copy_without_selection: true,
             editing_disable_selected_text_drag_drop: false,
             editing_multi_editing: true,
             editing_column_to_multi_editing: true,
@@ -749,7 +750,7 @@ impl Default for Config {
             highlight_active_line: HighlightActiveLineMode::Highlight,
             highlight_active_line_frame_width: 1,
             auto_completion: true,
-            auto_completion_min_chars: 2,
+            auto_completion_min_chars: 1,
             auto_completion_enter_confirm: true,
             auto_completion_source: AutoCompletionSource::Both,
             auto_completion_ignore_numbers: true,
@@ -772,7 +773,7 @@ impl Default for Config {
             fill_find_dir_from_active_doc: false,
             language_menu_compact: true,
             excluded_languages: Vec::new(),
-            backslash_escape_sql: false,
+            backslash_escape_sql: true,
             auto_save: true,
             backup_on_save: false,
             backup_use_custom_dir: false,
@@ -782,7 +783,7 @@ impl Default for Config {
             recent_files: Vec::new(),
             max_recent_files: 10,
             recent_files_in_submenu: false,
-            check_history_files: true,
+            check_history_files: false,
             recent_file_custom_length: -1,
             lang: String::new(),
             log_level: crate::logging::LogLevel::Info,
@@ -816,9 +817,9 @@ impl Default for Config {
             show_whitespace: false,
             show_eol: false,
             auto_close_brackets: false,
-            auto_close_parentheses: true,
-            auto_close_square_brackets: true,
-            auto_close_braces: true,
+            auto_close_parentheses: false,
+            auto_close_square_brackets: false,
+            auto_close_braces: false,
             edge_column: 0,
             scroll_beyond_last_line: true,
             multi_line_tab: false,
@@ -974,9 +975,7 @@ impl Config {
                 self.open_save_dir = OpenSaveDirMode::UserDefined;
             }
         }
-        if self.show_change_history_indicator && !self.show_change_history_margin {
-            self.show_change_history_margin = true;
-        }
+        self.tab_width = self.tab_width.clamp(1, 16);
         self.print_settings = self.print_settings.sanitized();
         self.schema_version = CONFIG_SCHEMA_VERSION;
         self
@@ -1200,7 +1199,8 @@ impl Config {
         ) {
             (false, false) => 0,
             (true, false) => 1,
-            (_, true) => 2,
+            (false, true) => 2,
+            (true, true) => 3,
         };
         out.push_str(&format!(
             "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" isChangeHistoryEnabled=\"{}\" rightClickKeepsSelection=\"{}\" lineCopyCutWithoutSelection=\"{}\" disableSelectedTextDragDrop=\"{}\" multiSelection=\"{}\" columnSel2MultiEdit=\"{}\" smoothFont=\"{}\" virtualSpace=\"{}\" />\n",
@@ -1331,6 +1331,7 @@ impl Config {
             SearchEngineChoice::Custom => 0,
             SearchEngineChoice::DuckDuckGo => 1,
             SearchEngineChoice::Google => 2,
+            SearchEngineChoice::Bing => 3,
             SearchEngineChoice::Yahoo => 4,
             SearchEngineChoice::StackOverflow => 5,
         };
@@ -1389,7 +1390,7 @@ impl Config {
             yesno(self.recent_files_in_submenu),
             self.recent_file_custom_length
         ));
-        for path in self.recent_files.iter().take(30) {
+        for path in self.recent_files.iter().take(self.max_recent_files.min(30)) {
             out.push_str(&format!(
                 "        <File filename=\"{}\" />\n",
                 xml_escape(&path.to_string_lossy())
@@ -1412,7 +1413,7 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Ok(size) = xml_attr(e, b"size").parse::<usize>()
                 && size > 0
             {
-                config.tab_width = size;
+                config.tab_width = size.clamp(1, 16);
             }
             if let Some(v) = xml_bool(e, b"replaceBySpace") {
                 config.use_spaces = v;
@@ -1522,9 +1523,13 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                     *field = v;
                 }
             }
-            if let Ok(mode) = xml_attr(e, b"isChangeHistoryEnabled").trim().parse::<u8>() {
-                config.show_change_history_margin = mode >= 1;
-                config.show_change_history_indicator = mode >= 2;
+            let change_mode = xml_attr(e, b"isChangeHistoryEnabled");
+            if let Ok(mode) = change_mode.trim().parse::<u8>() {
+                config.show_change_history_margin = mode == 1 || mode >= 3;
+                config.show_change_history_indicator = mode == 2 || mode >= 3;
+            } else if matches!(change_mode.as_str(), "yes" | "true" | "show") {
+                config.show_change_history_margin = true;
+                config.show_change_history_indicator = false;
             }
         }
         "openSaveDir" => {
@@ -1702,7 +1707,7 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 Ok(0) => config.search_engine = SearchEngineChoice::Custom,
                 Ok(1) => config.search_engine = SearchEngineChoice::DuckDuckGo,
                 Ok(2) => config.search_engine = SearchEngineChoice::Google,
-                Ok(3) => config.search_engine = SearchEngineChoice::Google,
+                Ok(3) => config.search_engine = SearchEngineChoice::Bing,
                 Ok(4) => config.search_engine = SearchEngineChoice::Yahoo,
                 Ok(5) => config.search_engine = SearchEngineChoice::StackOverflow,
                 _ => {}
@@ -1788,7 +1793,7 @@ fn apply_history_attrs(config: &mut Config, e: &quick_xml::events::BytesStart<'_
 
 fn apply_history_file(config: &mut Config, e: &quick_xml::events::BytesStart<'_>) {
     let filename = xml_attr(e, b"filename");
-    if !filename.is_empty() && config.recent_files.len() < 30 {
+    if !filename.is_empty() && config.recent_files.len() < config.max_recent_files.min(30) {
         config.recent_files.push(PathBuf::from(filename));
     }
 }
@@ -2487,5 +2492,64 @@ mod tests {
             }),
         );
         assert!(pdf.starts_with(b"%PDF"));
+    }
+
+    #[test]
+    fn serde_defaults_match_config_default() {
+        let parsed: Config = serde_json::from_str("{}").unwrap();
+        let default = Config::default();
+        assert_eq!(parsed.auto_close_brackets, default.auto_close_brackets);
+        assert_eq!(
+            parsed.auto_close_parentheses,
+            default.auto_close_parentheses
+        );
+        assert_eq!(
+            parsed.auto_close_square_brackets,
+            default.auto_close_square_brackets
+        );
+        assert_eq!(parsed.auto_close_braces, default.auto_close_braces);
+        assert_eq!(
+            parsed.scroll_beyond_last_line,
+            default.scroll_beyond_last_line
+        );
+        assert_eq!(parsed.show_wrap_marker, default.show_wrap_marker);
+        assert_eq!(
+            parsed.editing_right_click_keeps_selection,
+            default.editing_right_click_keeps_selection
+        );
+        assert_eq!(
+            parsed.editing_line_cut_copy_without_selection,
+            default.editing_line_cut_copy_without_selection
+        );
+        assert_eq!(
+            parsed.auto_completion_min_chars,
+            default.auto_completion_min_chars
+        );
+        assert_eq!(parsed.check_history_files, default.check_history_files);
+        assert_eq!(parsed.backslash_escape_sql, default.backslash_escape_sql);
+    }
+
+    #[test]
+    fn change_history_mode_roundtrips_all_four_states_and_bing_maps() {
+        for (margin, indicator, mode) in [
+            (false, false, "0"),
+            (true, false, "1"),
+            (false, true, "2"),
+            (true, true, "3"),
+        ] {
+            let c = Config {
+                show_change_history_margin: margin,
+                show_change_history_indicator: indicator,
+                search_engine: SearchEngineChoice::Bing,
+                ..Config::default()
+            };
+            let xml = c.to_xml();
+            assert!(xml.contains(&format!("isChangeHistoryEnabled=\"{mode}\"")));
+            assert!(xml.contains("searchEngineChoice=\"3\""));
+            let p = Config::from_xml(&xml);
+            assert_eq!(p.show_change_history_margin, margin);
+            assert_eq!(p.show_change_history_indicator, indicator);
+            assert_eq!(p.search_engine, SearchEngineChoice::Bing);
+        }
     }
 }

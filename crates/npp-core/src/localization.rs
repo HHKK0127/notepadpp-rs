@@ -371,6 +371,7 @@ impl Localization {
             ("settings.search_engine", "Search engine"),
             ("engine.duckduckgo", "DuckDuckGo"),
             ("engine.google", "Google"),
+            ("engine.bing", "Bing"),
             ("engine.yahoo", "Yahoo!"),
             ("engine.stackoverflow", "Stack Overflow"),
             ("engine.custom", "Custom"),
@@ -509,10 +510,6 @@ impl Localization {
             ("style.color", "Color (RRGGBB)"),
             ("dialog.print_preview", "Print Preview (page 1)"),
             ("about.port", "A Notepad++ (GPL-3.0) port to Rust + GPUI."),
-            (
-                "about.upstream",
-                "Upstream: github.com/notepad-plus-plus/notepad-plus-plus",
-            ),
             ("about.license", "License: GPL-3.0-or-later"),
             (
                 "about.upstream",

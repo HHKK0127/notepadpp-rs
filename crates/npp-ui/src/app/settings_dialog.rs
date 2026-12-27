@@ -1445,6 +1445,7 @@ impl NotepadApp {
                                             npp_core::config::SearchEngineChoice::Google,
                                             "engine.google",
                                         ),
+                                        (npp_core::config::SearchEngineChoice::Bing, "engine.bing"),
                                         (
                                             npp_core::config::SearchEngineChoice::Yahoo,
                                             "engine.yahoo",
