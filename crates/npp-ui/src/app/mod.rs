@@ -318,6 +318,7 @@ pub struct NotepadApp {
     // ---- find in files ---------------------------------------------------
     fif_open: bool,
     fif_pattern_input: gpui::Entity<TextInput>,
+    fif_replace_input: gpui::Entity<TextInput>,
     fif_dir_input: gpui::Entity<TextInput>,
     fif_filter_input: gpui::Entity<TextInput>,
     fif_results: Vec<npp_core::FileMatch>,
@@ -328,6 +329,8 @@ pub struct NotepadApp {
     fif_generation: u64,
     fif_recursive: bool,
     fif_include_hidden: bool,
+    /// Pending Replace in Files confirmation (upstream shows a modal prompt).
+    pending_fif_replace: Option<find_panels::FifReplaceRequest>,
     /// Search match count from the last Count action.
     match_count: Option<usize>,
     // ---- folder tree -----------------------------------------------------
@@ -498,6 +501,7 @@ impl NotepadApp {
             zen_mode: false,
             fif_open: false,
             fif_pattern_input: cx.new(|cx| TextInput::new("Find what", cx)),
+            fif_replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
             fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
             fif_filter_input: cx.new(|cx| TextInput::new("Filters", cx)),
             fif_results: Vec::new(),
@@ -506,6 +510,7 @@ impl NotepadApp {
             fif_generation: 0,
             fif_recursive,
             fif_include_hidden,
+            pending_fif_replace: None,
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
@@ -528,6 +533,7 @@ impl NotepadApp {
             app.find_input.clone(),
             app.replace_input.clone(),
             app.fif_pattern_input.clone(),
+            app.fif_replace_input.clone(),
             app.fif_dir_input.clone(),
             app.fif_filter_input.clone(),
         ] {
@@ -676,6 +682,7 @@ impl NotepadApp {
             || self.pending_reload.is_some()
             || self.pending_delete.is_some()
             || self.pending_huge_file.is_some()
+            || self.pending_fif_replace.is_some()
             || self.settings_open
             || self.ui_lang_open
             || self.keys_open
@@ -1438,6 +1445,9 @@ impl NotepadApp {
         } else if self.pending_huge_file.is_some() {
             self.pending_huge_file = None;
             cx.notify();
+        } else if self.pending_fif_replace.is_some() {
+            self.pending_fif_replace = None;
+            cx.notify();
         } else if self.style_dialog_open {
             self.style_dialog_open = false;
             self.focus_active(window, cx);
@@ -1749,6 +1759,9 @@ impl Render for NotepadApp {
         let pending_huge_file = self.pending_huge_file.clone();
         let huge_file_dialog =
             pending_huge_file.map(|path| self.render_huge_file_confirm(path, cx));
+        let pending_fif_replace = self.pending_fif_replace.clone();
+        let fif_replace_dialog =
+            pending_fif_replace.map(|request| self.render_fif_replace_confirm(request, cx));
         let rename_dialog = self.rename_open.then(|| self.render_rename_dialog(cx));
         let show_tab_menu = self.tab_menu.is_some();
         let tab_menu = show_tab_menu.then(|| self.render_tab_menu(window, cx));
@@ -1903,6 +1916,7 @@ impl Render for NotepadApp {
             .children(reload_dialog)
             .children(delete_dialog)
             .children(huge_file_dialog)
+            .children(fif_replace_dialog)
             .children(rename_dialog)
             .children(tab_menu)
     }

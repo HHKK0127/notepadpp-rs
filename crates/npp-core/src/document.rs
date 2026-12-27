@@ -38,6 +38,8 @@ pub struct Document {
     /// Markers found inside the file (Emacs/Vim variables, encoding tags).
     file_variables: FileVariables,
     original: Option<OriginalFile>,
+    /// Whether the last load lost bytes while decoding (invalid sequences).
+    lossy_decode: bool,
 }
 
 impl Default for Document {
@@ -58,6 +60,7 @@ impl Document {
             language: Language::plain(),
             file_variables: FileVariables::default(),
             original: None,
+            lossy_decode: false,
         }
     }
 
@@ -91,6 +94,7 @@ impl Document {
 
     fn from_bytes_decoded(bytes: &[u8], file_variables: FileVariables, encoding: Encoding) -> Self {
         let decoded = encoding::decode(bytes, encoding);
+        let lossy_decode = encoding::encode(&decoded, encoding) != bytes;
         let (text, line_endings) = eol::split_line_endings(&decoded);
         let eol = line_endings
             .first()
@@ -112,6 +116,7 @@ impl Document {
             language: Language::plain(),
             file_variables,
             original: Some(original),
+            lossy_decode,
         }
     }
 
@@ -187,6 +192,13 @@ impl Document {
         !encoding::can_encode(&text, self.encoding)
     }
 
+    /// Whether reading the original bytes lost information (invalid byte
+    /// sequences were replaced). Rewriting such a file in place would discard
+    /// the undecodable bytes, so bulk editors can refuse the change.
+    pub fn was_decoded_lossily(&self) -> bool {
+        self.lossy_decode
+    }
+
     /// Write the document to `path` and remember it as the document's path.
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> io::Result<()> {
         let path = path.as_ref();
@@ -220,6 +232,7 @@ impl Document {
             eol: self.eol,
             line_endings: self.line_endings.clone(),
         });
+        self.lossy_decode = false;
         Ok(())
     }
 
@@ -409,6 +422,19 @@ mod tests {
         assert_eq!(doc.encoding(), Encoding::CodePage(857));
         doc.save_to(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_lossy_decode_of_invalid_utf8() {
+        let dir = std::env::temp_dir().join(format!("npp-doc-lossydecode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.txt");
+        std::fs::write(&path, b"# coding: utf-8\nok\xff\n").unwrap();
+        let doc = Document::load(&path).unwrap();
+        assert!(doc.was_decoded_lossily());
+        let good = Document::from_text("ok\n");
+        assert!(!good.was_decoded_lossily());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

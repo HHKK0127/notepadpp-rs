@@ -130,6 +130,7 @@ impl NotepadApp {
             self.find_input.clone(),
             self.replace_input.clone(),
             self.fif_pattern_input.clone(),
+            self.fif_replace_input.clone(),
             self.fif_dir_input.clone(),
             self.fif_filter_input.clone(),
         ] {
@@ -181,6 +182,7 @@ impl NotepadApp {
             self.macro_name_input.clone(),
             self.run_command.clone(),
             self.fif_pattern_input.clone(),
+            self.fif_replace_input.clone(),
             self.fif_dir_input.clone(),
             self.fif_filter_input.clone(),
             self.keys_input.clone(),

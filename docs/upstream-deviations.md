@@ -111,13 +111,25 @@
 - Find in Files の走査オプション: サブフォルダ検索（fifRecuisive、既定 ON）と
   隠しフォルダ検索（fifInHiddenFolder、既定 OFF、未保存バッファにも適用）を
   パネルのトグルと config.xml の <FindHistory> へ対応
+- Find in Files の置換（Replace in Files）: 上流 FindReplaceDlg の
+  IDD_FINDINFILES_REPLACEINFILES / Notepad_plus::replaceInFilelist 相当。
+  確認ダイアログ（対象ディレクトリ・フィルタ表示）後に置換を実行し、
+  フィルタ・走査オプションを検索と同じ規則で適用する。
+  fif_prefer_disk=false（既定）では対象範囲の開いているタブをメモリ上で置換して保存し、
+  それ以外のディスクファイルをバックグラウンドで原子置換する。
+  fif_prefer_disk=true ではディスクファイルを置換し、変更されたクリーンな開きタブを再読込する。
+  開きタブも検索と同じ 5MB・バイナリ・VCS ディレクトリ除外に従う。
+  検出した文字コード・改行コード（行数が変わらない場合は混在改行も含む）を保持し、
+  コードページで表現不能な置換・ロスありデコードのファイル・読み取り専用タブ・
+  保存失敗は書き込まず未更新として件数報告する。2000 ファイル上限での打ち切りも表示する。
+  `npp-core::find::replace_in_files_filtered_with_options` とテストを追加。
 ```
 
 ### 残差（未実装）
 
 ```text
 - Project Panel 1/2/3 とプロジェクト横断検索（ProjectPanel）
-- Find in Files の置換・マーカー等の一部オプション
+- 検索 / Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
 ```
 
 ## 意図的な独自差分

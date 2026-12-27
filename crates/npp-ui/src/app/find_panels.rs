@@ -2,15 +2,45 @@
 
 use super::*;
 
+/// Replace in Files request captured when the confirmation dialog opens.
+#[derive(Clone)]
+pub(super) struct FifReplaceRequest {
+    pub(super) pattern: String,
+    pub(super) replacement: String,
+    pub(super) directory: String,
+    pub(super) filter_spec: String,
+    pub(super) opts: npp_core::SearchOptions,
+}
+
+fn normalize_fs_path(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+fn directory_is_usable(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    path.is_dir() && std::fs::read_dir(path).is_ok()
+}
+
 impl NotepadApp {
     /// Run Find in Files over the entered folder, in the background so the UI
     /// stays responsive (a spinner is shown while it runs).
     pub(super) fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
+        if self.fif_running {
+            self.fif_status = self.loc.get("fif.busy").to_string();
+            cx.notify();
+            return;
+        }
         let pattern = self.fif_pattern_input.read(cx).value().to_string();
         let dir = self.fif_dir_input.read(cx).value().trim().to_string();
         let filter_spec = self.fif_filter_input.read(cx).value().to_string();
         if pattern.trim().is_empty() || dir.is_empty() {
-            self.fif_status = "Enter a pattern and a folder".to_string();
+            self.fif_status = self.loc.get("fif.need_pattern_folder").to_string();
+            cx.notify();
+            return;
+        }
+        if !directory_is_usable(&dir) {
+            self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&dir]);
             cx.notify();
             return;
         }
@@ -23,7 +53,7 @@ impl NotepadApp {
         let _ = self.config.save();
         let opts = self.current_options(Direction::Forward);
         self.fif_running = true;
-        self.fif_status = "Searching…".to_string();
+        self.fif_status = self.loc.get("fif.searching").to_string();
         self.fif_results.clear();
         self.fif_generation = self.fif_generation.wrapping_add(1);
         let generation = self.fif_generation;
@@ -110,7 +140,8 @@ impl NotepadApp {
                     let mut seen = std::collections::HashSet::new();
                     matches.retain(|item| seen.insert((item.path.clone(), item.line)));
                 }
-                this.fif_status = format!("{} match(es)", matches.len());
+                this.fif_status =
+                    loc_format(this.loc.get("fif.matches"), &[&matches.len().to_string()]);
                 this.fif_results = matches;
                 this.fif_running = false;
                 cx.notify();
@@ -227,6 +258,310 @@ impl NotepadApp {
             .children(rows)
     }
 
+    /// Ask for confirmation before replacing across files (upstream
+    /// `replaceInFilesConfirmCheck`).
+    pub(super) fn request_replace_in_files(&mut self, cx: &mut Context<Self>) {
+        if self.fif_running {
+            self.fif_status = self.loc.get("fif.busy").to_string();
+            cx.notify();
+            return;
+        }
+        let pattern = self.fif_pattern_input.read(cx).value().to_string();
+        let replacement = self.fif_replace_input.read(cx).value().to_string();
+        let directory = self.fif_dir_input.read(cx).value().trim().to_string();
+        let filter_spec = self.fif_filter_input.read(cx).value().to_string();
+        if pattern.trim().is_empty() || directory.is_empty() {
+            self.fif_status = self.loc.get("fif.need_pattern_folder").to_string();
+            cx.notify();
+            return;
+        }
+        if !directory_is_usable(&directory) {
+            self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&directory]);
+            cx.notify();
+            return;
+        }
+        self.pending_fif_replace = Some(FifReplaceRequest {
+            pattern,
+            replacement,
+            directory,
+            filter_spec,
+            opts: self.current_options(Direction::Forward),
+        });
+        cx.notify();
+    }
+
+    pub(super) fn render_fif_replace_confirm(
+        &mut self,
+        request: FifReplaceRequest,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let filter_text = if request.filter_spec.trim().is_empty() {
+            "*.*".to_string()
+        } else {
+            request.filter_spec.clone()
+        };
+        let message = format!(
+            "{}\n\n{}\n\n{}\n\n{}",
+            self.loc.get("fif.replace_confirm_dir"),
+            request.directory,
+            self.loc.get("fif.replace_confirm_filetype"),
+            filter_text
+        );
+        div()
+            .id("fif-replace-backdrop")
+            .key_context("FifReplaceConfirm")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(520.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("fif.replace_confirm_title").to_string()),
+                    )
+                    .child(message)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "fif-replace-cancel",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.pending_fif_replace = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.ok").to_string(),
+                                "fif-replace-confirm",
+                                cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                                    let Some(request) = this.pending_fif_replace.take() else {
+                                        return;
+                                    };
+                                    this.do_replace_in_files(request, cx);
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    /// Replace in Files: open tabs in scope are replaced in memory and saved;
+    /// remaining files on disk are processed in the background (upstream
+    /// `Notepad_plus::replaceInFilelist`).
+    fn do_replace_in_files(&mut self, request: FifReplaceRequest, cx: &mut Context<Self>) {
+        let FifReplaceRequest {
+            pattern,
+            replacement,
+            directory,
+            filter_spec,
+            opts,
+        } = request;
+        self.config.push_find_history(&pattern);
+        if !replacement.is_empty() {
+            self.config.push_replace_history(&replacement);
+        }
+        let _ = self.config.save();
+        if let Err(err) = npp_core::find::replace_all("", &pattern, &replacement, &opts, None) {
+            self.fif_status = loc_format(self.loc.get("fif.replace_failed"), &[&err.to_string()]);
+            cx.notify();
+            return;
+        }
+        if !directory_is_usable(&directory) {
+            self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&directory]);
+            cx.notify();
+            return;
+        }
+        let filters = npp_core::FileFilter::parse(&filter_spec);
+        let walk = npp_core::WalkOptions {
+            recursive: self.fif_recursive,
+            include_hidden: self.fif_include_hidden,
+        };
+        let root = normalize_fs_path(std::path::Path::new(&directory));
+        let mut open_paths: Vec<PathBuf> = Vec::new();
+        let mut replaced_open = 0usize;
+        let mut changed_open_files = 0usize;
+        let mut unwritten_files = 0usize;
+        if !self.config.fif_prefer_disk {
+            for index in 0..self.tabs.len() {
+                let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) else {
+                    continue;
+                };
+                let Some(path) = view.read(cx).state.path().map(|p| p.to_path_buf()) else {
+                    continue;
+                };
+                let normalized = normalize_fs_path(&path);
+                let Ok(relative) = normalized.strip_prefix(&root) else {
+                    continue;
+                };
+                if !filters.allows_relative_path(relative) || !walk.allows_relative_path(relative) {
+                    continue;
+                }
+                open_paths.push(normalized);
+                let too_large = std::fs::metadata(&path)
+                    .map(|meta| meta.len() > 5 * 1024 * 1024)
+                    .unwrap_or(false);
+                if too_large || view.read(cx).state.text().contains('\0') {
+                    continue;
+                }
+                if view.read(cx).state.is_read_only() {
+                    unwritten_files += 1;
+                    continue;
+                }
+                let (encoding, before_fallback) = {
+                    let state = &view.read(cx).state;
+                    (state.encoding(), state.would_fallback_to_utf8())
+                };
+                let replacement_unencodable = encoding.is_code_page()
+                    && !npp_core::encoding::can_encode(&replacement, encoding);
+                let would_fallback = before_fallback
+                    || (replacement_unencodable && {
+                        let text = view.read(cx).state.text();
+                        npp_core::find::find_all(&text, &pattern, &opts, None)
+                            .map(|matches| !matches.is_empty())
+                            .unwrap_or(false)
+                    });
+                if would_fallback {
+                    unwritten_files += 1;
+                    continue;
+                }
+                let result = view.update(cx, |view, cx| {
+                    let result =
+                        view.state
+                            .replace_all_in_range(&pattern, &replacement, &opts, None);
+                    if matches!(result, Ok(count) if count > 0) {
+                        view.after_programmatic_change(cx);
+                    }
+                    result
+                });
+                match result {
+                    Ok(count) if count > 0 => {
+                        replaced_open += count;
+                        if self.save_tab_to_path(index, path, cx) {
+                            changed_open_files += 1;
+                        } else {
+                            unwritten_files += 1;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.fif_status =
+                            loc_format(self.loc.get("fif.replace_failed"), &[&err.to_string()]);
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        self.fif_running = true;
+        self.fif_status = self.loc.get("fif.replacing").to_string();
+        self.fif_generation = self.fif_generation.wrapping_add(1);
+        self.fif_results.clear();
+        let generation = self.fif_generation;
+        cx.notify();
+        let directory_for_search = directory.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    npp_core::replace_in_files_filtered_with_options(
+                        std::path::Path::new(&directory_for_search),
+                        &pattern,
+                        &replacement,
+                        &opts,
+                        &filters,
+                        walk,
+                        &open_paths,
+                        2000,
+                    )
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.fif_generation != generation {
+                    return;
+                }
+                this.fif_running = false;
+                match outcome {
+                    Ok(result) => {
+                        let total = replaced_open + result.total;
+                        let changed_files = changed_open_files + result.files.len();
+                        let failed_files = unwritten_files + result.failed.len();
+                        if this.config.fif_prefer_disk && !result.files.is_empty() {
+                            let changed: std::collections::HashSet<PathBuf> = result
+                                .files
+                                .iter()
+                                .map(|file| normalize_fs_path(&file.path))
+                                .collect();
+                            let indices: Vec<usize> = this
+                                .tabs
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(index, tab)| {
+                                    let view = tab.view.read(cx);
+                                    if view.state.is_dirty() || view.state.is_read_only() {
+                                        return None;
+                                    }
+                                    let path = view.state.path()?;
+                                    changed.contains(&normalize_fs_path(path)).then_some(index)
+                                })
+                                .collect();
+                            for index in indices {
+                                this.reload_tab_from_disk(index, cx);
+                            }
+                        }
+                        let mut message = if total == 1 {
+                            this.loc.get("fif.replaced_one").to_string()
+                        } else {
+                            loc_format(this.loc.get("fif.replaced_many"), &[&total.to_string()])
+                        };
+                        if failed_files > 0 {
+                            message.push_str(&loc_format(
+                                this.loc.get("fif.replace_failed_files"),
+                                &[&failed_files.to_string()],
+                            ));
+                        }
+                        if result.truncated {
+                            message.push_str(this.loc.get("fif.replace_truncated"));
+                        }
+                        if changed_files > 0 {
+                            npp_core::logging::info(
+                                "find",
+                                format!("replace in files changed {changed_files} file(s)"),
+                            );
+                        }
+                        this.fif_status = message;
+                    }
+                    Err(err) => {
+                        this.fif_status =
+                            loc_format(this.loc.get("fif.replace_failed"), &[&err.to_string()]);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn render_fif_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let input_box = |input: gpui::Entity<TextInput>| {
             div()
@@ -318,6 +653,23 @@ impl NotepadApp {
             .child(row(
                 self.loc.get("find.label"),
                 input_box(self.fif_pattern_input.clone()).into_any_element(),
+            ))
+            .child(row(
+                self.loc.get("find.replace_label"),
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.0))
+                    .child(input_box(self.fif_replace_input.clone()))
+                    .child(panel_button(
+                        self.loc.get("fif.replace").to_string(),
+                        "fif-replace",
+                        cx.listener(|this, _: &ClickEvent, _window, cx| {
+                            this.request_replace_in_files(cx);
+                        }),
+                    ))
+                    .into_any_element(),
             ))
             .child(row(
                 self.loc.get("fif.filter"),

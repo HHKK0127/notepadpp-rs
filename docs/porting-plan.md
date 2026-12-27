@@ -303,6 +303,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
 
+### M28: Replace in Files
+- `replace_in_files_filtered_with_options` を追加（確認済みのパターン・置換語・フィルタ・走査オプションでディスクファイルを原子置換。検出文字コード/EOL を保持し、開いているタブは `skip_paths` で除外可能、失敗ファイルと打ち切りフラグを返す。コードページで表現不能な置換・ロスありデコードは書き込みを拒否）。
+- Find in Files パネルに Replace with 欄と Replace in Files ボタンを追加。実行前に上流同様の確認ダイアログを表示し、`fif_prefer_disk=false` では開いているタブをメモリ上で置換・保存して残りをバックグラウンドで置換、`fif_prefer_disk=true` ではディスク置換後にクリーンなタブを再読込。ディレクトリ検証・実行中ガード・未更新件数・上限打ち切りをステータスへ表示。テストは regex キャプチャ・UTF-16・混在改行・除外/スキップ・不正 regex・上限打ち切り・文字コード拒否を検証。
+
 ### M27: Find in Files 走査オプション
 - `WalkOptions`（サブフォルダ検索・隠しフォルダ検索）を追加し、`find_in_files_filtered_with_options` で走査。Find in Files パネルにトグルを追加し、未保存バッファの検索にも適用。`config.xml` の `<FindHistory fifRecuisive fifInHiddenFolder>` と相互変換。
 

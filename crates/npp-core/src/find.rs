@@ -177,6 +177,27 @@ pub struct FileMatch {
     pub text: String,
 }
 
+/// One file changed by [`replace_in_files_filtered_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileReplace {
+    pub path: std::path::PathBuf,
+    pub count: usize,
+}
+
+/// Outcome of a Replace in Files run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReplaceInFilesResult {
+    /// Files whose contents were rewritten, with the number of replacements.
+    pub files: Vec<FileReplace>,
+    /// Total number of replaced occurrences across all files.
+    pub total: usize,
+    /// Files whose replacement could not be written (e.g. permission errors,
+    /// lossy/fallback encoding) or was refused to avoid corrupting bytes.
+    pub failed: Vec<std::path::PathBuf>,
+    /// True when the walk stopped at `max_files` with files left unprocessed.
+    pub truncated: bool,
+}
+
 /// Find in Files traversal options (`isRecursive` / `isInHiddenDir` in upstream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkOptions {
@@ -202,6 +223,10 @@ impl WalkOptions {
         for component in relative.components() {
             let name = component.as_os_str().to_string_lossy();
             components += 1;
+            // VCS directories are always skipped by `walk_files`.
+            if matches!(name.as_ref(), ".git" | ".svn" | ".hg" | ".bzr") {
+                return false;
+            }
             if !self.include_hidden && name.starts_with('.') {
                 return false;
             }
@@ -430,6 +455,105 @@ pub fn find_in_files_filtered_with_options(
         true
     });
     out
+}
+
+/// Replace every match in text files under `root`.
+///
+/// Mirrors upstream `Notepad_plus::replaceInFilelist`: files matching the
+/// filters and walk options are decoded with their detected encoding and EOL,
+/// rewritten atomically only when at least one match was replaced, and paths
+/// in `skip_paths` (normally open editor tabs handled in memory) are left
+/// untouched. Binary files, files larger than 5 MB and unreadable files are
+/// skipped like [`find_in_files`]. Invalid patterns return [`FindError`].
+#[allow(clippy::too_many_arguments)]
+pub fn replace_in_files_filtered_with_options(
+    root: &std::path::Path,
+    pattern: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+    filters: &FileFilter,
+    walk: WalkOptions,
+    skip_paths: &[std::path::PathBuf],
+    max_files: usize,
+) -> Result<ReplaceInFilesResult, FindError> {
+    // Validate the pattern even when no file matches the filters.
+    replace_all("", pattern, replacement, opts, None)?;
+    let mut result = ReplaceInFilesResult::default();
+    if pattern.is_empty() {
+        return Err(FindError::EmptyPattern);
+    }
+    let skip: std::collections::HashSet<std::path::PathBuf> = skip_paths
+        .iter()
+        .map(|path| normalized_path(path))
+        .collect();
+    let mut files = 0usize;
+    walk_files(root, filters, walk, &mut |path| {
+        if files >= max_files {
+            result.truncated = true;
+            return false;
+        }
+        if !skip.is_empty() && skip.contains(&normalized_path(path)) {
+            return true;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            return true;
+        };
+        if meta.len() > 5 * 1024 * 1024 {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return true;
+        };
+        let detected = crate::encoding::detect_encoding(&bytes);
+        let is_utf16 = matches!(
+            detected,
+            crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
+        );
+        if bytes.contains(&0) && !is_utf16 {
+            return true;
+        }
+        files += 1;
+        let Ok(mut doc) = crate::document::Document::load(path) else {
+            return true;
+        };
+        let old_line_endings = doc.line_endings().to_vec();
+        let Ok((new_text, count)) = replace_all(doc.text(), pattern, replacement, opts, None)
+        else {
+            return true;
+        };
+        if count == 0 {
+            return true;
+        }
+        let newline_count = new_text.bytes().filter(|&b| b == b'\n').count();
+        doc.set_text(new_text);
+        // Keep mixed EOLs when replacements do not change the line count.
+        if old_line_endings.len() == newline_count {
+            doc.set_line_endings(old_line_endings);
+        }
+        // Refuse rewrites that would silently change encoding or discard
+        // bytes that could not be decoded.
+        if doc.would_fallback_to_utf8() || doc.was_decoded_lossily() {
+            result.failed.push(path.to_path_buf());
+            return true;
+        }
+        match doc.save_to(path) {
+            Ok(()) => {
+                result.total += count;
+                result.files.push(FileReplace {
+                    path: path.to_path_buf(),
+                    count,
+                });
+            }
+            Err(_) => result.failed.push(path.to_path_buf()),
+        }
+        true
+    });
+    Ok(result)
+}
+
+fn normalized_path(path: &std::path::Path) -> std::path::PathBuf {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Depth-first walk of `dir`, calling `visit` for each file. `visit` returns
@@ -1001,6 +1125,173 @@ mod tests {
         assert_eq!(non_recursive.len(), 1, "{non_recursive:?}");
         assert!(non_recursive[0].path.ends_with("a.txt"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_rewrites_matching_files_and_preserves_formatting() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let crlf = dir.join("a.txt");
+        std::fs::write(&crlf, b"foo\r\nbar\nfoo").unwrap();
+        let excluded = dir.join("b.log");
+        std::fs::write(&excluded, "foo\n").unwrap();
+        let nested = dir.join("sub/c.txt");
+        std::fs::write(&nested, "foo\n").unwrap();
+        let skipped = dir.join("skip.txt");
+        std::fs::write(&skipped, "foo\n").unwrap();
+
+        let opts = SearchOptions::default();
+        let filters = FileFilter::parse("*.txt");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            "foo",
+            "baz",
+            &opts,
+            &filters,
+            WalkOptions::default(),
+            std::slice::from_ref(&skipped),
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 3, "{result:?}");
+        assert!(result.failed.is_empty());
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(std::fs::read(&crlf).unwrap(), b"baz\r\nbar\nbaz");
+        assert_eq!(std::fs::read_to_string(&excluded).unwrap(), "foo\n");
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "baz\n");
+        assert_eq!(std::fs::read_to_string(&skipped).unwrap(), "foo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_regex_captures_and_utf16() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-replace-re-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let regex_file = dir.join("caps.txt");
+        std::fs::write(&regex_file, "a1 b22\n").unwrap();
+        let utf16_file = dir.join("wide.txt");
+        std::fs::write(&utf16_file, [0xFF, 0xFE, b'f', 0, b'o', 0, b'o', 0]).unwrap();
+
+        let opts = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"(\w)(\d+)",
+            "$1[$2]",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2, "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&regex_file).unwrap(),
+            "a[1] b[22]\n"
+        );
+        assert_eq!(
+            std::fs::read(&utf16_file).unwrap(),
+            [0xFF, 0xFE, b'f', 0, b'o', 0, b'o', 0]
+        );
+
+        let literal = SearchOptions::default();
+        replace_in_files_filtered_with_options(
+            &dir,
+            "foo",
+            "bar",
+            &literal,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&utf16_file).unwrap(),
+            [0xFF, 0xFE, b'b', 0, b'a', 0, b'r', 0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_rejects_invalid_regex_without_writing() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-replace-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "foo\n").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let err = replace_in_files_filtered_with_options(
+            &dir,
+            "(",
+            "bar",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "foo\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_in_files_reports_truncation_and_refuses_encoding_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("npp-fif-replace-limit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(name), "foo\n").unwrap();
+        }
+        let opts = SearchOptions::default();
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            "foo",
+            "bar",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            1,
+        )
+        .unwrap();
+        assert!(result.truncated);
+        assert_eq!(result.files.len(), 1);
+
+        let fallback_dir =
+            std::env::temp_dir().join(format!("npp-fif-replace-fb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fallback_dir);
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        let cp = fallback_dir.join("cp.txt");
+        let original = b"# coding: windows-1252\nfoo\n";
+        std::fs::write(&cp, original).unwrap();
+        let result = replace_in_files_filtered_with_options(
+            &fallback_dir,
+            "foo",
+            "日本",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 0);
+        assert_eq!(result.failed, vec![cp.clone()]);
+        assert_eq!(std::fs::read(&cp).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&fallback_dir);
     }
 
     #[test]
