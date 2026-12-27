@@ -487,7 +487,10 @@ impl NotepadApp {
         let has_goto = options.goto.is_some();
         let has_diff = options.diff.is_some();
         if files.is_empty() && !has_goto && !has_diff {
-            if app.config.remember_last_session && app.restore_session(cx) {
+            if app.config.remember_last_session
+                && !app.config.multi_instance
+                && app.restore_session(cx)
+            {
                 // Restored the previous session.
             } else {
                 app.new_tab(cx);
@@ -666,10 +669,11 @@ impl NotepadApp {
     /// Backup key for a tab: its path, or `untitled-<n>`.
     fn backup_key(&self, tab: &Tab, cx: &Context<Self>) -> String {
         let view = tab.view.read(cx);
-        match view.state.path() {
+        let base = match view.state.path() {
             Some(path) => path.to_string_lossy().to_string(),
             None => format!("untitled-{}", tab.untitled_id),
-        }
+        };
+        format!("{base}\u{1f}{}", tab.doc_id)
     }
 
     /// Write backups for dirty tabs and remove them for clean tabs.
@@ -683,6 +687,16 @@ impl NotepadApp {
                 let v = view.read(cx);
                 (v.state.is_dirty(), v.state.text())
             };
+            let legacy_key = {
+                let v = view.read(cx);
+                match v.state.path() {
+                    Some(path) => path.to_string_lossy().to_string(),
+                    None => format!("untitled-{}", tab.untitled_id),
+                }
+            };
+            if legacy_key != key {
+                let _ = self.backups.remove(&legacy_key);
+            }
             if dirty {
                 if let Err(err) = self.backups.write(&key, &text) {
                     ok = false;
@@ -716,7 +730,8 @@ impl NotepadApp {
                     continue;
                 }
             };
-            let path = PathBuf::from(self.backups.read_path_key(&entry_path).unwrap_or_default());
+            let raw_key = self.backups.read_path_key(&entry_path).unwrap_or_default();
+            let path = PathBuf::from(raw_key.split('\u{1f}').next().unwrap_or(&raw_key));
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
             let existing = self

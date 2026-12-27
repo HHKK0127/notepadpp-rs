@@ -270,6 +270,8 @@ pub struct Lexer {
     /// Whether SQL dollar-quoted strings (`$$…$$`, `$tag$…$tag$`) are
     /// recognised (`sql`).
     sql_dollar: bool,
+    /// Whether backslash escapes quotes in SQL strings.
+    sql_backslash_escape: bool,
     /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
@@ -361,6 +363,7 @@ impl Lexer {
             php_heredoc: language.name() == "php",
             lua_long: language.name().starts_with("lua"),
             sql_dollar: language.name().starts_with("sql") || language.name() == "mssql",
+            sql_backslash_escape: sql_backslash_escape_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             backtick_raw: matches!(
@@ -428,6 +431,7 @@ impl Lexer {
             php_heredoc: false,
             lua_long: false,
             sql_dollar: false,
+            sql_backslash_escape: true,
             rust_lifetime: false,
             rust_raw_string: false,
             backtick_raw: false,
@@ -1105,7 +1109,7 @@ impl Lexer {
         let mut j = start + 1;
         let sql_mode = self.sql_dollar;
         while j < n {
-            if chars[j] == '\\' && (!sql_mode || sql_backslash_escape_enabled()) {
+            if chars[j] == '\\' && (!sql_mode || self.sql_backslash_escape) {
                 j += 2;
                 continue;
             }
@@ -2771,6 +2775,7 @@ mod tests {
             php_heredoc: false,
             lua_long: false,
             sql_dollar: false,
+            sql_backslash_escape: true,
             rust_lifetime: false,
             rust_raw_string: false,
             backtick_raw: false,

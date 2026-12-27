@@ -310,6 +310,18 @@ fn portable_config_dir() -> Option<PathBuf> {
     None
 }
 
+fn cached_cloud_choice(base: &Path) -> Option<PathBuf> {
+    static CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let choice = base.join("cloud").join("choice");
+            let text = fs::read_to_string(choice).ok()?;
+            let path = PathBuf::from(text.trim());
+            path.is_dir().then_some(path)
+        })
+        .clone()
+}
+
 fn default_config_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(appdata) = std::env::var_os("APPDATA") {
@@ -886,12 +898,8 @@ impl Config {
             return dir;
         }
         let base = default_config_dir();
-        let choice = base.join("cloud").join("choice");
-        if let Ok(path) = fs::read_to_string(&choice) {
-            let path = PathBuf::from(path.trim());
-            if path.is_dir() {
-                return path;
-            }
+        if let Some(path) = cached_cloud_choice(&base) {
+            return path;
         }
         base
     }

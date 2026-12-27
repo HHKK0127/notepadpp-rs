@@ -560,25 +560,7 @@ impl NotepadApp {
             selected
         } else if self.config.fill_find_select_caret {
             let view = view.read(cx);
-            let state = &view.state;
-            let selection = state.selection();
-            let all = state.text();
-            let chars: Vec<char> = all.chars().collect();
-            let pos = selection.0.min(chars.len());
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
-            if pos < chars.len() && !is_word(chars[pos]) {
-                String::new()
-            } else {
-                let mut start = pos;
-                while start > 0 && is_word(chars[start - 1]) {
-                    start -= 1;
-                }
-                let mut end = pos;
-                while end < chars.len() && is_word(chars[end]) {
-                    end += 1;
-                }
-                chars[start..end].iter().collect()
-            }
+            word_at_cursor(&view.state)
         } else {
             return;
         };
@@ -687,29 +669,7 @@ impl NotepadApp {
             let state = &view.state;
             let mut text = state.selected_text();
             if text.is_empty() {
-                let selection = state.selection();
-                let all = state.text();
-                let chars: Vec<char> = all.chars().collect();
-                let pos = selection.0.min(chars.len());
-                let is_word = |c: char| c.is_alphanumeric() || c == '_';
-                let anchor = if pos < chars.len() && is_word(chars[pos]) {
-                    Some(pos)
-                } else if pos > 0 && is_word(chars[pos - 1]) {
-                    Some(pos - 1)
-                } else {
-                    None
-                };
-                if let Some(anchor) = anchor {
-                    let mut start = anchor;
-                    while start > 0 && is_word(chars[start - 1]) {
-                        start -= 1;
-                    }
-                    let mut end = anchor + 1;
-                    while end < chars.len() && is_word(chars[end]) {
-                        end += 1;
-                    }
-                    text = chars[start..end].iter().collect();
-                }
+                text = word_at_cursor(state);
             }
             text.trim().to_string()
         };
@@ -1003,4 +963,35 @@ fn format_datetime_local(template: &str) -> String {
         }
     }
     out
+}
+/// Extract the word at the caret using only the current line text.
+fn word_at_cursor(state: &npp_editor::EditorState) -> String {
+    let pos = state.selection().0;
+    let (line, col) = state.line_col_for_char(pos);
+    let Some((start, end)) = state.line_char_range(line) else {
+        return String::new();
+    };
+    let line_text = state.text_in_char_range(start, end);
+    let chars: Vec<char> = line_text.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let col = col.min(chars.len());
+    let anchor = if col < chars.len() && is_word(chars[col]) {
+        Some(col)
+    } else if col > 0 && is_word(chars[col - 1]) {
+        Some(col - 1)
+    } else {
+        None
+    };
+    let Some(anchor) = anchor else {
+        return String::new();
+    };
+    let mut left = anchor;
+    while left > 0 && is_word(chars[left - 1]) {
+        left -= 1;
+    }
+    let mut right = anchor + 1;
+    while right < chars.len() && is_word(chars[right]) {
+        right += 1;
+    }
+    chars[left..right].iter().collect()
 }

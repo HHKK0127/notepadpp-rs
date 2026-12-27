@@ -104,6 +104,9 @@ impl NotepadApp {
 
     /// Restore the previous session (tabs, cursors, split state).
     pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.config.multi_instance {
+            return false;
+        }
         let Some(session) = npp_core::Session::load() else {
             return false;
         };
@@ -126,7 +129,7 @@ impl NotepadApp {
 
     /// Persist the current session.
     pub(super) fn save_session(&self, cx: &Context<Self>) {
-        if !self.config.remember_last_session {
+        if !self.config.remember_last_session || self.config.multi_instance {
             return;
         }
         let session = self.current_session(cx);

@@ -101,6 +101,7 @@ impl NotepadApp {
             .read(cx)
             .value()
             .to_string();
+        let cloud_changed = self.settings_draft.cloud_path.trim() != self.config.cloud_path.trim();
         if let Err(err) = npp_core::Config::set_cloud_choice(&self.settings_draft.cloud_path) {
             npp_core::logging::error("settings", format!("failed to update cloud choice: {err}"));
             self.status_message = Some(format!("Cloud path error: {err}"));
@@ -139,7 +140,17 @@ impl NotepadApp {
         self.settings_open = false;
         self.settings_picker = SettingsPicker::None;
         self.status_message = Some(match saved {
-            Ok(()) => self.loc.get("settings.saved").to_string(),
+            Ok(()) => {
+                if cloud_changed {
+                    format!(
+                        "{} ({})",
+                        self.loc.get("settings.saved"),
+                        self.loc.get("settings.restart_cloud")
+                    )
+                } else {
+                    self.loc.get("settings.saved").to_string()
+                }
+            }
             Err(err) => format!("{}: {err}", self.loc.get("settings.applied_not_saved")),
         });
         self.focus_active(window, cx);

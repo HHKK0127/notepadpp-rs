@@ -414,6 +414,7 @@ impl Localization {
             ("section.logging", "Logging"),
             ("settings.log_enabled", "Write log file"),
             ("settings.saved", "Settings saved"),
+            ("settings.restart_cloud", "cloud path applies after restart"),
             (
                 "settings.applied_not_saved",
                 "Settings applied but not saved",
