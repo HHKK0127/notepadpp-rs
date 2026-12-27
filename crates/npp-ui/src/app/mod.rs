@@ -911,7 +911,7 @@ impl NotepadApp {
                 None => (record.key.as_str(), None),
             };
             let untitled_base = (!path.is_absolute()).then(|| key_base.to_string());
-            if !path.is_absolute() && self.session_saved_at > 0 && stamp < self.session_saved_at {
+            if !path.is_absolute() && self.session_saved_at > 0 && stamp <= self.session_saved_at {
                 // The session already holds newer text than this untitled
                 // backup; discard it instead of creating a stale ghost tab.
                 old_entries.push(entry_path);
