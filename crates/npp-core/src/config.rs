@@ -1189,8 +1189,16 @@ impl Config {
             "        <GUIConfig name=\"NewDocDefaultSettings\" format=\"{eol}\" encoding=\"{uni}\" lang=\"{lang_id}\" codepage=\"{codepage}\" useContentAsTabName=\"{}\" />\n",
             yesno(self.use_first_line_as_tab_name)
         ));
+        let change_history_mode = match (
+            self.show_change_history_margin,
+            self.show_change_history_indicator,
+        ) {
+            (false, false) => 0,
+            (true, false) => 1,
+            (_, true) => 2,
+        };
         out.push_str(&format!(
-            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" />\n",
+            "        <GUIConfig name=\"ScintillaPrimaryView\" lineNumberMargin=\"{}\" lineNumberDynamicWidth=\"{}\" bookMarkMargin=\"{}\" Wrap=\"{}\" scrollBeyondLastLine=\"{}\" wrapSymbolShow=\"{}\" whiteSpaceShow=\"{}\" eolShow=\"{}\" edgeMultiColumnPos=\"{}\" borderEdge=\"{}\" currentLineIndicator=\"{}\" currentLineFrameWidth=\"{}\" isChangeHistoryEnabled=\"{}\" rightClickKeepsSelection=\"{}\" lineCopyCutWithoutSelection=\"{}\" disableSelectedTextDragDrop=\"{}\" multiSelection=\"{}\" columnSel2MultiEdit=\"{}\" smoothFont=\"{}\" virtualSpace=\"{}\" />\n",
             showhide(self.show_line_numbers),
             yesno(self.line_number_dynamic_width),
             showhide(self.show_bookmark_margin),
@@ -1202,7 +1210,15 @@ impl Config {
             edge,
             yesno(self.show_border_edge),
             self.highlight_active_line.xml_value(),
-            self.highlight_active_line_frame_width.clamp(1, 6)
+            self.highlight_active_line_frame_width.clamp(1, 6),
+            change_history_mode,
+            yesno(self.editing_right_click_keeps_selection),
+            yesno(self.editing_line_cut_copy_without_selection),
+            yesno(self.editing_disable_selected_text_drag_drop),
+            yesno(self.editing_multi_editing),
+            yesno(self.editing_column_to_multi_editing),
+            yesno(self.editing_smooth_font),
+            yesno(self.editing_virtual_space)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"openSaveDir\" value=\"{}\" defaultDirPath=\"{}\" lastUsedDirPath=\"{}\" />\n",
@@ -1257,6 +1273,15 @@ impl Config {
             yesno(self.find_dialog_always_visible),
             self.fill_find_threshold.clamp(1, 16383),
             yesno(self.fill_find_dir_from_active_doc)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"FinderConfig\" wrappedLines=\"no\" purgeBeforeEverySearch=\"no\" showOnlyOneEntryPerFoundLine=\"{}\" FiF_ignoreunsavedChangesInOpenedFiles=\"{}\" />\n",
+            yesno(self.find_show_once_per_found_line),
+            yesno(self.fif_prefer_disk)
+        ));
+        out.push_str(&format!(
+            "        <GUIConfig name=\"langsExcluded\" langMenuCompact=\"{}\" />\n",
+            yesno(self.language_menu_compact)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"insertDateTime\" customizedFormat=\"{}\" reverseDefaultOrder=\"{}\" />\n",
@@ -1467,6 +1492,35 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Some(v) = xml_bool(e, b"borderEdge") {
                 config.show_border_edge = v;
             }
+            for (attr, field) in [
+                (
+                    b"rightClickKeepsSelection" as &[u8],
+                    &mut config.editing_right_click_keeps_selection as &mut bool,
+                ),
+                (
+                    b"lineCopyCutWithoutSelection",
+                    &mut config.editing_line_cut_copy_without_selection,
+                ),
+                (
+                    b"disableSelectedTextDragDrop",
+                    &mut config.editing_disable_selected_text_drag_drop,
+                ),
+                (b"multiSelection", &mut config.editing_multi_editing),
+                (
+                    b"columnSel2MultiEdit",
+                    &mut config.editing_column_to_multi_editing,
+                ),
+                (b"smoothFont", &mut config.editing_smooth_font),
+                (b"virtualSpace", &mut config.editing_virtual_space),
+            ] {
+                if let Some(v) = xml_bool(e, attr) {
+                    *field = v;
+                }
+            }
+            if let Ok(mode) = xml_attr(e, b"isChangeHistoryEnabled").trim().parse::<u8>() {
+                config.show_change_history_margin = mode >= 1;
+                config.show_change_history_indicator = mode >= 2;
+            }
         }
         "openSaveDir" => {
             if let Some(mode) = OpenSaveDirMode::from_str_loose(&xml_attr(e, b"value")) {
@@ -1656,6 +1710,19 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
         "MISC" => {
             if let Some(v) = xml_bool(e, b"backSlashIsEscapeCharacterForSql") {
                 config.backslash_escape_sql = v;
+            }
+        }
+        "FinderConfig" => {
+            if let Some(v) = xml_bool(e, b"showOnlyOneEntryPerFoundLine") {
+                config.find_show_once_per_found_line = v;
+            }
+            if let Some(v) = xml_bool(e, b"FiF_ignoreunsavedChangesInOpenedFiles") {
+                config.fif_prefer_disk = v;
+            }
+        }
+        "langsExcluded" => {
+            if let Some(v) = xml_bool(e, b"langMenuCompact") {
+                config.language_menu_compact = v;
             }
         }
         "TabBar" => {
