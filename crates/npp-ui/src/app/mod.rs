@@ -26,6 +26,7 @@ mod macro_dialogs;
 mod menu_ui;
 mod modal_dialogs;
 mod print_dialog;
+mod project_panel;
 mod remote_panel;
 mod search_actions;
 mod settings_actions;
@@ -329,6 +330,7 @@ pub struct NotepadApp {
     fif_generation: u64,
     fif_recursive: bool,
     fif_include_hidden: bool,
+    fif_project_panels: [bool; 3],
     /// Pending Replace in Files confirmation (upstream shows a modal prompt).
     pending_fif_replace: Option<find_panels::FifReplaceRequest>,
     /// Search match count from the last Count action.
@@ -344,6 +346,10 @@ pub struct NotepadApp {
     folder_root: Option<PathBuf>,
     folder_expanded: std::collections::BTreeSet<PathBuf>,
     folder_open: bool,
+    // ---- project panels 1/2/3 -------------------------------------------
+    project_panels: [project_panel::ProjectPanelState; 3],
+    project_panels_open: [bool; 3],
+    active_project_panel: usize,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -375,6 +381,8 @@ impl NotepadApp {
         let config = Config::load();
         let fif_recursive = config.fif_recursive;
         let fif_include_hidden = config.fif_include_hidden;
+        let fif_project_panels = config.fif_project_panels;
+        let project_panel_workspaces = config.project_panel_workspaces.clone();
         npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         theme::apply(config.theme, system_is_dark(cx));
         let loc = load_localization(&config);
@@ -510,6 +518,7 @@ impl NotepadApp {
             fif_generation: 0,
             fif_recursive,
             fif_include_hidden,
+            fif_project_panels,
             pending_fif_replace: None,
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
@@ -521,6 +530,11 @@ impl NotepadApp {
             folder_root: None,
             folder_expanded: std::collections::BTreeSet::new(),
             folder_open: false,
+            project_panels: std::array::from_fn(|index| {
+                project_panel::ProjectPanelState::from_config_path(&project_panel_workspaces[index])
+            }),
+            project_panels_open: [false; 3],
+            active_project_panel: 0,
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -1772,6 +1786,8 @@ impl Render for NotepadApp {
         let char_dialog = self.char_panel_open.then(|| self.render_char_panel(cx));
         let folder_panel = (self.folder_open && self.folder_root.is_some() && !self.zen_mode)
             .then(|| self.render_folder_panel(cx));
+        let project_panel = (self.any_project_panel_open() && !self.zen_mode)
+            .then(|| self.render_project_panel(cx));
         let goto_dialog = self.goto_open.then(|| self.render_goto_dialog(cx));
         let status_menu = self
             .status_menu
@@ -1883,6 +1899,7 @@ impl Render for NotepadApp {
                     .flex_row()
                     .overflow_hidden()
                     .children(folder_panel)
+                    .children(project_panel)
                     .child(self.render_editor_area(cx))
                     .children(outline_panel)
                     .children(document_map),

@@ -303,6 +303,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
 
+### M29: Project Panel とプロジェクト横断検索
+- `npp-core::project` を追加: `<NotepadPlus><Project><Folder><File>` 形式のプロジェクトワークスペース XML の読み書き（相対/絶対パス解決、ネストフォルダ、名前・フォルダ編集ヘルパー）、ディレクトリからの再帰ツリー作成（隠しファイル/フォルダとシンボリックリンクを除外）、ファイル列挙と `FileFilter` 適用。テストで XML 往復・フィルタ・編集ヘルパー・ディレクトリ走査を検証。
+- Project Panel 1/2/3 を `npp-ui` に追加（View メニュー、左パネル、3 パネル切替）。New/Open/Save/Save As/Reload、Add Project/Folder/Files/Directory、Remove、Find in Projects、ファイルを開く操作を実装。読み込み失敗時の空上書きを拒否、非同期追加の revision 検証、ディレクトリ追加の隠しファイル/シンボリックリンク除外、ツリーのスクロールに対応。`npp-core::config` の `project_panel_workspaces` と `fif_project_panels` を追加し、`config.xml` の `<ProjectPanels>` と `<FindHistory fifProjectPanel1..3>` を相互変換。
+- Find in Files に Project 1/2/3 トグルを追加。`find_in_files_list` / `replace_in_files_list` を追加し、選択パネルのファイルに対してワークスペース基準の相対パスでフィルタ（`!\dir` / `!+\dir` 含む）・走査オプション・未保存バッファ方針・確認ダイアログ・置換の安全装置をディレクトリ検索と共通で適用。
+- 残差: Project Panel の rename/move/drag/Modify File Path/Save a Copy、終了時の dirty 確認、存在しないファイルのアイコン表示、未知の XML 要素・属性の保持。
+
 ### M28: Replace in Files
 - `replace_in_files_filtered_with_options` を追加（確認済みのパターン・置換語・フィルタ・走査オプションでディスクファイルを原子置換。検出文字コード/EOL を保持し、開いているタブは `skip_paths` で除外可能、失敗ファイルと打ち切りフラグを返す。コードページで表現不能な置換・ロスありデコードは書き込みを拒否）。
 - Find in Files パネルに Replace with 欄と Replace in Files ボタンを追加。実行前に上流同様の確認ダイアログを表示し、`fif_prefer_disk=false` では開いているタブをメモリ上で置換・保存して残りをバックグラウンドで置換、`fif_prefer_disk=true` ではディスク置換後にクリーンなタブを再読込。ディレクトリ検証・実行中ガード・未更新件数・上限打ち切りをステータスへ表示。テストは regex キャプチャ・UTF-16・混在改行・除外/スキップ・不正 regex・上限打ち切り・文字コード拒否を検証。

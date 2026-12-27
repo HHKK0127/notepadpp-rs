@@ -31,6 +31,7 @@ pub mod outline;
 pub mod path_codec;
 pub mod pdf;
 pub mod position;
+pub mod project;
 pub mod remote;
 pub mod session;
 pub mod spell;
@@ -51,7 +52,8 @@ pub use eol::Eol;
 pub use find::{
     Direction, FileFilter, FileMatch, FileReplace, FindError, Match, ReplaceInFilesResult,
     SearchOptions, WalkOptions, find_in_files, find_in_files_filtered,
-    find_in_files_filtered_with_options, replace_in_files_filtered_with_options,
+    find_in_files_filtered_with_options, find_in_files_list,
+    replace_in_files_filtered_with_options, replace_in_files_list,
 };
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
 pub use lexer::{LexState, Lexer, Token, TokenKind};

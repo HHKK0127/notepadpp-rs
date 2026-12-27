@@ -128,8 +128,44 @@
 ### 残差（未実装）
 
 ```text
-- Project Panel 1/2/3 とプロジェクト横断検索（ProjectPanel）
 - 検索 / Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
+```
+
+## Project Panel / プロジェクト検索（照合済み: 2026-12-28）
+
+```text
+一致させた項目
+- Project Panel 1/2/3（View メニュー）と 3 スロットのワークスペース状態。
+  config.xml の <ProjectPanels><ProjectPanel id="0..2" workSpaceFile="..." /> を
+  読み書きし、読み込み失敗時はパネルにエラーを表示
+- プロジェクトワークスペース XML（ProjectPanel.cpp の writeWorkSpace /
+  buildProjectXml / openWorkSpace / buildTreeFrom 相当）:
+  <NotepadPlus><Project name=""><Folder name=""><File name=""/></Folder></Project>
+  の読み書き。相対ファイルパスはワークスペースファイル基準で解決し、保存時は
+  ワークスペース配下を相対パス、それ以外を絶対パスで保存。ネスト Folder 対応
+- パネル操作: New / Open / Save / Save As / Reload、Add Project、Add Folder、
+  Add Files（複数選択）、Add Files from Directory（隠しファイル/フォルダと
+  シンボリックリンクを除外して再帰追加）、Remove、Find in Projects。
+  ファイルクリックで開く。未保存変更がある状態での New / Open は上書きを拒否し、
+  Reload で保存済みファイルの再読込または破棄が可能。読み込み失敗時は
+  load_failed を保持して Save による既存ファイルの空上書きを拒否する。
+  非同期追加はパネル revision を確認し、追加中のツリー変更を検出したら中止する。
+  ツリーはスクロール可能
+- プロジェクト横断検索/置換: Find in Files の Project 1/2/3 トグル
+  （config.xml <FindHistory fifProjectPanel1..3> と相互変換）で選択した
+  パネルのファイルを列挙し、ワークスペースファイル基準の相対パスへ
+  フィルタ（ファイル名・!\dir・!+\dir）と走査オプション（サブフォルダ・
+  隠しフォルダ・VCS 除外）をディレクトリ検索と同様に適用して検索・置換。
+  置換は確認ダイアログ（対象パネル・フィルタ表示）・開きタブ処理・
+  文字コード/EOL 保持・未更新/打ち切り報告をディレクトリ検索と共通化
+```
+
+### 残差（未実装）
+
+```text
+- Project Panel の編集操作の一部（rename、move up/down、ドラッグ&ドロップ、
+  Modify File Path、Save a Copy As、終了時の dirty 確認、存在しないファイルの
+  アイコン表示、未知の XML 要素・属性の保持）
 ```
 
 ## 意図的な独自差分

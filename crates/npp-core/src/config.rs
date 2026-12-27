@@ -814,6 +814,13 @@ pub struct Config {
     /// Recently opened workspace files, most recent first.
     #[serde(default)]
     pub recent_workspaces: Vec<String>,
+    /// Project Panel workspace file path per panel (0..=2), from
+    /// config.xml `<ProjectPanels>`.
+    #[serde(default)]
+    pub project_panel_workspaces: [String; 3],
+    /// Find in Projects: selected Project Panel(s) (fifProjectPanel1..3).
+    #[serde(default)]
+    pub fif_project_panels: [bool; 3],
     /// Print dialog / Preferences Print page settings.
     pub print_settings: crate::pdf::PrintSettings,
 }
@@ -953,6 +960,8 @@ impl Default for Config {
             show_markdown_preview: false,
             multi_instance: false,
             recent_workspaces: Vec::new(),
+            project_panel_workspaces: [String::new(), String::new(), String::new()],
+            fif_project_panels: [false; 3],
             print_settings: crate::pdf::PrintSettings::default(),
         }
     }
@@ -1294,6 +1303,7 @@ impl Config {
                         apply_history_attrs(&mut config, &e);
                     }
                     b"FindHistory" => apply_find_history_attrs(&mut config, &e),
+                    b"ProjectPanel" => apply_project_panel_attrs(&mut config, &e),
                     b"File" if in_history => {
                         apply_history_file(&mut config, &e);
                     }
@@ -1306,6 +1316,7 @@ impl Config {
                     }
                     b"History" => apply_history_attrs(&mut config, &e),
                     b"FindHistory" => apply_find_history_attrs(&mut config, &e),
+                    b"ProjectPanel" => apply_project_panel_attrs(&mut config, &e),
                     b"File" if in_history => apply_history_file(&mut config, &e),
                     _ => {}
                 },
@@ -1651,10 +1662,21 @@ impl Config {
         }
         out.push_str("    </History>\n");
         out.push_str(&format!(
-            "    <FindHistory fifRecuisive=\"{}\" fifInHiddenFolder=\"{}\" />\n",
+            "    <FindHistory fifRecuisive=\"{}\" fifInHiddenFolder=\"{}\" fifProjectPanel1=\"{}\" fifProjectPanel2=\"{}\" fifProjectPanel3=\"{}\" />\n",
             yesno(self.fif_recursive),
-            yesno(self.fif_include_hidden)
+            yesno(self.fif_include_hidden),
+            yesno(self.fif_project_panels[0]),
+            yesno(self.fif_project_panels[1]),
+            yesno(self.fif_project_panels[2])
         ));
+        out.push_str("    <ProjectPanels>\n");
+        for (id, path) in self.project_panel_workspaces.iter().enumerate() {
+            out.push_str(&format!(
+                "        <ProjectPanel id=\"{id}\" workSpaceFile=\"{}\" />\n",
+                xml_escape(path)
+            ));
+        }
+        out.push_str("    </ProjectPanels>\n");
         out.push_str("</NotepadPlus>\n");
         out
     }
@@ -2117,6 +2139,30 @@ fn apply_find_history_attrs(config: &mut Config, e: &quick_xml::events::BytesSta
     }
     if let Some(v) = xml_bool(e, b"fifInHiddenFolder") {
         config.fif_include_hidden = v;
+    }
+    for (index, key) in [
+        b"fifProjectPanel1".as_slice(),
+        b"fifProjectPanel2".as_slice(),
+        b"fifProjectPanel3".as_slice(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(v) = xml_bool(e, key) {
+            config.fif_project_panels[index] = v;
+        }
+    }
+}
+
+fn apply_project_panel_attrs(config: &mut Config, e: &quick_xml::events::BytesStart<'_>) {
+    let Ok(id) = xml_attr(e, b"id").trim().parse::<usize>() else {
+        return;
+    };
+    if id < 3 {
+        let path = xml_attr(e, b"workSpaceFile");
+        if !path.is_empty() {
+            config.project_panel_workspaces[id] = path;
+        }
     }
 }
 
@@ -3009,13 +3055,43 @@ mod tests {
             ..Config::default()
         };
         let xml = c.to_xml();
-        assert!(xml.contains("<FindHistory fifRecuisive=\"no\" fifInHiddenFolder=\"yes\" />"));
+        assert!(xml.contains(
+            "<FindHistory fifRecuisive=\"no\" fifInHiddenFolder=\"yes\" fifProjectPanel1=\"no\" fifProjectPanel2=\"no\" fifProjectPanel3=\"no\" />"
+        ));
         let p = Config::from_xml(&xml);
         assert!(!p.fif_recursive);
         assert!(p.fif_include_hidden);
         let legacy = Config::from_xml("<NotepadPlus><FindHistory /></NotepadPlus>");
         assert!(legacy.fif_recursive);
         assert!(!legacy.fif_include_hidden);
+    }
+
+    #[test]
+    fn xml_project_panels_and_fif_projects_roundtrip() {
+        let c = Config {
+            project_panel_workspaces: [
+                "/tmp/p1.xml".to_string(),
+                "/tmp/p2 & p3.xml".to_string(),
+                String::new(),
+            ],
+            fif_project_panels: [true, false, true],
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains(
+            "<FindHistory fifRecuisive=\"yes\" fifInHiddenFolder=\"no\" fifProjectPanel1=\"yes\" fifProjectPanel2=\"no\" fifProjectPanel3=\"yes\" />"
+        ));
+        assert!(xml.contains("<ProjectPanels>"));
+        assert!(xml.contains("<ProjectPanel id=\"1\" workSpaceFile=\"/tmp/p2 &amp; p3.xml\" />"));
+        let p = Config::from_xml(&xml);
+        assert_eq!(p.project_panel_workspaces, c.project_panel_workspaces);
+        assert_eq!(p.fif_project_panels, [true, false, true]);
+        let legacy = Config::from_xml("<NotepadPlus><FindHistory /></NotepadPlus>");
+        assert_eq!(legacy.fif_project_panels, [false, false, false]);
+        assert_eq!(
+            legacy.project_panel_workspaces,
+            c.project_panel_workspaces.map(|_| String::new())
+        );
     }
 
     #[test]

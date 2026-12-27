@@ -35,6 +35,17 @@ pub(super) fn pick_folder(cx: &gpui::App, dialog: rfd::FileDialog) -> Task<Optio
     run_dialog(cx, "folder dialog", move || dialog.pick_folder())
 }
 
+pub(super) fn pick_files(cx: &gpui::App, dialog: rfd::FileDialog) -> Task<Option<Vec<PathBuf>>> {
+    cx.background_executor().spawn(async move {
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || dialog.pick_files()));
+        if result.is_err() {
+            npp_core::logging::error("dialog", "open-files dialog panicked");
+        }
+        result.ok().flatten()
+    })
+}
+
 pub(super) fn save_file(cx: &gpui::App, dialog: rfd::FileDialog) -> Task<Option<PathBuf>> {
     run_dialog(cx, "save-file dialog", move || dialog.save_file())
 }

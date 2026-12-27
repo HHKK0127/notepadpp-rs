@@ -150,6 +150,7 @@ impl NotepadApp {
                 self.folder_open = !self.folder_open;
                 cx.notify();
             }
+            MenuCommand::ToggleProjectPanel(index) => self.toggle_project_panel(index, cx),
             MenuCommand::RemotePanel => {
                 self.remote_open = !self.remote_open;
                 cx.notify();
@@ -172,10 +173,11 @@ impl NotepadApp {
             MenuCommand::InsertDateTime => self.insert_date_time(cx),
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
-                self.fif_results.clear();
-                self.fif_status.clear();
-                self.fif_running = false;
-                self.fif_generation = self.fif_generation.wrapping_add(1);
+                if !self.fif_running {
+                    self.fif_results.clear();
+                    self.fif_status.clear();
+                    self.fif_generation = self.fif_generation.wrapping_add(1);
+                }
                 let dir = self
                     .tabs
                     .get(self.active_index())
@@ -600,6 +602,21 @@ impl NotepadApp {
                 (
                     MenuCommand::ToggleFolderPanel,
                     self.loc.get("menu.folder_panel").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleProjectPanel(0),
+                    self.loc.get("menu.project_panel_1").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleProjectPanel(1),
+                    self.loc.get("menu.project_panel_2").to_string(),
+                    "",
+                ),
+                (
+                    MenuCommand::ToggleProjectPanel(2),
+                    self.loc.get("menu.project_panel_3").to_string(),
                     "",
                 ),
                 (MenuCommand::Separator, String::new(), ""),

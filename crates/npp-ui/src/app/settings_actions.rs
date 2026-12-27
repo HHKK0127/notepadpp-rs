@@ -54,6 +54,8 @@ impl NotepadApp {
             lang: self.config.lang.clone(),
             recent_files: self.config.recent_files.clone(),
             recent_workspaces: self.config.recent_workspaces.clone(),
+            project_panel_workspaces: self.config.project_panel_workspaces.clone(),
+            fif_project_panels: self.config.fif_project_panels,
             keybindings: self.config.keybindings.clone(),
             find_history: self.config.find_history.clone(),
             replace_history: self.config.replace_history.clone(),

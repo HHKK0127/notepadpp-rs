@@ -10,6 +10,7 @@ pub(super) struct FifReplaceRequest {
     pub(super) directory: String,
     pub(super) filter_spec: String,
     pub(super) opts: npp_core::SearchOptions,
+    pub(super) use_projects: bool,
 }
 
 fn normalize_fs_path(path: &std::path::Path) -> PathBuf {
@@ -23,6 +24,39 @@ fn directory_is_usable(path: &str) -> bool {
 }
 
 impl NotepadApp {
+    fn project_search_active(&self) -> bool {
+        self.fif_project_panels.iter().any(|selected| *selected)
+    }
+
+    fn collect_fif_project_files(
+        &mut self,
+        filters: &npp_core::FileFilter,
+        walk: npp_core::WalkOptions,
+        cx: &mut Context<Self>,
+    ) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for index in 0..3 {
+            if !self.fif_project_panels[index] {
+                continue;
+            }
+            self.ensure_project_panel_loaded(index, cx);
+            let workspace_file = self.project_panels[index].path.clone();
+            let matched = self.project_panels[index].workspace.files_matching_with(
+                filters,
+                workspace_file.as_deref(),
+                walk,
+            );
+            for file in matched {
+                let key = normalize_fs_path(&file);
+                if seen.insert(key) {
+                    files.push(file);
+                }
+            }
+        }
+        files
+    }
+
     /// Run Find in Files over the entered folder, in the background so the UI
     /// stays responsive (a spinner is shown while it runs).
     pub(super) fn do_find_in_files(&mut self, cx: &mut Context<Self>) {
@@ -34,12 +68,18 @@ impl NotepadApp {
         let pattern = self.fif_pattern_input.read(cx).value().to_string();
         let dir = self.fif_dir_input.read(cx).value().trim().to_string();
         let filter_spec = self.fif_filter_input.read(cx).value().to_string();
-        if pattern.trim().is_empty() || dir.is_empty() {
+        let use_projects = self.project_search_active();
+        if pattern.trim().is_empty() {
+            self.fif_status = self.loc.get("fif.need_pattern").to_string();
+            cx.notify();
+            return;
+        }
+        if !use_projects && dir.is_empty() {
             self.fif_status = self.loc.get("fif.need_pattern_folder").to_string();
             cx.notify();
             return;
         }
-        if !directory_is_usable(&dir) {
+        if !use_projects && !directory_is_usable(&dir) {
             self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&dir]);
             cx.notify();
             return;
@@ -49,6 +89,23 @@ impl NotepadApp {
             recursive: self.fif_recursive,
             include_hidden: self.fif_include_hidden,
         };
+        let project_files = if use_projects {
+            let files = self.collect_fif_project_files(&filters, walk, cx);
+            if files.is_empty() {
+                self.fif_status = self.loc.get("fif.no_project_files").to_string();
+                cx.notify();
+                return;
+            }
+            files
+        } else {
+            Vec::new()
+        };
+        let project_set: Option<std::collections::HashSet<PathBuf>> = use_projects.then(|| {
+            project_files
+                .iter()
+                .map(|path| normalize_fs_path(path))
+                .collect()
+        });
         self.config.push_find_history(&pattern);
         let _ = self.config.save();
         let opts = self.current_options(Direction::Forward);
@@ -62,22 +119,38 @@ impl NotepadApp {
         let opts_for_fif = opts.clone();
         let filters_for_fif = filters.clone();
         let walk_for_fif = walk;
-        let root_for_update = std::fs::canonicalize(&dir).unwrap_or_else(|_| {
-            std::path::absolute(&dir).unwrap_or_else(|_| std::path::PathBuf::from(&dir))
-        });
+        let root_for_update = if use_projects {
+            PathBuf::new()
+        } else {
+            std::fs::canonicalize(&dir).unwrap_or_else(|_| {
+                std::path::absolute(&dir).unwrap_or_else(|_| std::path::PathBuf::from(&dir))
+            })
+        };
+        let use_projects_for_bg = use_projects;
+        let project_files_for_bg = project_files;
         cx.spawn(async move |this, cx| {
             let matches = cx
                 .background_executor()
                 .spawn(async move {
-                    npp_core::find_in_files_filtered_with_options(
-                        std::path::Path::new(&dir),
-                        &pattern_for_fif,
-                        &opts_for_fif,
-                        &filters_for_fif,
-                        walk_for_fif,
-                        2000,
-                        500,
-                    )
+                    if use_projects_for_bg {
+                        npp_core::find_in_files_list(
+                            &project_files_for_bg,
+                            &pattern_for_fif,
+                            &opts_for_fif,
+                            2000,
+                            500,
+                        )
+                    } else {
+                        npp_core::find_in_files_filtered_with_options(
+                            std::path::Path::new(&dir),
+                            &pattern_for_fif,
+                            &opts_for_fif,
+                            &filters_for_fif,
+                            walk_for_fif,
+                            2000,
+                            500,
+                        )
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -100,14 +173,15 @@ impl NotepadApp {
                                 return None;
                             }
                             let path = normalize(view.state.path()?);
-                            let relative = path.strip_prefix(&root_for_update).ok()?.to_path_buf();
-                            if !filters.allows_relative_path(&relative) {
-                                return None;
-                            }
-                            if !walk.allows_relative_path(&relative) {
-                                return None;
-                            }
-                            Some((path, view.state.text()))
+                            let in_scope = if let Some(targets) = &project_set {
+                                targets.contains(&path)
+                            } else {
+                                let relative =
+                                    path.strip_prefix(&root_for_update).ok()?.to_path_buf();
+                                filters.allows_relative_path(&relative)
+                                    && walk.allows_relative_path(&relative)
+                            };
+                            in_scope.then(|| (path, view.state.text()))
                         })
                         .collect();
                     if !open_tabs.is_empty() {
@@ -270,12 +344,18 @@ impl NotepadApp {
         let replacement = self.fif_replace_input.read(cx).value().to_string();
         let directory = self.fif_dir_input.read(cx).value().trim().to_string();
         let filter_spec = self.fif_filter_input.read(cx).value().to_string();
-        if pattern.trim().is_empty() || directory.is_empty() {
+        let use_projects = self.project_search_active();
+        if pattern.trim().is_empty() {
+            self.fif_status = self.loc.get("fif.need_pattern").to_string();
+            cx.notify();
+            return;
+        }
+        if !use_projects && directory.is_empty() {
             self.fif_status = self.loc.get("fif.need_pattern_folder").to_string();
             cx.notify();
             return;
         }
-        if !directory_is_usable(&directory) {
+        if !use_projects && !directory_is_usable(&directory) {
             self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&directory]);
             cx.notify();
             return;
@@ -286,6 +366,7 @@ impl NotepadApp {
             directory,
             filter_spec,
             opts: self.current_options(Direction::Forward),
+            use_projects,
         });
         cx.notify();
     }
@@ -300,13 +381,30 @@ impl NotepadApp {
         } else {
             request.filter_spec.clone()
         };
-        let message = format!(
-            "{}\n\n{}\n\n{}\n\n{}",
-            self.loc.get("fif.replace_confirm_dir"),
-            request.directory,
-            self.loc.get("fif.replace_confirm_filetype"),
-            filter_text
-        );
+        let message = if request.use_projects {
+            let panels: Vec<String> = (0..3)
+                .filter(|index| self.fif_project_panels[*index])
+                .map(|index| (index + 1).to_string())
+                .collect();
+            format!(
+                "{}\n\n{}\n\n{}\n\n{}",
+                self.loc.get("fif.replace_confirm_projects"),
+                loc_format(
+                    self.loc.get("fif.replace_confirm_panels"),
+                    &[&panels.join(", ")]
+                ),
+                self.loc.get("fif.replace_confirm_filetype"),
+                filter_text
+            )
+        } else {
+            format!(
+                "{}\n\n{}\n\n{}\n\n{}",
+                self.loc.get("fif.replace_confirm_dir"),
+                request.directory,
+                self.loc.get("fif.replace_confirm_filetype"),
+                filter_text
+            )
+        };
         div()
             .id("fif-replace-backdrop")
             .key_context("FifReplaceConfirm")
@@ -375,6 +473,7 @@ impl NotepadApp {
             directory,
             filter_spec,
             opts,
+            use_projects,
         } = request;
         self.config.push_find_history(&pattern);
         if !replacement.is_empty() {
@@ -386,7 +485,7 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        if !directory_is_usable(&directory) {
+        if !use_projects && !directory_is_usable(&directory) {
             self.fif_status = loc_format(self.loc.get("fif.folder_not_found"), &[&directory]);
             cx.notify();
             return;
@@ -396,7 +495,28 @@ impl NotepadApp {
             recursive: self.fif_recursive,
             include_hidden: self.fif_include_hidden,
         };
-        let root = normalize_fs_path(std::path::Path::new(&directory));
+        let root = if use_projects {
+            PathBuf::new()
+        } else {
+            normalize_fs_path(std::path::Path::new(&directory))
+        };
+        let project_files = if use_projects {
+            let files = self.collect_fif_project_files(&filters, walk, cx);
+            if files.is_empty() {
+                self.fif_status = self.loc.get("fif.no_project_files").to_string();
+                cx.notify();
+                return;
+            }
+            files
+        } else {
+            Vec::new()
+        };
+        let project_set: Option<std::collections::HashSet<PathBuf>> = use_projects.then(|| {
+            project_files
+                .iter()
+                .map(|path| normalize_fs_path(path))
+                .collect()
+        });
         let mut open_paths: Vec<PathBuf> = Vec::new();
         let mut replaced_open = 0usize;
         let mut changed_open_files = 0usize;
@@ -410,10 +530,15 @@ impl NotepadApp {
                     continue;
                 };
                 let normalized = normalize_fs_path(&path);
-                let Ok(relative) = normalized.strip_prefix(&root) else {
-                    continue;
+                let in_scope = if let Some(targets) = &project_set {
+                    targets.contains(&normalized)
+                } else {
+                    normalized.strip_prefix(&root).is_ok_and(|relative| {
+                        filters.allows_relative_path(relative)
+                            && walk.allows_relative_path(relative)
+                    })
                 };
-                if !filters.allows_relative_path(relative) || !walk.allows_relative_path(relative) {
+                if !in_scope {
                     continue;
                 }
                 open_paths.push(normalized);
@@ -479,20 +604,32 @@ impl NotepadApp {
         let generation = self.fif_generation;
         cx.notify();
         let directory_for_search = directory.clone();
+        let project_files_for_bg = project_files;
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    npp_core::replace_in_files_filtered_with_options(
-                        std::path::Path::new(&directory_for_search),
-                        &pattern,
-                        &replacement,
-                        &opts,
-                        &filters,
-                        walk,
-                        &open_paths,
-                        2000,
-                    )
+                    if use_projects {
+                        npp_core::replace_in_files_list(
+                            &project_files_for_bg,
+                            &pattern,
+                            &replacement,
+                            &opts,
+                            &open_paths,
+                            2000,
+                        )
+                    } else {
+                        npp_core::replace_in_files_filtered_with_options(
+                            std::path::Path::new(&directory_for_search),
+                            &pattern,
+                            &replacement,
+                            &opts,
+                            &filters,
+                            walk,
+                            &open_paths,
+                            2000,
+                        )
+                    }
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -638,6 +775,26 @@ impl NotepadApp {
                 )
         });
         let status = self.fif_status.clone();
+        let project_keys = ["fif.project1", "fif.project2", "fif.project3"];
+        let project_chips: Vec<gpui::AnyElement> = (0..3)
+            .map(|index| {
+                toggle_chip(
+                    self.loc.get(project_keys[index]).to_string(),
+                    ("fif-project", index),
+                    self.fif_project_panels[index],
+                    cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.fif_project_panels[index] = !this.fif_project_panels[index];
+                        this.config.fif_project_panels = this.fif_project_panels;
+                        let _ = this.config.save();
+                        if this.fif_project_panels[index] {
+                            this.ensure_project_panel_loaded(index, cx);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
         div()
             .key_context("FindInFilesPanel")
             .flex()
@@ -702,7 +859,8 @@ impl NotepadApp {
                             let _ = this.config.save();
                             cx.notify();
                         }),
-                    )),
+                    ))
+                    .children(project_chips),
             )
             .child(row(
                 self.loc.get("fif.folder"),

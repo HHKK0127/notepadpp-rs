@@ -488,21 +488,142 @@ pub fn replace_in_files_filtered_with_options(
         .collect();
     let mut files = 0usize;
     walk_files(root, filters, walk, &mut |path| {
+        if !skip.is_empty() && skip.contains(&normalized_path(path)) {
+            return true;
+        }
         if files >= max_files {
             result.truncated = true;
             return false;
         }
+        if replace_candidate_file(path, pattern, replacement, opts, &mut result) {
+            files += 1;
+        }
+        true
+    });
+    Ok(result)
+}
+
+/// Like [`replace_in_files_filtered_with_options`] but over an explicit file
+/// list (Project Panel files).
+pub fn replace_in_files_list(
+    paths: &[std::path::PathBuf],
+    pattern: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+    skip_paths: &[std::path::PathBuf],
+    max_files: usize,
+) -> Result<ReplaceInFilesResult, FindError> {
+    replace_all("", pattern, replacement, opts, None)?;
+    if pattern.is_empty() {
+        return Err(FindError::EmptyPattern);
+    }
+    let skip: std::collections::HashSet<std::path::PathBuf> = skip_paths
+        .iter()
+        .map(|path| normalized_path(path))
+        .collect();
+    let mut result = ReplaceInFilesResult::default();
+    let mut files = 0usize;
+    for path in paths {
         if !skip.is_empty() && skip.contains(&normalized_path(path)) {
-            return true;
+            continue;
+        }
+        if files >= max_files {
+            result.truncated = true;
+            break;
+        }
+        if replace_candidate_file(path, pattern, replacement, opts, &mut result) {
+            files += 1;
+        }
+    }
+    Ok(result)
+}
+
+/// Validate and replace in one candidate file. Returns `true` when the file
+/// passed the searchable-file checks (whether or not anything was replaced).
+fn replace_candidate_file(
+    path: &std::path::Path,
+    pattern: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+    result: &mut ReplaceInFilesResult,
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > 5 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let detected = crate::encoding::detect_encoding(&bytes);
+    let is_utf16 = matches!(
+        detected,
+        crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
+    );
+    if bytes.contains(&0) && !is_utf16 {
+        return false;
+    }
+    let Ok(mut doc) = crate::document::Document::load(path) else {
+        return false;
+    };
+    let old_line_endings = doc.line_endings().to_vec();
+    let Ok((new_text, count)) = replace_all(doc.text(), pattern, replacement, opts, None) else {
+        return false;
+    };
+    if count == 0 {
+        return true;
+    }
+    let newline_count = new_text.bytes().filter(|&b| b == b'\n').count();
+    doc.set_text(new_text);
+    // Keep mixed EOLs when replacements do not change the line count.
+    if old_line_endings.len() == newline_count {
+        doc.set_line_endings(old_line_endings);
+    }
+    // Refuse rewrites that would silently change encoding or discard bytes
+    // that could not be decoded.
+    if doc.would_fallback_to_utf8() || doc.was_decoded_lossily() {
+        result.failed.push(path.to_path_buf());
+        return true;
+    }
+    match doc.save_to(path) {
+        Ok(()) => {
+            result.total += count;
+            result.files.push(FileReplace {
+                path: path.to_path_buf(),
+                count,
+            });
+        }
+        Err(_) => result.failed.push(path.to_path_buf()),
+    }
+    true
+}
+
+/// Search an explicit list of files (Project Panel files) for `pattern`.
+pub fn find_in_files_list(
+    paths: &[std::path::PathBuf],
+    pattern: &str,
+    opts: &SearchOptions,
+    max_files: usize,
+    max_results: usize,
+) -> Vec<FileMatch> {
+    let mut out = Vec::new();
+    if pattern.is_empty() {
+        return out;
+    }
+    let mut files = 0usize;
+    for path in paths {
+        if out.len() >= max_results || files >= max_files {
+            break;
         }
         let Ok(meta) = std::fs::metadata(path) else {
-            return true;
+            continue;
         };
         if meta.len() > 5 * 1024 * 1024 {
-            return true;
+            continue;
         }
         let Ok(bytes) = std::fs::read(path) else {
-            return true;
+            continue;
         };
         let detected = crate::encoding::detect_encoding(&bytes);
         let is_utf16 = matches!(
@@ -510,45 +631,26 @@ pub fn replace_in_files_filtered_with_options(
             crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
         );
         if bytes.contains(&0) && !is_utf16 {
-            return true;
+            continue;
         }
         files += 1;
-        let Ok(mut doc) = crate::document::Document::load(path) else {
-            return true;
-        };
-        let old_line_endings = doc.line_endings().to_vec();
-        let Ok((new_text, count)) = replace_all(doc.text(), pattern, replacement, opts, None)
-        else {
-            return true;
-        };
-        if count == 0 {
-            return true;
-        }
-        let newline_count = new_text.bytes().filter(|&b| b == b'\n').count();
-        doc.set_text(new_text);
-        // Keep mixed EOLs when replacements do not change the line count.
-        if old_line_endings.len() == newline_count {
-            doc.set_line_endings(old_line_endings);
-        }
-        // Refuse rewrites that would silently change encoding or discard
-        // bytes that could not be decoded.
-        if doc.would_fallback_to_utf8() || doc.was_decoded_lossily() {
-            result.failed.push(path.to_path_buf());
-            return true;
-        }
-        match doc.save_to(path) {
-            Ok(()) => {
-                result.total += count;
-                result.files.push(FileReplace {
+        let doc = crate::document::Document::from_bytes(&bytes);
+        for (i, line) in doc.text().lines().enumerate() {
+            if let Ok(matches) = find_all(line, pattern, opts, None)
+                && !matches.is_empty()
+            {
+                out.push(FileMatch {
                     path: path.to_path_buf(),
-                    count,
+                    line: i,
+                    text: line.trim_end().chars().take(200).collect(),
                 });
+                if out.len() >= max_results {
+                    break;
+                }
             }
-            Err(_) => result.failed.push(path.to_path_buf()),
         }
-        true
-    });
-    Ok(result)
+    }
+    out
 }
 
 fn normalized_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -1292,6 +1394,33 @@ mod tests {
         assert_eq!(std::fs::read(&cp).unwrap(), original);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&fallback_dir);
+    }
+
+    #[test]
+    fn list_find_and_replace_work_on_explicit_files() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.txt");
+        let b = dir.join("b.txt");
+        std::fs::write(&a, "foo\nfoo\n").unwrap();
+        std::fs::write(&b, "foo\n").unwrap();
+        let opts = SearchOptions::default();
+        let found = find_in_files_list(&[a.clone(), b.clone()], "foo", &opts, 100, 100);
+        assert_eq!(found.len(), 3, "{found:?}");
+        let result = replace_in_files_list(
+            &[a.clone(), b.clone()],
+            "foo",
+            "bar",
+            &opts,
+            std::slice::from_ref(&b),
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "bar\nbar\n");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "foo\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

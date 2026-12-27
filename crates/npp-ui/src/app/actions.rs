@@ -151,6 +151,8 @@ pub enum MenuCommand {
     OpenFolder,
     /// Toggle the folder tree panel.
     ToggleFolderPanel,
+    /// Toggle Project Panel 1/2/3 (0-based index).
+    ToggleProjectPanel(usize),
     /// Open the Style Configurator.
     StyleConfigurator,
     CharPanel,
