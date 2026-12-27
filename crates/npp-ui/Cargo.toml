@@ -23,6 +23,7 @@ pulldown-cmark.workspace = true
 anyhow = "1"
 serde.workspace = true
 serde_json.workspace = true
+libc = "0.2"
 
 [features]
 default = []

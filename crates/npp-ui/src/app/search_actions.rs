@@ -746,7 +746,7 @@ impl NotepadApp {
         } else {
             self.config.date_time_format.trim()
         };
-        let text = format_datetime_utc(template);
+        let text = format_datetime_local(template);
         view.update(cx, |v, cx| v.replace_selection(&text, cx));
         cx.notify();
     }
@@ -779,28 +779,61 @@ fn percent_encode_query(text: &str) -> String {
     }
     out
 }
-/// Format the current UTC time using common Notepad++ date/time tokens.
-fn format_datetime_utc(template: &str) -> String {
+/// Format the current local time using common Notepad++ date/time tokens.
+fn format_datetime_local(template: &str) -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400) as u32;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = {
+        #[cfg(unix)]
+        {
+            !unsafe { libc::localtime_r(&seconds as *const i64 as *const libc::time_t, &mut tm) }
+                .is_null()
+        }
+        #[cfg(windows)]
+        {
+            unsafe {
+                libc::localtime_s(&mut tm, &seconds as *const i64 as *const libc::time_t) == 0
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+    let (year, month, day, hour, minute, second) = if ok {
+        (
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1).clamp(1, 12) as u32,
+            tm.tm_mday.clamp(1, 31) as u32,
+            tm.tm_hour.clamp(0, 23) as u32,
+            tm.tm_min.clamp(0, 59) as u32,
+            tm.tm_sec.clamp(0, 60) as u32,
+        )
+    } else {
+        let days = seconds.div_euclid(86_400);
+        let rem = seconds.rem_euclid(86_400) as u32;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        (
+            y as i32,
+            m as u32,
+            d as u32,
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60,
+        )
+    };
     let months = [
         "January",
         "February",

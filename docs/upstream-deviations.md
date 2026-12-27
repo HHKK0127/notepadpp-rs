@@ -72,7 +72,6 @@
 - Editing の EOL 非表示文字/スムーズフォント/仮想空白の実描画反映
 - Indentation 言語別設定の XML 相互変換（JSON のみ）
 - Large File Restriction の実際の適用（サイズ超過時の機能制限）
-- 日時挿入は UTC 基準（ローカルタイムゾーン未対応）
 - 言語メニューのコンパクト表示は略称/完全名の切替で近似
 - Print 設定・除外言語リストなど一部設定が config.xml 未対応
 - Margins/Border/Edge のフォルダスタイル種別・動的行番号幅の実描画

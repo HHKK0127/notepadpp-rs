@@ -3233,6 +3233,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "libc",
  "npp-core",
  "npp-editor",
  "npp-plugin",
