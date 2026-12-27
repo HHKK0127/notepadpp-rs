@@ -482,51 +482,62 @@ impl NotepadApp {
             } else {
                 app.new_tab(cx);
             }
-            if app.config.auto_save || app.config.hot_exit {
-                let recovered = app.recover_backups(cx);
-                if recovered > 0 {
-                    // Drop the empty placeholder tab we started with.
-                    if app.tabs.len() > 1 {
-                        let first_empty = {
-                            let v = app.tabs[0].view.read(cx);
-                            v.state.path().is_none()
-                                && v.state.text().is_empty()
-                                && !v.state.is_dirty()
-                        };
-                        if first_empty {
-                            app.tabs.remove(0);
-                            app.active = app.active.saturating_sub(1);
-                            app.secondary = app.secondary.saturating_sub(1);
-                        }
-                    }
-                    app.status_message = Some(loc_format(
-                        app.loc.get("status.recovered"),
-                        &[&recovered.to_string()],
-                    ));
-                    app.save_session(cx);
-                    app.write_backups(cx);
-                }
-            }
-        } else {
-            for path in files {
-                app.open_path(path, cx);
-            }
-            if app.tabs.is_empty() {
-                app.new_tab(cx);
-            }
+        }
+        for path in files {
+            app.open_path(path, cx);
         }
         if let Some((path, line, col)) = options.goto {
             app.open_at_line(path, line, col, cx);
         }
         if let Some((a, b)) = options.diff {
-            app.open_path(a, cx);
-            app.open_path(b, cx);
-            if app.tabs.len() >= 2 {
-                app.active = 0;
-                app.secondary = 1;
+            let before_a = app.tabs.len();
+            app.open_path(a.clone(), cx);
+            let index_a = if app.tabs.len() > before_a {
+                Some(before_a)
+            } else {
+                app.tabs
+                    .iter()
+                    .position(|tab| tab.view.read(cx).state.path() == Some(a.as_path()))
+            };
+            let before_b = app.tabs.len();
+            app.open_path(b.clone(), cx);
+            let index_b = if app.tabs.len() > before_b {
+                Some(before_b)
+            } else {
+                app.tabs
+                    .iter()
+                    .position(|tab| tab.view.read(cx).state.path() == Some(b.as_path()))
+            };
+            if let (Some(ia), Some(ib)) = (index_a, index_b)
+                && ia != ib
+            {
+                app.active = ia;
+                app.secondary = ib;
                 app.split_open = true;
                 app.focused_pane = Pane::Primary;
                 app.open_compare(cx);
+            }
+        }
+        if app.config.auto_save || app.config.hot_exit {
+            let recovered = app.recover_backups(cx);
+            if recovered > 0 {
+                if app.tabs.len() > 1 {
+                    let first_empty = {
+                        let v = app.tabs[0].view.read(cx);
+                        v.state.path().is_none() && v.state.text().is_empty() && !v.state.is_dirty()
+                    };
+                    if first_empty {
+                        app.tabs.remove(0);
+                        app.active = app.active.saturating_sub(1);
+                        app.secondary = app.secondary.saturating_sub(1);
+                    }
+                }
+                app.status_message = Some(loc_format(
+                    app.loc.get("status.recovered"),
+                    &[&recovered.to_string()],
+                ));
+                app.save_session(cx);
+                let _ = app.write_backups(cx);
             }
         }
         if app.tabs.is_empty() {
@@ -600,7 +611,7 @@ impl NotepadApp {
                     if this.autosave_generation != generation || !this.config.auto_save {
                         return false;
                     }
-                    this.write_backups(cx);
+                    let _ = this.write_backups(cx);
                     true
                 });
                 if !matches!(result, Ok(true)) {
@@ -679,7 +690,9 @@ impl NotepadApp {
     }
 
     /// Write backups for dirty tabs and remove them for clean tabs.
-    fn write_backups(&mut self, cx: &mut Context<Self>) {
+    /// Returns `false` when any dirty tab could not be backed up.
+    fn write_backups(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut ok = true;
         for tab in &self.tabs {
             let key = self.backup_key(tab, cx);
             let view = tab.view.clone();
@@ -689,6 +702,7 @@ impl NotepadApp {
             };
             if dirty {
                 if let Err(err) = self.backups.write(&key, &text) {
+                    ok = false;
                     npp_core::logging::error(
                         "backup",
                         format!("failed to write backup for {}: {err}", tab.doc_id),
@@ -698,6 +712,7 @@ impl NotepadApp {
                 let _ = self.backups.remove(&key);
             }
         }
+        ok
     }
 
     /// Restore backups left over from a crash. Returns how many were recovered.
@@ -743,7 +758,9 @@ impl NotepadApp {
                 let duplicate_untitled = if !path.is_absolute() {
                     self.tabs.iter().position(|tab| {
                         let view = tab.view.read(cx);
-                        view.state.path().is_none() && view.state.text() == raw
+                        let text = view.state.text();
+                        view.state.path().is_none()
+                            && (text == raw || (!text.is_empty() && raw.starts_with(&text)))
                     })
                 } else {
                     None
@@ -751,6 +768,8 @@ impl NotepadApp {
                 if let Some(index) = duplicate_untitled {
                     let view = self.tabs[index].view.clone();
                     view.update(cx, |v, cx| {
+                        let len = v.state.char_len();
+                        v.state.replace_chars(0, len, &raw);
                         v.state.mark_dirty();
                         cx.notify();
                     });
@@ -758,14 +777,34 @@ impl NotepadApp {
                     recovered += 1;
                     continue;
                 }
-                let mut state = self.editor_state_from_text(&raw);
-                state.mark_dirty();
-                // If the backup key is an absolute file path, restore
-                // the association so the tab shows the original name and
-                // file-watching works.
-                if path.is_absolute() {
-                    state.set_path(path);
-                }
+                let mut state = if path.is_absolute() && path.exists() {
+                    let detect = self.config.detect_encoding;
+                    let fallback = self.config.default_encoding;
+                    match EditorState::load_with_options(&path, detect, fallback) {
+                        Ok(mut loaded) => {
+                            let len = loaded.char_len();
+                            loaded.replace_chars(0, len, &raw);
+                            loaded.mark_dirty();
+                            loaded
+                        }
+                        Err(_) => {
+                            let mut fresh = self.editor_state_from_text(&raw);
+                            fresh.mark_dirty();
+                            fresh.set_path(path.clone());
+                            fresh
+                        }
+                    }
+                } else {
+                    let mut fresh = self.editor_state_from_text(&raw);
+                    fresh.mark_dirty();
+                    if path.is_absolute() {
+                        fresh.set_path(path.clone());
+                    }
+                    fresh
+                };
+                let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
+                state.set_tab_width(tab_width);
+                state.set_use_spaces(use_spaces);
                 let view = cx.new(|cx| EditorView::new(state, cx));
                 let untitled_id = self.next_untitled;
                 self.next_untitled += 1;

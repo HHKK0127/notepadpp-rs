@@ -78,8 +78,36 @@ impl Ord for ReleaseVersion {
                 (None, None) => std::cmp::Ordering::Equal,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
                 (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(left), Some(right)) => left.cmp(right),
+                (Some(left), Some(right)) => cmp_prerelease(left, right),
             })
+    }
+}
+
+/// SemVer prerelease comparison: numeric identifiers compare numerically,
+/// numeric identifiers have lower precedence than alphanumeric ones, and a
+/// shorter identifier list has lower precedence when all shared parts match.
+fn cmp_prerelease(left: &str, right: &str) -> std::cmp::Ordering {
+    let mut left_parts = left.split('.');
+    let mut right_parts = right.split('.');
+    loop {
+        match (left_parts.next(), right_parts.next()) {
+            (None, None) => return std::cmp::Ordering::Equal,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (Some(a), Some(b)) => {
+                let a_numeric = !a.is_empty() && a.chars().all(|c| c.is_ascii_digit());
+                let b_numeric = !b.is_empty() && b.chars().all(|c| c.is_ascii_digit());
+                let ord = match (a_numeric, b_numeric) {
+                    (true, true) => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -171,6 +199,12 @@ mod tests {
         assert_eq!(is_newer_version("0.1.4", "0.1.4-rc1"), Ok(true));
         assert_eq!(is_newer_version("v0.1.4-beta", "0.1.4"), Ok(false));
         assert!(is_newer_version("release-0.1.4", "0.1.4").is_err());
+        assert_eq!(
+            is_newer_version("1.0.0-alpha.10", "1.0.0-alpha.2"),
+            Ok(true)
+        );
+        assert_eq!(is_newer_version("1.0.0-rc.2", "1.0.0-rc.10"), Ok(false));
+        assert_eq!(is_newer_version("1.0.0-beta", "1.0.0-alpha.1"), Ok(true));
     }
 
     #[test]

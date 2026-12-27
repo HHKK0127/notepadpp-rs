@@ -208,7 +208,16 @@ impl EditorState {
         let bytes = std::fs::read(path)?;
         let doc = Document::from_bytes_with_encoding(&bytes, fallback_encoding);
         let mut state = Self::from_document(doc);
-        state.path = Some(path.to_path_buf());
+        state.set_path(path.to_path_buf());
+        if let Some(mode) = state.file_variables.mode.clone()
+            && let Some(language) = npp_core::filevars::resolve_mode(&mode)
+        {
+            state.language = language;
+        } else if state.language == Language::plain()
+            && let Some(language) = npp_core::filevars::shebang_language(&state.text())
+        {
+            state.language = language;
+        }
         Ok(state)
     }
 

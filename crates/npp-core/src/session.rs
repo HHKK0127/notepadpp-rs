@@ -85,7 +85,25 @@ impl Session {
 
     /// Load the session, returning `None` when there is none or it is invalid.
     pub fn load() -> Option<Session> {
-        Self::load_from(Self::default_path()).ok()
+        let path = Self::default_path();
+        match Self::load_from(&path) {
+            Ok(session) => Some(session),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                crate::logging::error(
+                    "session",
+                    format!(
+                        "failed to load session {}: {error}",
+                        crate::logging::redact_path(&path)
+                    ),
+                );
+                let backup = path.with_extension("json.bak");
+                if fs::rename(&path, &backup).is_err() {
+                    let _ = fs::copy(&path, &backup);
+                }
+                None
+            }
+        }
     }
 
     pub fn load_from(path: impl AsRef<std::path::Path>) -> io::Result<Session> {

@@ -91,7 +91,7 @@ impl NotepadApp {
                     let read_only = saved.read_only;
                     view.update(cx, |v, _cx| {
                         if let Some((start, end)) = v.state.line_char_range(line) {
-                            let idx = (start + col).min(end);
+                            let idx = start.saturating_add(col).min(end);
                             v.state.set_cursor(idx, false);
                         }
                         v.state.set_read_only(read_only);
@@ -676,7 +676,7 @@ impl NotepadApp {
         if let Some(view) = self.tabs.get(index).map(|t| t.view.clone()) {
             view.update(cx, |v, cx| {
                 let char_idx = v.state.line_char_range(line).map(|(s, _)| s).unwrap_or(0);
-                v.state.set_cursor(char_idx + col, false);
+                v.state.set_cursor(char_idx.saturating_add(col), false);
                 v.reveal_cursor(cx);
                 cx.notify();
             });
@@ -867,7 +867,12 @@ impl NotepadApp {
             return false;
         }
         if self.config.hot_exit {
-            self.write_backups(cx);
+            if !self.write_backups(cx) {
+                self.status_message =
+                    Some("Hot Exit: failed to save backup; close cancelled".to_string());
+                cx.notify();
+                return false;
+            }
             self.save_session(cx);
             return true;
         }
@@ -894,7 +899,12 @@ impl NotepadApp {
             return;
         }
         if self.config.hot_exit {
-            self.write_backups(cx);
+            if !self.write_backups(cx) {
+                self.status_message =
+                    Some("Hot Exit: failed to save backup; quit cancelled".to_string());
+                cx.notify();
+                return;
+            }
             self.save_session(cx);
             cx.quit();
             return;

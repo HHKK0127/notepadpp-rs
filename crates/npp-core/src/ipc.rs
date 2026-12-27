@@ -68,7 +68,7 @@ fn receive_ack(stream: &mut impl Read) -> bool {
 }
 
 /// Callback invoked when another instance sends file paths.
-pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + 'static>;
+pub type FileReceiver = Box<dyn Fn(Vec<PathBuf>) + Send + Sync + 'static>;
 
 // ---------------------------------------------------------------------------
 // Platform-independent path serialisation
@@ -229,10 +229,20 @@ mod transport {
         }
 
         if !acquire_lock(&lock_path) {
-            let live_pid = std::fs::read_to_string(&lock_path)
-                .ok()
-                .and_then(|text| text.trim().parse::<u32>().ok())
-                .is_some_and(process_alive);
+            let mut live_pid = false;
+            for _ in 0..8 {
+                if let Ok(text) = std::fs::read_to_string(&lock_path)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                {
+                    live_pid = process_alive(pid);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            #[cfg(not(target_os = "linux"))]
+            if !live_pid {
+                live_pid = UnixStream::connect(&sock_path).is_ok();
+            }
             if live_pid {
                 return;
             }
@@ -270,25 +280,31 @@ mod transport {
 
         let cleanup_sock = sock_path.clone();
         let cleanup_lock = lock_path.clone();
+        let on_files = std::sync::Arc::new(on_files);
         if std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
             .spawn(move || {
                 for stream in listener.incoming() {
                     match stream {
                         Ok(mut stream) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            let Some(token) = read_handshake(&mut stream) else {
-                                continue;
-                            };
-                            if !token.is_empty() {
-                                continue;
-                            }
-                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-                            let files = read_path_list(&mut stream);
-                            if !files.is_empty() {
-                                on_files(files);
-                            }
-                            send_ack(&mut stream);
+                            let on_files = std::sync::Arc::clone(&on_files);
+                            let _ = std::thread::Builder::new()
+                                .name("npp-ipc-conn".to_string())
+                                .spawn(move || {
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                                    let Some(token) = read_handshake(&mut stream) else {
+                                        return;
+                                    };
+                                    if !token.is_empty() {
+                                        return;
+                                    }
+                                    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let files = read_path_list(&mut stream);
+                                    if !files.is_empty() {
+                                        on_files(files);
+                                    }
+                                    send_ack(&mut stream);
+                                });
                         }
                         Err(e) => {
                             crate::logging::error("ipc", format!("accept error: {e}"));
@@ -427,6 +443,8 @@ mod transport {
         crate::logging::debug("ipc", format!("listening on 127.0.0.1:{port}"));
         let running = Arc::new(AtomicBool::new(true));
         let _ = listener.set_nonblocking(true);
+        let on_files = Arc::new(on_files);
+        let port_dir = config_dir.to_path_buf();
 
         std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
@@ -434,19 +452,25 @@ mod transport {
                 while running.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                            let Some(got) = read_handshake(&mut stream) else {
-                                continue;
-                            };
-                            if got != token {
-                                continue;
-                            }
-                            let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-                            let files = read_path_list(&mut stream);
-                            if !files.is_empty() {
-                                on_files(files);
-                            }
-                            send_ack(&mut stream);
+                            let on_files = Arc::clone(&on_files);
+                            let token = token.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("npp-ipc-conn".to_string())
+                                .spawn(move || {
+                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                                    let Some(got) = read_handshake(&mut stream) else {
+                                        return;
+                                    };
+                                    if got != token {
+                                        return;
+                                    }
+                                    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let files = read_path_list(&mut stream);
+                                    if !files.is_empty() {
+                                        on_files(files);
+                                    }
+                                    send_ack(&mut stream);
+                                });
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(100));
@@ -457,6 +481,9 @@ mod transport {
                             break;
                         }
                     }
+                }
+                if port_and_token(&port_dir).is_none_or(|(p, t)| p != port || t != token) {
+                    return;
                 }
                 let _ = std::fs::remove_file(&port_file);
             })

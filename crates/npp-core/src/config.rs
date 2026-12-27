@@ -300,7 +300,9 @@ pub struct LanguageIndent {
 /// keeps config/session/logs next to the executable.
 fn portable_config_dir() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    if std::env::var_os("NPP_PORTABLE").is_some() || exe_dir.join("notepadpp-rs.portable").exists()
+    if std::env::var_os("NPP_PORTABLE").is_some()
+        || std::env::args_os().any(|arg| arg == "--portable")
+        || exe_dir.join("notepadpp-rs.portable").exists()
     {
         return Some(exe_dir.join("config"));
     }
