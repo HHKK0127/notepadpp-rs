@@ -191,6 +191,8 @@ impl NotepadApp {
             self.print_footer_left_input.clone(),
             self.print_footer_middle_input.clone(),
             self.print_footer_right_input.clone(),
+            self.print_page_from_input.clone(),
+            self.print_page_to_input.clone(),
         ];
         for input in inputs {
             input.update(cx, |_, cx| cx.notify());

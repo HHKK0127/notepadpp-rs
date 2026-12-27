@@ -146,6 +146,14 @@ impl NotepadApp {
                         ),
                     ))
                     .child(settings_row(
+                        self.loc.get("print.from_page"),
+                        input_box(self.print_page_from_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.to_page"),
+                        input_box(self.print_page_to_input.clone()),
+                    ))
+                    .child(settings_row(
                         self.loc.get("print.line_numbers"),
                         toggle_switch(
                             "set-print-linenumbers",
@@ -285,7 +293,23 @@ impl NotepadApp {
                                     settings = settings.sanitized();
                                     this.config.print_settings = settings.clone();
                                     let _ = this.config.save();
-                                    this.print_active_with_settings(settings, cx);
+                                    let from = this
+                                        .print_page_from_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<usize>()
+                                        .ok();
+                                    let to = this
+                                        .print_page_to_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .parse::<usize>()
+                                        .ok();
+                                    let range = npp_core::pdf::PrintPageRange::new(from, to);
+                                    let range = (!range.is_empty()).then_some(range);
+                                    this.print_active_with_settings(settings, range, cx);
                                 }),
                             )),
                     ),

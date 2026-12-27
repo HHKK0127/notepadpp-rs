@@ -356,6 +356,8 @@
     "print.header_font_size": "ヘッダー文字サイズ (0=自動)",
     "print.footer_font_size": "フッター文字サイズ (0=自動)",
     "print.auto": "自動",
+    "print.from_page": "開始ページ（空欄=先頭）",
+    "print.to_page": "終了ページ（空欄=末尾）",
     "menu.open_workspace": "ワークスペースを開く",
     "menu.save_workspace": "ワークスペースを保存",
     "menu.define_language": "ユーザー定義言語...",

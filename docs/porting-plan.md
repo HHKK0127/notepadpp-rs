@@ -300,7 +300,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **印刷ダイアログ / Preferences**: Print ダイアログに用紙・フォントサイズ・余白・行番号・フォームフィード・印刷オプション・ヘッダー/フッター 6 欄・ヘッダー/フッターフォントサイズを追加。Preferences の Print セクションに行番号・フォームフィードを追加。
 - **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目と総ページ数を表示。
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
-- 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映、ページ範囲印刷。
+- ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
+- 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
 
 ### M26: 言語メニューのコンパクト表示
 - Language メニューのコンパクト表示を上流同様、言語の先頭文字ごとのサブメニュー（A〜Z）にグループ化。グループ内は表示名のアルファベット順（大小文字無視）で、除外言語リストを反映して空になったグループは表示しない。非コンパクト時は従来のフラット一覧。長いメニューはスクロール可能。

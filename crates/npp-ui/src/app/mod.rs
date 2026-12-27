@@ -297,6 +297,8 @@ pub struct NotepadApp {
     print_footer_left_input: gpui::Entity<TextInput>,
     print_footer_middle_input: gpui::Entity<TextInput>,
     print_footer_right_input: gpui::Entity<TextInput>,
+    print_page_from_input: gpui::Entity<TextInput>,
+    print_page_to_input: gpui::Entity<TextInput>,
     /// Open find/replace history dropdown.
     clipboard_history: Vec<String>,
     char_panel_open: bool,
@@ -476,6 +478,8 @@ impl NotepadApp {
             print_footer_left_input: cx.new(|cx| TextInput::new("", cx)),
             print_footer_middle_input: cx.new(|cx| TextInput::new("", cx)),
             print_footer_right_input: cx.new(|cx| TextInput::new("", cx)),
+            print_page_from_input: cx.new(|cx| TextInput::new("", cx)),
+            print_page_to_input: cx.new(|cx| TextInput::new("", cx)),
             clipboard_history: Vec::new(),
             char_panel_open: false,
             remote_open: false,

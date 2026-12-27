@@ -57,7 +57,8 @@
   headerFont* / footerFont* / marge*）。PDF にヘッダー/フッター（左右中央・
   $(FULL_CURRENT_PATH) / $(FILE_NAME) / $(NAME_PART) / $(EXT_PART) /
   $(CURRENT_DIRECTORY) / $(CURRENT_PRINTING_PAGE) / $(SHORT_DATE) /
-  $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページを反映
+  $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページ、ページ範囲指定
+  （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映
 - config.xml の Backup / auto-completion / openSaveDir / History /
   CheckHistoryFiles / langsExcluded（gr0..gr12 ビットマスク）の読み書き
 - Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定、
@@ -97,7 +98,6 @@
   単一のフォールバックフォントで描画（フォント埋め込みなし）。printOption は保持のみで
   PDF は常に白地黒文字。用紙・フォントサイズは config.xml の Print 要素に存在しないため
   JSON のみ
-- 印刷のページ範囲指定（上流 Printer.cpp の PD_PAGENUMS 相当）
 ```
 
 ## 検索 / Find in Files

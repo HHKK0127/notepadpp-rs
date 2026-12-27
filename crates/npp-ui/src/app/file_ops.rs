@@ -604,12 +604,13 @@ impl NotepadApp {
         else {
             return;
         };
-        self.print_active_inner(view, self.config.print_settings.clone(), cx);
+        self.print_active_inner(view, self.config.print_settings.clone(), None, cx);
     }
 
     pub(super) fn print_active_with_settings(
         &mut self,
         settings: npp_core::pdf::PrintSettings,
+        range: Option<npp_core::pdf::PrintPageRange>,
         cx: &mut Context<Self>,
     ) {
         let Some(view) = self
@@ -619,13 +620,14 @@ impl NotepadApp {
         else {
             return;
         };
-        self.print_active_inner(view, settings, cx);
+        self.print_active_inner(view, settings, range, cx);
     }
 
     pub(super) fn print_active_inner(
         &mut self,
         view: gpui::Entity<EditorView>,
         settings: npp_core::pdf::PrintSettings,
+        range: Option<npp_core::pdf::PrintPageRange>,
         cx: &mut Context<Self>,
     ) {
         let index = self
@@ -656,7 +658,13 @@ impl NotepadApp {
             long_date: &long_date,
             time: &time,
         };
-        let pdf = npp_core::pdf::text_to_pdf_with_context(&text, &name, &context, Some(&settings));
+        let pdf = npp_core::pdf::text_to_pdf_with_context_range(
+            &text,
+            &name,
+            &context,
+            Some(&settings),
+            range,
+        );
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
         if let Err(err) = std::fs::create_dir_all(&dir) {
             npp_core::logging::error("print", format!("failed to create print dir: {err}"));
@@ -1427,6 +1435,8 @@ impl NotepadApp {
             (&self.print_footer_left_input, draft.footer_left.clone()),
             (&self.print_footer_middle_input, draft.footer_middle.clone()),
             (&self.print_footer_right_input, draft.footer_right.clone()),
+            (&self.print_page_from_input, String::new()),
+            (&self.print_page_to_input, String::new()),
         ] {
             input.update(cx, |input, cx| input.set_value(value, cx));
         }

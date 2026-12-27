@@ -163,6 +163,41 @@ pub struct PrintPreview {
     pub total_lines: usize,
 }
 
+/// Inclusive 1-based page selection for printing (`PD_PAGENUMS` in upstream).
+/// `None` on either side means open-ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrintPageRange {
+    pub from: Option<usize>,
+    pub to: Option<usize>,
+}
+
+impl PrintPageRange {
+    pub fn new(from: Option<usize>, to: Option<usize>) -> Self {
+        Self {
+            from: from.filter(|value| *value > 0),
+            to: to.filter(|value| *value > 0),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none()
+    }
+
+    /// Zero-based half-open page index range for `total` pages.
+    fn select(&self, total: usize) -> std::ops::Range<usize> {
+        if total == 0 || self.is_empty() {
+            return 0..total;
+        }
+        let from = self.from.unwrap_or(1).clamp(1, total);
+        let to = self.to.unwrap_or(total).clamp(1, total);
+        if from <= to {
+            (from - 1)..to
+        } else {
+            (to - 1)..from
+        }
+    }
+}
+
 struct PageGeometry {
     pw: i32,
     ph: i32,
@@ -261,11 +296,32 @@ pub fn text_to_pdf_with_context(
     context: &PrintContext<'_>,
     settings: Option<&PrintSettings>,
 ) -> Vec<u8> {
+    text_to_pdf_with_context_range(text, title, context, settings, None)
+}
+
+/// Like [`text_to_pdf_with_context`] with an optional 1-based page range.
+pub fn text_to_pdf_with_context_range(
+    text: &str,
+    title: &str,
+    context: &PrintContext<'_>,
+    settings: Option<&PrintSettings>,
+    range: Option<PrintPageRange>,
+) -> Vec<u8> {
     let s = settings.cloned().unwrap_or_default().sanitized();
     let source_lines = text.split('\n').count().max(1);
     let g = PageGeometry::new(&s, source_lines);
-    let pages = layout_pages(text, &s, &g);
-    let n_pages = pages.len().max(1);
+    let all_pages = layout_pages(text, &s, &g);
+    let total_pages = all_pages.len().max(1);
+    let selected = range
+        .map(|range| range.select(total_pages))
+        .unwrap_or(0..total_pages);
+    let selected: Vec<usize> = selected.collect();
+    let selected = if selected.is_empty() {
+        vec![0]
+    } else {
+        selected
+    };
+    let n_pages = selected.len();
 
     // Object numbers: 1 catalog, 2 pages, 3 font, then per page:
     // content = 4 + 2*i, page = 5 + 2*i.
@@ -302,9 +358,11 @@ pub fn text_to_pdf_with_context(
              /DW 1000 >>] \
         >>",
     );
-    // 4..: page content + page objects
-    for (i, page_lines) in pages.iter().enumerate() {
-        let content = content_stream(page_lines, i + 1, title, context, &s, &g);
+    // 4..: page content + page objects (original page numbers preserved
+    // for $(CURRENT_PRINTING_PAGE), like upstream Printer.cpp).
+    for (i, &page_index) in selected.iter().enumerate() {
+        let page_lines = &all_pages[page_index];
+        let content = content_stream(page_lines, page_index + 1, title, context, &s, &g);
         let content_num = 4 + 2 * i;
         let page_num = 5 + 2 * i;
         let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
@@ -952,6 +1010,49 @@ mod tests {
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/Count 1"));
         assert!(s.contains(&hex_text("a b")));
+    }
+
+    #[test]
+    fn page_range_selects_pages_and_keeps_original_page_numbers() {
+        let text = (0..200)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let settings = PrintSettings {
+            line_numbers: false,
+            footer_right: "p$(CURRENT_PRINTING_PAGE)".to_string(),
+            ..PrintSettings::default()
+        };
+        let range = PrintPageRange::new(Some(2), Some(3));
+        let pdf = text_to_pdf_with_context_range(
+            &text,
+            "range",
+            &PrintContext::default(),
+            Some(&settings),
+            Some(range),
+        );
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/Count 2"), "{s}");
+        assert!(s.contains(&hex_text("p2")));
+        assert!(s.contains(&hex_text("p3")));
+        assert!(!s.contains(&hex_text("p1")));
+        assert!(!s.contains(&hex_text("p4")));
+        // Swapped bounds are normalized; open-ended ranges work.
+        assert_eq!(PrintPageRange::new(Some(3), Some(2)).select(4), 1..3);
+        assert_eq!(PrintPageRange::new(Some(2), None).select(4), 1..4);
+        assert_eq!(PrintPageRange::new(None, Some(2)).select(4), 0..2);
+        assert_eq!(
+            PrintPageRange::new(Some(0), Some(0)),
+            PrintPageRange::default()
+        );
+        let all = text_to_pdf_with_context_range(
+            &text,
+            "all",
+            &PrintContext::default(),
+            Some(&settings),
+            None,
+        );
+        assert!(String::from_utf8_lossy(&all).contains("/Count 4"));
     }
 
     #[test]
