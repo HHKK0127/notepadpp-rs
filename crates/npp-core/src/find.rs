@@ -3,13 +3,15 @@
 //! Mirrors the search behaviour Notepad++ gets from Scintilla's search API
 //! (`ScintillaEditView::find` / `FindReplaceDlg.cpp`): literal or regular
 //! expression search, match case, whole word, wrap-around, backward search
-//! and "in selection".
+//! and "in selection". Regular expressions use `fancy-regex`, which supports
+//! look-around, backreferences and `\K` in addition to the `regex` syntax
+//! subset used by default.
 //!
 //! All offsets in this module are UTF-8 byte offsets into the searched text.
 
 use std::fmt;
 
-use regex::{Regex, RegexBuilder};
+use fancy_regex::{Captures, Regex, RegexBuilder, RegexInput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -56,6 +58,9 @@ pub struct Match {
 pub enum FindError {
     EmptyPattern,
     InvalidRegex(String),
+    /// The regex compiled but failed while matching (for example, the
+    /// backtracking limit was exceeded).
+    RegexRuntime(String),
 }
 
 impl fmt::Display for FindError {
@@ -63,6 +68,7 @@ impl fmt::Display for FindError {
         match self {
             FindError::EmptyPattern => write!(f, "search pattern is empty"),
             FindError::InvalidRegex(msg) => write!(f, "invalid regular expression: {msg}"),
+            FindError::RegexRuntime(msg) => write!(f, "regular expression matching failed: {msg}"),
         }
     }
 }
@@ -78,16 +84,87 @@ fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> 
     } else {
         regex::escape(pattern)
     };
-    // Note: whole-word is NOT applied here via regex wrapping.  The `regex`
-    // crate does not support lookahead/lookbehind, and `\b` uses Unicode
-    // word boundaries that don't match between CJK characters (they are all
-    // word characters).  Instead, [`is_whole_word_match`] is applied after
-    // the regex match to do a character-class boundary check.
+    // `fancy-regex` delegates plain patterns to its `regex-automata` fast
+    // path and switches to a backtracking engine for look-around,
+    // backreferences and `\K`, matching the Boost.Regex features Notepad++
+    // exposes.
+    // Note: whole-word is NOT applied here via regex wrapping.  `\b` uses
+    // Unicode word boundaries that don't match between CJK characters (they
+    // are all word characters).  Instead, [`is_whole_word_match`] is applied
+    // after the regex match to do a character-class boundary check.
     RegexBuilder::new(&body)
         .case_insensitive(!opts.match_case)
         .multi_line(true)
         .build()
         .map_err(|e| FindError::InvalidRegex(e.to_string()))
+}
+
+fn regex_runtime_error(err: fancy_regex::Error) -> FindError {
+    FindError::RegexRuntime(err.to_string())
+}
+
+/// Parse a `$name` / `${name}` reference at the start of `replacement`,
+/// returning the capture name and the byte index just past the reference.
+/// Mirrors the `regex` crate's interpolation rules: unbraced names are ASCII
+/// alphanumeric/underscore only, while braced names allow any UTF-8 text.
+fn find_cap_ref(replacement: &str) -> Option<(&str, usize)> {
+    let bytes = replacement.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'$' {
+        return None;
+    }
+    if bytes[1] == b'{' {
+        let rest = &replacement[2..];
+        let close = rest.find('}')?;
+        return Some((&rest[..close], 2 + close + 1));
+    }
+    let mut end = 1;
+    while bytes
+        .get(end)
+        .is_some_and(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'_'))
+    {
+        end += 1;
+    }
+    if end == 1 {
+        return None;
+    }
+    Some((&replacement[1..end], end))
+}
+
+/// Expand `$0` / `$1` / `$name` / `${name}` / `$$` in `replacement` using
+/// `captures`, matching the replacement semantics of the old `regex`-crate
+/// implementation (in particular, `$1円` is group 1 followed by `円`).
+fn expand_captures(captures: &Captures<'_, str>, replacement: &str, dst: &mut String) {
+    let mut rest = replacement;
+    while !rest.is_empty() {
+        let Some(dollar) = rest.find('$') else {
+            dst.push_str(rest);
+            break;
+        };
+        dst.push_str(&rest[..dollar]);
+        rest = &rest[dollar..];
+        if rest.as_bytes().get(1) == Some(&b'$') {
+            dst.push('$');
+            rest = &rest[2..];
+            continue;
+        }
+        match find_cap_ref(rest) {
+            Some((name, end)) => {
+                let found = if let Ok(index) = name.parse::<usize>() {
+                    captures.get(index)
+                } else {
+                    captures.name(name)
+                };
+                if let Some(m) = found {
+                    dst.push_str(m.as_str());
+                }
+                rest = &rest[end..];
+            }
+            None => {
+                dst.push('$');
+                rest = &rest[1..];
+            }
+        }
+    }
 }
 
 /// Whether `(start, end)` is a whole-word match in `text`: the characters
@@ -369,7 +446,7 @@ pub fn find_in_files(
     opts: &SearchOptions,
     max_files: usize,
     max_results: usize,
-) -> Vec<FileMatch> {
+) -> Result<Vec<FileMatch>, FindError> {
     find_in_files_filtered(
         root,
         pattern,
@@ -388,7 +465,7 @@ pub fn find_in_files_filtered(
     filters: &FileFilter,
     max_files: usize,
     max_results: usize,
-) -> Vec<FileMatch> {
+) -> Result<Vec<FileMatch>, FindError> {
     find_in_files_filtered_with_options(
         root,
         pattern,
@@ -409,13 +486,19 @@ pub fn find_in_files_filtered_with_options(
     walk: WalkOptions,
     max_files: usize,
     max_results: usize,
-) -> Vec<FileMatch> {
+) -> Result<Vec<FileMatch>, FindError> {
     let mut out = Vec::new();
     let mut files = 0usize;
     if pattern.is_empty() {
-        return out;
+        return Ok(out);
     }
+    // Validate the pattern even when no file matches the filters.
+    find_all("", pattern, opts, None)?;
+    let mut error: Option<FindError> = None;
     walk_files(root, filters, walk, &mut |path| {
+        if error.is_some() {
+            return false;
+        }
         if out.len() >= max_results || files >= max_files {
             return false;
         }
@@ -439,22 +522,30 @@ pub fn find_in_files_filtered_with_options(
         files += 1;
         let doc = crate::document::Document::from_bytes(&bytes);
         for (i, line) in doc.text().lines().enumerate() {
-            if let Ok(matches) = find_all(line, pattern, opts, None)
-                && !matches.is_empty()
-            {
-                out.push(FileMatch {
-                    path: path.to_path_buf(),
-                    line: i,
-                    text: line.trim_end().chars().take(200).collect(),
-                });
-                if out.len() >= max_results {
+            match find_all(line, pattern, opts, None) {
+                Ok(matches) if !matches.is_empty() => {
+                    out.push(FileMatch {
+                        path: path.to_path_buf(),
+                        line: i,
+                        text: line.trim_end().chars().take(200).collect(),
+                    });
+                    if out.len() >= max_results {
+                        return false;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    error = Some(err);
                     return false;
                 }
             }
         }
         true
     });
-    out
+    match error {
+        Some(err) => Err(err),
+        None => Ok(out),
+    }
 }
 
 /// Replace every match in text files under `root`.
@@ -478,7 +569,6 @@ pub fn replace_in_files_filtered_with_options(
 ) -> Result<ReplaceInFilesResult, FindError> {
     // Validate the pattern even when no file matches the filters.
     replace_all("", pattern, replacement, opts, None)?;
-    let mut result = ReplaceInFilesResult::default();
     if pattern.is_empty() {
         return Err(FindError::EmptyPattern);
     }
@@ -486,20 +576,33 @@ pub fn replace_in_files_filtered_with_options(
         .iter()
         .map(|path| normalized_path(path))
         .collect();
-    let mut files = 0usize;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     walk_files(root, filters, walk, &mut |path| {
         if !skip.is_empty() && skip.contains(&normalized_path(path)) {
             return true;
         }
-        if files >= max_files {
-            result.truncated = true;
+        if candidates.len() > max_files {
             return false;
         }
-        if replace_candidate_file(path, pattern, replacement, opts, &mut result) {
-            files += 1;
+        if !is_searchable_candidate(path) {
+            return true;
         }
-        true
+        candidates.push(path.to_path_buf());
+        candidates.len() <= max_files
     });
+    let mut result = ReplaceInFilesResult {
+        truncated: candidates.len() > max_files,
+        ..ReplaceInFilesResult::default()
+    };
+    candidates.truncate(max_files);
+    // Preflight every file before writing so a regex runtime error cannot
+    // leave a partially rewritten directory behind.
+    for path in &candidates {
+        preflight_candidate_file(path, pattern, replacement, opts)?;
+    }
+    for path in &candidates {
+        replace_candidate_file(path, pattern, replacement, opts, &mut result)?;
+    }
     Ok(result)
 }
 
@@ -521,32 +624,47 @@ pub fn replace_in_files_list(
         .iter()
         .map(|path| normalized_path(path))
         .collect();
-    let mut result = ReplaceInFilesResult::default();
-    let mut files = 0usize;
+    let mut candidates: Vec<&std::path::PathBuf> = Vec::new();
     for path in paths {
         if !skip.is_empty() && skip.contains(&normalized_path(path)) {
             continue;
         }
-        if files >= max_files {
-            result.truncated = true;
+        if candidates.len() > max_files {
             break;
         }
-        if replace_candidate_file(path, pattern, replacement, opts, &mut result) {
-            files += 1;
+        if is_searchable_candidate(path) {
+            candidates.push(path);
         }
+    }
+    let mut result = ReplaceInFilesResult {
+        truncated: candidates.len() > max_files,
+        ..ReplaceInFilesResult::default()
+    };
+    candidates.truncate(max_files);
+    for path in &candidates {
+        preflight_candidate_file(path, pattern, replacement, opts)?;
+    }
+    for path in &candidates {
+        replace_candidate_file(path, pattern, replacement, opts, &mut result)?;
     }
     Ok(result)
 }
 
-/// Validate and replace in one candidate file. Returns `true` when the file
-/// passed the searchable-file checks (whether or not anything was replaced).
-fn replace_candidate_file(
-    path: &std::path::Path,
-    pattern: &str,
-    replacement: &str,
-    opts: &SearchOptions,
-    result: &mut ReplaceInFilesResult,
-) -> bool {
+fn file_bytes_searchable(bytes: &[u8]) -> bool {
+    if bytes.len() > 5 * 1024 * 1024 {
+        return false;
+    }
+    let detected = crate::encoding::detect_encoding(bytes);
+    let is_utf16 = matches!(
+        detected,
+        crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
+    );
+    !bytes.contains(&0) || is_utf16
+}
+
+/// Whether `path` would pass the metadata/encoding checks of
+/// [`replace_candidate_file`] (unreadable and non-regular files are skipped).
+fn is_searchable_candidate(path: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -556,23 +674,53 @@ fn replace_candidate_file(
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
-    let detected = crate::encoding::detect_encoding(&bytes);
-    let is_utf16 = matches!(
-        detected,
-        crate::encoding::Encoding::Utf16Le | crate::encoding::Encoding::Utf16Be
-    );
-    if bytes.contains(&0) && !is_utf16 {
-        return false;
+    file_bytes_searchable(&bytes)
+}
+
+/// Check that replacing in `path` succeeds without writing anything.
+fn preflight_candidate_file(
+    path: &std::path::Path,
+    pattern: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+) -> Result<(), FindError> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(());
+    };
+    if !file_bytes_searchable(&bytes) {
+        return Ok(());
+    }
+    let Ok(doc) = crate::document::Document::load(path) else {
+        return Ok(());
+    };
+    replace_all(doc.text(), pattern, replacement, opts, None)?;
+    Ok(())
+}
+
+/// Validate and replace in one candidate file. Returns `Ok(true)` when the
+/// file passed the searchable-file checks (whether or not anything was
+/// replaced), `Ok(false)` when it was skipped, and `Err` for regex runtime
+/// failures.
+fn replace_candidate_file(
+    path: &std::path::Path,
+    pattern: &str,
+    replacement: &str,
+    opts: &SearchOptions,
+    result: &mut ReplaceInFilesResult,
+) -> Result<bool, FindError> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(false);
+    };
+    if !file_bytes_searchable(&bytes) {
+        return Ok(false);
     }
     let Ok(mut doc) = crate::document::Document::load(path) else {
-        return false;
+        return Ok(false);
     };
     let old_line_endings = doc.line_endings().to_vec();
-    let Ok((new_text, count)) = replace_all(doc.text(), pattern, replacement, opts, None) else {
-        return false;
-    };
+    let (new_text, count) = replace_all(doc.text(), pattern, replacement, opts, None)?;
     if count == 0 {
-        return true;
+        return Ok(true);
     }
     let newline_count = new_text.bytes().filter(|&b| b == b'\n').count();
     doc.set_text(new_text);
@@ -584,7 +732,7 @@ fn replace_candidate_file(
     // that could not be decoded.
     if doc.would_fallback_to_utf8() || doc.was_decoded_lossily() {
         result.failed.push(path.to_path_buf());
-        return true;
+        return Ok(true);
     }
     match doc.save_to(path) {
         Ok(()) => {
@@ -596,7 +744,7 @@ fn replace_candidate_file(
         }
         Err(_) => result.failed.push(path.to_path_buf()),
     }
-    true
+    Ok(true)
 }
 
 /// Search an explicit list of files (Project Panel files) for `pattern`.
@@ -606,11 +754,12 @@ pub fn find_in_files_list(
     opts: &SearchOptions,
     max_files: usize,
     max_results: usize,
-) -> Vec<FileMatch> {
+) -> Result<Vec<FileMatch>, FindError> {
     let mut out = Vec::new();
     if pattern.is_empty() {
-        return out;
+        return Ok(out);
     }
+    find_all("", pattern, opts, None)?;
     let mut files = 0usize;
     for path in paths {
         if out.len() >= max_results || files >= max_files {
@@ -636,9 +785,8 @@ pub fn find_in_files_list(
         files += 1;
         let doc = crate::document::Document::from_bytes(&bytes);
         for (i, line) in doc.text().lines().enumerate() {
-            if let Ok(matches) = find_all(line, pattern, opts, None)
-                && !matches.is_empty()
-            {
+            let matches = find_all(line, pattern, opts, None)?;
+            if !matches.is_empty() {
                 out.push(FileMatch {
                     path: path.to_path_buf(),
                     line: i,
@@ -650,7 +798,7 @@ pub fn find_in_files_list(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn normalized_path(path: &std::path::Path) -> std::path::PathBuf {
@@ -756,15 +904,17 @@ pub fn find_all(
         return Ok(folded_matches(haystack, pattern, opts, range));
     }
     let re = build_regex(pattern, opts)?;
-    let slice = &haystack[lo..hi];
-    Ok(re
-        .find_iter(slice)
-        .filter(|m| !opts.whole_word || is_whole_word_match(haystack, m.start() + lo, m.end() + lo))
-        .map(|m| Match {
-            start: m.start() + lo,
-            end: m.end() + lo,
-        })
-        .collect())
+    let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
+    let mut out = Vec::new();
+    for item in re.find_iter_input(input) {
+        let m = item.map_err(regex_runtime_error)?;
+        let start = m.start();
+        let end = m.end();
+        if !opts.whole_word || is_whole_word_match(haystack, start, end) {
+            out.push(Match { start, end });
+        }
+    }
+    Ok(out)
 }
 
 /// Find the next match starting from `from` (a byte offset).
@@ -788,16 +938,17 @@ pub fn find_next(
         folded_matches(haystack, pattern, opts, range)
     } else {
         let re = build_regex(pattern, opts)?;
-        let slice = &haystack[lo..hi];
-        re.find_iter(slice)
-            .filter(|m| {
-                !opts.whole_word || is_whole_word_match(haystack, m.start() + lo, m.end() + lo)
-            })
-            .map(|m| Match {
-                start: m.start() + lo,
-                end: m.end() + lo,
-            })
-            .collect()
+        let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
+        let mut out = Vec::new();
+        for item in re.find_iter_input(input) {
+            let m = item.map_err(regex_runtime_error)?;
+            let start = m.start();
+            let end = m.end();
+            if !opts.whole_word || is_whole_word_match(haystack, start, end) {
+                out.push(Match { start, end });
+            }
+        }
+        out
     };
     if matches.is_empty() {
         return Ok(None);
@@ -867,46 +1018,45 @@ pub fn replace_all(
         return Ok((out, count));
     }
     let re = build_regex(pattern, opts)?;
-    let slice = &haystack[lo..hi];
-    let matches: Vec<regex::Match> = if opts.whole_word {
-        re.find_iter(slice)
-            .filter(|m| is_whole_word_match(haystack, m.start() + lo, m.end() + lo))
-            .collect()
+    let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
+    let mut replaced = String::with_capacity(hi - lo);
+    let mut last = lo;
+    let mut count = 0usize;
+    if opts.regex {
+        for item in re.captures_iter_input(input) {
+            let caps = item.map_err(regex_runtime_error)?;
+            let Some(m) = caps.get(0) else {
+                continue;
+            };
+            let (start, end) = (m.start(), m.end());
+            if opts.whole_word && !is_whole_word_match(haystack, start, end) {
+                continue;
+            }
+            let start = last.max(start);
+            replaced.push_str(&haystack[last..start]);
+            expand_captures(&caps, replacement, &mut replaced);
+            last = end.max(start);
+            count += 1;
+        }
     } else {
-        re.find_iter(slice).collect()
-    };
-    let count = matches.len();
+        for item in re.find_iter_input(input) {
+            let m = item.map_err(regex_runtime_error)?;
+            let (start, end) = (m.start(), m.end());
+            if opts.whole_word && !is_whole_word_match(haystack, start, end) {
+                continue;
+            }
+            let start = last.max(start);
+            replaced.push_str(&haystack[last..start]);
+            replaced.push_str(replacement);
+            last = end.max(start);
+            count += 1;
+        }
+    }
     if count == 0 {
         return Ok((haystack.to_string(), 0));
     }
-    let mut replaced = String::with_capacity(slice.len());
-    let mut last = 0usize;
-    for m in &matches {
-        let start = last.max(m.start());
-        replaced.push_str(&slice[last..start]);
-        if opts.regex {
-            // Expand capture references against the original match context so
-            // look-around/word-boundary patterns stay valid.
-            let mut seg = String::new();
-            let caps = re
-                .captures_at(slice, m.start())
-                .ok_or(FindError::EmptyPattern)?;
-            if caps.get(0).map(|c| c.end()) != Some(m.end()) {
-                let lone = re
-                    .captures(&slice[m.start()..m.end()])
-                    .ok_or(FindError::EmptyPattern)?;
-                lone.expand(replacement, &mut seg);
-            } else {
-                caps.expand(replacement, &mut seg);
-            }
-            replaced.push_str(&seg);
-        } else {
-            replaced.push_str(replacement);
-        }
-        last = m.end();
-    }
-    replaced.push_str(&slice[last..]);
-    let mut out = String::with_capacity(haystack.len() - slice.len() + replaced.len());
+    replaced.push_str(&haystack[last..hi]);
+    let mut out = String::with_capacity(haystack.len() - (hi - lo) + replaced.len());
     out.push_str(&haystack[..lo]);
     out.push_str(&replaced);
     out.push_str(&haystack[hi..]);
@@ -997,6 +1147,191 @@ mod tests {
         let (out, count) = replace_all("a1 b22", r"(\d+)", "[$1]", &o, None).unwrap();
         assert_eq!(out, "a[1] b[22]");
         assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn regex_supports_look_around_and_backreferences() {
+        let mut o = opts();
+        o.regex = true;
+        let text = "foo bar baz";
+        let m = find_all(text, r"(?<=foo )\w+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "bar");
+        let m = find_all(text, r"(?<!foo )bar", &o, None).unwrap();
+        assert!(m.is_empty(), "bar is preceded by 'foo '");
+        let m = find_all(text, r"(?<!foo )ba\w", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "baz");
+        // Variable-length lookbehind is supported by fancy-regex too.
+        let m = find_all("abbb c", r"(?<=ab+) c", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&"abbb c"[m[0].start..m[0].end], " c");
+
+        let text = "10px 20em 30px";
+        let m = find_all(text, r"\d+(?=px)", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &text[m.start..m.end]).collect();
+        assert_eq!(found, vec!["10", "30"]);
+
+        let text = "ab ab cd cd ef";
+        let m = find_all(text, r"(\w+) \1", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &text[m.start..m.end]).collect();
+        assert_eq!(found, vec!["ab ab", "cd cd"]);
+
+        let m = find_all("ab ab", r"(?<w>\w+) \k<w>", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn regex_keep_out_and_captures_in_replacement() {
+        let mut o = opts();
+        o.regex = true;
+        let text = "foo=1 bar=2";
+        let m = find_all(text, r"\w+\K=", &o, None).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(&text[m[0].start..m[0].end], "=");
+        assert_eq!(m[0].start, 3);
+        assert_eq!(&text[m[1].start..m[1].end], "=");
+        assert_eq!(m[1].start, 9);
+
+        let (out, n) = replace_all(text, r"\w+\K=", ":", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("foo:1 bar:2", 2));
+        let (out, n) = replace_all("ab ab cd", r"(\w+) \1", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("ab cd", 1));
+        let (out, n) = replace_all("xfoo yfoo", r"(?<=x)foo", "bar", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("xbar yfoo", 1));
+    }
+
+    #[test]
+    fn regex_named_capture_empty_match_and_backward_search() {
+        let mut o = opts();
+        o.regex = true;
+        let (out, n) = replace_all("ab ab", r"(?<w>\w+) \k<w>", "${w}", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("ab", 1));
+        let m = find_all("aa", r"(?<=a)", &o, None).unwrap();
+        assert_eq!(
+            m,
+            vec![Match { start: 1, end: 1 }, Match { start: 2, end: 2 }]
+        );
+        let (out, n) = replace_all("aa", r"(?<=a)", "X", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("aXaX", 2));
+
+        // Backward search and wrap-around use the same regex features.
+        o.direction = Direction::Backward;
+        let text = "xfoo yfoo";
+        let m = find_next(text, r"(?<=[xy])foo", 6, &o, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.start, m.end), (1, 4));
+        let m = find_next(text, r"(?<=[xy])foo", 1, &o, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!((m.start, m.end), (6, 9));
+    }
+
+    #[test]
+    fn find_and_replace_in_files_propagate_regex_runtime_errors() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let normal = dir.join("a.txt");
+        std::fs::write(&normal, "foo\n").unwrap();
+        let path = dir.join("b.txt");
+        let original = format!("{}q\n", "x".repeat(40));
+        std::fs::write(&path, &original).unwrap();
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        let pattern = r"(x+x+)+(?>z)|foo";
+
+        let err = find_in_files(&dir, pattern, &o, 100, 100).unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+        let err =
+            find_in_files_list(&[normal.clone(), path.clone()], pattern, &o, 100, 100).unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+        let err = replace_in_files_filtered_with_options(
+            &dir,
+            pattern,
+            "bar",
+            &o,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+        let err = replace_in_files_list(
+            &[normal.clone(), path.clone()],
+            pattern,
+            "bar",
+            &o,
+            &[],
+            100,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&normal).unwrap(), "foo\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regex_backtrack_limit_error_is_reported() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        let text = format!("{}q", "x".repeat(40));
+        let err = find_all(&text, r"(x+x+)+(?>z)", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+        let err = replace_all(&text, r"(x+x+)+(?>z)", "z", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::RegexRuntime(_)), "{err:?}");
+    }
+
+    #[test]
+    fn invalid_regex_reports_invalid_pattern() {
+        let mut o = opts();
+        o.regex = true;
+        assert!(matches!(
+            find_all("abc", "(", &o, None),
+            Err(FindError::InvalidRegex(_))
+        ));
+        assert!(matches!(
+            replace_all("abc", "(", "x", &o, None),
+            Err(FindError::InvalidRegex(_))
+        ));
+    }
+
+    #[test]
+    fn regex_replacement_keeps_ascii_capture_names() {
+        let mut o = opts();
+        o.regex = true;
+        let (out, n) = replace_all("foo", "(foo)", "$1円", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("foo円", 1));
+        let (out, n) = replace_all("foo", "(foo)", "${1}円", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("foo円", 1));
+        let (out, n) = replace_all("foo", "(foo)", "$$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("$1", 1));
+    }
+
+    #[test]
+    fn look_around_sees_context_outside_the_search_range() {
+        let mut o = opts();
+        o.regex = true;
+        let m = find_all("xfoo", "(?<=x)foo", &o, Some((1, 4))).unwrap();
+        assert_eq!(m, vec![Match { start: 1, end: 4 }]);
+        // Scintilla/Boost stops at the range end, so lookahead cannot read past it.
+        let m = find_all("fooy", "foo(?=y)", &o, Some((0, 3))).unwrap();
+        assert!(m.is_empty());
+        let m = find_all("fooy", "foo(?!y)", &o, Some((0, 3))).unwrap();
+        assert_eq!(m, vec![Match { start: 0, end: 3 }]);
+        let m = find_all("fooy", r"foo(?=y)\B", &o, Some((0, 3))).unwrap();
+        assert!(m.is_empty());
+        let m = find_all("fooy", "foo(?=y)", &o, Some((0, 4))).unwrap();
+        assert_eq!(m, vec![Match { start: 0, end: 3 }]);
+        let (out, n) = replace_all("xfoo", "(?<=x)foo", "bar", &o, Some((1, 4))).unwrap();
+        assert_eq!((out.as_str(), n), ("xbar", 1));
+        let (out, n) = replace_all("xfoo", r"x\Kfoo", "bar", &o, Some((0, 4))).unwrap();
+        assert_eq!((out.as_str(), n), ("xbar", 1));
     }
 
     #[test]
@@ -1103,11 +1438,11 @@ mod tests {
         )
         .unwrap();
         let o = opts();
-        let results = find_in_files(&dir, "日本語", &o, 10, 10);
+        let results = find_in_files(&dir, "日本語", &o, 10, 10).unwrap();
         assert_eq!(results.len(), 2, "{results:?}");
         assert!(results.iter().any(|m| m.path.ends_with("utf16le.txt")));
         assert!(results.iter().any(|m| m.path.ends_with("utf16be.txt")));
-        let results = find_in_files(&dir, "caf\u{00e9}", &o, 10, 10);
+        let results = find_in_files(&dir, "caf\u{00e9}", &o, 10, 10).unwrap();
         assert_eq!(results.len(), 1, "{results:?}");
         assert!(results[0].path.ends_with("latin1.txt"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1121,7 +1456,7 @@ mod tests {
         std::fs::write(dir.join("sub/b.txt"), "HELLO\n").unwrap();
         std::fs::write(dir.join("bin.dat"), [0u8, 1, 2]).unwrap();
         let opts = SearchOptions::default();
-        let matches = find_in_files(&dir, "hello", &opts, 100, 100);
+        let matches = find_in_files(&dir, "hello", &opts, 100, 100).unwrap();
         assert_eq!(matches.len(), 2, "{matches:?}");
         assert!(
             matches
@@ -1145,27 +1480,29 @@ mod tests {
         let opts = SearchOptions::default();
 
         let only_rs = FileFilter::parse("*.rs");
-        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_rs, 100, 100);
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_rs, 100, 100).unwrap();
         assert_eq!(matches.len(), 4, "{matches:?}");
         assert!(matches.iter().all(|m| !m.path.ends_with("b.txt")));
 
         let exclude_rs = FileFilter::parse("*.rs !d.rs");
-        let matches = find_in_files_filtered(&dir, "needle", &opts, &exclude_rs, 100, 100);
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &exclude_rs, 100, 100).unwrap();
         assert_eq!(matches.len(), 3, "{matches:?}");
         assert!(matches.iter().all(|m| !m.path.ends_with("d.rs")));
 
         let excl_root_dir = FileFilter::parse("*.rs !\\tests");
-        let matches = find_in_files_filtered(&dir, "needle", &opts, &excl_root_dir, 100, 100);
+        let matches =
+            find_in_files_filtered(&dir, "needle", &opts, &excl_root_dir, 100, 100).unwrap();
         assert_eq!(matches.len(), 3, "{matches:?}");
         assert!(matches.iter().all(|m| !m.path.ends_with("c.rs")));
 
         let excl_recursive = FileFilter::parse("*.rs !+\\logs");
-        let matches = find_in_files_filtered(&dir, "needle", &opts, &excl_recursive, 100, 100);
+        let matches =
+            find_in_files_filtered(&dir, "needle", &opts, &excl_recursive, 100, 100).unwrap();
         assert_eq!(matches.len(), 3, "{matches:?}");
         assert!(matches.iter().all(|m| !m.path.ends_with("e.rs")));
 
         let only_excl = FileFilter::parse("!*.txt");
-        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_excl, 100, 100);
+        let matches = find_in_files_filtered(&dir, "needle", &opts, &only_excl, 100, 100).unwrap();
         assert_eq!(matches.len(), 4, "{matches:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1192,7 +1529,8 @@ mod tests {
             WalkOptions::default(),
             100,
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(default.len(), 2, "{default:?}");
         assert!(default.iter().all(
             |m| !m.path.to_string_lossy().contains(".hidden") && !m.path.ends_with(".dot.txt")
@@ -1209,7 +1547,8 @@ mod tests {
             },
             100,
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(hidden.len(), 4, "{hidden:?}");
 
         let non_recursive = find_in_files_filtered_with_options(
@@ -1223,7 +1562,8 @@ mod tests {
             },
             100,
             100,
-        );
+        )
+        .unwrap();
         assert_eq!(non_recursive.len(), 1, "{non_recursive:?}");
         assert!(non_recursive[0].path.ends_with("a.txt"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1406,7 +1746,7 @@ mod tests {
         std::fs::write(&a, "foo\nfoo\n").unwrap();
         std::fs::write(&b, "foo\n").unwrap();
         let opts = SearchOptions::default();
-        let found = find_in_files_list(&[a.clone(), b.clone()], "foo", &opts, 100, 100);
+        let found = find_in_files_list(&[a.clone(), b.clone()], "foo", &opts, 100, 100).unwrap();
         assert_eq!(found.len(), 3, "{found:?}");
         let result = replace_in_files_list(
             &[a.clone(), b.clone()],

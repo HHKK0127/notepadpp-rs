@@ -64,11 +64,11 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 未対応（持ち越し）: スクロールバーのドラッグ操作、クリップボードのリッチ化（word wrap は M7 で実装済み）
 
 ### M2: 検索・置換・移動（完了。インクリメンタル検索・検索マーク・ブックマークは M9 で実装）
-- `npp-core::find`: リテラル / 正規表現（`regex` クレート）、大文字小文字、単語単位、ループ、選択範囲内、後方検索
+- `npp-core::find`: リテラル / 正規表現（`fancy-regex`: 先読み・後読み・後方参照・`\K` 対応）、大文字小文字、単語単位、ループ、選択範囲内、後方検索
 - 検索パネル（Find / Replace、オプションチップ、Find Next / Find Prev / Count / Replace / Replace All）
 - 検索結果ハイライト（全一致を黄色、現在の一致を橙色で強調）とキャレット自動スクロール
 - Go To Line（`GoToLineDlg.cpp`）
-- 未対応（持ち越し）: 検索履歴、Find in Files、Boost.Regex 固有機能（`\K` 等。`regex` クレートの制約）。インクリメンタル検索・検索マーク・ブックマークは M9 で実装済み
+- 未対応（持ち越し）: 検索履歴、Find in Files（後に実装）。インクリメンタル検索・検索マーク・ブックマークは M9 で実装済み。Boost.Regex 固有機能（`\K` 等）は M31 で `fancy-regex` へ移行して対応
 
 ### M3: 設定・文字コード・言語（完了、一部持ち越し）
 - 設定（`npp-core::config`）: `Config`（serde / JSON）と `config.xml` サブセットの読み書き、`apply_new_document`、最近使ったファイル管理
@@ -228,9 +228,14 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   フォントサイズに追従する。User Defined Language（`npp-core::udl`）にも対応する。
 - **設定の保存形式**: ネイティブ形式は JSON（`~/.config/notepadpp-rs/config.json`、`$XDG_CONFIG_HOME` 優先）。
   `#[serde(default)]` により未知・欠落フィールドは既定値で読める。Notepad++ `config.xml` はサブセットのみ読み書きする。
-- **正規表現エンジン**: Notepad++ は Boost.Regex を使うが、本プロジェクトは `regex` クレートを使う。
-  後読み（lookbehind）・後方参照（backreference）・`\K` などは未対応で、必要になった時点で
-  `fancy-regex` 等への差し替えを検討する。差異は `npp-core::find` のドキュメントに明記する。
+- **正規表現エンジン**: Notepad++ は Boost.Regex を使うが、本プロジェクトは `fancy-regex` を使う。
+  通常パターンは内部で `regex-automata` / `regex-syntax` の高速経路、先読み・後読み（可変長を含む）・
+  後方参照（番号・名前）・`\K` はバックトラック経路で処理する。置換の `$1` / `${name}` は
+  一致時のキャプチャ文脈のまま ASCII のキャプチャ名規則で展開する（`$1円` はグループ 1 + `円`）。
+  範囲検索は範囲先頭〜終端のスライスに `RegexInput::range` を適用するため、後読みは範囲開始より前を
+  参照でき、先読みは Scintilla/Boost と同じく範囲終端までに制限される（optimizer の有無に依存しない）。
+  Boost.Regex の全構文と同一ではなく、未対応構文は不正な正規表現、バックトラック上限超過は
+  `FindError::RegexRuntime` として Find/Replace in Files を含む全経路でエラー表示する。
 - **分割ビューのフォーカス管理**: 2 ペインはそれぞれ独立したアクティブタブ・スクロール・キャレットを持つ。
   クリックしたペインが操作対象（フォーカス中）になり、キーボード入力・メニューアクションはそのペインへ適用する。
   分割ビュー時の文字列比較は、他ペインの文書を比較対象にする。
@@ -304,6 +309,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ヘッダー/フッターフォント名・スタイルを標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic）へマップし、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は CJK Type0 フォールバックで描画。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
+
+### M31: 検索正規表現の Boost.Regex 互換機能
+- 正規表現エンジンを `regex` から `fancy-regex` 0.22 へ移行し、先読み・後読み（固定長・可変長）・後方参照（番号・名前）・`\K` に対応。通常パターンは `fancy-regex` 内部の `regex-automata` / `regex-syntax` 高速経路を使う。
+- `find_all` / `find_next` / `replace_all` を `fancy-regex` の `RegexInput` と実行時エラー（`FindError::RegexRuntime`）へ対応。範囲検索は `haystack[..hi]` に `range(lo..hi)` を適用し、後読みは範囲開始前を参照でき、先読みは optimizer の有無にかかわらず Scintilla/Boost と同じく範囲終端までに制限される。置換は一致をストリーム処理し、`$1` / `${name}` / 名前付き参照を ASCII キャプチャ名規則（旧 `regex` 互換、`$1円` はグループ 1 + `円`）で展開する。単語単位の境界判定は `\K` 後の報告範囲で従来どおり行う。
+- `FindError::RegexRuntime` は `find_in_files` / `find_in_files_list` / `replace_in_files_*`、エディタの単一置換、UI の開きタブ検索でも `Err` として伝播し、Find/Replace in Files のエラー表示（`fif.search_failed` / `fif.replace_failed`）へ出す。Replace in Files は全候補ファイルを事前検証してから書き込むため、実行時エラーでディスクが途中まで更新されない。開きタブも事前検証後に更新し、バックグラウンド側が失敗した場合は置換済みの開きタブ件数をエラー表示へ併記する。
+- テストで先読み・肯定/否定後読み（可変長含む）・番号/名前付き後方参照・`\K` の検索と置換・`$1` の直後に非 ASCII が続く置換・空一致・後方検索/折り返し・範囲境界の look-around・バックトラック上限エラーの通常/FIF 伝播・不正パターンを検証。
 
 ### M30: 言語別インデントの langs.xml 相互変換
 - 上流の言語別インデントは `stylers.xml` ではなくユーザー `langs.xml` の `<Language tabSettings="0x80|size">`（モデル既定は `langs.model.xml`、`Lang::setTabInfo` / `NppParameters::insertTabInfo`）に保存される。`LanguageDef` に `tab_width` / `use_spaces` / `backspace_unindent` を追加し、`tabSettings` のデコード・エンコード（`0x80` = スペース、下位 7bit = タブ幅、0/負値は設定上書きなし）を実装。実効インデントはユーザー上書き → 同梱モデル既定（python/yaml は 4 スペース）→ グローバルの順。

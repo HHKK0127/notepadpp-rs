@@ -2078,9 +2078,9 @@ impl EditorState {
             let mapped_head = if range.is_some() && map_range.is_none() {
                 head
             } else {
-                find::replace_all(&text[..head_byte], pattern, replacement, opts, map_range)
-                    .map(|(prefix, _)| prefix.chars().count())
-                    .unwrap_or(head)
+                let (prefix, _) =
+                    find::replace_all(&text[..head_byte], pattern, replacement, opts, map_range)?;
+                prefix.chars().count()
             };
             let len = self.char_len();
             self.replace_chars(0, len, &new_text);

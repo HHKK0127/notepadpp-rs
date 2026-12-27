@@ -12,6 +12,7 @@ path = "src/lib.rs"
 
 [dependencies]
 regex.workspace = true
+fancy-regex.workspace = true
 encoding_rs.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

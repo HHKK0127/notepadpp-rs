@@ -396,14 +396,20 @@ impl NotepadApp {
             o.search_in_selection = false;
             match npp_core::find::find_all(&selected_text, &pattern, &o, None) {
                 Ok(ms) if ms.len() == 1 && ms[0].start == 0 && ms[0].end == selected_text.len() => {
-                    if let Ok((text, 1)) = npp_core::find::replace_all(
+                    match npp_core::find::replace_all(
                         &selected_text,
                         &pattern,
                         &replacement,
                         &o,
                         None,
                     ) {
-                        matched = Some(text);
+                        Ok((text, 1)) => matched = Some(text),
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.status_message = Some(format!("Replace failed: {err}"));
+                            cx.notify();
+                            return;
+                        }
                     }
                 }
                 Ok(_) => {}

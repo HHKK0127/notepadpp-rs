@@ -131,6 +131,12 @@
 
 ```text
 一致させた項目
+- 正規表現検索・置換: `fancy-regex` により先読み/後読み（可変長を含む）、
+  後方参照（番号・名前）、`\K`、`$1` / `${name}` の置換展開に対応。
+  通常パターンは `fancy-regex` 内部の `regex-automata` / `regex-syntax`
+  高速経路を使う。範囲検索は `haystack[..hi]` に `RegexInput::range(lo..hi)`
+  を適用し、後読みは範囲開始前を参照でき、先読みは Scintilla/Boost と
+  同じく範囲終端までに制限（optimizer の有無に依存しない）
 - Find in Files のフィルタ（Common.cpp:1085-1123 の matchInList /
   matchInExcludeDirList 相当）: 空白区切りのファイル名ワイルドカード、
   ! で除外、!\dir で第1階層ディレクトリ除外、!+\dir で全階層の
@@ -138,6 +144,9 @@
 - Find in Files の走査オプション: サブフォルダ検索（fifRecuisive、既定 ON）と
   隠しフォルダ検索（fifInHiddenFolder、既定 OFF、未保存バッファにも適用）を
   パネルのトグルと config.xml の <FindHistory> へ対応
+- Replace in Files の実行時エラー（バックトラック上限超過）は全候補を
+  事前検証してから書き込むためディスクを部分更新せず、開きタブの変更件数を
+  エラー表示に併記する
 - Find in Files の置換（Replace in Files）: 上流 FindReplaceDlg の
   IDD_FINDINFILES_REPLACEINFILES / Notepad_plus::replaceInFilelist 相当。
   確認ダイアログ（対象ディレクトリ・フィルタ表示）後に置換を実行し、
@@ -156,6 +165,8 @@
 
 ```text
 - 検索 / Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
+- Boost.Regex 固有構文の完全互換（`fancy-regex` が未対応の構文は不正な正規表現、
+  バックトラック上限超過は Find/Replace in Files を含む全経路でエラー表示する）
 ```
 
 ## Project Panel / プロジェクト検索（照合済み: 2026-12-28）

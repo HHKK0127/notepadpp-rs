@@ -157,7 +157,17 @@ impl NotepadApp {
                 if this.fif_generation != generation {
                     return;
                 }
-                let mut matches = matches;
+                let mut matches = match matches {
+                    Ok(matches) => matches,
+                    Err(err) => {
+                        this.fif_status =
+                            loc_format(this.loc.get("fif.search_failed"), &[&err.to_string()]);
+                        this.fif_results.clear();
+                        this.fif_running = false;
+                        cx.notify();
+                        return;
+                    }
+                };
                 if !this.config.fif_prefer_disk {
                     let normalize = |path: &std::path::Path| {
                         std::fs::canonicalize(path).unwrap_or_else(|_| {
@@ -190,19 +200,32 @@ impl NotepadApp {
                             !open_tabs.iter().any(|(path, _)| path == &disk_path)
                         });
                         let mut buffer_matches = Vec::new();
-                        for (path, text) in open_tabs {
+                        let mut buffer_error = None;
+                        'lines: for (path, text) in open_tabs {
                             for (index, line) in text.lines().enumerate() {
-                                if let Ok(found) =
-                                    npp_core::find::find_all(line, &pattern, &opts, None)
-                                    && !found.is_empty()
-                                {
-                                    buffer_matches.push(npp_core::FileMatch {
-                                        path: path.clone(),
-                                        line: index,
-                                        text: line.trim_end().chars().take(200).collect(),
-                                    });
+                                match npp_core::find::find_all(line, &pattern, &opts, None) {
+                                    Ok(found) if !found.is_empty() => {
+                                        buffer_matches.push(npp_core::FileMatch {
+                                            path: path.clone(),
+                                            line: index,
+                                            text: line.trim_end().chars().take(200).collect(),
+                                        });
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        buffer_error = Some(err);
+                                        break 'lines;
+                                    }
                                 }
                             }
+                        }
+                        if let Some(err) = buffer_error {
+                            this.fif_status =
+                                loc_format(this.loc.get("fif.search_failed"), &[&err.to_string()]);
+                            this.fif_results.clear();
+                            this.fif_running = false;
+                            cx.notify();
+                            return;
                         }
                         matches.truncate(500usize.saturating_sub(buffer_matches.len()));
                         matches.extend(buffer_matches);
@@ -522,6 +545,7 @@ impl NotepadApp {
         let mut changed_open_files = 0usize;
         let mut unwritten_files = 0usize;
         if !self.config.fif_prefer_disk {
+            let mut open_candidates: Vec<(usize, PathBuf)> = Vec::new();
             for index in 0..self.tabs.len() {
                 let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) else {
                     continue;
@@ -561,14 +585,44 @@ impl NotepadApp {
                 let would_fallback = before_fallback
                     || (replacement_unencodable && {
                         let text = view.read(cx).state.text();
-                        npp_core::find::find_all(&text, &pattern, &opts, None)
-                            .map(|matches| !matches.is_empty())
-                            .unwrap_or(false)
+                        match npp_core::find::find_all(&text, &pattern, &opts, None) {
+                            Ok(matches) => !matches.is_empty(),
+                            Err(err) => {
+                                self.fif_status = loc_format(
+                                    self.loc.get("fif.replace_failed"),
+                                    &[&err.to_string()],
+                                );
+                                cx.notify();
+                                return;
+                            }
+                        }
                     });
                 if would_fallback {
                     unwritten_files += 1;
                     continue;
                 }
+                open_candidates.push((index, path));
+            }
+            // Preflight every open tab before modifying any, so a regex
+            // runtime error cannot leave a subset of tabs rewritten.
+            for &(index, _) in &open_candidates {
+                let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) else {
+                    continue;
+                };
+                let text = view.read(cx).state.text();
+                if let Err(err) =
+                    npp_core::find::replace_all(&text, &pattern, &replacement, &opts, None)
+                {
+                    self.fif_status =
+                        loc_format(self.loc.get("fif.replace_failed"), &[&err.to_string()]);
+                    cx.notify();
+                    return;
+                }
+            }
+            for (index, path) in open_candidates {
+                let Some(view) = self.tabs.get(index).map(|tab| tab.view.clone()) else {
+                    continue;
+                };
                 let result = view.update(cx, |view, cx| {
                     let result =
                         view.state
@@ -688,8 +742,15 @@ impl NotepadApp {
                         this.fif_status = message;
                     }
                     Err(err) => {
-                        this.fif_status =
+                        let mut message =
                             loc_format(this.loc.get("fif.replace_failed"), &[&err.to_string()]);
+                        if replaced_open > 0 {
+                            message.push_str(&loc_format(
+                                this.loc.get("fif.replace_failed_open_tabs"),
+                                &[&replaced_open.to_string()],
+                            ));
+                        }
+                        this.fif_status = message;
                     }
                 }
                 cx.notify();

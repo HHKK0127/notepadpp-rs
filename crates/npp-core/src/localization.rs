@@ -251,7 +251,12 @@ impl Localization {
                 "Replace in Files: {} occurrences were replaced.",
             ),
             ("fif.replace_failed", "Replace in Files failed: {}"),
+            ("fif.search_failed", "Find in Files failed: {}"),
             ("fif.replace_failed_files", " ({} file(s) were not updated)"),
+            (
+                "fif.replace_failed_open_tabs",
+                " ({} occurrence(s) in open tabs were already replaced)",
+            ),
             (
                 "fif.replace_truncated",
                 " (stopped at the file limit; some files were not processed)",
@@ -1106,7 +1111,9 @@ mod tests {
             "fif.replaced_one",
             "fif.replaced_many",
             "fif.replace_failed",
+            "fif.search_failed",
             "fif.replace_failed_files",
+            "fif.replace_failed_open_tabs",
             "fif.replace_truncated",
             "fif.project1",
             "fif.need_pattern",
