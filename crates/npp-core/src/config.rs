@@ -919,16 +919,8 @@ impl Config {
     /// Load the config from the default path, falling back to defaults.
     pub fn load() -> Self {
         let path = Self::default_path();
-        match Self::load_from_with_migration(&path) {
-            Ok((cfg, migrated)) => {
-                if migrated && let Err(err) = cfg.save_to(&path) {
-                    crate::logging::error(
-                        "config",
-                        format!("failed to persist migrated config: {err}"),
-                    );
-                }
-                cfg
-            }
+        match Self::load_and_persist_from(&path) {
+            Ok(cfg) => cfg,
             Err(e) => {
                 // First run: no config file yet — pick the UI language from the
                 // installer's choice or the OS locale so the app matches the
@@ -977,8 +969,24 @@ impl Config {
         let text = fs::read_to_string(path)?;
         let cfg: Self = serde_json::from_str(&text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let migrated = cfg.schema_version != CONFIG_SCHEMA_VERSION;
+        if cfg.schema_version > CONFIG_SCHEMA_VERSION {
+            // A future version wrote this file; leave it untouched instead of
+            // downgrading or overwriting unknown settings.
+            return Ok((cfg, false));
+        }
+        let migrated = cfg.schema_version < CONFIG_SCHEMA_VERSION;
         Ok((cfg.migrate(), migrated))
+    }
+
+    fn load_and_persist_from(path: &Path) -> io::Result<Self> {
+        let (cfg, migrated) = Self::load_from_with_migration(path)?;
+        if migrated && let Err(err) = cfg.save_to(path) {
+            crate::logging::error(
+                "config",
+                format!("failed to persist migrated config: {err}"),
+            );
+        }
+        Ok(cfg)
     }
 
     /// Upgrade a config loaded from an older schema.
@@ -2147,6 +2155,33 @@ mod tests {
         .unwrap()
         .migrate();
         assert_eq!(custom.edge_column, 120);
+    }
+
+    #[test]
+    fn load_persists_migration_and_preserves_future_schema() {
+        let dir = std::env::temp_dir().join(format!(
+            "npp-cfg-persist-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, r#"{"schema_version":1,"edge_column":80}"#).unwrap();
+        let cfg = Config::load_and_persist_from(&path).unwrap();
+        assert_eq!(cfg.edge_column, 0);
+        assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+        let saved: Config = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.edge_column, 0);
+        assert_eq!(saved.schema_version, CONFIG_SCHEMA_VERSION);
+
+        let future = r#"{"schema_version":5,"edge_column":200}"#;
+        fs::write(&path, future).unwrap();
+        let cfg = Config::load_and_persist_from(&path).unwrap();
+        assert_eq!(cfg.schema_version, 5);
+        assert_eq!(cfg.edge_column, 200);
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
