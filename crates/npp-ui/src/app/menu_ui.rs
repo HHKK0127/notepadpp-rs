@@ -702,9 +702,14 @@ impl NotepadApp {
                     .iter()
                     .filter(|def| !excluded.iter().any(|name| name == &def.name))
                     .map(|def| {
+                        let label = if self.config.language_menu_compact {
+                            def.short_name.clone()
+                        } else {
+                            def.name.clone()
+                        };
                         (
                             MenuCommand::Language(Language::from_name(&def.name)),
-                            def.short_name.clone(),
+                            label,
                             "",
                         )
                     })

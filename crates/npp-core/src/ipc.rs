@@ -619,18 +619,50 @@ mod transport {
         receive_ack(&mut stream)
     }
 
+    fn acquire_start_lock(lock_path: &Path) -> bool {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(mut lock) => {
+                use std::io::Write as _;
+                let _ = write!(lock, "{}", std::process::id());
+                let _ = lock.flush();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
         let port_file = port_path(config_dir);
+        let lock_file = config_dir.join("notepadpp-rs.lock");
+        let _ = std::fs::create_dir_all(config_dir);
 
         // Check if an existing instance is already running and authenticates.
+        if port_file.exists() && probe_server(config_dir) {
+            return;
+        }
+        if !acquire_start_lock(&lock_file) {
+            if probe_server(config_dir) {
+                return;
+            }
+            let _ = std::fs::remove_file(&lock_file);
+            if !acquire_start_lock(&lock_file) {
+                return;
+            }
+        }
         if port_file.exists() {
             if probe_server(config_dir) {
+                let _ = std::fs::remove_file(&lock_file);
                 return;
             }
             let _ = std::fs::remove_file(&port_file);
         }
 
         let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+            let _ = std::fs::remove_file(&lock_file);
             crate::logging::error("ipc", "failed to bind TCP listener");
             eprintln!("[npp-ipc] failed to bind TCP listener");
             return;
@@ -639,7 +671,6 @@ mod transport {
 
         let token = random_token();
         // Write the port and per-instance token atomically.
-        let _ = std::fs::create_dir_all(config_dir);
         let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n{token}\n"));
 
         crate::logging::debug("ipc", format!("listening on 127.0.0.1:{port}"));
@@ -647,6 +678,7 @@ mod transport {
         let _ = listener.set_nonblocking(true);
         let on_files = Arc::new(on_files);
         let port_dir = config_dir.to_path_buf();
+        let lock_cleanup = lock_file.clone();
 
         std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
@@ -696,6 +728,7 @@ mod transport {
                         }
                     }
                 }
+                let _ = std::fs::remove_file(&lock_cleanup);
                 if port_and_token(&port_dir).is_none_or(|(p, t)| p != port || t != token) {
                     return;
                 }

@@ -317,6 +317,9 @@ impl NotepadApp {
             Ok(matches) => {
                 let count = matches.len();
                 view.update(cx, |v, cx| v.set_marks(matches, cx));
+                if !self.config.find_dialog_always_visible {
+                    self.find_open = false;
+                }
                 self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
             }
             Err(err) => {

@@ -44,6 +44,8 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     /// True while the primary mouse button is held for text selection.
     selecting: bool,
+    /// Use the monospaced UI font (Find dialog option).
+    monospace: bool,
 }
 
 impl TextInput {
@@ -58,6 +60,7 @@ impl TextInput {
             last_char_width: px(8.0),
             marked_range: None,
             selecting: false,
+            monospace: true,
         }
     }
 
@@ -75,6 +78,22 @@ impl TextInput {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.set_value(String::new(), cx);
+    }
+
+    /// Toggle between the monospaced and proportional UI font.
+    pub fn set_monospace(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.monospace != on {
+            self.monospace = on;
+            cx.notify();
+        }
+    }
+
+    fn input_font(&self) -> Font {
+        if self.monospace {
+            crate::fonts::mono_font()
+        } else {
+            crate::fonts::ui_font()
+        }
     }
 
     fn selection(&self) -> (usize, usize) {
@@ -428,7 +447,7 @@ impl EntityInputHandler for TextInput {
         if self.value.is_empty() || rel_x <= px(0.0) {
             return Some(0);
         }
-        let font = crate::fonts::mono_font();
+        let font = self.input_font();
         let shaped = shape_input(&self.value, &font, rgb(theme::text()).into(), window);
         let byte_idx = shaped.closest_index_for_x(rel_x);
         let char_idx = self
@@ -515,7 +534,7 @@ impl Element for InputElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
-        let editor_font: Font = crate::fonts::mono_font();
+        let editor_font: Font = view.input_font();
         let measure = shape_input(
             "MMMMMMMMMM",
             &editor_font,

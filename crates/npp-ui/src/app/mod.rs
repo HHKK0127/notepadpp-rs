@@ -475,6 +475,15 @@ impl NotepadApp {
             print_preview_text: String::new(),
             about_open: false,
         };
+        let find_mono = app.config.find_monospaced_font;
+        for input in [
+            app.find_input.clone(),
+            app.replace_input.clone(),
+            app.fif_pattern_input.clone(),
+            app.fif_dir_input.clone(),
+        ] {
+            input.update(cx, |input, cx| input.set_monospace(find_mono, cx));
+        }
         let has_goto = options.goto.is_some();
         let has_diff = options.diff.is_some();
         if files.is_empty() && !has_goto && !has_diff {

@@ -120,6 +120,15 @@ impl NotepadApp {
             );
         }
         self.sync_theme(cx);
+        let find_mono = self.config.find_monospaced_font;
+        for input in [
+            self.find_input.clone(),
+            self.replace_input.clone(),
+            self.fif_pattern_input.clone(),
+            self.fif_dir_input.clone(),
+        ] {
+            input.update(cx, |input, cx| input.set_monospace(find_mono, cx));
+        }
         self.apply_config_to_all_tabs(cx);
         self.start_autosave(cx);
         self.notify_theme_dependents(cx);
