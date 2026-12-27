@@ -40,7 +40,7 @@ pub mod udl;
 pub mod updater;
 pub mod workspace;
 
-pub use backup::{BackupEntry, BackupManager};
+pub use backup::{BackupEntry, BackupManager, BackupRecord};
 pub use compare::{DiffKind, DiffLine, diff_counts, diff_lines};
 pub use config::Config;
 pub use doc_id::new_doc_id;

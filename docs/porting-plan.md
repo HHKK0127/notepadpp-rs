@@ -100,7 +100,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 
 ### M6: プラグインと仕上げ（完了、一部持ち越し）
 - プラグイン API（`npp-plugin` 新設）: Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）。コマンドは Plugins メニューから実行し本文を変換。同梱プラグインは Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）。動的 `.so` 読み込みは M13 で実装
-- セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も保持（20 万文字上限）。設定「Remember last session」に連動
+- セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も切り詰めず全文を保持し、パスは非UTF-8も含めて復元できる。設定「Remember last session」に連動
 - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
 - X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
@@ -245,7 +245,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   コマンドを Plugins メニューから実行する。同梱プラグインはアプリへリンクする形で提供し、加えて
   `~/.config/notepadpp-rs/plugins/*.so` を C ABI（`npp_plugin_vtable`）で動的読み込みする（`libloading`）。
 - **セッションとバックアップの保存先・復旧順序**: セッションは `~/.config/notepadpp-rs/session.json` に
-  タブ（パス / 未保存本文・20 万文字上限）・カーソル位置・分割ビュー状態を保存し、引数なし起動時に復元する
+  タブ（パス / 未保存本文全文）・カーソル位置・分割ビュー状態を保存し、引数なし起動時に復元する
   （設定「Remember last session」に連動）。自動保存は未保存文書を `~/.config/notepadpp-rs/backup/` へ JSON 退避し、
   起動時にセッション復元の**後**でバックアップを読み込んで復旧する。復旧した内容はセッションへ保存し直し、
   保存済み / クリーンなタブのバックアップは削除する。

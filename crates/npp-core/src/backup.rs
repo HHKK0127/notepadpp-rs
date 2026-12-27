@@ -18,6 +18,23 @@ use crate::config::Config;
 struct BackupFile {
     key: String,
     text: String,
+    #[serde(default)]
+    saved_at: u64,
+}
+
+/// A backup read directly from a `.bak` path, including its save timestamp.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackupRecord {
+    pub key: String,
+    pub text: String,
+    pub saved_at: u64,
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
 }
 
 /// One backup on disk.
@@ -66,6 +83,7 @@ impl BackupManager {
         let payload = BackupFile {
             key: key.to_string(),
             text: text.to_string(),
+            saved_at: now_millis(),
         };
         let json = serde_json::to_string(&payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -119,12 +137,21 @@ impl BackupManager {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
     }
 
-    /// Return the original key stored inside a backup file.
-    pub fn read_path_key(&self, path: &Path) -> io::Result<String> {
+    /// Read a backup with its key and save timestamp directly by `.bak` path.
+    pub fn read_path_record(&self, path: &Path) -> io::Result<BackupRecord> {
         let raw = fs::read_to_string(path)?;
         serde_json::from_str::<BackupFile>(&raw)
-            .map(|b| b.key)
+            .map(|b| BackupRecord {
+                key: b.key,
+                text: b.text,
+                saved_at: b.saved_at,
+            })
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    /// Return the original key stored inside a backup file.
+    pub fn read_path_key(&self, path: &Path) -> io::Result<String> {
+        self.read_path_record(path).map(|record| record.key)
     }
 
     /// Remove a backup directly by its `.bak` path.
@@ -292,6 +319,17 @@ mod tests {
             user_file.exists(),
             "clear() should not delete non-.bak files"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn write_sets_saved_at_timestamp() {
+        let (mgr, dir) = temp_manager();
+        mgr.write("/tmp/stamped.txt", "data").unwrap();
+        let paths = mgr.list_paths().unwrap();
+        let record = mgr.read_path_record(&paths[0]).unwrap();
+        assert_eq!(record.key, "/tmp/stamped.txt");
+        assert_eq!(record.text, "data");
+        assert!(record.saved_at > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

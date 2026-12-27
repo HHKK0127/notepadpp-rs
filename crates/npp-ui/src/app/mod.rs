@@ -335,6 +335,9 @@ pub struct LaunchOptions {
     pub goto: Option<(PathBuf, usize, usize)>,
     pub diff: Option<(PathBuf, PathBuf)>,
     pub encoding: Option<Encoding>,
+    pub force_new_instance: bool,
+    pub reuse_window: bool,
+    pub wait: bool,
 }
 
 #[allow(dead_code)]
@@ -505,7 +508,7 @@ impl NotepadApp {
         if let Some((a, b)) = options.diff {
             app.open_diff_pair(a, b, cx);
         }
-        if app.config.auto_save || app.config.hot_exit {
+        if !app.config.multi_instance && (app.config.auto_save || app.config.hot_exit) {
             let (recovered, old_backup_entries) = app.recover_backups(cx);
             if recovered > 0 {
                 if app.tabs.len() > 1 {
@@ -674,6 +677,45 @@ impl NotepadApp {
         format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
     }
 
+    /// Backup keys for a tab/reference path: current key, legacy keys and bare keys.
+    fn backup_keys_for(
+        path: Option<&std::path::Path>,
+        untitled_id: usize,
+        doc_id: &str,
+    ) -> Vec<String> {
+        let mut bases = Vec::new();
+        match path {
+            Some(path) => {
+                bases.push(format!("path:{}", npp_core::path_codec::path_to_hex(path)));
+                bases.push(path.to_string_lossy().to_string());
+            }
+            None => bases.push(format!("untitled-{untitled_id}")),
+        }
+        bases.sort();
+        bases.dedup();
+        let mut keys = Vec::new();
+        for base in bases {
+            keys.push(format!("{base}\u{1f}{doc_id}"));
+            keys.push(base);
+        }
+        keys.retain(|key| !key.is_empty());
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Remove every current and legacy backup key associated with a tab.
+    fn remove_backup_keys_for(
+        &self,
+        path: Option<&std::path::Path>,
+        untitled_id: usize,
+        doc_id: &str,
+    ) {
+        for key in Self::backup_keys_for(path, untitled_id, doc_id) {
+            let _ = self.backups.remove(&key);
+        }
+    }
+
     /// Backup key for a tab: its lossless path or `untitled-<n>`, plus doc id.
     fn backup_key(&self, tab: &Tab, cx: &Context<Self>) -> String {
         let view = tab.view.read(cx);
@@ -687,14 +729,9 @@ impl NotepadApp {
     /// Older key formats that may still exist for the same tab.
     fn legacy_backup_keys(&self, tab: &Tab, cx: &Context<Self>) -> Vec<String> {
         let view = tab.view.read(cx);
-        let base = match view.state.path() {
-            Some(path) => path.to_string_lossy().to_string(),
-            None => format!("untitled-{}", tab.untitled_id),
-        };
-        let mut keys = vec![base.clone(), format!("{base}\u{1f}{}", tab.doc_id)];
-        keys.retain(|key| key != &self.backup_key(tab, cx));
-        keys.sort();
-        keys.dedup();
+        let current = self.backup_key(tab, cx);
+        let mut keys = Self::backup_keys_for(view.state.path(), tab.untitled_id, &tab.doc_id);
+        keys.retain(|key| key != &current);
         keys
     }
 
@@ -755,16 +792,47 @@ impl NotepadApp {
         PathBuf::from(base)
     }
 
+    fn replace_tab_text(&mut self, index: usize, raw: &str, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(index) {
+            let view = tab.view.clone();
+            view.update(cx, |v, cx| {
+                let was_read_only = v.state.is_read_only();
+                if was_read_only {
+                    v.state.set_read_only(false);
+                }
+                let len = v.state.char_len();
+                v.state.replace_chars(0, len, raw);
+                v.state.mark_dirty();
+                if was_read_only {
+                    v.state.set_read_only(true);
+                }
+                cx.notify();
+            });
+        }
+    }
+
     /// Restore backups left over from a crash. Returns how many were recovered
     /// and the old backup files that can be deleted once the recovered state
     /// has been persisted.
     fn recover_backups(&mut self, cx: &mut Context<Self>) -> (usize, Vec<PathBuf>) {
         let entries = self.backups.list_paths().unwrap_or_default();
-        let mut recovered = 0;
-        let mut old_entries = Vec::new();
+        let mut records: Vec<(u64, PathBuf, npp_core::BackupRecord)> = Vec::new();
         for entry_path in entries {
-            let raw = match self.backups.read_path(&entry_path) {
-                Ok(text) => text,
+            match self.backups.read_path_record(&entry_path) {
+                Ok(record) => {
+                    let mtime = std::fs::metadata(&entry_path)
+                        .and_then(|meta| meta.modified())
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                        .unwrap_or(0);
+                    let stamp = if record.saved_at != 0 {
+                        record.saved_at
+                    } else {
+                        mtime
+                    };
+                    records.push((stamp, entry_path, record));
+                }
                 Err(err) => {
                     npp_core::logging::error(
                         "backup",
@@ -773,11 +841,22 @@ impl NotepadApp {
                             npp_core::logging::redact_path(&entry_path)
                         ),
                     );
-                    continue;
                 }
-            };
-            let raw_key = self.backups.read_path_key(&entry_path).unwrap_or_default();
-            let path = Self::backup_path_from_key(&raw_key);
+            }
+        }
+        // Oldest first so the newest backup for the same path/document wins.
+        records.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut recovered = 0;
+        let mut old_entries = Vec::new();
+        let mut used_untitled = std::collections::HashSet::new();
+        for (_, entry_path, record) in records {
+            let raw = record.text;
+            let path = Self::backup_path_from_key(&record.key);
+            let key_doc_id = record
+                .key
+                .split_once('\u{1f}')
+                .map(|(_, doc_id)| doc_id)
+                .filter(|doc_id| !doc_id.is_empty());
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
             let existing = self
@@ -785,75 +864,77 @@ impl NotepadApp {
                 .iter()
                 .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
             if let Some(index) = existing {
-                let view = self.tabs[index].view.clone();
-                view.update(cx, |v, _cx| {
-                    let was_read_only = v.state.is_read_only();
-                    if was_read_only {
-                        v.state.set_read_only(false);
-                    }
-                    let len = v.state.char_len();
-                    v.state.replace_chars(0, len, &raw);
-                    v.state.mark_dirty();
-                    if was_read_only {
-                        v.state.set_read_only(true);
-                    }
-                });
-            } else {
-                let duplicate_untitled = if !path.is_absolute() {
-                    self.tabs.iter().position(|tab| {
-                        let view = tab.view.read(cx);
-                        let text = view.state.text();
-                        view.state.path().is_none()
-                            && (text == raw || (!text.is_empty() && raw.starts_with(&text)))
+                self.replace_tab_text(index, &raw, cx);
+                old_entries.push(entry_path);
+                recovered += 1;
+                continue;
+            }
+            if !path.is_absolute() {
+                let matched = key_doc_id.and_then(|doc_id| {
+                    self.tabs.iter().enumerate().position(|(_, tab)| {
+                        tab.view.read(cx).state.path().is_none() && tab.doc_id == doc_id
                     })
-                } else {
-                    None
-                };
-                if let Some(index) = duplicate_untitled {
-                    let view = self.tabs[index].view.clone();
-                    view.update(cx, |v, cx| {
-                        let len = v.state.char_len();
-                        v.state.replace_chars(0, len, &raw);
-                        v.state.mark_dirty();
-                        cx.notify();
-                    });
+                });
+                let matched = matched.or_else(|| {
+                    self.tabs.iter().enumerate().position(|(i, tab)| {
+                        if used_untitled.contains(&i) {
+                            return false;
+                        }
+                        let view = tab.view.read(cx);
+                        if view.state.path().is_some() {
+                            return false;
+                        }
+                        let text = view.state.text();
+                        text == raw
+                            || (text.chars().count() == npp_core::session::MAX_UNTITLED_CHARS
+                                && !text.is_empty()
+                                && raw.starts_with(&text))
+                    })
+                });
+                if let Some(index) = matched {
+                    self.replace_tab_text(index, &raw, cx);
+                    used_untitled.insert(index);
                     old_entries.push(entry_path);
                     recovered += 1;
                     continue;
                 }
-                let mut state = if path.is_absolute() && path.exists() {
-                    let detect = self.config.detect_encoding;
-                    let fallback = self.config.default_encoding;
-                    match EditorState::load_with_options(&path, detect, fallback) {
-                        Ok(mut loaded) => {
-                            let len = loaded.char_len();
-                            loaded.replace_chars(0, len, &raw);
-                            loaded.mark_dirty();
-                            loaded
-                        }
-                        Err(_) => {
-                            let mut fresh = self.editor_state_from_text(&raw);
-                            fresh.mark_dirty();
-                            fresh.set_path(path.clone());
-                            fresh
-                        }
-                    }
-                } else {
-                    let mut fresh = self.editor_state_from_text(&raw);
-                    fresh.mark_dirty();
-                    if path.is_absolute() {
-                        fresh.set_path(path.clone());
-                    }
-                    fresh
-                };
-                let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
-                state.set_tab_width(tab_width);
-                state.set_use_spaces(use_spaces);
-                let view = cx.new(|cx| EditorView::new(state, cx));
-                let untitled_id = self.next_untitled;
-                self.next_untitled += 1;
-                self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);
             }
+            let mut state = if path.is_absolute() && path.exists() {
+                let detect = self.config.detect_encoding;
+                let fallback = self.config.default_encoding;
+                match EditorState::load_with_options(&path, detect, fallback) {
+                    Ok(mut loaded) => {
+                        let len = loaded.char_len();
+                        loaded.replace_chars(0, len, &raw);
+                        loaded.mark_dirty();
+                        loaded
+                    }
+                    Err(_) => {
+                        let mut fresh = self.editor_state_from_text(&raw);
+                        fresh.mark_dirty();
+                        fresh.set_path(path.clone());
+                        fresh
+                    }
+                }
+            } else {
+                let mut fresh = self.editor_state_from_text(&raw);
+                fresh.mark_dirty();
+                if path.is_absolute() {
+                    fresh.set_path(path.clone());
+                }
+                fresh
+            };
+            let (tab_width, use_spaces) = self.config.indentation_for(state.language().name());
+            state.set_tab_width(tab_width);
+            state.set_use_spaces(use_spaces);
+            let view = cx.new(|cx| EditorView::new(state, cx));
+            let untitled_id = self.next_untitled;
+            self.next_untitled += 1;
+            let doc_id = key_doc_id
+                .map(str::to_string)
+                .filter(|id| !self.tabs.iter().any(|tab| tab.doc_id == *id))
+                .unwrap_or_else(npp_core::new_doc_id);
+            self.push_tab(view, untitled_id, doc_id, cx);
             old_entries.push(entry_path);
             recovered += 1;
         }
@@ -1692,10 +1773,17 @@ pub fn run(files: Vec<PathBuf>) {
     run_with_options(files, LaunchOptions::default());
 }
 
+fn ipc_receiver() -> npp_core::ipc::FileReceiver {
+    Box::new(|request| {
+        let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(request);
+    })
+}
+
 pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
     // IPC: try to become the single-instance server. If another process won
     // the startup race, forward the launch request after its socket/port is
-    // ready instead of opening a second window.
+    // ready; if it never becomes available, fall back to opening this window.
     let config_dir = npp_core::Config::config_dir();
     let request = npp_core::ipc::LaunchRequest {
         files: files.clone(),
@@ -1707,41 +1795,41 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
         || request.goto.is_some()
         || request.diff.is_some()
         || request.encoding.is_some();
-    {
-        let config = Config::load();
-        if !config.multi_instance {
-            match npp_core::ipc::start_server(
-                &config_dir,
-                Box::new(move |request| {
-                    let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    q.push(request);
-                }),
-            ) {
-                npp_core::ipc::ServerStart::Started => {}
-                npp_core::ipc::ServerStart::AlreadyRunning if has_request => {
-                    let mut forwarded = false;
-                    for _ in 0..100 {
-                        if npp_core::ipc::try_send_request(&config_dir, &request) {
-                            forwarded = true;
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    if forwarded {
-                        return;
-                    }
-                    npp_core::logging::error(
-                        "ipc",
-                        "another instance holds the lock but did not accept the launch request",
-                    );
-                    return;
-                }
-                npp_core::ipc::ServerStart::AlreadyRunning => {}
+    let config = Config::load();
+    let allow_forward =
+        !options.force_new_instance && (!config.multi_instance || options.reuse_window);
+    if !options.force_new_instance {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match npp_core::ipc::start_server(&config_dir, ipc_receiver()) {
+                npp_core::ipc::ServerStart::Started => break,
                 npp_core::ipc::ServerStart::Failed => {
                     npp_core::logging::error(
                         "ipc",
                         "IPC server unavailable; continuing without it",
                     );
+                    break;
+                }
+                npp_core::ipc::ServerStart::AlreadyRunning => {
+                    if allow_forward && has_request {
+                        if npp_core::ipc::try_send_request(&config_dir, &request) {
+                            if options.wait {
+                                while npp_core::ipc::is_server_running(&config_dir) {
+                                    std::thread::sleep(std::time::Duration::from_millis(200));
+                                }
+                            }
+                            return;
+                        }
+                        if std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            continue;
+                        }
+                        npp_core::logging::error(
+                            "ipc",
+                            "another instance holds the lock but did not accept the launch request; opening a new window",
+                        );
+                    }
+                    break;
                 }
             }
         }
@@ -1800,6 +1888,30 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_keys_cover_current_and_legacy_formats() {
+        let path = std::path::Path::new("/tmp/a.txt");
+        let keys = NotepadApp::backup_keys_for(Some(path), 1, "doc-1");
+        let modern = format!(
+            "path:{}\u{1f}doc-1",
+            npp_core::path_codec::path_to_hex(path)
+        );
+        assert!(keys.contains(&modern));
+        assert!(keys.contains(&"/tmp/a.txt\u{1f}doc-1".to_string()));
+        assert!(keys.contains(&"/tmp/a.txt".to_string()));
+        assert_eq!(
+            NotepadApp::backup_path_from_key(&modern),
+            path.to_path_buf()
+        );
+        assert_eq!(
+            NotepadApp::backup_path_from_key("/tmp/a.txt\u{1f}doc-1"),
+            path.to_path_buf()
+        );
+        let untitled = NotepadApp::backup_keys_for(None, 3, "doc-2");
+        assert!(untitled.contains(&"untitled-3\u{1f}doc-2".to_string()));
+        assert!(untitled.contains(&"untitled-3".to_string()));
+    }
 
     #[test]
     fn menu_x_accounts_for_wide_labels() {

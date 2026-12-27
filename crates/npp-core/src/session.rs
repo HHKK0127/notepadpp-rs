@@ -146,9 +146,9 @@ impl Session {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self)
+        let text = serde_json::to_vec(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        crate::atomic::atomic_write_private_str(path, &text)?;
+        crate::atomic::atomic_write_private(path, &text)?;
         Ok(())
     }
 
@@ -214,6 +214,16 @@ mod tests {
     #[test]
     fn missing_file_is_none() {
         assert!(Session::load_from("/no/such/session.json").is_err());
+    }
+
+    #[test]
+    fn empty_path_hex_falls_back_to_path_field() {
+        let tab = SessionTab {
+            path: Some("/tmp/a.txt".to_string()),
+            path_hex: Some(String::new()),
+            ..SessionTab::default()
+        };
+        assert_eq!(tab.path_buf(), Some(PathBuf::from("/tmp/a.txt")));
     }
 
     #[test]

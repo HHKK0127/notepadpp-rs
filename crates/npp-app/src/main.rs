@@ -367,6 +367,9 @@ fn main() {
             goto,
             diff,
             encoding,
+            force_new_instance,
+            reuse_window,
+            wait,
         },
     );
     npp_core::logging::info("app", "exiting normally");

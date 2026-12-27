@@ -198,7 +198,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ワークスペース（File メニュー「Open / Save Workspace」）
     - 開いているタブ・アクティブタブ・カーソル位置・分割状態を `.npp-work`（JSON）に保存し、後で復元。`npp-core::workspace`
   - マルチインスタンス IPC（`npp-core::ipc`）
-    - 起動時に既存インスタンスを OS の排他ロック（Unix `flock` / Windows `LockFileEx`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。同時起動でも1プロセスだけがサーバーになり、他は起動完了を待って転送。設定 `multi_instance` で無効化可能
+    - 起動時に既存インスタンスを OS の排他ロック（Unix `flock` / Windows `LockFileEx`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。同時起動でも1プロセスだけがサーバーになり、他は起動完了を待って転送し、転送できない場合は新規ウィンドウへフォールバック。`--new-instance` は常に別ウィンドウを開き、`multi_instance` は自動転送の有無を制御（`--reuse-window` は常に既存窓へ転送）
     - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
@@ -208,7 +208,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
     - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
-    - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信する。トークンは OS の CSPRNG で生成し、終了時にポートファイルを削除
+    - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、ファイル ACL を現在ユーザーと SYSTEM に限定する。接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信し、トークンは OS の CSPRNG で生成。終了時にポートファイルを削除
+    - 旧バージョンのインスタンスが起動中のままアップデートした場合は IPC の保存先/プロトコルが変わるため、旧インスタンスを終了してから新しいバージョンを起動する
     - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）

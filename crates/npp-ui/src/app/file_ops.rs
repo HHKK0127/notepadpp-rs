@@ -140,6 +140,17 @@ impl NotepadApp {
         true
     }
 
+    /// Save the session and report a visible status message on failure.
+    fn save_session_or_status(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.save_session(cx) {
+            return true;
+        }
+        let message = self.loc.get("status.session_save_failed").to_string();
+        self.status_message = Some(message);
+        cx.notify();
+        false
+    }
+
     /// Build a session from the current tabs (shared by save_session and save_workspace).
     pub(super) fn current_session(&self, cx: &Context<Self>) -> npp_core::Session {
         let mut session = npp_core::Session {
@@ -199,7 +210,9 @@ impl NotepadApp {
         }
         self.set_focused_index(index);
         self.focus_active(window, cx);
-        self.save_session(cx);
+        // Session persistence happens on save/close/quit and other tab-list
+        // changes, not on every click, so large untitled tabs do not trigger
+        // a full JSON write when switching tabs.
         cx.notify();
     }
 
@@ -245,7 +258,7 @@ impl NotepadApp {
         if index >= self.tabs.len() {
             return;
         }
-        let (old_path, backup_key) = {
+        let (old_path, untitled_id, doc_id) = {
             let tab = &self.tabs[index];
             let path = tab
                 .view
@@ -253,7 +266,7 @@ impl NotepadApp {
                 .state
                 .path()
                 .map(std::path::Path::to_path_buf);
-            (path, self.backup_key(tab, cx))
+            (path, tab.untitled_id, tab.doc_id.clone())
         };
         self.tabs.remove(index);
         if let Some(path) = &old_path {
@@ -264,7 +277,7 @@ impl NotepadApp {
         } else {
             npp_core::logging::debug("file", "closed untitled tab");
         }
-        let _ = self.backups.remove(&backup_key);
+        self.remove_backup_keys_for(old_path.as_deref(), untitled_id, &doc_id);
         if let Some(path) = old_path {
             let still_used = self
                 .tabs
@@ -281,8 +294,7 @@ impl NotepadApp {
         if self.tabs.is_empty() {
             self.active = 0;
             self.secondary = 0;
-            if self.config.tab_quit_on_empty {
-                self.save_session(cx);
+            if self.config.tab_quit_on_empty && self.save_session_or_status(cx) {
                 cx.quit();
                 return;
             }
@@ -387,7 +399,8 @@ impl NotepadApp {
         };
         let view = tab.view.clone();
         let existing_path = view.read(cx).state.path().map(|p| p.to_path_buf());
-        let old_backup_key = self.backup_key(tab, cx);
+        let untitled_id = tab.untitled_id;
+        let doc_id = tab.doc_id.clone();
         if self.config.backup_on_save && target.exists() {
             let base_backup =
                 if self.config.backup_use_custom_dir && !self.config.backup_dir.trim().is_empty() {
@@ -466,24 +479,21 @@ impl NotepadApp {
                 // Save As moved this tab away from the old path: stop
                 // watching it (unless another tab still shows it) and drop
                 // the old crash-recovery backup.
-                if existing_path.as_deref() != Some(target.as_path()) {
-                    if let Some(old_path) = existing_path.as_deref() {
-                        let still_used = self.tabs.iter().enumerate().any(|(i, tab)| {
-                            i != index && tab.view.read(cx).state.path() == Some(old_path)
-                        });
-                        if !still_used {
-                            self.file_watcher.unwatch(old_path);
-                        }
+                if existing_path.as_deref() != Some(target.as_path())
+                    && let Some(old_path) = existing_path.as_deref()
+                {
+                    let still_used = self.tabs.iter().enumerate().any(|(i, tab)| {
+                        i != index && tab.view.read(cx).state.path() == Some(old_path)
+                    });
+                    if !still_used {
+                        self.file_watcher.unwatch(old_path);
                     }
-                    let _ = self.backups.remove(&old_backup_key);
                 }
+                self.remove_backup_keys_for(existing_path.as_deref(), untitled_id, &doc_id);
                 // Update file watcher baseline so our own save is not
                 // flagged as an external change at the next poll.
                 self.file_watcher.watch(&target);
-                if let Some(tab) = self.tabs.get(index) {
-                    let key = self.backup_key(tab, cx);
-                    let _ = self.backups.remove(&key);
-                }
+                self.remove_backup_keys_for(Some(&target), untitled_id, &doc_id);
                 if let Some(tab) = self.tabs.get_mut(index) {
                     tab.custom_title = None;
                 }
@@ -840,10 +850,16 @@ impl NotepadApp {
             return;
         }
         if self.pending_quit {
+            if !self.save_session_or_status(cx) {
+                self.pending_quit = false;
+                self.pending_close = None;
+                self.pending_close_queue.clear();
+                self.pending_workspace = None;
+                return;
+            }
             self.pending_quit = false;
             self.pending_close = None;
             self.pending_close_queue.clear();
-            self.save_session(cx);
             if let Some(ws_path) = self.pending_workspace.take() {
                 self.do_load_workspace(ws_path, cx);
             } else {
@@ -863,19 +879,14 @@ impl NotepadApp {
     }
 
     fn discard_all_backups(&mut self, cx: &Context<Self>) {
-        let mut keys = Vec::new();
         let mut paths = Vec::new();
         for tab in &self.tabs {
-            keys.push(self.backup_key(tab, cx));
-            keys.extend(self.legacy_backup_keys(tab, cx));
-            if let Some(path) = tab.view.read(cx).state.path() {
+            let view = tab.view.read(cx);
+            let path = view.state.path();
+            self.remove_backup_keys_for(path, tab.untitled_id, &tab.doc_id);
+            if let Some(path) = path {
                 paths.push(path.to_path_buf());
             }
-        }
-        keys.sort();
-        keys.dedup();
-        for key in keys {
-            let _ = self.backups.remove(&key);
         }
         for path in paths {
             self.file_watcher.unwatch(&path);
@@ -921,8 +932,7 @@ impl NotepadApp {
                 cx.notify();
                 return false;
             }
-            self.save_session(cx);
-            return true;
+            return self.save_session_or_status(cx);
         }
         let first_dirty = self
             .tabs
@@ -934,8 +944,7 @@ impl NotepadApp {
             cx.notify();
             return false;
         }
-        self.save_session(cx);
-        true
+        self.save_session_or_status(cx)
     }
 
     /// Quit the application, prompting for unsaved changes first.
@@ -953,7 +962,9 @@ impl NotepadApp {
                 cx.notify();
                 return;
             }
-            self.save_session(cx);
+            if !self.save_session_or_status(cx) {
+                return;
+            }
             cx.quit();
             return;
         }
@@ -965,8 +976,7 @@ impl NotepadApp {
             self.pending_quit = true;
             self.pending_close = Some(index);
             cx.notify();
-        } else {
-            self.save_session(cx);
+        } else if self.save_session_or_status(cx) {
             cx.quit();
         }
     }
@@ -1056,8 +1066,14 @@ impl NotepadApp {
                     .iter()
                     .any(|tab| tab.view.read(cx).state.is_dirty());
                 if !still_dirty {
+                    if !self.save_session_or_status(cx) {
+                        self.pending_quit = false;
+                        self.pending_workspace = None;
+                        self.pending_close = None;
+                        self.pending_close_queue.clear();
+                        return;
+                    }
                     self.pending_quit = false;
-                    self.save_session(cx);
                     if let Some(ws_path) = self.pending_workspace.take() {
                         self.do_load_workspace(ws_path, cx);
                     } else {

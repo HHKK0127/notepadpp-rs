@@ -695,14 +695,27 @@ impl NotepadApp {
             Ok(()) => {
                 self.file_watcher.unwatch(&old_path);
                 self.file_watcher.watch(&new_path);
-                let old_path_text = old_path.to_string_lossy();
-                let _ = self.backups.remove(old_path_text.as_ref());
+                let (untitled_id, doc_id, dirty) = self
+                    .tabs
+                    .get(index)
+                    .map(|tab| {
+                        (
+                            tab.untitled_id,
+                            tab.doc_id.clone(),
+                            tab.view.read(cx).state.is_dirty(),
+                        )
+                    })
+                    .unwrap_or((0, String::new(), false));
                 if self.external_change.as_deref() == Some(old_path.as_path()) {
                     self.external_change = None;
                 }
                 if let Some(tab) = self.tabs.get(index) {
                     let view = tab.view.clone();
                     view.update(cx, |v, _cx| v.state.set_path(new_path.clone()));
+                }
+                let backed_up = !dirty || self.write_backups(cx);
+                if backed_up {
+                    self.remove_backup_keys_for(Some(&old_path), untitled_id, &doc_id);
                 }
                 let old_str = old_path.to_string_lossy().to_string();
                 let mut recent_changed = false;

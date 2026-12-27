@@ -561,6 +561,10 @@ impl Localization {
             ("status.language_set", "Language set to {}"),
             ("status.tab_pinned_close", "Tab is pinned (unpin to close)"),
             ("status.recovered", "Recovered {} unsaved file(s)"),
+            (
+                "status.session_save_failed",
+                "Failed to save session; operation cancelled",
+            ),
             ("status.ui_language", "UI language: {}"),
             ("status.eol_tooltip", "Line ending"),
             ("status.eol_title", "Line ending (EOL)"),

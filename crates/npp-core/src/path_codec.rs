@@ -93,14 +93,23 @@ pub fn path_to_hex(path: &Path) -> String {
     bytes_to_hex(&path_to_bytes(path))
 }
 
-/// Decode a path from [`path_to_hex`].
+/// Decode a path from [`path_to_hex`]. Empty or malformed input yields `None`.
 pub fn path_from_hex(text: &str) -> Option<PathBuf> {
-    bytes_to_path(&hex_to_bytes(text)?)
+    let bytes = hex_to_bytes(text)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    bytes_to_path(&bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_hex_is_rejected() {
+        assert_eq!(path_from_hex(""), None);
+    }
 
     #[test]
     fn path_hex_roundtrips() {

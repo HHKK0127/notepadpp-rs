@@ -54,6 +54,7 @@ const MAX_HANDSHAKE_BYTES: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_CONNECTIONS: usize = 16;
 
 /// Outcome of trying to become the single-instance server.
@@ -69,7 +70,6 @@ pub enum ServerStart {
 
 static SERVER_STOP: AtomicBool = AtomicBool::new(false);
 static SERVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
-static SERVER_CLEANUP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 fn register_server_thread(handle: std::thread::JoinHandle<()>) {
     if let Ok(mut slot) = SERVER_THREAD.lock() {
@@ -77,25 +77,13 @@ fn register_server_thread(handle: std::thread::JoinHandle<()>) {
     }
 }
 
-fn register_cleanup(paths: Vec<PathBuf>) {
-    if let Ok(mut slot) = SERVER_CLEANUP.lock() {
-        slot.clear();
-        slot.extend(paths);
-    }
-}
-
-/// Stop the IPC server (if any) and remove its socket/port file. The OS lock
-/// is released when the server thread joins and drops its lock handle.
+/// Stop the IPC server (if any) and wait for its thread to finish. The server
+/// thread removes its own socket/port file while still holding the OS lock.
 pub fn shutdown() {
     SERVER_STOP.store(true, Ordering::SeqCst);
     let handle = SERVER_THREAD.lock().ok().and_then(|mut slot| slot.take());
     if let Some(handle) = handle {
         let _ = handle.join();
-    }
-    if let Ok(mut paths) = SERVER_CLEANUP.lock() {
-        for path in paths.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
     }
 }
 
@@ -140,6 +128,22 @@ fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> 
     write_handshake_version(stream, 1, token)
 }
 
+fn read_exact_deadline(stream: &mut impl Read, buf: &mut [u8], deadline: Instant) -> bool {
+    let mut offset = 0;
+    while offset < buf.len() {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => return false,
+            Ok(n) => offset += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn read_line_deadline(
     stream: &mut impl Read,
     max_bytes: usize,
@@ -151,7 +155,9 @@ fn read_line_deadline(
         if Instant::now() >= deadline || line.len() >= max_bytes {
             return None;
         }
-        stream.read_exact(&mut byte).ok()?;
+        if !read_exact_deadline(stream, &mut byte, deadline) {
+            return None;
+        }
         if byte[0] == b'\n' {
             break;
         }
@@ -287,18 +293,17 @@ impl Drop for ConnectionGuard {
 #[cfg(unix)]
 fn try_lock_file(file: &File) -> std::io::Result<bool> {
     use std::os::unix::io::AsRawFd;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = std::io::Error::last_os_error();
-    if err
-        .raw_os_error()
-        .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
-    {
-        Ok(false)
-    } else {
-        Err(err)
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EWOULDBLOCK || code == libc::EAGAIN => return Ok(false),
+            _ => return Err(err),
+        }
     }
 }
 
@@ -392,14 +397,19 @@ fn write_request_payload(stream: &mut impl Write, request: &LaunchRequest) -> st
 }
 
 fn read_request_payload(stream: &mut impl Read) -> Option<LaunchRequest> {
+    let deadline = Instant::now() + READ_DEADLINE;
     let mut header = [0u8; 4];
-    stream.read_exact(&mut header).ok()?;
+    if !read_exact_deadline(stream, &mut header, deadline) {
+        return None;
+    }
     let len = u32::from_le_bytes(header) as usize;
     if len > MAX_REQUEST_BYTES {
         return None;
     }
     let mut data = vec![0u8; len];
-    stream.read_exact(&mut data).ok()?;
+    if !read_exact_deadline(stream, &mut data, deadline) {
+        return None;
+    }
     let wire: WireRequest = serde_json::from_slice(&data).ok()?;
     if wire.files.len() > MAX_PATHS {
         return None;
@@ -474,13 +484,13 @@ fn write_path_list(stream: &mut impl Write, files: &[PathBuf]) -> std::io::Resul
 /// resource limit (path size, count, or overall deadline) is exceeded.
 fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let start = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + READ_DEADLINE;
     loop {
-        if start.elapsed() > READ_DEADLINE || files.len() >= MAX_PATHS {
+        if std::time::Instant::now() >= deadline || files.len() >= MAX_PATHS {
             break;
         }
         let mut header = [0u8; 4];
-        if stream.read_exact(&mut header).is_err() {
+        if !read_exact_deadline(stream, &mut header, deadline) {
             break;
         }
         let len = u32::from_le_bytes(header) as usize;
@@ -491,7 +501,7 @@ fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
             break;
         }
         let mut buf = vec![0u8; len];
-        if stream.read_exact(&mut buf).is_err() {
+        if !read_exact_deadline(stream, &mut buf, deadline) {
             break;
         }
         if let Some(path) = bytes_to_path(&buf) {
@@ -519,8 +529,15 @@ mod transport {
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 let meta = std::fs::symlink_metadata(path).ok()?;
                 let euid = unsafe { libc::geteuid() };
-                (meta.file_type().is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid)
-                    .then(|| path.to_path_buf())
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() || meta.uid() != euid
+                {
+                    return None;
+                }
+                let perms = std::fs::Permissions::from_mode(0o700);
+                if meta.permissions().mode() & 0o077 != 0 {
+                    let _ = std::fs::set_permissions(path, perms);
+                }
+                Some(path.to_path_buf())
             }
             Err(_) => None,
         }
@@ -529,18 +546,33 @@ mod transport {
     fn runtime_base() -> Option<PathBuf> {
         let uid = unsafe { libc::geteuid() };
         let dirname = format!("npp-{uid}");
+        let mut candidates = Vec::new();
         if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute() && p.is_dir())
         {
-            let candidate = runtime.join(&dirname);
-            if candidate.as_os_str().len() <= 75
-                && let Some(dir) = ensure_private_dir(&candidate)
-            {
+            candidates.push(runtime.join(&dirname));
+        }
+        candidates.push(std::env::temp_dir().join(&dirname));
+        if let Some(home) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            candidates.push(home.join(".cache").join(&dirname));
+        }
+        candidates.push(PathBuf::from("/tmp").join(&dirname));
+        for candidate in candidates {
+            if candidate.as_os_str().len() > 75 {
+                continue;
+            }
+            if let Some(parent) = candidate.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Some(dir) = ensure_private_dir(&candidate) {
                 return Some(dir);
             }
         }
-        ensure_private_dir(&std::env::temp_dir().join(&dirname))
+        None
     }
 
     fn socket_path(config_dir: &Path) -> Option<PathBuf> {
@@ -643,7 +675,6 @@ mod transport {
             ),
         );
         SERVER_STOP.store(false, Ordering::SeqCst);
-        register_cleanup(vec![sock_path.clone()]);
         let on_files = Arc::new(on_files);
         let active = Arc::new(AtomicUsize::new(0));
         let cleanup_sock = sock_path.clone();
@@ -671,7 +702,7 @@ mod transport {
                                     if !token.is_empty() {
                                         return;
                                     }
-                                    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let _ = stream.set_read_timeout(Some(PAYLOAD_READ_TIMEOUT));
                                     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
                                     let request = if version == 2 {
                                         read_request_payload(&mut stream)
@@ -701,6 +732,12 @@ mod transport {
                             break;
                         }
                     }
+                }
+                let wait_start = Instant::now();
+                while active.load(Ordering::Acquire) > 0
+                    && wait_start.elapsed() < Duration::from_millis(500)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = std::fs::remove_file(&cleanup_sock);
             });
@@ -744,6 +781,43 @@ mod transport {
         let dir = base.join("notepadpp-rs").join("run");
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)
+    }
+
+    /// Restrict the port/token file to the object owner and SYSTEM with a
+    /// protected DACL (no inherited ACEs).
+    fn restrict_file_to_current_user(path: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetFileSecurityW,
+        };
+        let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        unsafe {
+            LocalFree(descriptor as _);
+        }
+        ok != 0
     }
 
     fn port_path(config_dir: &Path) -> Option<PathBuf> {
@@ -855,7 +929,8 @@ mod transport {
     }
 
     fn probe_server(config_dir: &Path) -> bool {
-        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_secs(2)) else {
+        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_millis(800))
+        else {
             return false;
         };
         if write_path_list(&mut stream, &[]).is_err() {
@@ -865,7 +940,8 @@ mod transport {
     }
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
-        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_secs(2)) else {
+        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_millis(800))
+        else {
             return false;
         };
         if write_path_list(&mut stream, files).is_err() {
@@ -875,7 +951,8 @@ mod transport {
     }
 
     pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
-        let Some(mut stream) = connect_authenticated(config_dir, 2, Duration::from_secs(2)) else {
+        let Some(mut stream) = connect_authenticated(config_dir, 2, Duration::from_millis(800))
+        else {
             return false;
         };
         if write_request_payload(&mut stream, request).is_err() {
@@ -942,7 +1019,11 @@ mod transport {
             crate::logging::error("ipc", format!("failed to write port file: {err}"));
             return ServerStart::Failed;
         }
-        register_cleanup(vec![port_file.clone()]);
+        if !restrict_file_to_current_user(&port_file) {
+            crate::logging::error("ipc", "failed to restrict permissions on the IPC port file");
+            let _ = std::fs::remove_file(&port_file);
+            return ServerStart::Failed;
+        }
         SERVER_STOP.store(false, Ordering::SeqCst);
         let _ = listener.set_nonblocking(true);
         let on_files = Arc::new(on_files);
@@ -971,7 +1052,7 @@ mod transport {
                                     else {
                                         return;
                                     };
-                                    let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let _ = stream.set_read_timeout(Some(PAYLOAD_READ_TIMEOUT));
                                     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
                                     let request = if version == 2 {
                                         read_request_payload(&mut stream)
@@ -1001,6 +1082,12 @@ mod transport {
                             break;
                         }
                     }
+                }
+                let wait_start = Instant::now();
+                while active.load(Ordering::Acquire) > 0
+                    && wait_start.elapsed() < Duration::from_millis(500)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 let _ = std::fs::remove_file(&thread_port_file);
             });
