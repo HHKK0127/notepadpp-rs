@@ -370,6 +370,7 @@ fn main() {
             force_new_instance,
             reuse_window,
             wait,
+            other_instance_running: false,
         },
     );
     npp_core::logging::info("app", "exiting normally");

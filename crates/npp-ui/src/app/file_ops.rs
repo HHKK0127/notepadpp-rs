@@ -104,12 +104,19 @@ impl NotepadApp {
 
     /// Restore the previous session (tabs, cursors, split state).
     pub(super) fn restore_session(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.config.multi_instance {
+        if self.isolated_state {
             return false;
         }
+        let session_path = npp_core::Session::default_path();
         let Some(session) = npp_core::Session::load() else {
             return false;
         };
+        self.session_saved_at = std::fs::metadata(&session_path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
         if session.is_empty() {
             return false;
         }
@@ -129,7 +136,7 @@ impl NotepadApp {
 
     /// Persist the current session. Returns `false` when writing failed.
     pub(super) fn save_session(&self, cx: &Context<Self>) -> bool {
-        if !self.config.remember_last_session || self.config.multi_instance {
+        if !self.config.remember_last_session || self.isolated_state {
             return true;
         }
         let session = self.current_session(cx);
@@ -140,8 +147,35 @@ impl NotepadApp {
         true
     }
 
+    /// Persist the session while excluding unsaved untitled tabs the user
+    /// explicitly chose to discard on quit.
+    fn save_exit_session_without_discarded_untitled(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.config.remember_last_session || self.isolated_state {
+            return true;
+        }
+        let excluded: std::collections::HashSet<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| {
+                let view = tab.view.read(cx);
+                view.state.path().is_none() && view.state.is_dirty()
+            })
+            .map(|tab| tab.doc_id.clone())
+            .collect();
+        let mut session = self.current_session(cx);
+        session.tabs.retain(|tab| !excluded.contains(&tab.doc_id));
+        if let Err(err) = session.save() {
+            npp_core::logging::error("session", format!("failed to save session: {err}"));
+            let message = self.loc.get("status.session_save_failed").to_string();
+            self.status_message = Some(message);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
     /// Save the session and report a visible status message on failure.
-    fn save_session_or_status(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(super) fn save_session_or_status(&mut self, cx: &mut Context<Self>) -> bool {
         if self.save_session(cx) {
             return true;
         }
@@ -899,10 +933,14 @@ impl NotepadApp {
         if self.pending_quit {
             self.pending_quit = false;
             self.pending_close_queue.clear();
-            self.discard_all_backups(cx);
             if let Some(ws_path) = self.pending_workspace.take() {
+                self.discard_all_backups(cx);
                 self.do_load_workspace(ws_path, cx);
             } else {
+                if !self.save_exit_session_without_discarded_untitled(cx) {
+                    return;
+                }
+                self.discard_all_backups(cx);
                 cx.quit();
             }
             cx.notify();

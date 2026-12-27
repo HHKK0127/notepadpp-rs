@@ -713,9 +713,13 @@ impl NotepadApp {
                     let view = tab.view.clone();
                     view.update(cx, |v, _cx| v.state.set_path(new_path.clone()));
                 }
-                let backed_up = !dirty || self.write_backups(cx);
-                if backed_up {
+                let backup_needed = dirty && (self.config.auto_save || self.config.hot_exit);
+                let backup_ok = !backup_needed || self.write_tab_backup(index, cx);
+                if backup_ok {
                     self.remove_backup_keys_for(Some(&old_path), untitled_id, &doc_id);
+                    if !backup_needed {
+                        self.remove_backup_keys_for(Some(&new_path), untitled_id, &doc_id);
+                    }
                 }
                 let old_str = old_path.to_string_lossy().to_string();
                 let mut recent_changed = false;

@@ -1,7 +1,7 @@
 //! Session persistence (Notepad++'s "Remember last session").
 //!
 //! Records the open tabs, the active tab, the split-view state and each tab's
-//! cursor. Untitled tabs keep their text (bounded) so they survive a restart.
+//! cursor. Untitled tabs keep their full text so they survive a restart.
 
 use std::fs;
 use std::io;

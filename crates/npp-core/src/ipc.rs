@@ -55,6 +55,7 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(1);
+const CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONNECTIONS: usize = 16;
 
 /// Outcome of trying to become the single-instance server.
@@ -137,7 +138,16 @@ fn read_exact_deadline(stream: &mut impl Read, buf: &mut [u8], deadline: Instant
         match stream.read(&mut buf[offset..]) {
             Ok(0) => return false,
             Ok(n) => offset += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::Interrupted
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
             Err(_) => return false,
         }
     }
@@ -592,8 +602,8 @@ mod transport {
         let Ok(mut stream) = UnixStream::connect(&sock_path) else {
             return false;
         };
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_REQUEST_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CLIENT_REQUEST_TIMEOUT));
         if write_handshake(&mut stream, "").is_err() {
             return false;
         }
@@ -610,8 +620,8 @@ mod transport {
         let Ok(mut stream) = UnixStream::connect(&sock_path) else {
             return false;
         };
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_REQUEST_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CLIENT_REQUEST_TIMEOUT));
         if write_handshake_version(&mut stream, 2, "").is_err() {
             return false;
         }
@@ -713,6 +723,9 @@ mod transport {
                                             ..LaunchRequest::default()
                                         })
                                     };
+                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                        return;
+                                    }
                                     if let Some(request) = request
                                         && (!request.files.is_empty()
                                             || request.goto.is_some()
@@ -720,6 +733,9 @@ mod transport {
                                             || request.encoding.is_some())
                                     {
                                         on_files(request);
+                                    }
+                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                        return;
                                     }
                                     send_ack(&mut stream);
                                 });
@@ -735,7 +751,7 @@ mod transport {
                 }
                 let wait_start = Instant::now();
                 while active.load(Ordering::Acquire) > 0
-                    && wait_start.elapsed() < Duration::from_millis(500)
+                    && wait_start.elapsed() < Duration::from_secs(2)
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -770,32 +786,37 @@ mod transport {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
-    /// Per-user runtime directory under LocalAppData. Files inherit the
-    /// user-only ACL of the user's local profile rather than living in a
-    /// potentially synced/shared config directory.
+    /// Per-user runtime directory under LocalAppData. Rejects reparse-point
+    /// directories and applies a protected owner+SYSTEM DACL before use.
     fn runtime_base() -> Option<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join("notepadpp-rs").join("run");
+            .filter(|path| path.is_absolute())?;
+        let parent = base.join("notepadpp-rs");
+        let dir = parent.join("run");
         std::fs::create_dir_all(&dir).ok()?;
+        for path in [&parent, &dir] {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+        }
+        if !restrict_directory_to_current_user(&dir) {
+            return None;
+        }
         Some(dir)
     }
 
-    /// Restrict the port/token file to the object owner and SYSTEM with a
-    /// protected DACL (no inherited ACEs).
-    fn restrict_file_to_current_user(path: &Path) -> bool {
+    fn set_protected_dacl(path: &Path, sddl: &str) -> bool {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         use windows_sys::Win32::Security::{
-            DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SetFileSecurityW,
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SetFileSecurityW,
         };
-        let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -813,11 +834,27 @@ mod transport {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let ok = unsafe { SetFileSecurityW(wide.as_ptr(), DACL_SECURITY_INFORMATION, descriptor) };
+        let ok = unsafe {
+            SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                descriptor,
+            )
+        };
         unsafe {
             LocalFree(descriptor as _);
         }
         ok != 0
+    }
+
+    /// Restrict a file to the object owner and SYSTEM with a protected DACL.
+    fn restrict_file_to_current_user(path: &Path) -> bool {
+        set_protected_dacl(path, "D:P(A;;FA;;;OW)(A;;FA;;;SY)")
+    }
+
+    /// Restrict a runtime directory and make its DACL inheritable by files.
+    fn restrict_directory_to_current_user(path: &Path) -> bool {
+        set_protected_dacl(path, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)")
     }
 
     fn port_path(config_dir: &Path) -> Option<PathBuf> {
@@ -923,8 +960,8 @@ mod transport {
         if !authenticate_server(&mut stream, version, &token) {
             return None;
         }
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(CLIENT_REQUEST_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CLIENT_REQUEST_TIMEOUT));
         Some(stream)
     }
 
@@ -981,6 +1018,10 @@ mod transport {
                 return ServerStart::Failed;
             }
         };
+        if !restrict_file_to_current_user(&lock_file_path) {
+            crate::logging::error("ipc", "failed to restrict permissions on the IPC lock file");
+            return ServerStart::Failed;
+        }
         match try_lock_file(&lock_file) {
             Ok(true) => {}
             Ok(false) => return ServerStart::AlreadyRunning,
@@ -1063,6 +1104,9 @@ mod transport {
                                             ..LaunchRequest::default()
                                         })
                                     };
+                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                        return;
+                                    }
                                     if let Some(request) = request
                                         && (!request.files.is_empty()
                                             || request.goto.is_some()
@@ -1070,6 +1114,9 @@ mod transport {
                                             || request.encoding.is_some())
                                     {
                                         on_files(request);
+                                    }
+                                    if SERVER_STOP.load(Ordering::SeqCst) {
+                                        return;
                                     }
                                     send_ack(&mut stream);
                                 });
@@ -1085,7 +1132,7 @@ mod transport {
                 }
                 let wait_start = Instant::now();
                 while active.load(Ordering::Acquire) > 0
-                    && wait_start.elapsed() < Duration::from_millis(500)
+                    && wait_start.elapsed() < Duration::from_secs(2)
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }

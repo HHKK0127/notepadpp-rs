@@ -171,6 +171,11 @@ pub struct NotepadApp {
     rename_input: gpui::Entity<TextInput>,
     /// When true, Quit will proceed after pending_close resolves.
     pending_quit: bool,
+    /// Whether shared session/backup files must not be read or modified
+    /// (--new-instance, or another live instance owns the IPC lock).
+    isolated_state: bool,
+    /// Unix-ms mtime of the session file restored at startup.
+    session_saved_at: u64,
     /// A native save dialog opened from the unsaved-change prompt is active.
     confirm_save_inflight: bool,
     /// When set, a workspace load waits for pending_close to resolve.
@@ -338,6 +343,8 @@ pub struct LaunchOptions {
     pub force_new_instance: bool,
     pub reuse_window: bool,
     pub wait: bool,
+    /// Set by run_with_options when another process holds the instance lock.
+    pub other_instance_running: bool,
 }
 
 #[allow(dead_code)]
@@ -368,6 +375,8 @@ impl NotepadApp {
             rename_index: None,
             rename_input: cx.new(|cx| TextInput::new("New file name", cx)),
             pending_quit: false,
+            isolated_state: options.force_new_instance || options.other_instance_running,
+            session_saved_at: 0,
             confirm_save_inflight: false,
             pending_workspace: None,
             find_input: cx.new(|cx| TextInput::new("Find what", cx)),
@@ -490,10 +499,7 @@ impl NotepadApp {
         let has_goto = options.goto.is_some();
         let has_diff = options.diff.is_some();
         if files.is_empty() && !has_goto && !has_diff {
-            if app.config.remember_last_session
-                && !app.config.multi_instance
-                && app.restore_session(cx)
-            {
+            if app.config.remember_last_session && !app.isolated_state && app.restore_session(cx) {
                 // Restored the previous session.
             } else {
                 app.new_tab(cx);
@@ -508,24 +514,28 @@ impl NotepadApp {
         if let Some((a, b)) = options.diff {
             app.open_diff_pair(a, b, cx);
         }
-        if !app.config.multi_instance && (app.config.auto_save || app.config.hot_exit) {
+        if !app.isolated_state && (app.config.auto_save || app.config.hot_exit) {
             let (recovered, old_backup_entries) = app.recover_backups(cx);
-            if recovered > 0 {
-                if app.tabs.len() > 1 {
-                    let first_empty = {
-                        let v = app.tabs[0].view.read(cx);
-                        v.state.path().is_none() && v.state.text().is_empty() && !v.state.is_dirty()
-                    };
-                    if first_empty {
-                        app.tabs.remove(0);
-                        app.active = app.active.saturating_sub(1);
-                        app.secondary = app.secondary.saturating_sub(1);
+            if recovered > 0 || !old_backup_entries.is_empty() {
+                if recovered > 0 {
+                    if app.tabs.len() > 1 {
+                        let first_empty = {
+                            let v = app.tabs[0].view.read(cx);
+                            v.state.path().is_none()
+                                && v.state.text().is_empty()
+                                && !v.state.is_dirty()
+                        };
+                        if first_empty {
+                            app.tabs.remove(0);
+                            app.active = app.active.saturating_sub(1);
+                            app.secondary = app.secondary.saturating_sub(1);
+                        }
                     }
+                    app.status_message = Some(loc_format(
+                        app.loc.get("status.recovered"),
+                        &[&recovered.to_string()],
+                    ));
                 }
-                app.status_message = Some(loc_format(
-                    app.loc.get("status.recovered"),
-                    &[&recovered.to_string()],
-                ));
                 let session_ok = app.save_session(cx);
                 let backups_ok = app.write_backups(cx);
                 if session_ok && backups_ok {
@@ -711,6 +721,9 @@ impl NotepadApp {
         untitled_id: usize,
         doc_id: &str,
     ) {
+        if self.isolated_state {
+            return;
+        }
         for key in Self::backup_keys_for(path, untitled_id, doc_id) {
             let _ = self.backups.remove(&key);
         }
@@ -744,9 +757,45 @@ impl NotepadApp {
             .collect()
     }
 
+    /// Write the crash-recovery backup for a single dirty tab.
+    fn write_tab_backup(&self, index: usize, cx: &Context<Self>) -> bool {
+        if self.isolated_state {
+            return true;
+        }
+        let Some(tab) = self.tabs.get(index) else {
+            return true;
+        };
+        let (dirty, text) = {
+            let view = tab.view.read(cx);
+            (view.state.is_dirty(), view.state.text())
+        };
+        if !dirty {
+            return true;
+        }
+        let key = self.backup_key(tab, cx);
+        match self.backups.write(&key, &text) {
+            Ok(()) => {
+                for legacy in self.legacy_backup_keys(tab, cx) {
+                    let _ = self.backups.remove(&legacy);
+                }
+                true
+            }
+            Err(err) => {
+                npp_core::logging::error(
+                    "backup",
+                    format!("failed to write backup for {}: {err}", tab.doc_id),
+                );
+                false
+            }
+        }
+    }
+
     /// Write backups for dirty tabs and remove them for clean tabs.
     /// Returns `false` when any dirty tab could not be backed up.
     fn write_backups(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.isolated_state {
+            return true;
+        }
         let mut ok = true;
         for tab in &self.tabs {
             let key = self.backup_key(tab, cx);
@@ -849,20 +898,31 @@ impl NotepadApp {
         let mut recovered = 0;
         let mut old_entries = Vec::new();
         let mut used_untitled = std::collections::HashSet::new();
-        for (_, entry_path, record) in records {
+        let mut untitled_base_tabs: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (stamp, entry_path, record) in records {
             let raw = record.text;
             let path = Self::backup_path_from_key(&record.key);
-            let key_doc_id = record
-                .key
-                .split_once('\u{1f}')
-                .map(|(_, doc_id)| doc_id)
-                .filter(|doc_id| !doc_id.is_empty());
+            let (key_base, key_doc_id) = match record.key.split_once('\u{1f}') {
+                Some((base, doc_id)) if !doc_id.is_empty() => (base, Some(doc_id)),
+                Some((base, _)) => (base, None),
+                None => (record.key.as_str(), None),
+            };
+            let untitled_base = (!path.is_absolute()).then(|| key_base.to_string());
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
-            let existing = self
-                .tabs
-                .iter()
-                .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()));
+            let existing = key_doc_id
+                .and_then(|doc_id| {
+                    self.tabs.iter().position(|tab| {
+                        tab.doc_id == doc_id
+                            && tab.view.read(cx).state.path() == Some(path.as_path())
+                    })
+                })
+                .or_else(|| {
+                    self.tabs
+                        .iter()
+                        .position(|tab| tab.view.read(cx).state.path() == Some(path.as_path()))
+                });
             if let Some(index) = existing {
                 self.replace_tab_text(index, &raw, cx);
                 old_entries.push(entry_path);
@@ -875,25 +935,55 @@ impl NotepadApp {
                         tab.view.read(cx).state.path().is_none() && tab.doc_id == doc_id
                     })
                 });
-                let matched = matched.or_else(|| {
-                    self.tabs.iter().enumerate().position(|(i, tab)| {
-                        if used_untitled.contains(&i) {
-                            return false;
-                        }
-                        let view = tab.view.read(cx);
-                        if view.state.path().is_some() {
-                            return false;
-                        }
-                        let text = view.state.text();
-                        text == raw
-                            || (text.chars().count() == npp_core::session::MAX_UNTITLED_CHARS
-                                && !text.is_empty()
-                                && raw.starts_with(&text))
+                let matched = matched
+                    .or_else(|| {
+                        untitled_base
+                            .as_ref()
+                            .and_then(|base| untitled_base_tabs.get(base).copied())
+                            .filter(|index| {
+                                self.tabs
+                                    .get(*index)
+                                    .is_some_and(|tab| tab.view.read(cx).state.path().is_none())
+                            })
                     })
-                });
+                    .or_else(|| {
+                        self.tabs.iter().enumerate().position(|(i, tab)| {
+                            if used_untitled.contains(&i) {
+                                return false;
+                            }
+                            let view = tab.view.read(cx);
+                            if view.state.path().is_some() {
+                                return false;
+                            }
+                            let text = view.state.text();
+                            text == raw
+                                || (text.chars().count() == npp_core::session::MAX_UNTITLED_CHARS
+                                    && !text.is_empty()
+                                    && raw.starts_with(&text))
+                        })
+                    });
                 if let Some(index) = matched {
+                    if self.session_saved_at > 0 && stamp <= self.session_saved_at {
+                        // The session already holds newer text than this old
+                        // backup; discard it instead of reverting the tab.
+                        old_entries.push(entry_path);
+                        continue;
+                    }
                     self.replace_tab_text(index, &raw, cx);
+                    if let Some(doc_id) = key_doc_id
+                        && !self
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .any(|(i, tab)| i != index && tab.doc_id == doc_id)
+                        && let Some(tab) = self.tabs.get_mut(index)
+                    {
+                        tab.doc_id = doc_id.to_string();
+                    }
                     used_untitled.insert(index);
+                    if let Some(base) = untitled_base {
+                        untitled_base_tabs.insert(base, index);
+                    }
                     old_entries.push(entry_path);
                     recovered += 1;
                     continue;
@@ -935,6 +1025,11 @@ impl NotepadApp {
                 .filter(|id| !self.tabs.iter().any(|tab| tab.doc_id == *id))
                 .unwrap_or_else(npp_core::new_doc_id);
             self.push_tab(view, untitled_id, doc_id, cx);
+            if let Some(base) = untitled_base {
+                let index = self.tabs.len() - 1;
+                used_untitled.insert(index);
+                untitled_base_tabs.insert(base, index);
+            }
             old_entries.push(entry_path);
             recovered += 1;
         }
@@ -1780,7 +1875,7 @@ fn ipc_receiver() -> npp_core::ipc::FileReceiver {
     })
 }
 
-pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
+pub fn run_with_options(files: Vec<PathBuf>, mut options: LaunchOptions) {
     // IPC: try to become the single-instance server. If another process won
     // the startup race, forward the launch request after its socket/port is
     // ready; if it never becomes available, fall back to opening this window.
@@ -1798,6 +1893,7 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
     let config = Config::load();
     let allow_forward =
         !options.force_new_instance && (!config.multi_instance || options.reuse_window);
+    let mut other_instance_running = false;
     if !options.force_new_instance {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
@@ -1811,6 +1907,7 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
                     break;
                 }
                 npp_core::ipc::ServerStart::AlreadyRunning => {
+                    other_instance_running = true;
                     if allow_forward && has_request {
                         if npp_core::ipc::try_send_request(&config_dir, &request) {
                             if options.wait {
@@ -1834,6 +1931,7 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
             }
         }
     }
+    options.other_instance_running = other_instance_running;
 
     npp_core::logging::debug(
         "ui",

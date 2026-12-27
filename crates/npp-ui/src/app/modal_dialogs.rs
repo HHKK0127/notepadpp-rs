@@ -209,7 +209,7 @@ impl NotepadApp {
                                             this.pending_quit = false;
                                             if let Some(ws_path) = this.pending_workspace.take() {
                                                 this.do_load_workspace(ws_path, cx);
-                                            } else {
+                                            } else if this.save_session_or_status(cx) {
                                                 cx.quit();
                                             }
                                         } else {
