@@ -186,6 +186,15 @@ pub struct EditorView {
     show_line_numbers: bool,
     /// Show continuation markers on wrapped rows.
     show_wrap_marker: bool,
+    /// Delimiter pair for Ctrl+double-click selection.
+    delimiter_left: char,
+    delimiter_right: char,
+    delimiter_on_entire_document: bool,
+    /// Clickable link options.
+    clickable_link_enabled: bool,
+    clickable_link_no_underline: bool,
+    clickable_link_fullbox: bool,
+    uri_schemes: Vec<String>,
     /// Show the border/edge vertical line.
     show_border_edge: bool,
     /// Show bookmark markers in the gutter.
@@ -416,6 +425,17 @@ impl EditorView {
             style_overrides: npp_core::UserStyles::new(),
             show_line_numbers: true,
             show_wrap_marker: false,
+            delimiter_left: '(',
+            delimiter_right: ')',
+            delimiter_on_entire_document: false,
+            clickable_link_enabled: false,
+            clickable_link_no_underline: false,
+            clickable_link_fullbox: false,
+            uri_schemes: vec![
+                "http://".to_string(),
+                "https://".to_string(),
+                "ftp://".to_string(),
+            ],
             show_border_edge: true,
             show_bookmark_margin: true,
             show_change_history_margin: true,
@@ -599,6 +619,40 @@ impl EditorView {
         if !multi_editing {
             self.state.clear_extra_carets();
         }
+        cx.notify();
+    }
+
+    /// Configure delimiter selection (Ctrl+double-click).
+    pub fn set_delimiter_options(
+        &mut self,
+        left: &str,
+        right: &str,
+        entire_document: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(left) = left.chars().next() {
+            self.delimiter_left = left;
+        }
+        if let Some(right) = right.chars().next() {
+            self.delimiter_right = right;
+        }
+        self.delimiter_on_entire_document = entire_document;
+        cx.notify();
+    }
+
+    /// Configure clickable link behavior.
+    pub fn set_link_options(
+        &mut self,
+        enabled: bool,
+        no_underline: bool,
+        fullbox: bool,
+        schemes: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clickable_link_enabled = enabled;
+        self.clickable_link_no_underline = no_underline;
+        self.clickable_link_fullbox = fullbox;
+        self.uri_schemes = schemes;
         cx.notify();
     }
 
@@ -2369,6 +2423,65 @@ impl EditorView {
         let Some(idx) = self.char_index_for_point(event.position, window) else {
             return;
         };
+        if event.modifiers.control && !event.modifiers.alt {
+            let (line, col) = self.state.line_col_for_char(idx);
+            let line_text = self
+                .state
+                .line_char_range(line)
+                .map(|(start, end)| self.state.text_in_char_range(start, end))
+                .unwrap_or_default();
+            if self.clickable_link_enabled && event.click_count == 1 {
+                let byte_col = line_text
+                    .char_indices()
+                    .nth(col)
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(line_text.len());
+                if let Some((start, end)) = find_url_spans(&line_text, &self.uri_schemes)
+                    .into_iter()
+                    .find(|(start, end)| byte_col >= *start && byte_col < *end)
+                {
+                    let url = &line_text[start..end];
+                    let _ =
+                        crate::app::shell_open::open_with_default_app(std::path::Path::new(url));
+                    return;
+                }
+            }
+            if event.click_count >= 2 {
+                let all: Vec<char> = self.state.text().chars().collect();
+                let pos = idx.min(all.len().saturating_sub(1));
+                let line_start = self
+                    .state
+                    .line_char_range(line)
+                    .map(|(start, _)| start)
+                    .unwrap_or(0);
+                let line_end = self
+                    .state
+                    .line_char_range(line)
+                    .map(|(_, end)| end)
+                    .unwrap_or(all.len());
+                let lower_bound = if self.delimiter_on_entire_document {
+                    0
+                } else {
+                    line_start
+                };
+                let upper_bound = if self.delimiter_on_entire_document {
+                    all.len()
+                } else {
+                    line_end
+                };
+                let left_pos = (lower_bound..=pos)
+                    .rev()
+                    .find(|&i| all.get(i) == Some(&self.delimiter_left));
+                if let Some(left_pos) = left_pos
+                    && let Some(right_pos) = ((left_pos + 1)..upper_bound)
+                        .find(|&i| all.get(i) == Some(&self.delimiter_right))
+                {
+                    self.state.set_selection(left_pos, right_pos + 1);
+                    self.after_edit(window, cx);
+                    return;
+                }
+            }
+        }
         if event.modifiers.control && !event.modifiers.alt && self.multi_editing {
             // Ctrl+click adds a secondary caret.
             if self.state.add_caret_at(idx) {
@@ -3085,6 +3198,8 @@ struct PrepaintState {
     smart_highlights: Vec<PaintQuad>,
     /// Misspelled-word underline quads.
     spell_underlines: Vec<PaintQuad>,
+    /// Clickable link decoration quads.
+    url_marks: Vec<PaintQuad>,
     first_row: usize,
     selections: Vec<PaintQuad>,
     search_highlights: Vec<PaintQuad>,
@@ -3251,6 +3366,7 @@ impl Element for EditorElement {
         let mut marks = Vec::new();
         let mut smart_highlights = Vec::new();
         let mut spell_underlines = Vec::new();
+        let mut url_marks = Vec::new();
         let extra_caret_pos: Vec<(usize, usize)> = view
             .state
             .extra_carets()
@@ -3411,6 +3527,32 @@ impl Element for EditorElement {
                             ),
                             rgb(theme::spell_error()),
                         ));
+                    }
+                }
+            }
+
+            if view.clickable_link_enabled {
+                for (b1, b2) in find_url_spans(&row_text, &view.uri_schemes) {
+                    let x1 = shaped.x_for_index(b1);
+                    let x2 = shaped.x_for_index(b2);
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        if view.clickable_link_fullbox {
+                            url_marks.push(fill(
+                                Bounds::new(point(left, row_top), size(right - left, line_height)),
+                                rgba(theme::selection()),
+                            ));
+                        }
+                        if !view.clickable_link_no_underline {
+                            url_marks.push(fill(
+                                Bounds::new(
+                                    point(left, row_top + line_height - px(2.0)),
+                                    size(right - left, px(1.5)),
+                                ),
+                                rgb(theme::accent()),
+                            ));
+                        }
                     }
                 }
             }
@@ -3708,6 +3850,7 @@ impl Element for EditorElement {
             marks,
             smart_highlights,
             spell_underlines,
+            url_marks,
             char_width,
             line_height,
             focus_handle: view.focus_handle.clone(),
@@ -3790,6 +3933,9 @@ impl Element for EditorElement {
             );
         }
         for quad in prepaint.spell_underlines.drain(..) {
+            window.paint_quad(quad);
+        }
+        for quad in prepaint.url_marks.drain(..) {
             window.paint_quad(quad);
         }
 
@@ -4039,6 +4185,59 @@ fn utf16_offset_to_char(text: &str, utf16_idx: usize) -> usize {
         utf16 += ch.len_utf16();
     }
     text.chars().count()
+}
+
+fn find_url_spans(text: &str, schemes: &[String]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let lower = text.to_ascii_lowercase();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut found: Option<(usize, &str)> = None;
+        for scheme in schemes {
+            if scheme.is_empty() {
+                continue;
+            }
+            if let Some(rel) = lower[start..].find(&scheme.to_ascii_lowercase()) {
+                let at = start + rel;
+                let boundary = at == 0
+                    || !text[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                if boundary && found.is_none_or(|(best, _)| at < best) {
+                    found = Some((at, scheme.as_str()));
+                }
+            }
+        }
+        let Some((at, _)) = found else {
+            break;
+        };
+        let end = text[at..]
+            .char_indices()
+            .find(|&(_, c)| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
+            })
+            .map(|(offset, _)| at + offset)
+            .unwrap_or(text.len());
+        let mut trimmed = end;
+        while trimmed > at
+            && matches!(
+                text[..trimmed].chars().next_back(),
+                Some('.' | ',' | ';' | ':' | '!' | '?' | ')')
+            )
+        {
+            trimmed -= text[..trimmed]
+                .chars()
+                .next_back()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+        }
+        if trimmed > at + 4 {
+            spans.push((at, trimmed));
+        }
+        start = trimmed.max(at + 1);
+    }
+    spans
 }
 
 #[cfg(test)]

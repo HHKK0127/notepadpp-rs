@@ -730,6 +730,24 @@ impl NotepadApp {
         cx.notify();
     }
 
+    pub(super) fn insert_date_time(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let template = if self.config.date_time_format.trim().is_empty() {
+            "yyyy-MM-dd HH:mm:ss"
+        } else {
+            self.config.date_time_format.trim()
+        };
+        let text = format_datetime_utc(template);
+        view.update(cx, |v, cx| v.replace_selection(&text, cx));
+        cx.notify();
+    }
+
     pub(super) fn on_open_find_in_files(
         &mut self,
         _: &OpenFindInFiles,
@@ -754,6 +772,135 @@ fn percent_encode_query(text: &str) -> String {
             out.push('%');
             out.push(HEX[(byte >> 4) as usize] as char);
             out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+/// Format the current UTC time using common Notepad++ date/time tokens.
+fn format_datetime_utc(template: &str) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = seconds.div_euclid(86_400);
+    let rem = seconds.rem_euclid(86_400) as u32;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    let months = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month_name = months[(month as usize - 1).min(11)];
+    let (hour12, ampm) = {
+        let h = hour % 12;
+        (
+            if h == 0 { 12 } else { h },
+            if hour < 12 { "AM" } else { "PM" },
+        )
+    };
+    let mut out = String::new();
+    let chars: Vec<char> = template.chars().collect();
+    let mut i = 0;
+    let token = |chars: &[char], i: usize, ch: char| -> usize {
+        chars[i..].iter().take_while(|&&c| c == ch).count()
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            'y' => {
+                let n = token(&chars, i, 'y').min(4);
+                if n >= 4 {
+                    out.push_str(&format!("{year:04}"));
+                } else {
+                    out.push_str(&format!("{:02}", year % 100));
+                }
+                i += n;
+            }
+            'M' => {
+                let n = token(&chars, i, 'M').min(4);
+                if n >= 4 {
+                    out.push_str(month_name);
+                } else if n == 3 {
+                    out.push_str(&month_name[..3]);
+                } else if n == 2 {
+                    out.push_str(&format!("{month:02}"));
+                } else {
+                    out.push_str(&month.to_string());
+                }
+                i += n;
+            }
+            'd' => {
+                let n = token(&chars, i, 'd').min(2);
+                if n == 2 {
+                    out.push_str(&format!("{day:02}"));
+                } else {
+                    out.push_str(&day.to_string());
+                }
+                i += n;
+            }
+            'H' | 'h' => {
+                let n = token(&chars, i, c).min(2);
+                let value = if c == 'H' { hour } else { hour12 };
+                if n == 2 {
+                    out.push_str(&format!("{value:02}"));
+                } else {
+                    out.push_str(&value.to_string());
+                }
+                i += n;
+            }
+            'm' => {
+                let n = token(&chars, i, 'm').min(2);
+                if n == 2 {
+                    out.push_str(&format!("{minute:02}"));
+                } else {
+                    out.push_str(&minute.to_string());
+                }
+                i += n;
+            }
+            's' => {
+                let n = token(&chars, i, 's').min(2);
+                if n == 2 {
+                    out.push_str(&format!("{second:02}"));
+                } else {
+                    out.push_str(&second.to_string());
+                }
+                i += n;
+            }
+            't' => {
+                let n = token(&chars, i, 't').min(2);
+                if n >= 2 {
+                    out.push_str(ampm);
+                } else {
+                    out.push_str(&ampm[..1]);
+                }
+                i += n;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
         }
     }
     out

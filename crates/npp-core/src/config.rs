@@ -310,6 +310,20 @@ fn portable_config_dir() -> Option<PathBuf> {
     None
 }
 
+fn default_config_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("notepadpp-rs");
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("notepadpp-rs")
+}
+
 /// UI colour theme selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -871,17 +885,32 @@ impl Config {
         if let Some(dir) = portable_config_dir() {
             return dir;
         }
-        #[cfg(windows)]
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("notepadpp-rs");
+        let base = default_config_dir();
+        let choice = base.join("cloud").join("choice");
+        if let Ok(path) = fs::read_to_string(&choice) {
+            let path = PathBuf::from(path.trim());
+            if path.is_dir() {
+                return path;
+            }
         }
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("notepadpp-rs")
+        base
+    }
+
+    /// Store or clear the cloud settings directory choice.
+    pub fn set_cloud_choice(path: &str) -> io::Result<()> {
+        let choice = default_config_dir().join("cloud").join("choice");
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return match fs::remove_file(&choice) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+        if let Some(parent) = choice.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::atomic::atomic_write_private_str(&choice, trimmed)
     }
 
     /// Default config file path (`<config_dir>/config.json`).

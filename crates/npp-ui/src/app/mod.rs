@@ -30,7 +30,7 @@ mod remote_panel;
 mod search_actions;
 mod settings_actions;
 mod settings_dialog;
-mod shell_open;
+pub(crate) mod shell_open;
 mod status_bar;
 mod style_dialog;
 mod tab_menu;
@@ -341,6 +341,7 @@ pub struct LaunchOptions {
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>, options: LaunchOptions) -> Self {
         let config = Config::load();
+        npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         theme::apply(config.theme, system_is_dark(cx));
         let loc = load_localization(&config);
         let mut app = Self {
@@ -834,6 +835,18 @@ impl NotepadApp {
         let show_markdown_preview = self.config.show_markdown_preview;
         let show_wrap_marker = self.config.show_wrap_marker;
         let completion_brief = self.config.auto_completion_brief;
+        let delimiter_left = self.config.delimiter_leftmost.clone();
+        let delimiter_right = self.config.delimiter_rightmost.clone();
+        let delimiter_entire = self.config.delimiter_on_entire_document;
+        let link_enabled = self.config.clickable_link_enabled;
+        let link_no_underline = self.config.clickable_link_no_underline;
+        let link_fullbox = self.config.clickable_link_fullbox;
+        let link_schemes: Vec<String> = self
+            .config
+            .uri_customized_schemes
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
         let smart_highlighting = self.config.smart_highlighting;
         let smart_highlight_case_sensitive = self.config.smart_highlight_case_sensitive;
         let smart_highlight_word_only = self.config.smart_highlight_word_only;
@@ -879,6 +892,14 @@ impl NotepadApp {
             );
             v.set_markdown_preview(show_markdown_preview, cx);
             v.set_show_wrap_marker(show_wrap_marker, cx);
+            v.set_delimiter_options(&delimiter_left, &delimiter_right, delimiter_entire, cx);
+            v.set_link_options(
+                link_enabled,
+                link_no_underline,
+                link_fullbox,
+                link_schemes.clone(),
+                cx,
+            );
             v.set_auto_completion(auto_completion, cx);
             v.set_completion_brief(completion_brief, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);

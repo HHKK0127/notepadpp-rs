@@ -102,6 +102,10 @@ impl NotepadApp {
             .value()
             .to_string();
         self.config = self.settings_draft.clone();
+        npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
+        if let Err(err) = npp_core::Config::set_cloud_choice(&self.config.cloud_path) {
+            npp_core::logging::error("settings", format!("failed to update cloud choice: {err}"));
+        }
         let max_recent = self.config.max_recent_files.min(30);
         self.config.recent_files.truncate(max_recent);
         self.config.recent_workspaces.truncate(max_recent);
@@ -186,6 +190,18 @@ impl NotepadApp {
         let show_markdown_preview = self.config.show_markdown_preview;
         let show_wrap_marker = self.config.show_wrap_marker;
         let completion_brief = self.config.auto_completion_brief;
+        let delimiter_left = self.config.delimiter_leftmost.clone();
+        let delimiter_right = self.config.delimiter_rightmost.clone();
+        let delimiter_entire = self.config.delimiter_on_entire_document;
+        let link_enabled = self.config.clickable_link_enabled;
+        let link_no_underline = self.config.clickable_link_no_underline;
+        let link_fullbox = self.config.clickable_link_fullbox;
+        let link_schemes: Vec<String> = self
+            .config
+            .uri_customized_schemes
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
         let word_wrap = self.config.word_wrap;
         let font_name = self.config.font_name.clone();
         let font_size = self.config.font_size;
@@ -261,6 +277,14 @@ impl NotepadApp {
                 );
                 view.set_markdown_preview(show_markdown_preview, cx);
                 view.set_show_wrap_marker(show_wrap_marker, cx);
+                view.set_delimiter_options(&delimiter_left, &delimiter_right, delimiter_entire, cx);
+                view.set_link_options(
+                    link_enabled,
+                    link_no_underline,
+                    link_fullbox,
+                    link_schemes.clone(),
+                    cx,
+                );
                 view.set_auto_completion(auto_completion, cx);
                 view.set_completion_brief(completion_brief, cx);
                 view.set_auto_completion_min_chars(auto_completion_min_chars, cx);

@@ -50,6 +50,7 @@
     "menu.find": "検索…",
     "menu.find_in_files": "フォルダ内を検索…",
     "menu.search_internet": "インターネットで検索",
+    "menu.insert_datetime": "日時を挿入",
     "menu.replace": "置換…",
     "menu.find_next": "次を検索",
     "menu.find_prev": "前を検索",

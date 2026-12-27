@@ -228,6 +228,18 @@ pub enum LexerKind {
     Markdown,
 }
 
+static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Configure whether SQL string literals treat backslash as an escape character.
+pub fn set_sql_backslash_escape(enabled: bool) {
+    SQL_BACKSLASH_ESCAPE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sql_backslash_escape_enabled() -> bool {
+    SQL_BACKSLASH_ESCAPE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A configured lexer for one language.
 pub struct Lexer {
     kind: LexerKind,
@@ -1091,8 +1103,9 @@ impl Lexer {
         }
         let n = chars.len();
         let mut j = start + 1;
+        let sql_mode = self.sql_dollar;
         while j < n {
-            if chars[j] == '\\' {
+            if chars[j] == '\\' && (!sql_mode || sql_backslash_escape_enabled()) {
                 j += 2;
                 continue;
             }

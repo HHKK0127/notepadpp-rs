@@ -143,6 +143,8 @@ pub enum MenuCommand {
     FindInFiles,
     /// Search the current selection/word on the configured search engine.
     SearchOnInternet,
+    /// Insert the configured date/time string.
+    InsertDateTime,
     /// Open a folder in the tree panel.
     OpenFolder,
     /// Toggle the folder tree panel.

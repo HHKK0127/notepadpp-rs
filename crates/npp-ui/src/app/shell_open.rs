@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 
 #[cfg(target_os = "windows")]
-pub(super) fn open_with_default_app(path: &Path) -> io::Result<()> {
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
@@ -45,7 +45,7 @@ pub(super) fn open_with_default_app(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub(super) fn open_with_default_app(path: &Path) -> io::Result<()> {
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
     std::process::Command::new("xdg-open")
         .arg(path)
         .spawn()

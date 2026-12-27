@@ -158,6 +158,7 @@ impl NotepadApp {
                 cx.notify();
             }
             MenuCommand::SearchOnInternet => self.search_on_internet(cx),
+            MenuCommand::InsertDateTime => self.insert_date_time(cx),
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
                 self.fif_results.clear();
@@ -471,6 +472,11 @@ impl NotepadApp {
                     "",
                 ),
                 (MenuCommand::Separator, String::new(), ""),
+                (
+                    MenuCommand::InsertDateTime,
+                    self.loc.get("menu.insert_datetime").to_string(),
+                    "",
+                ),
                 (
                     MenuCommand::ColumnEditor,
                     self.loc.get("menu.column_editor").to_string(),

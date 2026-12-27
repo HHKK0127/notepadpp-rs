@@ -113,6 +113,7 @@ impl Localization {
             ("menu.find", "Find…"),
             ("menu.find_in_files", "Find in Files…"),
             ("menu.search_internet", "Search on Internet"),
+            ("menu.insert_datetime", "Insert Date/Time"),
             ("menu.replace", "Replace…"),
             ("menu.find_next", "Find Next"),
             ("menu.find_prev", "Find Previous"),
