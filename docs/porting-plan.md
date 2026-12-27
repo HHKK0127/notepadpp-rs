@@ -302,6 +302,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映、ページ範囲印刷。
 
+### M25: 2GB 警告
+- **2GB 警告**: `Config::needs_huge_file_warning` と `open_path` の確認ダイアログを追加（`Buffer.cpp:2143` のバッファ要求量と同じ閾値、`suppress2GBWarning` で抑制）。
+
 ### 持ち越し（構造的制約）
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。

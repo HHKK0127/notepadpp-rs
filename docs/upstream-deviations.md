@@ -75,7 +75,9 @@
 - Delimiter: 単語文字デフォルト/追加、区切り文字ペア、文書全体指定の設定
 - Performance: Large File Restriction のサイズ・許可項目・警告抑制設定と実適用
   （閾値超過時: 構文着色/折り返し/自動補完/括弧一致/スマートハイライト/リンクを
-  Buffer.cpp:803-821,998-1006 と同じ条件で制限）
+  Buffer.cpp:803-821,998-1006 と同じ条件で制限）。2GB 警告も Buffer.cpp:2143 と
+  同じバッファ要求量（size + min(1MiB, size/6) > INT_MAX）で確認ダイアログを表示し、
+  suppress2GBWarning で抑制
 - Cloud & Link: クリック可能リンク・下線・フルボックス・URI スキーム設定
 - Search Engine: DuckDuckGo/Google/Yahoo!/Stack Overflow/カスタム設定
 - 上記ページの config.xml 相互変換
@@ -94,7 +96,6 @@
   単一のフォールバックフォントで描画（フォント埋め込みなし）。printOption は保持のみで
   PDF は常に白地黒文字。用紙・フォントサイズは config.xml の Print 要素に存在しないため
   JSON のみ
-- Large File Restriction の 2GB 警告表示（サイズ制限自体は実適用済み）
 - 印刷のページ範囲指定（上流 Printer.cpp の PD_PAGENUMS 相当）
 ```
 

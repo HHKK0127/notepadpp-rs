@@ -159,6 +159,10 @@ pub struct NotepadApp {
     pending_reload: Option<usize>,
     /// Tab index waiting for the "Move to Recycle Bin?" confirmation.
     pending_delete: Option<usize>,
+    /// Path waiting for the 2 GB huge-file confirmation.
+    pending_huge_file: Option<PathBuf>,
+    /// Bypass the huge-file prompt while confirming the open.
+    skip_huge_file_warning: bool,
     /// Doc IDs queued for a multi-tab close (waits for each dirty-tab prompt).
     pending_close_queue: Vec<String>,
     /// Open tab context menu (tab index + window position).
@@ -377,6 +381,8 @@ impl NotepadApp {
             pending_close: None,
             pending_reload: None,
             pending_delete: None,
+            pending_huge_file: None,
+            skip_huge_file_warning: false,
             pending_close_queue: Vec::new(),
             tab_menu: None,
             tab_menu_custom: None,
@@ -656,6 +662,7 @@ impl NotepadApp {
             || self.pending_close.is_some()
             || self.pending_reload.is_some()
             || self.pending_delete.is_some()
+            || self.pending_huge_file.is_some()
             || self.settings_open
             || self.ui_lang_open
             || self.keys_open
@@ -1300,6 +1307,14 @@ impl NotepadApp {
             cx.notify();
             return;
         }
+        if !self.skip_huge_file_warning {
+            let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+            if self.config.needs_huge_file_warning(size) {
+                self.pending_huge_file = Some(path);
+                cx.notify();
+                return;
+            }
+        }
         if self.open_path_inner(path.clone(), cx) {
             self.config.push_recent(&path);
             let _ = self.config.save();
@@ -1406,6 +1421,9 @@ impl NotepadApp {
         } else if self.pending_delete.is_some() {
             self.pending_delete = None;
             self.focus_active(window, cx);
+            cx.notify();
+        } else if self.pending_huge_file.is_some() {
+            self.pending_huge_file = None;
             cx.notify();
         } else if self.style_dialog_open {
             self.style_dialog_open = false;
@@ -1714,6 +1732,9 @@ impl Render for NotepadApp {
         let delete_dialog = self
             .pending_delete
             .map(|index| self.render_delete_confirm(index, cx));
+        let pending_huge_file = self.pending_huge_file.clone();
+        let huge_file_dialog =
+            pending_huge_file.map(|path| self.render_huge_file_confirm(path, cx));
         let rename_dialog = self.rename_open.then(|| self.render_rename_dialog(cx));
         let show_tab_menu = self.tab_menu.is_some();
         let tab_menu = show_tab_menu.then(|| self.render_tab_menu(window, cx));
@@ -1867,6 +1888,7 @@ impl Render for NotepadApp {
             .children(dialog)
             .children(reload_dialog)
             .children(delete_dialog)
+            .children(huge_file_dialog)
             .children(rename_dialog)
             .children(tab_menu)
     }

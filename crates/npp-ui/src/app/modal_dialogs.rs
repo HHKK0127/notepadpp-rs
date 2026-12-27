@@ -361,6 +361,78 @@ impl NotepadApp {
             )
     }
 
+    pub(super) fn render_huge_file_confirm(
+        &mut self,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let message = loc_format(self.loc.get("confirm.huge_file_message"), &[&name]);
+        div()
+            .id("huge-file-backdrop")
+            .key_context("HugeFileConfirm")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .child(
+                div()
+                    .w(px(480.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("confirm.huge_file_title").to_string()),
+                    )
+                    .child(message)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "huge-cancel",
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.pending_huge_file = None;
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.open").to_string(),
+                                "huge-open",
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    if let Some(path) = this.pending_huge_file.take() {
+                                        this.skip_huge_file_warning = true;
+                                        this.open_path(path, cx);
+                                        this.skip_huge_file_warning = false;
+                                    }
+                                    this.focus_active(window, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
     pub(super) fn render_delete_confirm(
         &mut self,
         index: usize,

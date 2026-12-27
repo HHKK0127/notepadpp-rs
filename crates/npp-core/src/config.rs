@@ -1208,6 +1208,19 @@ impl Config {
         }
     }
 
+    /// Whether opening a file of `size_bytes` needs the 2 GB warning.
+    ///
+    /// Mirrors `FileManager::loadFileData` (`Buffer.cpp:2143`): a file whose
+    /// requested buffer (`size + min(1 MiB, size/6)`) exceeds `INT_MAX` warns
+    /// unless `large_file_suppress_2gb_warning` is set.
+    pub fn needs_huge_file_warning(&self, size_bytes: u64) -> bool {
+        if self.large_file_suppress_2gb_warning {
+            return false;
+        }
+        let requested = size_bytes.saturating_add((size_bytes / 6).min(1 << 20));
+        requested > i32::MAX as u64
+    }
+
     /// Whether `size_bytes` exceeds the configured large-file threshold.
     pub fn is_large_file_size(&self, size_bytes: u64) -> bool {
         if !self.large_file_restriction {
@@ -2955,6 +2968,13 @@ mod tests {
             c.large_file_policy_for(u64::MAX),
             LargeFilePolicy::unrestricted()
         );
+
+        let mut huge = Config::default();
+        let threshold = (i32::MAX as u64) - (1 << 20);
+        assert!(!huge.needs_huge_file_warning(threshold));
+        assert!(huge.needs_huge_file_warning(i32::MAX as u64));
+        huge.large_file_suppress_2gb_warning = true;
+        assert!(!huge.needs_huge_file_warning(u64::MAX));
     }
 
     #[test]
