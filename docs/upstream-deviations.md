@@ -50,9 +50,14 @@
 - Default Directory 3モード（現在文書追従/最後に使用/ユーザー指定、openSaveDir）
 - Recent Files 履歴設定（最大件数・存在確認・表示長）、History のサブメニュー表示
   （inSubMenu、File メニュー内の Recent Files ▸ サブメニュー）
-- 印刷設定の永続化（用紙・フォントサイズ・余白）と config.xml の Print 要素
-  （marge* 余白の相互変換。用紙・フォントサイズは JSON のみ、上流の
-  ヘッダー/フッター等は未対応）
+- 印刷設定の永続化（用紙・フォントサイズ・余白・行番号・フォームフィード改ページ・
+  印刷オプション・ヘッダー/フッター文字列とフォント設定。未指定時は上流既定の
+  lineNumber=yes / printOption=3）と config.xml の Print 要素
+  相互変換（lineNumber / formFeedPageBreak / printOption / header* / footer* /
+  headerFont* / footerFont* / marge*）。PDF にヘッダー/フッター（左右中央・
+  $(FULL_CURRENT_PATH) / $(FILE_NAME) / $(NAME_PART) / $(EXT_PART) /
+  $(CURRENT_DIRECTORY) / $(CURRENT_PRINTING_PAGE) / $(SHORT_DATE) /
+  $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページを反映
 - config.xml の Backup / auto-completion / openSaveDir / History /
   CheckHistoryFiles / langsExcluded（gr0..gr12 ビットマスク）の読み書き
 - Margins/Border/Edge: エッジ線表示・ブックマーク/変更履歴余白・行番号幅設定、
@@ -85,9 +90,12 @@
 - Indentation 言語別設定の XML 相互変換（上流は stylers.xml 側に保持するため、
   本ポートは stylers.json / config.json のみ）
 - 言語メニューのコンパクト表示は略称/完全名の切替で近似
-- 印刷のヘッダー/フッター/行番号/フォームフィード設定と config.xml 相互変換
-  （用紙・フォントサイズも JSON のみ）
+- 印刷のヘッダー/フッターのフォント名・スタイルは設定として保持するが、PDF は
+  単一のフォールバックフォントで描画（フォント埋め込みなし）。printOption は保持のみで
+  PDF は常に白地黒文字。用紙・フォントサイズは config.xml の Print 要素に存在しないため
+  JSON のみ
 - Large File Restriction の 2GB 警告表示（サイズ制限自体は実適用済み）
+- 印刷のページ範囲指定（上流 Printer.cpp の PD_PAGENUMS 相当）
 ```
 
 ## 検索 / Find in Files

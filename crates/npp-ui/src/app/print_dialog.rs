@@ -7,7 +7,35 @@ impl NotepadApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let ps = &self.print_settings_draft;
+        let ps = self.print_settings_draft.clone();
+        let input_box = |input: gpui::Entity<TextInput>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h(px(text_input::INPUT_HEIGHT))
+                .border_1()
+                .border_color(rgb(theme::chrome_border()))
+                .rounded_md()
+                .overflow_hidden()
+                .child(input)
+        };
+        let option_labels = [
+            ("print.option_normal", 0u8),
+            ("print.option_invert", 1),
+            ("print.option_black", 2),
+            ("print.option_color", 3),
+        ];
+        let auto_label = self.loc.get("print.auto").to_string();
+        let header_size_label = if ps.header_font_size > 0 {
+            ps.header_font_size.to_string()
+        } else {
+            auto_label.clone()
+        };
+        let footer_size_label = if ps.footer_font_size > 0 {
+            ps.footer_font_size.to_string()
+        } else {
+            auto_label
+        };
         div()
             .id("print-settings-backdrop")
             .key_context("PrintSettings")
@@ -30,7 +58,9 @@ impl NotepadApp {
                     .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                     }))
-                    .w(px(420.0))
+                    .w(px(580.0))
+                    .max_h(px(700.0))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .p(px(16.0))
@@ -70,7 +100,7 @@ impl NotepadApp {
                     .child(settings_row(
                         self.loc.get("print.font_size"),
                         stepper(
-                            format!("{}", ps.font_size),
+                            ps.font_size.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.print_settings_draft.font_size =
                                     (this.print_settings_draft.font_size - 1).max(6);
@@ -88,7 +118,7 @@ impl NotepadApp {
                     .child(settings_row(
                         self.loc.get("print.margin"),
                         stepper(
-                            format!("{}", ps.margin_top),
+                            ps.margin_top.to_string(),
                             cx.listener(|this, _: &ClickEvent, _w, cx| {
                                 this.print_settings_draft.margin_top =
                                     (this.print_settings_draft.margin_top - 5).max(10);
@@ -115,6 +145,109 @@ impl NotepadApp {
                             "set-print-margin-inc",
                         ),
                     ))
+                    .child(settings_row(
+                        self.loc.get("print.line_numbers"),
+                        toggle_switch(
+                            "set-print-linenumbers",
+                            ps.line_numbers,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.line_numbers =
+                                    !this.print_settings_draft.line_numbers;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.form_feed"),
+                        toggle_switch(
+                            "set-print-formfeed",
+                            ps.form_feed_page_break,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                this.print_settings_draft.form_feed_page_break =
+                                    !this.print_settings_draft.form_feed_page_break;
+                                cx.notify();
+                            }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.print_option"),
+                        div().flex().items_center().gap(px(4.0)).children(
+                            option_labels
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (key, value))| {
+                                    toggle_chip(
+                                        self.loc.get(key).to_string(),
+                                        ("set-print-option", i),
+                                        ps.print_option == value,
+                                        cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                            this.print_settings_draft.print_option = value;
+                                            cx.notify();
+                                        }),
+                                    )
+                                }),
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header_left"),
+                        input_box(self.print_header_left_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header_middle"),
+                        input_box(self.print_header_middle_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header_right"),
+                        input_box(self.print_header_right_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_left"),
+                        input_box(self.print_footer_left_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_middle"),
+                        input_box(self.print_footer_middle_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_right"),
+                        input_box(self.print_footer_right_input.clone()),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.header_font_size"),
+                        stepper(
+                            header_size_label,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                let size = &mut this.print_settings_draft.header_font_size;
+                                *size = (*size - 1).max(0);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                let size = &mut this.print_settings_draft.header_font_size;
+                                *size = (*size + 1).clamp(1, 72);
+                                cx.notify();
+                            }),
+                            "set-print-hfont-dec",
+                            "set-print-hfont-inc",
+                        ),
+                    ))
+                    .child(settings_row(
+                        self.loc.get("print.footer_font_size"),
+                        stepper(
+                            footer_size_label,
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                let size = &mut this.print_settings_draft.footer_font_size;
+                                *size = (*size - 1).max(0);
+                                cx.notify();
+                            }),
+                            cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                let size = &mut this.print_settings_draft.footer_font_size;
+                                *size = (*size + 1).clamp(1, 72);
+                                cx.notify();
+                            }),
+                            "set-print-ffont-dec",
+                            "set-print-ffont-inc",
+                        ),
+                    ))
                     .child(
                         div()
                             .flex()
@@ -136,8 +269,21 @@ impl NotepadApp {
                                 "print-ok",
                                 cx.listener(|this, _: &ClickEvent, _window, cx| {
                                     this.print_settings_open = false;
-                                    let settings = this.print_settings_draft;
-                                    this.config.print_settings = settings;
+                                    let mut settings = this.print_settings_draft.clone();
+                                    settings.header_left =
+                                        this.print_header_left_input.read(cx).value().to_string();
+                                    settings.header_middle =
+                                        this.print_header_middle_input.read(cx).value().to_string();
+                                    settings.header_right =
+                                        this.print_header_right_input.read(cx).value().to_string();
+                                    settings.footer_left =
+                                        this.print_footer_left_input.read(cx).value().to_string();
+                                    settings.footer_middle =
+                                        this.print_footer_middle_input.read(cx).value().to_string();
+                                    settings.footer_right =
+                                        this.print_footer_right_input.read(cx).value().to_string();
+                                    settings = settings.sanitized();
+                                    this.config.print_settings = settings.clone();
                                     let _ = this.config.save();
                                     this.print_active_with_settings(settings, cx);
                                 }),

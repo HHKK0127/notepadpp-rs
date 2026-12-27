@@ -185,6 +185,12 @@ impl NotepadApp {
             self.fif_filter_input.clone(),
             self.keys_input.clone(),
             self.style_color_input.clone(),
+            self.print_header_left_input.clone(),
+            self.print_header_middle_input.clone(),
+            self.print_header_right_input.clone(),
+            self.print_footer_left_input.clone(),
+            self.print_footer_middle_input.clone(),
+            self.print_footer_right_input.clone(),
         ];
         for input in inputs {
             input.update(cx, |_, cx| cx.notify());

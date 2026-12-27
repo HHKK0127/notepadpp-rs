@@ -153,8 +153,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - Markdown プレビュー（View メニュー / Alt+P）: `pulldown-cmark` で CommonMark / GFM を解析し、左右分割ペインに描画（見出し・段落・太字 / 斜体 / 取り消し線・インラインコード・コードブロック（言語ラベル付き）・引用・箇条書き（番号付き / タスクリスト / ネスト）・テーブル・水平線・リンク・画像プレースホルダ）。画像の実表示・数式・コードブロック内ハイライトは未対応
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
-  - 印刷（File メニュー / Ctrl+P）: 文書を A4 の PDF（Courier 10pt・自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）
-  - 印刷プレビュー（File メニュー）: 折り返し後の 1 ページ目をモーダルで表示
+  - 印刷（File メニュー / Ctrl+P）: 文書を PDF（用紙 A4/Letter/Legal・フォントサイズ・余白・行番号・ヘッダー/フッター・フォームフィード改ページ対応、自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）。ヘッダー/フッターは `$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)` を展開
+  - 印刷プレビュー（File メニュー）: 現在の印刷設定を反映した 1 ページ目とページ数をモーダルで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
     - `npp-editor::MacroStep`（入力・Backspace・Delete・Enter・Tab・アンインデント・カーソル移動・Undo/Redo・行複製/削除/移動）を記録して再生

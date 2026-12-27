@@ -110,7 +110,7 @@ impl NotepadApp {
             MenuCommand::ZoomReset => window.dispatch_action(Box::new(editor_view::ZoomReset), cx),
             MenuCommand::ToggleTabPin => self.toggle_tab_pin(cx),
             MenuCommand::CycleTabColor => self.cycle_tab_color(cx),
-            MenuCommand::Print => self.print_active(cx),
+            MenuCommand::Print => self.on_print(&Print, window, cx),
             MenuCommand::PrintPreview => self.preview_print(cx),
             MenuCommand::OpenWorkspace => self.on_open_workspace(window, cx),
             MenuCommand::SaveWorkspace => self.on_save_workspace(window, cx),

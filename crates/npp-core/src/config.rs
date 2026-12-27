@@ -1127,7 +1127,7 @@ impl Config {
             self.show_markdown_preview = false;
         }
         self.tab_width = self.tab_width.clamp(1, 16);
-        self.print_settings = self.print_settings.sanitized();
+        self.print_settings = self.print_settings.clone().sanitized();
         self.schema_version = CONFIG_SCHEMA_VERSION;
         self
     }
@@ -1495,7 +1495,22 @@ impl Config {
             yesno(self.language_menu_compact)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"Print\" lineNumber=\"no\" formFeedPageBreak=\"no\" printOption=\"0\" headerLeft=\"\" headerMiddle=\"\" headerRight=\"\" footerLeft=\"\" footerMiddle=\"\" footerRight=\"\" headerFontName=\"\" headerFontStyle=\"0\" headerFontSize=\"0\" footerFontName=\"\" footerFontStyle=\"0\" footerFontSize=\"0\" margeLeft=\"{}\" margeRight=\"{}\" margeTop=\"{}\" margeBottom=\"{}\" />\n",
+            "        <GUIConfig name=\"Print\" lineNumber=\"{}\" formFeedPageBreak=\"{}\" printOption=\"{}\" headerLeft=\"{}\" headerMiddle=\"{}\" headerRight=\"{}\" footerLeft=\"{}\" footerMiddle=\"{}\" footerRight=\"{}\" headerFontName=\"{}\" headerFontStyle=\"{}\" headerFontSize=\"{}\" footerFontName=\"{}\" footerFontStyle=\"{}\" footerFontSize=\"{}\" margeLeft=\"{}\" margeRight=\"{}\" margeTop=\"{}\" margeBottom=\"{}\" />\n",
+            yesno(self.print_settings.line_numbers),
+            yesno(self.print_settings.form_feed_page_break),
+            self.print_settings.print_option,
+            xml_escape(&self.print_settings.header_left),
+            xml_escape(&self.print_settings.header_middle),
+            xml_escape(&self.print_settings.header_right),
+            xml_escape(&self.print_settings.footer_left),
+            xml_escape(&self.print_settings.footer_middle),
+            xml_escape(&self.print_settings.footer_right),
+            xml_escape(&self.print_settings.header_font_name),
+            self.print_settings.header_font_style,
+            self.print_settings.header_font_size,
+            xml_escape(&self.print_settings.footer_font_name),
+            self.print_settings.footer_font_style,
+            self.print_settings.footer_font_size,
             self.print_settings.margin_left,
             self.print_settings.margin_right,
             self.print_settings.margin_top,
@@ -1980,6 +1995,35 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             config.excluded_languages = excluded;
         }
         "Print" => {
+            if let Some(v) = xml_bool(e, b"lineNumber") {
+                config.print_settings.line_numbers = v;
+            }
+            if let Some(v) = xml_bool(e, b"formFeedPageBreak") {
+                config.print_settings.form_feed_page_break = v;
+            }
+            if let Ok(v) = xml_attr(e, b"printOption").trim().parse::<u8>() {
+                config.print_settings.print_option = v;
+            }
+            config.print_settings.header_left = xml_attr(e, b"headerLeft");
+            config.print_settings.header_middle = xml_attr(e, b"headerMiddle");
+            config.print_settings.header_right = xml_attr(e, b"headerRight");
+            config.print_settings.footer_left = xml_attr(e, b"footerLeft");
+            config.print_settings.footer_middle = xml_attr(e, b"footerMiddle");
+            config.print_settings.footer_right = xml_attr(e, b"footerRight");
+            config.print_settings.header_font_name = xml_attr(e, b"headerFontName");
+            config.print_settings.footer_font_name = xml_attr(e, b"footerFontName");
+            if let Ok(v) = xml_attr(e, b"headerFontStyle").trim().parse::<i32>() {
+                config.print_settings.header_font_style = v;
+            }
+            if let Ok(v) = xml_attr(e, b"headerFontSize").trim().parse::<i32>() {
+                config.print_settings.header_font_size = v;
+            }
+            if let Ok(v) = xml_attr(e, b"footerFontStyle").trim().parse::<i32>() {
+                config.print_settings.footer_font_style = v;
+            }
+            if let Ok(v) = xml_attr(e, b"footerFontSize").trim().parse::<i32>() {
+                config.print_settings.footer_font_size = v;
+            }
             if let Ok(v) = xml_attr(e, b"margeLeft").trim().parse::<i32>() {
                 config.print_settings.margin_left = v;
             }
@@ -1992,7 +2036,7 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             if let Ok(v) = xml_attr(e, b"margeBottom").trim().parse::<i32>() {
                 config.print_settings.margin_bottom = v;
             }
-            config.print_settings = config.print_settings.sanitized();
+            config.print_settings = config.print_settings.clone().sanitized();
         }
         "TabBar" => {
             for (attr, field) in [
@@ -2598,6 +2642,21 @@ mod tests {
                 margin_left: 40,
                 margin_right: 45,
                 font_size: 12,
+                line_numbers: false,
+                form_feed_page_break: true,
+                print_option: 2,
+                header_left: "$(FULL_CURRENT_PATH)".to_string(),
+                header_middle: "mid".to_string(),
+                header_right: "$(LONG_DATE) $(TIME)".to_string(),
+                footer_left: String::new(),
+                footer_middle: "-$(CURRENT_PRINTING_PAGE)-".to_string(),
+                footer_right: String::new(),
+                header_font_name: "IBMPC".to_string(),
+                header_font_style: 1,
+                header_font_size: 8,
+                footer_font_name: String::new(),
+                footer_font_style: 0,
+                footer_font_size: 9,
             },
             ..Config::default()
         };
@@ -2913,6 +2972,21 @@ mod tests {
                 margin_left: 30,
                 margin_right: 35,
                 font_size: 10,
+                line_numbers: false,
+                form_feed_page_break: true,
+                print_option: 2,
+                header_left: "$(FULL_CURRENT_PATH)".to_string(),
+                header_middle: "mid & more <tag> \"q\"".to_string(),
+                header_right: "$(LONG_DATE) $(TIME)".to_string(),
+                footer_left: String::new(),
+                footer_middle: "-$(CURRENT_PRINTING_PAGE)-".to_string(),
+                footer_right: "end".to_string(),
+                header_font_name: "IBMPC".to_string(),
+                header_font_style: 1,
+                header_font_size: 8,
+                footer_font_name: String::new(),
+                footer_font_style: 0,
+                footer_font_size: 9,
             },
             ..Config::default()
         };
@@ -2921,12 +2995,30 @@ mod tests {
         assert!(xml.contains("name=\"TagsMatchHighLight\" TagAttrHighLight=\"no\" HighLightNonHtmlZone=\"yes\">no</GUIConfig>"));
         // html = lang index 8 (gr1 bit 0), cpp = index 3 (gr0 bit 3).
         assert!(xml.contains("name=\"langsExcluded\" gr0=\"8\" gr1=\"1\""));
-        assert!(xml.contains("name=\"Print\""));
+        assert!(xml.contains(
+            "name=\"Print\" lineNumber=\"no\" formFeedPageBreak=\"yes\" printOption=\"2\""
+        ));
+        assert!(xml.contains("headerLeft=\"$(FULL_CURRENT_PATH)\""));
+        assert!(xml.contains("headerMiddle=\"mid &amp; more &lt;tag&gt; &quot;q&quot;\""));
         assert!(
             xml.contains("margeLeft=\"30\" margeRight=\"35\" margeTop=\"20\" margeBottom=\"25\"")
         );
         assert!(!xml.contains("paper="));
         assert!(!xml.contains("fontSize="));
+        // Older config.xml / config.json without Print attributes use the
+        // upstream defaults (line numbers on, colour-on-white mode 3).
+        let legacy = Config::from_xml(
+            "<NotepadPlus><GUIConfigs><GUIConfig name=\"Print\" margeLeft=\"20\" /></GUIConfigs></NotepadPlus>",
+        );
+        assert!(legacy.print_settings.line_numbers);
+        assert_eq!(legacy.print_settings.print_option, 3);
+        assert!(!legacy.print_settings.form_feed_page_break);
+        assert_eq!(legacy.print_settings.margin_left, 20);
+        let legacy_json: Config =
+            serde_json::from_str(r#"{"print_settings":{"margin_top":30}}"#).unwrap();
+        assert!(legacy_json.print_settings.line_numbers);
+        assert_eq!(legacy_json.print_settings.print_option, 3);
+        assert_eq!(legacy_json.print_settings.margin_top, 30);
         let p = Config::from_xml(&xml);
         assert!(!p.tag_match_highlight);
         assert!(!p.tag_attr_highlight);

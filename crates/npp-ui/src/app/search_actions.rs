@@ -772,7 +772,7 @@ fn percent_encode_query(text: &str) -> String {
     out
 }
 /// Format the current local time using common Notepad++ date/time tokens.
-fn format_datetime_local(template: &str) -> String {
+pub(super) fn format_datetime_local(template: &str) -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

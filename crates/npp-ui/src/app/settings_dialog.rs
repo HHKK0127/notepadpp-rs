@@ -81,6 +81,8 @@ impl NotepadApp {
         let print_paper = self.settings_draft.print_settings.paper;
         let print_font_size = self.settings_draft.print_settings.font_size;
         let print_margin = self.settings_draft.print_settings.margin_top;
+        let print_line_numbers = self.settings_draft.print_settings.line_numbers;
+        let print_form_feed = self.settings_draft.print_settings.form_feed_page_break;
         let show_border_edge = self.settings_draft.show_border_edge;
         let show_bookmark_margin = self.settings_draft.show_bookmark_margin;
         let show_change_history_margin = self.settings_draft.show_change_history_margin;
@@ -1835,6 +1837,30 @@ impl NotepadApp {
                                     }),
                                     "set-pref-print-margin-dec",
                                     "set-pref-print-margin-inc",
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("print.line_numbers"),
+                                toggle_switch(
+                                    "set-pref-print-linenumbers",
+                                    print_line_numbers,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        ps.line_numbers = !ps.line_numbers;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("print.form_feed"),
+                                toggle_switch(
+                                    "set-pref-print-formfeed",
+                                    print_form_feed,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        let ps = &mut this.settings_draft.print_settings;
+                                        ps.form_feed_page_break = !ps.form_feed_page_break;
+                                        cx.notify();
+                                    }),
                                 ),
                             ))
                             .child(settings_section(self.loc.get("section.misc")))

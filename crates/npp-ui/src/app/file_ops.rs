@@ -604,7 +604,7 @@ impl NotepadApp {
         else {
             return;
         };
-        self.print_active_inner(view, self.config.print_settings, cx);
+        self.print_active_inner(view, self.config.print_settings.clone(), cx);
     }
 
     pub(super) fn print_active_with_settings(
@@ -633,7 +633,7 @@ impl NotepadApp {
             .iter()
             .position(|tab| tab.view == view)
             .unwrap_or(self.active_index());
-        let (text, name) = {
+        let (text, name, source_path) = {
             let v = view.read(cx);
             let custom = self.tabs.get(index).and_then(|t| t.custom_title.clone());
             let file_name = v
@@ -641,9 +641,22 @@ impl NotepadApp {
                 .file_name()
                 .or(custom)
                 .unwrap_or_else(|| "untitled.txt".to_string());
-            (v.state.text(), sanitize_suggested_file_name(&file_name))
+            (
+                v.state.text(),
+                sanitize_suggested_file_name(&file_name),
+                v.state.path().map(std::path::Path::to_path_buf),
+            )
         };
-        let pdf = npp_core::pdf::text_to_pdf(&text, &name, Some(&settings));
+        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd");
+        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy");
+        let time = super::search_actions::format_datetime_local("HH:mm");
+        let context = npp_core::pdf::PrintContext {
+            file_path: source_path.as_deref(),
+            short_date: &short_date,
+            long_date: &long_date,
+            time: &time,
+        };
+        let pdf = npp_core::pdf::text_to_pdf_with_context(&text, &name, &context, Some(&settings));
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
         if let Err(err) = std::fs::create_dir_all(&dir) {
             npp_core::logging::error("print", format!("failed to create print dir: {err}"));
@@ -687,15 +700,35 @@ impl NotepadApp {
         else {
             return;
         };
-        let text = view.read(cx).state.text();
-        let lines = npp_core::pdf::wrap_lines(&text, npp_core::pdf::chars_per_line());
-        let per_page = npp_core::pdf::lines_per_page();
-        let total = lines.len();
-        let shown: Vec<String> = lines.into_iter().take(per_page).collect();
+        let active = self.active_index();
+        let (text, name, source_path) = {
+            let v = view.read(cx);
+            let custom = self.tabs.get(active).and_then(|t| t.custom_title.clone());
+            let file_name = v
+                .state
+                .file_name()
+                .or(custom)
+                .unwrap_or_else(|| "untitled.txt".to_string());
+            (
+                v.state.text(),
+                sanitize_suggested_file_name(&file_name),
+                v.state.path().map(std::path::Path::to_path_buf),
+            )
+        };
+        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd");
+        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy");
+        let time = super::search_actions::format_datetime_local("HH:mm");
+        let context = npp_core::pdf::PrintContext {
+            file_path: source_path.as_deref(),
+            short_date: &short_date,
+            long_date: &long_date,
+            time: &time,
+        };
+        let preview =
+            npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);
         self.print_preview_text = format!(
-            "{}\n\n-- page 1 ({} lines total) --",
-            shown.join("\n"),
-            total
+            "{}\n\n-- page 1/{} ({} lines total) --",
+            preview.page_one, preview.total_pages, preview.total_lines
         );
         self.print_preview_open = true;
         cx.notify();
@@ -1385,7 +1418,18 @@ impl NotepadApp {
         if self.modal_dialog_open() {
             return;
         }
-        self.print_settings_draft = self.config.print_settings;
+        self.print_settings_draft = self.config.print_settings.clone();
+        let draft = self.print_settings_draft.clone();
+        for (input, value) in [
+            (&self.print_header_left_input, draft.header_left.clone()),
+            (&self.print_header_middle_input, draft.header_middle.clone()),
+            (&self.print_header_right_input, draft.header_right.clone()),
+            (&self.print_footer_left_input, draft.footer_left.clone()),
+            (&self.print_footer_middle_input, draft.footer_middle.clone()),
+            (&self.print_footer_right_input, draft.footer_right.clone()),
+        ] {
+            input.update(cx, |input, cx| input.set_value(value, cx));
+        }
         self.print_settings_open = true;
         cx.notify();
     }

@@ -295,6 +295,13 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **Recent Files サブメニュー**: `recent_files_in_submenu` 有効時、File メニュー内にホバー/クリックで開く `Recent Files ▸` サブメニューを表示。
 - **Find in Files フィルタ**: `npp-core::find::FileFilter` を追加（`*.rs !*.bak`、`!\dir`、`!+\dir` 相当）。Find in Files パネルにフィルタ欄を追加し、ディスク走査と未保存バッファの両方に適用。
 
+### M24: 印刷の上流追補
+- **PDF 印刷**: `PrintSettings` を上流 `Parameters.h` の `PrintSettings` 相当へ拡張（行番号、フォームフィード改ページ、printOption、ヘッダー/フッター左右中央、ヘッダー/フッターフォント名・スタイル・サイズ）。`npp-core::pdf` がヘッダー/フッターのトークン展開（`$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)`）、行番号ガター、フォームフィード（`\x0C`）改ページ、表題付き PDF を生成。
+- **印刷ダイアログ / Preferences**: Print ダイアログに用紙・フォントサイズ・余白・行番号・フォームフィード・印刷オプション・ヘッダー/フッター 6 欄・ヘッダー/フッターフォントサイズを追加。Preferences の Print セクションに行番号・フォームフィードを追加。
+- **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目と総ページ数を表示。
+- **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
+- 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映、ページ範囲印刷。
+
 ### 持ち越し（構造的制約）
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。
