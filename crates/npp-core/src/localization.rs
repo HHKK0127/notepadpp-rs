@@ -510,6 +510,10 @@ impl Localization {
             ("section.logging", "Logging"),
             ("settings.log_enabled", "Write log file"),
             ("settings.saved", "Settings saved"),
+            (
+                "settings.langs_not_saved",
+                "Settings saved, but langs.xml could not be written: {}",
+            ),
             ("settings.restart_cloud", "cloud path applies after restart"),
             (
                 "settings.applied_not_saved",
@@ -1060,6 +1064,7 @@ mod tests {
             "log.info",
             "log.debug",
             "settings.spell_check",
+            "settings.langs_not_saved",
             "print.title",
             "print.paper",
             "print.font_size",

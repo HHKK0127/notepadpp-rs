@@ -143,17 +143,8 @@ impl NotepadApp {
                 language.short_name().to_string()
             }
         };
-        let indent_override = self
-            .settings_draft
-            .language_indents
-            .get(&indent_language_name)
-            .copied();
-        let indent_tab_width = indent_override
-            .map(|indent| indent.tab_width)
-            .unwrap_or(self.settings_draft.tab_width);
-        let indent_use_spaces = indent_override
-            .map(|indent| indent.use_spaces)
-            .unwrap_or(self.settings_draft.use_spaces);
+        let (indent_tab_width, indent_use_spaces) =
+            self.settings_draft.indentation_for(&indent_language_name);
 
         let eol_chips: Vec<gpui::AnyElement> = [Eol::Lf, Eol::CrLf, Eol::Cr]
             .iter()
@@ -459,17 +450,21 @@ impl NotepadApp {
                                     indent_tab_width.to_string(),
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         let language = this.settings_indent_language.clone();
-                                        let default_tab = this.settings_draft.tab_width;
-                                        let default_spaces = this.settings_draft.use_spaces;
-                                        let mut indent = this
+                                        let (default_tab, default_spaces) =
+                                            this.settings_draft.indentation_for(&language);
+                                        let mut indent = match this
                                             .settings_draft
                                             .language_indents
                                             .get(&language)
                                             .copied()
-                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                        {
+                                            Some(indent) if !indent.inherit_global => indent,
+                                            _ => npp_core::config::LanguageIndent {
                                                 tab_width: default_tab,
                                                 use_spaces: default_spaces,
-                                            });
+                                                inherit_global: false,
+                                            },
+                                        };
                                         indent.tab_width =
                                             indent.tab_width.saturating_sub(1).max(1);
                                         this.settings_draft
@@ -479,17 +474,21 @@ impl NotepadApp {
                                     }),
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         let language = this.settings_indent_language.clone();
-                                        let default_tab = this.settings_draft.tab_width;
-                                        let default_spaces = this.settings_draft.use_spaces;
-                                        let mut indent = this
+                                        let (default_tab, default_spaces) =
+                                            this.settings_draft.indentation_for(&language);
+                                        let mut indent = match this
                                             .settings_draft
                                             .language_indents
                                             .get(&language)
                                             .copied()
-                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                        {
+                                            Some(indent) if !indent.inherit_global => indent,
+                                            _ => npp_core::config::LanguageIndent {
                                                 tab_width: default_tab,
                                                 use_spaces: default_spaces,
-                                            });
+                                                inherit_global: false,
+                                            },
+                                        };
                                         indent.tab_width = (indent.tab_width + 1).min(16);
                                         this.settings_draft
                                             .language_indents
@@ -507,17 +506,21 @@ impl NotepadApp {
                                     indent_use_spaces,
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         let language = this.settings_indent_language.clone();
-                                        let default_tab = this.settings_draft.tab_width;
-                                        let default_spaces = this.settings_draft.use_spaces;
-                                        let mut indent = this
+                                        let (default_tab, default_spaces) =
+                                            this.settings_draft.indentation_for(&language);
+                                        let mut indent = match this
                                             .settings_draft
                                             .language_indents
                                             .get(&language)
                                             .copied()
-                                            .unwrap_or(npp_core::config::LanguageIndent {
+                                        {
+                                            Some(indent) if !indent.inherit_global => indent,
+                                            _ => npp_core::config::LanguageIndent {
                                                 tab_width: default_tab,
                                                 use_spaces: default_spaces,
-                                            });
+                                                inherit_global: false,
+                                            },
+                                        };
                                         indent.use_spaces = !indent.use_spaces;
                                         this.settings_draft
                                             .language_indents
@@ -533,7 +536,21 @@ impl NotepadApp {
                                     "set-indent-reset",
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         let language = this.settings_indent_language.clone();
-                                        this.settings_draft.language_indents.remove(&language);
+                                        let has_model_default = npp_core::LanguageTable::embedded()
+                                            .by_name(&language)
+                                            .is_some_and(|def| def.tab_width.is_some());
+                                        if has_model_default {
+                                            this.settings_draft.language_indents.insert(
+                                                language,
+                                                npp_core::config::LanguageIndent {
+                                                    tab_width: 0,
+                                                    use_spaces: false,
+                                                    inherit_global: true,
+                                                },
+                                            );
+                                        } else {
+                                            this.settings_draft.language_indents.remove(&language);
+                                        }
                                         cx.notify();
                                     }),
                                 ),

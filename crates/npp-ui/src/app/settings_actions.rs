@@ -126,6 +126,11 @@ impl NotepadApp {
                 format!("settings applied (log_level={:?})", self.config.log_level),
             );
         }
+        // Keep the Notepad++-compatible per-language indentation file in sync.
+        let langs_saved = self.config.save_langs_xml();
+        if let Err(err) = &langs_saved {
+            npp_core::logging::error("settings", format!("failed to save langs.xml: {err}"));
+        }
         self.sync_theme(cx);
         let find_mono = self.config.find_monospaced_font;
         for input in [
@@ -144,17 +149,23 @@ impl NotepadApp {
         self.settings_open = false;
         self.settings_picker = SettingsPicker::None;
         self.status_message = Some(match saved {
-            Ok(()) => {
-                if cloud_changed {
-                    format!(
-                        "{} ({})",
-                        self.loc.get("settings.saved"),
-                        self.loc.get("settings.restart_cloud")
-                    )
-                } else {
-                    self.loc.get("settings.saved").to_string()
+            Ok(()) => match langs_saved {
+                Ok(()) => {
+                    if cloud_changed {
+                        format!(
+                            "{} ({})",
+                            self.loc.get("settings.saved"),
+                            self.loc.get("settings.restart_cloud")
+                        )
+                    } else {
+                        self.loc.get("settings.saved").to_string()
+                    }
                 }
-            }
+                Err(err) => loc_format(
+                    self.loc.get("settings.langs_not_saved"),
+                    &[&err.to_string()],
+                ),
+            },
             Err(err) => format!("{}: {err}", self.loc.get("settings.applied_not_saved")),
         });
         self.focus_active(window, cx);
@@ -221,8 +232,6 @@ impl NotepadApp {
     }
 
     pub(super) fn apply_config_to_all_tabs(&mut self, cx: &mut Context<Self>) {
-        let default_tab_width = self.config.tab_width.clamp(1, 16);
-        let default_use_spaces = self.config.use_spaces;
         let auto_indent = self.config.auto_indent;
         let show_line_numbers = self.config.show_line_numbers;
         let show_markdown_preview = self.config.show_markdown_preview;
@@ -286,12 +295,7 @@ impl NotepadApp {
                 .map(|meta| meta.len())
                 .unwrap_or(0);
             let large_file_policy = self.config.large_file_policy_for(file_size);
-            let (tab_width, use_spaces) = self
-                .config
-                .language_indents
-                .get(&language_name)
-                .map(|indent| (indent.tab_width.clamp(1, 16), indent.use_spaces))
-                .unwrap_or((default_tab_width, default_use_spaces));
+            let (tab_width, use_spaces) = self.config.indentation_for(&language_name);
             tab.view.update(cx, |view, cx| {
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);

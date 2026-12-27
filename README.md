@@ -95,6 +95,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - 言語定義（`npp-core::language`）
   - 上流 `langs.model.xml`（96 言語）を同梱し、`quick-xml` で遅延解析
   - 拡張子・コメント構文（commentLine / commentStart / commentEnd）・キーワード（instre1 / type1 等）を取得
+  - 言語別インデント: 上流 `langs.xml` の `<Language tabSettings>`（`0x80` = スペース、下位 7bit = タブ幅）と `config.json` の `language_indents` を相互変換。起動時に `~/.config/notepadpp-rs/langs.xml` があれば取り込み、設定 Apply 時に既存 XML（無ければ `langs.model.xml`）の `tabSettings` だけを更新して保存
   - 表示名（short / long）と lexer id は `_langNameInfoArray`（`ScintillaEditView.cpp`）から生成した `LANG_NAMES` を使用
   - 拡張子から言語を判定し、未知は `normal`（プレーンテキスト）
 - ステータスバーのドロップダウン

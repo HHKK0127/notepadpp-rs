@@ -303,6 +303,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映。
 
+### M30: 言語別インデントの langs.xml 相互変換
+- 上流の言語別インデントは `stylers.xml` ではなくユーザー `langs.xml` の `<Language tabSettings="0x80|size">`（モデル既定は `langs.model.xml`、`Lang::setTabInfo` / `NppParameters::insertTabInfo`）に保存される。`LanguageDef` に `tab_width` / `use_spaces` / `backspace_unindent` を追加し、`tabSettings` のデコード・エンコード（`0x80` = スペース、下位 7bit = タブ幅、0/負値は設定上書きなし）を実装。実効インデントはユーザー上書き → 同梱モデル既定（python/yaml は 4 スペース）→ グローバルの順。
+- `Config::import_langs_xml` / `merge_langs_xml` / `export_langs_xml` / `save_langs_xml` を追加。起動時は `config.json` の上書きを優先し、未設定言語だけ `langs.xml` の差分を取り込む。設定 Apply 時に既存 `langs.xml`（無ければ `langs.model.xml`）の `tabSettings` のみを更新して保存し、XML 破損時は途中出力せずエラーを返す（キーワード等は保持、上書きの無い言語はモデル既定を書き出す）。明示 `tabSettings="0"`/負値・属性欠落は `LanguageIndent::inherit_global` として保持し Reset 可能。非 UTF-8 の入力をデコードし、書き出しは UTF-8。開いているタブへの Apply も `indentation_for` に統一。`langs.xml` 保存失敗はステータス表示。テストで往復・モデル既定・明示リセット・XML エンティティ保持・非 UTF-8・config 優先マージを検証。
+
 ### M29: Project Panel とプロジェクト横断検索
 - `npp-core::project` を追加: `<NotepadPlus><Project><Folder><File>` 形式のプロジェクトワークスペース XML の読み書き（相対/絶対パス解決、ネストフォルダ、名前・フォルダ編集ヘルパー）、ディレクトリからの再帰ツリー作成（隠しファイル/フォルダとシンボリックリンクを除外）、ファイル列挙と `FileFilter` 適用。テストで XML 往復・フィルタ・編集ヘルパー・ディレクトリ走査を検証。
 - Project Panel 1/2/3 を `npp-ui` に追加（View メニュー、左パネル、3 パネル切替）。New/Open/Save/Save As/Reload、Add Project/Folder/Files/Directory、Remove、Find in Projects、ファイルを開く操作を実装。読み込み失敗時の空上書きを拒否、非同期追加の revision 検証、ディレクトリ追加の隠しファイル/シンボリックリンク除外、ツリーのスクロールに対応。`npp-core::config` の `project_panel_workspaces` と `fif_project_panels` を追加し、`config.xml` の `<ProjectPanels>` と `<FindHistory fifProjectPanel1..3>` を相互変換。

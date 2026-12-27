@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::{Reader, Writer};
 
 #[path = "language_names.rs"]
 mod language_names;
@@ -38,6 +38,12 @@ pub struct LanguageDef {
     pub comment_end: Option<String>,
     /// Keyword lists keyed by their `name` attribute (`instre1`, `type1`, …).
     pub keywords: Vec<(String, String)>,
+    /// Per-language tab width from `tabSettings` (None = inherit global).
+    pub tab_width: Option<usize>,
+    /// Whether `tabSettings` has the `replaceBySpace` bit (`0x80`).
+    pub use_spaces: bool,
+    /// Per-language `backspaceUnindent` attribute.
+    pub backspace_unindent: bool,
 }
 
 impl LanguageDef {
@@ -53,6 +59,9 @@ impl LanguageDef {
             comment_start: None,
             comment_end: None,
             keywords: Vec::new(),
+            tab_width: None,
+            use_spaces: false,
+            backspace_unindent: false,
         }
     }
 }
@@ -177,7 +186,7 @@ impl LanguageTable {
     /// The process-wide table parsed from the embedded `langs.model.xml`.
     pub fn embedded() -> &'static LanguageTable {
         static TABLE: OnceLock<LanguageTable> = OnceLock::new();
-        TABLE.get_or_init(|| LanguageTable::parse(include_str!("../assets/langs.model.xml")))
+        TABLE.get_or_init(|| LanguageTable::parse(EMBEDDED_LANGS_XML))
     }
 
     pub fn all(&self) -> &[LanguageDef] {
@@ -221,6 +230,18 @@ fn parse_language_attrs(e: &quick_xml::events::BytesStart<'_>) -> LanguageDef {
             b"commentLine" => def.comment_line = non_empty(value),
             b"commentStart" => def.comment_start = non_empty(value),
             b"commentEnd" => def.comment_end = non_empty(value),
+            b"tabSettings" => {
+                if let Some((width, spaces)) = parse_tab_settings(&value) {
+                    def.tab_width = Some(width);
+                    def.use_spaces = spaces;
+                }
+            }
+            b"backspaceUnindent" => {
+                def.backspace_unindent = matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "yes" | "true" | "1"
+                );
+            }
             _ => {}
         }
     }
@@ -246,6 +267,203 @@ fn attr_string(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
 
 fn non_empty(value: String) -> Option<String> {
     if value.is_empty() { None } else { Some(value) }
+}
+
+/// Embedded upstream `langs.model.xml`.
+const EMBEDDED_LANGS_XML: &str = include_str!("../assets/langs.model.xml");
+
+/// Embedded upstream `langs.model.xml` text (base for writing user `langs.xml`).
+pub fn embedded_langs_xml() -> &'static str {
+    EMBEDDED_LANGS_XML
+}
+
+/// Upstream `tabSettings` bit: replace tabs with spaces.
+const TAB_SETTINGS_REPLACE_BY_SPACE: i32 = 0x80;
+/// Upstream `tabSettings` mask for the tab width.
+const TAB_SETTINGS_TAB_SIZE_MASK: i32 = 0x7F;
+
+/// Decode upstream `<Language tabSettings="132">` into `(tab_width, use_spaces)`.
+///
+/// A missing, zero or negative size returns `None` (inherit global settings),
+/// matching `Lang::setTabInfo` in `Parameters.h`.
+pub fn parse_tab_settings(value: &str) -> Option<(usize, bool)> {
+    let raw: i32 = value.trim().parse().ok()?;
+    if raw < 0 {
+        return None;
+    }
+    let size = raw & TAB_SETTINGS_TAB_SIZE_MASK;
+    if size <= 0 {
+        return None;
+    }
+    Some((
+        (size as usize).clamp(1, 16),
+        raw & TAB_SETTINGS_REPLACE_BY_SPACE != 0,
+    ))
+}
+
+/// Encode `(tab_width, use_spaces)` in upstream `tabSettings` format.
+pub fn encode_tab_settings(tab_width: usize, use_spaces: bool) -> i32 {
+    let size = tab_width.clamp(1, 16) as i32;
+    if use_spaces {
+        TAB_SETTINGS_REPLACE_BY_SPACE | size
+    } else {
+        size
+    }
+}
+
+/// Extract per-language indentation overrides from a Notepad++ `langs.xml`.
+///
+/// Returns overrides that differ from the embedded `langs.model.xml` defaults,
+/// plus explicit inherit-global markers (`tabSettings="0"`/negative or a
+/// missing attribute on a language with a model default, e.g. python/yaml).
+pub fn parse_langs_xml_tab_settings(xml: &str) -> HashMap<String, crate::config::LanguageIndent> {
+    let model = LanguageTable::embedded();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut indents = HashMap::new();
+    while let Ok(event) = reader.read_event() {
+        let e = match event {
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"Language" => e,
+            Event::Eof => break,
+            _ => continue,
+        };
+        let name = attr(&e, b"name");
+        if name.is_empty() {
+            continue;
+        }
+        let raw = e
+            .attributes()
+            .flatten()
+            .find(|a| a.key.as_ref() == b"tabSettings")
+            .map(|a| attr_string(&a));
+        let model_default = model
+            .by_name(&name)
+            .and_then(|def| def.tab_width.map(|width| (width, def.use_spaces)));
+        let override_value = raw
+            .as_deref()
+            .and_then(parse_tab_settings)
+            .map(|(width, spaces)| crate::config::LanguageIndent {
+                tab_width: width,
+                use_spaces: spaces,
+                inherit_global: false,
+            });
+        match override_value {
+            Some(indent) => {
+                let is_model_default = model_default
+                    .is_some_and(|(w, sp)| w == indent.tab_width && sp == indent.use_spaces);
+                if !is_model_default {
+                    indents.insert(name, indent);
+                }
+            }
+            None => {
+                if model_default.is_some() {
+                    indents.insert(
+                        name,
+                        crate::config::LanguageIndent {
+                            tab_width: 0,
+                            use_spaces: false,
+                            inherit_global: true,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    indents
+}
+
+/// Rewrite `<Language tabSettings="...">` attributes in a `langs.xml` while
+/// preserving all other elements, attributes and text (keywords, comments,
+/// extensions, backspaceUnindent, …).
+pub fn rewrite_langs_xml_tab_settings(
+    xml: &str,
+    indents: &HashMap<String, crate::config::LanguageIndent>,
+) -> Result<String, String> {
+    let mut reader = Reader::from_str(xml);
+    let mut writer = Writer::new(Vec::new());
+    let mut depth = 0i32;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => {
+                if depth != 0 {
+                    return Err("unclosed XML element".to_string());
+                }
+                break;
+            }
+            Ok(Event::Start(mut e)) => {
+                depth += 1;
+                if e.local_name().as_ref() == b"Language" {
+                    rewrite_language_tab_settings(&mut e, indents);
+                }
+                writer
+                    .write_event(Event::Start(e))
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(Event::End(e)) => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err("unexpected XML end tag".to_string());
+                }
+                writer
+                    .write_event(Event::End(e))
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(Event::Empty(mut e)) => {
+                if e.local_name().as_ref() == b"Language" {
+                    rewrite_language_tab_settings(&mut e, indents);
+                }
+                writer
+                    .write_event(Event::Empty(e))
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(event) => {
+                writer.write_event(event).map_err(|err| err.to_string())?;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    String::from_utf8(writer.into_inner()).map_err(|err| err.to_string())
+}
+
+fn rewrite_language_tab_settings(
+    e: &mut quick_xml::events::BytesStart<'_>,
+    indents: &HashMap<String, crate::config::LanguageIndent>,
+) {
+    let name = attr(e, b"name");
+    let had_tab_settings = e
+        .attributes()
+        .flatten()
+        .any(|a| a.key.as_ref() == b"tabSettings");
+    let attributes: Vec<(String, String)> = e
+        .attributes()
+        .flatten()
+        .filter(|a| a.key.as_ref() != b"tabSettings")
+        .map(|a| {
+            (
+                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
+                attr_string(&a),
+            )
+        })
+        .collect();
+    e.clear_attributes();
+    for (key, value) in &attributes {
+        e.push_attribute((key.as_str(), value.as_str()));
+    }
+    let desired = match indents.get(&name) {
+        Some(indent) if indent.inherit_global => Some(0),
+        Some(indent) => Some(encode_tab_settings(indent.tab_width, indent.use_spaces)),
+        None => LanguageTable::embedded().by_name(&name).and_then(|def| {
+            def.tab_width
+                .map(|width| encode_tab_settings(width, def.use_spaces))
+        }),
+    };
+    if let Some(encoded) = desired {
+        let encoded = encoded.to_string();
+        e.push_attribute(("tabSettings", encoded.as_str()));
+    } else if had_tab_settings {
+        // Explicitly reset to "use global settings".
+        e.push_attribute(("tabSettings", "0"));
+    }
 }
 
 /// A language handle: a cheap `Copy` index into [`LanguageTable::embedded`].
@@ -428,6 +646,122 @@ mod tests {
         let lang = detect_language(Some(Path::new("test.md")));
         assert_eq!(lang.name(), "markdown");
         assert_eq!(lang.short_name(), "Markdown");
+    }
+
+    #[test]
+    fn python_model_tab_settings_is_four_spaces() {
+        let python = Language::from_name("python");
+        assert_eq!(python.def().tab_width, Some(4));
+        assert!(python.def().use_spaces);
+        assert_eq!(Language::from_name("cpp").def().tab_width, None);
+        assert_eq!(parse_tab_settings("132"), Some((4, true)));
+        assert_eq!(parse_tab_settings("4"), Some((4, false)));
+        assert_eq!(parse_tab_settings("0"), None);
+        assert_eq!(parse_tab_settings("-1"), None);
+        assert_eq!(encode_tab_settings(2, true), 130);
+        assert_eq!(encode_tab_settings(8, false), 8);
+    }
+
+    #[test]
+    fn langs_xml_roundtrip_tab_settings_preserves_other_content() {
+        let xml = r##"<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+  <Languages>
+    <Language name="python" ext="py" commentLine="#" tabSettings="132" backspaceUnindent="yes">
+      <Keywords name="instre1">def class</Keywords>
+    </Language>
+    <Language name="cpp" ext="cpp" commentLine="//" />
+  </Languages>
+</NotepadPlus>
+"##;
+        let mut indents = parse_langs_xml_tab_settings(xml);
+        // python tabSettings=132 equals the embedded model default -> no override.
+        assert!(indents.is_empty());
+        let custom = xml.replace("tabSettings=\"132\"", "tabSettings=\"130\"");
+        let custom_indents = parse_langs_xml_tab_settings(&custom);
+        assert_eq!(
+            custom_indents.get("python"),
+            Some(&crate::config::LanguageIndent {
+                tab_width: 2,
+                use_spaces: true,
+                inherit_global: false,
+            })
+        );
+        indents.insert(
+            "cpp".to_string(),
+            crate::config::LanguageIndent {
+                tab_width: 2,
+                use_spaces: false,
+                inherit_global: false,
+            },
+        );
+        indents.insert(
+            "python".to_string(),
+            crate::config::LanguageIndent {
+                tab_width: 8,
+                use_spaces: true,
+                inherit_global: false,
+            },
+        );
+        let rewritten = rewrite_langs_xml_tab_settings(xml, &indents).unwrap();
+        assert!(rewritten.contains("tabSettings=\"136\""), "{rewritten}");
+        assert!(
+            rewritten.contains("backspaceUnindent=\"yes\""),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("commentLine=\"#\""), "{rewritten}");
+        assert!(rewritten.contains("commentLine=\"//\""), "{rewritten}");
+        assert!(rewritten.contains("tabSettings=\"2\""), "{rewritten}");
+        assert!(rewritten.contains("<Keywords name=\"instre1\">def class</Keywords>"));
+        let parsed = parse_langs_xml_tab_settings(&rewritten);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["python"].tab_width, 8);
+        assert!(parsed["python"].use_spaces);
+        assert_eq!(parsed["cpp"].tab_width, 2);
+        assert!(!parsed["cpp"].use_spaces);
+
+        // Removing an override writes tabSettings="0" (inherit global).
+        indents.remove("cpp");
+        let rewritten = rewrite_langs_xml_tab_settings(&rewritten, &indents).unwrap();
+        assert!(rewritten.contains("tabSettings=\"0\""), "{rewritten}");
+        assert!(!parse_langs_xml_tab_settings(&rewritten).contains_key("cpp"));
+    }
+
+    #[test]
+    fn explicit_zero_tab_settings_inherits_global_for_model_languages() {
+        let xml = r##"<NotepadPlus><Languages>
+<Language name="python" ext="py" tabSettings="0" />
+<Language name="cpp" ext="cpp" />
+</Languages></NotepadPlus>"##;
+        let indents = parse_langs_xml_tab_settings(xml);
+        let python = indents.get("python").expect("python explicit reset");
+        assert!(python.inherit_global);
+        assert!(!indents.contains_key("cpp"));
+        let rewritten = rewrite_langs_xml_tab_settings(xml, &indents).unwrap();
+        assert!(rewritten.contains("tabSettings=\"0\""), "{rewritten}");
+        let again = parse_langs_xml_tab_settings(&rewritten);
+        assert!(again.get("python").is_some_and(|i| i.inherit_global));
+    }
+
+    #[test]
+    fn embedded_model_roundtrip_is_well_formed_and_preserves_entities() {
+        let xml = embedded_langs_xml();
+        let rewritten = rewrite_langs_xml_tab_settings(xml, &HashMap::new()).unwrap();
+        assert!(
+            rewritten.contains("commentStart=\"&lt;!--\""),
+            "html entity"
+        );
+        assert!(rewritten.contains("&quot;"), "quot entity");
+        assert!(rewritten.contains("tabSettings=\"132\""), "model default");
+        let mut reader = Reader::from_str(&rewritten);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => break,
+                Ok(_) => {}
+                Err(err) => panic!("rewritten XML parse error: {err}"),
+            }
+        }
+        assert!(parse_langs_xml_tab_settings(&rewritten).is_empty());
     }
 
     #[test]

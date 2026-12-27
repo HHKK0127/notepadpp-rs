@@ -293,6 +293,7 @@
     "section.logging": "ログ",
     "settings.log_enabled": "ログをファイルへ出力",
     "settings.saved": "設定を保存しました",
+    "settings.langs_not_saved": "設定は保存しましたが langs.xml を書き込めませんでした: {}",
     "settings.restart_cloud": "クラウドパスは再起動後に反映されます",
     "settings.applied_not_saved": "設定を適用しましたが保存できませんでした",
     "picker.indent_language": "言語別インデントの対象言語",

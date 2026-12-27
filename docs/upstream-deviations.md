@@ -73,7 +73,26 @@
   除外言語リスト設定
 - Editing 1/2: 右クリック選択維持・未選択行コピー/カット・選択ドラッグ無効・
   マルチ編集/矩形選択・スムーズフォント・仮想空白の設定（後者2つは設定のみ）
-- Indentation: 言語別のタブ幅/スペース設定、言語変更・再読込時の適用
+- Indentation: 言語別のタブ幅/スペース設定、言語変更・再読込時の適用。
+  上流は `langs.xml`（初期値は `langs.model.xml`）の
+  `<Language name="..." tabSettings="0x80|size">` に保持する
+  （`Parameters.h` の `Lang::setTabInfo` / `NppParameters::insertTabInfo`）。
+  本ポートは `config.json` の `language_indents` と `langs.xml` を相互変換する:
+  起動時は `config.json` の上書きを優先し、未設定の言語だけユーザー
+  `langs.xml` の差分を取り込む（`Config::merge_langs_xml`）。設定の Apply 時に
+  既存の `langs.xml`（無ければ同梱 `langs.model.xml`）の tabSettings だけを
+  更新して書き出す（他の要素・属性・キーワードは保持。XML が壊れている場合は
+  途中出力せず失敗を返し、既存ファイルを破壊しない）。ユーザー設定の優先順位は
+  `config.json` の上書き → 同梱 `langs.model.xml` の `tabSettings`
+  （例: python/yaml は 4 スペース）→ グローバル設定。
+  `langs.xml` の明示的な `tabSettings="0"`/負値や属性欠落は
+  `inherit_global` として保持し、モデル既定を持つ言語でもグローバル継承を
+  ラウンドトリップできる（UI の Reset はこの状態を設定する）。モデル既定と同一の
+  値は上書きとして保持しない。書き出し時は上書きの無い言語にモデル既定
+  （無ければ従来の属性有無に応じて 0）を書く。非 UTF-8 の `langs.xml` は
+  検出・デコードして読み、書き出しは UTF-8 に統一する。`langs.model.xml` の
+  `tabSettings` / `backspaceUnindent` は `LanguageDef` に取り込む。
+  `langs.xml` 保存失敗は設定ダイアログのステータスにも表示する
 - Multi-Instance & Date: 日時フォーマット・順序反転の設定
 - Delimiter: 単語文字デフォルト/追加、区切り文字ペア、文書全体指定の設定
 - Performance: Large File Restriction のサイズ・許可項目・警告抑制設定と実適用
@@ -92,8 +111,6 @@
 ```text
 - Editing のスムーズフォント/仮想空白の実描画（設定は保存。GPUI のテキスト描画に
   フォント品質指定が無く、独自キャレットモデルは行末を越える仮想キャレットを持たない）
-- Indentation 言語別設定の XML 相互変換（上流は stylers.xml 側に保持するため、
-  本ポートは stylers.json / config.json のみ）
 - 印刷のヘッダー/フッターのフォント名・スタイルは設定として保持するが、PDF は
   単一のフォールバックフォントで描画（フォント埋め込みなし）。printOption は保持のみで
   PDF は常に白地黒文字。用紙・フォントサイズは config.xml の Print 要素に存在しないため

@@ -363,6 +363,11 @@ pub struct LanguageIndent {
     pub tab_width: usize,
     /// Replace tabs with spaces.
     pub use_spaces: bool,
+    /// Explicitly inherit the global TabSetting (upstream `tabSettings="0"`).
+    /// Needed for languages whose `langs.model.xml` defines a default
+    /// (python/yaml) so a reset to global survives a roundtrip.
+    #[serde(default)]
+    pub inherit_global: bool,
 }
 
 /// Portable mode: `NPP_PORTABLE` env or `<exe dir>/notepadpp-rs.portable` marker
@@ -1025,48 +1030,123 @@ impl Config {
         Self::config_dir().join("config.json")
     }
 
+    /// Path of the Notepad++-compatible user language definitions
+    /// (`<config_dir>/langs.xml`; per-language indentation lives here
+    /// upstream, see `NppParameters::insertTabInfo`).
+    pub fn langs_xml_path() -> PathBuf {
+        Self::config_dir().join("langs.xml")
+    }
+
+    /// Import per-language indentation from a Notepad++ `langs.xml`,
+    /// replacing `language_indents`.
+    ///
+    /// Returns the number of stored overrides (differences from the embedded
+    /// `langs.model.xml` defaults, plus explicit inherit-global markers).
+    pub fn import_langs_xml(&mut self, xml: &str) -> usize {
+        let indents = crate::language::parse_langs_xml_tab_settings(xml);
+        let count = indents.len();
+        self.language_indents = indents;
+        count
+    }
+
+    /// Merge per-language overrides from `langs.xml` without replacing values
+    /// already present in `config.json` (config overrides win). Returns the
+    /// number of newly added entries.
+    pub fn merge_langs_xml(&mut self, xml: &str) -> usize {
+        let imported = crate::language::parse_langs_xml_tab_settings(xml);
+        let mut added = 0usize;
+        for (language, indent) in imported {
+            if let std::collections::hash_map::Entry::Vacant(entry) =
+                self.language_indents.entry(language)
+            {
+                entry.insert(indent);
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Export per-language indentation into a `langs.xml`, preserving all
+    /// other elements/attributes of `base_xml`. Returns an error if `base_xml`
+    /// is malformed instead of producing a truncated document.
+    pub fn export_langs_xml(&self, base_xml: &str) -> Result<String, String> {
+        crate::language::rewrite_langs_xml_tab_settings(base_xml, &self.language_indents)
+    }
+
+    /// Write `<config>/langs.xml` using the existing file (or the embedded
+    /// `langs.model.xml` when missing) as the base document.
+    pub fn save_langs_xml(&self) -> io::Result<()> {
+        self.save_langs_xml_to(&Self::langs_xml_path())
+    }
+
+    /// Write the `langs.xml` document to `path` (see [`Self::save_langs_xml`]).
+    pub fn save_langs_xml_to(&self, path: &Path) -> io::Result<()> {
+        let (base, was_utf8) = match read_xml_text(path) {
+            Ok((text, was_utf8)) => (text, was_utf8),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                (crate::language::embedded_langs_xml().to_string(), true)
+            }
+            Err(err) => return Err(err),
+        };
+        let mut xml = self
+            .export_langs_xml(&base)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if !was_utf8 {
+            xml = force_utf8_xml_declaration(&xml);
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::atomic::atomic_write_private_str(path, &xml)
+    }
+
     /// Load the config from the default path, falling back to defaults.
     pub fn load() -> Self {
         let path = Self::default_path();
-        match Self::load_and_persist_from(&path) {
+        let mut config = match Self::load_and_persist_from(&path) {
             Ok(cfg) => cfg,
             Err(e) => {
                 // First run: no config file yet — pick the UI language from the
                 // installer's choice or the OS locale so the app matches the
                 // language the user selected during setup.
                 if e.kind() == io::ErrorKind::NotFound {
-                    return Self {
+                    Self {
                         lang: crate::localization::default_ui_language(),
                         ..Self::default()
-                    };
-                }
-                crate::logging::error(
-                    "config",
-                    format!("failed to load {}: {e}", crate::logging::redact_path(&path)),
-                );
-                eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
-                // Back up the broken file so the user's edits are not
-                // silently overwritten by defaults on the next save.
-                if path.exists() {
-                    let bak = path.with_extension("json.bak");
-                    // Read the old bytes and write them privately so the
-                    // backup has 0o600, not the old file's (possibly 0644)
-                    // permissions.
-                    if let Ok(data) = fs::read(&path) {
-                        let _ = crate::atomic::atomic_write_private(&bak, &data);
                     }
+                } else {
                     crate::logging::error(
                         "config",
-                        format!(
-                            "backed up broken config to {}",
-                            crate::logging::redact_path(&bak)
-                        ),
+                        format!("failed to load {}: {e}", crate::logging::redact_path(&path)),
                     );
-                    eprintln!("[npp-core] Backed up broken config to {bak:?}");
+                    eprintln!("[npp-core] Failed to load config from {path:?}: {e}");
+                    // Back up the broken file so the user's edits are not
+                    // silently overwritten by defaults on the next save.
+                    if path.exists() {
+                        let bak = path.with_extension("json.bak");
+                        // Read the old bytes and write them privately so the
+                        // backup has 0o600, not the old file's (possibly 0644)
+                        // permissions.
+                        if let Ok(data) = fs::read(&path) {
+                            let _ = crate::atomic::atomic_write_private(&bak, &data);
+                        }
+                        crate::logging::error(
+                            "config",
+                            format!(
+                                "backed up broken config to {}",
+                                crate::logging::redact_path(&bak)
+                            ),
+                        );
+                        eprintln!("[npp-core] Backed up broken config to {bak:?}");
+                    }
+                    Self::default()
                 }
-                Self::default()
             }
+        };
+        if let Ok((xml, _)) = read_xml_text(&Self::langs_xml_path()) {
+            config.merge_langs_xml(&xml);
         }
+        config
     }
 
     /// Load a config file. Returns an error if it cannot be read or parsed.
@@ -1263,11 +1343,22 @@ impl Config {
     }
 
     /// Effective indentation `(tab_width, use_spaces)` for a language.
+    ///
+    /// Precedence: user override (`language_indents` / `langs.xml`) → language
+    /// default from embedded `langs.model.xml` (`tabSettings`) → global.
     pub fn indentation_for(&self, language: &str) -> (usize, bool) {
-        self.language_indents
-            .get(language)
-            .map(|indent| (indent.tab_width.clamp(1, 16), indent.use_spaces))
-            .unwrap_or((self.tab_width.clamp(1, 16), self.use_spaces))
+        if let Some(indent) = self.language_indents.get(language) {
+            if indent.inherit_global {
+                return (self.tab_width.clamp(1, 16), self.use_spaces);
+            }
+            return (indent.tab_width.clamp(1, 16), indent.use_spaces);
+        }
+        if let Some(def) = crate::language::LanguageTable::embedded().by_name(language)
+            && let Some(width) = def.tab_width
+        {
+            return (width.clamp(1, 16), def.use_spaces);
+        }
+        (self.tab_width.clamp(1, 16), self.use_spaces)
     }
 
     /// Apply the settings that live in [`crate::document::Document`] to a new
@@ -2264,6 +2355,33 @@ fn push_history(list: &mut Vec<String>, value: &str) {
     list.truncate(20);
 }
 
+/// Read an XML settings file as UTF-8 text, decoding UTF-16/ANSI files with
+/// the same detector as documents. Returns `(text, was_utf8)`.
+fn read_xml_text(path: &Path) -> io::Result<(String, bool)> {
+    let bytes = fs::read(path)?;
+    let (text, was_utf8) = match std::str::from_utf8(&bytes) {
+        Ok(text) => (text.to_string(), true),
+        Err(_) => {
+            let encoding = crate::encoding::detect_encoding(&bytes);
+            (crate::encoding::decode(&bytes, encoding), false)
+        }
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+    Ok((text, was_utf8))
+}
+
+/// Force the XML declaration to UTF-8 after transcoding a non-UTF-8 input.
+fn force_utf8_xml_declaration(xml: &str) -> String {
+    if xml.trim_start().starts_with("<?xml")
+        && let Some(end) = xml.find("?>")
+    {
+        let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>");
+        out.push_str(&xml[end + 2..]);
+        return out;
+    }
+    xml.to_string()
+}
+
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -2815,10 +2933,12 @@ mod tests {
             LanguageIndent {
                 tab_width: 2,
                 use_spaces: true,
+                inherit_global: false,
             },
         );
         assert_eq!(c.indentation_for("cpp"), (2, true));
-        assert_eq!(c.indentation_for("python"), (4, false));
+        // Upstream langs.model.xml gives Python 4 spaces (tabSettings=132).
+        assert_eq!(c.indentation_for("python"), (4, true));
         c.editing_multi_editing = false;
         c.editing_line_cut_copy_without_selection = true;
         let json = serde_json::to_string(&c).unwrap();
@@ -3092,6 +3212,154 @@ mod tests {
             legacy.project_panel_workspaces,
             c.project_panel_workspaces.map(|_| String::new())
         );
+    }
+
+    #[test]
+    fn langs_xml_roundtrip_language_indents() {
+        let mut c = Config::default();
+        c.language_indents.insert(
+            "python".to_string(),
+            LanguageIndent {
+                tab_width: 2,
+                use_spaces: true,
+                inherit_global: false,
+            },
+        );
+        c.language_indents.insert(
+            "cpp".to_string(),
+            LanguageIndent {
+                tab_width: 8,
+                use_spaces: false,
+                inherit_global: false,
+            },
+        );
+        let xml = c
+            .export_langs_xml(crate::language::embedded_langs_xml())
+            .unwrap();
+        assert!(xml.contains("tabSettings=\"130\""), "python 2 spaces");
+        assert!(xml.contains("tabSettings=\"8\""), "cpp 8 tabs");
+        // yaml has no override -> keep the embedded model default (4 spaces).
+        assert!(xml.contains("tabSettings=\"132\""), "yaml model default");
+        let mut imported = Config::default();
+        let count = imported.import_langs_xml(&xml);
+        assert_eq!(count, 2);
+        assert_eq!(imported.language_indents, c.language_indents);
+        assert_eq!(imported.indentation_for("python"), (2, true));
+        assert_eq!(imported.indentation_for("cpp"), (8, false));
+        assert_eq!(imported.indentation_for("rust"), (4, false));
+
+        let mut empty = Config::default();
+        assert_eq!(
+            empty.import_langs_xml("<NotepadPlus><Languages /></NotepadPlus>"),
+            0
+        );
+        assert!(empty.language_indents.is_empty());
+
+        // Explicit tabSettings="0" on python keeps inheriting global.
+        let mut reset = Config::default();
+        let count = reset.import_langs_xml(
+            r##"<NotepadPlus><Languages><Language name="python" tabSettings="0" /></Languages></NotepadPlus>"##,
+        );
+        assert_eq!(count, 1);
+        assert!(reset.language_indents["python"].inherit_global);
+        assert_eq!(reset.indentation_for("python"), (4, false));
+        let exported = reset
+            .export_langs_xml(crate::language::embedded_langs_xml())
+            .unwrap();
+        assert!(exported.contains("tabSettings=\"0\""));
+        let mut round = Config::default();
+        round.import_langs_xml(&exported);
+        assert_eq!(round.indentation_for("python"), (4, false));
+        assert!(round.export_langs_xml("<NotepadPlus><Languages>").is_err());
+    }
+
+    #[test]
+    fn langs_xml_merge_keeps_config_overrides_and_reads_non_utf8() {
+        let xml = r##"<NotepadPlus><Languages>
+<Language name="python" tabSettings="130" />
+<Language name="cpp" tabSettings="8" />
+</Languages></NotepadPlus>"##;
+        let mut c = Config::default();
+        c.language_indents.insert(
+            "python".to_string(),
+            LanguageIndent {
+                tab_width: 6,
+                use_spaces: true,
+                inherit_global: false,
+            },
+        );
+        let added = c.merge_langs_xml(xml);
+        assert_eq!(added, 1);
+        assert_eq!(c.indentation_for("python"), (6, true));
+        assert_eq!(c.indentation_for("cpp"), (8, false));
+
+        let dir = std::env::temp_dir().join(format!("npp-langs-enc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("langs.xml");
+        // UTF-16 LE with BOM.
+        let text = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<NotepadPlus><Languages><Language name=\"rust\" tabSettings=\"130\" /></Languages></NotepadPlus>";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        let mut config = Config::default();
+        config.language_indents.insert(
+            "rust".to_string(),
+            LanguageIndent {
+                tab_width: 2,
+                use_spaces: true,
+                inherit_global: false,
+            },
+        );
+        config.save_langs_xml_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>"));
+        assert!(saved.contains("tabSettings=\"130\""));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn langs_xml_file_roundtrip_preserves_custom_document() {
+        let dir = std::env::temp_dir().join(format!("npp-langs-xml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("langs.xml");
+        let custom = r##"<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus>
+  <Languages>
+    <Language name="rust" ext="rs" commentLine="//">
+      <Keywords name="instre1">fn let</Keywords>
+    </Language>
+  </Languages>
+</NotepadPlus>
+"##;
+        fs::write(&path, custom).unwrap();
+        let mut c = Config::default();
+        c.language_indents.insert(
+            "rust".to_string(),
+            LanguageIndent {
+                tab_width: 2,
+                use_spaces: true,
+                inherit_global: false,
+            },
+        );
+        c.save_langs_xml_to(&path).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("tabSettings=\"130\""), "{saved}");
+        assert!(saved.contains("fn let"), "{saved}");
+        let mut imported = Config::default();
+        imported.import_langs_xml(&saved);
+        assert_eq!(imported.indentation_for("rust"), (2, true));
+
+        Config::default().save_langs_xml_to(&path).unwrap();
+        let reset = fs::read_to_string(&path).unwrap();
+        assert!(reset.contains("tabSettings=\"0\""), "{reset}");
+        let mut imported = Config::default();
+        imported.import_langs_xml(&reset);
+        assert!(imported.language_indents.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
