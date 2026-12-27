@@ -191,14 +191,15 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 動的プラグイン: `~/.config/notepadpp-rs/plugins/*.so`（`.dylib` / `.dll` も可）を起動時に読み込み、C ABI（`npp_plugin_vtable`）経由で実行。同梱の例は `plugins/reverse`（reverse / upper）
     - 動的プラグインのビルド: `cargo build -p npp-plugin-reverse --release` → `target/release/libnpp_plugin_reverse.so` を `plugins/` へコピー
   - セッション保存・復元（`npp-core::session`）
-    - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も保持（20 万文字上限）。設定「Remember last session」に連動
+    - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も切り詰めず全文を保持し、ファイルパスは非UTF-8を含めてバイト単位で復元。設定「Remember last session」に連動
     - 各タブには一意な文書 ID（`doc-<時刻>-<乱数>`、`npp-core::doc_id`）を付与。ステータスバーに `ID: doc-...` と表示し、保存・名前変更・セッション復元・ワークスペース（`.npp-work`）をまたいで維持
   - 自動保存・クラッシュ復旧（`npp-core::backup`）
     - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 30 秒）
   - ワークスペース（File メニュー「Open / Save Workspace」）
     - 開いているタブ・アクティブタブ・カーソル位置・分割状態を `.npp-work`（JSON）に保存し、後で復元。`npp-core::workspace`
   - マルチインスタンス IPC（`npp-core::ipc`）
-    - 起動時に既存インスタンスを Unix ドメインソケット（`<config>/notepadpp-rs.sock`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。設定 `multi_instance` で無効化可能
+    - 起動時に既存インスタンスを OS の排他ロック（Unix `flock` / Windows `LockFileEx`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。同時起動でも1プロセスだけがサーバーになり、他は起動完了を待って転送。設定 `multi_instance` で無効化可能
+    - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
   - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・ヘッダーをダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）
@@ -207,7 +208,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
     - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
-    - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現（ポートは設定ディレクトリの `notepadpp-rs.port` に保存）
+    - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信する。トークンは OS の CSPRNG で生成し、終了時にポートファイルを削除
     - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）

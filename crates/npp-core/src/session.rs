@@ -5,13 +5,14 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
-/// Text kept for an untitled tab (characters); longer content is truncated.
+/// Legacy character limit used by older versions for untitled tab text.
+/// Current sessions keep the full text so unsaved work is never truncated.
 pub const MAX_UNTITLED_CHARS: usize = 200_000;
 
 /// One saved tab.
@@ -23,9 +24,13 @@ pub struct SessionTab {
     pub doc_id: String,
     /// View-level read-only flag ("Read-Only in Notepad++").
     pub read_only: bool,
-    /// File path, or `None` for an untitled tab.
+    /// Display/file path, or `None` for an untitled tab. May be lossy for
+    /// non-UTF-8 paths; [`SessionTab::path_buf`] prefers `path_hex`.
     pub path: Option<String>,
-    /// Text of an untitled tab (bounded by [`MAX_UNTITLED_CHARS`]).
+    /// Lossless hex encoding of the native path bytes.
+    #[serde(default)]
+    pub path_hex: Option<String>,
+    /// Text of an untitled tab (full content).
     pub text: Option<String>,
     /// User-assigned title for an untitled tab.
     pub title: Option<String>,
@@ -39,24 +44,43 @@ pub struct SessionTab {
 
 impl SessionTab {
     pub fn from_file(path: impl Into<String>) -> Self {
+        let path = path.into();
+        let path_hex = Some(crate::path_codec::path_to_hex(Path::new(&path)));
         Self {
             doc_id: crate::doc_id::new_doc_id(),
-            path: Some(path.into()),
+            path: Some(path),
+            path_hex,
             ..Self::default()
         }
     }
 
+    /// Save a file-backed tab, preserving the exact native path bytes.
+    pub fn from_path(path: &Path) -> Self {
+        Self {
+            doc_id: crate::doc_id::new_doc_id(),
+            path: Some(path.to_string_lossy().into_owned()),
+            path_hex: Some(crate::path_codec::path_to_hex(path)),
+            ..Self::default()
+        }
+    }
+
+    /// Decode the tab's file path, preferring the lossless hex field.
+    pub fn path_buf(&self) -> Option<PathBuf> {
+        if let Some(hex) = &self.path_hex
+            && let Some(path) = crate::path_codec::path_from_hex(hex)
+        {
+            return Some(path);
+        }
+        self.path.as_ref().map(PathBuf::from)
+    }
+
     pub fn from_text(text: impl Into<String>) -> Self {
         let text = text.into();
-        let text = if text.chars().count() > MAX_UNTITLED_CHARS {
-            text.chars().take(MAX_UNTITLED_CHARS).collect()
-        } else {
-            text
-        };
         Self {
             doc_id: crate::doc_id::new_doc_id(),
             read_only: false,
             path: None,
+            path_hex: None,
             text: Some(text),
             title: None,
             pinned: false,
@@ -148,6 +172,7 @@ mod tests {
                     doc_id: "doc-test-1".to_string(),
                     read_only: true,
                     path: None,
+                    path_hex: None,
                     text: Some("hello".to_string()),
                     title: Some("Note".to_string()),
                     pinned: true,
@@ -167,10 +192,23 @@ mod tests {
     }
 
     #[test]
-    fn untitled_text_is_bounded() {
+    fn untitled_text_is_preserved() {
         let long: String = "x".repeat(MAX_UNTITLED_CHARS + 100);
-        let tab = SessionTab::from_text(long);
-        assert_eq!(tab.text.unwrap().chars().count(), MAX_UNTITLED_CHARS);
+        let tab = SessionTab::from_text(long.clone());
+        assert_eq!(tab.text.as_deref(), Some(long.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_roundtrips_through_session() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let path = PathBuf::from(OsStr::from_bytes(b"/tmp/\xff\xfe.txt"));
+        let tab = SessionTab::from_path(&path);
+        assert_eq!(tab.path_buf(), Some(path));
+        let encoded = serde_json::to_string(&tab).unwrap();
+        let decoded: SessionTab = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.path_buf(), tab.path_buf());
     }
 
     #[test]

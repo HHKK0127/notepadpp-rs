@@ -28,6 +28,7 @@ pub mod localization;
 pub mod logging;
 pub mod oem;
 pub mod outline;
+pub mod path_codec;
 pub mod pdf;
 pub mod position;
 pub mod remote;

@@ -506,7 +506,7 @@ impl NotepadApp {
             app.open_diff_pair(a, b, cx);
         }
         if app.config.auto_save || app.config.hot_exit {
-            let recovered = app.recover_backups(cx);
+            let (recovered, old_backup_entries) = app.recover_backups(cx);
             if recovered > 0 {
                 if app.tabs.len() > 1 {
                     let first_empty = {
@@ -523,8 +523,16 @@ impl NotepadApp {
                     app.loc.get("status.recovered"),
                     &[&recovered.to_string()],
                 ));
-                app.save_session(cx);
-                let _ = app.write_backups(cx);
+                let session_ok = app.save_session(cx);
+                let backups_ok = app.write_backups(cx);
+                if session_ok && backups_ok {
+                    let active_paths = app.active_backup_paths(cx);
+                    for entry in old_backup_entries {
+                        if !active_paths.contains(&entry) {
+                            let _ = app.backups.remove_path(&entry);
+                        }
+                    }
+                }
             }
         }
         if app.tabs.is_empty() {
@@ -666,14 +674,37 @@ impl NotepadApp {
         format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
     }
 
-    /// Backup key for a tab: its path, or `untitled-<n>`.
+    /// Backup key for a tab: its lossless path or `untitled-<n>`, plus doc id.
     fn backup_key(&self, tab: &Tab, cx: &Context<Self>) -> String {
+        let view = tab.view.read(cx);
+        let base = match view.state.path() {
+            Some(path) => format!("path:{}", npp_core::path_codec::path_to_hex(path)),
+            None => format!("untitled-{}", tab.untitled_id),
+        };
+        format!("{base}\u{1f}{}", tab.doc_id)
+    }
+
+    /// Older key formats that may still exist for the same tab.
+    fn legacy_backup_keys(&self, tab: &Tab, cx: &Context<Self>) -> Vec<String> {
         let view = tab.view.read(cx);
         let base = match view.state.path() {
             Some(path) => path.to_string_lossy().to_string(),
             None => format!("untitled-{}", tab.untitled_id),
         };
-        format!("{base}\u{1f}{}", tab.doc_id)
+        let mut keys = vec![base.clone(), format!("{base}\u{1f}{}", tab.doc_id)];
+        keys.retain(|key| key != &self.backup_key(tab, cx));
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Backup file paths that currently hold dirty-tab data.
+    fn active_backup_paths(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.view.read(cx).state.is_dirty())
+            .map(|tab| self.backups.path_for_key(&self.backup_key(tab, cx)))
+            .collect()
     }
 
     /// Write backups for dirty tabs and remove them for clean tabs.
@@ -687,35 +718,50 @@ impl NotepadApp {
                 let v = view.read(cx);
                 (v.state.is_dirty(), v.state.text())
             };
-            let legacy_key = {
-                let v = view.read(cx);
-                match v.state.path() {
-                    Some(path) => path.to_string_lossy().to_string(),
-                    None => format!("untitled-{}", tab.untitled_id),
-                }
-            };
-            if legacy_key != key {
-                let _ = self.backups.remove(&legacy_key);
-            }
+            let legacy_keys = self.legacy_backup_keys(tab, cx);
             if dirty {
-                if let Err(err) = self.backups.write(&key, &text) {
-                    ok = false;
-                    npp_core::logging::error(
-                        "backup",
-                        format!("failed to write backup for {}: {err}", tab.doc_id),
-                    );
+                match self.backups.write(&key, &text) {
+                    Ok(()) => {
+                        for legacy in legacy_keys {
+                            let _ = self.backups.remove(&legacy);
+                        }
+                    }
+                    Err(err) => {
+                        ok = false;
+                        npp_core::logging::error(
+                            "backup",
+                            format!("failed to write backup for {}: {err}", tab.doc_id),
+                        );
+                    }
                 }
             } else {
                 let _ = self.backups.remove(&key);
+                for legacy in legacy_keys {
+                    let _ = self.backups.remove(&legacy);
+                }
             }
         }
         ok
     }
 
-    /// Restore backups left over from a crash. Returns how many were recovered.
-    fn recover_backups(&mut self, cx: &mut Context<Self>) -> usize {
+    /// Decode a backup key back into its original path/key base.
+    fn backup_path_from_key(raw_key: &str) -> PathBuf {
+        let base = raw_key.split('\u{1f}').next().unwrap_or(raw_key);
+        if let Some(hex) = base.strip_prefix("path:")
+            && let Some(path) = npp_core::path_codec::path_from_hex(hex)
+        {
+            return path;
+        }
+        PathBuf::from(base)
+    }
+
+    /// Restore backups left over from a crash. Returns how many were recovered
+    /// and the old backup files that can be deleted once the recovered state
+    /// has been persisted.
+    fn recover_backups(&mut self, cx: &mut Context<Self>) -> (usize, Vec<PathBuf>) {
         let entries = self.backups.list_paths().unwrap_or_default();
         let mut recovered = 0;
+        let mut old_entries = Vec::new();
         for entry_path in entries {
             let raw = match self.backups.read_path(&entry_path) {
                 Ok(text) => text,
@@ -731,7 +777,7 @@ impl NotepadApp {
                 }
             };
             let raw_key = self.backups.read_path_key(&entry_path).unwrap_or_default();
-            let path = PathBuf::from(raw_key.split('\u{1f}').next().unwrap_or(&raw_key));
+            let path = Self::backup_path_from_key(&raw_key);
             // A file backup: replace the text of an already-open tab with the
             // same path, otherwise open a new untitled tab with the text.
             let existing = self
@@ -771,7 +817,7 @@ impl NotepadApp {
                         v.state.mark_dirty();
                         cx.notify();
                     });
-                    let _ = self.backups.remove_path(&entry_path);
+                    old_entries.push(entry_path);
                     recovered += 1;
                     continue;
                 }
@@ -808,9 +854,7 @@ impl NotepadApp {
                 self.next_untitled += 1;
                 self.push_tab(view, untitled_id, npp_core::new_doc_id(), cx);
             }
-            // Remove only the entry that was successfully recovered, so that
-            // failed-backup entries are not silently deleted.
-            let _ = self.backups.remove_path(&entry_path);
+            old_entries.push(entry_path);
             recovered += 1;
         }
         if recovered > 0 {
@@ -819,7 +863,7 @@ impl NotepadApp {
                 format!("recovered {recovered} unsaved file(s) from backups"),
             );
         }
-        recovered
+        (recovered, old_entries)
     }
 
     fn push_tab(
@@ -1649,17 +1693,57 @@ pub fn run(files: Vec<PathBuf>) {
 }
 
 pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
-    // IPC: start listening for files from secondary instances.
+    // IPC: try to become the single-instance server. If another process won
+    // the startup race, forward the launch request after its socket/port is
+    // ready instead of opening a second window.
+    let config_dir = npp_core::Config::config_dir();
+    let request = npp_core::ipc::LaunchRequest {
+        files: files.clone(),
+        goto: options.goto.clone(),
+        diff: options.diff.clone(),
+        encoding: options.encoding,
+    };
+    let has_request = !request.files.is_empty()
+        || request.goto.is_some()
+        || request.diff.is_some()
+        || request.encoding.is_some();
     {
         let config = Config::load();
         if !config.multi_instance {
-            npp_core::ipc::start_server(
-                &npp_core::Config::config_dir(),
+            match npp_core::ipc::start_server(
+                &config_dir,
                 Box::new(move |request| {
                     let mut q = IPC_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                     q.push(request);
                 }),
-            );
+            ) {
+                npp_core::ipc::ServerStart::Started => {}
+                npp_core::ipc::ServerStart::AlreadyRunning if has_request => {
+                    let mut forwarded = false;
+                    for _ in 0..100 {
+                        if npp_core::ipc::try_send_request(&config_dir, &request) {
+                            forwarded = true;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    if forwarded {
+                        return;
+                    }
+                    npp_core::logging::error(
+                        "ipc",
+                        "another instance holds the lock but did not accept the launch request",
+                    );
+                    return;
+                }
+                npp_core::ipc::ServerStart::AlreadyRunning => {}
+                npp_core::ipc::ServerStart::Failed => {
+                    npp_core::logging::error(
+                        "ipc",
+                        "IPC server unavailable; continuing without it",
+                    );
+                }
+            }
         }
     }
 
@@ -1670,6 +1754,11 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            cx.on_app_quit(|_cx| {
+                npp_core::ipc::shutdown();
+                async {}
+            })
+            .detach();
             let config = Config::load();
             let text_system = cx.text_system();
             fonts::init_fonts(text_system);
@@ -1706,6 +1795,7 @@ pub fn run_with_options(files: Vec<PathBuf>, options: LaunchOptions) {
             })
             .detach_and_log_err(cx);
         });
+    npp_core::ipc::shutdown();
 }
 #[cfg(test)]
 mod tests {

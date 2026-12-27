@@ -45,8 +45,8 @@ impl NotepadApp {
     ) -> usize {
         let mut restored_count = 0;
         for saved in saved_tabs {
-            let restored_index = if let Some(path) = &saved.path {
-                if self.open_path_inner(PathBuf::from(path), cx) {
+            let restored_index = if let Some(path) = saved.path_buf() {
+                if self.open_path_inner(path, cx) {
                     let index = self.tabs.len() - 1;
                     self.adopt_doc_id(index, &saved.doc_id);
                     if let Some(tab) = self.tabs.get_mut(index) {
@@ -127,15 +127,17 @@ impl NotepadApp {
         true
     }
 
-    /// Persist the current session.
-    pub(super) fn save_session(&self, cx: &Context<Self>) {
+    /// Persist the current session. Returns `false` when writing failed.
+    pub(super) fn save_session(&self, cx: &Context<Self>) -> bool {
         if !self.config.remember_last_session || self.config.multi_instance {
-            return;
+            return true;
         }
         let session = self.current_session(cx);
         if let Err(err) = session.save() {
             npp_core::logging::error("session", format!("failed to save session: {err}"));
+            return false;
         }
+        true
     }
 
     /// Build a session from the current tabs (shared by save_session and save_workspace).
@@ -150,17 +152,16 @@ impl NotepadApp {
             let view = tab.view.read(cx);
             let (line, col) = view.state.line_col();
             let saved = match view.state.path() {
-                Some(path) => npp_core::SessionTab {
-                    doc_id: tab.doc_id.clone(),
-                    read_only: view.state.is_read_only(),
-                    path: Some(path.to_string_lossy().to_string()),
-                    text: None,
-                    title: None,
-                    pinned: tab.pinned,
-                    color: tab.color,
-                    cursor_line: line,
-                    cursor_col: col,
-                },
+                Some(path) => {
+                    let mut saved = npp_core::SessionTab::from_path(path);
+                    saved.doc_id = tab.doc_id.clone();
+                    saved.read_only = view.state.is_read_only();
+                    saved.pinned = tab.pinned;
+                    saved.color = tab.color;
+                    saved.cursor_line = line;
+                    saved.cursor_col = col;
+                    saved
+                }
                 None => {
                     let mut saved = npp_core::SessionTab::from_text(view.state.text());
                     saved.doc_id = tab.doc_id.clone();
@@ -862,21 +863,22 @@ impl NotepadApp {
     }
 
     fn discard_all_backups(&mut self, cx: &Context<Self>) {
-        let entries: Vec<(String, Option<PathBuf>)> = self
-            .tabs
-            .iter()
-            .map(|tab| {
-                (
-                    self.backup_key(tab, cx),
-                    tab.view.read(cx).state.path().map(|p| p.to_path_buf()),
-                )
-            })
-            .collect();
-        for (key, path) in entries {
-            let _ = self.backups.remove(&key);
-            if let Some(path) = path {
-                self.file_watcher.unwatch(&path);
+        let mut keys = Vec::new();
+        let mut paths = Vec::new();
+        for tab in &self.tabs {
+            keys.push(self.backup_key(tab, cx));
+            keys.extend(self.legacy_backup_keys(tab, cx));
+            if let Some(path) = tab.view.read(cx).state.path() {
+                paths.push(path.to_path_buf());
             }
+        }
+        keys.sort();
+        keys.dedup();
+        for key in keys {
+            let _ = self.backups.remove(&key);
+        }
+        for path in paths {
+            self.file_watcher.unwatch(&path);
         }
     }
 

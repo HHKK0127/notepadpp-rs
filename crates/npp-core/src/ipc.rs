@@ -6,22 +6,34 @@
 //! later instances.
 //!
 //! Transport:
-//! - Unix: Unix domain socket at `<config_dir>/notepadpp-rs.sock` (0o600).
-//! - Windows: TCP loopback (`127.0.0.1`); the port is written atomically to
-//!   `<config_dir>/notepadpp-rs.port` so secondary instances can connect.
+//! - Unix: Unix domain socket in the per-user runtime directory (0o600), with
+//!   a short hashed name so long config paths cannot exceed `sun_path`.
+//! - Windows: TCP loopback (`127.0.0.1`); the port/token file is written to a
+//!   per-user LocalAppData runtime directory and the client authenticates via
+//!   challenge-response before sending any path or payload.
+//!
+//! Single-instance ownership is held by an OS file lock (`flock` on Unix,
+//! `LockFileEx` on Windows) for the lifetime of the server, so crashes release
+//! the lock automatically and simultaneous launches cannot steal it.
 //!
 //! On platforms without the right transport this is a no-op (always starts a
 //! new instance).
 //!
 //! GPL-3.0-or-later — Notepad++ RS project.
 
+use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::encoding::Encoding;
+#[cfg(any(windows, test))]
+use crate::path_codec::bytes_to_hex;
+use crate::path_codec::{bytes_to_path, hex_to_bytes, path_to_bytes, path_to_hex};
 
 /// Read timeout for the IPC server.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,8 +46,68 @@ const READ_DEADLINE: Duration = Duration::from_secs(10);
 
 const HANDSHAKE_PREFIX: &str = "NPPL1 ";
 const HANDSHAKE_PREFIX_V2: &str = "NPPL2 ";
+#[cfg(windows)]
+const CHALLENGE_PREFIX: &str = "NPPCHAL1 ";
+#[cfg(windows)]
+const AUTH_PREFIX: &str = "NPPAUTH1 ";
 const MAX_HANDSHAKE_BYTES: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_CONNECTIONS: usize = 16;
+
+/// Outcome of trying to become the single-instance server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerStart {
+    /// This process now owns the single-instance lock and is listening.
+    Started,
+    /// Another live process already owns the lock.
+    AlreadyRunning,
+    /// The server could not be started (transport or bind error).
+    Failed,
+}
+
+static SERVER_STOP: AtomicBool = AtomicBool::new(false);
+static SERVER_THREAD: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+static SERVER_CLEANUP: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn register_server_thread(handle: std::thread::JoinHandle<()>) {
+    if let Ok(mut slot) = SERVER_THREAD.lock() {
+        *slot = Some(handle);
+    }
+}
+
+fn register_cleanup(paths: Vec<PathBuf>) {
+    if let Ok(mut slot) = SERVER_CLEANUP.lock() {
+        slot.clear();
+        slot.extend(paths);
+    }
+}
+
+/// Stop the IPC server (if any) and remove its socket/port file. The OS lock
+/// is released when the server thread joins and drops its lock handle.
+pub fn shutdown() {
+    SERVER_STOP.store(true, Ordering::SeqCst);
+    let handle = SERVER_THREAD.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+    if let Ok(mut paths) = SERVER_CLEANUP.lock() {
+        for path in paths.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Stable hash of the config directory used for runtime file names.
+fn instance_hash(config_dir: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path_to_bytes(config_dir) {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// Launch request sent to an already-running instance.
 #[derive(Debug, Clone, Default)]
@@ -46,6 +118,7 @@ pub struct LaunchRequest {
     pub encoding: Option<Encoding>,
 }
 
+#[cfg(unix)]
 fn write_handshake_version(
     stream: &mut impl Write,
     version: u8,
@@ -62,26 +135,35 @@ fn write_handshake_version(
     stream.flush()
 }
 
+#[cfg(unix)]
 fn write_handshake(stream: &mut impl Write, token: &str) -> std::io::Result<()> {
     write_handshake_version(stream, 1, token)
 }
 
-fn read_handshake(stream: &mut impl Read) -> Option<(u8, String)> {
+fn read_line_deadline(
+    stream: &mut impl Read,
+    max_bytes: usize,
+    deadline: Instant,
+) -> Option<String> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
-    let mut complete = false;
-    for _ in 0..MAX_HANDSHAKE_BYTES {
+    loop {
+        if Instant::now() >= deadline || line.len() >= max_bytes {
+            return None;
+        }
         stream.read_exact(&mut byte).ok()?;
         if byte[0] == b'\n' {
-            complete = true;
             break;
         }
         line.push(byte[0]);
     }
-    if !complete {
-        return None;
-    }
-    let text = String::from_utf8(line).ok()?;
+    String::from_utf8(line).ok()
+}
+
+#[cfg(unix)]
+fn read_handshake(stream: &mut impl Read) -> Option<(u8, String)> {
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let text = read_line_deadline(stream, MAX_HANDSHAKE_BYTES, deadline)?;
     if let Some(token) = text.strip_prefix(HANDSHAKE_PREFIX_V2) {
         return Some((2, token.to_string()));
     }
@@ -89,38 +171,8 @@ fn read_handshake(stream: &mut impl Read) -> Option<(u8, String)> {
         .map(|token| (1, token.to_string()))
 }
 
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn hex_to_bytes(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let digit = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.as_chunks::<2>().0 {
-        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
-    }
-    Some(out)
-}
-
 fn path_to_wire(path: &Path) -> String {
-    bytes_to_hex(&path_to_bytes(path))
+    path_to_hex(path)
 }
 
 fn path_from_wire(text: &str) -> Option<PathBuf> {
@@ -129,6 +181,155 @@ fn path_from_wire(text: &str) -> Option<PathBuf> {
         return None;
     }
     bytes_to_path(&bytes)
+}
+
+/// Fill `buf` with cryptographically secure random bytes.
+#[cfg(any(windows, test))]
+fn fill_random(buf: &mut [u8]) -> bool {
+    #[cfg(unix)]
+    {
+        let mut file = match File::open("/dev/urandom") {
+            Ok(file) => file,
+            Err(_) => return false,
+        };
+        file.read_exact(buf).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let status = unsafe {
+            windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = buf;
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn random_hex(len: usize) -> Option<String> {
+    let mut bytes = vec![0u8; len];
+    if !fill_random(&mut bytes) {
+        return None;
+    }
+    Some(bytes_to_hex(&bytes))
+}
+
+#[cfg(any(windows, test))]
+fn sha256(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// HMAC-SHA256 keyed by the per-instance token and bound to the nonce/role.
+#[cfg(any(windows, test))]
+fn proof_bytes(token: &str, nonce: &str, role: &str) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    if token.len() > 64 {
+        key_block[..32].copy_from_slice(&sha256(token.as_bytes()));
+    } else {
+        key_block[..token.len()].copy_from_slice(token.as_bytes());
+    }
+    let mut inner = Vec::with_capacity(64 + 32 + nonce.len());
+    inner.extend(key_block.iter().map(|b| b ^ 0x36));
+    inner.extend_from_slice(b"notepadpp-rs-ipc-v1:");
+    inner.extend_from_slice(role.as_bytes());
+    inner.push(b':');
+    inner.extend_from_slice(nonce.as_bytes());
+    let inner_hash = sha256(&inner);
+    let mut outer = Vec::with_capacity(96);
+    outer.extend(key_block.iter().map(|b| b ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    sha256(&outer)
+}
+
+#[cfg(any(windows, test))]
+fn proof_hex(token: &str, nonce: &str, role: &str) -> String {
+    bytes_to_hex(&proof_bytes(token, nonce, role))
+}
+
+#[cfg(any(windows, test))]
+fn proof_matches(token: &str, nonce: &str, role: &str, candidate: &str) -> bool {
+    let Some(candidate) = hex_to_bytes(candidate) else {
+        return false;
+    };
+    if candidate.len() != 32 {
+        return false;
+    }
+    let expected = proof_bytes(token, nonce, role);
+    let mut diff = 0u8;
+    for (a, b) in expected.iter().zip(candidate.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+/// Decrements the active connection counter when a handler thread exits.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Try to take an exclusive non-blocking OS lock on `file`.
+#[cfg(unix)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err
+        .raw_os_error()
+        .is_some_and(|code| code == libc::EWOULDBLOCK || code == libc::EAGAIN)
+    {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_file(file: &File) -> std::io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    };
+    let mut overlapped: windows_sys::Win32::System::IO::OVERLAPPED = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    // ERROR_LOCK_VIOLATION = 33; ERROR_IO_PENDING should not occur with
+    // LOCKFILE_FAIL_IMMEDIATELY.
+    if err.raw_os_error() == Some(33) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
 }
 
 fn encoding_to_wire(encoding: Encoding) -> String {
@@ -300,33 +501,6 @@ fn read_path_list(stream: &mut impl Read) -> Vec<PathBuf> {
     files
 }
 
-#[cfg(unix)]
-fn path_to_bytes(p: &Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt;
-    p.as_os_str().as_bytes().to_vec()
-}
-
-#[cfg(unix)]
-fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt;
-    Some(PathBuf::from(<std::ffi::OsStr as OsStrExt>::from_bytes(
-        buf,
-    )))
-}
-
-#[cfg(windows)]
-fn path_to_bytes(p: &Path) -> Vec<u8> {
-    // Paths are sent as UTF-8; unpaired surrogates (not representable in
-    // UTF-8) are converted lossily to U+FFFD. Non-BMP characters survive.
-    p.to_string_lossy().as_bytes().to_vec()
-}
-
-#[cfg(windows)]
-fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
-    // Validate incoming UTF-8 instead of constructing an invalid `String`.
-    std::str::from_utf8(buf).ok().map(PathBuf::from)
-}
-
 // ---------------------------------------------------------------------------
 // Unix domain socket (default for Linux / macOS / BSD)
 // ---------------------------------------------------------------------------
@@ -334,14 +508,55 @@ fn bytes_to_path(buf: &[u8]) -> Option<PathBuf> {
 #[cfg(unix)]
 mod transport {
     use super::*;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
-    fn socket_path(config_dir: &Path) -> PathBuf {
-        config_dir.join("notepadpp-rs.sock")
+    fn ensure_private_dir(path: &Path) -> Option<PathBuf> {
+        match std::fs::DirBuilder::new().mode(0o700).create(path) {
+            Ok(()) => Some(path.to_path_buf()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                let euid = unsafe { libc::geteuid() };
+                (meta.file_type().is_dir() && !meta.file_type().is_symlink() && meta.uid() == euid)
+                    .then(|| path.to_path_buf())
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn runtime_base() -> Option<PathBuf> {
+        let uid = unsafe { libc::geteuid() };
+        let dirname = format!("npp-{uid}");
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute() && p.is_dir())
+        {
+            let candidate = runtime.join(&dirname);
+            if candidate.as_os_str().len() <= 75
+                && let Some(dir) = ensure_private_dir(&candidate)
+            {
+                return Some(dir);
+            }
+        }
+        ensure_private_dir(&std::env::temp_dir().join(&dirname))
+    }
+
+    fn socket_path(config_dir: &Path) -> Option<PathBuf> {
+        let base = runtime_base()?;
+        Some(base.join(format!("s-{:016x}.sock", instance_hash(config_dir))))
+    }
+
+    fn lock_path(config_dir: &Path) -> Option<PathBuf> {
+        let base = runtime_base()?;
+        Some(base.join(format!("l-{:016x}.lock", instance_hash(config_dir))))
     }
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
-        let sock_path = socket_path(config_dir);
+        let Some(sock_path) = socket_path(config_dir) else {
+            return false;
+        };
         let Ok(mut stream) = UnixStream::connect(&sock_path) else {
             return false;
         };
@@ -357,7 +572,9 @@ mod transport {
     }
 
     pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
-        let sock_path = socket_path(config_dir);
+        let Some(sock_path) = socket_path(config_dir) else {
+            return false;
+        };
         let Ok(mut stream) = UnixStream::connect(&sock_path) else {
             return false;
         };
@@ -372,90 +589,52 @@ mod transport {
         receive_ack(&mut stream)
     }
 
-    fn acquire_lock(lock_path: &Path) -> bool {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(lock_path)
-        {
-            Ok(mut lock) => {
-                let _ = write!(lock, "{}", std::process::id());
-                let _ = lock.flush();
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn process_alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            std::path::Path::new(&format!("/proc/{pid}")).exists()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            false
-        }
-    }
-
-    pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
-        let sock_path = socket_path(config_dir);
-        let lock_path = config_dir.join("notepadpp-rs.lock");
-        if let Err(err) = std::fs::create_dir_all(config_dir) {
-            crate::logging::error("ipc", format!("failed to create config dir: {err}"));
-            return;
-        }
-
-        // Another live server is already accepting connections.
-        if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {
-            return;
-        }
-
-        if !acquire_lock(&lock_path) {
-            let mut live_pid = false;
-            for _ in 0..8 {
-                if let Ok(text) = std::fs::read_to_string(&lock_path)
-                    && let Ok(pid) = text.trim().parse::<u32>()
-                {
-                    live_pid = process_alive(pid);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            #[cfg(not(target_os = "linux"))]
-            if !live_pid {
-                live_pid = UnixStream::connect(&sock_path).is_ok();
-            }
-            if live_pid {
-                return;
-            }
-            // Stale lock from a crash: remove and retry once.
-            let _ = std::fs::remove_file(&lock_path);
-            if !acquire_lock(&lock_path) {
-                return;
-            }
-        }
-
-        // Stale socket from a crash.
-        let _ = std::fs::remove_file(&sock_path);
-        let Ok(listener) = UnixListener::bind(&sock_path) else {
-            crate::logging::error(
-                "ipc",
-                format!(
-                    "failed to bind socket at {}",
-                    crate::logging::redact_path(&sock_path)
-                ),
-            );
-            eprintln!("[npp-ipc] failed to bind socket at {sock_path:?}");
-            let _ = std::fs::remove_file(&lock_path);
-            return;
+    pub fn start_server(config_dir: &Path, on_files: FileReceiver) -> ServerStart {
+        let (Some(sock_path), Some(lock_path)) = (socket_path(config_dir), lock_path(config_dir))
+        else {
+            crate::logging::error("ipc", "failed to prepare runtime directory");
+            return ServerStart::Failed;
         };
-
-        // Restrict permissions to the owner only.
-        let _ = set_permissions(&sock_path, 0o600);
+        let lock_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to open lock file: {err}"));
+                return ServerStart::Failed;
+            }
+        };
+        match try_lock_file(&lock_file) {
+            Ok(true) => {}
+            Ok(false) => return ServerStart::AlreadyRunning,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to lock instance file: {err}"));
+                return ServerStart::Failed;
+            }
+        }
+        // We own the instance lock: any existing socket is stale.
+        let _ = lock_file.set_len(0);
+        {
+            use std::io::Write as _;
+            let mut writer = &lock_file;
+            let _ = write!(writer, "{}", std::process::id());
+            let _ = writer.flush();
+        }
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = match UnixListener::bind(&sock_path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to bind socket: {err}"));
+                return ServerStart::Failed;
+            }
+        };
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
         crate::logging::debug(
             "ipc",
             format!(
@@ -463,21 +642,29 @@ mod transport {
                 crate::logging::redact_path(&sock_path)
             ),
         );
-
+        SERVER_STOP.store(false, Ordering::SeqCst);
+        register_cleanup(vec![sock_path.clone()]);
+        let on_files = Arc::new(on_files);
+        let active = Arc::new(AtomicUsize::new(0));
         let cleanup_sock = sock_path.clone();
-        let cleanup_lock = lock_path.clone();
-        let on_files = std::sync::Arc::new(on_files);
-        if std::thread::Builder::new()
+        let spawn_result = std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
             .spawn(move || {
-                for stream in listener.incoming() {
-                    match stream {
-                        Ok(mut stream) => {
-                            let on_files = std::sync::Arc::clone(&on_files);
+                let _lock_file = lock_file;
+                while !SERVER_STOP.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            active.fetch_add(1, Ordering::AcqRel);
+                            let guard = ConnectionGuard(Arc::clone(&active));
+                            let on_files = Arc::clone(&on_files);
                             let _ = std::thread::Builder::new()
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
-                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                                    let _guard = guard;
+                                    let _ = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT));
                                     let Some((version, token)) = read_handshake(&mut stream) else {
                                         return;
                                     };
@@ -485,6 +672,7 @@ mod transport {
                                         return;
                                     }
                                     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
                                     let request = if version == 2 {
                                         read_request_payload(&mut stream)
                                     } else {
@@ -505,30 +693,32 @@ mod transport {
                                     send_ack(&mut stream);
                                 });
                         }
-                        Err(e) => {
-                            crate::logging::error("ipc", format!("accept error: {e}"));
-                            eprintln!("[npp-ipc] accept error: {e}");
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        Err(err) => {
+                            crate::logging::error("ipc", format!("accept error: {err}"));
                             break;
                         }
                     }
                 }
                 let _ = std::fs::remove_file(&cleanup_sock);
-                let _ = std::fs::remove_file(&cleanup_lock);
-            })
-            .is_err()
-        {
-            let _ = std::fs::remove_file(&sock_path);
-            let _ = std::fs::remove_file(&lock_path);
+            });
+        match spawn_result {
+            Ok(handle) => {
+                register_server_thread(handle);
+                ServerStart::Started
+            }
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to start IPC thread: {err}"));
+                let _ = std::fs::remove_file(&sock_path);
+                ServerStart::Failed
+            }
         }
     }
 
     pub fn is_server_running(config_dir: &Path) -> bool {
-        UnixStream::connect(socket_path(config_dir)).is_ok()
-    }
-
-    fn set_permissions(path: &Path, mode: u32) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        socket_path(config_dir).is_some_and(|path| UnixStream::connect(path).is_ok())
     }
 }
 
@@ -541,47 +731,133 @@ mod transport {
     use super::*;
     use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
-    fn port_path(config_dir: &Path) -> PathBuf {
-        config_dir.join("notepadpp-rs.port")
+    /// Per-user runtime directory under LocalAppData. Files inherit the
+    /// user-only ACL of the user's local profile rather than living in a
+    /// potentially synced/shared config directory.
+    fn runtime_base() -> Option<PathBuf> {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = base.join("notepadpp-rs").join("run");
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
     }
 
-    fn random_token() -> String {
-        use std::hash::{BuildHasher, Hasher};
-        let mut first = std::collections::hash_map::RandomState::new().build_hasher();
-        first.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-        );
-        let mut second = std::collections::hash_map::RandomState::new().build_hasher();
-        second.write_u32(std::process::id());
-        format!("{:016x}{:016x}", first.finish(), second.finish())
+    fn port_path(config_dir: &Path) -> Option<PathBuf> {
+        let base = runtime_base()?;
+        Some(base.join(format!("p-{:016x}.port", instance_hash(config_dir))))
+    }
+
+    fn lock_path(config_dir: &Path) -> Option<PathBuf> {
+        let base = runtime_base()?;
+        Some(base.join(format!("l-{:016x}.lock", instance_hash(config_dir))))
     }
 
     fn port_and_token(config_dir: &Path) -> Option<(u16, String)> {
-        let port_str = std::fs::read_to_string(port_path(config_dir)).ok()?;
+        let path = port_path(config_dir)?;
+        let port_str = std::fs::read_to_string(path).ok()?;
         let mut lines = port_str.lines();
         let port = lines.next()?.trim().parse::<u16>().ok()?;
         let token = lines.next()?.trim().to_string();
         (!token.is_empty()).then_some((port, token))
     }
 
-    fn probe_server(config_dir: &Path) -> bool {
-        let Some((port, token)) = port_and_token(config_dir) else {
+    fn write_challenge(stream: &mut (impl Read + Write)) -> Option<String> {
+        let nonce = random_hex(16)?;
+        stream
+            .write_all(format!("{CHALLENGE_PREFIX}{nonce}\n").as_bytes())
+            .ok()?;
+        stream.flush().ok()?;
+        Some(nonce)
+    }
+
+    fn write_server_auth(stream: &mut (impl Read + Write), token: &str, nonce: &str) -> bool {
+        let proof = proof_hex(token, nonce, "server");
+        stream
+            .write_all(format!("{AUTH_PREFIX}{proof}\n").as_bytes())
+            .is_ok()
+            && stream.flush().is_ok()
+    }
+
+    /// Server side: prove knowledge of the token to the client and verify the
+    /// client's proof before accepting any payload.
+    fn authenticate_client(stream: &mut (impl Read + Write), token: &str) -> Option<u8> {
+        let nonce = write_challenge(stream)?;
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let line = read_line_deadline(stream, MAX_HANDSHAKE_BYTES, deadline)?;
+        let (version, proof) = if let Some(proof) = line.strip_prefix(HANDSHAKE_PREFIX_V2) {
+            (2u8, proof)
+        } else if let Some(proof) = line.strip_prefix(HANDSHAKE_PREFIX) {
+            (1u8, proof)
+        } else {
+            return None;
+        };
+        if !proof_matches(token, &nonce, "client", proof) {
+            return None;
+        }
+        if !write_server_auth(stream, token, &nonce) {
+            return None;
+        }
+        Some(version)
+    }
+
+    /// Client side: verify the server's challenge-response before sending any
+    /// token-derived proof or file paths.
+    fn authenticate_server(stream: &mut (impl Read + Write), version: u8, token: &str) -> bool {
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let Some(line) = read_line_deadline(stream, MAX_HANDSHAKE_BYTES, deadline) else {
             return false;
         };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        let Some(nonce) = line.strip_prefix(CHALLENGE_PREFIX) else {
             return false;
         };
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
-        if write_handshake(&mut stream, &token).is_err() {
+        if nonce.is_empty() || nonce.len() > 64 {
             return false;
         }
+        let client_proof = proof_hex(token, nonce, "client");
+        let prefix = if version == 2 {
+            HANDSHAKE_PREFIX_V2
+        } else {
+            HANDSHAKE_PREFIX
+        };
+        let line = format!("{prefix}{client_proof}\n");
+        if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let Some(auth_line) = read_line_deadline(stream, MAX_HANDSHAKE_BYTES, deadline) else {
+            return false;
+        };
+        let Some(server_proof) = auth_line.strip_prefix(AUTH_PREFIX) else {
+            return false;
+        };
+        proof_matches(token, nonce, "server", server_proof)
+    }
+
+    fn connect_authenticated(
+        config_dir: &Path,
+        version: u8,
+        connect_timeout: Duration,
+    ) -> Option<TcpStream> {
+        let (port, token) = port_and_token(config_dir)?;
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut stream = TcpStream::connect_timeout(&addr, connect_timeout).ok()?;
+        let _ = stream.set_read_timeout(Some(connect_timeout));
+        let _ = stream.set_write_timeout(Some(connect_timeout));
+        if !authenticate_server(&mut stream, version, &token) {
+            return None;
+        }
+        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
+        Some(stream)
+    }
+
+    fn probe_server(config_dir: &Path) -> bool {
+        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_secs(2)) else {
+            return false;
+        };
         if write_path_list(&mut stream, &[]).is_err() {
             return false;
         }
@@ -589,18 +865,9 @@ mod transport {
     }
 
     pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
-        let Some((port, token)) = port_and_token(config_dir) else {
+        let Some(mut stream) = connect_authenticated(config_dir, 1, Duration::from_secs(2)) else {
             return false;
         };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-            return false;
-        };
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-        if write_handshake(&mut stream, &token).is_err() {
-            return false;
-        }
         if write_path_list(&mut stream, files).is_err() {
             return false;
         }
@@ -608,118 +875,104 @@ mod transport {
     }
 
     pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
-        let Some((port, token)) = port_and_token(config_dir) else {
+        let Some(mut stream) = connect_authenticated(config_dir, 2, Duration::from_secs(2)) else {
             return false;
         };
-        let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
-            return false;
-        };
-        let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
-        if write_handshake_version(&mut stream, 2, &token).is_err() {
-            return false;
-        }
         if write_request_payload(&mut stream, request).is_err() {
             return false;
         }
         receive_ack(&mut stream)
     }
 
-    fn acquire_start_lock(lock_path: &Path) -> bool {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(lock_path)
-        {
-            Ok(mut lock) => {
-                use std::io::Write as _;
-                let _ = write!(lock, "{}", std::process::id());
-                let _ = lock.flush();
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
-        let port_file = port_path(config_dir);
-        let lock_file = config_dir.join("notepadpp-rs.lock");
-        let _ = std::fs::create_dir_all(config_dir);
-
-        // Check if an existing instance is already running and authenticates.
-        if port_file.exists() && probe_server(config_dir) {
-            return;
-        }
-        if !acquire_start_lock(&lock_file) {
-            let mut alive = false;
-            for _ in 0..20 {
-                if probe_server(config_dir) {
-                    alive = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if alive {
-                return;
-            }
-            if let Ok(contents) = std::fs::read_to_string(&lock_file)
-                && let Ok(pid) = contents.trim().parse::<u32>()
-                && pid == std::process::id()
-            {
-                return;
-            }
-            let _ = std::fs::remove_file(&lock_file);
-            if !acquire_start_lock(&lock_file) {
-                return;
-            }
-        }
-        if port_file.exists() {
-            if probe_server(config_dir) {
-                let _ = std::fs::remove_file(&lock_file);
-                return;
-            }
-            let _ = std::fs::remove_file(&port_file);
-        }
-
-        let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-            let _ = std::fs::remove_file(&lock_file);
-            crate::logging::error("ipc", "failed to bind TCP listener");
-            eprintln!("[npp-ipc] failed to bind TCP listener");
-            return;
+    pub fn start_server(config_dir: &Path, on_files: FileReceiver) -> ServerStart {
+        let (Some(port_file), Some(lock_file_path)) =
+            (port_path(config_dir), lock_path(config_dir))
+        else {
+            crate::logging::error("ipc", "failed to prepare runtime directory");
+            return ServerStart::Failed;
         };
-        let port = listener.local_addr().unwrap().port();
-
-        let token = random_token();
-        // Write the port and per-instance token atomically.
-        let _ = crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n{token}\n"));
-
-        crate::logging::debug("ipc", format!("listening on 127.0.0.1:{port}"));
-        let running = Arc::new(AtomicBool::new(true));
+        let lock_file = match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_file_path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to open lock file: {err}"));
+                return ServerStart::Failed;
+            }
+        };
+        match try_lock_file(&lock_file) {
+            Ok(true) => {}
+            Ok(false) => return ServerStart::AlreadyRunning,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to lock instance file: {err}"));
+                return ServerStart::Failed;
+            }
+        }
+        // We own the lock: remove any stale port file before binding.
+        let _ = lock_file.set_len(0);
+        {
+            use std::io::Write as _;
+            let mut writer = &lock_file;
+            let _ = write!(writer, "{}", std::process::id());
+            let _ = writer.flush();
+        }
+        let _ = std::fs::remove_file(&port_file);
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(listener) => listener,
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to bind TCP listener: {err}"));
+                return ServerStart::Failed;
+            }
+        };
+        let port = match listener.local_addr() {
+            Ok(addr) => addr.port(),
+            Err(_) => return ServerStart::Failed,
+        };
+        let Some(token) = random_hex(32) else {
+            crate::logging::error("ipc", "failed to obtain cryptographic random token");
+            return ServerStart::Failed;
+        };
+        if let Err(err) =
+            crate::atomic::atomic_write_private_str(&port_file, &format!("{port}\n{token}\n"))
+        {
+            crate::logging::error("ipc", format!("failed to write port file: {err}"));
+            return ServerStart::Failed;
+        }
+        register_cleanup(vec![port_file.clone()]);
+        SERVER_STOP.store(false, Ordering::SeqCst);
         let _ = listener.set_nonblocking(true);
         let on_files = Arc::new(on_files);
-        let port_dir = config_dir.to_path_buf();
-        let lock_cleanup = lock_file.clone();
-
-        std::thread::Builder::new()
+        let active = Arc::new(AtomicUsize::new(0));
+        let thread_port_file = port_file.clone();
+        let spawn_result = std::thread::Builder::new()
             .name("npp-ipc-server".to_string())
             .spawn(move || {
-                while running.load(Ordering::Relaxed) {
+                let _lock_file = lock_file;
+                while !SERVER_STOP.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if active.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                                continue;
+                            }
+                            active.fetch_add(1, Ordering::AcqRel);
+                            let guard = ConnectionGuard(Arc::clone(&active));
                             let on_files = Arc::clone(&on_files);
                             let token = token.clone();
                             let _ = std::thread::Builder::new()
                                 .name("npp-ipc-conn".to_string())
                                 .spawn(move || {
-                                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                                    let Some((version, got)) = read_handshake(&mut stream) else {
+                                    let _guard = guard;
+                                    let _ = stream.set_read_timeout(Some(HANDSHAKE_READ_TIMEOUT));
+                                    let Some(version) = authenticate_client(&mut stream, &token)
+                                    else {
                                         return;
                                     };
-                                    if got != token {
-                                        return;
-                                    }
                                     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
+                                    let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
                                     let request = if version == 2 {
                                         read_request_payload(&mut stream)
                                     } else {
@@ -740,29 +993,28 @@ mod transport {
                                     send_ack(&mut stream);
                                 });
                         }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(100));
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
                         }
-                        Err(e) => {
-                            crate::logging::error("ipc", format!("accept error: {e}"));
-                            eprintln!("[npp-ipc] accept error: {e}");
+                        Err(err) => {
+                            crate::logging::error("ipc", format!("accept error: {err}"));
                             break;
                         }
                     }
                 }
-                if std::fs::read_to_string(&lock_cleanup)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    == Some(std::process::id())
-                {
-                    let _ = std::fs::remove_file(&lock_cleanup);
-                }
-                if port_and_token(&port_dir).is_none_or(|(p, t)| p != port || t != token) {
-                    return;
-                }
+                let _ = std::fs::remove_file(&thread_port_file);
+            });
+        match spawn_result {
+            Ok(handle) => {
+                register_server_thread(handle);
+                ServerStart::Started
+            }
+            Err(err) => {
+                crate::logging::error("ipc", format!("failed to start IPC thread: {err}"));
                 let _ = std::fs::remove_file(&port_file);
-            })
-            .ok();
+                ServerStart::Failed
+            }
+        }
     }
 
     pub fn is_server_running(config_dir: &Path) -> bool {
@@ -781,8 +1033,8 @@ mod transport {
         false
     }
 
-    pub fn start_server(_config_dir: &Path, _on_files: FileReceiver) {
-        // No-op.
+    pub fn start_server(_config_dir: &Path, _on_files: FileReceiver) -> ServerStart {
+        ServerStart::Failed
     }
 
     pub fn is_server_running(_config_dir: &Path) -> bool {
@@ -802,17 +1054,18 @@ pub fn try_send_files(config_dir: &Path, files: &[PathBuf]) -> bool {
     transport::try_send_files(config_dir, files)
 }
 
-/// Start the IPC server.
-///
-/// `on_files` is called from the server thread for each batch of received
-/// paths.  The caller must forward them to the main loop (e.g. via a
-/// channel).
+/// Forward a structured launch request to the running instance.
 pub fn try_send_request(config_dir: &Path, request: &LaunchRequest) -> bool {
     transport::try_send_request(config_dir, request)
 }
 
-pub fn start_server(config_dir: &Path, on_files: FileReceiver) {
-    transport::start_server(config_dir, on_files);
+/// Try to start the single-instance IPC server.
+///
+/// Returns [`ServerStart::AlreadyRunning`] without modifying any existing
+/// server when another process holds the OS lock. `on_files` is called from
+/// the server thread for each received launch request.
+pub fn start_server(config_dir: &Path, on_files: FileReceiver) -> ServerStart {
+    transport::start_server(config_dir, on_files)
 }
 
 /// Whether another instance's IPC server is still reachable.
@@ -969,5 +1222,54 @@ mod tests {
         assert_eq!(decoded.goto, request.goto);
         assert_eq!(decoded.diff, request.diff);
         assert_eq!(decoded.encoding, request.encoding);
+    }
+    #[test]
+    fn auth_proof_binds_token_nonce_and_role() {
+        let proof = proof_hex("secret-token", "nonce-1", "client");
+        assert_eq!(proof, proof_hex("secret-token", "nonce-1", "client"));
+        assert!(proof_matches("secret-token", "nonce-1", "client", &proof));
+        assert!(!proof_matches("other-token", "nonce-1", "client", &proof));
+        assert!(!proof_matches("secret-token", "nonce-2", "client", &proof));
+        assert!(!proof_matches("secret-token", "nonce-1", "server", &proof));
+        assert!(!proof_matches("secret-token", "nonce-1", "client", "zz"));
+        assert_eq!(random_hex(16).unwrap().len(), 32);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_instance_lock_and_forwarding() {
+        let dir = std::env::temp_dir().join(format!(
+            "npp-ipc-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let receiver = Box::new(move |request: LaunchRequest| {
+            let _ = tx.send(request);
+        });
+        assert_eq!(start_server(&dir, receiver), ServerStart::Started);
+        assert_eq!(
+            start_server(&dir, Box::new(|_| {})),
+            ServerStart::AlreadyRunning
+        );
+        let request = LaunchRequest {
+            files: vec![PathBuf::from("/tmp/a.txt")],
+            goto: Some((PathBuf::from("/tmp/b.txt"), 3, 2)),
+            diff: None,
+            encoding: Some(Encoding::CodePage(932)),
+        };
+        assert!(try_send_request(&dir, &request));
+        let received = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("launch request should arrive");
+        assert_eq!(received.files, request.files);
+        assert_eq!(received.goto, request.goto);
+        assert_eq!(received.encoding, request.encoding);
+        assert!(is_server_running(&dir));
+        shutdown();
+        assert!(!is_server_running(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

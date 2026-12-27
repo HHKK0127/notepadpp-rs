@@ -55,6 +55,11 @@ impl BackupManager {
             .join(format!("{}-{:016x}.bak", sanitize(key), fnv1a(key)))
     }
 
+    /// On-disk path for `key` (whether or not the backup currently exists).
+    pub fn path_for_key(&self, key: &str) -> PathBuf {
+        self.file(key)
+    }
+
     /// Write (or overwrite) the backup for `key`.
     pub fn write(&self, key: &str, text: &str) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
