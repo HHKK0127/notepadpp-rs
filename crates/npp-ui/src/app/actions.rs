@@ -141,6 +141,8 @@ pub enum MenuCommand {
     CloseWindow,
     /// Open the Find in Files panel.
     FindInFiles,
+    /// Search the current selection/word on the configured search engine.
+    SearchOnInternet,
     /// Open a folder in the tree panel.
     OpenFolder,
     /// Toggle the folder tree panel.

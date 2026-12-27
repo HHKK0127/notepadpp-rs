@@ -157,6 +157,7 @@ impl NotepadApp {
                 }
                 cx.notify();
             }
+            MenuCommand::SearchOnInternet => self.search_on_internet(cx),
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
                 self.fif_results.clear();
@@ -502,6 +503,11 @@ impl NotepadApp {
                     MenuCommand::FindInFiles,
                     self.loc.get("menu.find_in_files").to_string(),
                     "Ctrl+Shift+F",
+                ),
+                (
+                    MenuCommand::SearchOnInternet,
+                    self.loc.get("menu.search_internet").to_string(),
+                    "",
                 ),
                 (
                     MenuCommand::GoToLine,

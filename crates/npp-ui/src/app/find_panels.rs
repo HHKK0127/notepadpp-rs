@@ -22,11 +22,19 @@ impl NotepadApp {
         self.fif_generation = self.fif_generation.wrapping_add(1);
         let generation = self.fif_generation;
         cx.notify();
+        let pattern_for_fif = pattern.clone();
+        let opts_for_fif = opts.clone();
         cx.spawn(async move |this, cx| {
             let matches = cx
                 .background_executor()
                 .spawn(async move {
-                    npp_core::find_in_files(std::path::Path::new(&dir), &pattern, &opts, 2000, 500)
+                    npp_core::find_in_files(
+                        std::path::Path::new(&dir),
+                        &pattern_for_fif,
+                        &opts_for_fif,
+                        2000,
+                        500,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -34,6 +42,40 @@ impl NotepadApp {
                     return;
                 }
                 let mut matches = matches;
+                if !this.config.fif_prefer_disk {
+                    let open_tabs: Vec<(std::path::PathBuf, String)> = this
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| {
+                            let view = tab.view.read(cx);
+                            if !view.state.is_dirty() {
+                                return None;
+                            }
+                            let path = view.state.path()?.to_path_buf();
+                            Some((path, view.state.text()))
+                        })
+                        .collect();
+                    if !open_tabs.is_empty() {
+                        matches
+                            .retain(|item| !open_tabs.iter().any(|(path, _)| path == &item.path));
+                        for (path, text) in open_tabs {
+                            for (index, line) in text.lines().enumerate() {
+                                if let Ok(found) =
+                                    npp_core::find::find_all(line, &pattern, &opts, None)
+                                    && !found.is_empty()
+                                {
+                                    matches.push(npp_core::FileMatch {
+                                        path: path.clone(),
+                                        line: index,
+                                        text: line.trim_end().chars().take(200).collect(),
+                                    });
+                                }
+                            }
+                        }
+                        matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+                        matches.truncate(500);
+                    }
+                }
                 if this.config.find_show_once_per_found_line {
                     let mut seen = std::collections::HashSet::new();
                     matches.retain(|item| seen.insert((item.path.clone(), item.line)));

@@ -659,6 +659,77 @@ impl NotepadApp {
         self.confirm_goto(window, cx);
     }
 
+    pub(super) fn search_on_internet(&mut self, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .tabs
+            .get(self.active_index())
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        let query = {
+            let view = view.read(cx);
+            let state = &view.state;
+            let mut text = state.selected_text();
+            if text.is_empty() {
+                let selection = state.selection();
+                let all = state.text();
+                let chars: Vec<char> = all.chars().collect();
+                let pos = selection.0.min(chars.len());
+                let is_word = |c: char| c.is_alphanumeric() || c == '_';
+                if pos < chars.len() && is_word(chars[pos]) {
+                    let mut start = pos;
+                    while start > 0 && is_word(chars[start - 1]) {
+                        start -= 1;
+                    }
+                    let mut end = pos;
+                    while end < chars.len() && is_word(chars[end]) {
+                        end += 1;
+                    }
+                    text = chars[start..end].iter().collect();
+                }
+            }
+            text.trim().to_string()
+        };
+        if query.is_empty() {
+            self.status_message = Some("Select text or place caret on a word".to_string());
+            cx.notify();
+            return;
+        }
+        let encoded = percent_encode_query(&query);
+        let url = match self.config.search_engine {
+            npp_core::config::SearchEngineChoice::DuckDuckGo => {
+                format!("https://duckduckgo.com/?q={encoded}")
+            }
+            npp_core::config::SearchEngineChoice::Google => {
+                format!("https://www.google.com/search?q={encoded}")
+            }
+            npp_core::config::SearchEngineChoice::Bing => {
+                format!("https://www.bing.com/search?q={encoded}")
+            }
+            npp_core::config::SearchEngineChoice::Yahoo => {
+                format!("https://search.yahoo.com/search?p={encoded}")
+            }
+            npp_core::config::SearchEngineChoice::StackOverflow => {
+                format!("https://stackoverflow.com/search?q={encoded}")
+            }
+            npp_core::config::SearchEngineChoice::Custom => self
+                .config
+                .search_engine_custom
+                .replace("$(CURRENT_WORD)", &encoded),
+        };
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.status_message = Some("Search URL is not configured".to_string());
+            cx.notify();
+            return;
+        }
+        match super::shell_open::open_with_default_app(std::path::Path::new(&url)) {
+            Ok(()) => self.status_message = Some(format!("Opened {url}")),
+            Err(err) => self.status_message = Some(format!("Failed to open URL: {err}")),
+        }
+        cx.notify();
+    }
+
     pub(super) fn on_open_find_in_files(
         &mut self,
         _: &OpenFindInFiles,
@@ -671,4 +742,19 @@ impl NotepadApp {
         self.run_menu_command(MenuCommand::FindInFiles, window, cx);
         window.focus(&self.fif_pattern_input.focus_handle(cx), cx);
     }
+}
+/// Percent-encode a query string for URL use.
+fn percent_encode_query(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for &byte in text.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
