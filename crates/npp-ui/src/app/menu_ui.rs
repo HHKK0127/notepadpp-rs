@@ -11,6 +11,7 @@ impl NotepadApp {
     ) {
         self.menu_open = None;
         self.recent_submenu_open = false;
+        self.lang_submenu_open = None;
         let is_fif = matches!(cmd, MenuCommand::FindInFiles);
         match cmd {
             MenuCommand::New => self.on_new_tab(&NewTab, window, cx),
@@ -94,6 +95,10 @@ impl NotepadApp {
             }
             MenuCommand::RecentSubmenu => {
                 self.recent_submenu_open = true;
+                cx.notify();
+            }
+            MenuCommand::LanguageGroup(letter) => {
+                self.lang_submenu_open = Some(letter);
                 cx.notify();
             }
             MenuCommand::UiLanguage => {
@@ -716,23 +721,31 @@ impl NotepadApp {
             }
             5 => {
                 let excluded = &self.config.excluded_languages;
-                let mut v: Vec<Row> = LanguageTable::embedded()
-                    .all()
-                    .iter()
-                    .filter(|def| !excluded.iter().any(|name| name == &def.name))
-                    .map(|def| {
-                        let label = if self.config.language_menu_compact {
-                            def.short_name.clone()
-                        } else {
-                            def.long_name.clone()
-                        };
-                        (
-                            MenuCommand::Language(Language::from_name(&def.name)),
-                            label,
-                            "",
-                        )
-                    })
-                    .collect();
+                let mut v: Vec<Row> = if self.config.language_menu_compact {
+                    language_groups(excluded)
+                        .into_iter()
+                        .map(|(letter, _)| {
+                            (
+                                MenuCommand::LanguageGroup(letter),
+                                format!("{letter} \u{25B8}"),
+                                "",
+                            )
+                        })
+                        .collect()
+                } else {
+                    LanguageTable::embedded()
+                        .all()
+                        .iter()
+                        .filter(|def| !excluded.iter().any(|name| name == &def.name))
+                        .map(|def| {
+                            (
+                                MenuCommand::Language(Language::from_name(&def.name)),
+                                def.long_name.clone(),
+                                "",
+                            )
+                        })
+                        .collect()
+                };
                 v.push((MenuCommand::Separator, String::new(), ""));
                 v.push((
                     MenuCommand::UdlManager,
@@ -950,7 +963,14 @@ impl NotepadApp {
             && self.config.recent_files_in_submenu
             && self.recent_submenu_open
             && recent_row_index.is_some();
+        let lang_row_index = self.lang_submenu_open.and_then(|letter| {
+            rows.iter()
+                .position(|(cmd, ..)| *cmd == MenuCommand::LanguageGroup(letter))
+        });
+        let show_lang_submenu =
+            index == 5 && self.config.language_menu_compact && lang_row_index.is_some();
         let file_submenu_mode = index == 0 && self.config.recent_files_in_submenu;
+        let lang_submenu_mode = index == 5 && self.config.language_menu_compact;
         let items: Vec<gpui::AnyElement> = rows
             .iter()
             .enumerate()
@@ -971,6 +991,10 @@ impl NotepadApp {
                     theme::text()
                 };
                 let is_parent_row = *cmd == MenuCommand::RecentSubmenu;
+                let lang_group = match *cmd {
+                    MenuCommand::LanguageGroup(letter) => Some(letter),
+                    _ => None,
+                };
                 let cmd = cmd.clone();
                 let label = label.clone();
                 let shortcut = *shortcut;
@@ -989,6 +1013,9 @@ impl NotepadApp {
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if is_parent_row {
                             this.recent_submenu_open = true;
+                            cx.notify();
+                        } else if let Some(letter) = lang_group {
+                            this.lang_submenu_open = Some(letter);
                             cx.notify();
                         } else if cmd != MenuCommand::Disabled {
                             this.run_menu_command(cmd.clone(), window, cx);
@@ -1019,6 +1046,15 @@ impl NotepadApp {
                             }
                         }));
                     row.into_any_element()
+                } else if lang_submenu_mode {
+                    let row =
+                        row.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
+                            if this.lang_submenu_open != lang_group {
+                                this.lang_submenu_open = lang_group;
+                                cx.notify();
+                            }
+                        }));
+                    row.into_any_element()
                 } else {
                     row.into_any_element()
                 }
@@ -1031,7 +1067,7 @@ impl NotepadApp {
             .id("menu-dropdown")
             .w(px(240.0))
             .max_h(px(560.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .p(px(4.0))
@@ -1146,6 +1182,76 @@ impl NotepadApp {
                     .occlude()
                     .children(sub_items),
             )
+        } else if show_lang_submenu {
+            let letter = self.lang_submenu_open.unwrap_or('A');
+            let entries = language_groups(&self.config.excluded_languages)
+                .into_iter()
+                .find(|(group, _)| *group == letter)
+                .map(|(_, entries)| entries)
+                .unwrap_or_default();
+            let sub_items: Vec<gpui::AnyElement> = entries
+                .into_iter()
+                .enumerate()
+                .map(|(entry_i, (model, label))| {
+                    div()
+                        .id(("lang-file-item", entry_i))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme::hover_bg())))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.run_menu_command(
+                                MenuCommand::Language(Language::from_name(&model)),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            crate::components::Label::new(label)
+                                .color(theme::text())
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            let offset = 4.0
+                + rows[..lang_row_index.unwrap_or(0)]
+                    .iter()
+                    .map(|(cmd, ..)| {
+                        if *cmd == MenuCommand::Separator {
+                            7.0
+                        } else {
+                            22.0
+                        }
+                    })
+                    .sum::<f32>();
+            Some(
+                div()
+                    .id("lang-submenu")
+                    .absolute()
+                    .top(px(offset))
+                    .left(px(244.0))
+                    .min_w(px(240.0))
+                    .max_h(px(420.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .p(px(4.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .occlude()
+                    .children(sub_items),
+            )
         } else {
             None
         };
@@ -1156,6 +1262,35 @@ impl NotepadApp {
             .child(popup)
             .children(submenu)
     }
+}
+
+/// Group visible languages by the uppercase first letter of their short name,
+/// matching Notepad++'s compact Language menu (`LangMenuItem::operator<`).
+fn language_groups(excluded: &[String]) -> Vec<(char, Vec<(String, String)>)> {
+    let mut groups: std::collections::BTreeMap<char, Vec<(String, String)>> =
+        std::collections::BTreeMap::new();
+    for def in LanguageTable::embedded().all() {
+        if excluded.iter().any(|name| name == &def.name) {
+            continue;
+        }
+        let label = def.short_name.clone();
+        let letter = label
+            .chars()
+            .next()
+            .and_then(|ch| ch.to_uppercase().next())
+            .unwrap_or('#');
+        groups
+            .entry(letter)
+            .or_default()
+            .push((def.name.clone(), label));
+    }
+    groups
+        .into_iter()
+        .map(|(letter, mut entries)| {
+            entries.sort_by_key(|a| a.1.to_lowercase());
+            (letter, entries)
+        })
+        .collect()
 }
 
 /// Format a recent-file menu label using `custom_length`
@@ -1182,4 +1317,43 @@ fn format_recent_file(path: &std::path::Path, custom_length: i32) -> String {
     let skip = count - (limit - 1);
     let tail: String = full.chars().skip(skip).collect();
     format!("…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_language_menu_groups_and_sorts_by_first_letter() {
+        let groups = language_groups(&[]);
+        let letters: Vec<char> = groups.iter().map(|(letter, _)| *letter).collect();
+        let mut sorted = letters.clone();
+        sorted.sort_unstable();
+        assert_eq!(letters, sorted);
+        let c_group = groups
+            .iter()
+            .find(|(letter, _)| *letter == 'C')
+            .map(|(_, entries)| entries)
+            .expect("C group");
+        let labels: Vec<&str> = c_group.iter().map(|(_, label)| label.as_str()).collect();
+        assert!(labels.contains(&"C"));
+        assert!(labels.contains(&"C++"));
+        assert!(labels.contains(&"C#"));
+        let lower: Vec<String> = labels.iter().map(|l| l.to_lowercase()).collect();
+        let mut sorted_lower = lower.clone();
+        sorted_lower.sort();
+        assert_eq!(lower, sorted_lower);
+        assert!(groups.iter().any(|(letter, entries)| *letter == 'N'
+            && entries.iter().any(|(model, _)| model == "normal")));
+    }
+
+    #[test]
+    fn compact_language_menu_omits_excluded_languages() {
+        let excluded = vec!["cpp".to_string(), "php".to_string()];
+        let groups = language_groups(&excluded);
+        for (_, entries) in &groups {
+            assert!(!entries.iter().any(|(model, _)| model == "cpp"));
+            assert!(!entries.iter().any(|(model, _)| model == "php"));
+        }
+    }
 }

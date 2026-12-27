@@ -302,6 +302,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
 - 未対応: ヘッダー/フッターフォントの埋め込み・printOption の色反映、ページ範囲印刷。
 
+### M26: 言語メニューのコンパクト表示
+- Language メニューのコンパクト表示を上流同様、言語の先頭文字ごとのサブメニュー（A〜Z）にグループ化。グループ内は表示名のアルファベット順（大小文字無視）で、除外言語リストを反映して空になったグループは表示しない。非コンパクト時は従来のフラット一覧。長いメニューはスクロール可能。
+
 ### M25: 2GB 警告
 - **2GB 警告**: `Config::needs_huge_file_warning` と `open_path` の確認ダイアログを追加（`Buffer.cpp:2143` のバッファ要求量と同じ閾値、`suppress2GBWarning` で抑制）。
 

@@ -239,6 +239,8 @@ pub struct NotepadApp {
     menu_open: Option<usize>,
     /// Whether the Recent Files submenu inside the File menu is open.
     recent_submenu_open: bool,
+    /// Open first-letter group in the compact Language menu.
+    lang_submenu_open: Option<char>,
     /// UI string table.
     loc: npp_core::Localization,
     /// Registered plugins.
@@ -432,6 +434,7 @@ impl NotepadApp {
             outline_cache: None,
             menu_open: None,
             recent_submenu_open: false,
+            lang_submenu_open: None,
             loc,
             plugins: npp_plugin::registry_with_builtins(),
             dynamic_plugins: npp_plugin::dynamic::DynamicPlugins::load_dir(
@@ -1436,6 +1439,7 @@ impl NotepadApp {
         } else if self.menu_open.is_some() {
             self.menu_open = None;
             self.recent_submenu_open = false;
+            self.lang_submenu_open = None;
             cx.notify();
         } else if self.macro_name_open {
             self.macro_name_open = false;

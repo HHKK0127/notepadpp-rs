@@ -168,6 +168,8 @@ pub enum MenuCommand {
     Eol(Eol),
     Encoding(Encoding),
     Language(Language),
+    /// First-letter group row in the compact Language menu.
+    LanguageGroup(char),
     /// A greyed-out, non-clickable entry.
     Disabled,
     /// A horizontal separator line.

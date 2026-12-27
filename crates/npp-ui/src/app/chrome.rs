@@ -52,12 +52,14 @@ impl NotepadApp {
                                     Some(i)
                                 };
                                 this.recent_submenu_open = false;
+                                this.lang_submenu_open = None;
                                 cx.notify();
                             }))
                             .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _w, cx| {
                                 if this.menu_open.is_some() && this.menu_open != Some(i) {
                                     this.menu_open = Some(i);
                                     this.recent_submenu_open = false;
+                                    this.lang_submenu_open = None;
                                     cx.notify();
                                 }
                             }))
