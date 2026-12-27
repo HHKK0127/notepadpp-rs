@@ -44,7 +44,15 @@ pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
     std::process::Command::new("xdg-open")
         .arg(path)

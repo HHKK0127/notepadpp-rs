@@ -124,7 +124,11 @@ fn path_to_wire(path: &Path) -> String {
 }
 
 fn path_from_wire(text: &str) -> Option<PathBuf> {
-    bytes_to_path(&hex_to_bytes(text)?)
+    let bytes = hex_to_bytes(text)?;
+    if bytes.is_empty() || bytes.len() > MAX_PATH_BYTES {
+        return None;
+    }
+    bytes_to_path(&bytes)
 }
 
 fn encoding_to_wire(encoding: Encoding) -> String {
@@ -196,6 +200,9 @@ fn read_request_payload(stream: &mut impl Read) -> Option<LaunchRequest> {
     let mut data = vec![0u8; len];
     stream.read_exact(&mut data).ok()?;
     let wire: WireRequest = serde_json::from_slice(&data).ok()?;
+    if wire.files.len() > MAX_PATHS {
+        return None;
+    }
     let files = wire
         .files
         .iter()
@@ -401,7 +408,6 @@ mod transport {
             crate::logging::error("ipc", format!("failed to create config dir: {err}"));
             return;
         }
-        let _ = set_permissions(config_dir, 0o700);
 
         // Another live server is already accepting connections.
         if sock_path.exists() && UnixStream::connect(&sock_path).is_ok() {

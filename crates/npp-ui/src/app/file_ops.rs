@@ -389,11 +389,14 @@ impl NotepadApp {
                 if self.config.backup_use_custom_dir && !self.config.backup_dir.trim().is_empty() {
                     let dir = PathBuf::from(self.config.backup_dir.trim());
                     let _ = std::fs::create_dir_all(&dir);
+                    use std::hash::{Hash, Hasher};
                     let name = target
                         .file_name()
                         .map(|value| value.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "file".to_string());
-                    dir.join(format!("{name}.bak"))
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    target.hash(&mut hasher);
+                    dir.join(format!("{name}-{:016x}.bak", hasher.finish()))
                 } else {
                     let mut backup = target.clone().into_os_string();
                     backup.push(".bak");

@@ -1336,6 +1336,10 @@ impl NotepadApp {
         if request.encoding.is_some() {
             self.launch_encoding_override = request.encoding;
         }
+        let encoding_only = request.files.is_empty()
+            && request.goto.is_none()
+            && request.diff.is_none()
+            && request.encoding.is_some();
         for path in request.files {
             self.open_path(path, cx);
         }
@@ -1344,6 +1348,9 @@ impl NotepadApp {
         }
         if let Some((a, b)) = request.diff {
             self.open_diff_pair(a, b, cx);
+        }
+        if encoding_only {
+            self.new_tab(cx);
         }
         self.launch_encoding_override = previous_encoding;
     }

@@ -817,22 +817,25 @@ fn format_datetime_local(template: &str) -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let time_value: libc::time_t = seconds as libc::time_t;
+    let time_value = libc::time_t::try_from(seconds).ok();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = {
+    let ok = time_value.is_some_and(|time_value| {
         #[cfg(unix)]
         {
-            !unsafe { libc::localtime_r(&time_value as *const libc::time_t, &mut tm) }.is_null()
+            let value = time_value;
+            !unsafe { libc::localtime_r(&value as *const libc::time_t, &mut tm) }.is_null()
         }
         #[cfg(windows)]
         {
-            unsafe { libc::localtime_s(&mut tm, &time_value as *const libc::time_t) == 0 }
+            let value = time_value;
+            unsafe { libc::localtime_s(&mut tm, &value as *const libc::time_t) == 0 }
         }
         #[cfg(not(any(unix, windows)))]
         {
+            let _ = time_value;
             false
         }
-    };
+    });
     let (year, month, day, hour, minute, second) = if ok {
         (
             tm.tm_year + 1900,

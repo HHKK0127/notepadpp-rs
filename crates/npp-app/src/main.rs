@@ -34,6 +34,7 @@ fn percent_decode(s: &str) -> String {
 #[derive(Default)]
 struct CliArgs {
     force_new_instance: bool,
+    reuse_window: bool,
     portable: bool,
     files: Vec<PathBuf>,
     goto: Option<(PathBuf, usize, usize)>,
@@ -166,7 +167,10 @@ fn parse_args(args: &[std::ffi::OsString]) -> Result<CliArgs, String> {
                     out.portable = true;
                     continue;
                 }
-                "--reuse-window" => continue,
+                "--reuse-window" => {
+                    out.reuse_window = true;
+                    continue;
+                }
                 "--wait" => {
                     out.wait = true;
                     continue;
@@ -279,6 +283,7 @@ fn main() {
         .map(|(p, line, col)| (std::path::absolute(&p).unwrap_or(p), line, col));
     let encoding = cli.encoding.take();
     let force_new_instance = cli.force_new_instance;
+    let reuse_window = cli.reuse_window;
     let wait = cli.wait;
     let check_update = cli.check_update;
     let raw_files = std::mem::take(&mut cli.files);
@@ -336,7 +341,7 @@ fn main() {
         encoding,
     };
     let should_forward = !force_new_instance
-        && !config.multi_instance
+        && (!config.multi_instance || reuse_window)
         && (!files.is_empty() || goto.is_some() || diff.is_some() || encoding.is_some());
     let forwarded = if should_forward {
         if has_options {
