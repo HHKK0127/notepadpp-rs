@@ -15,7 +15,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 - Notepad++-style GPUI window: menu bar, tab bar, virtualized editor, status bar
 - Simplified syntax highlighting for **85 of 97 languages** via 5 generic tokenizers, plus a UDL manager
 - Find/Replace (literal + regex), Find in Files, bookmarks, marks, incremental search
-- Multi-cursor, column selection, folding, autocompletion, brace matching, smart indent
+- Multi-cursor, column selection, folding, autocompletion (with function parameter hints), brace matching, smart indent
 - Themes (light/dark/system), spell check (with Hunspell `.aff` affix expansion),
   configurable settings dialog, installed-font picker
 - Workspaces (`.npp-work`), session restore, crash recovery, single-instance IPC
@@ -50,6 +50,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 矩形選択（カラムモード）: Alt+ドラッグで列単位に選択し、その範囲の削除・置換・コピーが可能
   - 括弧対応: カーソル位置の括弧と対応する括弧をハイライト。Ctrl+B で対応する括弧へ移動。開き括弧の入力で閉じ括弧を自動挿入、閉じ括弧の入力でスキップ
   - 自動補完: 単語を 2 文字以上入力すると、言語キーワードと文書内の単語から候補ポップアップを表示。候補は fuzzy スコア（語頭・区切り・camelCase 境界・連続一致を加点）で並べ替え（`npp-core::fuzzy`）。Tab / Enter で確定、上下キーで選択、Esc で閉じる
+  - パラメータヒント: 関数呼び出しの `(` / `,` 入力時と表示中に、現在の引数を強調したシグネチャ・オーバーロード件数・説明をポップアップ表示（設定「Function parameter hints」、既定 ON）。上流形式の API XML を `<config_dir>/autoCompletion/<lang>.xml` に置けば利用でき、無い場合は現在の文書の関数定義（最大 16 行 / 2048 バイトの複数行引数リスト、ネストした括弧・コメント対応。UDL は汎用 `name(args)` 形式）から簡易抽出する。Ctrl+Shift+Space で手動表示、Alt+Up / Alt+Down で前後のオーバーロードへ切替（ヒント非表示時・単一オーバーロード時は変更履歴移動）、Esc で閉じる
   - 折りたたみ（フォールディング）: インデントに基づく折りたたみ。ガター左のマーカー（フォルダスタイル: box/simple/arrow/circle/none、既定 box）をクリック、または Ctrl+Alt+F で現在のブロックを折りたたみ。Alt+0 ですべて折りたたみ、Alt+Shift+0 ですべて展開
   - 複数キャレット: Ctrl+Alt+↓ / Ctrl+Alt+↑ で上下にキャレットを追加、Ctrl+クリックで任意の位置に追加。入力・Backspace・Delete・貼り付けは全キャレットに適用（カーソル移動や Esc で解除）
   - 現在行ハイライト、行操作（複製・削除・上下移動）、インデント/アンインデント、自動インデント、タブ⇔スペース

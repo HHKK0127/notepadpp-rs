@@ -240,6 +240,7 @@ impl NotepadApp {
         let show_markdown_preview = self.config.show_markdown_preview;
         let show_wrap_marker = self.config.show_wrap_marker;
         let completion_brief = self.config.auto_completion_brief;
+        let auto_completion_func_params = self.config.auto_completion_func_params;
         let delimiter_left = self.config.delimiter_leftmost.clone();
         let delimiter_right = self.config.delimiter_rightmost.clone();
         let delimiter_entire = self.config.delimiter_on_entire_document;
@@ -351,6 +352,7 @@ impl NotepadApp {
                 );
                 view.set_auto_completion(auto_completion, cx);
                 view.set_completion_brief(completion_brief, cx);
+                view.set_auto_completion_func_params(auto_completion_func_params, cx);
                 view.set_auto_completion_min_chars(auto_completion_min_chars, cx);
                 view.set_completion_enter_confirm(completion_enter_confirm, cx);
                 view.set_completion_tab_confirm(completion_tab_confirm, cx);
@@ -505,6 +507,7 @@ impl NotepadApp {
                 view.state.set_language(language);
                 view.state.set_tab_width(tab_width);
                 view.state.set_use_spaces(use_spaces);
+                view.reset_parameter_hint_state(cx);
                 cx.notify();
             });
             let label = if language == Language::plain() {

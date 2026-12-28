@@ -163,6 +163,12 @@ pub enum MenuCommand {
     ToggleOutline,
     ToggleDocumentMap,
     ColumnEditor,
+    /// Show the function parameter hint at the caret.
+    FunctionParametersHint,
+    /// Show the previous overload in the active hint.
+    FunctionParametersPrevHint,
+    /// Show the next overload in the active hint.
+    FunctionParametersNextHint,
     MacroRecord,
     MacroPlay,
     Compare,
@@ -313,8 +319,9 @@ pub fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap
         KeyBinding::new("ctrl-f2", editor_view::ToggleBookmark, None),
         KeyBinding::new("f2", editor_view::NextBookmark, None),
         KeyBinding::new("shift-f2", editor_view::PrevBookmark, None),
-        KeyBinding::new("alt-down", editor_view::NextChange, None),
-        KeyBinding::new("alt-up", editor_view::PrevChange, None),
+        KeyBinding::new("ctrl-shift-space", editor_view::FunctionCallTip, None),
+        KeyBinding::new("alt-up", editor_view::FunctionCallTipPrev, None),
+        KeyBinding::new("alt-down", editor_view::FunctionCallTipNext, None),
         KeyBinding::new("alt-p", editor_view::TogglePreview, None),
         KeyBinding::new("ctrl-shift-z", editor_view::Redo, None),
         KeyBinding::new("alt-left", NavigateBack, None),

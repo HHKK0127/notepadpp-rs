@@ -310,6 +310,14 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
 
+### M35: パラメータヒント（関数シグネチャ情報）
+- `npp-core::signatures` を追加し、上流 `autoCompletion/<lang>.xml` 形式（`Environment` / `KeyWord func="yes"` / `Overload` / `Param`）のパーサと `<config_dir>/{autoCompletion,APIs}/<lang>.xml` ローダを実装。`<Environment>` の `ignoreCase` / `startFunc` / `stopFunc` / `paramSeparator` / `terminal` / `additionalWordChar` を解釈し、前後括弧・文字列・ネスト・終端を上流 `FunctionCallTip.cpp` と同じ規則で解析する `call_context_at`、引数数からオーバーロードを選ぶ `choose_overload_index`、現在の引数を強調したシグネチャを組み立てる `format_call_tip` を追加。
+- API XML が無い言語・UDL や API に無い関数向けのフォールバックとして、現在文書の関数定義（最大 16 行 / 2048 バイトの複数行引数リスト対応）からシグネチャを抽出する `extract_signatures` を追加。Python / Rust / Go / JavaScript / TypeScript / PHP / Ruby / Lua / Pascal（`;` 区切り）/ VB / Swift / C・C++・C#・Java・D 系 / 汎用の定義を解析し、ネストした括弧・文字列内カンマ・行コメントを扱う。文書 200 万文字超または Large File Restriction の `allowAutoCompletion` 無効時は抽出をスキップする。
+- `EditorView` に `auto_completion_func_params`（config.xml `funcParams`）の反映、入力時の自動更新（`(` / `,` / 表示中、IME・複数文字入力・自動クローズ経路を含む）、単語補完の抑止、Large File Restriction の `allowAutoCompletion` 連動（手動ヒントは API XML のみ Large File でも可）、Esc / 通常編集 / 言語変更でのクローズ、現在引数の強調・オーバーロード件数・説明付きポップアップ（フォントサイズ追従）、Edit メニューの Function Parameters Hint（Ctrl+Shift+Space）と Previous/Next Hint（Alt+Up/Down、ヒント非表示時または単一オーバーロード時は変更履歴移動へフォールバック）を追加。`docs/lang.example.json` にローカライズを追加。
+- API XML ローダは `<config_dir>/{autoCompletion,APIs}` からモデル名・UDL 名・接頭辞・別名で探索し、共有 lexer 名による誤ロードを避ける。ルート構造（`NotepadPlus` / `AutoComplete`）を検証し、関数定義を含まない XML は次の候補へスキップする。
+- テストで API XML 解析（`Environment`・オーバーロード・不正ノード許容・非 API 文書の拒否）、設定ディレクトリ読み込み（候補フォールバック・lexer 誤ロード防止・別名）、文字列/ネスト/終端を含む呼び出し解析、オーバーロード選択、引数分割、文書抽出（C++ 修飾メソッド/コンストラクタ、Python/Rust/PHP のネスト、Ruby 括弧付き/なし、Lua、Pascal、VB、TS ジェネリクス、複数行、コメント巻き込み防止）、ヒント整形と強調範囲を検証。
+- 残差: API XML は同梱せず、ユーザーが `<config_dir>/autoCompletion/` へ配置したものを読む。コールチップのクリックによるオーバーロード切替は未対応（メニュー / キーで操作）。
+
 ### M34: カスタム tabContextMenu.xml の Doc ID 拡張
 - 既定のタブ右クリックメニューは上流と同じく Doc ID 項目を含めないまま、カスタム `tabContextMenu.xml` の `MenuItemName="Copy Document ID"` を移植版拡張として解決できるよう、カスタムメニュー構築時の lookup に `copy_doc_id` 行（`TabMenuAction::CopyDocId`）を注入する。`ItemNameAs` によるラベル上書き、`FolderName` による既存/新規サブメニュー配置、`id="0"` 区切りに対応し、未指定なら既定メニューに現れない。
 - テストで XML の `Copy Document ID` キー解決、未知項目の無視、拡張行のアクション/ラベルを検証。`docs/tabContextMenu.example.xml` に移植版拡張の例を追記。

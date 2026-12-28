@@ -208,6 +208,63 @@
   アイコン表示、未知の XML 要素・属性の保持）
 ```
 
+## パラメータヒント / Auto-Completion（照合済み: 2026-12-28）
+
+```text
+一致させた項目
+- 上流 FunctionCallTip.cpp / AutoCompletion.cpp 相当:
+  <config_dir>/autoCompletion/<lang>.xml（無ければ <config_dir>/APIs/<lang>.xml）の
+  AutoComplete / Environment / KeyWord(name, func="yes") / Overload(retVal, descr) /
+  Param(name) を読み込む。UDL は <UserLang name> をファイル名として引く
+- キャレット直前の同一行だけをトークン化し、文字列リテラル（バックスラッシュ
+  エスケープ含む）、空白、ネストした開始/終了括弧、引数区切り、終端文字を
+  上流と同じ規則で処理する。追加ワード文字・大文字小文字設定は
+  <Environment> に従う
+- 現在の引数を強調した `retVal name(params)`、オーバーロード件数、説明を
+  ポップアップ表示する。引数番号とオーバーロード数から適合する
+  オーバーロードを選び、手動切替後も引数数に収まる間は選択を保持する
+- 入力時は `(` / `,` またはヒント表示中に更新し、関数呼び出しから外れたら
+  閉じる。IME 入力（変換中・確定）と複数文字入力でも表示中のヒントを
+  維持・更新する。function parameter hint 設定（config.xml `funcParams`）が
+  OFF のとき自動表示しない（表示中の更新は継続）。Large File Restriction の
+  `allowAutoCompletion` は自動入力を制御し、文書抽出フォールバックは
+  `allowAutoCompletion` 無効時と 200 万文字超の文書でスキップする。手動の
+  Function Parameters Hint は上流同様、Large File Restriction 中でも
+  API XML に一致する関数のヒントは表示できる。ヒント表示中は同じ入力に
+  対する単語自動補完を抑止する
+- Edit メニュー: Function Parameters Hint（Ctrl+Shift+Space / 上流
+  IDM_EDIT_FUNCCALLTIP）、Previous Hint（Alt+Up / 同 PREVIOUS）、Next Hint
+  （Alt+Down / 同 NEXT）。オーバーロードが複数あるヒント表示中は前後へ
+  切替える。Esc で閉じる。文字入力以外の編集やキャレット移動で閉じる
+- config.xml `<GUIConfig name="auto-completion" funcParams="...">` と
+  Preferences の設定は既存の `npp-core::config` 経由で相互変換する
+
+移植版拡張 / 意図的な差分
+- API XML は同梱しない。上流 installer の APIs/*.xml のうち関数定義を
+  含むもの（autoit / c / cobol / cpp / cs / gdscript / go / lua / perl /
+  php / python / rust / sql）を <config_dir>/autoCompletion/ へ置けば
+  利用できる。上流は実行ファイル隣の autoCompletion/ を言語名マップで
+  参照するが、本ポートは <config_dir>/{autoCompletion,APIs} をモデル名・
+  UDL 名（と小文字名）・`javascript.js` 等の接頭辞・`baanc`→`BaanC` /
+  `coffeescript`→`coffee` の別名で探し、lexer 名は使わない（共有 lexer に
+  よる他言語 XML の誤ロードを避ける）。関数定義を含まない XML はスキップする
+- API XML に該当関数が無い場合（または XML が無い言語・UDL）は、現在の
+  文書から関数定義を抽出して簡易シグネチャとして使う。最大 16 行 / 2048
+  バイトの複数行引数リスト、ネストした括弧・文字列内のカンマ・行コメントを
+  扱い、Python / Rust / Go / JavaScript / TypeScript / PHP / Ruby / Lua /
+  Pascal（引数区切り `;`）/ VB / Swift / C・C++・C#・Java・D 系 / 汎用の
+  定義に対応する。UDL は汎用 `name(args)` 形式のみ。同じ名前は
+  オーバーロードとしてまとめる。上流は API XML に無い関数を補完しないため、
+  この点は移植版拡張
+- Alt+Up / Alt+Down は上流ではヒント非表示時に何もしないが、本ポートは
+  従来の変更履歴移動（Next/Prev Change）へフォールバックする。ヒント表示中
+  でもオーバーロードが 1 つだけの場合はフォールバックする
+- 上流の 1 行 256 バイト上限（FunctionCallTip.cpp の maxLen）は設けない。
+  `retVal` が空のとき上流は先頭に空白を出すが本ポートは省く。設定で
+  function parameter hints を OFF にした時点で表示中のヒントを閉じる
+- ヒントのクリックによるオーバーロード切替は未対応（メニュー / キーで操作）
+```
+
 ## 意図的な独自差分
 
 ```text
@@ -226,7 +283,8 @@
   ハイライトする（`stylers.model.xml` に定義の無い言語は内蔵フォールバック色）。
   `data:` URI 画像と完全な TeX/KaTeX 互換は残差
 - Backup on save (.bak) / Auto-Completion 詳細（候補ソース、最小文字数、
-  Enter 確定、ペア別自動挿入）を実装済み。パラメータヒントは上流の
-  プラグイン由来シグネチャ情報が本ポートに無いため未対応
+  Enter 確定、ペア別自動挿入、パラメータヒント）を実装済み。パラメータヒントは
+  上流の `autoCompletion/*.xml` を同梱せず、ユーザー配置の XML が無い場合は
+  現在文書の関数定義からシグネチャを抽出する移植版拡張
 - タブバーのアクティブ上部バー色はテーマのアクセント色を使用（上流は固定色）
 ```

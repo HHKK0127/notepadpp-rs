@@ -11,11 +11,15 @@ use gpui::{
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
     GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Style, Styled, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
+    ScrollEvent, ShapedLine, SharedString, Style, Styled, StyledText, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use npp_core::config::HighlightActiveLineMode;
-use npp_core::{LexState, Lexer, LexerStyle, StyleTable, Token};
+use npp_core::{
+    ApiEnvironment, ApiFile, FunctionOverload, FunctionSignature, Language, LexState, Lexer,
+    LexerStyle, StyleTable, Token,
+};
 use npp_editor::{EditorState, MacroStep, Motion};
 
 use crate::theme;
@@ -64,6 +68,9 @@ actions!(
         MoveLineDown,
         MatchBracket,
         DismissCompletion,
+        FunctionCallTip,
+        FunctionCallTipPrev,
+        FunctionCallTipNext,
         ToggleFold,
         FoldAll,
         UnfoldAll,
@@ -131,6 +138,9 @@ pub const SCROLLBAR_WIDTH: f32 = 12.0;
 pub const PAGE_LINES: usize = 30;
 /// Extra lines shaped above/below the viewport to smooth scrolling.
 const OVERSCAN_LINES: usize = 2;
+/// Documents larger than this many characters skip the extracted-signature
+/// fallback (API XML lookups still work).
+const DOCUMENT_SIGNATURE_CHAR_LIMIT: usize = 2 * 1024 * 1024;
 
 pub struct EditorView {
     pub state: EditorState,
@@ -256,6 +266,8 @@ pub struct EditorView {
     completion_source: npp_core::config::AutoCompletionSource,
     /// Show a brief autocomplete candidate list.
     completion_brief: bool,
+    /// Show function parameter hints while typing calls.
+    auto_completion_func_params: bool,
     /// Allow scrolling past the last line.
     scroll_beyond_last_line: bool,
     /// Column number for the edge/print-margin indicator (0 = disabled).
@@ -284,6 +296,12 @@ pub struct EditorView {
     word_cache: Option<WordCache>,
     /// The open autocomplete popup, if any.
     completion: Option<Completion>,
+    /// The open parameter hint, if any.
+    call_tip: Option<CallTip>,
+    /// Cached API signature file for the active language/UDL.
+    signature_cache: Option<SignatureCache>,
+    /// Cached signatures extracted from the current document.
+    document_signature_cache: Option<DocumentSignatureCache>,
     /// Folded region start lines.
     collapsed: std::collections::BTreeSet<usize>,
     /// Cached fold regions `(start_line, end_line)` per document version.
@@ -397,6 +415,51 @@ struct Completion {
     selected: usize,
 }
 
+/// An open function-parameter hint (calltip).
+#[derive(Clone)]
+struct CallTip {
+    /// Function name as typed in the document.
+    function_name: String,
+    /// Overloads of the matched function.
+    overloads: Vec<FunctionOverload>,
+    /// Highlighted overload, also cycled by the user.
+    overload_index: usize,
+    /// 0-based active parameter index.
+    param_index: usize,
+    /// Call syntax matching the active language/API file.
+    env: ApiEnvironment,
+    /// Language the signature was resolved for.
+    language: Language,
+    /// UDL revision the signature was resolved for.
+    udl_rev: u64,
+}
+
+impl CallTip {
+    fn matches_function(&self, name: &str) -> bool {
+        if self.env.ignore_case {
+            self.function_name.eq_ignore_ascii_case(name)
+        } else {
+            self.function_name == name
+        }
+    }
+}
+
+/// API signature file cache for the active language/UDL.
+struct SignatureCache {
+    language: Language,
+    udl_rev: u64,
+    api: Option<ApiFile>,
+}
+
+/// Signatures extracted from the current document (fallback when no API
+/// entry matches the called function).
+struct DocumentSignatureCache {
+    language: Language,
+    udl_rev: u64,
+    version: u64,
+    signatures: Vec<FunctionSignature>,
+}
+
 impl Default for LexCache {
     fn default() -> Self {
         Self {
@@ -491,6 +554,7 @@ impl EditorView {
             completion_ignore_numbers: true,
             completion_source: npp_core::config::AutoCompletionSource::Both,
             completion_brief: false,
+            auto_completion_func_params: true,
             word_wrap: false,
             word_wrap_requested: false,
             large_file_policy: npp_core::config::LargeFilePolicy::unrestricted(),
@@ -504,6 +568,9 @@ impl EditorView {
             lex_cache: LexCache::default(),
             word_cache: None,
             completion: None,
+            call_tip: None,
+            signature_cache: None,
+            document_signature_cache: None,
             collapsed: std::collections::BTreeSet::new(),
             fold_cache: None,
             fold_rev: 0,
@@ -537,6 +604,9 @@ impl EditorView {
         self.context_menu = None;
         self.context_suggestions.clear();
         self.completion = None;
+        self.call_tip = None;
+        self.signature_cache = None;
+        self.document_signature_cache = None;
         self.collapsed.clear();
         self.fold_cache = None;
         self.fold_rev += 1;
@@ -724,6 +794,18 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Enable or disable automatic function parameter hints while typing.
+    pub fn set_auto_completion_func_params(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.auto_completion_func_params == on {
+            return;
+        }
+        self.auto_completion_func_params = on;
+        if !on {
+            self.call_tip = None;
+        }
+        cx.notify();
+    }
+
     /// Set smart-highlight matching options and recompute the highlight.
     #[allow(clippy::too_many_arguments)]
     pub fn set_smart_highlight_options(
@@ -770,6 +852,9 @@ impl EditorView {
             if !auto_completion {
                 self.completion = None;
             }
+        }
+        if !policy.auto_completion_allowed {
+            self.call_tip = None;
         }
         self.clickable_link_enabled =
             self.clickable_link_requested && policy.clickable_link_allowed;
@@ -1006,6 +1091,222 @@ impl EditorView {
         }
     }
 
+    /// Ensure the API signature file for the active language/UDL is loaded.
+    fn ensure_signature_cache(&mut self) {
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        if let Some(cache) = &self.signature_cache
+            && cache.language == language
+            && cache.udl_rev == udl_rev
+        {
+            return;
+        }
+        let udl_name = self.udl.as_ref().map(|udl| udl.name.clone());
+        let api = npp_core::load_api_file(
+            &npp_core::Config::config_dir(),
+            language,
+            udl_name.as_deref(),
+        );
+        self.signature_cache = Some(SignatureCache {
+            language,
+            udl_rev,
+            api,
+        });
+        self.document_signature_cache = None;
+    }
+
+    /// Call syntax for the active language (API environment or defaults).
+    fn call_tip_environment(&mut self) -> ApiEnvironment {
+        self.ensure_signature_cache();
+        self.signature_cache
+            .as_ref()
+            .and_then(|cache| cache.api.as_ref())
+            .map(|api| api.environment.clone())
+            .unwrap_or_else(|| npp_core::default_environment_for(self.state.language()))
+    }
+
+    /// Look up a function's overloads: API XML first, then definitions in the
+    /// current document.
+    fn lookup_overloads(
+        &mut self,
+        function_name: &str,
+        env: &ApiEnvironment,
+    ) -> Option<Vec<FunctionOverload>> {
+        self.ensure_signature_cache();
+        let api_overloads = self
+            .signature_cache
+            .as_ref()
+            .and_then(|cache| cache.api.as_ref())
+            .and_then(|api| api.overloads_for(function_name))
+            .map(|overloads| overloads.to_vec());
+        if api_overloads.is_some() {
+            return api_overloads;
+        }
+        let language = self.state.language();
+        if self.udl.is_none() && language == Language::plain() {
+            return None;
+        }
+        if !self.large_file_policy.auto_completion_allowed
+            || self.state.char_len() > DOCUMENT_SIGNATURE_CHAR_LIMIT
+        {
+            return None;
+        }
+        let udl_rev = self.udl_rev;
+        let version = self.state.version();
+        let cache_fresh = self.document_signature_cache.as_ref().is_some_and(|cache| {
+            cache.language == language && cache.udl_rev == udl_rev && cache.version == version
+        });
+        if !cache_fresh {
+            let text = self.state.text();
+            let signatures = npp_core::extract_signatures(&text, language);
+            self.document_signature_cache = Some(DocumentSignatureCache {
+                language,
+                udl_rev,
+                version,
+                signatures,
+            });
+        }
+        let found = self.document_signature_cache.as_ref().and_then(|cache| {
+            npp_core::find_signature(&cache.signatures, function_name, env.ignore_case).or_else(
+                || {
+                    // Dotted languages (e.g. Python) parse `obj.method` as one
+                    // identifier; match the method definition when present.
+                    if env.additional_word_chars.contains('.')
+                        && let Some((_, method)) = function_name.rsplit_once('.')
+                    {
+                        npp_core::find_signature(&cache.signatures, method, env.ignore_case)
+                    } else {
+                        None
+                    }
+                },
+            )
+        });
+        found.map(|signature| signature.overloads.clone())
+    }
+
+    /// Recompute the parameter hint at the caret. Returns whether a hint is
+    /// shown (used to suppress word completion while typing arguments).
+    fn recompute_parameter_hint(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.state.has_extra_carets() {
+            let had = self.call_tip.take().is_some();
+            if had {
+                cx.notify();
+            }
+            return false;
+        }
+        let env = self.call_tip_environment();
+        let (line, col) = self.state.line_col();
+        let line_text = self.state.line(line).unwrap_or_default();
+        let prefix: String = line_text.chars().take(col).collect();
+        let Some((function_name, param_index)) = npp_core::call_context_at(&prefix, &env) else {
+            let had = self.call_tip.take().is_some();
+            if had {
+                cx.notify();
+            }
+            return false;
+        };
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        let reusable = self.call_tip.as_ref().is_some_and(|tip| {
+            tip.language == language
+                && tip.udl_rev == udl_rev
+                && tip.env == env
+                && tip.matches_function(&function_name)
+        });
+        if reusable {
+            if let Some(tip) = self.call_tip.as_mut() {
+                tip.function_name = function_name;
+                tip.param_index = param_index;
+                let overload_index = npp_core::choose_overload_index(
+                    &tip.overloads,
+                    param_index,
+                    tip.overload_index,
+                );
+                tip.overload_index = overload_index;
+            }
+        } else {
+            let Some(overloads) = self.lookup_overloads(&function_name, &env) else {
+                let had = self.call_tip.take().is_some();
+                if had {
+                    cx.notify();
+                }
+                return false;
+            };
+            if overloads.is_empty() {
+                let had = self.call_tip.take().is_some();
+                if had {
+                    cx.notify();
+                }
+                return false;
+            }
+            let overload_index = npp_core::choose_overload_index(&overloads, param_index, 0);
+            self.call_tip = Some(CallTip {
+                function_name,
+                overloads,
+                overload_index,
+                param_index,
+                env,
+                language,
+                udl_rev,
+            });
+        }
+        self.completion = None;
+        cx.notify();
+        true
+    }
+
+    /// Update the hint after a typed character, following upstream's
+    /// `AutoCompletion::update` gating.
+    fn on_parameter_hint_input(&mut self, ch: char, cx: &mut Context<Self>) -> bool {
+        if self.macro_recording || self.macro_playing {
+            if self.call_tip.take().is_some() {
+                cx.notify();
+            }
+            return false;
+        }
+        if !self.large_file_policy.auto_completion_allowed {
+            if self.call_tip.take().is_some() {
+                cx.notify();
+            }
+            return false;
+        }
+        if !self.auto_completion_func_params && self.call_tip.is_none() {
+            return false;
+        }
+        if self.state.has_extra_carets() {
+            if self.call_tip.take().is_some() {
+                cx.notify();
+            }
+            return false;
+        }
+        let env = self.call_tip_environment();
+        if self.call_tip.is_none() && ch != env.start && ch != env.param {
+            return false;
+        }
+        self.recompute_parameter_hint(cx)
+    }
+
+    /// Show/refresh the hint on demand (`Function Parameters Hint`).
+    fn show_parameter_hint_manual(&mut self, cx: &mut Context<Self>) {
+        self.recompute_parameter_hint(cx);
+    }
+
+    /// Cycle the displayed overload (wrapping) and keep it fitting the
+    /// current parameter count like upstream `FunctionCallTip::showCalltip`.
+    fn shift_parameter_hint(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(tip) = self.call_tip.as_mut() else {
+            return;
+        };
+        let count = tip.overloads.len();
+        if count == 0 {
+            return;
+        }
+        let proposed = ((tip.overload_index as isize + delta).rem_euclid(count as isize)) as usize;
+        let fitted = npp_core::choose_overload_index(&tip.overloads, tip.param_index, proposed);
+        tip.overload_index = fitted;
+        cx.notify();
+    }
+
     /// Start/stop macro recording. Starting clears any previous recording.
     pub fn toggle_macro_recording(&mut self, cx: &mut Context<Self>) {
         if self.macro_recording {
@@ -1232,6 +1533,17 @@ impl EditorView {
     }
 
     /// Set (or clear) the active User Defined Language.
+    /// Drop cached signature data and any visible hint after a language
+    /// switch so hidden state cannot capture Alt+Up/Down.
+    pub fn reset_parameter_hint_state(&mut self, cx: &mut Context<Self>) {
+        let had_tip = self.call_tip.take().is_some();
+        self.signature_cache = None;
+        self.document_signature_cache = None;
+        if had_tip {
+            cx.notify();
+        }
+    }
+
     /// Update the UI localization used by the editor's context menu.
     pub fn set_localization(&mut self, loc: npp_core::Localization, cx: &mut Context<Self>) {
         if self.loc != loc {
@@ -1247,6 +1559,9 @@ impl EditorView {
         self.lex_cache.udl_rev = u64::MAX;
         self.lex_cache.states.clear();
         self.word_cache = None;
+        self.call_tip = None;
+        self.signature_cache = None;
+        self.document_signature_cache = None;
         self.font_language = None;
         self.font_udl_rev = u64::MAX;
         cx.notify();
@@ -1780,6 +2095,7 @@ impl EditorView {
     /// Invalidate caches after a programmatic text modification.
     pub fn after_programmatic_change(&mut self, cx: &mut Context<Self>) {
         self.completion = None;
+        self.call_tip = None;
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
@@ -1798,7 +2114,19 @@ impl EditorView {
     }
 
     fn after_edit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.after_edit_with_hint(window, cx, true);
+    }
+
+    fn after_edit_with_hint(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        clear_call_tip: bool,
+    ) {
         self.completion = None;
+        if clear_call_tip {
+            self.call_tip = None;
+        }
         self.refresh_smart_highlight();
         self.ensure_cursor_visible();
         window.notify_text_input_changed(&self.focus_handle);
@@ -1815,6 +2143,17 @@ impl EditorView {
         self.collapsed.clear();
         self.fold_rev += 1;
         self.after_edit(window, cx);
+    }
+
+    /// Text input changed while editing: preserve the calltip so it can be
+    /// updated for the typed character (upstream `AutoCompletion::update`).
+    fn after_text_input_change(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.search_matches.clear();
+        self.search_current = None;
+        self.mark_matches.clear();
+        self.collapsed.clear();
+        self.fold_rev += 1;
+        self.after_edit_with_hint(window, cx, false);
     }
 
     fn clamp_scroll(&mut self) {
@@ -2179,6 +2518,8 @@ impl EditorView {
             cx.notify();
         } else if self.completion.is_some() {
             self.dismiss_completion(cx);
+        } else if self.call_tip.take().is_some() {
+            cx.notify();
         } else {
             // Preserve the global "Escape closes the panel" behavior.
             window.dispatch_action(Box::new(crate::app::ClosePanel), cx);
@@ -2338,6 +2679,57 @@ impl EditorView {
     ) {
         self.show_markdown_preview = !self.show_markdown_preview;
         cx.notify();
+    }
+
+    fn on_function_call_tip(
+        &mut self,
+        _: &FunctionCallTip,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_parameter_hint_manual(cx);
+    }
+
+    /// Whether the visible hint belongs to the current language and offers
+    /// more than one overload to cycle through.
+    fn parameter_hint_can_cycle(&self) -> bool {
+        self.call_tip.as_ref().is_some_and(|tip| {
+            tip.language == self.state.language()
+                && tip.udl_rev == self.udl_rev
+                && tip.overloads.len() > 1
+        })
+    }
+
+    fn on_function_call_tip_prev(
+        &mut self,
+        _: &FunctionCallTipPrev,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.parameter_hint_can_cycle() {
+            self.shift_parameter_hint(-1, cx);
+        } else {
+            if self.call_tip.take().is_some() {
+                cx.notify();
+            }
+            self.on_prev_change(&PrevChange, window, cx);
+        }
+    }
+
+    fn on_function_call_tip_next(
+        &mut self,
+        _: &FunctionCallTipNext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.parameter_hint_can_cycle() {
+            self.shift_parameter_hint(1, cx);
+        } else {
+            if self.call_tip.take().is_some() {
+                cx.notify();
+            }
+            self.on_next_change(&NextChange, window, cx);
+        }
     }
 
     /// Move the caret to the start of `line` and reveal it.
@@ -3043,7 +3435,10 @@ impl EntityInputHandler for EditorView {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
-        self.after_edit(window, cx);
+        self.after_text_input_change(window, cx);
+        if self.call_tip.is_some() {
+            self.recompute_parameter_hint(cx);
+        }
     }
 
     fn replace_text_in_range(
@@ -3083,7 +3478,10 @@ impl EntityInputHandler for EditorView {
             if self.state.skip_closer(ch) {
                 self.record(MacroStep::Motion(Motion::Right, false));
                 self.marked_range = None;
-                self.after_content_change(window, cx);
+                self.after_text_input_change(window, cx);
+                if !self.on_parameter_hint_input(ch, cx) {
+                    self.call_tip = None;
+                }
                 return;
             }
             let close = match ch {
@@ -3099,7 +3497,8 @@ impl EntityInputHandler for EditorView {
                 self.record(MacroStep::Insert(close.to_string()));
                 self.record(MacroStep::Motion(Motion::Left, false));
                 self.marked_range = None;
-                self.after_content_change(window, cx);
+                self.after_text_input_change(window, cx);
+                self.on_parameter_hint_input(ch, cx);
                 return;
             }
         }
@@ -3117,11 +3516,17 @@ impl EntityInputHandler for EditorView {
             self.state.insert_str_multi(new_text);
         }
         self.marked_range = None;
-        self.after_content_change(window, cx);
-        if let Some(ch) = single
-            && (ch.is_alphanumeric() || ch == '_')
-        {
-            self.refresh_completion(cx);
+        if let Some(ch) = new_text.chars().last() {
+            self.after_text_input_change(window, cx);
+            let hint_shown = self.on_parameter_hint_input(ch, cx);
+            if !hint_shown && single.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                self.refresh_completion(cx);
+            } else if hint_shown {
+                self.completion = None;
+                cx.notify();
+            }
+        } else {
+            self.after_content_change(window, cx);
         }
     }
 
@@ -3156,7 +3561,12 @@ impl EntityInputHandler for EditorView {
             let e = marked_start + utf16_offset_to_char(new_text, sel.end);
             self.state.set_selection(s, e);
         }
-        self.after_content_change(window, cx);
+        self.after_text_input_change(window, cx);
+        if let Some(ch) = new_text.chars().last() {
+            self.on_parameter_hint_input(ch, cx);
+        } else if self.call_tip.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn bounds_for_range(
@@ -3222,6 +3632,47 @@ impl Render for EditorView {
         } else {
             None
         };
+        let viewport_w = self.viewport_width.as_f32();
+        let viewport_h = self.viewport_height.as_f32();
+        let call_tip_popup = if let Some(tip) = self
+            .call_tip
+            .as_ref()
+            .filter(|tip| tip.language == self.state.language() && tip.udl_rev == self.udl_rev)
+        {
+            if let Some(overload) = tip
+                .overloads
+                .get(tip.overload_index)
+                .or_else(|| tip.overloads.first())
+            {
+                let text = npp_core::format_call_tip(
+                    &tip.function_name,
+                    overload,
+                    &tip.env,
+                    tip.param_index,
+                );
+                let overload_label = if tip.overloads.len() > 1 {
+                    let mut label = self.loc.get("calltip.overload").to_string();
+                    label = label.replacen("{}", &(tip.overload_index + 1).to_string(), 1);
+                    label = label.replacen("{}", &tip.overloads.len().to_string(), 1);
+                    Some(label)
+                } else {
+                    None
+                };
+                Some(render_call_tip_popup(
+                    text,
+                    overload_label,
+                    self.completion_anchor(),
+                    viewport_w,
+                    viewport_h,
+                    editor_font(&self.font_family),
+                    px((self.font_size * self.zoom).max(11.0)),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
@@ -3241,6 +3692,9 @@ impl Render for EditorView {
             .on_action(cx.listener(Self::on_move_line_down))
             .on_action(cx.listener(Self::on_match_bracket))
             .on_action(cx.listener(Self::on_dismiss_completion))
+            .on_action(cx.listener(Self::on_function_call_tip))
+            .on_action(cx.listener(Self::on_function_call_tip_prev))
+            .on_action(cx.listener(Self::on_function_call_tip_next))
             .on_action(cx.listener(Self::on_toggle_fold))
             .on_action(cx.listener(Self::on_fold_all))
             .on_action(cx.listener(Self::on_unfold_all))
@@ -3319,6 +3773,7 @@ impl Render for EditorView {
                 div().size_full().child(EditorElement { view: cx.entity() })
             })
             .children(completion_popup)
+            .children(call_tip_popup)
             .children(self.render_context_menu(cx))
     }
 }
@@ -3458,6 +3913,180 @@ fn render_completion_popup(
         .flex()
         .flex_col()
         .children(rows)
+        .into_any_element()
+}
+
+// ---- function parameter hint popup --------------------------------------
+
+fn call_tip_styled_text(
+    text: &npp_core::CallTipText,
+    font: Font,
+    normal_color: Hsla,
+    highlight_color: Hsla,
+) -> StyledText {
+    let make_run = |len: usize, color: Hsla, weight: gpui::FontWeight| TextRun {
+        len,
+        font: Font {
+            weight,
+            ..font.clone()
+        },
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let signature = &text.signature;
+    let mut runs = Vec::new();
+    if let Some(range) = &text.highlight
+        && range.start <= range.end
+        && range.end <= signature.len()
+        && signature.is_char_boundary(range.start)
+        && signature.is_char_boundary(range.end)
+    {
+        if range.start > 0 {
+            runs.push(make_run(
+                range.start,
+                normal_color,
+                gpui::FontWeight::NORMAL,
+            ));
+        }
+        if range.end > range.start {
+            runs.push(make_run(
+                range.end - range.start,
+                highlight_color,
+                gpui::FontWeight::BOLD,
+            ));
+        }
+        if range.end < signature.len() {
+            runs.push(make_run(
+                signature.len() - range.end,
+                normal_color,
+                gpui::FontWeight::NORMAL,
+            ));
+        }
+    } else if !signature.is_empty() {
+        runs.push(make_run(
+            signature.len(),
+            normal_color,
+            gpui::FontWeight::NORMAL,
+        ));
+    }
+    StyledText::new(signature.clone()).with_runs(runs)
+}
+
+fn call_tip_text_units(text: &str) -> f32 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1.0 } else { 1.8 })
+        .sum()
+}
+
+/// Build the highlighted parameter-hint popup near `anchor`.
+#[allow(clippy::too_many_arguments)]
+fn render_call_tip_popup(
+    text: npp_core::CallTipText,
+    overload_label: Option<String>,
+    anchor: Point<Pixels>,
+    viewport_w: f32,
+    viewport_h: f32,
+    font: Font,
+    font_size: Pixels,
+) -> gpui::AnyElement {
+    let font_px = font_size.as_f32();
+    let line_height = (font_px * 1.5).max(16.0);
+    let label_font = (font_px * 0.85).max(10.0);
+    let description_font = (font_px * 0.9).max(10.0);
+    let char_width = font_px * 0.6;
+    let has_label = overload_label.is_some();
+    let signature_units = call_tip_text_units(&text.signature);
+    let description_units = text
+        .description
+        .lines()
+        .map(call_tip_text_units)
+        .fold(0.0_f32, f32::max);
+    let label_units = overload_label
+        .as_deref()
+        .map(call_tip_text_units)
+        .unwrap_or(0.0);
+    let longest = signature_units
+        .max(description_units)
+        .max(label_units)
+        .max(12.0);
+    let max_w = (viewport_w - 12.0).max(120.0);
+    let width = (longest * char_width + 24.0).clamp(120.0, max_w);
+    let content_w = (width - 20.0).max(1.0);
+    let description_lines: f32 = if text.description.is_empty() {
+        0.0
+    } else {
+        text.description
+            .lines()
+            .map(|line| {
+                let units = call_tip_text_units(line).max(1.0);
+                (units * char_width / content_w).ceil().max(1.0)
+            })
+            .sum()
+    };
+    let label_height = if has_label {
+        label_font * 1.3 + 2.0
+    } else {
+        0.0
+    };
+    let description_height = if text.description.is_empty() {
+        0.0
+    } else {
+        description_lines * description_font * 1.35 + 2.0
+    };
+    let height = 12.0 + line_height + label_height + description_height;
+    let x = anchor.x.as_f32().clamp(0.0, (viewport_w - width).max(0.0));
+    let below = anchor.y.as_f32();
+    let y = if below + height <= viewport_h {
+        below
+    } else {
+        (below - height - line_height).max(0.0)
+    }
+    .clamp(0.0, (viewport_h - height).max(0.0));
+
+    let normal_color: Hsla = rgb(theme::text_muted()).into();
+    let highlight_color: Hsla = rgb(theme::accent()).into();
+    let signature = call_tip_styled_text(&text, font, normal_color, highlight_color);
+    let mut content = div().flex().flex_col().gap(px(2.0));
+    if let Some(label) = overload_label {
+        content = content.child(
+            div()
+                .text_size(px(label_font))
+                .text_color(rgb(theme::text_muted()))
+                .whitespace_nowrap()
+                .child(label),
+        );
+    }
+    content = content.child(
+        div()
+            .text_size(px(font_px))
+            .whitespace_nowrap()
+            .child(signature),
+    );
+    if !text.description.is_empty() {
+        content = content.child(
+            div()
+                .text_size(px(description_font))
+                .text_color(rgb(theme::text_muted()))
+                .whitespace_normal()
+                .child(text.description),
+        );
+    }
+    div()
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(width))
+        .px(px(10.0))
+        .py(px(6.0))
+        .bg(rgb(theme::panel_bg()))
+        .border_1()
+        .border_color(rgb(theme::accent()))
+        .rounded(px(3.0))
+        .overflow_hidden()
+        .text_color(rgb(theme::text()))
+        .child(content)
         .into_any_element()
 }
 
@@ -4782,6 +5411,55 @@ mod tests {
         assert_eq!(virtual_columns_from_extra_width(15.0, 10.0), 2);
         assert_eq!(virtual_columns_from_extra_width(26.0, 10.0), 3);
         assert_eq!(virtual_columns_from_extra_width(10.0, 0.0), 0);
+    }
+
+    #[test]
+    fn call_tip_name_matching_follows_environment_case() {
+        let env = ApiEnvironment::default();
+        let tip = CallTip {
+            function_name: "foo".to_string(),
+            overloads: Vec::new(),
+            overload_index: 0,
+            param_index: 0,
+            env: env.clone(),
+            language: Language::plain(),
+            udl_rev: 0,
+        };
+        assert!(tip.matches_function("FOO"));
+        let sensitive = CallTip {
+            function_name: "foo".to_string(),
+            overloads: Vec::new(),
+            overload_index: 0,
+            param_index: 0,
+            env: ApiEnvironment {
+                ignore_case: false,
+                ..env
+            },
+            language: Language::plain(),
+            udl_rev: 0,
+        };
+        assert!(sensitive.matches_function("foo"));
+        assert!(!sensitive.matches_function("FOO"));
+    }
+
+    #[test]
+    fn call_tip_styled_text_runs_cover_signature() {
+        let font = editor_font("monospace");
+        let normal: Hsla = rgb(0x808080).into();
+        let highlight: Hsla = rgb(0x2F6FDE).into();
+        let signature = "int foo(int a, const char *日本語)";
+        let start = signature.find("const").unwrap();
+        let end = signature.find(")").unwrap();
+        for highlight_range in [None, Some(start..end), Some(0..signature.len())] {
+            let text = npp_core::CallTipText {
+                signature: signature.to_string(),
+                highlight: highlight_range,
+                description: String::new(),
+            };
+            // `StyledText::with_runs` panics unless the runs cover the exact
+            // byte length of the signature.
+            let _ = call_tip_styled_text(&text, font.clone(), normal, highlight);
+        }
     }
 
     #[test]

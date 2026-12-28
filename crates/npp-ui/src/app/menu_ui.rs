@@ -249,6 +249,15 @@ impl NotepadApp {
             MenuCommand::ToggleOutline => self.outline_open = !self.outline_open,
             MenuCommand::ToggleDocumentMap => self.document_map_open = !self.document_map_open,
             MenuCommand::ColumnEditor => self.on_open_column_editor(&OpenColumnEditor, window, cx),
+            MenuCommand::FunctionParametersHint => {
+                window.dispatch_action(Box::new(editor_view::FunctionCallTip), cx);
+            }
+            MenuCommand::FunctionParametersPrevHint => {
+                window.dispatch_action(Box::new(editor_view::FunctionCallTipPrev), cx);
+            }
+            MenuCommand::FunctionParametersNextHint => {
+                window.dispatch_action(Box::new(editor_view::FunctionCallTipNext), cx);
+            }
             MenuCommand::MacroRecord => self.macro_toggle_recording(cx),
             MenuCommand::MacroPlay => self.macro_play(window, cx),
             MenuCommand::Compare => self.on_compare(&CompareFiles, window, cx),
@@ -507,6 +516,22 @@ impl NotepadApp {
                     MenuCommand::ColumnEditor,
                     self.loc.get("menu.column_editor").to_string(),
                     "Alt+C",
+                ),
+                (MenuCommand::Separator, String::new(), ""),
+                (
+                    MenuCommand::FunctionParametersHint,
+                    self.loc.get("menu.function_params_hint").to_string(),
+                    "Ctrl+Shift+Space",
+                ),
+                (
+                    MenuCommand::FunctionParametersPrevHint,
+                    self.loc.get("menu.function_params_prev").to_string(),
+                    "Alt+Up",
+                ),
+                (
+                    MenuCommand::FunctionParametersNextHint,
+                    self.loc.get("menu.function_params_next").to_string(),
+                    "Alt+Down",
                 ),
             ],
             2 => vec![

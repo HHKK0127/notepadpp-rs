@@ -1148,6 +1148,7 @@ impl NotepadApp {
         let show_markdown_preview = self.config.show_markdown_preview;
         let show_wrap_marker = self.config.show_wrap_marker;
         let completion_brief = self.config.auto_completion_brief;
+        let auto_completion_func_params = self.config.auto_completion_func_params;
         let delimiter_left = self.config.delimiter_leftmost.clone();
         let delimiter_right = self.config.delimiter_rightmost.clone();
         let delimiter_entire = self.config.delimiter_on_entire_document;
@@ -1231,6 +1232,7 @@ impl NotepadApp {
             );
             v.set_auto_completion(auto_completion, cx);
             v.set_completion_brief(completion_brief, cx);
+            v.set_auto_completion_func_params(auto_completion_func_params, cx);
             v.set_auto_completion_min_chars(auto_completion_min_chars, cx);
             v.set_completion_enter_confirm(completion_enter_confirm, cx);
             v.set_completion_tab_confirm(completion_tab_confirm, cx);

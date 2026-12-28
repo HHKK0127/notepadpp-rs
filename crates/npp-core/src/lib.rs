@@ -34,6 +34,7 @@ pub mod position;
 pub mod project;
 pub mod remote;
 pub mod session;
+pub mod signatures;
 pub mod spell;
 pub mod style;
 pub mod tabmenu;
@@ -61,6 +62,11 @@ pub use localization::{Localization, available_languages};
 pub use logging::LogLevel;
 pub use outline::{OutlineEntry, OutlineKind, outline};
 pub use session::{Session, SessionTab};
+pub use signatures::{
+    ApiEnvironment, ApiFile, CallTipText, FunctionOverload, FunctionSignature, call_context_at,
+    choose_overload_index, default_environment_for, extract_signatures, find_signature,
+    format_call_tip, load_api_file, parse_api_xml, split_params,
+};
 pub use style::{
     LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, load_user_styles, save_user_styles,
 };
