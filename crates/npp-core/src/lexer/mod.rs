@@ -155,7 +155,7 @@ impl TokenKind {
                 "DOUBLE STRING",
             ],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING"],
-            TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER"],
+            TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],

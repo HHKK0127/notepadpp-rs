@@ -1243,7 +1243,7 @@ fn language_for_fence(info: &str) -> Option<Language> {
     }
     let lower = raw.to_ascii_lowercase();
     let alias: &str = match lower.as_str() {
-        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "js" | "jsx" | "mjs" | "cjs" => "javascript.js",
         "ts" | "tsx" => "typescript",
         "py" | "py3" => "python",
         "sh" | "shell" | "zsh" | "console" | "shellscript" => "bash",
@@ -2029,7 +2029,31 @@ mod tests {
     fn code_fences_map_aliases_and_highlight_tokens() {
         assert_eq!(
             language_for_fence("js").map(|l| l.name()),
-            Some("javascript")
+            Some("javascript.js")
+        );
+        let js = language_for_fence("js").expect("js fence");
+        assert_eq!(js.lexer(), "javascript");
+        let js_segments = highlight_code_segments(Some("js"), "const s = `hi`;");
+        assert!(
+            js_segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::TemplateString),
+            "{js_segments:?}"
+        );
+        let js_style = StyleTable::embedded()
+            .lexer(js.lexer())
+            .expect("javascript style");
+        assert_eq!(
+            js_style
+                .first_of(TokenKind::TemplateString.style_names())
+                .map(|style| style.name.as_str()),
+            Some("TEMPLATE LIT. (CLIENT)")
+        );
+        assert_eq!(
+            js_style
+                .first_of(TokenKind::Operator.style_names())
+                .map(|style| style.name.as_str()),
+            Some("SYMBOLS")
         );
         assert_eq!(language_for_fence("py").map(|l| l.name()), Some("python"));
         assert_eq!(language_for_fence("rust").map(|l| l.name()), Some("rust"));

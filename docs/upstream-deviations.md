@@ -356,12 +356,12 @@
   F TRIPLEDOUBLE へ振り分け、複数行継続でも f-string/三重引用符の状態を保持する
 - JS/TS: バッククォートテンプレートリテラルを TemplateString として扱う
   （JavaScript は TEMPLATE LIT. (CLIENT)、TypeScript は同スタイル未定義のため
-  STRING フォールバック。Go/D の raw 文字列・Shell・Ruby・Perl のバッククォートは
-  STRING のまま）
+  STRING フォールバック。Markdown の js/jsx/mjs/cjs フェンスは javascript.js へ
+  解決し、演算子は SYMBOLS スタイルを使う。Go/D の raw 文字列・Shell・Ruby・Perl の
+  バッククォートは STRING のまま）
 
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。PEP 614 の任意式デコレータ、
-  Markdown の js フェンスへの TEMPLATE LIT. 適用（既存 lexer マップにより STRING）、
   言語別の演算子・型の細かな色分け、CSS 以外の専用レクサー状態、埋め込み <style>
   内の CSS 専用スタイル適用は未対応。HTML/XML の = は OPERATOR スタイルが無いため
   既定色、ENTITY 色は既定色 (000000) のまま
