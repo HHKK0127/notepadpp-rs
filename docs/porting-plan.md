@@ -142,7 +142,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - UI 言語の切替: `lang/*.json` を列挙して選択し `config.lang` に保存
 
 ### M12: 出力・UI の完成（完了）
-- 印刷: 依存なしの PDF 1.4 ライタ（`npp-core::pdf`）で A4・Courier 10pt・自動折り返し・複数ページを生成し、システムのビューアで開く。印刷プレビューも追加
+- 印刷: PDF 1.4 ライタ（`npp-core::pdf`）で A4・Courier 10pt・自動折り返し・複数ページを生成し、システムのビューアで開く。印刷プレビューも追加
 - ズーム: エディタのフォントと行高を 40%〜400% で拡大縮小（Ctrl+= / Ctrl+- / Ctrl+0 / Ctrl+ホイール）
 - タブ操作: ピン留め・タブ色のサイクル・幅に応じた複数行折り返し
 - ドキュメントマップの改良: 行長の横棒から代表行テキストの縮小描画へ
@@ -310,10 +310,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目（構文色なしのプレーンテキスト）と総ページ数を表示。
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
-- ヘッダー/フッターフォント名・スタイルを標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic）へマップし、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は CJK Type0 フォールバックで描画。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
+- 本文はエディタフォント（`PrintContext::font_family`）、ヘッダー/フッターは設定フォント名・スタイルをシステムフォントから `fontdb`/`ttf-parser` で解決して TrueType 埋め込み（`/CIDFontType2` + `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、グリフ ID 描画）。TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフは CJK Type0 または標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）へフォールバック。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 構文トークン色: `PrintContext::syntax_lines`（`PrintSpan`）を追加し、`EditorView::print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから行ごとの前景色ランを生成。printOption 0/3 では PDF 本文をトークン色で描画し（タブ展開・折り返し・フォームフィード改ページでも色を保持）、1/2 は単色にする。テストでモード 0/3 の色反映・モード 2 の無視・タブ展開を検証。
-- 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。
+- 残差: フォントサブセット化（現状はフォントファイル全体を埋め込み。TTC/CFF/可変フォントは標準フォント代替）。
 
 ### M37: UI 文字列のローカライズ網羅
 - `crates/npp-ui/src/**` のユーザー可視文字列を棚卸しし、`Localization` キー参照へ移行。`Localization::english()` と `docs/lang.example.json` に 145 キー追加（合計 590 → 735 キー、英日完全一致）。
@@ -398,6 +398,6 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **SFTP / クラウド（Cloud Link）**: `ssh2` 等の依存追加が必要。
 - **自動アップデート（WinGUp 相当）**: 不要と判断し未実装（`--version` と About のみ）。
 - **Lexilla の完全移植**: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）。
-- **印刷のフォントファイル実埋め込み・サブセット**: 標準 PDF フォント代替と CJK ビューアフォールバックで描画（構文トークン色は実装済み）。
+- **印刷のフォントサブセット**: 本文・ヘッダー/フッターの TrueType 実埋め込み（`/FontFile2`・`/CIDToGIDMap /Identity`・`/W`・`/ToUnicode`）とフォールバックは実装済みだが、使用グリフのみへのサブセット縮小は未実装（フォントファイル全体を埋め込む）。TTC/CFF/可変フォントは標準フォント代替。
 - **Boost.Regex 固有構文の完全互換**: `fancy-regex` が未対応の構文は不正な正規表現として扱う。
 - **パラメータヒントの API XML**: 同梱せず、ユーザー配置の `<config_dir>/autoCompletion/` または文書内定義抽出を利用。

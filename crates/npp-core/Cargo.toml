@@ -17,6 +17,8 @@ encoding_rs.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+fontdb = "0.24"
+ttf-parser = "0.25"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

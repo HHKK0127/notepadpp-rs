@@ -1567,6 +1567,11 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Current editor font family (used for PDF font embedding).
+    pub fn font_family(&self) -> &str {
+        &self.font_family
+    }
+
     /// Set the editor font explicitly (from the config / settings dialog).
     pub fn set_font(&mut self, family: &str, size: f32, cx: &mut Context<Self>) {
         self.font_family = if family.trim().is_empty() {

@@ -2,24 +2,34 @@
 //!
 //! GPUI has no printing backend, so printing renders the document to a
 //! multi-page PDF that is written to disk and handed to the system
-//! viewer. This is a small, dependency-free PDF 1.4 writer.
+//! viewer. This is a small PDF 1.4 writer.
 //!
-//! Body text uses `/Type0` with `/Identity-H` encoding and a common CJK
-//! font name (`/HeiseiMin-W3`); CJK characters are written as UTF-16BE hex
-//! strings. Header/footer text uses the configured font name/style mapped to
-//! PDF standard Type1 fonts (Helvetica/Times/Courier families with Bold and
-//! Italic variants) whenever it is ASCII/Latin-1, and falls back to the CJK
-//! Type0 font otherwise.
+//! When a TrueType font is available (system fonts are searched with
+//! `fontdb` and parsed with `ttf-parser`), the editor font and configured
+//! header/footer fonts are embedded as `/Type0` + `/CIDFontType2` with
+//! `/FontFile2`, `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
+//! and a `/ToUnicode` CMap; text is written as 2-byte glyph IDs.
+//!
+//! Fonts that cannot be embedded (missing, TTC collections, CFF/OpenType
+//! outlines, variable fonts, or embedding-restricted fonts) fall back safely:
+//! body text uses the standard CJK `/Type0` font (`/HeiseiMin-W3`) with
+//! UTF-16BE hex strings, and header/footer text maps the configured
+//! font name/style to PDF standard Type1 fonts (Helvetica/Times/Courier
+//! families with Bold and Italic variants) whenever it is ASCII/Latin-1.
+//! Characters missing from an embedded font fall back to the CJK Type0 font
+//! per run, so mixed-script documents remain readable.
 //!
 //! `print_option` follows Scintilla's print colour modes (`EditView.cxx`):
 //! 0 = current screen colours, 1 = InvertLight (invert light component),
 //! 2 = black on white, 3 = colour/foreground on white. Page backgrounds follow
 //! the mode, body text uses the screen foreground (or black/white), and the
 //! line-number gutter uses the theme gutter colour on a white strip (matching
-//! Scintilla). Header/footer text always prints black on the white page. No font files are embedded: standard PDF Type1 fonts are used
-//! for header/footer text and CJK viewers supply the body CJK fallback.
+//! Scintilla). Header/footer text always prints black on the white page.
 
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// One foreground-colour run for the body text of a source line.
 ///
@@ -47,6 +57,10 @@ pub struct PrintContext<'a> {
     /// Optional per-source-line syntax highlight runs (aligned with
     /// `text.split('\n')`). Only modes 0 and 3 apply these foreground colours.
     pub syntax_lines: Option<&'a [Vec<PrintSpan>]>,
+    /// Editor font family used for the body text. `Some` enables TrueType
+    /// font embedding when a usable system font is found; `None` keeps the
+    /// standard CJK Type0 fallback.
+    pub font_family: Option<&'a str>,
 }
 
 impl Default for PrintContext<'_> {
@@ -60,6 +74,7 @@ impl Default for PrintContext<'_> {
             screen_bg: 0xFFFFFF,
             line_number_fg: 0x606060,
             syntax_lines: None,
+            font_family: None,
         }
     }
 }
@@ -450,6 +465,597 @@ fn print_colours(settings: &PrintSettings, context: &PrintContext<'_>) -> (u32, 
     }
 }
 
+/// System font database shared by all prints. Loading scans fontconfig on
+/// Linux and the platform font directories elsewhere; it is done once.
+fn system_font_database() -> &'static fontdb::Database {
+    static DB: OnceLock<fontdb::Database> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+/// Usage recorded while rendering content streams for an embedded font.
+#[derive(Default)]
+struct EmbeddedFontUsage {
+    /// CID (glyph ID) -> advance width in 1/1000 em.
+    widths: BTreeMap<u16, u16>,
+    /// CID (glyph ID) -> first Unicode scalar used for this glyph.
+    unicode: BTreeMap<u16, char>,
+}
+
+/// A validated, embedded TrueType font program.
+struct EmbeddedFont {
+    base_name: String,
+    data: Vec<u8>,
+    units_per_em: f32,
+    ascent: i32,
+    descent: i32,
+    cap_height: i32,
+    italic_angle: f32,
+    bbox: [i32; 4],
+    flags: u32,
+    glyphs: HashMap<char, Option<u16>>,
+    usage: EmbeddedFontUsage,
+}
+
+impl EmbeddedFont {
+    /// Parse and validate raw TrueType font data. Returns `None` for formats
+    /// that cannot be embedded directly as `/FontFile2` (TTC, CFF, variable
+    /// fonts, or fonts whose license flags forbid outline embedding).
+    fn from_bytes(data: Vec<u8>, postscript_name: &str) -> Option<Self> {
+        if data.starts_with(b"ttcf") || ttf_parser::fonts_in_collection(&data).unwrap_or(1) > 1 {
+            return None;
+        }
+        let face = ttf_parser::Face::parse(&data, 0).ok()?;
+        let tables = face.tables();
+        if tables.glyf.is_none() || tables.cff.is_some() {
+            return None;
+        }
+        if face.is_variable() {
+            return None;
+        }
+        if let Some(os2) = tables.os2
+            && !os2.is_outline_embedding_allowed()
+        {
+            return None;
+        }
+        let units_per_em = face.units_per_em() as f32;
+        if units_per_em <= 0.0 {
+            return None;
+        }
+        let scale = |value: i32| -> i32 { (value as f32 * 1000.0 / units_per_em).round() as i32 };
+        let bbox = face.global_bounding_box();
+        let cap_height = face.capital_height().unwrap_or_else(|| face.ascender());
+        let mut flags = 4; // Symbolic: glyph IDs are mapped through Identity-H.
+        if face.is_monospaced() {
+            flags |= 1; // FixedPitch.
+        }
+        if face.is_italic() {
+            flags |= 64; // Italic.
+        }
+        let ascent = scale(face.ascender() as i32);
+        let descent = scale(face.descender() as i32);
+        let cap_height = scale(cap_height as i32);
+        let italic_angle = face.italic_angle();
+        let bbox = [
+            scale(bbox.x_min as i32),
+            scale(bbox.y_min as i32),
+            scale(bbox.x_max as i32),
+            scale(bbox.y_max as i32),
+        ];
+        Some(Self {
+            base_name: sanitize_font_name(postscript_name),
+            data,
+            units_per_em,
+            ascent,
+            descent,
+            cap_height,
+            italic_angle,
+            bbox,
+            flags,
+            glyphs: HashMap::new(),
+            usage: EmbeddedFontUsage::default(),
+        })
+    }
+}
+
+fn sanitize_font_name(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+        } else if !ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        "EmbeddedFont".to_string()
+    } else if out.starts_with(|c: char| c.is_ascii_digit()) {
+        format!("NPP{out}")
+    } else {
+        out
+    }
+}
+
+/// Embedded fonts selected for one print job and their resource slots.
+#[derive(Default)]
+struct PrintFonts {
+    embedded: Vec<EmbeddedFont>,
+    body: Option<usize>,
+    header: Option<usize>,
+    footer: Option<usize>,
+}
+
+impl PrintFonts {
+    fn prepare(
+        settings: &PrintSettings,
+        context: &PrintContext<'_>,
+        header_present: bool,
+        footer_present: bool,
+    ) -> Self {
+        let mut fonts = Self::default();
+        let db = system_font_database();
+        let mut by_id: HashMap<fontdb::ID, usize> = HashMap::new();
+        let mut resolve = |name: Option<&str>, style: i32, slot: &mut Option<usize>| {
+            let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+                return;
+            };
+            let Some(id) = resolve_font_id(db, name, style) else {
+                return;
+            };
+            if let Some(&index) = by_id.get(&id) {
+                *slot = Some(index);
+                return;
+            }
+            let Some(info) = db.face(id) else {
+                return;
+            };
+            let postscript = info.post_script_name.clone();
+            let Some((data, face_index)) =
+                db.with_face_data(id, |data, face_index| (data.to_vec(), face_index))
+            else {
+                return;
+            };
+            if face_index != 0 {
+                return;
+            }
+            let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
+                return;
+            };
+            let index = fonts.embedded.len();
+            fonts.embedded.push(font);
+            by_id.insert(id, index);
+            *slot = Some(index);
+        };
+        resolve(context.font_family, 0, &mut fonts.body);
+        if header_present {
+            resolve(
+                Some(&settings.header_font_name),
+                settings.header_font_style,
+                &mut fonts.header,
+            );
+        }
+        if footer_present {
+            resolve(
+                Some(&settings.footer_font_name),
+                settings.footer_font_style,
+                &mut fonts.footer,
+            );
+        }
+        fonts
+    }
+
+    fn resource_name(&self, index: usize) -> String {
+        format!("F{}", 4 + index)
+    }
+
+    /// Map `ch` to a glyph ID, recording its width and Unicode mapping for
+    /// `/W` and `/ToUnicode`. Returns `None` when the font has no glyph.
+    fn glyph(&mut self, index: usize, ch: char) -> Option<u16> {
+        let font = &mut self.embedded[index];
+        if let Some(cached) = font.glyphs.get(&ch) {
+            return *cached;
+        }
+        let parsed = match ttf_parser::Face::parse(&font.data, 0) {
+            Ok(face) => face.glyph_index(ch).and_then(|glyph_id| {
+                if glyph_id.0 == 0 {
+                    return None;
+                }
+                let advance = face.glyph_hor_advance(glyph_id).unwrap_or(0);
+                Some((glyph_id.0, advance))
+            }),
+            Err(_) => None,
+        };
+        let result = parsed.map(|(glyph_id, _)| glyph_id);
+        font.glyphs.insert(ch, result);
+        if let Some((glyph_id, advance)) = parsed {
+            let width = ((advance as f32 * 1000.0) / font.units_per_em)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            font.usage.widths.entry(glyph_id).or_insert(width);
+            font.usage.unicode.entry(glyph_id).or_insert(ch);
+        }
+        result
+    }
+}
+
+/// Resolve a CSS-like font family name with weight/italic style in the system
+/// font database. Generic family names (`monospace`, `serif`, ...) map to
+/// `fontdb` generic families; configured family names must match exactly.
+fn resolve_font_id(db: &fontdb::Database, name: &str, style: i32) -> Option<fontdb::ID> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let generic = match lower.as_str() {
+        "monospace" | "mono" | "fixed" | "fixed-width" => Some(fontdb::Family::Monospace),
+        "serif" => Some(fontdb::Family::Serif),
+        "sans-serif" | "sans serif" | "sans" => Some(fontdb::Family::SansSerif),
+        "cursive" => Some(fontdb::Family::Cursive),
+        "fantasy" => Some(fontdb::Family::Fantasy),
+        _ => None,
+    };
+    let families = match generic {
+        Some(family) => vec![family],
+        None => vec![fontdb::Family::Name(name)],
+    };
+    let query = fontdb::Query {
+        families: &families,
+        weight: if style & 1 != 0 {
+            fontdb::Weight::BOLD
+        } else {
+            fontdb::Weight::NORMAL
+        },
+        stretch: fontdb::Stretch::Normal,
+        style: if style & 2 != 0 {
+            fontdb::Style::Italic
+        } else {
+            fontdb::Style::Normal
+        },
+    };
+    db.query(&query)
+}
+
+/// Advances text rendering with syntax/gutter colours and per-run font
+/// fallback between an embedded TrueType font and the CJK Type0 font.
+struct TextRender<'a> {
+    buf: &'a mut Vec<u8>,
+    fonts: &'a mut PrintFonts,
+    size: i32,
+    fg: u32,
+    font: String,
+}
+
+impl TextRender<'_> {
+    fn flush_run(&mut self, color: u32, resource: &str, hex: &mut String) {
+        if hex.is_empty() {
+            return;
+        }
+        if self.fg != color {
+            self.buf
+                .extend_from_slice(format!("{}\n", rgb_fill(color)).as_bytes());
+            self.fg = color;
+        }
+        if self.font != resource {
+            self.buf
+                .extend_from_slice(format!("/{} {} Tf\n", resource, self.size.max(1)).as_bytes());
+            self.font.clear();
+            self.font.push_str(resource);
+        }
+        self.buf.push(b'<');
+        self.buf.extend_from_slice(hex.as_bytes());
+        self.buf.extend_from_slice(b"> Tj\n");
+        hex.clear();
+    }
+
+    fn emit(
+        &mut self,
+        text: &str,
+        colors: &[Option<u32>],
+        default_color: u32,
+        syntax_enabled: bool,
+        embedded_slot: Option<usize>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let embedded_resource = embedded_slot.map(|index| self.fonts.resource_name(index));
+        let mut run_color = default_color;
+        let mut run_resource = String::new();
+        let mut run_hex = String::new();
+        for (index, ch) in text.chars().enumerate() {
+            let color = if syntax_enabled {
+                colors
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(default_color)
+            } else {
+                default_color
+            };
+            let glyph_id = embedded_slot.and_then(|slot| self.fonts.glyph(slot, ch));
+            let resource: &str = if glyph_id.is_some() {
+                embedded_resource.as_deref().unwrap_or("F1")
+            } else {
+                "F1"
+            };
+            if run_hex.is_empty() {
+                run_color = color;
+                run_resource.clear();
+                run_resource.push_str(resource);
+            } else if color != run_color || run_resource != resource {
+                let old_color = run_color;
+                let old_resource = std::mem::take(&mut run_resource);
+                self.flush_run(old_color, &old_resource, &mut run_hex);
+                run_color = color;
+                run_resource.clear();
+                run_resource.push_str(resource);
+            }
+            match glyph_id {
+                Some(glyph_id) => {
+                    let _ = write!(&mut run_hex, "{:04X}", glyph_id);
+                }
+                None => {
+                    for unit in encode_utf16_be(ch) {
+                        let _ = write!(&mut run_hex, "{:04X}", unit);
+                    }
+                }
+            }
+        }
+        self.flush_run(run_color, &run_resource, &mut run_hex);
+    }
+
+    fn emit_positioned(
+        &mut self,
+        x: f32,
+        y: f32,
+        text: &str,
+        embedded: Option<usize>,
+        standard: Option<StandardFont>,
+        standard_resource: &str,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if standard.is_some()
+            && let Some(bytes) = encode_standard_text(text)
+        {
+            self.buf.extend_from_slice(
+                format!(
+                    "BT\n0 0 0 rg\n/{} {} Tf\n{:.2} {:.2} Td\n<",
+                    standard_resource,
+                    self.size.max(1),
+                    x,
+                    y
+                )
+                .as_bytes(),
+            );
+            for byte in bytes {
+                self.buf
+                    .extend_from_slice(format!("{:02X}", byte).as_bytes());
+            }
+            self.buf.extend_from_slice(b"> Tj\nET\n");
+            return;
+        }
+        if let Some(slot) = embedded {
+            self.buf
+                .extend_from_slice(format!("BT\n0 0 0 rg\n{:.2} {:.2} Td\n", x, y).as_bytes());
+            self.fg = 0;
+            self.font.clear();
+            self.emit(text, &[], 0, false, Some(slot));
+            self.buf.extend_from_slice(b"ET\n");
+            return;
+        }
+        self.buf.extend_from_slice(
+            format!(
+                "BT\n0 0 0 rg\n/F1 {} Tf\n{:.2} {:.2} Td\n",
+                self.size.max(1),
+                x,
+                y
+            )
+            .as_bytes(),
+        );
+        push_hex_tj(self.buf, text);
+        self.buf.extend_from_slice(b"ET\n");
+    }
+}
+
+fn measure_text_width(
+    text: &str,
+    size: i32,
+    standard: Option<StandardFont>,
+    embedded: Option<usize>,
+    fonts: &mut PrintFonts,
+) -> f32 {
+    if let Some(font) = standard {
+        return font.text_width(text, size);
+    }
+    let mut width = 0.0;
+    for ch in text.chars() {
+        if let Some(slot) = embedded
+            && let Some(glyph_id) = fonts.glyph(slot, ch)
+        {
+            let advance = fonts.embedded[slot]
+                .usage
+                .widths
+                .get(&glyph_id)
+                .copied()
+                .unwrap_or(1000);
+            width += advance as f32 / 1000.0 * size as f32;
+            continue;
+        }
+        width += if ch.is_ascii() {
+            size as f32 * 0.6
+        } else {
+            size as f32
+        };
+    }
+    width
+}
+
+/// PDF document builder with dynamically assigned object numbers.
+struct PdfDocument {
+    objects: Vec<Vec<u8>>,
+}
+
+impl PdfDocument {
+    fn new() -> Self {
+        Self {
+            objects: Vec::new(),
+        }
+    }
+
+    fn alloc(&mut self) -> usize {
+        self.objects.push(Vec::new());
+        self.objects.len()
+    }
+
+    fn set(&mut self, num: usize, body: Vec<u8>) {
+        self.objects[num - 1] = body;
+    }
+
+    fn finish(self, title: &str) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        let mut offsets = Vec::with_capacity(self.objects.len());
+        for (index, body) in self.objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        let total = self.objects.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", total + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for offset in offsets {
+            out.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
+        }
+        let title = escape(title);
+        let trailer = format!(
+            "trailer\n<< /Size {} /Root 1 0 R /Info << /Title ({title}) /Producer (notepadpp-rs) >> >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            total + 1
+        );
+        out.extend_from_slice(trailer.as_bytes());
+        out
+    }
+}
+
+fn stream_body(extra_dict: &str, data: &[u8]) -> Vec<u8> {
+    let dict = if extra_dict.is_empty() {
+        format!("<< /Length {} >>", data.len())
+    } else {
+        format!("<< {} /Length {} >>", extra_dict, data.len())
+    };
+    let mut out = format!("{dict}\nstream\n").into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+fn format_cid_widths(widths: &BTreeMap<u16, u16>) -> String {
+    let entries: Vec<(u16, u16)> = widths.iter().map(|(&gid, &width)| (gid, width)).collect();
+    let mut out = String::new();
+    let mut index = 0;
+    while index < entries.len() {
+        let start = entries[index].0;
+        let mut values = Vec::new();
+        let mut next = start;
+        while index < entries.len() && entries[index].0 == next {
+            values.push(entries[index].1.to_string());
+            index += 1;
+            match next.checked_add(1) {
+                Some(value) => next = value,
+                None => break,
+            }
+        }
+        let _ = write!(out, "{} [{}] ", start, values.join(" "));
+    }
+    out.trim_end().to_string()
+}
+
+fn build_to_unicode_cmap(unicode: &BTreeMap<u16, char>) -> String {
+    let mut out = String::new();
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n");
+    out.push_str("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+    let entries: Vec<(u16, char)> = unicode.iter().map(|(&gid, &ch)| (gid, ch)).collect();
+    for chunk in entries.chunks(100) {
+        let _ = writeln!(out, "{} beginbfchar", chunk.len());
+        for &(gid, ch) in chunk {
+            let mut units = [0u16; 2];
+            let encoded = ch.encode_utf16(&mut units);
+            let _ = write!(out, "<{:04X}> <", gid);
+            for unit in encoded {
+                let _ = write!(out, "{:04X}", unit);
+            }
+            out.push_str(">\n");
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out
+}
+
+fn emit_embedded_font(doc: &mut PdfDocument, font: &EmbeddedFont) -> usize {
+    let type0 = doc.alloc();
+    let cidfont = doc.alloc();
+    let descriptor = doc.alloc();
+    let file = doc.alloc();
+    let to_unicode = doc.alloc();
+    let name = &font.base_name;
+    let widths = format_cid_widths(&font.usage.widths);
+    doc.set(
+        cidfont,
+        format!(
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
+             /FontDescriptor {descriptor} 0 R /CIDToGIDMap /Identity /DW 1000 \
+             /W [{widths}] >>"
+        )
+        .into_bytes(),
+    );
+    doc.set(
+        descriptor,
+        format!(
+            "<< /Type /FontDescriptor /FontName /{name} /Flags {} \
+             /FontBBox [{} {} {} {}] /ItalicAngle {:.2} /Ascent {} /Descent {} \
+             /CapHeight {} /StemV 80 /FontFile2 {file} 0 R >>",
+            font.flags,
+            font.bbox[0],
+            font.bbox[1],
+            font.bbox[2],
+            font.bbox[3],
+            font.italic_angle,
+            font.ascent,
+            font.descent,
+            font.cap_height
+        )
+        .into_bytes(),
+    );
+    doc.set(
+        file,
+        stream_body(&format!("/Length1 {}", font.data.len()), &font.data),
+    );
+    doc.set(
+        to_unicode,
+        stream_body("", build_to_unicode_cmap(&font.usage.unicode).as_bytes()),
+    );
+    doc.set(
+        type0,
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /Identity-H \
+             /DescendantFonts [{cidfont} 0 R] /ToUnicode {to_unicode} 0 R >>"
+        )
+        .into_bytes(),
+    );
+    type0
+}
+
 struct PageGeometry {
     pw: i32,
     ph: i32,
@@ -575,79 +1181,88 @@ pub fn text_to_pdf_with_context_range(
     };
     let n_pages = selected.len();
 
-    // Object numbers: 1 catalog, 2 pages, 3 font, then per page:
-    // content = 4 + 2*i, page = 5 + 2*i.
-    let total_objs = 3 + 2 * n_pages;
-    let mut out: Vec<u8> = Vec::new();
-    let mut offsets: Vec<usize> = vec![0; total_objs + 1];
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+    let mut fonts = PrintFonts::prepare(&s, context, g.header_present, g.footer_present);
+    let mut content_streams: Vec<Vec<u8>> = Vec::with_capacity(n_pages);
+    for (i, &page_index) in selected.iter().enumerate() {
+        // Original page numbers are preserved for $(CURRENT_PRINTING_PAGE),
+        // like upstream Printer.cpp.
+        let page_lines = &all_pages[page_index];
+        let content = content_stream(
+            page_lines,
+            page_index + 1,
+            title,
+            context,
+            &s,
+            &g,
+            &mut fonts,
+        );
+        debug_assert_eq!(content_streams.len(), i);
+        content_streams.push(content);
+    }
 
-    // 1: Catalog
-    write_obj(
-        &mut out,
-        &mut offsets,
-        1,
-        b"<< /Type /Catalog /Pages 2 0 R >>",
-    );
-    // 2: Pages
-    let kids: Vec<String> = (0..n_pages).map(|i| format!("{} 0 R", 5 + 2 * i)).collect();
-    let pages_body = format!(
-        "<< /Type /Pages /Kids [{}] /Count {n_pages} >>",
-        kids.join(" ")
-    );
-    write_obj(&mut out, &mut offsets, 2, pages_body.as_bytes());
-    // 3: Font — Type0 CIDFont with Identity-H encoding for CJK support.
-    // The font name is a standard CJK fallback that most PDF viewers recognise.
-    write_obj(
-        &mut out,
-        &mut offsets,
-        3,
+    let mut doc = PdfDocument::new();
+    let catalog_num = doc.alloc();
+    let pages_num = doc.alloc();
+    let base_font_num = doc.alloc();
+    // Base CJK Type0 font with Identity-H encoding. Text encoded with this
+    // resource is written as UTF-16BE hex strings (fallback path).
+    doc.set(
+        base_font_num,
         b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H \
            /BaseFont /HeiseiMin-W3 \
            /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 \
              /BaseFont /HeiseiMin-W3 \
              /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 5 >> \
              /DW 1000 >>] \
-        >>",
+        >>"
+        .to_vec(),
     );
-    // 4..: page content + page objects (original page numbers preserved
-    // for $(CURRENT_PRINTING_PAGE), like upstream Printer.cpp).
-    for (i, &page_index) in selected.iter().enumerate() {
-        let page_lines = &all_pages[page_index];
-        let content = content_stream(page_lines, page_index + 1, title, context, &s, &g);
-        let content_num = 4 + 2 * i;
-        let page_num = 5 + 2 * i;
-        let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
-        stream.extend_from_slice(&content);
-        stream.extend_from_slice(b"\nendstream");
-        write_obj(&mut out, &mut offsets, content_num, &stream);
-        let header_font = StandardFont::from_settings(&s.header_font_name, s.header_font_style);
-        let footer_font = StandardFont::from_settings(&s.footer_font_name, s.footer_font_style);
-        let page_body = format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {pw} {ph}] \
-             /Resources << /Font << /F1 3 0 R /F2 {} /F3 {} >> >> /Contents {content_num} 0 R >>",
-            header_font.dictionary(),
-            footer_font.dictionary(),
-            pw = g.pw,
-            ph = g.ph
+    let mut embedded_nums = Vec::with_capacity(fonts.embedded.len());
+    for font in &fonts.embedded {
+        embedded_nums.push(emit_embedded_font(&mut doc, font));
+    }
+    let header_font = StandardFont::from_settings(&s.header_font_name, s.header_font_style);
+    let footer_font = StandardFont::from_settings(&s.footer_font_name, s.footer_font_style);
+    let mut font_entries = vec![
+        format!("/F1 {} 0 R", base_font_num),
+        format!("/F2 {}", header_font.dictionary()),
+        format!("/F3 {}", footer_font.dictionary()),
+    ];
+    for (index, &num) in embedded_nums.iter().enumerate() {
+        font_entries.push(format!("/F{} {} 0 R", 4 + index, num));
+    }
+    let resources = format!("<< /Font << {} >> >>", font_entries.join(" "));
+    let mut page_nums = Vec::with_capacity(content_streams.len());
+    for content in &content_streams {
+        let content_num = doc.alloc();
+        doc.set(content_num, stream_body("", content));
+        let page_num = doc.alloc();
+        doc.set(
+            page_num,
+            format!(
+                "<< /Type /Page /Parent {pages_num} 0 R /MediaBox [0 0 {pw} {ph}] \
+                 /Resources {resources} /Contents {content_num} 0 R >>",
+                pw = g.pw,
+                ph = g.ph
+            )
+            .into_bytes(),
         );
-        write_obj(&mut out, &mut offsets, page_num, page_body.as_bytes());
+        page_nums.push(page_num);
     }
-
-    // Cross-reference table.
-    let xref_offset = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n", total_objs + 1).as_bytes());
-    out.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in &offsets[1..] {
-        out.extend_from_slice(format!("{:010} 00000 n \n", offset).as_bytes());
-    }
-    let title = escape(title);
-    let trailer = format!(
-        "trailer\n<< /Size {} /Root 1 0 R /Info << /Title ({title}) /Producer (notepadpp-rs) >> >>\nstartxref\n{xref_offset}\n%%EOF\n",
-        total_objs + 1
+    let kids: Vec<String> = page_nums.iter().map(|num| format!("{num} 0 R")).collect();
+    doc.set(
+        catalog_num,
+        format!("<< /Type /Catalog /Pages {pages_num} 0 R >>").into_bytes(),
     );
-    out.extend_from_slice(trailer.as_bytes());
-    out
+    doc.set(
+        pages_num,
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {n_pages} >>",
+            kids.join(" ")
+        )
+        .into_bytes(),
+    );
+    doc.finish(title)
 }
 
 /// Preview the first page using the same layout and header/footer expansion.
@@ -976,13 +1591,6 @@ pub fn wrap_lines(text: &str, cpl: usize) -> Vec<String> {
     lines
 }
 
-fn write_obj(out: &mut Vec<u8>, offsets: &mut [usize], num: usize, body: &[u8]) {
-    offsets[num] = out.len();
-    out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
-    out.extend_from_slice(body);
-    out.extend_from_slice(b"\nendobj\n");
-}
-
 fn content_stream(
     lines: &[StyledLine],
     page_num: usize,
@@ -990,6 +1598,7 @@ fn content_stream(
     context: &PrintContext<'_>,
     settings: &PrintSettings,
     g: &PageGeometry,
+    fonts: &mut PrintFonts,
 ) -> Vec<u8> {
     debug_assert!(g.content_top >= g.content_bottom);
     let mut buf: Vec<u8> = Vec::new();
@@ -1039,10 +1648,15 @@ fn content_stream(
             }
         }
     }
+    let body_slot = fonts.body;
+    let body_resource = body_slot
+        .map(|index| fonts.resource_name(index))
+        .unwrap_or_else(|| "F1".to_string());
     // Body text.
     buf.extend_from_slice(
         format!(
-            "BT\n/F1 {} Tf\n{:.1} TL\n{} {} {:.2} Td\n",
+            "BT\n/{} {} Tf\n{:.1} TL\n{} {} {:.2} Td\n",
+            body_resource,
             settings.font_size,
             g.leading,
             rgb_fill(body_fg),
@@ -1052,45 +1666,36 @@ fn content_stream(
         .as_bytes(),
     );
     let syntax_enabled = matches!(settings.print_option, 0 | 3) && context.syntax_lines.is_some();
-    let mut current_fg = body_fg;
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
-            buf.extend_from_slice(b"T*\n");
-        }
-        if g.gutter_width > 0 {
-            let prefix: String = line.text.chars().take(g.gutter_width).collect();
-            let rest: String = line.text.chars().skip(g.gutter_width).collect();
-            buf.extend_from_slice(format!("{}\n", rgb_fill(gutter_fg)).as_bytes());
-            push_hex_tj(&mut buf, &prefix);
-            buf.extend_from_slice(format!("{}\n", rgb_fill(body_fg)).as_bytes());
-            current_fg = body_fg;
-            let rest_colors = if line.colors.len() > g.gutter_width {
-                &line.colors[g.gutter_width..]
-            } else {
-                &[]
-            };
-            if !rest.is_empty() {
-                push_body_runs(
-                    &mut buf,
-                    &rest,
-                    rest_colors,
-                    body_fg,
-                    syntax_enabled,
-                    &mut current_fg,
-                );
+    {
+        let mut render = TextRender {
+            buf: &mut buf,
+            fonts,
+            size: settings.font_size,
+            fg: body_fg,
+            font: body_resource,
+        };
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                render.buf.extend_from_slice(b"T*\n");
             }
-        } else {
-            push_body_runs(
-                &mut buf,
-                &line.text,
-                &line.colors,
-                body_fg,
-                syntax_enabled,
-                &mut current_fg,
-            );
+            if g.gutter_width > 0 {
+                let prefix: String = line.text.chars().take(g.gutter_width).collect();
+                let rest: String = line.text.chars().skip(g.gutter_width).collect();
+                render.emit(&prefix, &[], gutter_fg, false, body_slot);
+                let rest_colors = if line.colors.len() > g.gutter_width {
+                    &line.colors[g.gutter_width..]
+                } else {
+                    &[]
+                };
+                if !rest.is_empty() {
+                    render.emit(&rest, rest_colors, body_fg, syntax_enabled, body_slot);
+                }
+            } else {
+                render.emit(&line.text, &line.colors, body_fg, syntax_enabled, body_slot);
+            }
         }
+        render.buf.extend_from_slice(b"ET\n");
     }
-    buf.extend_from_slice(b"ET\n");
 
     let left = settings.margin_left as f32 + 5.0;
     let right = (g.pw - settings.margin_right) as f32;
@@ -1099,46 +1704,78 @@ fn content_stream(
         StandardFont::from_settings(&settings.header_font_name, settings.header_font_style);
     let footer_font =
         StandardFont::from_settings(&settings.footer_font_name, settings.footer_font_style);
-    if g.header_present {
-        let parts = [
-            (&settings.header_left, TextAnchor::Left, 0.0f32),
-            (&settings.header_middle, TextAnchor::Center, 0.0),
-            (&settings.header_right, TextAnchor::Right, 0.0),
-        ];
-        for (template, anchor, _) in parts {
-            let text = expand_tokens(template, page_num, title, context);
-            if text.is_empty() {
-                continue;
+    let header_slot = fonts.header;
+    let footer_slot = fonts.footer;
+    {
+        let mut render = TextRender {
+            buf: &mut buf,
+            fonts,
+            size: g.header_fs,
+            fg: 0,
+            font: String::new(),
+        };
+        if g.header_present {
+            let parts = [
+                (&settings.header_left, TextAnchor::Left),
+                (&settings.header_middle, TextAnchor::Center),
+                (&settings.header_right, TextAnchor::Right),
+            ];
+            for (template, anchor) in parts {
+                let text = expand_tokens(template, page_num, title, context);
+                if text.is_empty() {
+                    continue;
+                }
+                let standard = if header_slot.is_none() {
+                    encode_standard_text(&text).map(|_| header_font)
+                } else {
+                    None
+                };
+                let width = measure_text_width(
+                    &text,
+                    g.header_fs,
+                    standard,
+                    header_slot,
+                    &mut *render.fonts,
+                );
+                let x = match anchor {
+                    TextAnchor::Left => left,
+                    TextAnchor::Center => center - width / 2.0,
+                    TextAnchor::Right => right - width,
+                };
+                render.emit_positioned(x, g.header_y, &text, header_slot, standard, "F2");
             }
-            let standard = encode_standard_text(&text).map(|_| header_font);
-            let width = approx_text_width(&text, g.header_fs, standard);
-            let x = match anchor {
-                TextAnchor::Left => left,
-                TextAnchor::Center => center - width / 2.0,
-                TextAnchor::Right => right - width,
-            };
-            push_text_at(&mut buf, x, g.header_y, g.header_fs, &text, "F2", standard);
         }
-    }
-    if g.footer_present {
-        let parts = [
-            (&settings.footer_left, TextAnchor::Left),
-            (&settings.footer_middle, TextAnchor::Center),
-            (&settings.footer_right, TextAnchor::Right),
-        ];
-        for (template, anchor) in parts {
-            let text = expand_tokens(template, page_num, title, context);
-            if text.is_empty() {
-                continue;
+        if g.footer_present {
+            render.size = g.footer_fs;
+            let parts = [
+                (&settings.footer_left, TextAnchor::Left),
+                (&settings.footer_middle, TextAnchor::Center),
+                (&settings.footer_right, TextAnchor::Right),
+            ];
+            for (template, anchor) in parts {
+                let text = expand_tokens(template, page_num, title, context);
+                if text.is_empty() {
+                    continue;
+                }
+                let standard = if footer_slot.is_none() {
+                    encode_standard_text(&text).map(|_| footer_font)
+                } else {
+                    None
+                };
+                let width = measure_text_width(
+                    &text,
+                    g.footer_fs,
+                    standard,
+                    footer_slot,
+                    &mut *render.fonts,
+                );
+                let x = match anchor {
+                    TextAnchor::Left => left,
+                    TextAnchor::Center => center - width / 2.0,
+                    TextAnchor::Right => right - width,
+                };
+                render.emit_positioned(x, g.footer_y, &text, footer_slot, standard, "F3");
             }
-            let standard = encode_standard_text(&text).map(|_| footer_font);
-            let width = approx_text_width(&text, g.footer_fs, standard);
-            let x = match anchor {
-                TextAnchor::Left => left,
-                TextAnchor::Center => center - width / 2.0,
-                TextAnchor::Right => right - width,
-            };
-            push_text_at(&mut buf, x, g.footer_y, g.footer_fs, &text, "F3", standard);
         }
     }
     buf
@@ -1150,93 +1787,6 @@ enum TextAnchor {
     Right,
 }
 
-fn push_body_runs(
-    buf: &mut Vec<u8>,
-    text: &str,
-    colors: &[Option<u32>],
-    default_color: u32,
-    syntax_enabled: bool,
-    current_fg: &mut u32,
-) {
-    if text.is_empty() {
-        return;
-    }
-    let mut run = String::new();
-    let mut run_color = default_color;
-    let flush = |buf: &mut Vec<u8>, run: &mut String, color: u32, current_fg: &mut u32| {
-        if run.is_empty() {
-            return;
-        }
-        if *current_fg != color {
-            buf.extend_from_slice(format!("{}\n", rgb_fill(color)).as_bytes());
-            *current_fg = color;
-        }
-        push_hex_tj(buf, run);
-        run.clear();
-    };
-    for (index, ch) in text.chars().enumerate() {
-        let color = if syntax_enabled {
-            colors
-                .get(index)
-                .copied()
-                .flatten()
-                .unwrap_or(default_color)
-        } else {
-            default_color
-        };
-        if run.is_empty() {
-            run_color = color;
-        } else if color != run_color {
-            flush(buf, &mut run, run_color, current_fg);
-            run_color = color;
-        }
-        run.push(ch);
-    }
-    flush(buf, &mut run, run_color, current_fg);
-}
-
-fn push_text_at(
-    buf: &mut Vec<u8>,
-    x: f32,
-    y: f32,
-    size: i32,
-    text: &str,
-    font_resource: &str,
-    standard: Option<StandardFont>,
-) {
-    if text.is_empty() {
-        return;
-    }
-    if let (Some(_font), Some(bytes)) = (standard, encode_standard_text(text)) {
-        buf.extend_from_slice(
-            format!(
-                "BT\n0 0 0 rg\n/{} {} Tf\n{:.2} {:.2} Td\n<",
-                font_resource,
-                size.max(1),
-                x,
-                y
-            )
-            .as_bytes(),
-        );
-        for byte in bytes {
-            buf.extend_from_slice(format!("{:02X}", byte).as_bytes());
-        }
-        buf.extend_from_slice(b"> Tj\nET\n");
-        return;
-    }
-    buf.extend_from_slice(
-        format!(
-            "BT\n0 0 0 rg\n/F1 {} Tf\n{:.2} {:.2} Td\n",
-            size.max(1),
-            x,
-            y
-        )
-        .as_bytes(),
-    );
-    push_hex_tj(buf, text);
-    buf.extend_from_slice(b"ET\n");
-}
-
 fn push_hex_tj(buf: &mut Vec<u8>, text: &str) {
     buf.push(b'<');
     for ch in text.chars() {
@@ -1245,21 +1795,6 @@ fn push_hex_tj(buf: &mut Vec<u8>, text: &str) {
         }
     }
     buf.extend_from_slice(b"> Tj\n");
-}
-
-fn approx_text_width(text: &str, size: i32, standard: Option<StandardFont>) -> f32 {
-    if let Some(font) = standard {
-        return font.text_width(text, size);
-    }
-    text.chars()
-        .map(|ch| {
-            if ch.is_ascii() {
-                size as f32 * 0.6
-            } else {
-                size as f32
-            }
-        })
-        .sum()
 }
 
 /// Encode `ch` as UTF-16BE code units (1 or 2).
@@ -1580,14 +2115,15 @@ mod tests {
             header_left: "H".to_string(),
             header_middle: "日本".to_string(),
             footer_right: "F".to_string(),
-            header_font_name: "Times New Roman".to_string(),
+            header_font_name: "NoSuchTimes Serif".to_string(),
             header_font_style: 3, // bold + italic
-            footer_font_name: "Courier New".to_string(),
+            footer_font_name: "NoSuchCourier Mono".to_string(),
             footer_font_style: 1, // bold
             ..PrintSettings::default()
         };
         let pdf = text_to_pdf("body", "t", Some(&settings));
         let s = String::from_utf8_lossy(&pdf);
+        assert!(!s.contains("/FontFile2"), "{s}");
         assert!(s.contains("/BaseFont /Times-BoldItalic"), "{s}");
         assert!(s.contains("/BaseFont /Courier-Bold"), "{s}");
         // ASCII header/footer use their standard resource fonts.
@@ -1826,6 +2362,223 @@ mod tests {
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains(&rgb_fill(0xFF0000)), "{s}");
         assert!(s.contains(&hex_text("    X")), "{s}");
+    }
+
+    fn find_embedding_font(required: &[char], forbidden: &[char]) -> Option<(String, Vec<u8>)> {
+        let db = system_font_database();
+        for info in db.faces() {
+            let Some((family, _)) = info.families.first() else {
+                continue;
+            };
+            let Some(id) = resolve_font_id(db, family, 0) else {
+                continue;
+            };
+            let Some((data, face_index)) =
+                db.with_face_data(id, |data, index| (data.to_vec(), index))
+            else {
+                continue;
+            };
+            if face_index != 0 {
+                continue;
+            }
+            let Some(font) = EmbeddedFont::from_bytes(data, &info.post_script_name) else {
+                continue;
+            };
+            let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
+                continue;
+            };
+            let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0);
+            if required.iter().all(|&ch| covers(ch)) && forbidden.iter().all(|&ch| !covers(ch)) {
+                return Some((family.clone(), font.data.clone()));
+            }
+        }
+        None
+    }
+
+    fn assert_valid_xref(pdf: &[u8]) {
+        let marker = b"startxref\n";
+        let pos = pdf
+            .windows(marker.len())
+            .rposition(|window| window == marker)
+            .expect("startxref");
+        let rest = &pdf[pos + marker.len()..];
+        let end = rest
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .expect("offset line");
+        let offset = std::str::from_utf8(&rest[..end])
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .expect("xref offset");
+        assert!(pdf[offset..].starts_with(b"xref"));
+    }
+
+    #[test]
+    fn body_font_embeds_truetype_with_fontfile2_widths_and_tounicode() {
+        let Some((family, data)) = find_embedding_font(&['H', 'i', ' ', 'A'], &[]) else {
+            return;
+        };
+        let context = PrintContext {
+            font_family: Some(&family),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let text = "Hi A";
+        let pdf = text_to_pdf_with_context(text, "t", &context, Some(&settings));
+        assert_valid_xref(&pdf);
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{family}");
+        assert!(s.contains("/Subtype /CIDFontType2"), "{family}");
+        assert!(s.contains("/CIDToGIDMap /Identity"), "{family}");
+        assert!(s.contains("/W ["), "{family}");
+        assert!(s.contains("/ToUnicode"), "{family}");
+        assert!(s.contains("beginbfchar"), "{family}");
+        assert!(s.contains("/F4 10 Tf"), "{family}");
+        assert!(!s.contains(&hex_text(text)), "{family}");
+        let face = ttf_parser::Face::parse(&data, 0).unwrap();
+        let mut expected = String::new();
+        for ch in text.chars() {
+            let glyph = face.glyph_index(ch).unwrap().0;
+            let _ = write!(expected, "{:04X}", glyph);
+        }
+        assert!(s.contains(&format!("<{expected}> Tj")), "{family}");
+        assert!(s.contains("<0048>"), "ToUnicode H mapping missing");
+    }
+
+    #[test]
+    fn embedded_body_font_falls_back_for_missing_glyphs() {
+        let Some((family, _)) = find_embedding_font(&['A'], &['漢']) else {
+            return;
+        };
+        let context = PrintContext {
+            font_family: Some(&family),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("A漢", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{family}");
+        assert!(s.contains("/F4 10 Tf"), "{family}");
+        assert!(s.contains("/F1 10 Tf"), "{family}");
+        assert!(s.contains(&hex_text("漢")), "{family}");
+    }
+
+    #[test]
+    fn missing_body_font_falls_back_to_type0() {
+        let context = PrintContext {
+            font_family: Some("Definitely Missing Font 12345"),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("Hi", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(!s.contains("/FontFile2"), "{s}");
+        assert!(s.contains("/BaseFont /HeiseiMin-W3"), "{s}");
+        assert!(s.contains("/F1 10 Tf"), "{s}");
+        assert!(s.contains(&hex_text("Hi")), "{s}");
+    }
+
+    #[test]
+    fn header_and_footer_embed_configured_truetype_font() {
+        let Some((family, _)) = find_embedding_font(&['H', 'A'], &[]) else {
+            return;
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            header_left: "H".to_string(),
+            footer_right: "A".to_string(),
+            header_font_name: family.clone(),
+            footer_font_name: family.clone(),
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf("body", "t", Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{family}");
+        assert!(s.contains("/F4 9 Tf"), "{family}");
+        assert!(!s.contains("/F2 9 Tf"), "{family}");
+        assert!(!s.contains("/F3 9 Tf"), "{family}");
+        assert!(s.contains("<0048>"), "header H ToUnicode mapping");
+        assert!(s.contains("<0041>"), "footer A ToUnicode mapping");
+    }
+
+    #[test]
+    fn embedded_font_preserves_syntax_colors() {
+        let Some((family, _)) = find_embedding_font(&['f', 'n', ' ', 'm', 'a', 'i', '(', ')'], &[])
+        else {
+            return;
+        };
+        let spans = vec![vec![
+            PrintSpan {
+                chars: 2,
+                color: Some(0x0000FF),
+            },
+            PrintSpan {
+                chars: 1,
+                color: None,
+            },
+            PrintSpan {
+                chars: 4,
+                color: Some(0x008000),
+            },
+            PrintSpan {
+                chars: 2,
+                color: None,
+            },
+        ]];
+        let context = PrintContext {
+            screen_fg: 0x111111,
+            screen_bg: 0xF0F0F0,
+            syntax_lines: Some(&spans),
+            font_family: Some(&family),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            print_option: 3,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("fn main()", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{family}");
+        assert!(s.contains("/F4 10 Tf"), "{family}");
+        assert!(s.contains(&rgb_fill(0x0000FF)), "{family}");
+        assert!(s.contains(&rgb_fill(0x008000)), "{family}");
+        assert!(s.contains("beginbfchar"), "{family}");
+    }
+
+    #[test]
+    fn generic_monospace_editor_font_embeds_when_available() {
+        if resolve_font_id(system_font_database(), "monospace", 0).is_none() {
+            return;
+        }
+        let context = PrintContext {
+            font_family: Some("monospace"),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("fn main()", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{s}");
+        assert!(s.contains("/CIDFontType2"), "{s}");
+    }
+
+    #[test]
+    fn rejects_ttc_and_invalid_font_data() {
+        assert!(EmbeddedFont::from_bytes(b"ttcf\x00\x01\x00\x00".to_vec(), "x").is_none());
+        assert!(EmbeddedFont::from_bytes(vec![0; 16], "x").is_none());
     }
 
     #[test]

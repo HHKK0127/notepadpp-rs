@@ -3223,12 +3223,14 @@ version = "0.1.6"
 dependencies = [
  "encoding_rs",
  "fancy-regex",
+ "fontdb 0.24.0",
  "libc",
  "quick-xml",
  "regex",
  "serde",
  "serde_json",
  "sha2",
+ "ttf-parser",
  "windows-sys 0.61.2",
 ]
 

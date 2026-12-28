@@ -635,7 +635,7 @@ impl NotepadApp {
             .iter()
             .position(|tab| tab.view == view)
             .unwrap_or(self.active_index());
-        let (text, name, source_path) = {
+        let (text, name, source_path, font_family) = {
             let v = view.read(cx);
             let custom = self.tabs.get(index).and_then(|t| t.custom_title.clone());
             let file_name = v
@@ -647,6 +647,7 @@ impl NotepadApp {
                 v.state.text(),
                 sanitize_suggested_file_name(&file_name),
                 v.state.path().map(std::path::Path::to_path_buf),
+                v.font_family().to_string(),
             )
         };
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
@@ -662,6 +663,7 @@ impl NotepadApp {
             screen_bg: theme::editor_bg(),
             line_number_fg: theme::gutter_fg(),
             syntax_lines: Some(&syntax_lines),
+            font_family: Some(&font_family),
         };
         let pdf = npp_core::pdf::text_to_pdf_with_context_range(
             &text,
@@ -723,7 +725,7 @@ impl NotepadApp {
             return;
         };
         let active = self.active_index();
-        let (text, name, source_path) = {
+        let (text, name, source_path, font_family) = {
             let v = view.read(cx);
             let custom = self.tabs.get(active).and_then(|t| t.custom_title.clone());
             let file_name = v
@@ -735,6 +737,7 @@ impl NotepadApp {
                 v.state.text(),
                 sanitize_suggested_file_name(&file_name),
                 v.state.path().map(std::path::Path::to_path_buf),
+                v.font_family().to_string(),
             )
         };
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
@@ -749,6 +752,7 @@ impl NotepadApp {
             screen_bg: theme::editor_bg(),
             line_number_fg: theme::gutter_fg(),
             syntax_lines: None,
+            font_family: Some(&font_family),
         };
         let preview =
             npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);

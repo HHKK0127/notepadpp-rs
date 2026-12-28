@@ -53,9 +53,15 @@
   $(CURRENT_DIRECTORY) / $(CURRENT_PRINTING_PAGE) / $(SHORT_DATE) /
   $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページ、ページ範囲指定
   （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映。
-  ヘッダー/フッターのフォント名・スタイルは標準 PDF Type1 フォント
-  （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding、
-  非 Latin-1 は CJK Type0 フォールバック）へ代替。printOption 0..3 は
+  本文はエディタフォント（`PrintContext::font_family`）、ヘッダー/フッターは
+  設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` で探索、
+  `ttf-parser` で解析）として埋め込む（`/Type0` + `/CIDFontType2` +
+  `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、テキストは
+  グリフ ID）。TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフは安全に
+  フォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`）、ヘッダー/フッターは
+  標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic、
+  ASCII/Latin-1 は WinAnsiEncoding）または CJK Type0 で描画する。
+  フォントファイル全体を埋め込み、サブセット化は未実装。printOption 0..3 は
   Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
   PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
@@ -118,17 +124,22 @@
   Linux では Wayland/X11 とも GPU の dual-source blending 非対応時や非 Opaque
   ウィンドウでグレースケール描画のまま（上流の編集ビュー限定
   `SCI_SETFONTQUALITY` とは適用範囲が異なる）
-- 印刷のフォントファイル実埋め込み・サブセットは未対応。ヘッダー/フッターは
-  設定されたフォント名を標準 PDF Type1 フォント（Helvetica / Times / Courier 系 +
-  Bold/Italic）へ代替し、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は既存の
-  CJK Type0 フォールバック（本文と同じ）で描画する。printOption 0..3 は
+- 印刷のフォントサブセット化は未対応（フォントファイル全体の実埋め込みは実装済み）。
+  本文は `PrintContext::font_family` のエディタフォント、ヘッダー/フッターは
+  設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` 探索 +
+  `ttf-parser` 解析）として `/CIDFontType2` + `/FontFile2` +
+  `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` で埋め込み、グリフ ID で描画する。
+  TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフはフォールバックし、
+  本文は標準 CJK Type0（`/HeiseiMin-W3`）、ヘッダー/フッターは標準 PDF Type1
+  フォント（Helvetica / Times / Courier 系 + Bold/Italic、ASCII/Latin-1 は
+  WinAnsiEncoding）または CJK Type0 で描画する。printOption 0..3 は
   Scintilla と同じ意味（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）で
   PDF のページ背景・本文色・行番号色へ反映し、ヘッダー/フッターは常に黒で描画する。
   用紙・フォントサイズは config.xml の Print 要素に存在しないため JSON のみ。
   printOption 0/3 では本文の構文トークンごとの前景色も反映する（`EditorView::
   print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから
   色ランを生成し、タブ展開・折り返し・改ページをまたいでも色を保持。1/2 は
-  単色）。残差は本文・ヘッダーのフォントファイル実埋め込み・サブセットのみ
+  単色）。残差はフォントサブセット化のみ
 ```
 
 ## 検索 / Find in Files
