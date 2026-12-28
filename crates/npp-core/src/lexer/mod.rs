@@ -31,6 +31,8 @@ pub enum TokenKind {
     Type2,
     Type3,
     Type4,
+    /// A keyword from one of the `substyle1`..`substyle8` lists (1-based).
+    Substyle(u8),
     /// A preprocessor directive (`#include`, `#define`, …).
     Preprocessor,
     /// A numeric literal.
@@ -77,6 +79,8 @@ pub enum TokenKind {
     Directive,
     /// A CSS `@media` rule.
     Media,
+    /// A PHP opening/closing tag (`<?php`, `?>`).
+    QuestionMark,
     /// A CSS custom property (`--name`).
     Variable,
     /// A known CSS property / identifier.
@@ -149,6 +153,67 @@ impl TokenKind {
                 "TYPE WORD",
                 "KEYWORDS",
             ],
+            TokenKind::Substyle(1) => &[
+                "BUILTIN OBJECTS",
+                "USER TAGS1",
+                "USER ATTRIBUTES 1",
+                "USER KEYWORDS 5",
+                "USER KEYWORDS 1",
+            ],
+            TokenKind::Substyle(2) => &[
+                "USER OBJECTS",
+                "USER TAGS2",
+                "USER ATTRIBUTES 2",
+                "USER KEYWORDS 6",
+                "USER KEYWORDS 2",
+            ],
+            TokenKind::Substyle(3) => &[
+                "USER FUNCTIONS 1",
+                "USER TAGS3",
+                "USER ATTRIBUTES 3",
+                "USER KEYWORDS 7",
+                "USER KEYWORDS 3",
+            ],
+            TokenKind::Substyle(4) => &[
+                "USER FUNCTIONS 2",
+                "USER TAGS4",
+                "USER ATTRIBUTES 4",
+                "USER KEYWORDS 8",
+                "USER KEYWORDS 4",
+            ],
+            TokenKind::Substyle(5) => &[
+                "USER FUNCTIONS 3",
+                "USER ATTRIBUTES1",
+                "USER ATTRIBUTES 5",
+                "USER SCALAR 1",
+                "USER KEYWORDS 5",
+            ],
+            TokenKind::Substyle(6) => &[
+                "PREDEFINED",
+                "USER FUNCTIONS 4",
+                "USER ATTRIBUTES2",
+                "USER ATTRIBUTES 6",
+                "USER SCALAR 2",
+                "USER KEYWORDS 6",
+            ],
+            TokenKind::Substyle(7) => &[
+                "FUNCS AND METHODS 1",
+                "USER FUNCTIONS 5",
+                "USER ATTRIBUTES3",
+                "USER ATTRIBUTES 7",
+                "USER SCALAR 3",
+                "USER KEYWORDS 7",
+            ],
+            TokenKind::Substyle(8) => &[
+                "FUNCS AND METHODS 2",
+                "USER FUNCTIONS 6",
+                "USER ATTRIBUTES4",
+                "USER ATTRIBUTES 8",
+                "USER SCALAR 4",
+                "USER KEYWORDS 8",
+            ],
+            // Out-of-range substyle values (the lexer only emits 1..=8).
+            TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
             TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
             TokenKind::Number => &["NUMBER", "NUMBERS"],
             TokenKind::String => &[
@@ -187,6 +252,7 @@ impl TokenKind {
             TokenKind::Important => &["IMPORTANT"],
             TokenKind::Directive => &["DIRECTIVE", "SGML COMMAND", "AT RULE"],
             TokenKind::Media => &["MEDIA"],
+            TokenKind::QuestionMark => &["QUESTION MARK"],
             TokenKind::Variable => &["VARIABLE"],
             TokenKind::Identifier => &[
                 "IDENTIFIER",
@@ -493,6 +559,8 @@ pub struct Lexer {
     embedded_php: Option<Box<Lexer>>,
     /// Whether PHP-specific `#` comments and `$variables` are recognised.
     php_mode: bool,
+    /// Keywords from `substyle1`..`substyle8`, indexed 0..8.
+    substyles: [HashSet<String>; 8],
 }
 
 impl Lexer {
@@ -509,12 +577,14 @@ impl Lexer {
     }
 
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
+        let case_ignored = language.name() == "php";
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
         let mut types = HashSet::new();
         let mut types2 = HashSet::new();
         let mut types3 = HashSet::new();
         let mut types4 = HashSet::new();
+        let mut substyles: [HashSet<String>; 8] = std::array::from_fn(|_| HashSet::new());
         for (class, words) in language.keywords() {
             let target = match class.as_str() {
                 "instre1" => &mut keywords,
@@ -526,10 +596,23 @@ impl Lexer {
                 // `type5`..`type8` are fold/directive keywords; colour them as
                 // type words so they are still highlighted.
                 "type5" | "type6" | "type7" | "type8" => &mut types,
+                "substyle1" => &mut substyles[0],
+                "substyle2" => &mut substyles[1],
+                "substyle3" => &mut substyles[2],
+                "substyle4" => &mut substyles[3],
+                "substyle5" => &mut substyles[4],
+                "substyle6" => &mut substyles[5],
+                "substyle7" => &mut substyles[6],
+                "substyle8" => &mut substyles[7],
                 _ => continue,
             };
             for word in words.split_whitespace() {
-                target.insert(word.to_string());
+                let word = if case_ignored {
+                    word.to_ascii_lowercase()
+                } else {
+                    word.to_string()
+                };
+                target.insert(word);
             }
         }
         let embedded_css = if allow_embedded && kind == LexerKind::Markup {
@@ -601,11 +684,12 @@ impl Lexer {
             d_token_string: language.name() == "d",
             template_literal: language.name().starts_with("javascript")
                 || language.name().starts_with("typescript"),
-            case_ignored: false,
+            case_ignored,
             embedded_css,
             embedded_js,
             embedded_php,
             php_mode: language.name() == "php" && kind == LexerKind::CLike,
+            substyles,
         })
     }
 
@@ -675,6 +759,7 @@ impl Lexer {
             embedded_js: None,
             embedded_php: None,
             php_mode: false,
+            substyles: std::array::from_fn(|_| HashSet::new()),
         }
     }
 
@@ -1287,6 +1372,10 @@ impl Lexer {
                         TokenKind::Type3
                     } else if self.types4.contains(&lookup) {
                         TokenKind::Type4
+                    } else if let Some(index) =
+                        self.substyles.iter().position(|set| set.contains(&lookup))
+                    {
+                        TokenKind::Substyle(index as u8 + 1)
                     } else if word.starts_with('#') || self.preprocessor.contains(&word) {
                         TokenKind::Preprocessor
                     } else {
@@ -2071,11 +2160,21 @@ impl Lexer {
                         j
                     };
                     let kind = if was_php {
-                        TokenKind::Keyword
+                        TokenKind::QuestionMark
                     } else {
                         TokenKind::TagEnd
                     };
-                    tokens.push(Token::new(end, e, kind));
+                    let embedded = if was_php {
+                        Embedded::Php
+                    } else {
+                        Embedded::None
+                    };
+                    tokens.push(Token {
+                        start: end,
+                        end: e,
+                        kind,
+                        embedded,
+                    });
                     state.reset_embedded_code_state();
                     state.embedded = Embedded::None;
                     i = e;
@@ -2207,7 +2306,12 @@ impl Lexer {
                         } else {
                             3
                         };
-                        tokens.push(Token::new(i, e, TokenKind::Keyword));
+                        tokens.push(Token {
+                            start: i,
+                            end: e,
+                            kind: TokenKind::QuestionMark,
+                            embedded: Embedded::Php,
+                        });
                         state.reset_embedded_code_state();
                         state.embedded = Embedded::Php;
                         i = e;
@@ -3571,9 +3675,10 @@ mod tests {
             "PHP # comment must not be a preprocessor: {tokens:?}"
         );
         assert!(
-            tokens
-                .iter()
-                .any(|t| t.kind == TokenKind::Keyword && t.embedded == Embedded::None),
+            tokens.iter().any(|t| t.kind == TokenKind::QuestionMark
+                && t.embedded == Embedded::Php
+                && t.start == 0
+                && t.end == 5),
             "{tokens:?}"
         );
         let php_tokens: Vec<_> = tokens.iter().filter(|t| t.start >= 5).collect();
@@ -3651,8 +3756,8 @@ mod tests {
             "{tokens:?}"
         );
         assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::Keyword
-                && t.embedded == Embedded::None
+            tokens.iter().any(|t| t.kind == TokenKind::QuestionMark
+                && t.embedded == Embedded::Php
                 && t.start == 5
                 && t.end == 7),
             "{tokens:?}"
@@ -3733,6 +3838,50 @@ mod tests {
             kinds.contains(&(TokenKind::Variable, "$$name".into())),
             "{kinds:?}"
         );
+        // PHP substyle keywords (predefined constants and built-in
+        // functions/methods) and case-insensitive keyword matching.
+        let kinds = tokens_of(&php, "<?php echo STRLEN($x); self::_GET;");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "echo".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Substyle(7), "STRLEN".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Substyle(6), "self".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Substyle(8), "_GET".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, "<?php static::strlen($x);");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "static".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Substyle(7), "strlen".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, "<?php ECHO TRUE;");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "ECHO".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "TRUE".into())),
+            "{kinds:?}"
+        );
+        // R `substyle1` built-in objects.
+        let r = lexer("r");
+        let kinds = tokens_of(&r, "LETTERS + pi");
+        assert!(
+            kinds.contains(&(TokenKind::Substyle(1), "LETTERS".into())),
+            "{kinds:?}"
+        );
         // Standalone PHP files use markup transitions: HTML outside `<?php ?>`
         // is not parsed as PHP code.
         let (tokens, state) = php.tokenize_line("<?php $x = 1; ?>", LexState::default());
@@ -3741,6 +3890,13 @@ mod tests {
             tokens
                 .iter()
                 .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::QuestionMark
+                && t.embedded == Embedded::Php
+                && t.start == 14
+                && t.end == 16),
             "{tokens:?}"
         );
         let (tokens, state) = php.tokenize_line("<p class=note>C# tips $word</p>", state);
@@ -4765,6 +4921,7 @@ mod tests {
             embedded_js: None,
             embedded_php: None,
             php_mode: false,
+            substyles: std::array::from_fn(|_| HashSet::new()),
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -5216,6 +5373,38 @@ mod tests {
             html.first_of(TokenKind::Char.style_names())
                 .map(|style| style.name.as_str()),
             Some("SINGLE STRING")
+        );
+        let php_styles = table.lexer("php").expect("php styles");
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::QuestionMark.style_names())
+                .map(|style| style.name.as_str()),
+            Some("QUESTION MARK")
+        );
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::Substyle(6).style_names())
+                .map(|style| style.name.as_str()),
+            Some("PREDEFINED")
+        );
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::Substyle(7).style_names())
+                .map(|style| style.name.as_str()),
+            Some("FUNCS AND METHODS 1")
+        );
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::Substyle(8).style_names())
+                .map(|style| style.name.as_str()),
+            Some("FUNCS AND METHODS 2")
+        );
+        let r_styles = table.lexer("r").expect("r styles");
+        assert_eq!(
+            r_styles
+                .first_of(TokenKind::Substyle(1).style_names())
+                .map(|style| style.name.as_str()),
+            Some("BUILTIN OBJECTS")
         );
         let js = table.lexer("javascript").expect("javascript styles");
         assert_eq!(

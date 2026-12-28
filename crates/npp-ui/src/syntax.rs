@@ -132,6 +132,18 @@ mod tests {
         );
         assert_eq!(
             styles
+                .style(TokenKind::QuestionMark, Embedded::Php)
+                .map(|s| s.name.as_str()),
+            Some("QUESTION MARK")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Substyle(7), Embedded::Php)
+                .map(|s| s.name.as_str()),
+            Some("FUNCS AND METHODS 1")
+        );
+        assert_eq!(
+            styles
                 .style(TokenKind::Entity, Embedded::Php)
                 .map(|s| s.name.as_str()),
             Some("ENTITY")

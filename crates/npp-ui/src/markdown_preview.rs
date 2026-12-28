@@ -1358,6 +1358,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Variable => 0xDD9900,
         TokenKind::Identifier => 0x8080C0,
         TokenKind::UnknownIdentifier | TokenKind::UnknownPseudo | TokenKind::Entity => default_rgb,
+        TokenKind::QuestionMark => 0xFF0000,
+        TokenKind::Substyle(_) => 0x3333FF,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2177,6 +2179,8 @@ mod tests {
             theme::adapt_syntax_color(fallback_token_color(TokenKind::String, 0))
         );
         assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
+        assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
+        assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
 
         // Known languages with unresolved token kinds keep the default color.
         let rust_style = StyleTable::embedded().lexer("rust").expect("rust style");

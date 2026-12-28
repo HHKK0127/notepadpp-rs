@@ -5663,6 +5663,19 @@ mod tests {
             "{:?}",
             lines[0]
         );
+        let php_question = StyleTable::embedded()
+            .lexer("php")
+            .and_then(|style| style.style_by_name("QUESTION MARK"))
+            .and_then(|style| style.fg_color)
+            .expect("php QUESTION MARK color");
+        let expected_question = theme::adapt_syntax_color(php_question);
+        assert!(
+            lines[0]
+                .iter()
+                .any(|span| span.color == Some(expected_question)),
+            "{:?}",
+            lines[0]
+        );
     }
 
     #[test]

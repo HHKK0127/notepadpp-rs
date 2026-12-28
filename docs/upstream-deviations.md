@@ -362,12 +362,17 @@
   サブレクサー状態をリセットする。PHP の終了タグ ?> は文字列（バッククォート実行文字列を
   含む）・ヒアドキュメント本文・ブロックコメント内では終了しない（行コメント内では終了可、
   ヒアドキュメント終端行の EOT; ?> は終端と終了タグを両方認識）。.php ファイルでも
-  <?php / ?> の外側は HTML として扱い、基本スタイルは html、<?php / ?> の区切りトークン
-  自体は embedded: None のマークアップ側トークン
+  <?php / ?> の外側は HTML として扱い、基本スタイルは html。PHP の区切りタグ <?php / ?>
+  は TokenKind::QuestionMark + Embedded::Php として php 表の QUESTION MARK スタイルで
+  描画する
 - Markdown の php コードフェンスは <?php を書かないコード断片を想定し、HTML 遷移なしの
   PHP コードレクサー（Lexer::for_php_code）と php スタイル表で色分けする
 - TokenKind::style_names を stylers.model.xml の実際の WordsStyle 名（DOUBLE STRING /
   SINGLE STRING / TAG / TAG END / ATTRIBUTE / VALUE 等）へ対応
+- substyle1〜substyle8 を TokenKind::Substyle(u8) として読み込み、PHP の PREDEFINED
+  （substyle6）/ FUNCS AND METHODS 1（substyle7）/ FUNCS AND METHODS 2（substyle8）と
+  R の BUILTIN OBJECTS（substyle1）を専用スタイルで色分けする。PHP はキーワード・
+  substyle の照合を大文字小文字を無視する
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
@@ -383,9 +388,8 @@
 
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな色分け、
-  PHP の定義済み関数・メソッド等の substyle（substyle6〜8）・文字列内の変数補間・
-  <?php / ?> 自体への QUESTION MARK スタイル適用・PHP 7.3 の柔軟なヒアドキュメント
-  （空白インデント終端・終端直後にコードが続く形式）、CSS（SCSS/Less 等）以外の専用
+  PHP の文字列内の変数補間・PHP 7.3 の柔軟なヒアドキュメント（空白インデント終端・
+  終端直後にコードが続く形式）、R のドット始まり識別子、CSS（SCSS/Less 等）以外の専用
   レクサー状態は未対応。.php 文書のスタイル設定ダイアログは基本スタイル html を表示し、
   埋め込み PHP の php 上書きは GUI から新規作成できない（stylers.json 直接編集では有効）。
   HTML/XML の = は OPERATOR スタイルが無いため既定色、ENTITY 色は既定色 (000000) のまま
