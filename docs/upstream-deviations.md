@@ -349,18 +349,22 @@
   CDATA を個別トークン化し、script/style/php の埋め込み遷移とブロックコメント継続を維持
 - TokenKind::style_names を stylers.model.xml の実際の WordsStyle 名（DOUBLE STRING /
   SINGLE STRING / TAG / TAG END / ATTRIBUTE / VALUE 等）へ対応
-- Python: @decorator を DECORATOR、class/def の名前を CLASS NAME / DEF NAME、
-  通常/三重引用符/f-string/raw 文字列を STRING / CHARACTER / TRIPLE / TRIPLE DOUBLE /
-  F STRING / F CHARACTER / F TRIPLE / F TRIPLEDOUBLE へ振り分け、複数行継続でも
-  f-string/三重引用符の状態を保持する
-- JS/TS: バッククォートテンプレートリテラルを TEMPLATE LIT. (CLIENT) として扱う
-  （Go/D の raw 文字列・Shell のバッククォートは STRING のまま）
+- Python: @decorator を DECORATOR（ドット区切りを検証、括弧内・バックスラッシュ
+  継続行の @ は演算子）、class/def の名前を CLASS NAME / DEF NAME（builtin/soft
+  keyword 名や行継続にも対応）、通常/三重引用符/f-string/raw 文字列を STRING /
+  CHARACTER / TRIPLE / TRIPLE DOUBLE / F STRING / F CHARACTER / F TRIPLE /
+  F TRIPLEDOUBLE へ振り分け、複数行継続でも f-string/三重引用符の状態を保持する
+- JS/TS: バッククォートテンプレートリテラルを TemplateString として扱う
+  （JavaScript は TEMPLATE LIT. (CLIENT)、TypeScript は同スタイル未定義のため
+  STRING フォールバック。Go/D の raw 文字列・Shell・Ruby・Perl のバッククォートは
+  STRING のまま）
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな
-  色分け、CSS 以外の専用レクサー状態、埋め込み <style> 内の CSS 専用
-  スタイル適用は未対応。HTML/XML の = は OPERATOR スタイルが無いため既定色、
-  ENTITY 色は既定色 (000000) のまま
+- Lexilla の完全移植ではなく行単位トークナイザ。PEP 614 の任意式デコレータ、
+  Markdown の js フェンスへの TEMPLATE LIT. 適用（既存 lexer マップにより STRING）、
+  言語別の演算子・型の細かな色分け、CSS 以外の専用レクサー状態、埋め込み <style>
+  内の CSS 専用スタイル適用は未対応。HTML/XML の = は OPERATOR スタイルが無いため
+  既定色、ENTITY 色は既定色 (000000) のまま
 ```
 
 ## 意図的な独自差分
