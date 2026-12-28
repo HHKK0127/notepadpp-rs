@@ -2,13 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: e90dcccde648bd6a5ac3e88fc37cdf5e0ac2d2ab -->
+<!-- hash: 771180f3f058976433ba22c325ebdf9f79a3984f -->
 
 ## todo
 
 - [ ] `    #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `    #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
 - [ ] `#115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
 - [ ] `#115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -18,6 +17,12 @@
 - [ ] `#115.007` 持ち越し: Windows コード署名
 - [ ] `    #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
   > 再調査: 2026-12-28。zbus 6.9.0 はローカル cache にあり 6.8.0 は更新可能だが、zbus 5.19.0 は gpui_platform_linux 0.3.0 が固定する ashpd 0.13 (^0.13, 最新 0.13.13 は zbus ^5.13) と accesskit_unix 0.22 (^0.22, 0.22.1/0.23.0 も zbus ^5.5) に由来し、互換 semver 範囲に修正版がない。解消には gpui/GPUI platform 側の ashpd 0.14 / accesskit 更新待ち、または platform crate の fork/patch が必要。ignore 追加は不可。
+  > zbus を patched 版へ更新: commit b324c48 で zbus 5.19.0 -> 5.19.1、6.8.0 -> 6.9.0（Cargo.lock 更新）、zbus 6.9 が Rust 1.89 を要求するため MSRV を 1.89 へ引き上げ（Cargo.toml / README）。cargo test --workspace 560 passed、fmt/clippy clean。zbus 5.19.1 は RUSTSEC-2026-0724 の修正（未知ヘッダフィールド/フラグ無視）を含むが、rustsec/advisory-db の patched 範囲がまだ '>= 6.9.0' のままのため cargo audit/deny は 5.19.1 を依然検出する。advisory-db には PR #3841『zbus: Add 5.19.1 to the patched versions of RUSTSEC-2026-0724』が open（lint success / mergeable）。マージ後に CI の audit/deny が解消する見込みで、それまで ignore は追加しない。
+
+## in_progress
+
+- [ ] `#115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
+  > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
 
 ## done
 
