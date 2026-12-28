@@ -33,6 +33,7 @@ pub fn render_markdown(
     font_family: &str,
     base_dir: Option<&Path>,
     user_styles: Option<&UserStyles>,
+    loc: &npp_core::Localization,
 ) -> Div {
     let blocks = parse_markdown(text);
     let family = crate::fonts::resolve_family(font_family).to_string();
@@ -42,6 +43,7 @@ pub fn render_markdown(
         fallbacks: &fallbacks,
         base_dir,
         user_styles,
+        loc,
     };
 
     let mut root = div().flex().flex_col().p(px(16.0));
@@ -56,6 +58,7 @@ struct RenderEnv<'a> {
     fallbacks: &'a FontFallbacks,
     base_dir: Option<&'a Path>,
     user_styles: Option<&'a UserStyles>,
+    loc: &'a npp_core::Localization,
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,9 +1011,12 @@ fn render_image(
 ) -> Div {
     let alt = image.alt.trim();
     let label = if alt.is_empty() {
-        format!("[image] {}", image.src)
+        crate::app::loc_format(env.loc.get("markdown.image_placeholder"), &[&image.src])
     } else {
-        format!("[image: {alt}] {}", image.src)
+        crate::app::loc_format(
+            env.loc.get("markdown.image_placeholder_alt"),
+            &[alt, &image.src],
+        )
     };
     let Some(path) = resolve_image_path(&image.src, env.base_dir) else {
         return image_placeholder(env, id, &label, color, url);

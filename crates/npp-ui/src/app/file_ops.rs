@@ -649,9 +649,9 @@ impl NotepadApp {
                 v.state.path().map(std::path::Path::to_path_buf),
             )
         };
-        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd");
-        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy");
-        let time = super::search_actions::format_datetime_local("HH:mm");
+        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
+        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy", &self.loc);
+        let time = super::search_actions::format_datetime_local("HH:mm", &self.loc);
         let syntax_lines = view.read(cx).print_syntax_lines(&text);
         let context = npp_core::pdf::PrintContext {
             file_path: source_path.as_deref(),
@@ -673,7 +673,10 @@ impl NotepadApp {
         let dir = std::env::temp_dir().join("notepadpp-rs-print");
         if let Err(err) = std::fs::create_dir_all(&dir) {
             npp_core::logging::error("print", format!("failed to create print dir: {err}"));
-            self.status_message = Some(format!("Print failed: {err}"));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.print_failed"),
+                &[&err.to_string()],
+            ));
             cx.notify();
             return;
         }
@@ -688,17 +691,23 @@ impl NotepadApp {
                 let opened = super::shell_open::open_with_default_app(&path);
                 if let Err(err) = opened {
                     npp_core::logging::error("print", format!("failed to open PDF: {err}"));
-                    self.status_message = Some(format!(
-                        "Printed to {} (open failed: {err})",
-                        path.display()
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.printed_to_open_failed"),
+                        &[&path.display().to_string(), &err.to_string()],
                     ));
                 } else {
-                    self.status_message = Some(format!("Printed to {}", path.display()));
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.printed_to"),
+                        &[&path.display().to_string()],
+                    ));
                 }
             }
             Err(err) => {
                 npp_core::logging::error("print", format!("print failed: {err}"));
-                self.status_message = Some(format!("Print failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.print_failed"),
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -728,9 +737,9 @@ impl NotepadApp {
                 v.state.path().map(std::path::Path::to_path_buf),
             )
         };
-        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd");
-        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy");
-        let time = super::search_actions::format_datetime_local("HH:mm");
+        let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
+        let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy", &self.loc);
+        let time = super::search_actions::format_datetime_local("HH:mm", &self.loc);
         let context = npp_core::pdf::PrintContext {
             file_path: source_path.as_deref(),
             short_date: &short_date,
@@ -743,9 +752,12 @@ impl NotepadApp {
         };
         let preview =
             npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);
-        self.print_preview_text = format!(
-            "{}\n\n-- page 1/{} ({} lines total) --",
-            preview.page_one, preview.total_pages, preview.total_lines
+        self.print_preview_text = loc_format(
+            self.loc.get("print.preview_page"),
+            &[
+                &preview.total_pages.to_string(),
+                &preview.total_lines.to_string(),
+            ],
         );
         self.print_preview_open = true;
         cx.notify();
@@ -1054,8 +1066,11 @@ impl NotepadApp {
         }
         if self.config.hot_exit {
             if !self.write_backups(cx) {
-                self.status_message =
-                    Some("Hot Exit: failed to save backup; close cancelled".to_string());
+                self.status_message = Some(
+                    self.loc
+                        .get("status.hot_exit_backup_failed_close")
+                        .to_string(),
+                );
                 cx.notify();
                 return false;
             }
@@ -1097,8 +1112,11 @@ impl NotepadApp {
     pub(super) fn continue_quit_flow(&mut self, cx: &mut Context<Self>) {
         if self.config.hot_exit {
             if !self.write_backups(cx) {
-                self.status_message =
-                    Some("Hot Exit: failed to save backup; quit cancelled".to_string());
+                self.status_message = Some(
+                    self.loc
+                        .get("status.hot_exit_backup_failed_quit")
+                        .to_string(),
+                );
                 cx.notify();
                 return;
             }
@@ -1326,7 +1344,8 @@ impl NotepadApp {
     }
 
     pub(super) fn on_open_workspace(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = rfd::FileDialog::new().add_filter("Notepad++ Workspace", &["npp-work"]);
+        let dialog = rfd::FileDialog::new()
+            .add_filter(self.loc.get("workspace.dialog_filter"), &["npp-work"]);
         let task = super::file_dialogs::pick_file(cx, dialog);
         cx.spawn(async move |this, cx| {
             let Some(path) = task.await else {
@@ -1372,7 +1391,10 @@ impl NotepadApp {
                         npp_core::logging::redact_path(&path)
                     ),
                 );
-                self.status_message = Some(format!("Failed to load workspace: {e}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.workspace_load_failed"),
+                    &[&e.to_string()],
+                ));
                 return;
             }
         };
@@ -1392,7 +1414,10 @@ impl NotepadApp {
             "workspace",
             format!("loaded {}", npp_core::logging::redact_path(&path)),
         );
-        self.status_message = Some(format!("Loaded workspace: {}", path.display()));
+        self.status_message = Some(loc_format(
+            self.loc.get("status.workspace_loaded"),
+            &[&path.display().to_string()],
+        ));
         cx.notify();
     }
 
@@ -1414,7 +1439,7 @@ impl NotepadApp {
         );
         let dialog = rfd::FileDialog::new()
             .set_file_name(format!("{}.npp-work", suggested_name))
-            .add_filter("Notepad++ Workspace", &["npp-work"]);
+            .add_filter(self.loc.get("workspace.dialog_filter"), &["npp-work"]);
         let task = super::file_dialogs::save_file(cx, dialog);
         cx.spawn(async move |this, cx| {
             let Some(path) = task.await else {
@@ -1443,13 +1468,19 @@ impl NotepadApp {
                     npp_core::logging::redact_path(&path)
                 ),
             );
-            self.status_message = Some(format!("Failed to save workspace: {e}"));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.workspace_save_failed"),
+                &[&e.to_string()],
+            ));
         } else {
             npp_core::logging::info(
                 "workspace",
                 format!("saved {}", npp_core::logging::redact_path(&path)),
             );
-            self.status_message = Some(format!("Saved workspace: {}", path.display()));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.workspace_saved"),
+                &[&path.display().to_string()],
+            ));
         }
         cx.notify();
     }

@@ -18,7 +18,7 @@ impl NotepadApp {
     pub(super) fn save_udl_from_form(&mut self, cx: &mut Context<Self>) {
         let name = self.udl_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.udl_status = "Enter a language name".to_string();
+            self.udl_status = self.loc.get("udl.need_name").to_string();
             cx.notify();
             return;
         }
@@ -45,7 +45,8 @@ impl NotepadApp {
         }
         match npp_core::udl::UdlTable::save_udl(&def) {
             Ok(path) => {
-                self.udl_status = format!("Saved {}", path.display());
+                self.udl_status =
+                    loc_format(self.loc.get("status.saved"), &[&path.display().to_string()]);
                 self.reload_udl_table(cx);
                 // Clear the form.
                 self.udl_name_input.update(cx, |i, cx| i.set_value("", cx));
@@ -53,7 +54,9 @@ impl NotepadApp {
                 self.udl_keywords_input
                     .update(cx, |i, cx| i.set_value("", cx));
             }
-            Err(e) => self.udl_status = format!("Save failed: {e}"),
+            Err(e) => {
+                self.udl_status = loc_format(self.loc.get("status.save_failed"), &[&e.to_string()]);
+            }
         }
         cx.notify();
     }
@@ -192,13 +195,19 @@ impl NotepadApp {
                                 match npp_core::udl::UdlTable::delete_udl(&name_del) {
                                     Ok(0) => {
                                         this.udl_status =
-                                            format!("No UDL source found for {name_del}");
+                                            loc_format(this.loc.get("udl.no_source"), &[&name_del]);
                                     }
                                     Ok(_) => {
-                                        this.udl_status = format!("Deleted {name_del}");
+                                        this.udl_status =
+                                            loc_format(this.loc.get("udl.deleted"), &[&name_del]);
                                         this.reload_udl_table(cx);
                                     }
-                                    Err(e) => this.udl_status = format!("Delete failed: {e}"),
+                                    Err(e) => {
+                                        this.udl_status = loc_format(
+                                            this.loc.get("udl.delete_failed"),
+                                            &[&e.to_string()],
+                                        )
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -446,6 +455,7 @@ impl NotepadApp {
         let _ = self.config.save();
         npp_core::logging::info("ui", format!("UI language set to {:?}", name));
         self.loc = npp_core::Localization::load_named(name);
+        self.refresh_localized_placeholders(cx);
         let loc = self.loc.clone();
         for tab in &self.tabs {
             let view = tab.view.clone();

@@ -179,7 +179,10 @@ impl NotepadApp {
                     .border_color(rgb(theme::chrome_border()))
                     .text_sm()
                     .text_color(rgb(theme::text()))
-                    .child(format!("{} ({name})", self.loc.get("confirm.save_changes")))
+                    .child(loc_format(
+                        self.loc.get("confirm.save_changes_named"),
+                        &[&name],
+                    ))
                     .child(
                         buttons
                             .child(dialog_button(
@@ -266,7 +269,7 @@ impl NotepadApp {
                     .border_color(rgb(theme::chrome_border()))
                     .text_sm()
                     .text_color(rgb(theme::text()))
-                    .child(format!("Reload {name} and discard unsaved changes?"))
+                    .child(loc_format(self.loc.get("confirm.reload_message"), &[&name]))
                     .child(
                         div()
                             .flex()
@@ -281,7 +284,7 @@ impl NotepadApp {
                                 }),
                             ))
                             .child(dialog_button(
-                                "Reload".to_string(),
+                                self.loc.get("button.reload").to_string(),
                                 "reload-ok",
                                 cx.listener(move |this, _: &ClickEvent, _window, cx| {
                                     this.pending_reload = None;
@@ -462,9 +465,7 @@ impl NotepadApp {
                     .border_color(rgb(theme::chrome_border()))
                     .text_sm()
                     .text_color(rgb(theme::text()))
-                    .child(format!(
-                        "Move {name} to the Recycle Bin? Unsaved changes will be discarded."
-                    ))
+                    .child(loc_format(self.loc.get("confirm.delete_message"), &[&name]))
                     .child(
                         div()
                             .flex()
@@ -478,7 +479,7 @@ impl NotepadApp {
                                 }),
                             ))
                             .child(dialog_button(
-                                "Move to Recycle Bin".to_string(),
+                                self.loc.get("button.move_to_trash").to_string(),
                                 "delete-ok",
                                 cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.confirm_trash_tab(index, window, cx);

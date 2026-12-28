@@ -88,12 +88,10 @@ impl NotepadApp {
                     .items_center()
                     .gap(px(8.0))
                     .py(px(2.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(format!("{name} ({steps} steps)")),
-                    )
+                    .child(div().flex_1().min_w_0().child(loc_format(
+                        self.loc.get("macro.steps"),
+                        &[&name, &steps.to_string()],
+                    )))
                     .child(
                         div()
                             .id(("macro-play", i))
@@ -108,7 +106,7 @@ impl NotepadApp {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 this.play_named_macro(i, window, cx);
                             }))
-                            .child(self.loc.get("find.next").to_string()),
+                            .child(self.loc.get("menu.macro_play").to_string()),
                     )
                     .child(
                         div()

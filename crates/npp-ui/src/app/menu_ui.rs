@@ -90,7 +90,7 @@ impl NotepadApp {
             MenuCommand::ClearRecent => {
                 self.config.recent_files.clear();
                 let _ = self.config.save();
-                self.status_message = Some("Recent files cleared".to_string());
+                self.status_message = Some(self.loc.get("status.recent_cleared").to_string());
                 cx.notify();
             }
             MenuCommand::RecentSubmenu => {

@@ -70,9 +70,12 @@ impl NotepadApp {
                     )
                     .when(!doc_id.is_empty(), |el| {
                         el.child(
-                            crate::components::Label::new(format!("ID: {doc_id}"))
-                                .color(theme::text_muted())
-                                .size(crate::components::LabelSize::Small),
+                            crate::components::Label::new(loc_format(
+                                self.loc.get("status.document_id"),
+                                &[&doc_id],
+                            ))
+                            .color(theme::text_muted())
+                            .size(crate::components::LabelSize::Small),
                         )
                     }),
             )

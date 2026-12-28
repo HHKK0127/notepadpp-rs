@@ -80,7 +80,7 @@ impl NotepadApp {
         }
         if pattern.is_empty() {
             self.find_open = true;
-            self.status_message = Some("Find: enter a search pattern".to_string());
+            self.status_message = Some(self.loc.get("status.find_enter_pattern").to_string());
             cx.notify();
             return;
         }
@@ -108,14 +108,17 @@ impl NotepadApp {
         let matches = match result {
             Ok(matches) => matches,
             Err(err) => {
-                self.status_message = Some(format!("Find failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.find_failed"),
+                    &[&err.to_string()],
+                ));
                 view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
             }
         };
         if matches.is_empty() {
-            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            self.status_message = Some(loc_format(self.loc.get("status.no_matches"), &[&pattern]));
             view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
             cx.notify();
             return;
@@ -135,7 +138,8 @@ impl NotepadApp {
                 }
             }
             None => {
-                self.status_message = Some(format!("No matches found for \"{pattern}\""));
+                self.status_message =
+                    Some(loc_format(self.loc.get("status.no_matches"), &[&pattern]));
                 view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
@@ -148,10 +152,9 @@ impl NotepadApp {
             v.set_search_highlights(matches, Some(index), cx);
             v.reveal_cursor(cx);
         });
-        self.status_message = Some(format!(
-            "Match {} of {} for \"{pattern}\"",
-            index + 1,
-            total
+        self.status_message = Some(loc_format(
+            self.loc.get("status.match_of"),
+            &[&(index + 1).to_string(), &total.to_string(), &pattern],
         ));
         cx.notify();
     }
@@ -207,14 +210,17 @@ impl NotepadApp {
         let matches = match result {
             Ok(matches) => matches,
             Err(err) => {
-                self.status_message = Some(format!("Find failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.find_failed"),
+                    &[&err.to_string()],
+                ));
                 view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
             }
         };
         if matches.is_empty() {
-            self.status_message = Some(format!("No matches found for \"{pattern}\""));
+            self.status_message = Some(loc_format(self.loc.get("status.no_matches"), &[&pattern]));
             view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
             cx.notify();
             return;
@@ -223,7 +229,8 @@ impl NotepadApp {
             Some(index) => index,
             None if opts.wrap_around => 0,
             None => {
-                self.status_message = Some(format!("No matches found for \"{pattern}\""));
+                self.status_message =
+                    Some(loc_format(self.loc.get("status.no_matches"), &[&pattern]));
                 view.update(cx, |v, cx| v.set_search_highlights(Vec::new(), None, cx));
                 cx.notify();
                 return;
@@ -236,10 +243,9 @@ impl NotepadApp {
             v.set_search_highlights(matches, Some(index), cx);
             v.reveal_cursor(cx);
         });
-        self.status_message = Some(format!(
-            "Match {} of {} for \"{pattern}\"",
-            index + 1,
-            total
+        self.status_message = Some(loc_format(
+            self.loc.get("status.match_of"),
+            &[&(index + 1).to_string(), &total.to_string(), &pattern],
         ));
         cx.notify();
     }
@@ -252,7 +258,7 @@ impl NotepadApp {
         }
         if pattern.is_empty() {
             self.find_open = true;
-            self.status_message = Some("Count: enter a search pattern".to_string());
+            self.status_message = Some(self.loc.get("status.count_enter_pattern").to_string());
             cx.notify();
             return;
         }
@@ -275,10 +281,16 @@ impl NotepadApp {
                 let count = matches.len();
                 self.match_count = Some(count);
                 view.update(cx, |v, cx| v.set_search_highlights(matches, None, cx));
-                self.status_message = Some(format!("Count: {count} match(es) for \"{pattern}\""));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.count_matches"),
+                    &[&count.to_string(), &pattern],
+                ));
             }
             Err(err) => {
-                self.status_message = Some(format!("Find failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.find_failed"),
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -314,7 +326,7 @@ impl NotepadApp {
         };
         if pattern.is_empty() {
             self.find_open = true;
-            self.status_message = Some("Mark: enter a search pattern".to_string());
+            self.status_message = Some(self.loc.get("status.mark_enter_pattern").to_string());
             cx.notify();
             return;
         }
@@ -356,10 +368,16 @@ impl NotepadApp {
                     }
                 });
                 self.close_find_panel_if_configured(window, cx);
-                self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.marked_matches"),
+                    &[&count.to_string(), &pattern],
+                ));
             }
             Err(err) => {
-                self.status_message = Some(format!("Mark failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.mark_failed"),
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -391,7 +409,7 @@ impl NotepadApp {
                 }
             });
         }
-        self.status_message = Some("Marks cleared".to_string());
+        self.status_message = Some(self.loc.get("status.marks_cleared").to_string());
         cx.notify();
     }
 
@@ -407,7 +425,7 @@ impl NotepadApp {
         }
         if pattern.is_empty() {
             self.find_open = true;
-            self.status_message = Some("Replace: enter a search pattern".to_string());
+            self.status_message = Some(self.loc.get("status.replace_enter_pattern").to_string());
             cx.notify();
             return;
         }
@@ -447,7 +465,10 @@ impl NotepadApp {
                         Ok((text, 1)) => matched = Some(text),
                         Ok(_) => {}
                         Err(err) => {
-                            self.status_message = Some(format!("Replace failed: {err}"));
+                            self.status_message = Some(loc_format(
+                                self.loc.get("status.replace_failed"),
+                                &[&err.to_string()],
+                            ));
                             cx.notify();
                             return;
                         }
@@ -455,7 +476,10 @@ impl NotepadApp {
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    self.status_message = Some(format!("Replace failed: {err}"));
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.replace_failed"),
+                        &[&err.to_string()],
+                    ));
                     cx.notify();
                     return;
                 }
@@ -470,7 +494,7 @@ impl NotepadApp {
                     .max(scope_start as isize) as usize;
                 self.search_scope = Some((scope_start, adjusted));
             }
-            self.status_message = Some("Replaced 1 occurrence".to_string());
+            self.status_message = Some(self.loc.get("status.replaced_one").to_string());
             let forward = !self.backward;
             self.do_find(forward, cx);
         } else {
@@ -491,7 +515,7 @@ impl NotepadApp {
         }
         if pattern.is_empty() {
             self.find_open = true;
-            self.status_message = Some("Replace: enter a search pattern".to_string());
+            self.status_message = Some(self.loc.get("status.replace_enter_pattern").to_string());
             cx.notify();
             return;
         }
@@ -531,11 +555,17 @@ impl NotepadApp {
                         .max(scope_start as isize) as usize;
                     self.search_scope = Some((scope_start, adjusted));
                 }
-                self.status_message = Some(format!("Replaced {count} occurrence(s)"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.replaced_many"),
+                    &[&count.to_string()],
+                ));
                 self.close_find_panel_if_configured(window, cx);
             }
             Err(err) => {
-                self.status_message = Some(format!("Replace failed: {err}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.replace_failed"),
+                    &[&err.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -551,7 +581,7 @@ impl NotepadApp {
         };
         let raw = self.goto_input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.status_message = Some("Go to line: enter a line number".to_string());
+            self.status_message = Some(self.loc.get("status.goto_enter_line").to_string());
             cx.notify();
             return;
         }
@@ -560,8 +590,10 @@ impl NotepadApp {
         let line = match parsed {
             Ok(n) if n >= 1 && n <= line_count => n,
             _ => {
-                self.status_message =
-                    Some(format!("Line \"{raw}\" is out of range (1..={line_count})"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.goto_out_of_range"),
+                    &[&raw, &line_count.to_string()],
+                ));
                 cx.notify();
                 return;
             }
@@ -576,7 +608,10 @@ impl NotepadApp {
                 v.state.set_cursor(char_idx, false);
                 v.reveal_cursor(cx);
             });
-            self.status_message = Some(format!("Go to line {line}"));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.goto_line"),
+                &[&line.to_string()],
+            ));
         }
         self.goto_open = false;
         self.focus_active(window, cx);
@@ -721,7 +756,7 @@ impl NotepadApp {
             text.trim().to_string()
         };
         if query.is_empty() {
-            self.status_message = Some("Select text or place caret on a word".to_string());
+            self.status_message = Some(self.loc.get("status.select_word_or_text").to_string());
             cx.notify();
             return;
         }
@@ -748,13 +783,21 @@ impl NotepadApp {
                 .replace("$(CURRENT_WORD)", &encoded),
         };
         if !url.starts_with("http://") && !url.starts_with("https://") {
-            self.status_message = Some("Search URL is not configured".to_string());
+            self.status_message =
+                Some(self.loc.get("status.search_url_not_configured").to_string());
             cx.notify();
             return;
         }
         match super::shell_open::open_with_default_app(std::path::Path::new(&url)) {
-            Ok(()) => self.status_message = Some(format!("Opened {url}")),
-            Err(err) => self.status_message = Some(format!("Failed to open URL: {err}")),
+            Ok(()) => {
+                self.status_message = Some(loc_format(self.loc.get("status.opened"), &[&url]))
+            }
+            Err(err) => {
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.open_url_failed"),
+                    &[&err.to_string()],
+                ))
+            }
         }
         cx.notify();
     }
@@ -785,7 +828,7 @@ impl NotepadApp {
                 _ => template,
             };
         }
-        let text = format_datetime_local(&template);
+        let text = format_datetime_local(&template, &self.loc);
         view.update(cx, |v, cx| v.replace_selection(&text, cx));
         cx.notify();
     }
@@ -819,7 +862,7 @@ fn percent_encode_query(text: &str) -> String {
     out
 }
 /// Format the current local time using common Notepad++ date/time tokens.
-pub(super) fn format_datetime_local(template: &str) -> String {
+pub(super) fn format_datetime_local(template: &str, loc: &npp_core::Localization) -> String {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -874,38 +917,42 @@ pub(super) fn format_datetime_local(template: &str) -> String {
             rem % 60,
         )
     };
-    let months = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
+    const MONTH_KEYS: [&str; 12] = [
+        "date.month.1",
+        "date.month.2",
+        "date.month.3",
+        "date.month.4",
+        "date.month.5",
+        "date.month.6",
+        "date.month.7",
+        "date.month.8",
+        "date.month.9",
+        "date.month.10",
+        "date.month.11",
+        "date.month.12",
     ];
-    let month_name = months[(month as usize - 1).min(11)];
+    let month_name = loc.get(MONTH_KEYS[(month as usize - 1).min(11)]);
     let (hour12, ampm) = {
         let h = hour % 12;
         (
             if h == 0 { 12 } else { h },
-            if hour < 12 { "AM" } else { "PM" },
+            if hour < 12 {
+                loc.get("date.am")
+            } else {
+                loc.get("date.pm")
+            },
         )
     };
-    let weekdays = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
+    const WEEKDAY_KEYS: [&str; 7] = [
+        "date.weekday.0",
+        "date.weekday.1",
+        "date.weekday.2",
+        "date.weekday.3",
+        "date.weekday.4",
+        "date.weekday.5",
+        "date.weekday.6",
     ];
-    let weekday_name = weekdays[(tm.tm_wday.clamp(0, 6)) as usize];
+    let weekday_name = loc.get(WEEKDAY_KEYS[(tm.tm_wday.clamp(0, 6)) as usize]);
     #[cfg(unix)]
     let tz_offset_minutes = (tm.tm_gmtoff / 60) as i32;
     #[cfg(not(unix))]
@@ -933,7 +980,8 @@ pub(super) fn format_datetime_local(template: &str) -> String {
                 if n >= 4 {
                     out.push_str(month_name);
                 } else if n == 3 {
-                    out.push_str(&month_name[..3]);
+                    let short: String = month_name.chars().take(3).collect();
+                    out.push_str(&short);
                 } else if n == 2 {
                     out.push_str(&format!("{month:02}"));
                 } else {
@@ -946,7 +994,8 @@ pub(super) fn format_datetime_local(template: &str) -> String {
                 if n >= 4 {
                     out.push_str(weekday_name);
                 } else if n == 3 {
-                    out.push_str(&weekday_name[..3]);
+                    let short: String = weekday_name.chars().take(3).collect();
+                    out.push_str(&short);
                 } else if n == 2 {
                     out.push_str(&format!("{day:02}"));
                 } else {
@@ -999,7 +1048,7 @@ pub(super) fn format_datetime_local(template: &str) -> String {
                 if n >= 2 {
                     out.push_str(ampm);
                 } else {
-                    out.push_str(&ampm[..1]);
+                    out.extend(ampm.chars().take(1));
                 }
                 i += n;
             }

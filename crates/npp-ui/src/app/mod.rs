@@ -418,15 +418,19 @@ impl NotepadApp {
             tab_menu_custom: None,
             rename_open: false,
             rename_index: None,
-            rename_input: cx.new(|cx| TextInput::new("New file name", cx)),
+            rename_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.new_file_name").to_string(), cx)),
             pending_quit: false,
             isolated_state: options.force_new_instance || options.other_instance_running,
             session_saved_at: 0,
             confirm_save_inflight: false,
             pending_workspace: None,
-            find_input: cx.new(|cx| TextInput::new("Find what", cx)),
-            replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
-            goto_input: cx.new(|cx| TextInput::new("Line number", cx)),
+            find_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.find_what").to_string(), cx)),
+            replace_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.replace_with").to_string(), cx)),
+            goto_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.line_number").to_string(), cx)),
             find_open: false,
             replace_mode: false,
             goto_open: false,
@@ -446,13 +450,20 @@ impl NotepadApp {
             status_menu: None,
             settings_open: false,
             settings_draft: Config::default(),
-            settings_font_input: cx.new(|cx| TextInput::new("Font family", cx)),
-            settings_dir_input: cx.new(|cx| TextInput::new("Default directory", cx)),
-            settings_backup_dir_input: cx.new(|cx| TextInput::new("Backup directory", cx)),
-            settings_delimiter_chars_input: cx.new(|cx| TextInput::new("Word characters", cx)),
-            settings_uri_schemes_input: cx.new(|cx| TextInput::new("URI schemes", cx)),
-            settings_cloud_path_input: cx.new(|cx| TextInput::new("Cloud path", cx)),
-            settings_search_custom_input: cx.new(|cx| TextInput::new("Search URL", cx)),
+            settings_font_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.font_family").to_string(), cx)),
+            settings_dir_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.default_directory").to_string(), cx)),
+            settings_backup_dir_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.backup_directory").to_string(), cx)),
+            settings_delimiter_chars_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.word_characters").to_string(), cx)),
+            settings_uri_schemes_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.uri_schemes").to_string(), cx)),
+            settings_cloud_path_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.cloud_path").to_string(), cx)),
+            settings_search_custom_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.search_url").to_string(), cx)),
             settings_picker: SettingsPicker::None,
             settings_indent_language: "normal".to_string(),
             settings_excluded_language: "normal".to_string(),
@@ -463,7 +474,7 @@ impl NotepadApp {
             menu_open: None,
             recent_submenu_open: false,
             lang_submenu_open: None,
-            loc,
+            loc: loc.clone(),
             plugins: npp_plugin::registry_with_builtins(),
             dynamic_plugins: npp_plugin::dynamic::DynamicPlugins::load_dir(
                 &Config::config_dir().join("plugins"),
@@ -473,7 +484,7 @@ impl NotepadApp {
             last_watch_check: std::time::Instant::now(),
             autosave_generation: 0,
             column_open: false,
-            column_text_input: cx.new(|cx| TextInput::new("Text to insert", cx)),
+            column_text_input: cx.new(|cx| TextInput::new(loc.get("column.text").to_string(), cx)),
             column_number: false,
             column_start: 1,
             column_increment: 1,
@@ -482,17 +493,22 @@ impl NotepadApp {
             compare_result: Vec::new(),
             macros: crate::macros::load(),
             macro_name_open: false,
-            macro_name_input: cx.new(|cx| TextInput::new("Macro name", cx)),
+            macro_name_input: cx
+                .new(|cx| TextInput::new(loc.get("dialog.macro_name").to_string(), cx)),
             nav_history: Vec::new(),
             nav_history_index: 0,
             macro_manage_open: false,
             run_open: false,
-            run_command: cx.new(|cx| TextInput::new("Run command", cx)),
+            run_command: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.run_command").to_string(), cx)),
             udl_table: npp_core::udl::UdlTable::load(),
             udl_manager_open: false,
-            udl_name_input: cx.new(|cx| TextInput::new("My Language", cx)),
-            udl_ext_input: cx.new(|cx| TextInput::new("ext1 ext2", cx)),
-            udl_keywords_input: cx.new(|cx| TextInput::new("keyword words", cx)),
+            udl_name_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_name").to_string(), cx)),
+            udl_ext_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_extensions").to_string(), cx)),
+            udl_keywords_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
             udl_status: String::new(),
             stats_open: false,
             ui_lang_open: false,
@@ -514,17 +530,25 @@ impl NotepadApp {
             remote_session: None,
             remote_files: Vec::new(),
             remote_status: String::new(),
-            remote_host_input: cx.new(|cx| TextInput::new("host", cx)),
-            remote_user_input: cx.new(|cx| TextInput::new("user", cx)),
-            remote_pass_input: cx.new(|cx| TextInput::new("password", cx)),
-            remote_name_input: cx.new(|cx| TextInput::new("name", cx)),
+            remote_host_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_host").to_string(), cx)),
+            remote_user_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_user").to_string(), cx)),
+            remote_pass_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_pass").to_string(), cx)),
+            remote_name_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_name").to_string(), cx)),
             history_menu: None,
             zen_mode: false,
             fif_open: false,
-            fif_pattern_input: cx.new(|cx| TextInput::new("Find what", cx)),
-            fif_replace_input: cx.new(|cx| TextInput::new("Replace with", cx)),
-            fif_dir_input: cx.new(|cx| TextInput::new("Folder", cx)),
-            fif_filter_input: cx.new(|cx| TextInput::new("Filters", cx)),
+            fif_pattern_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.find_what").to_string(), cx)),
+            fif_replace_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.replace_with").to_string(), cx)),
+            fif_dir_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.folder").to_string(), cx)),
+            fif_filter_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.filters").to_string(), cx)),
             fif_results: Vec::new(),
             fif_status: String::new(),
             fif_running: false,
@@ -537,7 +561,8 @@ impl NotepadApp {
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
             style_selected: None,
-            style_color_input: cx.new(|cx| TextInput::new("RRGGBB", cx)),
+            style_color_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.rrggbb").to_string(), cx)),
             style_bold: false,
             style_italic: false,
             folder_root: None,
@@ -551,7 +576,8 @@ impl NotepadApp {
             project_panel_focus: cx.focus_handle(),
             project_menu: None,
             project_dialog: None,
-            project_input: cx.new(|cx| TextInput::new("Name", cx)),
+            project_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.project_name").to_string(), cx)),
             pending_project_quit: None,
             project_quit_cursor: 0,
             project_quit_save_inflight: false,
@@ -663,8 +689,10 @@ impl NotepadApp {
                                         npp_core::logging::redact_path(&path)
                                     ),
                                 );
-                                this.status_message =
-                                    Some(format!("File changed externally: {}", path.display()));
+                                this.status_message = Some(loc_format(
+                                    this.loc.get("status.external_change"),
+                                    &[&path.display().to_string()],
+                                ));
                                 this.external_change = Some(path);
                             }
                         }
@@ -768,6 +796,50 @@ impl NotepadApp {
             }
         }
         format!("{} {}", self.loc.get("tab.new"), tab.untitled_id)
+    }
+
+    /// Update the placeholder text of every localized text input.
+    pub(super) fn refresh_localized_placeholders(&mut self, cx: &mut Context<Self>) {
+        let loc = self.loc.clone();
+        let entries = [
+            (&self.rename_input, "placeholder.new_file_name"),
+            (&self.find_input, "placeholder.find_what"),
+            (&self.replace_input, "placeholder.replace_with"),
+            (&self.goto_input, "placeholder.line_number"),
+            (&self.settings_font_input, "placeholder.font_family"),
+            (&self.settings_dir_input, "placeholder.default_directory"),
+            (
+                &self.settings_backup_dir_input,
+                "placeholder.backup_directory",
+            ),
+            (
+                &self.settings_delimiter_chars_input,
+                "placeholder.word_characters",
+            ),
+            (&self.settings_uri_schemes_input, "placeholder.uri_schemes"),
+            (&self.settings_cloud_path_input, "placeholder.cloud_path"),
+            (&self.settings_search_custom_input, "placeholder.search_url"),
+            (&self.column_text_input, "column.text"),
+            (&self.macro_name_input, "dialog.macro_name"),
+            (&self.run_command, "placeholder.run_command"),
+            (&self.udl_name_input, "placeholder.udl_name"),
+            (&self.udl_ext_input, "placeholder.udl_extensions"),
+            (&self.udl_keywords_input, "placeholder.udl_keywords"),
+            (&self.remote_host_input, "placeholder.remote_host"),
+            (&self.remote_user_input, "placeholder.remote_user"),
+            (&self.remote_pass_input, "placeholder.remote_pass"),
+            (&self.remote_name_input, "placeholder.remote_name"),
+            (&self.fif_pattern_input, "placeholder.find_what"),
+            (&self.fif_replace_input, "placeholder.replace_with"),
+            (&self.fif_dir_input, "placeholder.folder"),
+            (&self.fif_filter_input, "placeholder.filters"),
+            (&self.style_color_input, "placeholder.rrggbb"),
+            (&self.project_input, "placeholder.project_name"),
+        ];
+        for (input, key) in entries {
+            let placeholder = loc.get(key).to_string();
+            input.update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+        }
     }
 
     /// Backup keys for a tab/reference path: current key, legacy keys and bare keys.
@@ -1788,7 +1860,7 @@ impl Render for NotepadApp {
                 name,
                 if v.state.is_dirty() { "*" } else { "" },
                 if v.state.is_read_only() {
-                    " [Read-Only]"
+                    self.loc.get("window.read_only_suffix")
                 } else {
                     ""
                 }
@@ -1869,13 +1941,13 @@ impl Render for NotepadApp {
         let external_change_callout = self.external_change.clone().map(|path| {
             crate::components::Callout::new()
                 .severity(crate::components::Severity::Warning)
-                .title("File changed externally")
-                .description(format!(
-                    "{} was modified by another program. Saving will overwrite those changes.",
-                    path.display()
+                .title(self.loc.get("callout.external_change_title"))
+                .description(loc_format(
+                    self.loc.get("callout.external_change_description"),
+                    &[&path.display().to_string()],
                 ))
                 .dismiss_action(dialog_button(
-                    "Dismiss",
+                    self.loc.get("button.dismiss"),
                     "external-change-dismiss",
                     cx.listener(|this, _: &ClickEvent, _window, cx| {
                         this.external_change = None;
@@ -2001,7 +2073,7 @@ fn system_is_dark(cx: &App) -> bool {
 }
 
 /// Replace each `{}` placeholder in `template` with the corresponding argument.
-pub(super) fn loc_format(template: &str, args: &[&str]) -> String {
+pub(crate) fn loc_format(template: &str, args: &[&str]) -> String {
     let mut out = template.to_string();
     for arg in args {
         out = out.replacen("{}", arg, 1);

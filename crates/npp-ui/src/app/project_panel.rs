@@ -507,7 +507,8 @@ impl NotepadApp {
             cx.notify();
             return;
         }
-        let dialog = rfd::FileDialog::new().add_filter("Project Workspace", &["xml"]);
+        let dialog =
+            rfd::FileDialog::new().add_filter(self.loc.get("project.dialog_filter"), &["xml"]);
         let task = super::file_dialogs::pick_file(cx, dialog);
         cx.spawn(async move |this, cx| {
             let Some(path) = task.await else {
@@ -579,7 +580,7 @@ impl NotepadApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "project.xml".to_string());
         let dialog = rfd::FileDialog::new()
-            .add_filter("Project Workspace", &["xml"])
+            .add_filter(self.loc.get("project.dialog_filter"), &["xml"])
             .set_file_name(default_name);
         let task = super::file_dialogs::save_file(cx, dialog);
         cx.spawn(async move |this, cx| {
@@ -610,7 +611,7 @@ impl NotepadApp {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "project.xml".to_string());
         let dialog = rfd::FileDialog::new()
-            .add_filter("Project Workspace", &["xml"])
+            .add_filter(self.loc.get("project.dialog_filter"), &["xml"])
             .set_file_name(default_name);
         let task = super::file_dialogs::save_file(cx, dialog);
         cx.spawn(async move |this, cx| {
@@ -714,10 +715,11 @@ impl NotepadApp {
         let index = self.active_project_panel;
         self.ensure_project_panel_loaded(index, cx);
         let status = self.loc.get("project.added_project").to_string();
+        let loc = self.loc.clone();
         let state = &mut self.project_panels[index];
         let mut n = state.workspace.projects.len() + 1;
         loop {
-            let name = format!("Project {n}");
+            let name = loc_format(loc.get("project.default_name"), &[&n.to_string()]);
             if !state.workspace.projects.iter().any(|p| p.name == name) {
                 let project = state.workspace.add_project(name);
                 state.expanded.insert(project_key(project));
@@ -747,7 +749,7 @@ impl NotepadApp {
             &self.project_panels[index].workspace,
             project,
             &parent,
-            "Folder",
+            self.loc.get("project.default_folder"),
         );
         let status = self.loc.get("project.added_folder").to_string();
         let state = &mut self.project_panels[index];
@@ -1628,7 +1630,7 @@ impl NotepadApp {
         }
         let default_name = "project.xml".to_string();
         let dialog = rfd::FileDialog::new()
-            .add_filter("Project Workspace", &["xml"])
+            .add_filter(self.loc.get("project.dialog_filter"), &["xml"])
             .set_file_name(default_name);
         let task = super::file_dialogs::save_file(cx, dialog);
         self.project_quit_save_inflight = true;
@@ -1674,7 +1676,12 @@ impl NotepadApp {
             .as_ref()
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| format!("{} {}", self.loc.get("project.title"), panel + 1));
+            .unwrap_or_else(|| {
+                loc_format(
+                    self.loc.get("project.title_indexed"),
+                    &[&(panel + 1).to_string()],
+                )
+            });
         div()
             .key_context("ProjectQuitConfirm")
             .id("project-quit-backdrop")
@@ -1889,7 +1896,10 @@ impl NotepadApp {
             .children((0..3).map(|index| {
                 let active = self.project_panels_open[index] && panel == index;
                 toggle_chip(
-                    format!("P{}", index + 1),
+                    loc_format(
+                        self.loc.get("project.panel_tab"),
+                        &[&(index + 1).to_string()],
+                    ),
                     ("project-tab", index),
                     active,
                     cx.listener(move |this, _: &ClickEvent, _window, cx| {
@@ -2015,7 +2025,10 @@ impl NotepadApp {
         )
         .into_any_element();
         let status = self.project_panels[panel].status.clone();
-        let title = format!("{} {}", self.loc.get("project.title"), panel + 1);
+        let title = loc_format(
+            self.loc.get("project.title_indexed"),
+            &[&(panel + 1).to_string()],
+        );
         div()
             .w(px(280.0))
             .h_full()

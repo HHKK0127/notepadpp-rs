@@ -108,9 +108,12 @@ impl NotepadApp {
                 (v.is_macro_recording(), v.macro_len())
             };
             self.status_message = Some(if recording {
-                "Macro recording started".to_string()
+                self.loc.get("status.macro_record_started").to_string()
             } else {
-                format!("Macro recording stopped ({len} steps)")
+                loc_format(
+                    self.loc.get("status.macro_record_stopped"),
+                    &[&len.to_string()],
+                )
             });
         }
         cx.notify();
@@ -124,10 +127,13 @@ impl NotepadApp {
         {
             let len = view.read(cx).macro_len();
             if len == 0 {
-                self.status_message = Some("No macro recorded".to_string());
+                self.status_message = Some(self.loc.get("status.no_macro").to_string());
             } else {
                 view.update(cx, |v, cx| v.play_macro(window, cx));
-                self.status_message = Some(format!("Played macro ({len} steps)"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.macro_played_steps"),
+                    &[&len.to_string()],
+                ));
             }
         }
         cx.notify();
@@ -147,7 +153,7 @@ impl NotepadApp {
         let name = self.macro_name_input.read(cx).value().trim().to_string();
         self.macro_name_open = false;
         if name.is_empty() {
-            self.status_message = Some("Macro name is empty".to_string());
+            self.status_message = Some(self.loc.get("status.macro_name_empty").to_string());
             self.focus_active(window, cx);
             cx.notify();
             return;
@@ -158,7 +164,7 @@ impl NotepadApp {
             .map(|tab| tab.view.read(cx).recorded_macro())
             .unwrap_or_default();
         if steps.is_empty() {
-            self.status_message = Some("No macro recorded".to_string());
+            self.status_message = Some(self.loc.get("status.no_macro").to_string());
         } else {
             if let Some(existing) = self.macros.iter_mut().find(|m| m.name == name) {
                 existing.steps = steps;
@@ -169,8 +175,16 @@ impl NotepadApp {
                 });
             }
             match crate::macros::save(&self.macros) {
-                Ok(()) => self.status_message = Some(format!("Macro \"{name}\" saved")),
-                Err(err) => self.status_message = Some(format!("Save macro failed: {err}")),
+                Ok(()) => {
+                    self.status_message =
+                        Some(loc_format(self.loc.get("status.macro_saved"), &[&name]))
+                }
+                Err(err) => {
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.macro_save_failed"),
+                        &[&err.to_string()],
+                    ))
+                }
             }
         }
         self.focus_active(window, cx);
@@ -195,7 +209,10 @@ impl NotepadApp {
             return;
         };
         view.update(cx, |v, cx| v.play_steps(&mac.steps, window, cx));
-        self.status_message = Some(format!("Played macro \"{}\"", mac.name));
+        self.status_message = Some(loc_format(
+            self.loc.get("status.macro_played"),
+            &[&mac.name],
+        ));
         cx.notify();
     }
 
@@ -204,7 +221,7 @@ impl NotepadApp {
         if index < self.macros.len() {
             let name = self.macros.remove(index).name;
             let _ = crate::macros::save(&self.macros);
-            self.status_message = Some(format!("Macro \"{name}\" deleted"));
+            self.status_message = Some(loc_format(self.loc.get("status.macro_deleted"), &[&name]));
             cx.notify();
         }
     }
@@ -264,7 +281,10 @@ impl NotepadApp {
                         }
                     }
                     Ok(npp_plugin::PluginOutput::ShowInDialog(msg)) => {
-                        self.status_message = Some(format!("{plugin}: {msg}"));
+                        self.status_message = Some(loc_format(
+                            self.loc.get("status.plugin_output"),
+                            &[plugin, &msg],
+                        ));
                         plugin_error = Some(String::new());
                         None
                     }
@@ -285,15 +305,24 @@ impl NotepadApp {
                     v.state.replace_chars(0, len, &new_text);
                     v.reveal_cursor(cx);
                 });
-                self.status_message = Some(format!("Plugin {plugin}: {command}"));
+                self.status_message = Some(loc_format(
+                    self.loc.get("status.plugin_message"),
+                    &[plugin, command],
+                ));
             }
             None => {
                 if let Some(err) = plugin_error {
                     if !err.is_empty() {
-                        self.status_message = Some(format!("Plugin {plugin}: {err}"));
+                        self.status_message = Some(loc_format(
+                            self.loc.get("status.plugin_message"),
+                            &[plugin, &err],
+                        ));
                     }
                 } else {
-                    self.status_message = Some(format!("Plugin not found: {plugin}"));
+                    self.status_message = Some(loc_format(
+                        self.loc.get("status.plugin_not_found"),
+                        &[plugin],
+                    ));
                 }
             }
         }
@@ -314,7 +343,7 @@ impl NotepadApp {
 
     pub(super) fn open_compare(&mut self, cx: &mut Context<Self>) {
         if self.tabs.len() < 2 {
-            self.status_message = Some("Compare: need at least two tabs".to_string());
+            self.status_message = Some(self.loc.get("status.need_two_tabs").to_string());
             self.menu_open = None;
             cx.notify();
             return;
@@ -348,9 +377,16 @@ impl NotepadApp {
         let diff = npp_core::diff_lines(&a_text, &b_text);
         let (equal, inserted, deleted) = npp_core::diff_counts(&diff);
         self.compare_result = diff;
-        self.compare_title = format!(
-            "{}: {a_name} ↔ {b_name}    (+{inserted} -{deleted}, ={equal})",
-            self.loc.get("dialog.compare")
+        self.compare_title = loc_format(
+            self.loc.get("dialog.compare_title"),
+            &[
+                self.loc.get("dialog.compare"),
+                &a_name,
+                &b_name,
+                &inserted.to_string(),
+                &deleted.to_string(),
+                &equal.to_string(),
+            ],
         );
         self.compare_open = true;
         self.menu_open = None;
@@ -475,7 +511,10 @@ impl NotepadApp {
                 n
             });
         }
-        self.status_message = Some(format!("Column insert on {changed} line(s)"));
+        self.status_message = Some(loc_format(
+            self.loc.get("status.column_insert"),
+            &[&changed.to_string()],
+        ));
         self.column_open = false;
         self.focus_active(window, cx);
         cx.notify();
@@ -678,8 +717,10 @@ impl NotepadApp {
                                                             "run",
                                                             format!("failed to run command: {err}"),
                                                         );
-                                                        this.status_message =
-                                                            Some(format!("Run failed: {err}"));
+                                                        this.status_message = Some(loc_format(
+                                                            this.loc.get("status.run_failed"),
+                                                            &[&err.to_string()],
+                                                        ));
                                                     }
                                                 }
                                                 cx.notify();

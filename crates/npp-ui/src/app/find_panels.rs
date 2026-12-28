@@ -1023,7 +1023,9 @@ impl NotepadApp {
                     "find-history",
                     self.history_menu == Some(HistoryKind::Find),
                 )
-                .tooltip(crate::components::Tooltip::text("Find history"))
+                .tooltip(crate::components::Tooltip::text(
+                    self.loc.get("find.history_tooltip"),
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.history_menu = if this.history_menu == Some(HistoryKind::Find) {
                         None
@@ -1104,7 +1106,9 @@ impl NotepadApp {
                     "replace-history",
                     self.history_menu == Some(HistoryKind::Replace),
                 )
-                .tooltip(crate::components::Tooltip::text("Replace history"))
+                .tooltip(crate::components::Tooltip::text(
+                    self.loc.get("find.replace_history_tooltip"),
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                     this.history_menu = if this.history_menu == Some(HistoryKind::Replace) {
                         None

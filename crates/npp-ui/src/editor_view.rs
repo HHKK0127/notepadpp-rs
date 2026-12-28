@@ -3846,6 +3846,7 @@ impl EditorView {
             &self.font_family,
             base_dir,
             Some(&self.style_overrides),
+            &self.loc,
         )
     }
 }

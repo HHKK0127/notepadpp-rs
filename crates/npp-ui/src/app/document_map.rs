@@ -162,7 +162,10 @@ impl NotepadApp {
                     .px(px(8.0))
                     .py(px(4.0))
                     .text_color(rgb(theme::text_muted()))
-                    .child(format!("{} ({count})", self.loc.get("panel.function_list"))),
+                    .child(loc_format(
+                        self.loc.get("panel.function_list_count"),
+                        &[&count.to_string()],
+                    )),
             )
             .child(
                 div().flex_1().min_h_0().overflow_hidden().child(

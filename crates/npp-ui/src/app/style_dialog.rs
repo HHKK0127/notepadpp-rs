@@ -52,7 +52,8 @@ impl NotepadApp {
             match u32::from_str_radix(hex.trim_start_matches('#'), 16) {
                 Ok(value) if value <= 0xFFFFFF => Some(value),
                 _ => {
-                    self.status_message = Some(format!("Invalid color: {hex}"));
+                    self.status_message =
+                        Some(loc_format(self.loc.get("status.invalid_color"), &[&hex]));
                     cx.notify();
                     return;
                 }
@@ -79,7 +80,10 @@ impl NotepadApp {
             tab.view
                 .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
         }
-        self.status_message = Some(format!("Style \"{}\" updated", style.name));
+        self.status_message = Some(loc_format(
+            self.loc.get("status.style_updated"),
+            &[&style.name],
+        ));
         cx.notify();
     }
 
@@ -146,7 +150,10 @@ impl NotepadApp {
                     .border_color(rgb(theme::chrome_border()))
                     .text_sm()
                     .text_color(rgb(theme::text()))
-                    .child(format!("{} ({lexer})", self.loc.get("dialog.style")))
+                    .child(loc_format(
+                        self.loc.get("dialog.style_with_lexer"),
+                        &[&lexer],
+                    ))
                     .child(
                         div()
                             .id("style-list")

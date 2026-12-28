@@ -10,16 +10,20 @@ impl NotepadApp {
         conn: &npp_core::remote::RemoteConnection,
         cx: &mut Context<Self>,
     ) {
-        self.remote_status = format!("Connecting to {}...", conn.host);
+        self.remote_status = loc_format(self.loc.get("remote.connecting"), &[&conn.host]);
         match npp_core::remote::FtpSession::connect(conn) {
             Ok(mut session) => {
                 let files = session.list().unwrap_or_default();
-                self.remote_status = format!("Connected: {} entries", files.len());
+                self.remote_status = loc_format(
+                    self.loc.get("remote.connected_entries"),
+                    &[&files.len().to_string()],
+                );
                 self.remote_files = files;
                 self.remote_session = Some(session);
             }
             Err(e) => {
-                self.remote_status = format!("FTP error: {e}");
+                self.remote_status =
+                    loc_format(self.loc.get("remote.ftp_error"), &[&e.to_string()]);
                 self.remote_session = None;
                 self.remote_files.clear();
             }
@@ -32,10 +36,14 @@ impl NotepadApp {
         if let Some(session) = self.remote_session.as_mut() {
             match session.list() {
                 Ok(files) => {
-                    self.remote_status = format!("{} entries", files.len());
+                    self.remote_status =
+                        loc_format(self.loc.get("remote.entries"), &[&files.len().to_string()]);
                     self.remote_files = files;
                 }
-                Err(e) => self.remote_status = format!("List failed: {e}"),
+                Err(e) => {
+                    self.remote_status =
+                        loc_format(self.loc.get("remote.list_failed"), &[&e.to_string()]);
+                }
             }
         }
         cx.notify();
@@ -57,10 +65,16 @@ impl NotepadApp {
             match session.cwd(&target) {
                 Ok(()) => {
                     let files = session.list().unwrap_or_default();
-                    self.remote_status = format!("{} entries in {}", files.len(), session.pwd);
+                    self.remote_status = loc_format(
+                        self.loc.get("remote.entries_in"),
+                        &[&files.len().to_string(), &session.pwd],
+                    );
                     self.remote_files = files;
                 }
-                Err(e) => self.remote_status = format!("cd failed: {e}"),
+                Err(e) => {
+                    self.remote_status =
+                        loc_format(self.loc.get("remote.cd_failed"), &[&e.to_string()]);
+                }
             }
         }
         cx.notify();
@@ -81,12 +95,21 @@ impl NotepadApp {
                 match npp_core::atomic::atomic_write(&local, &bytes) {
                     Ok(()) => {
                         self.open_path(local, cx);
-                        self.remote_status = format!("Downloaded {name} ({} bytes)", bytes.len());
+                        self.remote_status = loc_format(
+                            self.loc.get("remote.downloaded"),
+                            &[name, &bytes.len().to_string()],
+                        );
                     }
-                    Err(e) => self.remote_status = format!("Write failed: {e}"),
+                    Err(e) => {
+                        self.remote_status =
+                            loc_format(self.loc.get("remote.write_failed"), &[&e.to_string()]);
+                    }
                 }
             }
-            Err(e) => self.remote_status = format!("Download failed: {e}"),
+            Err(e) => {
+                self.remote_status =
+                    loc_format(self.loc.get("remote.download_failed"), &[&e.to_string()]);
+            }
         }
         cx.notify();
     }
@@ -107,14 +130,19 @@ impl NotepadApp {
             return;
         };
         let Some(session) = self.remote_session.as_mut() else {
-            self.remote_status = "Not connected".to_string();
+            self.remote_status = self.loc.get("remote.not_connected").to_string();
             cx.notify();
             return;
         };
         let remote_path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
         match session.store(&remote_path, text.as_bytes()) {
-            Ok(()) => self.remote_status = format!("Uploaded {name}"),
-            Err(e) => self.remote_status = format!("Upload failed: {e}"),
+            Ok(()) => {
+                self.remote_status = loc_format(self.loc.get("remote.uploaded"), &[&name]);
+            }
+            Err(e) => {
+                self.remote_status =
+                    loc_format(self.loc.get("remote.upload_failed"), &[&e.to_string()]);
+            }
         }
         self.remote_refresh(cx);
     }
@@ -124,8 +152,13 @@ impl NotepadApp {
         if let Some(session) = self.remote_session.as_mut() {
             let path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
             match session.delete(&path) {
-                Ok(()) => self.remote_status = format!("Deleted {name}"),
-                Err(e) => self.remote_status = format!("Delete failed: {e}"),
+                Ok(()) => {
+                    self.remote_status = loc_format(self.loc.get("remote.deleted"), &[name]);
+                }
+                Err(e) => {
+                    self.remote_status =
+                        loc_format(self.loc.get("remote.delete_failed"), &[&e.to_string()]);
+                }
             }
         }
         self.remote_refresh(cx);
@@ -135,7 +168,7 @@ impl NotepadApp {
     pub(super) fn remote_save_connection(&mut self, cx: &mut Context<Self>) {
         let host = self.remote_host_input.read(cx).value().trim().to_string();
         if host.is_empty() {
-            self.remote_status = "Enter a host".to_string();
+            self.remote_status = self.loc.get("remote.enter_host").to_string();
             cx.notify();
             return;
         }
@@ -155,10 +188,14 @@ impl NotepadApp {
         conns.push(conn.clone());
         match npp_core::remote::save_connections(&conns) {
             Ok(()) => {
-                self.remote_status = format!("Saved connection '{}'", conn.name);
+                self.remote_status =
+                    loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
             }
-            Err(e) => self.remote_status = format!("Save failed: {e}"),
+            Err(e) => {
+                self.remote_status =
+                    loc_format(self.loc.get("status.save_failed"), &[&e.to_string()]);
+            }
         }
         cx.notify();
     }
@@ -213,9 +250,12 @@ impl NotepadApp {
                 let name = name.clone();
                 let name_del = name.clone();
                 let label = if is_dir {
-                    format!("[dir] {name}")
+                    loc_format(self.loc.get("remote.dir_label"), &[&name])
                 } else {
-                    format!("{name}  ({size} B)")
+                    loc_format(
+                        self.loc.get("remote.file_size_label"),
+                        &[&name, &size.to_string()],
+                    )
                 };
                 let name_open = name.clone();
                 let mut row = crate::components::ListItem::new(("rf", i))

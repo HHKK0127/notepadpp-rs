@@ -608,7 +608,7 @@ impl NotepadApp {
         if new_name.chars().count() > 255 {
             self.status_message = Some(loc_format(
                 self.loc.get("status.rename_failed"),
-                &["name too long"],
+                &[self.loc.get("status.rename_name_too_long")],
             ));
             cx.notify();
             return;

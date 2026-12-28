@@ -38,7 +38,10 @@ impl NotepadApp {
         // Cache and validate the keystroke string without Box::leak.
         let leaked = cache_key(key.clone());
         if gpui::Keystroke::parse(leaked).is_err() {
-            self.status_message = Some(format!("Invalid keystroke: {key}"));
+            self.status_message = Some(loc_format(
+                self.loc.get("status.invalid_keystroke"),
+                &[&key],
+            ));
             cx.notify();
             return;
         }
@@ -46,7 +49,7 @@ impl NotepadApp {
             .keybindings
             .insert((*id).to_string(), key.clone());
         let _ = self.config.save();
-        self.status_message = Some(format!("Bound \"{id}\" to {key} (restart to apply)"));
+        self.status_message = Some(loc_format(self.loc.get("status.key_bound"), &[id, &key]));
         cx.notify();
     }
 
@@ -62,7 +65,7 @@ impl NotepadApp {
         let _ = self.config.save();
         self.keys_input
             .update(cx, |input, cx| input.set_value(default.to_string(), cx));
-        self.status_message = Some(format!("Reset \"{id}\" to {default}"));
+        self.status_message = Some(loc_format(self.loc.get("status.key_reset"), &[id, default]));
         cx.notify();
     }
 

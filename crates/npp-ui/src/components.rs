@@ -548,6 +548,10 @@ impl Severity {
             || lower.contains("error")
             || lower.contains("cannot")
             || lower.starts_with("invalid")
+            || message.contains("失敗")
+            || message.contains("エラー")
+            || message.contains("できません")
+            || message.starts_with("無効")
         {
             Severity::Error
         } else if lower.starts_with("enter ")
@@ -555,6 +559,11 @@ impl Severity {
             || lower.starts_with("need ")
             || lower.starts_with("no ")
             || lower.contains("not connected")
+            || message.contains("入力してください")
+            || message.contains("選択してください")
+            || message.contains("未接続")
+            || message.contains("ありません")
+            || message.contains("見つかりません")
         {
             Severity::Warning
         } else if lower.starts_with("saved")
@@ -562,6 +571,11 @@ impl Severity {
             || lower.starts_with("connected")
             || lower.starts_with("uploaded")
             || lower.starts_with("downloaded")
+            || message.contains("保存しました")
+            || message.contains("削除しました")
+            || message.contains("接続しました")
+            || message.contains("アップロードしました")
+            || message.contains("ダウンロードしました")
         {
             Severity::Success
         } else {
@@ -2690,6 +2704,24 @@ mod tests {
             Severity::Info
         );
         assert_eq!(Severity::from_message("3 entries in /"), Severity::Info);
+        assert_eq!(
+            Severity::from_message("FTP エラー: timeout"),
+            Severity::Error
+        );
+        assert_eq!(
+            Severity::from_message("ホストを入力してください"),
+            Severity::Warning
+        );
+        assert_eq!(Severity::from_message("未接続"), Severity::Warning);
+        assert_eq!(
+            Severity::from_message("UDL ソースが見つかりません"),
+            Severity::Warning
+        );
+        assert_eq!(
+            Severity::from_message("接続 'x' を保存しました"),
+            Severity::Success
+        );
+        assert_eq!(Severity::from_message("接続中..."), Severity::Info);
     }
 
     #[test]
