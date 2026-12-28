@@ -9,7 +9,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 > references and ports code from Notepad++ (GPL-3.0), this project is also
 > licensed **GPL-3.0-or-later**.
 
-## Status (M0–M22 complete)
+## Status (M0–M38 complete; some carryovers)
 
 - Workspace crates: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - Notepad++-style GPUI window: menu bar, tab bar, virtualized editor, status bar
@@ -38,7 +38,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M0〜M22 完了）
+## 現在の状態（M0〜M38 完了・一部持ち越しあり）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -125,10 +125,10 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 現在行ハイライト・検索結果ハイライトと共存（背景クアッドを先に、テキストを後に描画）
   - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
   - User Defined Language（UDL）: `~/.config/notepadpp-rs/userDefineLang.xml` と `~/.config/notepadpp-rs/udl/*.xml` を読み込み、拡張子が一致する文書に UDL のキーワード・コメント・スタイルを適用（`npp-core::udl`）
-  - 未対応（持ち越し）
-    - Lexilla の完全移植ではなく簡易トークナイザ（正規表現リテラル、複雑な字句、埋め込み言語、ヒアドキュメント等は不完全）
+  - 残差（持ち越し）
+    - Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等は拡充済み。言語別の演算子・型の細かな色分け等は上流に劣る）
 
-- エディタ UI 拡張（M5、一部持ち越し）
+- エディタ UI 拡張（M5〜M7）
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / メニュー「Settings」）
     - タブ幅・スペース・自動インデント・Backspace アンインデント・行番号表示・現在行ハイライト・自動補完・折り返し・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・自動保存（間隔）・セッション記憶・最近使ったファイル数・既定ディレクトリを編集し `npp-core::config` へ保存
     - Apply で開いている全タブへ反映（`EditorView` の行番号表示切替を含む）
@@ -185,10 +185,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 文字列比較（Compare プラグイン相当、Alt+D / Tools メニュー）
     - `npp-core::compare` の LCS 行差分。分割ビュー時は他ペインと比較し、色付きダイアログで `+ins` / `-del` / `=eq` を表示
   - ローカライズ（`localization.cpp` 相当）
-    - `npp-core::localization` の文字列テーブル（既定は英語）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
-    - メニュー項目・ダイアログ（設定 / カラム / 比較 / 確認 / 行へ移動）・検索パネル・設定項目・ステータスバーを配線（UI 文字列を網羅）
+    - `npp-core::localization` の文字列テーブル（既定は英語、735 キー）。`~/.config/notepadpp-rs/lang.json`（例: `docs/lang.example.json`）で上書き
+    - メニュー・ダイアログ・検索パネル・設定項目・ステータスバーに加え、ステータス/エラー通知・ツールチップ・入力プレースホルダ・OS ファイルダイアログのフィルタ名・比較/印刷プレビュー・Markdown 画像プレースホルダ・日時名までロケール参照へ統一（ログ出力・内部 ID・エンコーディング名・OS エラー原文などは対象外）
+    - English 全キーに対応する日本語訳と `{}` プレースホルダ個数の一致をテストで検証
     - UI 言語の切替（Settings メニュー「UI Language…」）: 日本語 (`ja`) は同梱の組み込み翻訳を利用でき、外部ファイルなしで選択可能。`~/.config/notepadpp-rs/lang/*.json` を置くと一覧に追加・上書きされる。選択は `config.lang` に保存し、起動時に適用
-- プラグインと仕上げ（M6、一部持ち越し）
+- プラグインと仕上げ（M6〜M13）
   - プラグイン API（`npp-plugin`）
     - Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を公開
     - コマンドは Plugins メニューから実行し、本文を変換する。同梱プラグイン: Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/数値-aware 自然順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）
@@ -210,21 +211,24 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
-    - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 はこの環境にライブラリが無く実機未検証（CI にビルド検証ジョブあり）
+    - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 実機のランタイム検証は未実施（CI に `x11-build` ジョブあり）
     - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
     - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、ファイル ACL を現在ユーザーと SYSTEM に限定する。接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信し、トークンは OS の CSPRNG で生成。終了時にポートファイルを削除
     - 旧バージョンのインスタンスが起動中のままアップデートした場合は IPC の保存先/プロトコルが変わるため、旧インスタンスを終了してから新しいバージョンを起動する
     - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
-  - 未対応（持ち越し）
-    - X11 の実機検証（CI の `x11-build` でコンパイルは検証済み）
-    - Windows のコード署名（インストーラ / EXE は未署名）
+  - 残差・未対応（持ち越し）
+    - X11 実機のランタイム検証（CI の `x11-build` でコンパイルは検証済み）
+    - Windows 実機検証の一部（ACL / ショートカット / 印刷 / シェル統合 / 関連付け）とコード署名（インストーラ / EXE は未署名）
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
     - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
     - 自動アップデート（上流の WinGUp / `gup.exe` 相当）: 不要と判断し未実装（`--version` と About のみ）
+    - 印刷のフォントファイル実埋め込み・サブセット（構文トークン色と標準 PDF フォント代替は実装済み）
+    - 検索の Boost.Regex 固有構文の完全互換（`fancy-regex` 未対応構文）
+    - パラメータヒントの API XML は同梱せず、ユーザー配置の XML か文書内定義抽出を利用
 
 ## MCP サーバ（`npp-mcp`）
 

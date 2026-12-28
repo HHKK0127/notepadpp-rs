@@ -61,14 +61,16 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 現在行ハイライト（検索結果ハイライトは M2）
 - ダーティタブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
 - ドラッグ＆ドロップでファイルを開く
-- 未対応（持ち越し）: スクロールバーのドラッグ操作、クリップボードのリッチ化（word wrap は M7 で実装済み）
+- 対応済み: スクロールバーのドラッグ / トラッククリック（M16）、word wrap 本体（M7）
+- 残差: クリップボードのリッチ化（現状はプレーンテキストのみ）
 
 ### M2: 検索・置換・移動（完了。インクリメンタル検索・検索マーク・ブックマークは M9 で実装）
 - `npp-core::find`: リテラル / 正規表現（`fancy-regex`: 先読み・後読み・後方参照・`\K` 対応）、大文字小文字、単語単位、ループ、選択範囲内、後方検索
 - 検索パネル（Find / Replace、オプションチップ、Find Next / Find Prev / Count / Replace / Replace All）
 - 検索結果ハイライト（全一致を黄色、現在の一致を橙色で強調）とキャレット自動スクロール
 - Go To Line（`GoToLineDlg.cpp`）
-- 未対応（持ち越し）: 検索履歴、Find in Files（後に実装）。インクリメンタル検索・検索マーク・ブックマークは M9 で実装済み。Boost.Regex 固有機能（`\K` 等）は M31 で `fancy-regex` へ移行して対応
+- 対応済み: インクリメンタル検索・検索マーク・ブックマーク（M9）、検索/置換履歴・Find in Files（M16・M27・M28）、Bookmark line / Purge for each search 相当（M36）、Boost.Regex の先読み・後読み・後方参照・`\K`（M31）
+- 残差: Boost.Regex 固有構文の完全互換（`fancy-regex` 未対応構文は不正な正規表現としてエラー表示）
 
 ### M3: 設定・文字コード・言語（完了、一部持ち越し）
 - 設定（`npp-core::config`）: `Config`（serde / JSON）と `config.xml` サブセットの読み書き、`apply_new_document`、最近使ったファイル管理
@@ -76,16 +78,16 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 言語定義（`npp-core::language`）: `langs.model.xml`（96 言語）の同梱・遅延解析、拡張子・コメント構文・キーワード取得、`LANG_NAMES`（`_langNameInfoArray` 由来）、`detect_language`
 - ステータスバーの EOL / 文字コード / 言語ドロップダウン、起動時の設定適用
 - 対応（M11 で追加）: OEM/DOS コードページ（437, 720, 737, 775, 850, 852, 855, 857, 858, 860, 861, 862, 863, 864, 865, 869）を `npp-core::oem` の表で decode/encode。windows-949 は EUC-KR として扱う
-- 持ち越し: 設定ダイアログ UI（M5 で実装）、ローカライズ（M5 で実装）、レクサー本体（M4）
+- 後続で実装済み: 設定ダイアログ UI（M5）、ローカライズ（M5・M7・M37）、レクサー本体（M4・M14）
 
 ### M4: シンタックスハイライト（完了、一部持ち越し）
 - スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）
 - レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / Markdown）
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
-- 未対応（持ち越し）: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等を段階的に拡充中。残るのは言語ごとの細部）
+- 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等を拡充済み。残るのは言語ごとの演算子・型の色分け等の細部）
 
-### M5: エディタ UI の拡張（完了、一部持ち越し）
+### M5: エディタ UI の拡張（完了）
 - 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
 - 分割ビュー（`ScintillaCtrls.cpp`）: Ctrl+\ で 2 ペイン。クリックでフォーカスを切り替え、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
 - 関数リスト / アウトライン（`functionList`）: Ctrl+Shift+O。`npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出し、`version` / `language` でキャッシュ。クリックで該当行へ移動（M10 で 17 種の言語ルールへ拡充）
@@ -102,7 +104,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - プラグイン API（`npp-plugin` 新設）: Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）。コマンドは Plugins メニューから実行し本文を変換。同梱プラグインは Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）。動的 `.so` 読み込みは M13 で実装
 - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も切り詰めず全文を保持し、パスは非UTF-8も含めて復元できる。設定「Remember last session」に連動
 - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 7 秒）。別インスタンスが稼働中または `--new-instance` のウィンドウは共有セッション/バックアップを読み書きしない
-- X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 は環境にライブラリが無く未検証
+- X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 実機のランタイム検証は未実施（CI にビルド検証ジョブあり）
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
 - 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
 - 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`、アイコン・バージョン情報埋め込み）で生成。関連付けテンプレート `.reg` も同梱
@@ -242,8 +244,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **行差分の方式**: `npp-core::compare` は LCS（最長共通部分列）による行差分で `+ins` / `-del` / `=eq` を返す。
   行数が多い文書では計算コスト（O(N×M)）が増えるため、比較対象行数に上限を設けて打ち切るフォールバックを用意する。
 - **ローカライズのキー方式**: UI 文字列は `npp-core::localization` の文字列テーブルをキーで参照し、既定は英語。
-  `~/.config/notepadpp-rs/lang.json` があれば上書きする。現状はメニュー・ダイアログのタイトル / ボタンに限定し、
-  全文字列の網羅は段階的に進める。
+  `~/.config/notepadpp-rs/lang.json` があれば上書きする。メニュー・ダイアログ・通知・ツールチップ・
+  入力プレースホルダ・パネル見出し・日時名まで 735 キーを英語テーブルと同梱日本語訳（`docs/lang.example.json`）
+  で管理し、全キーの日本語存在とプレースホルダ個数一致をテストする。ログ出力・内部 ID・設定キー・
+  エンコーディング名/フォント名/言語自己名称・OS エラー原文は翻訳対象外。
 - **プラグイン ABI の設計方針**: Notepad++ のプラグイン ABI（`MISC/PluginsManager/PluginInterface.h`）は Win32 / C++
   依存のため、本プロジェクトは Rust ネイティブの `Plugin` トレイトを新設する（`npp-plugin`）。プラグインは
   `PluginRegistry` に登録し、`PluginContext`（本文テキスト・ファイル名・言語・選択範囲）を介して本文を読み書きする
@@ -310,6 +314,16 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 構文トークン色: `PrintContext::syntax_lines`（`PrintSpan`）を追加し、`EditorView::print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから行ごとの前景色ランを生成。printOption 0/3 では PDF 本文をトークン色で描画し（タブ展開・折り返し・フォームフィード改ページでも色を保持）、1/2 は単色にする。テストでモード 0/3 の色反映・モード 2 の無視・タブ展開を検証。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。
+
+### M37: UI 文字列のローカライズ網羅
+- `crates/npp-ui/src/**` のユーザー可視文字列を棚卸しし、`Localization` キー参照へ移行。`Localization::english()` と `docs/lang.example.json` に 145 キー追加（合計 590 → 735 キー、英日完全一致）。
+- 対象: ステータス/エラー通知、ダイアログ見出し・ボタン・ツールチップ、OS ファイルダイアログのフィルタ名、テキスト入力プレースホルダ（`TextInput::set_placeholder`、UI 言語切替時も更新）、パネル見出し、比較タイトル、印刷プレビューのページ表記、Markdown 画像プレースホルダ、日時挿入の月名/曜日/AM-PM、プロジェクト既定名、`Severity::from_message` の日本語メッセージ判定。`macro_dialogs` の再生ボタンが誤って「次を検索」を表示していた不具合も修正。
+- `loc_format` を `pub(crate)` 化し、`english_keys_all_have_bundled_japanese_translations` テストで全英語キーの日本語訳存在と `{}` 個数一致を検証。
+- 対象外（意図的）: ログ出力、内部 ID、設定キー/ファイル名/コマンド名、エンコーディング名・フォント名・言語の自己名称、記号類、Windows `shell_open.rs` の OS エラー原文。
+
+### M38: ドキュメントの未対応・持ち越し表記の棚卸し
+- `docs/upstream-deviations.md` を正典として README / `docs/porting-plan.md` の古い未対応表記を同期。検索履歴・Find in Files・スクロールバー操作など実装済みの項目を「対応済み」へ更新し、Lexilla の残差表現、X11/Windows 実機検証、コード署名、印刷フォント埋め込み、Boost.Regex 残差、パラメータヒント API XML の扱いを最新化。
+- README の状態表記を M0〜M38、残差一覧を現状に合わせて更新（ローカライズ 735 キー、構文トークン印刷、Project Panel 編集操作、検索マーカー系オプションを含む）。
 
 ### M36: 検索 / Find in Files のマーカー系オプション
 - 上流 `FindReplaceDlg` の Mark タブ (`IDC_MARKLINE_CHECK` / `IDC_PURGE_CHECK`、`_doMarkLine` / `_doPurge`) と `FindHistory` の `bookmarkLine` / `purge`、`FinderConfig purgeBeforeEverySearch` 相当を実装。エディタの Mark All と Find in Files パネルにトグルを追加し、`config.json` と `config.xml` の `<FindHistory bookmarkLine purge>` / `<GUIConfig name="FinderConfig" purgeBeforeEverySearch>` を相互変換（既定は上流同様すべて無効）。
@@ -379,6 +393,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### 持ち越し（構造的制約）
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。
+- **Windows コード署名**: EXE / インストーラは未署名（証明書と Secrets の準備待ち）。
+- **X11 実機検証**: CI の `x11-build` でコンパイルのみ検証済み（ランタイムは未検証）。
 - **上流プラグインの DLL 互換**: Win32/C++ ABI のため非現実的。Rust/C ABI のみ対応。
 - **SFTP / クラウド（Cloud Link）**: `ssh2` 等の依存追加が必要。
+- **自動アップデート（WinGUp 相当）**: 不要と判断し未実装（`--version` と About のみ）。
 - **Lexilla の完全移植**: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）。
+- **印刷のフォントファイル実埋め込み・サブセット**: 標準 PDF フォント代替と CJK ビューアフォールバックで描画（構文トークン色は実装済み）。
+- **Boost.Regex 固有構文の完全互換**: `fancy-regex` が未対応の構文は不正な正規表現として扱う。
+- **パラメータヒントの API XML**: 同梱せず、ユーザー配置の `<config_dir>/autoCompletion/` または文書内定義抽出を利用。
