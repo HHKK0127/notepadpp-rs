@@ -1304,7 +1304,17 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Type | TokenKind::Type2 | TokenKind::Type3 | TokenKind::Type4 => 0x8000FF,
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
-        TokenKind::String | TokenKind::Char | TokenKind::Regex => 0x808080,
+        TokenKind::String
+        | TokenKind::Char
+        | TokenKind::Regex
+        | TokenKind::TripleSingle
+        | TokenKind::TripleDouble
+        | TokenKind::FStringSingle
+        | TokenKind::FStringDouble
+        | TokenKind::FTripleSingle
+        | TokenKind::FTripleDouble
+        | TokenKind::TemplateString => 0x808080,
+        TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
         TokenKind::Function => 0x95004A,

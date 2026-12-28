@@ -349,11 +349,16 @@
   CDATA を個別トークン化し、script/style/php の埋め込み遷移とブロックコメント継続を維持
 - TokenKind::style_names を stylers.model.xml の実際の WordsStyle 名（DOUBLE STRING /
   SINGLE STRING / TAG / TAG END / ATTRIBUTE / VALUE 等）へ対応
+- Python: @decorator を DECORATOR、class/def の名前を CLASS NAME / DEF NAME、
+  通常/三重引用符/f-string/raw 文字列を STRING / CHARACTER / TRIPLE / TRIPLE DOUBLE /
+  F STRING / F CHARACTER / F TRIPLE / F TRIPLEDOUBLE へ振り分け、複数行継続でも
+  f-string/三重引用符の状態を保持する
+- JS/TS: バッククォートテンプレートリテラルを TEMPLATE LIT. (CLIENT) として扱う
+  （Go/D の raw 文字列・Shell のバッククォートは STRING のまま）
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型・専用語の細かな
-  色分け（例: Python の CLASS NAME / DEF NAME / DECORATOR、TRIPLE / F STRING、JS の
-  TEMPLATE LIT.）、CSS 以外の専用レクサー状態、埋め込み <style> 内の CSS 専用
+- Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな
+  色分け、CSS 以外の専用レクサー状態、埋め込み <style> 内の CSS 専用
   スタイル適用は未対応。HTML/XML の = は OPERATOR スタイルが無いため既定色、
   ENTITY 色は既定色 (000000) のまま
 ```

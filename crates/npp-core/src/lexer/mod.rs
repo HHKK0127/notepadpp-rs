@@ -83,6 +83,26 @@ pub enum TokenKind {
     Entity,
     /// CDATA section content.
     CData,
+    /// A Python class name (`class Name`).
+    ClassName,
+    /// A Python function name (`def name`).
+    DefName,
+    /// A Python decorator (`@name`).
+    Decorator,
+    /// A single-quoted triple string (`'''…'''`).
+    TripleSingle,
+    /// A double-quoted triple string (`"""…"""`).
+    TripleDouble,
+    /// A Python single-quoted f-string (`f'…'`).
+    FStringSingle,
+    /// A Python double-quoted f-string (`f"…"`).
+    FStringDouble,
+    /// A Python single-quoted triple f-string (`f'''…'''`).
+    FTripleSingle,
+    /// A Python double-quoted triple f-string (`f"""…"""`).
+    FTripleDouble,
+    /// A JavaScript/TypeScript template literal, or another backtick string.
+    TemplateString,
 }
 
 impl TokenKind {
@@ -167,6 +187,21 @@ impl TokenKind {
             TokenKind::UnknownIdentifier => &["UNKNOWN IDENTIFIER", "IDENTIFIER"],
             TokenKind::Entity => &["ENTITY"],
             TokenKind::CData => &["CDATA", "STRING"],
+            TokenKind::ClassName => &["CLASS NAME"],
+            TokenKind::DefName => &["DEF NAME"],
+            TokenKind::Decorator => &["DECORATOR"],
+            TokenKind::TripleSingle => &["TRIPLE", "TRIPLE DOUBLE", "STRING"],
+            TokenKind::TripleDouble => &["TRIPLE DOUBLE", "TRIPLE", "STRING"],
+            TokenKind::FStringSingle => &["F CHARACTER", "F STRING", "STRING"],
+            TokenKind::FStringDouble => &["F STRING", "F CHARACTER", "STRING"],
+            TokenKind::FTripleSingle => &["F TRIPLE", "F TRIPLEDOUBLE", "TRIPLE"],
+            TokenKind::FTripleDouble => &["F TRIPLEDOUBLE", "F TRIPLE", "TRIPLE"],
+            TokenKind::TemplateString => &[
+                "TEMPLATE LIT. (CLIENT)",
+                "TEMPLATE LIT. (SERVER)",
+                "STRING",
+                "DOUBLE STRING",
+            ],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -287,6 +322,8 @@ pub struct LexState {
     /// Open bracket depth while continuing a multi-line `<!...>` declaration
     /// (for example a DOCTYPE internal subset).
     pub markup_declaration_depth: Option<u8>,
+    /// Whether the current multi-line Python string is an f-string.
+    pub in_f_string: bool,
 }
 
 /// Which tokenizer family a language uses.
@@ -541,6 +578,8 @@ impl Lexer {
         // Whether the previous significant token ends a value (so `/` is
         // division, not a regex literal).
         let mut prev_value = false;
+        // The next Python identifier after `class` / `def`.
+        let mut pending_python_name: Option<TokenKind> = None;
 
         // Continue a Ruby `=begin … =end` / Perl POD (`=pod … =cut`) block:
         // every line is a comment until the terminator line.
@@ -678,12 +717,20 @@ impl Lexer {
             // Continue a multi-line string.
             if let Some(quote) = state.in_string {
                 let (end, closed) = self.scan_string(&chars, i, quote, state.in_triple);
-                tokens.push(Token::new(i, end, TokenKind::String));
+                let kind = if self.kind == LexerKind::Python {
+                    python_string_kind(quote, state.in_triple, state.in_f_string)
+                } else if quote == '`' && self.slash_regex {
+                    TokenKind::TemplateString
+                } else {
+                    TokenKind::String
+                };
+                tokens.push(Token::new(i, end, kind));
                 i = end;
                 prev_value = true;
                 if closed {
                     state.in_string = None;
                     state.in_triple = false;
+                    state.in_f_string = false;
                 }
                 continue;
             }
@@ -692,6 +739,21 @@ impl Lexer {
             if c == '\n' || c == '\r' {
                 i += 1;
                 continue;
+            }
+            if self.kind == LexerKind::Python
+                && c == '@'
+                && chars[..i].iter().all(|ch| ch.is_whitespace())
+            {
+                let mut j = i + 1;
+                if j < n && is_ident_start(chars[j]) {
+                    while j < n && (is_ident_continue(chars[j]) || chars[j] == '.') {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Decorator));
+                    i = j;
+                    prev_value = false;
+                    continue;
+                }
             }
 
             // Nested block comments (Haskell `{- -}` / D `/+ +/`).
@@ -878,17 +940,31 @@ impl Lexer {
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
                     let (end, closed) = self.scan_triple(&chars, e, c);
-                    tokens.push(Token::new(i, end, TokenKind::String));
+                    let kind = if self.kind == LexerKind::Python {
+                        python_string_kind(c, true, false)
+                    } else {
+                        TokenKind::String
+                    };
+                    tokens.push(Token::new(i, end, kind));
                     i = end;
                     prev_value = true;
                     if !closed {
                         state.in_string = Some(c);
                         state.in_triple = true;
+                        state.in_f_string = false;
                     }
                     continue;
                 }
                 let (end, closed) = self.scan_string(&chars, i, c, false);
-                let kind = if c == '\'' && self.kind == LexerKind::CLike {
+                let kind = if is_template && self.slash_regex {
+                    TokenKind::TemplateString
+                } else if self.kind == LexerKind::Python {
+                    if c == '\'' {
+                        TokenKind::Char
+                    } else {
+                        TokenKind::String
+                    }
+                } else if c == '\'' && self.kind == LexerKind::CLike {
                     TokenKind::Char
                 } else {
                     TokenKind::String
@@ -904,6 +980,7 @@ impl Lexer {
                 prev_value = true;
                 if !closed {
                     state.in_string = Some(c);
+                    state.in_f_string = false;
                 }
                 continue;
             }
@@ -1006,17 +1083,19 @@ impl Lexer {
                 {
                     let q = chars[j];
                     let triple = starts_with(&chars, j, &q.to_string().repeat(3));
+                    let is_f = word.to_ascii_lowercase().contains('f');
                     let (end, closed) = self.scan_string(&chars, j, q, triple);
-                    tokens.push(Token::new(i, end, TokenKind::String));
+                    tokens.push(Token::new(i, end, python_string_kind(q, triple, is_f)));
                     i = end;
                     prev_value = true;
                     if !closed {
                         state.in_string = Some(q);
                         state.in_triple = triple;
+                        state.in_f_string = is_f;
                     }
                     continue;
                 }
-                let kind = {
+                let mut kind = {
                     let lookup = if self.case_ignored {
                         word.to_ascii_lowercase()
                     } else {
@@ -1040,6 +1119,19 @@ impl Lexer {
                         TokenKind::Default
                     }
                 };
+                if self.kind == LexerKind::Python
+                    && kind == TokenKind::Default
+                    && let Some(pending) = pending_python_name.take()
+                {
+                    kind = pending;
+                }
+                if self.kind == LexerKind::Python && kind == TokenKind::Keyword {
+                    pending_python_name = match word.as_str() {
+                        "class" => Some(TokenKind::ClassName),
+                        "def" => Some(TokenKind::DefName),
+                        _ => pending_python_name,
+                    };
+                }
                 prev_value = match kind {
                     TokenKind::Keyword | TokenKind::Keyword2 => is_value_keyword(&word),
                     TokenKind::Preprocessor => false,
@@ -2233,6 +2325,20 @@ fn is_value_keyword(word: &str) -> bool {
 
 /// Python string prefixes (`r`, `u`, `b`, `f` and the valid two-letter
 /// combinations, case-insensitive).
+fn python_string_kind(quote: char, triple: bool, f_prefix: bool) -> TokenKind {
+    let double = quote == '"';
+    match (triple, f_prefix, double) {
+        (true, true, true) => TokenKind::FTripleDouble,
+        (true, true, false) => TokenKind::FTripleSingle,
+        (true, false, true) => TokenKind::TripleDouble,
+        (true, false, false) => TokenKind::TripleSingle,
+        (false, true, true) => TokenKind::FStringDouble,
+        (false, true, false) => TokenKind::FStringSingle,
+        (false, false, true) => TokenKind::String,
+        (false, false, false) => TokenKind::Char,
+    }
+}
+
 fn is_py_string_prefix(word: &str) -> bool {
     matches!(
         word.to_ascii_lowercase().as_str(),
@@ -2731,12 +2837,15 @@ mod tests {
         assert!(
             kinds
                 .iter()
-                .any(|(k, s)| *k == TokenKind::String && s.starts_with('`')),
+                .any(|(k, s)| *k == TokenKind::TemplateString && s.starts_with('`')),
             "{kinds:?}"
         );
         // Multi-line template literals keep the string state.
         let (_, state) = js.tokenize_line("let t = `line1", LexState::default());
         assert_eq!(state.in_string, Some('`'));
+        let (tokens, state) = js.tokenize_line("line2`", state);
+        assert_eq!(tokens[0].kind, TokenKind::TemplateString);
+        assert_eq!(state.in_string, None);
 
         // Shell command substitution uses backticks too.
         let sh = lexer("bash");
@@ -2904,14 +3013,71 @@ mod tests {
     fn python_string_prefixes() {
         let lexer = lexer("python");
         let kinds = tokens_of(&lexer, r#"x = f"{a} text" + r'\d' + b"bytes""#);
-        let strings: Vec<String> = kinds
-            .iter()
-            .filter(|(k, _)| *k == TokenKind::String)
-            .map(|(_, s)| s.clone())
-            .collect();
-        assert!(strings.iter().any(|s| s.starts_with("f\"")), "{strings:?}");
-        assert!(strings.iter().any(|s| s.starts_with("r'")), "{strings:?}");
-        assert!(strings.iter().any(|s| s.starts_with("b\"")), "{strings:?}");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::FStringDouble && s.starts_with("f\"")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Char && s.starts_with("r'")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s.starts_with("b\"")),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "x = f'''triple''' + '''single'''");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::FTripleSingle && s.starts_with("f'''")),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::TripleSingle && s.starts_with("'''")),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn python_def_class_decorator_styles() {
+        let lexer = lexer("python");
+        let kinds = tokens_of(&lexer, "@app.route(\"/\")");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@app.route".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"/\"".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "class Widget(Base):");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "class".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::ClassName, "Widget".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "def build(x):");
+        assert!(
+            kinds.contains(&(TokenKind::DefName, "build".into())),
+            "{kinds:?}"
+        );
+        // `@` inside an expression remains an operator.
+        let kinds = tokens_of(&lexer, "value = a @ b");
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "@".into())),
+            "{kinds:?}"
+        );
     }
 
     #[test]
@@ -3449,12 +3615,21 @@ mod tests {
     fn python_triple_quoted_string() {
         let lexer = lexer("python");
         let (tokens, state) = lexer.tokenize_line("s = \"\"\"hello", LexState::default());
-        assert_eq!(tokens.last().unwrap().kind, TokenKind::String);
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::TripleDouble);
         assert_eq!(state.in_string, Some('"'));
         assert!(state.in_triple);
+        assert!(!state.in_f_string);
         let (tokens, state) = lexer.tokenize_line("world\"\"\"", state);
-        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!(tokens[0].kind, TokenKind::TripleDouble);
         assert_eq!(state.in_string, None);
+
+        let (tokens, state) = lexer.tokenize_line("s = f\"\"\"hello", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::FTripleDouble);
+        assert!(state.in_f_string);
+        let (tokens, state) = lexer.tokenize_line("world\"\"\"", state);
+        assert_eq!(tokens[0].kind, TokenKind::FTripleDouble);
+        assert_eq!(state.in_string, None);
+        assert!(!state.in_f_string);
     }
 
     #[test]
@@ -3873,6 +4048,30 @@ mod tests {
             js.first_of(TokenKind::String.style_names())
                 .map(|style| style.name.as_str()),
             Some("DOUBLE STRING")
+        );
+        assert_eq!(
+            js.first_of(TokenKind::TemplateString.style_names())
+                .map(|style| style.name.as_str()),
+            Some("TEMPLATE LIT. (CLIENT)")
+        );
+        let python_styles = table.lexer("python").expect("python styles");
+        assert_eq!(
+            python_styles
+                .first_of(TokenKind::ClassName.style_names())
+                .map(|style| style.name.as_str()),
+            Some("CLASS NAME")
+        );
+        assert_eq!(
+            python_styles
+                .first_of(TokenKind::FStringDouble.style_names())
+                .map(|style| style.name.as_str()),
+            Some("F STRING")
+        );
+        assert_eq!(
+            python_styles
+                .first_of(TokenKind::TripleDouble.style_names())
+                .map(|style| style.name.as_str()),
+            Some("TRIPLE DOUBLE")
         );
         let python = table.lexer("python").expect("python styles");
         assert_eq!(

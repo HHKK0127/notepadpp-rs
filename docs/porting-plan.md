@@ -85,7 +85,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / CSS / Markdown）
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
-- 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザと HTML/XML のタグ・属性・エンティティ色分けを拡充済み。残るのは言語ごとの演算子・型・専用語の色分け等の細部）
+- 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザ・HTML/XML のタグ/属性/エンティティ色分け・Python/JS の専用スタイルを拡充済み。残るのは言語ごとの演算子・型の色分け等の細部）
 
 ### M5: エディタ UI の拡張（完了）
 - 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
@@ -327,8 +327,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - CSS 専用の `LexerKind::Css` と `LexState` の CSS ブロック状態（宣言ブロック/`@media` 等のルールリストブロック、値トークン中か、グループ at-rule ヘッダ中か）を追加。セレクタ（要素・`*`・`.class`・`#id`・`:pseudo`・`::pseudo-element`・属性セレクタ `[name=value]`）、宣言ブロックのプロパティ（`langs.model.xml` の `instre1` に一致する既知 `IDENTIFIER` / 未知 `UNKNOWN IDENTIFIER`）、値（数値・単位・色・識別子・文字列）、`!important`、`@media`（`MEDIA`）・その他 `@` ルール（`DIRECTIVE`）、`--custom-property`（`VARIABLE`）、複数行コメントを色分けする。ブロックの入れ子（`@media { selector { ... } }`）を複数行で保持する。
 - HTML/XML の Markup トークナイザを分割し、タグ名（`Tag` → `TAG`）・閉じタグ（`TagEnd` → `TAG END`）・属性名（`Attribute` → `ATTRIBUTE`）・引用符付き/なし属性値（`String`/`Char`/`Value`、WordsStyle は `DOUBLE STRING`/`SINGLE STRING`/`VALUE`）・`=`（`Operator`）・文字参照 `&amp;` / `&#123;`（`Entity` → `ENTITY`）・DOCTYPE/PI/CDATA（`Directive`/`CData`）をトークン化し、複数行 CDATA・DOCTYPE 内部サブセットを状態保持する。`<script>` / `<style>` / `<?php ?>` の埋め込み遷移（大文字小文字を無視した終了タグ探索と終了時の状態リセットを含む）と複数行コメントは維持する。
 - `TokenKind` に CSS/マークアップ用の種類を追加し、`style_names()` を `stylers.model.xml` の実際の WordsStyle 名（`DOUBLE STRING` / `SINGLE STRING` / `TAG` / `TAG END` / `ATTRIBUTE` / `VALUE` / `CLASS` / `ID` / `PSEUDOCLASS` / `PSEUDOELEMENT` / `IMPORTANT` / `DIRECTIVE` / `MEDIA` / `VARIABLE` / `IDENTIFIER` / `ENTITY` 等）へ対応させた。`npp-ui::markdown_preview` のフォールバック色も追加。
-- テスト: CSS のセレクタ/宣言/`!important`/未知プロパティ/複数行コメント/`@media` 入れ子/カスタムプロパティ、HTML/XML のタグ・属性・値・エンティティ・閉じタグを検証。
-- 残差: `<style>` 埋め込み CSS は HTML レクサーの簡易トークナイザのままで CSS 用スタイルテーブルを引かない。Python の `CLASS NAME` / `DEF NAME` / `DECORATOR`、`TRIPLE` / `F STRING`、JS の `TEMPLATE LIT.` 等の専用色、言語別の演算子・型の細部は未対応。HTML/XML の `=` は `Operator` だが HTML/XML スタイルに `OPERATOR` が無いため既定色になり、`ENTITY` 色も既定色 (`000000`) である。
+- Python/JS の専用スタイルにも対応: `@decorator` を `DECORATOR`、`class Name` / `def name` の名前を `CLASS NAME` / `DEF NAME`、Python の通常/三重引用符/f-string/raw 文字列を `STRING` / `CHARACTER` / `TRIPLE` / `TRIPLE DOUBLE` / `F STRING` / `F CHARACTER` / `F TRIPLE` / `F TRIPLEDOUBLE` へ振り分け（複数行継続で f-string/三重引用符の状態を保持）、JS/TS のバッククォートテンプレートリテラルを `TEMPLATE LIT. (CLIENT)` として扱う。Go/D のバッククォート raw 文字列と Shell のバッククォートは従来どおり `STRING`。
+- テスト: CSS のセレクタ/宣言/`!important`/未知プロパティ/複数行コメント/`@media` 入れ子/カスタムプロパティ/関数セレクタ/at-rule プレリュード、HTML/XML のタグ・属性・値・エンティティ・閉じタグ・PI/CDATA/DOCTYPE、Python の class/def/decorator/文字列種別/複数行 f-string、JS テンプレート文字列、`style_names` の実スタイル解決を検証。
+- 残差: `<style>` 埋め込み CSS は HTML レクサーの簡易トークナイザのままで CSS 用スタイルテーブルを引かない。言語別の演算子・型の細部、CSS 以外の専用レクサー状態は未対応。HTML/XML の `=` は `Operator` だが HTML/XML スタイルに `OPERATOR` が無いため既定色になり、`ENTITY` 色も既定色 (`000000`) である。
 
 ### M38: ドキュメントの未対応・持ち越し表記の棚卸し
 - `docs/upstream-deviations.md` を正典として README / `docs/porting-plan.md` の古い未対応表記を同期。検索履歴・Find in Files・スクロールバー操作など実装済みの項目を「対応済み」へ更新し、Lexilla の残差表現、X11/Windows 実機検証、コード署名、印刷フォント埋め込み、Boost.Regex 残差、パラメータヒント API XML の扱いを最新化。
