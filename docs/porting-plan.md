@@ -275,7 +275,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **設定ダイアログ拡充**: 表示（Display）セクションに右端マージン（edge_column）、最終行以降スクロール（scroll_beyond_last_line）、複数行タブ（multi_line_tab）、折り返しマーカー（show_wrap_marker）の 4 項目を追加。各項目は `config.json` で永続化し、`config.xml` の `<GUIConfig name="Edge">` と相互変換。設定ドラフトはダイアログの Apply で反映される。
 - **レクサー改善（Lexilla 本格移植へ向けて）**: `npp-core::lexer` を単一ファイルからサブモジュール化（`lexer/mod.rs` + `lexer/langs.rs`）。`LexerKind` を `pub` にし、`langs.rs` に言語ごとの上書きテーブル（explicit_kind, is_cl_like_override, is_no_comment_but_highlight）を追加。`lexer_kind` 関数を再構成して上書きを優先適用。ハイライト対応言語数を 6 → 85 に拡大（`ada`/`haskell`/`lua`/`sql` を CLike へ統合、`diff`/`nfo` 等に基本 HL 追加）。JS/TS のテンプレートリテラル（バッククォート文字列）を認識。当初予約していた `css_properties` は後に `LexerKind::Css` として実装（M39）。
 - **プラグイン API 拡充**: 内蔵プラグインを 4 → 7 に増加（Statistics: 文字数/単語数/行統計、Encode/Decode: Base64・URL 変換、Join/Split: 行結合・CSV 整形）。Plugins メニューをプラグイン名ごとにグループ化して表示。`PluginContext` に選択範囲（selection）を引き渡すようにし、プラグインが選択テキストのみを処理できる。動的プラグインの C ABI vtable は維持。
-- **補助パネル / ワークスペース / IPC / リモート / 印刷 / マクロ**: クリップボード履歴と文字パネル（`npp-ui`）、ワークスペース（`npp-core::workspace`、`.npp-work`）、マルチインスタンス IPC（`npp-core::ipc`、Unix ドメインソケット）、FTP リモートファイルブラウザ（`npp-core::remote`）、印刷設定（`npp-core::pdf::PrintSettings`）、マクロの Cut/Copy/Paste 記録（`npp-editor::MacroStep`）を追加。
+- **補助パネル / ワークスペース / IPC / リモート / 印刷 / マクロ**: クリップボード履歴と文字パネル（`npp-ui`）、ワークスペース（`npp-core::workspace`、`.npp-work`）、マルチインスタンス IPC（`npp-core::ipc`、Unix ドメインソケット）、FTP/SFTP リモートファイルブラウザ（`npp-core::remote`）、印刷設定（`npp-core::pdf::PrintSettings`）、マクロの Cut/Copy/Paste 記録（`npp-editor::MacroStep`）を追加。
 
 ### M20: UX・パフォーマンス・編集機能（完了）
 - **複数カーソル / カラム編集**: Ctrl+Alt+クリックで追加、Enter / Tab / 文字入力 / Backspace / Delete を全カーソルへ適用。
@@ -293,6 +293,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 
 ### M22: さらに上流へ寄せる（完了）
 - **FTP ブラウザの実用化**: セッション保持・ディレクトリ一覧/移動・ダウンロードしてタブで開く・アップロード・削除・接続プロファイルの保存。
+- **SFTP 対応**: `npp-core::remote::SftpSession` と共通の `RemoteSession`（FTP/SFTP）を追加。依存は pure Rust の `russh`（`ring` バックエンド、AES CTR/GCM・SHA-1・DH・ECDSA/RSA 鍵に絞った最小フィーチャー）と `russh-sftp`、Tokio（`rt`/`time` のみ）。SSH パスワード認証で、ホスト鍵は `~/.ssh/known_hosts`（ハッシュ化ホスト名対応）と照合し、未知の鍵・変更された鍵は接続を拒否する（初回は `ssh-keyscan` 等で既知鍵を登録する運用）。SFTP セッションは専用のシングルスレッド Tokio ランタイムを保持し、各操作を 15〜30 秒のタイムアウト付きで `block_on` する。ディレクトリ一覧（属性から名前/種別/サイズ/mtime を変換）、パス解決（FTP と同じ POSIX 結合・`..` 移動）、ダウンロード（64 MiB 上限）、アップロード、削除、mkdir/rmdir に対応。UI のクイック接続はプロトコル（FTP/SFTP）トグルと既定ポート連動（21/22）、プロファイルのラベルに `プロトコル://ホスト:ポート` を表示する。既存の FTP プロファイル（protocol/port 欠落を含む）は FTP/21 として読み込む。ネットワークなしの単体テストでプロトコル選択・既定ポート・プロファイル互換/保存・パス処理・FTP 一覧パース・SFTP 属性変換・時刻整形・known_hosts 照合（一致/未知/変更）を検証し、`cargo test -p npp-core remote::` で実行できる。鍵ファイル/ssh-agent 認証、FTPS/TLS、ホスト鍵の対話的信頼（TOFU）は未対応。
 - **空白・行末記号の表示**: View → Show Whitespace / Show End of Line。スペース/タブ/行末を記号でオーバーレイ描画（レイアウト不変）。
 - **ブレース対応スマートインデント**: 開きブレース後でインデント増、`{|}` 間の Enter で行分割、閉じブレースでデデント。
 - **括弧自動補完の設定トグル**: `auto_close_brackets`（既定オン）。
@@ -405,7 +406,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。
 - **Windows コード署名**: EXE / インストーラは未署名（証明書と Secrets の準備待ち）。
 - **上流プラグインの DLL 互換**: Win32/C++ ABI のため非現実的。Rust/C ABI のみ対応。
-- **SFTP / クラウド（Cloud Link）**: `ssh2` 等の依存追加が必要。
+- **クラウド連携（Cloud Link）**: 設定の Cloud settings path は実装済みだが、上流の Cloud Link 相当のクラウド同期は未実装（FTP/SFTP ブラウザは実装済み。SFTP はパスワード認証・known_hosts 検証のみで、鍵認証と FTPS/TLS は未対応）。
 - **自動アップデート（WinGUp 相当）**: 不要と判断し未実装（`--version` と About のみ）。
 - **Lexilla の完全移植**: 汎用 6 トークナイザで 85/97 言語をカバー（CSS と HTML/XML の基本色分けは拡充済みだが、言語固有の精度は上流に劣る）。
 - **印刷の本文折り返し**: TrueType 実埋め込み（使用グリフのみのサブセット・`/FontFile2`・`/CIDToGIDMap /Identity`・`/W`・`/ToUnicode`）とフォールバックは実装済み。本文の折り返し・行送りは等幅グリッド基準のままで非等幅フォントでは実測幅と差が出る。

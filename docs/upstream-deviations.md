@@ -367,6 +367,39 @@
   既定色、ENTITY 色は既定色 (000000) のまま
 ```
 
+## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）
+
+```text
+実装内容
+- View メニュー「Remote Files」の内蔵ブラウザで FTP（平文、FTPS/TLS なし）と
+  SFTP（SSH、パスワード認証）を選択可能。クイック接続はプロトコル切替と
+  既定ポート連動（FTP 21 / SFTP 22）を行い、プロファイル一覧に
+  プロトコル://ホスト:ポート を表示する
+- 接続プロファイルは remote-connections.json（所有者のみ読み書き可、パスワードは
+  平文）に保存し、protocol/port が欠落した旧プロファイルは FTP/21 として読む
+- 一覧・ディレクトリ移動（enter / up）・ダウンロードしてタブで開く・アップロード・
+  削除・mkdir/rmdir を FTP と SFTP の共通インターフェース（RemoteSession）で提供。
+  リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う
+- SFTP は pure Rust の russh（ring バックエンド、AES CTR/GCM・SHA-1・DH・
+  ECDSA/RSA 鍵に限定した最小フィーチャー）+ russh-sftp + Tokio（rt/time）で実装。
+  専用シングルスレッドランタイムをセッション内に保持し、接続 15 秒・認証/操作
+  30 秒のタイムアウト付きで block_on する（完全非同期化はしていない）
+- ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応）と照合し、一致した
+  鍵のみ許可する。未知のホスト鍵と変更された鍵は接続を拒否し、エラーに
+  フィンガープリント（SHA256）と known_hosts パスを表示する。初回接続前に
+  ssh-keyscan 等で known_hosts へ登録する必要がある（自動学習/TOFU なし）
+
+制約・差分
+- 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
+- SFTP はパスワード認証のみ。鍵ファイル/ssh-agent 認証、SSH 証明書の CA 検証、
+  ホスト鍵の対話的信頼は未対応。ダウンロードは 64 MiB まで
+- FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
+  Cloud Link 相当の同期は未実装
+- テストはネットワーク不要の単体テストのみ（プロトコル選択・既定ポート・
+  プロファイル互換/保存・パス処理・FTP 一覧パース・SFTP 属性/時刻変換・
+  known_hosts の一致/未知/変更）。`cargo test -p npp-core remote::` で実行
+```
+
 ## 意図的な独自差分
 
 ```text

@@ -20,7 +20,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
   configurable settings dialog, installed-font picker
 - Workspaces (`.npp-work`), session restore, crash recovery, single-instance IPC
 - Markdown preview, document map, function list/outline, column editor, macro record/play
-- Compare, print to PDF (with print settings), FTP remote file browser
+- Compare, print to PDF (with print settings), FTP/SFTP remote file browser
 - Built-in plugins (7) and a Rust/C-ABI plugin API; `npp-mcp` MCP server for AI agents
 
 See [docs/porting-plan.md](docs/porting-plan.md) for the roadmap and the Japanese
@@ -205,8 +205,10 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - マルチインスタンス IPC（`npp-core::ipc`）
     - 起動時に既存インスタンスを OS の排他ロック（Unix `flock` / Windows `LockFileEx`）で検出し、CLI で渡されたファイルを既存ウィンドウのタブとして開く。同時起動でも1プロセスだけがサーバーになり、他は起動完了を待って転送し、転送できない場合は新規ウィンドウへフォールバック。`--new-instance` は常に別ウィンドウを開く。`multi_instance` は自動転送の有無を制御（`--reuse-window` はファイル/オプション指定時に既存窓へ転送し、引数なしは新規ウィンドウ）。別インスタンスが稼働中または `--new-instance` の場合、そのウィンドウは共有セッション/バックアップを読み書きしない
     - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
-  - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
-    - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
+  - リモートファイルブラウザ（FTP / SFTP、View メニュー「Remote Files」）
+    - クイック接続フォーム（プロトコル FTP/SFTP 切替・名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。プロトコルに応じて既定ポート（FTP 21 / SFTP 22）を使用し、プロファイル一覧には `プロトコル://ホスト:ポート` を表示。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）
+    - SFTP は pure Rust の `russh` + `russh-sftp`（`ring` バックエンド、必要最小限のフィーチャー）を使用し、パスワード認証に対応。ホスト鍵は `~/.ssh/known_hosts`（ハッシュ化ホスト名対応）で照合し、未知のホスト鍵・変更された鍵は拒否する。初回接続前に `ssh-keyscan` 等で known_hosts へ鍵を登録しておく必要がある。鍵ファイル/ssh-agent 認証と FTPS/TLS は未対応。SFTP セッションは専用の Tokio ランタイムを持ち、各操作をタイムアウト付きで同期的に待つ
+    - クラウド連携は設定の Cloud settings path（設定ディレクトリ選択）のみ実装済みで、クラウドストレージとの同期・Cloud Link は未実装。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
   - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。本文はエディタフォント、ヘッダー/フッターは設定フォントをシステムの TrueType フォントから検索して埋め込み、TTC/CFF/可変フォント/未検出や未収録グリフは標準 PDF フォント（Helvetica/Times/Courier 系 + Bold/Italic）または CJK Type0 へフォールバック。画面色 / 前景色白背景では構文トークン単位の前景色を反映。埋め込み TrueType フォントは使用グリフのみのサブセット（グリフ ID 維持・複合グリフ構成要素を含む）を使い、サブセット失敗・非縮小時はフォント全体へフォールバックする
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
@@ -221,7 +223,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 残差・未対応（持ち越し）
     - Windows 実機検証の一部（ACL / ショートカット / 印刷 / シェル統合 / 関連付け）とコード署名（インストーラ / EXE は未署名）
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
-    - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
+    - クラウド連携（Cloud Link）: 設定パスの保存のみ実装済みで、上流の Cloud Link 相当のクラウド同期は未実装（FTP/SFTP は基本機能を実装済み）
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
     - Lexilla の完全移植: 汎用 6 トークナイザで 85/97 言語をカバー（CSS と HTML/XML の基本色分けは拡充済みだが、言語固有の精度は上流に劣る）
     - 自動アップデート（上流の WinGUp / `gup.exe` 相当）: 不要と判断し未実装（`--version` と About のみ）
