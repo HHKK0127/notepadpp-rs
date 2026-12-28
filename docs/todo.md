@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: 5e9c3493e9c0a5177ad03922c2d29c570a1a45f0 -->
+<!-- hash: d36e34c1499a2fcf3bcc38184d1ad447a9be25da -->
 
 ## todo
 
@@ -17,7 +17,6 @@
 - [ ] `#115.005` 持ち越し: 自動アップデート（WinGUp 相当）
 - [ ] `#115.006` 持ち越し: Windows 実機検証（ACL/ショートカット/印刷/シェル統合/関連付け）
 - [ ] `#115.007` 持ち越し: Windows コード署名
-- [ ] `#115.008` 持ち越し: X11 実機検証
 - [ ] `    #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
   > 再調査: 2026-12-28。zbus 6.9.0 はローカル cache にあり 6.8.0 は更新可能だが、zbus 5.19.0 は gpui_platform_linux 0.3.0 が固定する ashpd 0.13 (^0.13, 最新 0.13.13 は zbus ^5.13) と accesskit_unix 0.22 (^0.22, 0.22.1/0.23.0 も zbus ^5.5) に由来し、互換 semver 範囲に修正版がない。解消には gpui/GPUI platform 側の ashpd 0.14 / accesskit 更新待ち、または platform crate の fork/patch が必要。ignore 追加は不可。
 
@@ -417,6 +416,8 @@
   > Commit d7d5521: Bookmark line / Purge for each search と FinderConfig purgeBeforeEverySearch、config.json/config.xml 相互変換、UI/テスト追加。レビュー指摘の Project Panel 経由 Find in Projects の結果クリアは 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。
 - [x] `#114.012` 残差: Project Panel の編集操作（rename/move/drag/Modify File Path/Save a Copy/終了時 dirty 確認）
   > Commit 12e48ce: Project Panel の rename / move up/down / D&D / Modify File Path / Save a Copy As / 終了時 dirty 確認 / 欠落アイコン / 未知 XML 保持、テスト追加。レビュー指摘の D&D 祖先展開・モーダル中ショートカット・ファイル行フォーカス・同値 Modify Path・日本語訳は 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。残差は未知子要素の混在順序保持と上流ドロップダウンツールバー差（docs 記載）。
+- [x] `#115.008` 持ち越し: X11 実機検証
+  > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
 - [x] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
   > Commit 70a7a85 + 59df1b7: README / docs/porting-plan.md の古い未対応表記を docs/upstream-deviations.md に同期し、M37 (localization) / M38 (docs sync) を追記。
 
