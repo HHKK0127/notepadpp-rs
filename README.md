@@ -406,7 +406,7 @@ cargo deb
 - `[profile.release]` は opt-level 3 / LTO fat / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
 - CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも含みます。
-- ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.88（`Cargo.toml` の `rust-version`）。
+- ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.89（`Cargo.toml` の `rust-version`）。
 - Windows: `cargo build --release --features windows -p npp-app` でビルドし、`packaging\windows\notepadpp-rs.iss` を Inno Setup 6 (`ISCC.exe`) でコンパイルして `target\installer\notepadpp-rs-setup-<version>.exe` を生成します（管理者権限不要のユーザー単位インストール、アイコン付きショートカット、関連付け、アンインストーラ）。`release.yml` の `windows-package` ジョブで CI 上のリリースビルド・インストーラ・`.exe` アップロードも自動化しています。
 - Windows 実機（Windows 11 / WSL2 ホスト）で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済みです。コード署名は未対応です。
 
