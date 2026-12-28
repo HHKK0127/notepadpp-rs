@@ -5,7 +5,7 @@
 //! viewer. This is a small PDF 1.4 writer.
 //!
 //! When a TrueType font is available (system fonts are searched with
-//! `fontdb` and parsed with `ttf-parser`), the editor font and configured
+//! `fontdb` and parsed with the built-in SFNT parser), the editor font and configured
 //! header/footer fonts are embedded as `/Type0` + `/CIDFontType2` with
 //! `/FontFile2` (a TrueType subset that keeps glyph IDs and includes composite
 //! component glyphs), `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
@@ -504,33 +504,16 @@ impl EmbeddedFont {
     /// that cannot be embedded directly as `/FontFile2` (TTC, CFF, variable
     /// fonts, or fonts whose license flags forbid outline embedding).
     fn from_bytes(data: Vec<u8>, postscript_name: &str) -> Option<Self> {
-        if data.starts_with(b"ttcf") || ttf_parser::fonts_in_collection(&data).unwrap_or(1) > 1 {
+        let face = SfntFace::parse(&data)?;
+        if !face.has_table(b"glyf")
+            || face.has_table(b"cff ")
+            || face.has_table(b"CFF2")
+            || face.has_table(b"fvar")
+        {
             return None;
         }
-        let face = ttf_parser::Face::parse(&data, 0).ok()?;
-        let tables = face.tables();
-        if tables.glyf.is_none() || tables.cff.is_some() {
+        if !face.embedding_allowed {
             return None;
-        }
-        if face.is_variable() {
-            return None;
-        }
-        if let Some(os2) = tables.os2 {
-            if !os2.is_outline_embedding_allowed() {
-                return None;
-            }
-            // PreviewAndPrint and Editable allow embedding for documents that
-            // are viewed/printed as-is; reject Restricted and malformed flags.
-            if !matches!(
-                os2.permissions(),
-                Some(
-                    ttf_parser::Permissions::Installable
-                        | ttf_parser::Permissions::PreviewAndPrint
-                        | ttf_parser::Permissions::Editable
-                )
-            ) {
-                return None;
-            }
         }
         let units_per_em = face.units_per_em() as f32;
         if units_per_em <= 0.0 {
@@ -551,10 +534,10 @@ impl EmbeddedFont {
         let cap_height = scale(cap_height as i32);
         let italic_angle = face.italic_angle();
         let bbox = [
-            scale(bbox.x_min as i32),
-            scale(bbox.y_min as i32),
-            scale(bbox.x_max as i32),
-            scale(bbox.y_max as i32),
+            scale(bbox[0] as i32),
+            scale(bbox[1] as i32),
+            scale(bbox[2] as i32),
+            scale(bbox[3] as i32),
         ];
         Some(Self {
             base_name: sanitize_font_name(postscript_name),
@@ -588,6 +571,10 @@ fn sanitize_font_name(name: &str) -> String {
     } else {
         out
     }
+}
+
+fn be_i16(data: &[u8], offset: usize) -> Option<i16> {
+    Some(be_u16(data, offset)? as i16)
 }
 
 fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -630,6 +617,436 @@ fn parse_sfnt_tables(data: &[u8]) -> Option<(u32, Vec<SfntTable<'_>>)> {
         });
     }
     Some((version, tables))
+}
+
+struct Os2Info {
+    permissions_allowed: bool,
+    outline_embedding_allowed: bool,
+    italic: bool,
+    use_typo_metrics: bool,
+    typo_ascender: i16,
+    typo_descender: i16,
+    win_ascent: i16,
+    win_descent: i16,
+    cap_height: Option<i16>,
+}
+
+fn parse_os2_table(data: &[u8]) -> Option<Os2Info> {
+    let version = be_u16(data, 0)?;
+    let table_len = match version {
+        0 => 78,
+        1 => 86,
+        2..=4 => 96,
+        5 => 100,
+        _ => return None,
+    };
+    if data.len() < table_len {
+        return None;
+    }
+    let fs_type = be_u16(data, 8)?;
+    let permissions_allowed = if version <= 2 {
+        let n = fs_type & 0xF;
+        n == 0 || n & 8 != 0 || n & 4 != 0
+    } else {
+        matches!(fs_type & 0xF, 0 | 4 | 8)
+    };
+    let outline_embedding_allowed = version <= 1 || fs_type & 0x0200 == 0;
+    let fs_selection = be_u16(data, 62)?;
+    Some(Os2Info {
+        permissions_allowed,
+        outline_embedding_allowed,
+        italic: fs_selection & 0x0001 != 0,
+        use_typo_metrics: version >= 4 && fs_selection & (1 << 7) != 0,
+        typo_ascender: be_i16(data, 68)?,
+        typo_descender: be_i16(data, 70)?,
+        win_ascent: be_i16(data, 74)?,
+        win_descent: -be_i16(data, 76)?,
+        cap_height: (version >= 2).then(|| be_i16(data, 88)).flatten(),
+    })
+}
+
+struct PostInfo {
+    italic_angle: f32,
+    monospaced: bool,
+}
+
+fn parse_post_table(data: &[u8]) -> Option<PostInfo> {
+    if data.len() < 32 {
+        return None;
+    }
+    let version = be_u32(data, 0)?;
+    if !matches!(
+        version,
+        0x0001_0000 | 0x0002_0000 | 0x0002_5000 | 0x0003_0000 | 0x0004_0000
+    ) {
+        return None;
+    }
+    let italic_angle = be_u32(data, 4)? as i32 as f32 / 65536.0;
+    let monospaced = be_u32(data, 12)? != 0;
+    Some(PostInfo {
+        italic_angle,
+        monospaced,
+    })
+}
+
+fn sfnt_table<'a>(tables: &[SfntTable<'a>], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    tables
+        .iter()
+        .find(|table| &table.tag == tag)
+        .map(|table| table.data)
+}
+
+struct SfntFace<'a> {
+    tables: Vec<SfntTable<'a>>,
+    units_per_em: u16,
+    bbox: [i16; 4],
+    ascent: i16,
+    descent: i16,
+    cap_height: Option<i16>,
+    italic_angle: f32,
+    monospaced: bool,
+    italic: bool,
+    num_glyphs: u16,
+    number_of_h_metrics: u16,
+    hmtx: Option<&'a [u8]>,
+    cmap: Option<&'a [u8]>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    loca: Option<&'a [u8]>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    glyf: Option<&'a [u8]>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    loca_long: bool,
+    embedding_allowed: bool,
+}
+
+impl<'a> SfntFace<'a> {
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        if data.starts_with(b"ttcf") {
+            return None;
+        }
+        let (_version, tables) = parse_sfnt_tables(data)?;
+        let head = sfnt_table(&tables, b"head")?;
+        if head.len() < 54 {
+            return None;
+        }
+        let units_per_em = be_u16(head, 18)?;
+        if !(16..=16384).contains(&units_per_em) {
+            return None;
+        }
+        let loca_long = match be_u16(head, 50)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let bbox = [
+            be_i16(head, 36)?,
+            be_i16(head, 38)?,
+            be_i16(head, 40)?,
+            be_i16(head, 42)?,
+        ];
+        let hhea = sfnt_table(&tables, b"hhea")?;
+        if hhea.len() < 36 {
+            return None;
+        }
+        let hhea_ascender = be_i16(hhea, 4)?;
+        let hhea_descender = be_i16(hhea, 6)?;
+        let number_of_h_metrics = be_u16(hhea, 34)?;
+        let maxp = sfnt_table(&tables, b"maxp")?;
+        if maxp.len() < 6 {
+            return None;
+        }
+        let maxp_version = be_u32(maxp, 0)?;
+        if maxp_version != 0x0000_5000 && maxp_version != 0x0001_0000 {
+            return None;
+        }
+        let num_glyphs = be_u16(maxp, 4)?;
+        if num_glyphs == 0 {
+            return None;
+        }
+        let os2 = sfnt_table(&tables, b"OS/2").and_then(parse_os2_table);
+        let post = sfnt_table(&tables, b"post").and_then(parse_post_table);
+        let italic_angle = post.as_ref().map(|p| p.italic_angle).unwrap_or(0.0);
+        let monospaced = post.as_ref().is_some_and(|p| p.monospaced);
+        let (ascender, descender) = match &os2 {
+            Some(os2) if os2.use_typo_metrics => (os2.typo_ascender, os2.typo_descender),
+            Some(os2) => {
+                let mut ascender = hhea_ascender;
+                if ascender == 0 {
+                    ascender = os2.typo_ascender;
+                    if ascender == 0 {
+                        ascender = os2.win_ascent;
+                    }
+                }
+                let mut descender = hhea_descender;
+                if descender == 0 {
+                    descender = os2.typo_descender;
+                    if descender == 0 {
+                        descender = os2.win_descent;
+                    }
+                }
+                (ascender, descender)
+            }
+            None => (hhea_ascender, hhea_descender),
+        };
+        let italic = os2.as_ref().is_some_and(|os2| os2.italic) || italic_angle != 0.0;
+        let embedding_allowed = os2
+            .as_ref()
+            .is_none_or(|os2| os2.permissions_allowed && os2.outline_embedding_allowed);
+        let hmtx = sfnt_table(&tables, b"hmtx");
+        let cmap = sfnt_table(&tables, b"cmap");
+        let loca = sfnt_table(&tables, b"loca");
+        let glyf = sfnt_table(&tables, b"glyf");
+        Some(Self {
+            tables,
+            units_per_em,
+            bbox,
+            ascent: ascender,
+            descent: descender,
+            cap_height: os2.as_ref().and_then(|os2| os2.cap_height),
+            italic_angle,
+            monospaced,
+            italic,
+            num_glyphs,
+            number_of_h_metrics,
+            hmtx,
+            cmap,
+            loca,
+            glyf,
+            loca_long,
+            embedding_allowed,
+        })
+    }
+
+    fn has_table(&self, tag: &[u8; 4]) -> bool {
+        self.tables.iter().any(|table| &table.tag == tag)
+    }
+
+    fn units_per_em(&self) -> u16 {
+        self.units_per_em
+    }
+
+    fn global_bounding_box(&self) -> [i16; 4] {
+        self.bbox
+    }
+
+    fn ascender(&self) -> i16 {
+        self.ascent
+    }
+
+    fn descender(&self) -> i16 {
+        self.descent
+    }
+
+    fn capital_height(&self) -> Option<i16> {
+        self.cap_height
+    }
+
+    fn is_monospaced(&self) -> bool {
+        self.monospaced
+    }
+
+    fn is_italic(&self) -> bool {
+        self.italic
+    }
+
+    fn italic_angle(&self) -> f32 {
+        self.italic_angle
+    }
+
+    fn number_of_glyphs(&self) -> u16 {
+        self.num_glyphs
+    }
+
+    fn glyph_index(&self, ch: char) -> Option<u16> {
+        cmap_glyph_index(self.cmap?, u32::from(ch))
+    }
+
+    fn glyph_hor_advance(&self, gid: u16) -> Option<u16> {
+        if gid >= self.num_glyphs || self.number_of_h_metrics == 0 {
+            return None;
+        }
+        let hmtx = self.hmtx?;
+        let metrics = gid.min(self.number_of_h_metrics - 1);
+        let advance = be_u16(hmtx, metrics as usize * 4)?;
+        Some(advance)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn glyph_bounding_box(&self, gid: u16) -> Option<[i16; 4]> {
+        if gid >= self.num_glyphs {
+            return None;
+        }
+        let loca = self.loca?;
+        let glyf = self.glyf?;
+        let (start, end) = if self.loca_long {
+            let offset = gid as usize * 4;
+            (
+                be_u32(loca, offset)? as usize,
+                be_u32(loca, offset + 4)? as usize,
+            )
+        } else {
+            let offset = gid as usize * 2;
+            (
+                be_u16(loca, offset)? as usize * 2,
+                be_u16(loca, offset + 2)? as usize * 2,
+            )
+        };
+        if end <= start || end > glyf.len() {
+            return None;
+        }
+        let glyph = &glyf[start..end];
+        if glyph.len() < 10 {
+            return None;
+        }
+        Some([
+            be_i16(glyph, 2)?,
+            be_i16(glyph, 4)?,
+            be_i16(glyph, 6)?,
+            be_i16(glyph, 8)?,
+        ])
+    }
+}
+
+fn cmap_glyph_index(cmap: &[u8], code_point: u32) -> Option<u16> {
+    if cmap.len() < 4 {
+        return None;
+    }
+    let count = be_u16(cmap, 2)? as usize;
+    for index in 0..count {
+        let record = 4 + index * 8;
+        let platform = be_u16(cmap, record)?;
+        let encoding = be_u16(cmap, record + 2)?;
+        let offset = be_u32(cmap, record + 4)? as usize;
+        let subtable = cmap.get(offset..)?;
+        let format = be_u16(subtable, 0)?;
+        let unicode = platform == 0
+            || (platform == 3 && encoding == 1)
+            || (platform == 3 && encoding == 10 && matches!(format, 12 | 13));
+        if !unicode {
+            continue;
+        }
+        if let Some(gid) = cmap_subtable_glyph_index(format, subtable, code_point) {
+            return Some(gid);
+        }
+    }
+    None
+}
+
+fn cmap_subtable_glyph_index(format: u16, data: &[u8], code_point: u32) -> Option<u16> {
+    match format {
+        0 => {
+            let len = be_u16(data, 2)? as usize;
+            if len < 262 || data.len() < len {
+                return None;
+            }
+            let code = u8::try_from(code_point).ok()?;
+            let gid = u16::from(data[6 + usize::from(code)]);
+            (gid != 0).then_some(gid)
+        }
+        4 => {
+            let len = be_u16(data, 2)? as usize;
+            if len < 14 || data.len() < len {
+                return None;
+            }
+            let data = &data[..len];
+            let code_point = u16::try_from(code_point).ok()?;
+            let seg_count = be_u16(data, 6)? as usize / 2;
+            if seg_count == 0 {
+                return None;
+            }
+            let end_codes = 14;
+            let start_codes = end_codes + seg_count * 2 + 2;
+            let id_deltas = start_codes + seg_count * 2;
+            let id_range_offsets = id_deltas + seg_count * 2;
+            if id_range_offsets + seg_count * 2 > data.len() {
+                return None;
+            }
+            let mut start = 0usize;
+            let mut end = seg_count;
+            while end > start {
+                let index = (start + end) / 2;
+                let end_value = be_u16(data, end_codes + index * 2)?;
+                if end_value >= code_point {
+                    let start_value = be_u16(data, start_codes + index * 2)?;
+                    if start_value > code_point {
+                        end = index;
+                    } else {
+                        let id_range_offset = be_u16(data, id_range_offsets + index * 2)? as usize;
+                        let id_delta = be_u16(data, id_deltas + index * 2)? as i16;
+                        if id_range_offset == 0 {
+                            let gid = code_point.wrapping_add(id_delta as u16);
+                            return (gid != 0).then_some(gid);
+                        }
+                        if id_range_offset == 0xFFFF {
+                            return None;
+                        }
+                        let delta = (u32::from(code_point) - u32::from(start_value)) * 2;
+                        let pos = id_range_offsets
+                            + index * 2
+                            + id_range_offset
+                            + usize::try_from(delta).ok()?;
+                        let glyph = be_u16(data, pos)?;
+                        if glyph == 0 {
+                            return None;
+                        }
+                        let gid = (glyph as i16).wrapping_add(id_delta);
+                        return u16::try_from(gid).ok().filter(|&gid| gid != 0);
+                    }
+                } else {
+                    start = index + 1;
+                }
+            }
+            None
+        }
+        6 => {
+            let len = be_u16(data, 2)? as usize;
+            if len < 10 || data.len() < len {
+                return None;
+            }
+            let data = &data[..len];
+            let first = u32::from(be_u16(data, 6)?);
+            let count = u32::from(be_u16(data, 8)?);
+            if code_point < first || code_point >= first.checked_add(count)? {
+                return None;
+            }
+            let gid = be_u16(data, 10 + (code_point - first) as usize * 2)?;
+            (gid != 0).then_some(gid)
+        }
+        12 | 13 => {
+            let len = be_u32(data, 4)? as usize;
+            if len < 16 || data.len() < len {
+                return None;
+            }
+            let data = &data[..len];
+            let group_count = be_u32(data, 12)? as usize;
+            if 16usize.checked_add(group_count.checked_mul(12)?)? > data.len() {
+                return None;
+            }
+            let mut low = 0usize;
+            let mut high = group_count;
+            while low < high {
+                let mid = (low + high) / 2;
+                let base = 16 + mid * 12;
+                let start_char = be_u32(data, base)?;
+                let end_char = be_u32(data, base + 4)?;
+                if code_point < start_char {
+                    high = mid;
+                } else if code_point > end_char {
+                    low = mid + 1;
+                } else {
+                    let start_gid = be_u32(data, base + 8)?;
+                    let gid = if format == 13 {
+                        start_gid
+                    } else {
+                        start_gid.checked_add(code_point.checked_sub(start_char)?)?
+                    };
+                    return u16::try_from(gid).ok().filter(|&gid| gid != 0);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn sfnt_checksum(data: &[u8]) -> u32 {
@@ -857,7 +1274,7 @@ fn subset_truetype_font(data: &[u8], requested: &BTreeSet<u16>) -> Option<Vec<u8
     if subset.len() >= data.len() {
         return None;
     }
-    let face = ttf_parser::Face::parse(&subset, 0).ok()?;
+    let face = SfntFace::parse(&subset)?;
     if face.number_of_glyphs() as usize != num_glyphs {
         return None;
     }
@@ -932,10 +1349,7 @@ impl PrintFonts {
                 }
                 let postscript = info.post_script_name.clone();
                 let Some(Some(data)) = db.with_face_data(id, |data, face_index| {
-                    if face_index != 0
-                        || data.starts_with(b"ttcf")
-                        || ttf_parser::fonts_in_collection(data).unwrap_or(1) > 1
-                    {
+                    if face_index != 0 || data.starts_with(b"ttcf") {
                         return None;
                     }
                     Some(data.to_vec())
@@ -981,15 +1395,15 @@ impl PrintFonts {
         if let Some(cached) = font.glyphs.get(&ch) {
             return *cached;
         }
-        let parsed = match ttf_parser::Face::parse(&font.data, 0) {
-            Ok(face) => face.glyph_index(ch).and_then(|glyph_id| {
-                if glyph_id.0 == 0 {
+        let parsed = match SfntFace::parse(&font.data) {
+            Some(face) => face.glyph_index(ch).and_then(|glyph_id| {
+                if glyph_id == 0 {
                     return None;
                 }
                 let advance = face.glyph_hor_advance(glyph_id).unwrap_or(0);
-                Some((glyph_id.0, advance))
+                Some((glyph_id, advance))
             }),
-            Err(_) => None,
+            None => None,
         };
         let result = parsed.map(|(glyph_id, _)| glyph_id);
         font.glyphs.insert(ch, result);
@@ -2890,10 +3304,10 @@ mod tests {
             let Some(font) = EmbeddedFont::from_bytes(data, &resolved.post_script_name) else {
                 continue;
             };
-            let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
+            let Some(face) = SfntFace::parse(&font.data) else {
                 continue;
             };
-            let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0);
+            let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph != 0);
             if required.iter().all(|&ch| covers(ch)) && forbidden.iter().all(|&ch| !covers(ch)) {
                 return Some((family.clone(), font.data.clone()));
             }
@@ -2995,10 +3409,10 @@ mod tests {
                 if version < min_version {
                     continue;
                 }
-                let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
+                let Some(face) = SfntFace::parse(&font.data) else {
                     continue;
                 };
-                let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0);
+                let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph != 0);
                 if required.iter().all(|&ch| covers(ch)) {
                     return Some((family.clone(), font.data.clone(), os2, version));
                 }
@@ -3248,26 +3662,22 @@ mod tests {
         let subset = subset_truetype_font(&font, &requested).expect("subset");
         assert!(subset.len() < font.len());
         assert_valid_sfnt_structure(&subset);
-        let original_face = ttf_parser::Face::parse(&font, 0).expect("original face");
-        let subset_face = ttf_parser::Face::parse(&subset, 0).expect("subset face");
+        let original_face = SfntFace::parse(&font).expect("original face");
+        let subset_face = SfntFace::parse(&subset).expect("subset face");
         assert_eq!(subset_face.number_of_glyphs(), 6);
         for gid in 0..5u16 {
             assert_eq!(
-                subset_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
-                original_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                subset_face.glyph_bounding_box(gid),
+                original_face.glyph_bounding_box(gid),
                 "glyph {gid} outline changed"
             );
             assert_eq!(
-                subset_face.glyph_hor_advance(ttf_parser::GlyphId(gid)),
-                original_face.glyph_hor_advance(ttf_parser::GlyphId(gid)),
+                subset_face.glyph_hor_advance(gid),
+                original_face.glyph_hor_advance(gid),
                 "glyph {gid} advance changed"
             );
         }
-        assert!(
-            subset_face
-                .glyph_bounding_box(ttf_parser::GlyphId(5))
-                .is_none()
-        );
+        assert!(subset_face.glyph_bounding_box(5).is_none());
         let (_, tables) = parse_sfnt_tables(&subset).expect("subset tables");
         let post = tables
             .iter()
@@ -3282,11 +3692,11 @@ mod tests {
         let Some((family, data)) = find_embedding_font(&['A', 'B'], &[]) else {
             return;
         };
-        let face = ttf_parser::Face::parse(&data, 0).unwrap();
+        let face = SfntFace::parse(&data).unwrap();
         let mut gids = BTreeSet::new();
         for ch in ['A', 'B'] {
             let gid = face.glyph_index(ch).expect("required glyph");
-            gids.insert(gid.0);
+            gids.insert(gid);
         }
         let Some(subset) = subset_truetype_font(&data, &gids) else {
             return;
@@ -3298,7 +3708,7 @@ mod tests {
             data.len()
         );
         assert_valid_sfnt_structure(&subset);
-        let sub = ttf_parser::Face::parse(&subset, 0).expect("valid subset");
+        let sub = SfntFace::parse(&subset).expect("valid subset");
         assert_eq!(sub.number_of_glyphs(), face.number_of_glyphs());
         for ch in ['A', 'B'] {
             let gid = face.glyph_index(ch).unwrap();
@@ -3320,7 +3730,7 @@ mod tests {
         let mut checked_unused = 0;
         for ch in ['C', 'D', 'E', 'Z', '0', 'Ж', 'Ω', '漢'] {
             if let Some(gid) = face.glyph_index(ch)
-                && !gids.contains(&gid.0)
+                && !gids.contains(&gid)
                 && face.glyph_bounding_box(gid).is_some()
             {
                 assert!(
@@ -3361,21 +3771,17 @@ mod tests {
             .expect("loca table");
         assert_eq!(be_u16(head.data, 50), Some(1));
         assert_eq!(loca.data.len(), 4 * 4);
-        let original_face = ttf_parser::Face::parse(&font, 0).expect("original face");
-        let subset_face = ttf_parser::Face::parse(&subset, 0).expect("subset face");
+        let original_face = SfntFace::parse(&font).expect("original face");
+        let subset_face = SfntFace::parse(&subset).expect("subset face");
         assert_eq!(subset_face.number_of_glyphs(), 3);
         for gid in [0u16, 1] {
             assert_eq!(
-                subset_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
-                original_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                subset_face.glyph_bounding_box(gid),
+                original_face.glyph_bounding_box(gid),
                 "glyph {gid} outline changed"
             );
         }
-        assert!(
-            subset_face
-                .glyph_bounding_box(ttf_parser::GlyphId(2))
-                .is_none()
-        );
+        assert!(subset_face.glyph_bounding_box(2).is_none());
     }
 
     #[test]
@@ -3449,22 +3855,19 @@ mod tests {
         assert!(s.contains("beginbfchar"), "{family}");
         assert!(s.contains("/F4 10 Tf"), "{family}");
         assert!(!s.contains(&hex_text(text)), "{family}");
-        let face = ttf_parser::Face::parse(&data, 0).unwrap();
+        let face = SfntFace::parse(&data).unwrap();
         let mut expected = String::new();
         for ch in text.chars() {
-            let glyph = face.glyph_index(ch).unwrap().0;
+            let glyph = face.glyph_index(ch).unwrap();
             let _ = write!(expected, "{:04X}", glyph);
         }
         assert!(s.contains(&format!("<{expected}> Tj")), "{family}");
-        let h_glyph = face.glyph_index('H').unwrap().0;
+        let h_glyph = face.glyph_index('H').unwrap();
         assert!(
             s.contains(&format!("<{h_glyph:04X}> <0048>")),
             "ToUnicode H mapping missing"
         );
-        let used: BTreeSet<u16> = text
-            .chars()
-            .filter_map(|ch| face.glyph_index(ch).map(|gid| gid.0))
-            .collect();
+        let used: BTreeSet<u16> = text.chars().filter_map(|ch| face.glyph_index(ch)).collect();
         match subset_truetype_font(&data, &used) {
             Some(subset) => {
                 assert!(

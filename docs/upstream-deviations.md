@@ -55,7 +55,7 @@
   （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映。
   本文はエディタフォント（`PrintContext::font_family`）、ヘッダー/フッターは
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` で探索、
-  `ttf-parser` で解析）として埋め込む（`/Type0` + `/CIDFontType2` +
+  内蔵 SFNT パーサーで解析）として埋め込む（`/Type0` + `/CIDFontType2` +
   `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、テキストは
   グリフ ID）。TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted /
   bitmap-only）/未検出や未収録グリフは安全にフォールバックし、本文は標準 CJK
@@ -130,7 +130,7 @@
   `SCI_SETFONTQUALITY` とは適用範囲が異なる）
 - 本文は `PrintContext::font_family` のエディタフォント、ヘッダー/フッターは
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` 探索 +
-  `ttf-parser` 解析）として `/CIDFontType2` + `/FontFile2` +
+  内蔵 SFNT パーサー解析）として `/CIDFontType2` + `/FontFile2` +
   `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` で埋め込み、グリフ ID で描画する。
   `/FontFile2` は使用グリフ（`.notdef`・複合グリフの構成要素を再帰的に含む）だけを
   残した TrueType サブセット（グリフ ID 維持、`post` 形式3、可能なら短縮 `loca`、
