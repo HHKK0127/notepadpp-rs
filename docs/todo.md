@@ -2,17 +2,16 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: 1458567d042c96716824bc194596efbf0efefbb5 -->
+<!-- hash: e90dcccde648bd6a5ac3e88fc37cdf5e0ac2d2ab -->
 
 ## todo
 
 - [ ] `    #114` 残差: 上流差分の未実装・部分一致を解消する
-- [ ] `#114.014` 残差: 印刷のフォントサブセット化
-  > 現状はフォントファイル全体を埋め込むため 1 ページでも数百 KB〜数 MB 程度になる。サブセット化では glyf/loca/hmtx/cmap 等を再構築しつつ GID を維持し /CIDToGIDMap /Identity と /W・ToUnicode を整合させる必要がある。TTC/CFF/可変フォント/OS/2 fsType 埋め込み制限は引き続き標準フォントへフォールバック。
 - [ ] `    #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
 - [ ] `#115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
 - [ ] `#115.003` 持ち越し: always on top（GPUI API 待ち）
+  > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `#115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
 - [ ] `#115.005` 持ち越し: 自動アップデート（WinGUp 相当）
 - [ ] `#115.006` 持ち越し: Windows 実機検証（ACL/ショートカット/印刷/シェル統合/関連付け）
@@ -419,6 +418,10 @@
 - [x] `#114.013` 残差: 印刷のフォントファイル実埋め込み・サブセット
   > 構文トークン色の PDF 反映（printOption 0/3、PrintSpan/print_syntax_lines、タブ・折り返し・改ページ保持、テスト）を commit 865f66c で実装済み。残るのはフォントファイルの実埋め込み・サブセットのみ。
   > commits e6ab07c, 81c2321, 1d1af20: TrueType 実フォント埋め込み（本文/ヘッダー/フッター、/CIDFontType2 + /FontFile2 + /CIDToGIDMap /Identity + /W + /ToUnicode、グリフ ID 描画）。fontdb generic 解決と UI の fonts::resolve_family を連携、OS/2 fsType の Restricted/bitmap-only/malformed を拒否、TTC/CFF/可変フォントは事前拒否、未使用フォントは出力しない。ヘッダー/フッターは埋め込み欠落グリフを Latin-1 は標準 Type1、その他は CJK Type0 へフォールバック。CJK フォールバックを /Encoding /UniJIS-UTF16-H + /CIDFontType0 に修正。テスト 555 passed（ページ範囲グリフ・未使用フォント・OS/2 制限・xref 検証を追加）、fmt/clippy clean。CI run 52245577958: build-and-test / x11-build / windows-build success、audit / deny は既知の zbus RUSTSEC-2026-0724。残差はサブセット化のみ（#114.14）。README/docs 同期済み。
+- [x] `#114.014` 残差: 印刷のフォントサブセット化
+  > 現状はフォントファイル全体を埋め込むため 1 ページでも数百 KB〜数 MB 程度になる。サブセット化では glyf/loca/hmtx/cmap 等を再構築しつつ GID を維持し /CIDToGIDMap /Identity と /W・ToUnicode を整合させる必要がある。TTC/CFF/可変フォント/OS/2 fsType 埋め込み制限は引き続き標準フォントへフォールバック。
+  > 実装完了: commit 2d5f76f + 8b4b11d。TrueType サブセット（Glyph ID 維持、.notdef 必須、複合グリフの構成要素を再帰収集、未使用グリフを空化、短縮/長縮 loca、post 形式3、head.indexToLocFormat・checkSumAdjustment 更新、6 文字大文字サブセットタグ、失敗時/非縮小時は元フォント全体へフォールバック）。第三者レビューで重大・中バグなし、指摘に合わせて合成 SFNT テスト（複合グリフ、長縮 loca、非縮小 None、PDF フォールバック、checksum 検証）を追加し README/porting-plan/upstream-deviations を同期。検証: cargo fmt --all -- --check 成功、cargo clippy --all-targets -- -D warnings 問題なし、cargo test --workspace 560 passed / 0 failed。生成 PDF は 1,107,089 → 101,798 bytes、抽出サブセットの全体チェックサム 0xB1B0AFBA・テーブルチェックサム一致・pdfminer 抽出成功を確認。
+  > TrueType フォントサブセット化を実装し第三者レビュー指摘を反映。commit 2d5f76f / 8b4b11d、CI run 52250503014 は build-and-test / x11-build / windows-build success（audit / deny は既知の zbus RUSTSEC-2026-0724 failure）。cargo fmt --all -- --check、clippy、cargo test --workspace 560 passed / 0 failed を確認。 commit: 2d5f76f commit: 8b4b11d
 - [x] `#115.008` 持ち越し: X11 実機検証
   > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
 - [x] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
