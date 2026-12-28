@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: b6be2c0d87cbcdba9d94d06a374f59fd854f7871 -->
+<!-- hash: f12f081938c6f125ee26b6d715cef33ba1887e4a -->
 
 ## todo
 
@@ -21,6 +21,7 @@
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
   > Markdown の js/jsx/mjs/cjs フェンスを javascript.js へ解決し JavaScript 専用 lexer と TEMPLATE LIT. (CLIENT) が使われるよう修正。JavaScript の演算子に SYMBOLS スタイルを割り当て。commit b3f0857、fmt/clippy clean、cargo test --workspace 565 passed、CI run 52283912577 全ジョブ success。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、言語別演算子・型の細部。並行して #115.2 SFTP を別 worktree で実装中。
+  > 埋め込み <style>/<script> の専用 CSS/JavaScript レクサーと Token.embedded を追加し、SyntaxStyles で文書/埋め込みスタイル表（ユーザー上書き含む）を解決（エディター・印刷・Markdown プレビュー共通）。PEP 614 任意式デコレータ（@foo[0]/@(a+b)/@... 等）、CSS バックスラッシュ改行の複数行文字列、埋め込み開始・終了時のサブレクサー状態一括リセット、PHP 本文トークンへの Embedded::Php 付与を実装。第三者レビュー2回の指摘（WINDOW INSTRUCTION は実テーブルに無く撤回、PHP embedded、porting-plan の古い記述、@...、CSS 複数行文字列、リセット強化、テスト追加）を修正。commit a3430f1、テスト 580 passed、fmt/clippy/deny/audit clean、CI run 52300038243 全ジョブ success。残差: Lexilla 完全移植ではなく行単位トークナイザ、PHP 埋め込みは汎用トークナイザで文書スタイルへフォールバック、言語別の演算子・型の細かな色分け、CSS 既知/未知/レガシー疑似クラス・疑似要素の細分は未対応。タスク #115.1 は継続中。
 
 ## done
 
