@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 1226ff39e8237b5f0a0725c4f7ae33e52e550601 -->
+<!-- hash: b3e9d79c3f4b9dd569ebcaf33dba90ea7bb01ccf -->
 
 ## todo
 
@@ -27,6 +27,7 @@
   > R のドット始まり・ドット含み識別子（.ArgsEnv / ..deparseOpts / month.abb を1トークン、Substyle(1) 解決）と PHP 7.3 柔軟ヒアドキュメント（空白/タブのインデント終端、終端後の ; やコード継続、終端行の ?>、EOTX の誤認なし）を実装。第三者レビューで問題なしを確認。commit d5b67bb、581 passed、fmt/clippy/deny/audit clean、CI run 52325090998 全ジョブ success。残差: PHP の文字列内変数補間、.php の php 上書き GUI 制約、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、Lexilla 完全移植ではない。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.1 PHP 文字列・ヒアドキュメント内の変数補間（worktree task-115-1-php-strings）、#115.1.2 PHP 文書のスタイル設定ダイアログ html/php 表切替（worktree task-115-1-php-style-dialog）。どちらも別 worktree で実装中で、完了後にレビューして main へ cherry-pick 統合予定。
   > 並行実装2件を main へ統合: #115.1.1 PHP 文字列・ヒアドキュメント内変数補間（commit 4ede9f4、StringVariable/ComplexVariable、nowdoc 非補間、複数行文字列、埋め込み/単体/Markdown php フェンス）、#115.1.2 .php スタイル設定ダイアログ html/php 表切替（commit 23b507e、選択表への上書き保存と SyntaxStyles 反映、Esc/Close/メニュー再表示で既定へリセット）。第三者レビュー指摘（\{ の説明精密化とテスト、複数行複合補間・短縮補間を残差明記）を commit 5d1ea87 で修正。587 passed、fmt/clippy/deny/audit clean、CI run 52334703486 全ジョブ success。残差: Lexilla 完全移植ではない、PHP 複数行 {$...} と $arr[...] / $obj->prop 短縮補間、言語別演算子/型の細部、CSS(SCSS/Less 等)専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
+  > PHP 補間を拡張: 複数行にまたがる {$...} / ${...} 複合補間（php_complex_depth を LexState に保持し、ダブルクォート文字列・ヒアドキュメント・埋め込み PHP で継続、閉じクォート/ヒアドキュメント終端/終了タグでリセット）と、$arr[...] / $obj->prop / $arr[key]->name の短縮補間を StringVariable/ComplexVariable に含める実装。未閉 [ や -> 非識別子で閉じクォートを消費しないテスト、埋め込み HTML の複数行複合補間と ?> 後の HTML 復帰、${...} 複数行テストを追加。第三者レビューで重大・中なし。複合補間式内の引用符文字列が複数行にまたがる場合の引用符状態は残差に明記。commit d2b2e82、587 passed、fmt/clippy/deny/audit clean、CI run 52340268761 全ジョブ success。残差: Lexilla 完全移植ではない、PHP 複合補間式内引用符の複数行、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
 
 ## done
 
