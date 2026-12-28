@@ -1039,7 +1039,17 @@ impl NotepadApp {
     /// desktop close requests on Linux). Returns `true` when the window may
     /// close; returns `false` after opening the unsaved-changes prompt.
     pub(super) fn on_native_close(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.pending_close.is_some() {
+        if self.pending_close.is_some()
+            || self.pending_project_quit.is_some()
+            || self.project_quit_save_inflight
+        {
+            return false;
+        }
+        if self.any_dirty_project_panel() {
+            self.project_quit_cursor = 0;
+            if self.advance_project_quit_prompt(cx) {
+                self.continue_quit_flow(cx);
+            }
             return false;
         }
         if self.config.hot_exit {
@@ -1069,9 +1079,22 @@ impl NotepadApp {
         // If there is already a pending confirmation for a separate tab close,
         // do NOT fold quit into it — the user might click Discard expecting
         // only one tab to close, then the app would quit unexpectedly.
-        if self.pending_close.is_some() {
+        if self.pending_close.is_some()
+            || self.pending_project_quit.is_some()
+            || self.project_quit_save_inflight
+        {
             return;
         }
+        self.project_quit_cursor = 0;
+        if !self.advance_project_quit_prompt(cx) {
+            return;
+        }
+        self.continue_quit_flow(cx);
+    }
+
+    /// Continue the quit sequence after Project Panel dirty checks have been
+    /// resolved (upstream `saveProjectPanelsParams` -> remaining exit flow).
+    pub(super) fn continue_quit_flow(&mut self, cx: &mut Context<Self>) {
         if self.config.hot_exit {
             if !self.write_backups(cx) {
                 self.status_message =

@@ -40,6 +40,10 @@ actions!(
         SaveWorkspace,
         NavigateBack,
         NavigateForward,
+        ProjectMoveUp,
+        ProjectMoveDown,
+        ProjectRename,
+        ProjectRemove,
     ]
 );
 
@@ -326,5 +330,10 @@ pub fn register_key_bindings(cx: &mut App, overrides: &std::collections::HashMap
         KeyBinding::new("ctrl-shift-z", editor_view::Redo, None),
         KeyBinding::new("alt-left", NavigateBack, None),
         KeyBinding::new("alt-right", NavigateForward, None),
+        // Project Panel tree shortcuts (upstream TreeView key handling).
+        KeyBinding::new("ctrl-up", ProjectMoveUp, Some("ProjectPanel")),
+        KeyBinding::new("ctrl-down", ProjectMoveDown, Some("ProjectPanel")),
+        KeyBinding::new("f2", ProjectRename, Some("ProjectPanel")),
+        KeyBinding::new("delete", ProjectRemove, Some("ProjectPanel")),
     ]);
 }

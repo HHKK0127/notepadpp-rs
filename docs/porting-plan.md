@@ -356,7 +356,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - `npp-core::project` を追加: `<NotepadPlus><Project><Folder><File>` 形式のプロジェクトワークスペース XML の読み書き（相対/絶対パス解決、ネストフォルダ、名前・フォルダ編集ヘルパー）、ディレクトリからの再帰ツリー作成（隠しファイル/フォルダとシンボリックリンクを除外）、ファイル列挙と `FileFilter` 適用。テストで XML 往復・フィルタ・編集ヘルパー・ディレクトリ走査を検証。
 - Project Panel 1/2/3 を `npp-ui` に追加（View メニュー、左パネル、3 パネル切替）。New/Open/Save/Save As/Reload、Add Project/Folder/Files/Directory、Remove、Find in Projects、ファイルを開く操作を実装。読み込み失敗時の空上書きを拒否、非同期追加の revision 検証、ディレクトリ追加の隠しファイル/シンボリックリンク除外、ツリーのスクロールに対応。`npp-core::config` の `project_panel_workspaces` と `fif_project_panels` を追加し、`config.xml` の `<ProjectPanels>` と `<FindHistory fifProjectPanel1..3>` を相互変換。
 - Find in Files に Project 1/2/3 トグルを追加。`find_in_files_list` / `replace_in_files_list` を追加し、選択パネルのファイルに対してワークスペース基準の相対パスでフィルタ（`!\dir` / `!+\dir` 含む）・走査オプション・未保存バッファ方針・確認ダイアログ・置換の安全装置をディレクトリ検索と共通で適用。
-- 残差: Project Panel の rename/move/drag/Modify File Path/Save a Copy、終了時の dirty 確認、存在しないファイルのアイコン表示、未知の XML 要素・属性の保持。
+- Project Panel の編集操作と終了時 dirty 確認を追加（上流 ProjectPanel.cpp / TreeView.cpp 照合）:
+  - Project / Folder / File の rename（TextInput ダイアログ、ファイルは名前のみ変更）、兄弟要素の Move Up / Move Down（Project / Folder / File、選択・展開キー追従）、右クリックコンテキストメニュー（Workspace / Project / Folder / File）とショートカット（F2 / Ctrl+Up / Ctrl+Down / Delete）。
+  - ツリーのドラッグ&ドロップ（上流 TreeView の可否判定に従い Folder/File を Project/Folder へ移動、別 Project 間も可、File へのドロップ不可・循環防止）。ドロップは `move_entry_between` で実施し移動先を展開・選択。
+  - Modify File Path（上流 FileRelocalizerDlg 相当。相対パスはワークスペース基準で解決、存在しないファイルは `⚠` とエラー色・ツールチップで表示）、Save a Copy As（現在の状態を変えずコピー先基準の相対パスで保存）。
+  - 終了時は未保存の Project Panel ごとに Save / Don't Save / Cancel を確認し、Save As キャンセル・保存失敗時は終了を中止。回答後に他の dirty パネル・タブの確認へ継続する。
+  - 未知の XML 要素・属性を `<NotepadPlus>` / `<Project>` / `<Folder>` / `<File>` で保持（`ProjectFile` を追加し、未知属性は順序保持、未知子要素は生 XML のまま往復）。`npp-core::project` に rename/move/modify/save_copy/未知 XML 保持の単体テスト、`npp-ui` に欠落表示・ドロップ対象・名前検証・展開キー追従・ツリー行収集のテストを追加。ローカライズキーを英語・日本語の両方へ追加。
 
 ### M28: Replace in Files
 - `replace_in_files_filtered_with_options` を追加（確認済みのパターン・置換語・フィルタ・走査オプションでディスクファイルを原子置換。検出文字コード/EOL を保持し、開いているタブは `skip_paths` で除外可能、失敗ファイルと打ち切りフラグを返す。コードページで表現不能な置換・ロスありデコードは書き込みを拒否）。

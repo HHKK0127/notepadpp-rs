@@ -4,6 +4,8 @@
 //! `<Project name="...">` nodes, optional nested `<Folder name="...">` nodes and
 //! `<File name="..." />` leaves. File names are resolved relative to the
 //! workspace file on load and written back relative to it when possible.
+//! Unknown elements and attributes are preserved verbatim across a round-trip
+//! so newer or hand-edited workspace files are not truncated.
 
 use std::fs;
 use std::io;
@@ -16,6 +18,10 @@ use quick_xml::events::{BytesStart, Event};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectWorkspace {
     pub projects: Vec<Project>,
+    /// Unknown attributes on `<NotepadPlus>` (kept in document order).
+    pub extra_attributes: Vec<(String, String)>,
+    /// Unknown child elements of `<NotepadPlus>` (raw XML).
+    pub extra_elements: Vec<String>,
 }
 
 /// A top-level project node.
@@ -23,13 +29,17 @@ pub struct ProjectWorkspace {
 pub struct Project {
     pub name: String,
     pub entries: Vec<ProjectEntry>,
+    /// Unknown attributes on `<Project>` (kept in document order).
+    pub extra_attributes: Vec<(String, String)>,
+    /// Unknown child elements of `<Project>` (raw XML).
+    pub extra_elements: Vec<String>,
 }
 
 /// A node inside a project or folder, preserving document order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectEntry {
     Folder(ProjectFolder),
-    File(PathBuf),
+    File(ProjectFile),
 }
 
 /// A project folder containing nested folders and files.
@@ -37,6 +47,28 @@ pub enum ProjectEntry {
 pub struct ProjectFolder {
     pub name: String,
     pub entries: Vec<ProjectEntry>,
+    /// Unknown attributes on `<Folder>` (kept in document order).
+    pub extra_attributes: Vec<(String, String)>,
+    /// Unknown child elements of `<Folder>` (raw XML).
+    pub extra_elements: Vec<String>,
+}
+
+/// A project file leaf.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectFile {
+    pub path: PathBuf,
+    /// Unknown attributes on `<File>` (kept in document order).
+    pub extra_attributes: Vec<(String, String)>,
+    /// Unknown child elements of `<File>` (raw XML).
+    pub extra_elements: Vec<String>,
+}
+
+impl ProjectFile {
+    /// Whether the target file does not exist on disk (upstream
+    /// `INDEX_LEAF_INVALID`).
+    pub fn is_missing(&self) -> bool {
+        !self.path.exists()
+    }
 }
 
 impl ProjectEntry {
@@ -44,10 +76,11 @@ impl ProjectEntry {
     pub fn label(&self) -> String {
         match self {
             ProjectEntry::Folder(folder) => folder.name.clone(),
-            ProjectEntry::File(path) => path
+            ProjectEntry::File(file) => file
+                .path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+                .unwrap_or_else(|| file.path.to_string_lossy().into_owned()),
         }
     }
 }
@@ -63,75 +96,114 @@ impl ProjectWorkspace {
         let mut workspace = ProjectWorkspace::default();
         let mut stack: Vec<OpenNode> = Vec::new();
         loop {
-            match reader.read_event() {
-                Ok(Event::Start(e)) => match e.local_name().as_ref() {
-                    b"Project" => stack.push(OpenNode::project(attr(&e, b"name"))),
-                    b"Folder" => stack.push(OpenNode::folder(attr(&e, b"name"))),
+            let before = reader.buffer_position() as usize;
+            let event = match reader.read_event() {
+                Ok(event) => event,
+                Err(err) => return Err(err.to_string()),
+            };
+            match event {
+                Event::Start(e) => match e.local_name().as_ref() {
+                    b"NotepadPlus" => stack.push(OpenNode::Root {
+                        extra_attributes: extra_attributes(&e, &[]),
+                        extra_elements: Vec::new(),
+                    }),
+                    b"Project" => stack.push(OpenNode::Project(Project {
+                        name: attr(&e, b"name"),
+                        entries: Vec::new(),
+                        extra_attributes: extra_attributes(&e, &[b"name"]),
+                        extra_elements: Vec::new(),
+                    })),
+                    b"Folder" => stack.push(OpenNode::Folder(ProjectFolder {
+                        name: attr(&e, b"name"),
+                        entries: Vec::new(),
+                        extra_attributes: extra_attributes(&e, &[b"name"]),
+                        extra_elements: Vec::new(),
+                    })),
                     b"File" => {
-                        if let Some(node) = stack.last_mut() {
-                            let name = attr(&e, b"name");
-                            if !name.is_empty() {
-                                node.entries
-                                    .push(ProjectEntry::File(resolve_file(&name, base)));
-                            }
-                        }
+                        let name = attr(&e, b"name");
+                        stack.push(OpenNode::File(
+                            ProjectFile {
+                                path: resolve_file(&name, base),
+                                extra_attributes: extra_attributes(&e, &[b"name"]),
+                                extra_elements: Vec::new(),
+                            },
+                            !name.is_empty(),
+                        ));
                     }
-                    _ => {}
+                    _ => {
+                        let raw = capture_unknown(&mut reader, xml, before)?;
+                        push_extra(&mut stack, &mut workspace, raw);
+                    }
                 },
-                Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                Event::Empty(e) => match e.local_name().as_ref() {
+                    b"NotepadPlus" => {
+                        workspace.extra_attributes = extra_attributes(&e, &[]);
+                    }
                     b"Project" => {
                         workspace.projects.push(Project {
                             name: attr(&e, b"name"),
                             entries: Vec::new(),
+                            extra_attributes: extra_attributes(&e, &[b"name"]),
+                            extra_elements: Vec::new(),
                         });
                     }
                     b"Folder" => {
-                        if let Some(node) = stack.last_mut() {
-                            node.entries.push(ProjectEntry::Folder(ProjectFolder {
-                                name: attr(&e, b"name"),
-                                entries: Vec::new(),
-                            }));
-                        }
+                        let folder = ProjectFolder {
+                            name: attr(&e, b"name"),
+                            entries: Vec::new(),
+                            extra_attributes: extra_attributes(&e, &[b"name"]),
+                            extra_elements: Vec::new(),
+                        };
+                        attach_entry(&mut stack, ProjectEntry::Folder(folder));
                     }
                     b"File" => {
-                        if let Some(node) = stack.last_mut() {
-                            let name = attr(&e, b"name");
-                            if !name.is_empty() {
-                                node.entries
-                                    .push(ProjectEntry::File(resolve_file(&name, base)));
-                            }
+                        let name = attr(&e, b"name");
+                        if !name.is_empty() {
+                            let file = ProjectFile {
+                                path: resolve_file(&name, base),
+                                extra_attributes: extra_attributes(&e, &[b"name"]),
+                                extra_elements: Vec::new(),
+                            };
+                            attach_entry(&mut stack, ProjectEntry::File(file));
                         }
                     }
-                    _ => {}
+                    _ => {
+                        let after = (reader.buffer_position() as usize).min(xml.len());
+                        let raw = xml
+                            .get(before..after)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        push_extra(&mut stack, &mut workspace, raw);
+                    }
                 },
-                Ok(Event::End(e)) => match e.local_name().as_ref() {
-                    b"Folder" => {
-                        if let Some(OpenNode {
-                            kind: OpenKind::Folder,
-                            name,
-                            entries,
-                        }) = stack.pop()
+                Event::End(e) => match e.local_name().as_ref() {
+                    b"File" => {
+                        if let Some((file, valid)) = pop_file(&mut stack)
+                            && valid
                         {
-                            let folder = ProjectEntry::Folder(ProjectFolder { name, entries });
-                            if let Some(parent) = stack.last_mut() {
-                                parent.entries.push(folder);
-                            }
+                            attach_entry(&mut stack, ProjectEntry::File(file));
+                        }
+                    }
+                    b"Folder" => {
+                        if let Some(folder) = pop_folder(&mut stack) {
+                            attach_entry(&mut stack, ProjectEntry::Folder(folder));
                         }
                     }
                     b"Project" => {
-                        if let Some(OpenNode {
-                            kind: OpenKind::Project,
-                            name,
-                            entries,
-                        }) = stack.pop()
-                        {
-                            workspace.projects.push(Project { name, entries });
+                        if let Some(project) = pop_project(&mut stack) {
+                            workspace.projects.push(project);
+                        }
+                    }
+                    b"NotepadPlus" => {
+                        if let Some((extra_attributes, extra_elements)) = pop_root(&mut stack) {
+                            workspace.extra_attributes = extra_attributes;
+                            workspace.extra_elements = extra_elements;
                         }
                     }
                     _ => {}
                 },
-                Ok(Event::Eof) => break,
-                Err(err) => return Err(err.to_string()),
+                Event::Eof => break,
                 _ => {}
             }
         }
@@ -143,14 +215,27 @@ impl ProjectWorkspace {
         let base = workspace_file.and_then(Path::parent);
         let mut out = String::new();
         out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n");
-        out.push_str("<NotepadPlus>\n");
+        out.push_str("<NotepadPlus");
+        write_extra_attrs(&mut out, &self.extra_attributes);
+        out.push_str(">\n");
         for project in &self.projects {
-            out.push_str(&format!(
-                "    <Project name=\"{}\">\n",
-                xml_escape(&project.name)
-            ));
+            out.push_str("    <Project name=\"");
+            out.push_str(&xml_escape(&project.name));
+            out.push('"');
+            write_extra_attrs(&mut out, &project.extra_attributes);
+            out.push_str(">\n");
             write_entries(&mut out, &project.entries, base, 8);
+            for extra in &project.extra_elements {
+                out.push_str("        ");
+                out.push_str(extra);
+                out.push('\n');
+            }
             out.push_str("    </Project>\n");
+        }
+        for extra in &self.extra_elements {
+            out.push_str("    ");
+            out.push_str(extra);
+            out.push('\n');
         }
         out.push_str("</NotepadPlus>\n");
         out
@@ -167,6 +252,13 @@ impl ProjectWorkspace {
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let xml = self.to_xml(Some(path));
         crate::atomic::atomic_write(path, xml.as_bytes())
+    }
+
+    /// Write a copy of the workspace without changing the current workspace.
+    /// Relative file names are recomputed relative to `path`'s directory
+    /// (upstream `saveWorkSpaceAs(true)`).
+    pub fn save_copy(&self, path: &Path) -> io::Result<()> {
+        self.save(path)
     }
 
     /// Every file listed in every project, in document order.
@@ -221,7 +313,7 @@ impl ProjectWorkspace {
         let index = self.projects.len();
         self.projects.push(Project {
             name: name.into(),
-            entries: Vec::new(),
+            ..Project::default()
         });
         index
     }
@@ -238,7 +330,7 @@ impl ProjectWorkspace {
         let index = entries.len();
         entries.push(ProjectEntry::Folder(ProjectFolder {
             name: name.into(),
-            entries: Vec::new(),
+            ..ProjectFolder::default()
         }));
         let mut path = parent_path.to_vec();
         path.push(index);
@@ -274,7 +366,10 @@ impl ProjectWorkspace {
     ) -> Option<Vec<usize>> {
         let entries = container_entries_mut(self.projects.get_mut(project)?, parent_path)?;
         let index = entries.len();
-        entries.push(ProjectEntry::File(path));
+        entries.push(ProjectEntry::File(ProjectFile {
+            path,
+            ..ProjectFile::default()
+        }));
         let mut entry_path = parent_path.to_vec();
         entry_path.push(index);
         Some(entry_path)
@@ -324,6 +419,196 @@ impl ProjectWorkspace {
         }
     }
 
+    /// Rename a file entry by changing its final path component. The file on
+    /// disk is not moved (upstream tree label editing only changes the entry).
+    pub fn rename_file(&mut self, project: usize, path: &[usize], name: impl Into<String>) -> bool {
+        let name = name.into();
+        if name.trim().is_empty()
+            || name == "."
+            || name == ".."
+            || name
+                .chars()
+                .any(|c| c == '/' || c == '\\' || c.is_control())
+        {
+            return false;
+        }
+        let Some(entries) = prefix_entries_mut(self.projects.get_mut(project), path) else {
+            return false;
+        };
+        let Some(&last) = path.last() else {
+            return false;
+        };
+        match entries.get_mut(last) {
+            Some(ProjectEntry::File(file)) => {
+                file.path = match file.path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent.join(&name),
+                    _ => PathBuf::from(name),
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Rename any selected project entry (folder or file).
+    pub fn rename_entry(
+        &mut self,
+        project: usize,
+        path: &[usize],
+        name: impl Into<String>,
+    ) -> bool {
+        let name = name.into();
+        match self.entry(project, path) {
+            Some(ProjectEntry::Folder(_)) => self.rename_folder(project, path, name),
+            Some(ProjectEntry::File(_)) => self.rename_file(project, path, name),
+            None => false,
+        }
+    }
+
+    /// Change a file entry's path (upstream `Modify File Path`). Relative
+    /// input is resolved against the workspace file's directory.
+    pub fn set_file_path(
+        &mut self,
+        project: usize,
+        path: &[usize],
+        input: &str,
+        workspace_file: Option<&Path>,
+    ) -> bool {
+        let input = input.trim();
+        if input.is_empty() {
+            return false;
+        }
+        let resolved = resolve_file_input(input, workspace_file);
+        let Some(entries) = prefix_entries_mut(self.projects.get_mut(project), path) else {
+            return false;
+        };
+        let Some(&last) = path.last() else {
+            return false;
+        };
+        match entries.get_mut(last) {
+            Some(ProjectEntry::File(file)) => {
+                file.path = resolved;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Move a project up among its siblings.
+    pub fn move_project_up(&mut self, project: usize) -> bool {
+        if project == 0 || project >= self.projects.len() {
+            return false;
+        }
+        self.projects.swap(project - 1, project);
+        true
+    }
+
+    /// Move a project down among its siblings.
+    pub fn move_project_down(&mut self, project: usize) -> bool {
+        if project + 1 >= self.projects.len() {
+            return false;
+        }
+        self.projects.swap(project, project + 1);
+        true
+    }
+
+    /// Move an entry up among its siblings.
+    pub fn move_entry_up(&mut self, project: usize, path: &[usize]) -> bool {
+        let Some((last, prefix)) = path.split_last() else {
+            return false;
+        };
+        let Some(entries) = self
+            .projects
+            .get_mut(project)
+            .and_then(|project| container_entries_mut(project, prefix))
+        else {
+            return false;
+        };
+        if *last == 0 || *last >= entries.len() {
+            return false;
+        }
+        entries.swap(*last - 1, *last);
+        true
+    }
+
+    /// Move an entry down among its siblings.
+    pub fn move_entry_down(&mut self, project: usize, path: &[usize]) -> bool {
+        let Some((last, prefix)) = path.split_last() else {
+            return false;
+        };
+        let Some(entries) = self
+            .projects
+            .get_mut(project)
+            .and_then(|project| container_entries_mut(project, prefix))
+        else {
+            return false;
+        };
+        if last + 1 >= entries.len() {
+            return false;
+        }
+        entries.swap(*last, *last + 1);
+        true
+    }
+
+    /// Move an entry into another project/folder (upstream tree drag & drop).
+    /// Returns the entry's new path. Drops onto the current parent, onto the
+    /// dragged entry/descendant, or onto a file are rejected.
+    pub fn move_entry_to(
+        &mut self,
+        project: usize,
+        from_path: &[usize],
+        target_parent: &[usize],
+    ) -> Option<Vec<usize>> {
+        self.move_entry_between(project, from_path, project, target_parent)
+    }
+
+    /// Move an entry to another project's folder (or its root) or within the
+    /// same project (upstream tree drag & drop).
+    pub fn move_entry_between(
+        &mut self,
+        from_project: usize,
+        from_path: &[usize],
+        to_project: usize,
+        target_parent: &[usize],
+    ) -> Option<Vec<usize>> {
+        let (last, from_parent) = from_path.split_last()?;
+        if from_project != to_project {
+            self.entry(from_project, from_path)?;
+            self.container_entries(to_project, target_parent)?;
+            let removed = self.remove_entry(from_project, from_path)?;
+            let entries = container_entries_mut(self.projects.get_mut(to_project)?, target_parent)?;
+            let index = entries.len();
+            entries.push(removed);
+            let mut new_path = target_parent.to_vec();
+            new_path.push(index);
+            return Some(new_path);
+        }
+        if target_parent == from_parent {
+            return None;
+        }
+        if target_parent.starts_with(from_path) {
+            return None;
+        }
+        self.entry(from_project, from_path)?;
+        self.container_entries(from_project, target_parent)?;
+        // Removing `from_path` shifts later siblings in the same parent.
+        let mut adjusted = target_parent.to_vec();
+        let prefix_len = from_parent.len();
+        if adjusted.len() > prefix_len
+            && adjusted.starts_with(from_parent)
+            && adjusted[prefix_len] > *last
+        {
+            adjusted[prefix_len] -= 1;
+        }
+        let removed = self.remove_entry(from_project, from_path)?;
+        let entries = container_entries_mut(self.projects.get_mut(from_project)?, &adjusted)?;
+        let index = entries.len();
+        entries.push(removed);
+        let mut new_path = adjusted;
+        new_path.push(index);
+        Some(new_path)
+    }
+
     /// Resolve an entry at `path` for read-only inspection.
     pub fn entry(&self, project: usize, path: &[usize]) -> Option<&ProjectEntry> {
         let project = self.projects.get(project)?;
@@ -331,12 +616,18 @@ impl ProjectWorkspace {
     }
 }
 
+/// Resolve a user-entered file path against the workspace file directory
+/// (upstream `getAbsoluteFilePath`).
+pub fn resolve_file_input(input: &str, workspace_file: Option<&Path>) -> PathBuf {
+    resolve_file(input, workspace_file.and_then(Path::parent))
+}
+
 /// Build a folder tree by recursively adding files under `dir` (upstream
 /// `recursiveAddFilesFrom`). Hidden directories are skipped.
 pub fn project_folder_from_directory(name: impl Into<String>, dir: &Path) -> ProjectFolder {
     let mut folder = ProjectFolder {
         name: name.into(),
-        entries: Vec::new(),
+        ..ProjectFolder::default()
     };
     let mut visited = std::collections::HashSet::new();
     collect_directory_entries(&mut folder.entries, dir, 0, &mut visited);
@@ -396,13 +687,16 @@ fn collect_directory_entries(
     for (name, path) in folders {
         let mut child = ProjectFolder {
             name,
-            entries: Vec::new(),
+            ..ProjectFolder::default()
         };
         collect_directory_entries(&mut child.entries, &path, depth + 1, visited);
         entries.push(ProjectEntry::Folder(child));
     }
     for path in files {
-        entries.push(ProjectEntry::File(path));
+        entries.push(ProjectEntry::File(ProjectFile {
+            path,
+            ..ProjectFile::default()
+        }));
     }
 }
 
@@ -411,18 +705,44 @@ fn write_entries(out: &mut String, entries: &[ProjectEntry], base: Option<&Path>
     for entry in entries {
         match entry {
             ProjectEntry::Folder(folder) => {
-                out.push_str(&format!(
-                    "{pad}<Folder name=\"{}\">\n",
-                    xml_escape(&folder.name)
-                ));
+                out.push_str(&format!("{pad}<Folder name=\""));
+                out.push_str(&xml_escape(&folder.name));
+                out.push('"');
+                write_extra_attrs(out, &folder.extra_attributes);
+                out.push_str(">\n");
                 write_entries(out, &folder.entries, base, indent + 4);
+                for extra in &folder.extra_elements {
+                    out.push_str(&format!("{pad}    {extra}\n"));
+                }
                 out.push_str(&format!("{pad}</Folder>\n"));
             }
-            ProjectEntry::File(path) => {
-                let name = relative_name(path, base);
-                out.push_str(&format!("{pad}<File name=\"{}\" />\n", xml_escape(&name)));
+            ProjectEntry::File(file) => {
+                let name = relative_name(&file.path, base);
+                out.push_str(&format!("{pad}<File name=\""));
+                out.push_str(&xml_escape(&name));
+                out.push('"');
+                write_extra_attrs(out, &file.extra_attributes);
+                if file.extra_elements.is_empty() {
+                    out.push_str(" />\n");
+                } else {
+                    out.push_str(">\n");
+                    for extra in &file.extra_elements {
+                        out.push_str(&format!("{pad}    {extra}\n"));
+                    }
+                    out.push_str(&format!("{pad}</File>\n"));
+                }
             }
         }
+    }
+}
+
+fn write_extra_attrs(out: &mut String, attrs: &[(String, String)]) {
+    for (key, value) in attrs {
+        out.push(' ');
+        out.push_str(key);
+        out.push_str("=\"");
+        out.push_str(&xml_escape(value));
+        out.push('"');
     }
 }
 
@@ -450,7 +770,7 @@ fn collect_files(entries: &[ProjectEntry], out: &mut Vec<PathBuf>) {
     for entry in entries {
         match entry {
             ProjectEntry::Folder(folder) => collect_files(&folder.entries, out),
-            ProjectEntry::File(path) => out.push(path.clone()),
+            ProjectEntry::File(file) => out.push(file.path.clone()),
         }
     }
 }
@@ -506,45 +826,121 @@ fn prefix_entries_mut<'a>(
     container_entries_mut(project, prefix)
 }
 
-struct OpenNode {
-    kind: OpenKind,
-    name: String,
-    entries: Vec<ProjectEntry>,
+enum OpenNode {
+    Root {
+        extra_attributes: Vec<(String, String)>,
+        extra_elements: Vec<String>,
+    },
+    Project(Project),
+    Folder(ProjectFolder),
+    File(ProjectFile, bool),
 }
 
-enum OpenKind {
-    Project,
-    Folder,
+fn push_extra(stack: &mut [OpenNode], workspace: &mut ProjectWorkspace, raw: String) {
+    match stack.last_mut() {
+        Some(OpenNode::Root { extra_elements, .. }) => extra_elements.push(raw),
+        Some(OpenNode::Project(project)) => project.extra_elements.push(raw),
+        Some(OpenNode::Folder(folder)) => folder.extra_elements.push(raw),
+        Some(OpenNode::File(file, _)) => file.extra_elements.push(raw),
+        None => workspace.extra_elements.push(raw),
+    }
 }
 
-impl OpenNode {
-    fn project(name: String) -> Self {
-        Self {
-            kind: OpenKind::Project,
-            name,
-            entries: Vec::new(),
-        }
+fn attach_entry(stack: &mut [OpenNode], entry: ProjectEntry) {
+    match stack.last_mut() {
+        Some(OpenNode::Project(project)) => project.entries.push(entry),
+        Some(OpenNode::Folder(folder)) => folder.entries.push(entry),
+        _ => {}
     }
+}
 
-    fn folder(name: String) -> Self {
-        Self {
-            kind: OpenKind::Folder,
-            name,
-            entries: Vec::new(),
+fn pop_project(stack: &mut Vec<OpenNode>) -> Option<Project> {
+    if matches!(stack.last(), Some(OpenNode::Project(_)))
+        && let Some(OpenNode::Project(project)) = stack.pop()
+    {
+        return Some(project);
+    }
+    None
+}
+
+fn pop_folder(stack: &mut Vec<OpenNode>) -> Option<ProjectFolder> {
+    if matches!(stack.last(), Some(OpenNode::Folder(_)))
+        && let Some(OpenNode::Folder(folder)) = stack.pop()
+    {
+        return Some(folder);
+    }
+    None
+}
+
+fn pop_file(stack: &mut Vec<OpenNode>) -> Option<(ProjectFile, bool)> {
+    if matches!(stack.last(), Some(OpenNode::File(..)))
+        && let Some(OpenNode::File(file, valid)) = stack.pop()
+    {
+        return Some((file, valid));
+    }
+    None
+}
+
+type ExtraAttributes = Vec<(String, String)>;
+type ExtraElements = Vec<String>;
+
+fn pop_root(stack: &mut Vec<OpenNode>) -> Option<(ExtraAttributes, ExtraElements)> {
+    if matches!(stack.last(), Some(OpenNode::Root { .. }))
+        && let Some(OpenNode::Root {
+            extra_attributes,
+            extra_elements,
+        }) = stack.pop()
+    {
+        return Some((extra_attributes, extra_elements));
+    }
+    None
+}
+
+fn capture_unknown(reader: &mut Reader<&[u8]>, xml: &str, start: usize) -> Result<String, String> {
+    let mut depth = 1usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(_)) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    break;
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(err) => return Err(err.to_string()),
         }
     }
+    let end = (reader.buffer_position() as usize).min(xml.len());
+    Ok(xml.get(start..end).unwrap_or_default().trim().to_string())
 }
 
 fn attr(e: &BytesStart<'_>, key: &[u8]) -> String {
     e.attributes()
         .flatten()
         .find(|a| a.key.as_ref() == key)
-        .map(|a| {
-            a.normalized_value(quick_xml::XmlVersion::default())
-                .map(|value| value.into_owned())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned())
-        })
+        .map(|a| attribute_value(&a))
         .unwrap_or_default()
+}
+
+fn extra_attributes(e: &BytesStart<'_>, known: &[&[u8]]) -> Vec<(String, String)> {
+    e.attributes()
+        .flatten()
+        .filter(|a| !known.iter().any(|key| a.key.as_ref() == *key))
+        .map(|a| {
+            (
+                String::from_utf8_lossy(a.key.as_ref()).into_owned(),
+                attribute_value(&a),
+            )
+        })
+        .collect()
+}
+
+fn attribute_value(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    a.normalized_value(quick_xml::XmlVersion::default())
+        .map(|value| value.into_owned())
+        .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned())
 }
 
 fn xml_escape(value: &str) -> String {
@@ -638,6 +1034,236 @@ mod tests {
     }
 
     #[test]
+    fn rename_file_changes_only_the_name_and_rejects_separators() {
+        let mut ws = ProjectWorkspace::default();
+        let p = ws.add_project("P");
+        let a = ws.add_file(p, &[], PathBuf::from("/tmp/dir/a.rs")).unwrap();
+        assert!(ws.rename_file(p, &a, "b.rs"));
+        assert_eq!(ws.all_files(), vec![PathBuf::from("/tmp/dir/b.rs")]);
+        assert!(!ws.rename_file(p, &a, "sub/c.rs"));
+        assert!(!ws.rename_file(p, &a, ".."));
+        assert!(!ws.rename_file(p, &a, ""));
+        assert!(ws.rename_entry(p, &a, "c.rs"));
+        assert_eq!(ws.all_files(), vec![PathBuf::from("/tmp/dir/c.rs")]);
+        let f = ws.add_folder(p, &[], "F").unwrap();
+        assert!(ws.rename_entry(p, &f, "G"));
+        assert_eq!(ws.entry(p, &f).map(ProjectEntry::label), Some("G".into()));
+        assert!(ws.rename_project(p, "Q"));
+        assert_eq!(ws.projects[0].name, "Q");
+    }
+
+    #[test]
+    fn move_up_down_and_drag_drop_reorder_siblings() {
+        let mut ws = ProjectWorkspace::default();
+        let p0 = ws.add_project("P0");
+        ws.add_project("P1");
+        let p2 = ws.add_project("P2");
+        assert!(!ws.move_project_up(p0));
+        assert!(ws.move_project_down(p0));
+        assert_eq!(
+            ws.projects
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P1", "P0", "P2"]
+        );
+        assert!(ws.move_project_up(p0 + 1));
+        assert!(!ws.move_project_down(p2));
+        assert_eq!(
+            ws.projects
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["P0", "P1", "P2"]
+        );
+
+        let p = ws.projects.len() - 1;
+        let a = ws.add_folder(p, &[], "A").unwrap();
+        let b = ws.add_file(p, &[], PathBuf::from("/tmp/b.rs")).unwrap();
+        let c = ws.add_file(p, &[], PathBuf::from("/tmp/c.rs")).unwrap();
+        // A(0), b(1), c(2)
+        let total = ws.container_entries(p, &[]).unwrap().len();
+        assert!(ws.move_entry_up(p, &b));
+        // b(0), A(1), c(2)
+        assert_eq!(
+            ws.entry(p, &[0]).map(ProjectEntry::label),
+            Some("b.rs".into())
+        );
+        assert!(!ws.move_entry_up(p, &[0]));
+        assert!(ws.move_entry_down(p, &[0]));
+        // A(0), b(1), c(2)
+        assert!(!ws.move_entry_down(p, &c));
+        assert!(ws.move_entry_up(p, &b));
+        // b(0), A(1), c(2)
+        assert_eq!(ws.container_entries(p, &[]).unwrap().len(), total);
+
+        // Move c into folder A.
+        let folder_path = ws
+            .container_entries(p, &[])
+            .unwrap()
+            .iter()
+            .position(|entry| matches!(entry, ProjectEntry::Folder(_)))
+            .unwrap();
+        let file_path = ws
+            .container_entries(p, &[])
+            .unwrap()
+            .iter()
+            .position(|entry| matches!(entry, ProjectEntry::File(f) if f.path.ends_with("c.rs")))
+            .unwrap();
+        assert!(ws.move_entry_to(p, &[file_path], &[folder_path]).is_some());
+        // Same parent is rejected (upstream isParent / canBeDropped).
+        assert!(ws.move_entry_to(p, &[folder_path], &[]).is_none());
+        let folder_after = ws
+            .container_entries(p, &[])
+            .unwrap()
+            .iter()
+            .position(|entry| matches!(entry, ProjectEntry::Folder(_)))
+            .unwrap();
+        assert!(
+            ws.move_entry_to(p, &[folder_after], &[folder_after])
+                .is_none()
+        );
+        let another_file = ws
+            .container_entries(p, &[])
+            .unwrap()
+            .iter()
+            .position(|entry| matches!(entry, ProjectEntry::File(_)))
+            .unwrap();
+        assert!(
+            ws.move_entry_to(p, &[folder_after], &[another_file])
+                .is_none()
+        );
+        assert!(
+            ws.move_entry_to(p, &[folder_after], &[folder_after, 0])
+                .is_none()
+        );
+        // Moving the nested file back to the project root works and lands at the end.
+        let moved = ws.move_entry_to(p, &[folder_after, 0], &[]).unwrap();
+        assert_eq!(moved, vec![2]);
+        assert_eq!(
+            ws.entry(p, &moved).map(ProjectEntry::label),
+            Some("c.rs".to_string())
+        );
+        // Drag & drop across projects moves the entry into the target project.
+        let other = ws.add_project("Other");
+        let moved = ws.move_entry_between(p, &[2], other, &[]).unwrap();
+        assert_eq!(moved, vec![0]);
+        assert_eq!(ws.all_files().len(), 2);
+        assert_eq!(
+            ws.entry(other, &moved).map(ProjectEntry::label),
+            Some("c.rs".to_string())
+        );
+        let _ = a;
+    }
+
+    #[test]
+    fn modify_file_path_resolves_relative_to_workspace_and_reports_missing() {
+        let dir = std::env::temp_dir().join(format!("npp-proj-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let existing = dir.join("sub").join("exists.rs");
+        fs::write(&existing, "x").unwrap();
+        let ws_path = dir.join("demo.xml");
+        let mut ws = ProjectWorkspace::default();
+        let p = ws.add_project("P");
+        let f = ws.add_file(p, &[], dir.join("missing.rs")).unwrap();
+        assert!(matches!(
+            ws.entry(p, &f),
+            Some(ProjectEntry::File(file)) if file.is_missing()
+        ));
+        assert!(ws.set_file_path(p, &f, "sub/exists.rs", Some(&ws_path)));
+        assert!(matches!(
+            ws.entry(p, &f),
+            Some(ProjectEntry::File(file)) if file.path == existing && !file.is_missing()
+        ));
+        assert!(ws.set_file_path(p, &f, "nope/absent.rs", Some(&ws_path)));
+        assert!(matches!(
+            ws.entry(p, &f),
+            Some(ProjectEntry::File(file)) if file.is_missing()
+        ));
+        let abs = dir.join("sub").join("abs.rs");
+        assert!(ws.set_file_path(p, &f, &abs.to_string_lossy(), Some(&ws_path)));
+        assert!(matches!(ws.entry(p, &f), Some(ProjectEntry::File(file)) if file.path == abs));
+        assert!(!ws.set_file_path(p, &f, "   ", Some(&ws_path)));
+        let folder = ws.add_folder(p, &[], "F").unwrap();
+        assert!(!ws.set_file_path(p, &folder, "x.rs", Some(&ws_path)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_xml_elements_and_attributes_survive_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus rootAttr="keep">
+    <Project name="P" pid="42">
+        <Folder name="F" color="blue">
+            <File name="a.rs" lang="rust" />
+            <Custom attr="1"><Inner>text &amp; more</Inner></Custom>
+        </Folder>
+        <ProjectExtra flag="yes" />
+    </Project>
+</NotepadPlus>
+"#;
+        let base = Path::new("/tmp/npp-unknown/demo.xml");
+        let ws = ProjectWorkspace::from_xml(xml, Some(base)).unwrap();
+        assert_eq!(
+            ws.extra_attributes,
+            vec![("rootAttr".to_string(), "keep".to_string())]
+        );
+        let project = &ws.projects[0];
+        assert_eq!(
+            project.extra_attributes,
+            vec![("pid".to_string(), "42".to_string())]
+        );
+        assert_eq!(project.extra_elements.len(), 1);
+        assert!(project.extra_elements[0].contains("<ProjectExtra flag=\"yes\" />"));
+        let ProjectEntry::Folder(folder) = &project.entries[0] else {
+            panic!("expected folder");
+        };
+        assert_eq!(
+            folder.extra_attributes,
+            vec![("color".to_string(), "blue".to_string())]
+        );
+        let ProjectEntry::File(file) = &folder.entries[0] else {
+            panic!("expected file");
+        };
+        assert_eq!(
+            file.extra_attributes,
+            vec![("lang".to_string(), "rust".to_string())]
+        );
+
+        let saved = ws.to_xml(Some(base));
+        assert!(saved.contains("<NotepadPlus rootAttr=\"keep\">"));
+        assert!(saved.contains("<Project name=\"P\" pid=\"42\">"));
+        assert!(saved.contains("<Folder name=\"F\" color=\"blue\">"));
+        assert!(saved.contains("<File name=\"a.rs\" lang=\"rust\" />"));
+        assert!(saved.contains("<Custom attr=\"1\"><Inner>text &amp; more</Inner></Custom>"));
+        assert!(saved.contains("<ProjectExtra flag=\"yes\" />"));
+        let reparsed = ProjectWorkspace::from_xml(&saved, Some(base)).unwrap();
+        assert_eq!(reparsed, ws);
+    }
+
+    #[test]
+    fn save_copy_writes_relative_paths_for_the_copy_location() {
+        let dir = std::env::temp_dir().join(format!("npp-proj-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let file_a = a.join("src.rs");
+        fs::write(&file_a, "x").unwrap();
+        let mut ws = ProjectWorkspace::default();
+        let p = ws.add_project("P");
+        ws.add_file(p, &[], file_a.clone()).unwrap();
+        let copy = b.join("copy.xml");
+        ws.save_copy(&copy).unwrap();
+        let loaded = ProjectWorkspace::load(&copy).unwrap();
+        assert_eq!(loaded, ws);
+        assert_eq!(loaded.all_files(), vec![file_a]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn directory_folder_skips_hidden_dirs_and_sorts() {
         let dir = std::env::temp_dir().join(format!("npp-proj-dir-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -657,7 +1283,9 @@ mod tests {
             panic!("expected folder");
         };
         assert_eq!(zsub.entries.len(), 1);
-        assert!(matches!(&zsub.entries[0], ProjectEntry::File(p) if p.ends_with("c.rs")));
+        assert!(
+            matches!(&zsub.entries[0], ProjectEntry::File(file) if file.path.ends_with("c.rs"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

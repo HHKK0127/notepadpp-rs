@@ -352,6 +352,14 @@ pub struct NotepadApp {
     project_panels: [project_panel::ProjectPanelState; 3],
     project_panels_open: [bool; 3],
     active_project_panel: usize,
+    project_panel_focus: FocusHandle,
+    project_menu: Option<project_panel::ProjectMenu>,
+    project_dialog: Option<project_panel::ProjectDialog>,
+    project_input: gpui::Entity<TextInput>,
+    /// Panel index awaiting the "workspace modified" prompt while quitting.
+    pending_project_quit: Option<usize>,
+    project_quit_cursor: usize,
+    project_quit_save_inflight: bool,
     /// Whether the key-binding editor is open.
     keys_open: bool,
     /// Selected row in the key-binding editor.
@@ -540,6 +548,13 @@ impl NotepadApp {
             }),
             project_panels_open: [false; 3],
             active_project_panel: 0,
+            project_panel_focus: cx.focus_handle(),
+            project_menu: None,
+            project_dialog: None,
+            project_input: cx.new(|cx| TextInput::new("Name", cx)),
+            pending_project_quit: None,
+            project_quit_cursor: 0,
+            project_quit_save_inflight: false,
             keys_open: false,
             keys_selected: None,
             keys_input: cx.new(|cx| TextInput::new("ctrl-shift-x", cx)),
@@ -697,6 +712,10 @@ impl NotepadApp {
         self.confirm_save_inflight
             || self.remote_open
             || self.rename_open
+            || self.project_menu.is_some()
+            || self.project_dialog.is_some()
+            || self.pending_project_quit.is_some()
+            || self.project_quit_save_inflight
             || self.pending_close.is_some()
             || self.pending_reload.is_some()
             || self.pending_delete.is_some()
@@ -1450,7 +1469,14 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tab_menu.is_some() {
+        if self.project_menu.is_some() {
+            self.project_menu = None;
+            cx.notify();
+        } else if self.project_dialog.is_some() {
+            self.cancel_project_dialog(window, cx);
+        } else if self.pending_project_quit.is_some() {
+            self.cancel_project_quit_prompt(cx);
+        } else if self.tab_menu.is_some() {
             self.tab_menu = None;
             cx.notify();
         } else if self.rename_open {
@@ -1786,6 +1812,17 @@ impl Render for NotepadApp {
         let fif_replace_dialog =
             pending_fif_replace.map(|request| self.render_fif_replace_confirm(request, cx));
         let rename_dialog = self.rename_open.then(|| self.render_rename_dialog(cx));
+        let project_menu = self
+            .project_menu
+            .is_some()
+            .then(|| self.render_project_menu(window, cx));
+        let project_dialog = self
+            .project_dialog
+            .is_some()
+            .then(|| self.render_project_dialog(cx));
+        let project_quit_dialog = self
+            .pending_project_quit
+            .map(|panel| self.render_project_quit_confirm(panel, cx));
         let show_tab_menu = self.tab_menu.is_some();
         let tab_menu = show_tab_menu.then(|| self.render_tab_menu(window, cx));
         let find_panel = self.find_open.then(|| self.render_find_panel(cx));
@@ -1881,6 +1918,10 @@ impl Render for NotepadApp {
             .on_action(cx.listener(Self::on_macro_record))
             .on_action(cx.listener(Self::on_macro_play))
             .on_action(cx.listener(Self::on_compare))
+            .on_action(cx.listener(Self::on_project_move_up))
+            .on_action(cx.listener(Self::on_project_move_down))
+            .on_action(cx.listener(Self::on_project_rename))
+            .on_action(cx.listener(Self::on_project_remove))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 for path in paths.paths() {
                     this.open_path(path.clone(), cx);
@@ -1945,6 +1986,9 @@ impl Render for NotepadApp {
             .children(fif_replace_dialog)
             .children(rename_dialog)
             .children(tab_menu)
+            .children(project_menu)
+            .children(project_dialog)
+            .children(project_quit_dialog)
     }
 }
 

@@ -214,14 +214,43 @@
   隠しフォルダ・VCS 除外）をディレクトリ検索と同様に適用して検索・置換。
   置換は確認ダイアログ（対象パネル・フィルタ表示）・開きタブ処理・
   文字コード/EOL 保持・未更新/打ち切り報告をディレクトリ検索と共通化
+- 編集操作: 右クリックのコンテキストメニュー（Workspace / Project / Folder /
+  File で項目を切替）とツールバー、およびショートカット（F2 名前の変更、
+  Ctrl+Up / Ctrl+Down 上へ/下へ移動、Delete 削除）を追加。Project / Folder /
+  File の rename は TextInput ダイアログで行い、ファイルは同一ディレクトリ内の
+  名前だけを変更する（上流 TVN_ENDLABELEDIT 相当）。兄弟要素の move up/down は
+  Project / Folder / File の並び順を入れ替え、選択と展開状態のキーを追従させる。
+  ツリーのドラッグ&ドロップは上流 TreeView の可否判定（Project はドラッグ不可、
+  Folder/File のみドラッグ可、File へのドロップ不可、自分自身・現在の親・
+  配下へのドロップ不可）に従い、Project / Folder への移動（別 Project 間も含む）
+  ができる。ドロップ後は移動先を展開して選択する
+- Modify File Path: ファイル選択時に上流 FileRelocalizerDlg 相当の
+  「Change file full path name」ダイアログを開き、フルパスを編集できる。
+  相対パス入力はワークスペースファイルのディレクトリ基準で解決し
+  （`getAbsoluteFilePath` 相当）、存在しないファイルはツリー上で `⚠` と
+  エラー色、ツールチップで欠落を表示する（`INDEX_LEAF_INVALID` 相当）
+- Save a Copy As: 現在のワークスペースを別パスへ書き出す（書き出し先を基準に
+  相対パスを再計算し、現在のパスと dirty 状態は変更しない。上流
+  `saveWorkSpaceAs(true)` 相当）
+- 終了時の dirty 確認: 終了（ウィンドウを閉じる / Ctrl+Q / Window メニュー）時に
+  未保存の Project Panel ごとにファイル名（未保存ならパネル名）をタイトルにした
+  「ワークスペースが変更されています。保存しますか？」を Save / Don't Save /
+  Cancel で確認する。Save は既存パスがあれば上書き保存、未保存なら Save As
+  ダイアログを開き、保存失敗・キャンセル時は終了を中止する（上流
+  `checkIfNeedSave` 相当）。回答後も他の dirty パネルとタブの確認を続ける
+- 未知の XML 要素・属性の保持: `<NotepadPlus>` / `<Project>` / `<Folder>` /
+  `<File>` の未知属性（順序保持）と、未知の子要素（ネストやテキストを含む
+  生 XML のまま）を読み込んで保存時にも出力する。`ProjectEntry::File` は
+  `ProjectFile`（path と未知属性・未知子要素）を持つ
 ```
 
 ### 残差（未実装）
 
 ```text
-- Project Panel の編集操作の一部（rename、move up/down、ドラッグ&ドロップ、
-  Modify File Path、Save a Copy As、終了時の dirty 確認、存在しないファイルの
-  アイコン表示、未知の XML 要素・属性の保持）
+- Project Panel の Workspace / Edit ツールバーボタンは上流のドロップダウン
+  メニューではなく、コンパクトな個別ボタンと右クリックメニューで提供する
+- New / Open 時の dirty 確認は上流の Yes/No/Cancel ではなく、既存の
+  「先に保存するか Reload で破棄」ブロックを維持する
 ```
 
 ## パラメータヒント / Auto-Completion（照合済み: 2026-12-28）
