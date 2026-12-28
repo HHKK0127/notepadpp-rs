@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: 63621fc729def2bc267aa41a87b1896ada7e83e6 -->
+<!-- hash: e527fcd807ee88f4a9f6583e7efe76159f622a82 -->
 
 ## todo
 
@@ -15,9 +15,6 @@
 - [ ] `#115.005` 持ち越し: 自動アップデート（WinGUp 相当）
 - [ ] `#115.006` 持ち越し: Windows 実機検証（ACL/ショートカット/印刷/シェル統合/関連付け）
 - [ ] `#115.007` 持ち越し: Windows コード署名
-- [ ] `    #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
-  > 再調査: 2026-12-28。zbus 6.9.0 はローカル cache にあり 6.8.0 は更新可能だが、zbus 5.19.0 は gpui_platform_linux 0.3.0 が固定する ashpd 0.13 (^0.13, 最新 0.13.13 は zbus ^5.13) と accesskit_unix 0.22 (^0.22, 0.22.1/0.23.0 も zbus ^5.5) に由来し、互換 semver 範囲に修正版がない。解消には gpui/GPUI platform 側の ashpd 0.14 / accesskit 更新待ち、または platform crate の fork/patch が必要。ignore 追加は不可。
-  > zbus を patched 版へ更新: commit b324c48 で zbus 5.19.0 -> 5.19.1、6.8.0 -> 6.9.0（Cargo.lock 更新）、zbus 6.9 が Rust 1.89 を要求するため MSRV を 1.89 へ引き上げ（Cargo.toml / README）。cargo test --workspace 560 passed、fmt/clippy clean。zbus 5.19.1 は RUSTSEC-2026-0724 の修正（未知ヘッダフィールド/フラグ無視）を含むが、rustsec/advisory-db の patched 範囲がまだ '>= 6.9.0' のままのため cargo audit/deny は 5.19.1 を依然検出する。advisory-db には PR #3841『zbus: Add 5.19.1 to the patched versions of RUSTSEC-2026-0724』が open（lint success / mergeable）。マージ後に CI の audit/deny が解消する見込みで、それまで ignore は追加しない。
 
 ## in_progress
 
@@ -430,6 +427,11 @@
   > TrueType フォントサブセット化を実装し第三者レビュー指摘を反映。commit 2d5f76f / 8b4b11d、CI run 52250503014 は build-and-test / x11-build / windows-build success（audit / deny は既知の zbus RUSTSEC-2026-0724 failure）。cargo fmt --all -- --check、clippy、cargo test --workspace 560 passed / 0 failed を確認。 commit: 2d5f76f commit: 8b4b11d
 - [x] `#115.008` 持ち越し: X11 実機検証
   > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
+- [x] `    #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
+  > 再調査: 2026-12-28。zbus 6.9.0 はローカル cache にあり 6.8.0 は更新可能だが、zbus 5.19.0 は gpui_platform_linux 0.3.0 が固定する ashpd 0.13 (^0.13, 最新 0.13.13 は zbus ^5.13) と accesskit_unix 0.22 (^0.22, 0.22.1/0.23.0 も zbus ^5.5) に由来し、互換 semver 範囲に修正版がない。解消には gpui/GPUI platform 側の ashpd 0.14 / accesskit 更新待ち、または platform crate の fork/patch が必要。ignore 追加は不可。
+  > zbus を patched 版へ更新: commit b324c48 で zbus 5.19.0 -> 5.19.1、6.8.0 -> 6.9.0（Cargo.lock 更新）、zbus 6.9 が Rust 1.89 を要求するため MSRV を 1.89 へ引き上げ（Cargo.toml / README）。cargo test --workspace 560 passed、fmt/clippy clean。zbus 5.19.1 は RUSTSEC-2026-0724 の修正（未知ヘッダフィールド/フラグ無視）を含むが、rustsec/advisory-db の patched 範囲がまだ '>= 6.9.0' のままのため cargo audit/deny は 5.19.1 を依然検出する。advisory-db には PR #3841『zbus: Add 5.19.1 to the patched versions of RUSTSEC-2026-0724』が open（lint success / mergeable）。マージ後に CI の audit/deny が解消する見込みで、それまで ignore は追加しない。
+  > 解消完了。zbus を 5.19.1 / 6.9.0 へ更新（commit b324c48、MSRV 1.89）。RustSec advisory-db PR #3841 がマージされ RUSTSEC-2026-0724 は audit/deny とも解消。その後 deny で顕在化した RUSTSEC-2026-0192（ttf-parser unmaintained、npp-core の直接依存化で workspace スキャン対象になった）は、ignore を追加せず npp-core から ttf-parser 直接依存を削除し、内蔵 SFNT パーサー（head/hhea/maxp/hmtx/cmap/OS2/post、TrueType サブセット検証）へ置換（commit b0f0fa2）。cargo fmt --all -- --check、clippy -D warnings、cargo test --workspace 565 passed/0 failed、cargo audit / cargo deny check とも成功。CI run 52282045131（b0f0fa2）: build-and-test / x11-build / windows-build / audit / deny すべて success。
+  > zbus を 5.19.1/6.9.0 へ更新して RUSTSEC-2026-0724 を解消し、直接依存の ttf-parser を内蔵 SFNT パーサーへ置換して RUSTSEC-2026-0192 も解消。cargo audit / deny / test (565 passed) / fmt / clippy clean、CI run 52282045131 全ジョブ success。 commit: b324c48 commit: b0f0fa2
 - [x] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
   > Commit 70a7a85 + 59df1b7: README / docs/porting-plan.md の古い未対応表記を docs/upstream-deviations.md に同期し、M37 (localization) / M38 (docs sync) を追記。
 
