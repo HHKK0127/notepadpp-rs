@@ -2,15 +2,13 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: 60f78acca8347d6cfc90cf1d3831a0ba3b41f8d0 -->
+<!-- hash: 5e9c3493e9c0a5177ad03922c2d29c570a1a45f0 -->
 
 ## todo
 
 - [ ] `    #114` 残差: 上流差分の未実装・部分一致を解消する
-- [ ] `#114.010` 残差: UI 文字列のローカライズ網羅
-- [ ] `#114.011` 残差: 検索/Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
-- [ ] `#114.012` 残差: Project Panel の編集操作（rename/move/drag/Modify File Path/Save a Copy/終了時 dirty 確認）
-- [ ] `#114.013` 残差: 印刷の実フォント埋め込み・構文トークン単位の色反映
+- [ ] `#114.013` 残差: 印刷のフォントファイル実埋め込み・サブセット
+  > 構文トークン色の PDF 反映（printOption 0/3、PrintSpan/print_syntax_lines、タブ・折り返し・改ページ保持、テスト）を commit 865f66c で実装済み。残るのはフォントファイルの実埋め込み・サブセットのみ。
 - [ ] `    #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
 - [ ] `#115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
@@ -21,7 +19,7 @@
 - [ ] `#115.007` 持ち越し: Windows コード署名
 - [ ] `#115.008` 持ち越し: X11 実機検証
 - [ ] `    #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
-- [ ] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
+  > 再調査: 2026-12-28。zbus 6.9.0 はローカル cache にあり 6.8.0 は更新可能だが、zbus 5.19.0 は gpui_platform_linux 0.3.0 が固定する ashpd 0.13 (^0.13, 最新 0.13.13 は zbus ^5.13) と accesskit_unix 0.22 (^0.22, 0.22.1/0.23.0 も zbus ^5.5) に由来し、互換 semver 範囲に修正版がない。解消には gpui/GPUI platform 側の ashpd 0.14 / accesskit 更新待ち、または platform crate の fork/patch が必要。ignore 追加は不可。
 
 ## done
 
@@ -413,4 +411,12 @@
 - [x] `#114.008` 残差: カスタム tabContextMenu.xml の Doc ID 対応
 - [x] `#114.009` 残差: パラメータヒント（関数シグネチャ情報）対応
   > Implemented 114.9 parameter hints in commit 9e0e300 (feat: add function parameter hints). Added npp-core::signatures API XML parser/loader and document fallback extraction, EditorView calltip rendering/input/overload controls, menu/localization/config wiring, tests (526 passed), docs. CI: build-and-test/x11-build/windows-build success; audit/deny fail on known zbus RUSTSEC-2026-0724.
+- [x] `#114.010` 残差: UI 文字列のローカライズ網羅
+  > Commit f92721b: UI 文字列ローカライズ網羅（145 キー追加、590→735 キー、英日完全一致、プレースホルダ検証テスト追加）。レビュー指摘の印刷プレビュー本文欠落は 59df1b7 で修正。workspace tests 544 passed、CI build-and-test/x11-build/windows-build success（audit/deny は既知 zbus）。
+- [x] `#114.011` 残差: 検索/Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
+  > Commit d7d5521: Bookmark line / Purge for each search と FinderConfig purgeBeforeEverySearch、config.json/config.xml 相互変換、UI/テスト追加。レビュー指摘の Project Panel 経由 Find in Projects の結果クリアは 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。
+- [x] `#114.012` 残差: Project Panel の編集操作（rename/move/drag/Modify File Path/Save a Copy/終了時 dirty 確認）
+  > Commit 12e48ce: Project Panel の rename / move up/down / D&D / Modify File Path / Save a Copy As / 終了時 dirty 確認 / 欠落アイコン / 未知 XML 保持、テスト追加。レビュー指摘の D&D 祖先展開・モーダル中ショートカット・ファイル行フォーカス・同値 Modify Path・日本語訳は 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。残差は未知子要素の混在順序保持と上流ドロップダウンツールバー差（docs 記載）。
+- [x] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
+  > Commit 70a7a85 + 59df1b7: README / docs/porting-plan.md の古い未対応表記を docs/upstream-deviations.md に同期し、M37 (localization) / M38 (docs sync) を追記。
 
