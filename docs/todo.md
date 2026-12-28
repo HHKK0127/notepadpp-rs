@@ -2,13 +2,13 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: d36e34c1499a2fcf3bcc38184d1ad447a9be25da -->
+<!-- hash: 1458567d042c96716824bc194596efbf0efefbb5 -->
 
 ## todo
 
 - [ ] `    #114` 残差: 上流差分の未実装・部分一致を解消する
-- [ ] `#114.013` 残差: 印刷のフォントファイル実埋め込み・サブセット
-  > 構文トークン色の PDF 反映（printOption 0/3、PrintSpan/print_syntax_lines、タブ・折り返し・改ページ保持、テスト）を commit 865f66c で実装済み。残るのはフォントファイルの実埋め込み・サブセットのみ。
+- [ ] `#114.014` 残差: 印刷のフォントサブセット化
+  > 現状はフォントファイル全体を埋め込むため 1 ページでも数百 KB〜数 MB 程度になる。サブセット化では glyf/loca/hmtx/cmap 等を再構築しつつ GID を維持し /CIDToGIDMap /Identity と /W・ToUnicode を整合させる必要がある。TTC/CFF/可変フォント/OS/2 fsType 埋め込み制限は引き続き標準フォントへフォールバック。
 - [ ] `    #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
 - [ ] `#115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
@@ -416,6 +416,9 @@
   > Commit d7d5521: Bookmark line / Purge for each search と FinderConfig purgeBeforeEverySearch、config.json/config.xml 相互変換、UI/テスト追加。レビュー指摘の Project Panel 経由 Find in Projects の結果クリアは 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。
 - [x] `#114.012` 残差: Project Panel の編集操作（rename/move/drag/Modify File Path/Save a Copy/終了時 dirty 確認）
   > Commit 12e48ce: Project Panel の rename / move up/down / D&D / Modify File Path / Save a Copy As / 終了時 dirty 確認 / 欠落アイコン / 未知 XML 保持、テスト追加。レビュー指摘の D&D 祖先展開・モーダル中ショートカット・ファイル行フォーカス・同値 Modify Path・日本語訳は 59df1b7 で修正。workspace tests 544 passed、CI 3 ビルド success。残差は未知子要素の混在順序保持と上流ドロップダウンツールバー差（docs 記載）。
+- [x] `#114.013` 残差: 印刷のフォントファイル実埋め込み・サブセット
+  > 構文トークン色の PDF 反映（printOption 0/3、PrintSpan/print_syntax_lines、タブ・折り返し・改ページ保持、テスト）を commit 865f66c で実装済み。残るのはフォントファイルの実埋め込み・サブセットのみ。
+  > commits e6ab07c, 81c2321, 1d1af20: TrueType 実フォント埋め込み（本文/ヘッダー/フッター、/CIDFontType2 + /FontFile2 + /CIDToGIDMap /Identity + /W + /ToUnicode、グリフ ID 描画）。fontdb generic 解決と UI の fonts::resolve_family を連携、OS/2 fsType の Restricted/bitmap-only/malformed を拒否、TTC/CFF/可変フォントは事前拒否、未使用フォントは出力しない。ヘッダー/フッターは埋め込み欠落グリフを Latin-1 は標準 Type1、その他は CJK Type0 へフォールバック。CJK フォールバックを /Encoding /UniJIS-UTF16-H + /CIDFontType0 に修正。テスト 555 passed（ページ範囲グリフ・未使用フォント・OS/2 制限・xref 検証を追加）、fmt/clippy clean。CI run 52245577958: build-and-test / x11-build / windows-build success、audit / deny は既知の zbus RUSTSEC-2026-0724。残差はサブセット化のみ（#114.14）。README/docs 同期済み。
 - [x] `#115.008` 持ち越し: X11 実機検証
   > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
 - [x] `    #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
