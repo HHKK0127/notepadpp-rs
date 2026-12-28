@@ -74,7 +74,7 @@ impl RemoteProtocol {
 }
 
 /// A saved remote connection profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteConnection {
     pub name: String,
@@ -93,6 +93,40 @@ impl RemoteConnection {
     pub fn protocol_kind(&self) -> Result<RemoteProtocol, String> {
         RemoteProtocol::parse(&self.protocol)
     }
+}
+
+impl std::fmt::Debug for RemoteConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteConnection")
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field(
+                "password",
+                &if self.password.is_empty() { "" } else { "***" },
+            )
+            .field("remote_dir", &self.remote_dir)
+            .field("protocol", &self.protocol)
+            .finish()
+    }
+}
+
+/// Validate a single remote file/directory name before joining it into a
+/// remote path or using it as a local download filename.
+pub fn validate_remote_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err("Invalid remote file name".to_string());
+    }
+    if name
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\' | '\0') || ch.is_control())
+    {
+        return Err(
+            "Invalid remote file name: contains a path separator or control character".to_string(),
+        );
+    }
+    Ok(())
 }
 
 impl Default for RemoteConnection {
@@ -123,13 +157,20 @@ fn connections_path() -> PathBuf {
     Config::config_dir().join("remote-connections.json")
 }
 
-/// Load saved connections.
+/// Load saved connections. Malformed individual entries are skipped so one
+/// hand-edited profile cannot discard every other saved connection.
 pub fn load_connections() -> Vec<RemoteConnection> {
     let path = connections_path();
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-        Err(_) => Vec::new(),
-    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
+        return Vec::new();
+    };
+    values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect()
 }
 
 /// Save connections.
@@ -518,6 +559,27 @@ pub fn join_remote_path(pwd: &str, name: &str) -> String {
     } else {
         format!("{base}/{name}")
     }
+}
+
+/// Validate a remote path: non-empty, bounded, no NUL/control/backslash and
+/// no `..` traversal segments. Absolute paths must start with `/`.
+pub fn validate_remote_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("Invalid remote path: empty path".to_string());
+    }
+    if path.len() > 4096 {
+        return Err("Invalid remote path: path too long".to_string());
+    }
+    if path
+        .chars()
+        .any(|ch| ch == '\0' || ch == '\\' || ch.is_control())
+    {
+        return Err("Invalid remote path: contains a forbidden character".to_string());
+    }
+    if path.split('/').any(|segment| segment == "..") {
+        return Err("Invalid remote path: contains '..' segment".to_string());
+    }
+    Ok(())
 }
 
 /// Parent directory of a remote POSIX path, clamped at `/`.
@@ -912,6 +974,31 @@ mod tests {
             serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
             sftp
         );
+    }
+
+    #[test]
+    fn validate_remote_name_and_path_reject_traversal_and_controls() {
+        assert!(validate_remote_name("notes.txt").is_ok());
+        for bad in ["", ".", "..", "a/b", "../x", "a\\b", "a\0b", "line\nbreak"] {
+            assert!(validate_remote_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_remote_path("/home/user/file.txt").is_ok());
+        assert!(validate_remote_path("relative/file.txt").is_ok());
+        for bad in ["", "/a/../b", "../secret", "/a\\b", "/a\0b", "/a\nb"] {
+            assert!(validate_remote_path(bad).is_err(), "{bad:?}");
+        }
+        let debug = format!(
+            "{:?}",
+            RemoteConnection {
+                name: "n".to_string(),
+                host: "h".to_string(),
+                username: "u".to_string(),
+                password: "secret".to_string(),
+                ..RemoteConnection::default()
+            }
+        );
+        assert!(!debug.contains("secret"), "{debug}");
+        assert!(debug.contains("***"), "{debug}");
     }
 
     #[test]

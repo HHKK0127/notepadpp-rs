@@ -1,6 +1,38 @@
 //! Remote file browser panel and FTP/SFTP actions.
 
+use std::path::{Path, PathBuf};
+
 use super::*;
+
+/// Private per-user cache directory for downloaded remote files.
+fn remote_download_dir() -> Result<PathBuf, String> {
+    let dir = Config::config_dir().join("remote-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let metadata = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("Invalid remote download directory".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
+}
+
+/// Build a safe local path for `name` inside `dir`, rejecting traversal.
+fn local_download_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    npp_core::remote::validate_remote_name(name)?;
+    let local = dir.join(name);
+    if local.parent() != Some(dir)
+        || !local.starts_with(dir)
+        || local.file_name().and_then(|value| value.to_str()) != Some(name)
+    {
+        return Err("Invalid remote file name".to_string());
+    }
+    Ok(local)
+}
 
 impl NotepadApp {
     #[allow(dead_code)]
@@ -11,20 +43,30 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         self.remote_status = loc_format(self.loc.get("remote.connecting"), &[&conn.host]);
+        if let Some(mut previous) = self.remote_session.take() {
+            previous.quit();
+        }
         match npp_core::remote::RemoteSession::connect(conn) {
             Ok(mut session) => {
-                let files = session.list().unwrap_or_default();
-                self.remote_status = loc_format(
-                    self.loc.get("remote.connected_entries"),
-                    &[&files.len().to_string()],
-                );
-                self.remote_files = files;
+                match session.list() {
+                    Ok(files) => {
+                        self.remote_status = loc_format(
+                            self.loc.get("remote.connected_entries"),
+                            &[&files.len().to_string()],
+                        );
+                        self.remote_files = files;
+                    }
+                    Err(e) => {
+                        self.remote_status =
+                            loc_format(self.loc.get("remote.list_failed"), &[&e.to_string()]);
+                        self.remote_files.clear();
+                    }
+                }
                 self.remote_session = Some(session);
             }
             Err(e) => {
                 self.remote_status =
                     loc_format(self.loc.get("remote.connection_error"), &[&e.to_string()]);
-                self.remote_session = None;
                 self.remote_files.clear();
             }
         }
@@ -60,14 +102,20 @@ impl NotepadApp {
                 npp_core::remote::join_remote_path(session.pwd(), name)
             };
             match session.cwd(&target) {
-                Ok(()) => {
-                    let files = session.list().unwrap_or_default();
-                    self.remote_status = loc_format(
-                        self.loc.get("remote.entries_in"),
-                        &[&files.len().to_string(), session.pwd()],
-                    );
-                    self.remote_files = files;
-                }
+                Ok(()) => match session.list() {
+                    Ok(files) => {
+                        self.remote_status = loc_format(
+                            self.loc.get("remote.entries_in"),
+                            &[&files.len().to_string(), session.pwd()],
+                        );
+                        self.remote_files = files;
+                    }
+                    Err(e) => {
+                        self.remote_status =
+                            loc_format(self.loc.get("remote.list_failed"), &[&e.to_string()]);
+                        self.remote_files.clear();
+                    }
+                },
                 Err(e) => {
                     self.remote_status =
                         loc_format(self.loc.get("remote.cd_failed"), &[&e.to_string()]);
@@ -79,18 +127,30 @@ impl NotepadApp {
 
     /// Download a remote file and open it in a new tab.
     pub(super) fn remote_open_file(&mut self, name: &str, cx: &mut Context<Self>) {
+        if let Err(error) = npp_core::remote::validate_remote_name(name) {
+            self.remote_status = loc_format(self.loc.get("remote.download_failed"), &[&error]);
+            cx.notify();
+            return;
+        }
         let Some(session) = self.remote_session.as_mut() else {
             return;
         };
         let path = npp_core::remote::join_remote_path(session.pwd(), name);
         match session.retrieve(&path) {
             Ok(bytes) => {
-                // Write to a temp file and open it.
-                let dir = std::env::temp_dir().join("notepadpp-rs-remote");
-                let _ = std::fs::create_dir_all(&dir);
-                let local = dir.join(name);
-                match npp_core::atomic::atomic_write(&local, &bytes) {
-                    Ok(()) => {
+                let write_result = remote_download_dir().and_then(|dir| {
+                    let local = local_download_path(&dir, name)?;
+                    if std::fs::symlink_metadata(&local)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                    {
+                        return Err("Refusing to overwrite a symlink".to_string());
+                    }
+                    npp_core::atomic::atomic_write_private(&local, &bytes)
+                        .map_err(|e| e.to_string())?;
+                    Ok(local)
+                });
+                match write_result {
+                    Ok(local) => {
                         self.open_path(local, cx);
                         self.remote_status = loc_format(
                             self.loc.get("remote.downloaded"),
@@ -132,33 +192,38 @@ impl NotepadApp {
             return;
         };
         let remote_path = npp_core::remote::join_remote_path(session.pwd(), &name);
-        match session.store(&remote_path, text.as_bytes()) {
-            Ok(()) => {
-                self.remote_status = loc_format(self.loc.get("remote.uploaded"), &[&name]);
-            }
-            Err(e) => {
-                self.remote_status =
-                    loc_format(self.loc.get("remote.upload_failed"), &[&e.to_string()]);
-            }
-        }
+        let status = match session.store(&remote_path, text.as_bytes()) {
+            Ok(()) => loc_format(self.loc.get("remote.uploaded"), &[&name]),
+            Err(e) => loc_format(self.loc.get("remote.upload_failed"), &[&e.to_string()]),
+        };
         self.remote_refresh(cx);
+        self.remote_status = status;
+        cx.notify();
     }
 
     /// Delete a remote file by name.
     pub(super) fn remote_delete(&mut self, name: &str, cx: &mut Context<Self>) {
-        if let Some(session) = self.remote_session.as_mut() {
-            let path = npp_core::remote::join_remote_path(session.pwd(), name);
-            match session.delete(&path) {
+        let status = if let Some(session) = self.remote_session.as_mut() {
+            match npp_core::remote::validate_remote_name(name) {
                 Ok(()) => {
-                    self.remote_status = loc_format(self.loc.get("remote.deleted"), &[name]);
+                    let path = npp_core::remote::join_remote_path(session.pwd(), name);
+                    match session.delete(&path) {
+                        Ok(()) => loc_format(self.loc.get("remote.deleted"), &[name]),
+                        Err(e) => {
+                            loc_format(self.loc.get("remote.delete_failed"), &[&e.to_string()])
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.remote_status =
-                        loc_format(self.loc.get("remote.delete_failed"), &[&e.to_string()]);
-                }
+                Err(e) => loc_format(self.loc.get("remote.delete_failed"), &[&e]),
             }
-        }
+        } else {
+            String::new()
+        };
         self.remote_refresh(cx);
+        if !status.is_empty() {
+            self.remote_status = status;
+        }
+        cx.notify();
     }
 
     /// Save the quick-connect form as a connection profile.
@@ -172,16 +237,28 @@ impl NotepadApp {
         let name = self.remote_name_input.read(cx).value().trim().to_string();
         let name = if name.is_empty() { host.clone() } else { name };
         let protocol = self.remote_protocol;
+        let mut conns = npp_core::remote::load_connections();
+        let existing = conns.iter().find(|c| c.name == name).cloned();
+        let port = existing
+            .as_ref()
+            .filter(|old| {
+                old.protocol_kind()
+                    .is_ok_and(|old_protocol| old_protocol == protocol)
+            })
+            .map(|old| old.port)
+            .unwrap_or_else(|| protocol.default_port());
+        let remote_dir = existing
+            .and_then(|old| (!old.remote_dir.is_empty()).then_some(old.remote_dir))
+            .unwrap_or_else(|| "/".to_string());
         let conn = npp_core::remote::RemoteConnection {
             name,
             host,
-            port: protocol.default_port(),
+            port,
             username: self.remote_user_input.read(cx).value().trim().to_string(),
             password: self.remote_pass_input.read(cx).value().to_string(),
-            remote_dir: "/".to_string(),
+            remote_dir,
             protocol: protocol.as_str().to_string(),
         };
-        let mut conns = npp_core::remote::load_connections();
         conns.retain(|c| c.name != conn.name);
         conns.push(conn.clone());
         match npp_core::remote::save_connections(&conns) {
@@ -499,5 +576,20 @@ impl NotepadApp {
                             )),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_paths_stay_inside_cache_directory() {
+        let dir = std::env::temp_dir().join("npp-remote-panel-test");
+        let path = local_download_path(&dir, "notes.txt").expect("valid name");
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        for bad in ["../escape", "a/b", "a\\b", ".", "..", "", "nul\0byte"] {
+            assert!(local_download_path(&dir, bad).is_err(), "{bad:?}");
+        }
     }
 }

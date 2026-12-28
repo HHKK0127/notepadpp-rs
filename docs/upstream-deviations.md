@@ -375,29 +375,42 @@
   SFTP（SSH、パスワード認証）を選択可能。クイック接続はプロトコル切替と
   既定ポート連動（FTP 21 / SFTP 22）を行い、プロファイル一覧に
   プロトコル://ホスト:ポート を表示する
-- 接続プロファイルは remote-connections.json（所有者のみ読み書き可、パスワードは
-  平文）に保存し、protocol/port が欠落した旧プロファイルは FTP/21 として読む
+- 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
+  ディレクトリの ACL に従う。パスワードは平文）に保存し、protocol/port が欠落した
+  旧プロファイルは FTP/21 として読む。壊れたエントリがあっても他のプロファイルは
+  保持する。同名既存プロファイル保存時はカスタムポートと remote_dir を維持する
 - 一覧・ディレクトリ移動（enter / up）・ダウンロードしてタブで開く・アップロード・
   削除・mkdir/rmdir を FTP と SFTP の共通インターフェース（RemoteSession）で提供。
-  リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う
-- SFTP は pure Rust の russh（ring バックエンド、AES CTR/GCM・SHA-1・DH・
-  ECDSA/RSA 鍵に限定した最小フィーチャー）+ russh-sftp + Tokio（rt/time）で実装。
-  専用シングルスレッドランタイムをセッション内に保持し、接続 15 秒・認証/操作
-  30 秒のタイムアウト付きで block_on する（完全非同期化はしていない）
+  リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う。パスは
+  結合後も長さ・NUL/制御文字/バックスラッシュ/.. を検証し、一覧名は単一
+  コンポーネントのみ許可する
+- SFTP は Rust 実装の russh（暗号バックエンドは ring。AES CTR/GCM・SHA-1・DH・
+  ECDSA/RSA 鍵に限定した最小フィーチャーで、ring のビルドに C コンパイラが必要）
+  + russh-sftp + Tokio（rt/time）で実装。専用シングルスレッドランタイムを
+  セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
+  初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
+  していない）。一覧は READDIR を逐次処理して 10 万件上限で打ち切り、アップロードは
+  一時ファイル + posix-rename（未対応時 rename）で置換、ダウンロードは 64 MiB まで
 - ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応）と照合し、一致した
-  鍵のみ許可する。未知のホスト鍵と変更された鍵は接続を拒否し、エラーに
-  フィンガープリント（SHA256）と known_hosts パスを表示する。初回接続前に
-  ssh-keyscan 等で known_hosts へ登録する必要がある（自動学習/TOFU なし）
+  鍵のみ許可する。未知のホスト鍵・変更された鍵・読み取り不能な known_hosts は
+  接続を拒否し、エラーに SHA256 フィンガープリントと known_hosts パスを表示する。
+  初回接続前に ssh-keyscan 等で known_hosts へ登録する必要がある（自動学習/TOFU
+  なし）。レガシー ssh-rsa（SHA-1 署名）は preferred key から除外する
+- ダウンロードしたファイルは <config_dir>/remote-cache/（Unix 0700）へ 0600 で
+  書き出し、シンボリックリンクへの上書きとパストラバーサルを拒否する
 
 制約・差分
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
 - SFTP はパスワード認証のみ。鍵ファイル/ssh-agent 認証、SSH 証明書の CA 検証、
-  ホスト鍵の対話的信頼は未対応。ダウンロードは 64 MiB まで
+  ホスト鍵の対話的信頼は未対応。ダウンロードは 64 MiB まで。クイック接続 UI では
+  新規プロファイルのカスタムポート/remote_dir を入力できず既定ポートを使用する
+  （プロファイル JSON を直接編集した場合は読み込む）
 - FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テストのみ（プロトコル選択・既定ポート・
   プロファイル互換/保存・パス処理・FTP 一覧パース・SFTP 属性/時刻変換・
-  known_hosts の一致/未知/変更）。`cargo test -p npp-core remote::` で実行
+  known_hosts の一致/未知/変更）。`cargo test -p npp-core remote::` で実行。
+  実 SFTP サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
 ```
 
 ## 意図的な独自差分

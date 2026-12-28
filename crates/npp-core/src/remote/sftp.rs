@@ -10,30 +10,41 @@
 //! keys are rejected instead of being silently trusted; the user must add
 //! the host key to `known_hosts` before the first connection.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use russh::client::{Config as SshConfig, Handle, Handler};
-use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate, check_known_hosts_path};
-use russh_sftp::client::SftpSession as RawSftpSession;
-use russh_sftp::protocol::FileAttributes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate, check_known_hosts_path};
+use russh_sftp::client::RawSftpSession;
+use russh_sftp::client::error::Error as SftpError;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::runtime::Runtime;
 
-use super::{MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path};
+use super::{
+    MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
+    validate_remote_name, validate_remote_path,
+};
 
 /// Network timeout for the TCP + SSH handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Network timeout for SSH password authentication.
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for the complete SFTP connection setup.
+const CONNECT_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Timeout for SFTP channel setup and every SFTP request.
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Best-effort timeout while closing an SFTP session.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-/// Maximum SFTP path length accepted from the caller.
-const MAX_PATH_BYTES: usize = 4096;
+/// Short grace period allowing queued close/disconnect packets to flush.
+const CLOSE_GRACE_PERIOD: Duration = Duration::from_millis(200);
+/// SFTP read/write chunk size.
+const IO_CHUNK: u32 = 32 * 1024;
+
+static NEXT_UPLOAD_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// An active SFTP session over SSH.
 pub struct SftpSession {
@@ -60,7 +71,18 @@ impl SftpSession {
             port: conn.port,
             known_hosts_path: known_hosts,
         };
-        let config = Arc::new(SshConfig::default());
+        let mut ssh_config = SshConfig::default();
+        // Do not advertise legacy ssh-rsa (SHA-1) host key signatures.
+        ssh_config.preferred.key = Cow::Owned(
+            ssh_config
+                .preferred
+                .key
+                .iter()
+                .filter(|algorithm| !matches!(algorithm, Algorithm::Rsa { hash: None }))
+                .cloned()
+                .collect(),
+        );
+        let config = Arc::new(ssh_config);
         let host = conn.host.clone();
         let port = conn.port;
         let username = conn.username.clone();
@@ -68,55 +90,65 @@ impl SftpSession {
         let remote_dir = conn.remote_dir.clone();
 
         let (ssh, sftp, pwd) = runtime.block_on(async move {
-            let connect = russh::client::connect(config, (host.as_str(), port), handler);
-            let mut ssh = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-                .await
-                .map_err(|_| "Connection timed out".to_string())?
-                .map_err(|e| e.to_string())?;
+            tokio::time::timeout(CONNECT_TOTAL_TIMEOUT, async move {
+                let connect = russh::client::connect(config, (host.as_str(), port), handler);
+                let mut ssh = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+                    .await
+                    .map_err(|_| "Connection timed out".to_string())?
+                    .map_err(|e| e.to_string())?;
 
-            let auth = ssh.authenticate_password(username, password);
-            let auth = tokio::time::timeout(AUTH_TIMEOUT, auth)
-                .await
-                .map_err(|_| "Authentication timed out".to_string())?
-                .map_err(|e| format!("Authentication failed: {e}"))?;
-            if !auth.success() {
-                return Err("Login failed: password authentication rejected".to_string());
-            }
-
-            let channel = tokio::time::timeout(OPERATION_TIMEOUT, ssh.channel_open_session())
-                .await
-                .map_err(|_| "Failed to open SSH session channel: timed out".to_string())?
-                .map_err(|e| format!("Failed to open SSH session channel: {e}"))?;
-            channel
-                .request_subsystem(true, "sftp")
-                .await
-                .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
-            let sftp = tokio::time::timeout(
-                OPERATION_TIMEOUT,
-                RawSftpSession::new(channel.into_stream()),
-            )
-            .await
-            .map_err(|_| "Failed to start SFTP subsystem: timed out".to_string())?
-            .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
-            sftp.set_timeout(OPERATION_TIMEOUT.as_secs());
-
-            let mut pwd = match sftp.canonicalize(".").await {
-                Ok(path) if !path.is_empty() => path,
-                _ => "/".to_string(),
-            };
-            if !remote_dir.is_empty() && remote_dir != "/" {
-                let target = if remote_dir.starts_with('/') {
-                    remote_dir
-                } else {
-                    join_remote_path(&pwd, &remote_dir)
-                };
-                if let Ok(path) = sftp.canonicalize(target).await
-                    && !path.is_empty()
-                {
-                    pwd = path;
+                let auth = ssh.authenticate_password(username, password);
+                let auth = tokio::time::timeout(AUTH_TIMEOUT, auth)
+                    .await
+                    .map_err(|_| "Authentication timed out".to_string())?
+                    .map_err(|e| format!("Authentication failed: {e}"))?;
+                if !auth.success() {
+                    return Err("Login failed: password authentication rejected".to_string());
                 }
-            }
-            Ok::<_, String>((ssh, sftp, pwd))
+
+                let channel = tokio::time::timeout(OPERATION_TIMEOUT, ssh.channel_open_session())
+                    .await
+                    .map_err(|_| "Failed to open SSH session channel: timed out".to_string())?
+                    .map_err(|e| format!("Failed to open SSH session channel: {e}"))?;
+                tokio::time::timeout(OPERATION_TIMEOUT, channel.request_subsystem(true, "sftp"))
+                    .await
+                    .map_err(|_| "Failed to start SFTP subsystem: timed out".to_string())?
+                    .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
+                let sftp = RawSftpSession::new(channel.into_stream());
+                sftp.set_timeout(OPERATION_TIMEOUT.as_secs());
+                tokio::time::timeout(OPERATION_TIMEOUT, sftp.init())
+                    .await
+                    .map_err(|_| "Failed to start SFTP subsystem: timed out".to_string())?
+                    .map_err(|e| format!("Failed to start SFTP subsystem: {e}"))?;
+
+                let mut pwd = match tokio::time::timeout(
+                    OPERATION_TIMEOUT,
+                    sftp_realpath(&sftp, "."),
+                )
+                .await
+                {
+                    Ok(Ok(path)) if path.starts_with('/') => path,
+                    _ => "/".to_string(),
+                };
+                if !remote_dir.is_empty() && remote_dir != "/" {
+                    let target = if remote_dir.starts_with('/') {
+                        remote_dir
+                    } else {
+                        join_remote_path(&pwd, &remote_dir)
+                    };
+                    if validate_remote_path(&target).is_ok()
+                        && let Ok(Ok(path)) =
+                            tokio::time::timeout(OPERATION_TIMEOUT, sftp_realpath(&sftp, &target))
+                                .await
+                        && path.starts_with('/')
+                    {
+                        pwd = path;
+                    }
+                }
+                Ok::<_, String>((ssh, sftp, pwd))
+            })
+            .await
+            .map_err(|_| "SFTP connection setup timed out".to_string())?
         })?;
 
         Ok(Self {
@@ -131,32 +163,56 @@ impl SftpSession {
     pub fn cwd(&mut self, dir: &str) -> Result<(), String> {
         let target = self.resolve_path(dir)?;
         let pwd = self.run(async {
-            self.sftp
-                .canonicalize(target)
+            sftp_realpath(&self.sftp, &target)
                 .await
                 .map_err(|e| format!("CWD failed: {e}"))
         })?;
-        self.pwd = if pwd.is_empty() { "/".to_string() } else { pwd };
+        if !pwd.starts_with('/') {
+            return Err("CWD failed: server returned a relative path".to_string());
+        }
+        self.pwd = pwd;
         Ok(())
     }
 
-    /// List the current directory.
+    /// List the current directory, stopping as soon as the entry limit is
+    /// reached instead of buffering an unbounded server response.
     pub fn list(&mut self) -> Result<Vec<RemoteFile>, String> {
         let pwd = self.pwd.clone();
         self.run(async {
-            let entries = self
+            let handle = self
                 .sftp
-                .read_dir(pwd)
+                .opendir(pwd)
+                .await
+                .map_err(|e| format!("List failed: {e}"))?
+                .handle;
+            let mut files = Vec::new();
+            loop {
+                match self.sftp.readdir(handle.clone()).await {
+                    Ok(name) => {
+                        for entry in name.files {
+                            if validate_remote_name(&entry.filename).is_err() {
+                                continue;
+                            }
+                            if files.len() >= MAX_LIST_LINES {
+                                let _ = self.sftp.close(handle.clone()).await;
+                                return Err("SFTP directory listing too large".to_string());
+                            }
+                            files.push(remote_file_from_attrs(entry.filename, &entry.attrs));
+                        }
+                    }
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = self.sftp.close(handle.clone()).await;
+                        return Err(format!("List failed: {error}"));
+                    }
+                }
+            }
+            self.sftp
+                .close(handle)
                 .await
                 .map_err(|e| format!("List failed: {e}"))?;
-            let mut files = Vec::new();
-            for entry in entries {
-                if files.len() >= MAX_LIST_LINES {
-                    return Err("LIST response too large".to_string());
-                }
-                let metadata = entry.metadata();
-                files.push(remote_file_from_attrs(entry.file_name(), &metadata));
-            }
             Ok(files)
         })
     }
@@ -165,49 +221,111 @@ impl SftpSession {
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         let path = self.resolve_path(remote_path)?;
         self.run(async {
-            let mut file = self
+            let handle = self
                 .sftp
-                .open(path)
+                .open(path, OpenFlags::READ, FileAttributes::empty())
                 .await
-                .map_err(|e| format!("Open failed: {e}"))?;
-            if let Ok(metadata) = file.metadata().await
-                && metadata.len() > MAX_DOWNLOAD_BYTES
+                .map_err(|e| format!("Open failed: {e}"))?
+                .handle;
+            if let Ok(attrs) = self.sftp.fstat(handle.clone()).await
+                && attrs.attrs.len() > MAX_DOWNLOAD_BYTES
             {
-                let _ = file.close().await;
+                let _ = self.sftp.close(handle.clone()).await;
                 return Err("Download exceeds size limit".to_string());
             }
             let mut buf = Vec::new();
-            let read_result = {
-                let mut limited = (&mut file).take(MAX_DOWNLOAD_BYTES + 1);
-                limited.read_to_end(&mut buf).await
-            };
-            let close_result = file.close().await;
-            read_result.map_err(|e| format!("Download failed: {e}"))?;
-            if buf.len() as u64 > MAX_DOWNLOAD_BYTES {
-                return Err("Download exceeds size limit".to_string());
+            let mut offset = 0u64;
+            loop {
+                match self.sftp.read(handle.clone(), offset, IO_CHUNK).await {
+                    Ok(data) => {
+                        if data.data.is_empty() {
+                            break;
+                        }
+                        if (buf.len() as u64).saturating_add(data.data.len() as u64)
+                            > MAX_DOWNLOAD_BYTES
+                        {
+                            let _ = self.sftp.close(handle.clone()).await;
+                            return Err("Download exceeds size limit".to_string());
+                        }
+                        offset = offset.saturating_add(data.data.len() as u64);
+                        buf.extend_from_slice(&data.data);
+                    }
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = self.sftp.close(handle.clone()).await;
+                        return Err(format!("Download failed: {error}"));
+                    }
+                }
             }
-            close_result.map_err(|e| format!("Close failed: {e}"))?;
+            self.sftp
+                .close(handle)
+                .await
+                .map_err(|e| format!("Close failed: {e}"))?;
             Ok(buf)
         })
     }
 
-    /// Upload a local buffer to a remote file.
+    /// Upload a local buffer through a sibling temporary file and replace the
+    /// target only after the complete write succeeds.
     pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
         let path = self.resolve_path(remote_path)?;
         self.run(async {
-            let mut file = self
+            let temp = temporary_sibling_path(&path)?;
+            let handle = match self
                 .sftp
-                .create(path)
+                .open(
+                    temp.clone(),
+                    OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+                    FileAttributes::empty(),
+                )
                 .await
-                .map_err(|e| format!("Open failed: {e}"))?;
-            if let Err(e) = file.write_all(data).await {
-                let _ = file.close().await;
-                return Err(format!("Upload failed: {e}"));
+            {
+                Ok(handle) => handle.handle,
+                Err(error) => return Err(format!("Open failed: {error}")),
+            };
+            let mut offset = 0u64;
+            for chunk in data.chunks(IO_CHUNK as usize) {
+                match self
+                    .sftp
+                    .write(handle.clone(), offset, chunk.to_vec())
+                    .await
+                {
+                    Ok(status) if status.status_code == StatusCode::Ok => {
+                        offset = offset.saturating_add(chunk.len() as u64);
+                    }
+                    Ok(status) => {
+                        let _ = self.sftp.close(handle.clone()).await;
+                        let _ = self.sftp.remove(temp).await;
+                        return Err(format!("Upload failed: {}", status.error_message));
+                    }
+                    Err(error) => {
+                        let _ = self.sftp.close(handle.clone()).await;
+                        let _ = self.sftp.remove(temp).await;
+                        return Err(format!("Upload failed: {error}"));
+                    }
+                }
             }
-            file.close()
-                .await
-                .map_err(|e| format!("Upload failed: {e}"))?;
-            Ok(())
+            if let Err(error) = self.sftp.close(handle).await {
+                let _ = self.sftp.remove(temp).await;
+                return Err(format!("Upload failed: {error}"));
+            }
+            let renamed = match self.sftp.posix_rename(temp.clone(), path.clone()).await {
+                Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
+                _ => match self.sftp.rename(temp.clone(), path).await {
+                    Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
+                    Ok(status) => Err(format!(
+                        "Upload failed: rename failed: {}",
+                        status.error_message
+                    )),
+                    Err(error) => Err(format!("Upload failed: rename failed: {error}")),
+                },
+            };
+            if renamed.is_err() {
+                let _ = self.sftp.remove(temp).await;
+            }
+            renamed
         })
     }
 
@@ -216,8 +334,9 @@ impl SftpSession {
         let path = self.resolve_path(remote_path)?;
         self.run(async {
             self.sftp
-                .remove_file(path)
+                .remove(path)
                 .await
+                .map(|_| ())
                 .map_err(|e| format!("Delete failed: {e}"))
         })
     }
@@ -227,8 +346,9 @@ impl SftpSession {
         let path = self.resolve_path(dir)?;
         self.run(async {
             self.sftp
-                .create_dir(path)
+                .mkdir(path, FileAttributes::empty())
                 .await
+                .map(|_| ())
                 .map_err(|e| format!("MKD failed: {e}"))
         })
     }
@@ -238,34 +358,38 @@ impl SftpSession {
         let path = self.resolve_path(dir)?;
         self.run(async {
             self.sftp
-                .remove_dir(path)
+                .rmdir(path)
                 .await
+                .map(|_| ())
                 .map_err(|e| format!("RMD failed: {e}"))
         })
     }
 
-    /// Gracefully close the SFTP subsystem and SSH connection.
+    /// Best-effort close of the SFTP subsystem and SSH connection.
     pub fn quit(&mut self) {
+        let _ = self.sftp.close_session();
         self.runtime.block_on(async {
-            let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.sftp.close()).await;
             let _ = tokio::time::timeout(
                 CLOSE_TIMEOUT,
                 self.ssh
                     .disconnect(russh::Disconnect::ByApplication, "session closed", "en"),
             )
             .await;
+            tokio::time::sleep(CLOSE_GRACE_PERIOD).await;
         });
     }
 
     /// Resolve a caller-supplied SFTP path against the session's current
-    /// directory, matching FTP's relative-path behavior.
+    /// directory, rejecting traversal and control characters.
     fn resolve_path(&self, path: &str) -> Result<String, String> {
-        validate_sftp_path(path)?;
-        if path.starts_with('/') {
-            Ok(path.to_string())
+        validate_remote_path(path)?;
+        let resolved = if path.starts_with('/') {
+            path.to_string()
         } else {
-            Ok(join_remote_path(&self.pwd, path))
-        }
+            join_remote_path(&self.pwd, path)
+        };
+        validate_remote_path(&resolved)?;
+        Ok(resolved)
     }
 
     /// Drive one asynchronous SFTP operation on the session's runtime with a
@@ -283,19 +407,23 @@ impl SftpSession {
     }
 }
 
-/// Reject paths that cannot be represented safely by SFTP servers or exceed a
-/// sane request size.
-fn validate_sftp_path(path: &str) -> Result<(), String> {
-    if path.is_empty() {
-        return Err("Invalid SFTP path: empty path".to_string());
-    }
-    if path.contains('\0') {
-        return Err("Invalid SFTP path: contains NUL character".to_string());
-    }
-    if path.len() > MAX_PATH_BYTES {
-        return Err("Invalid SFTP path: path too long".to_string());
-    }
-    Ok(())
+async fn sftp_realpath(sftp: &RawSftpSession, path: &str) -> Result<String, String> {
+    let name = sftp
+        .realpath(path)
+        .await
+        .map_err(|error| error.to_string())?;
+    name.files
+        .first()
+        .map(|file| file.filename.clone())
+        .filter(|path| !path.is_empty())
+        .ok_or_else(|| "empty realpath response".to_string())
+}
+
+fn temporary_sibling_path(path: &str) -> Result<String, String> {
+    let sequence = NEXT_UPLOAD_TEMP.fetch_add(1, Ordering::Relaxed);
+    let candidate = format!("{path}.npp-tmp-{}-{sequence}", std::process::id());
+    validate_remote_path(&candidate)?;
+    Ok(candidate)
 }
 
 /// Convert SFTP file attributes into the UI's remote entry model.
@@ -339,11 +467,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Resolve the user's OpenSSH `known_hosts` path without relying on
 /// platform-specific home-directory crates.
 fn known_hosts_path() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+    #[cfg(windows)]
+    let preferred = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let preferred = ["HOME", "USERPROFILE"];
+    let home = preferred
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
         .ok_or_else(|| {
-            "Cannot locate home directory for ~/.ssh/known_hosts; set HOME".to_string()
+            "Cannot locate home directory for ~/.ssh/known_hosts; set HOME/USERPROFILE".to_string()
         })?;
     Ok(PathBuf::from(home).join(".ssh").join("known_hosts"))
 }
@@ -397,20 +529,43 @@ fn verify_known_host_key(
     key: &PublicKey,
     known_hosts_path: &Path,
 ) -> Result<(), SftpClientError> {
+    match std::fs::metadata(known_hosts_path) {
+        Ok(metadata) if metadata.is_file() => {
+            if let Err(error) = std::fs::File::open(known_hosts_path) {
+                return Err(SftpClientError(format!(
+                    "Cannot read known_hosts file {}: {error}",
+                    known_hosts_path.display()
+                )));
+            }
+        }
+        Ok(_) => {
+            return Err(SftpClientError(format!(
+                "known_hosts path {} is not a regular file",
+                known_hosts_path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SftpClientError(format!(
+                "Cannot access known_hosts file {}: {error}",
+                known_hosts_path.display()
+            )));
+        }
+    }
+    let fingerprint = key.fingerprint(HashAlg::Sha256);
     match check_known_hosts_path(host, port, key, known_hosts_path) {
         Ok(true) => Ok(()),
         Ok(false) => Err(SftpClientError(format!(
-            "Host key verification failed: unknown server key {} for {host}:{port}. \
+            "Host key verification failed: unknown server key {fingerprint} for {host}:{port}. \
              Add it to {} (for example with ssh-keyscan) before connecting.",
-            key.fingerprint(HashAlg::Sha256),
             known_hosts_path.display()
         ))),
         Err(russh::keys::Error::KeyChanged { line }) => Err(SftpClientError(format!(
-            "Host key verification failed: server key for {host}:{port} differs from {} line {line}",
+            "Host key verification failed: server key {fingerprint} for {host}:{port} differs from {} line {line}",
             known_hosts_path.display()
         ))),
         Err(error) => Err(SftpClientError(format!(
-            "Host key verification failed for {host}:{port}: {error}"
+            "Host key verification failed for {host}:{port} ({fingerprint}): {error}"
         ))),
     }
 }
@@ -470,6 +625,7 @@ mod tests {
         let error = verify_known_host_key("example.test", 22, &key, &path).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("differs from"), "{message}");
+        assert!(message.contains("SHA256:"), "{message}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -506,11 +662,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_sftp_paths() {
-        assert!(validate_sftp_path("").is_err());
-        assert!(validate_sftp_path("/safe/path.txt").is_ok());
-        assert!(validate_sftp_path("/bad\0path").is_err());
-        let long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
-        assert!(validate_sftp_path(&long).is_err());
+    fn rejects_invalid_sftp_names_and_paths() {
+        assert!(validate_remote_name("").is_err());
+        assert!(validate_remote_name("../escape").is_err());
+        assert!(validate_remote_name("dir/file").is_err());
+        assert!(validate_remote_name("file.txt").is_ok());
+        assert!(validate_remote_path("").is_err());
+        assert!(validate_remote_path("/safe/path.txt").is_ok());
+        assert!(validate_remote_path("/bad\0path").is_err());
+        assert!(validate_remote_path("/a/../b").is_err());
+        let long = format!("/{}", "a".repeat(4096));
+        assert!(validate_remote_path(&long).is_err());
     }
 }
