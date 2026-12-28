@@ -126,6 +126,7 @@ impl NotepadApp {
             MenuCommand::ActivateTab(i) => self.activate_tab(i, window, cx),
             MenuCommand::StyleConfigurator => {
                 self.style_dialog_open = true;
+                self.style_lexer = None;
                 self.style_selected = None;
                 cx.notify();
             }

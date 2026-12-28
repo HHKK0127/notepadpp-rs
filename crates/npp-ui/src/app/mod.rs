@@ -342,6 +342,7 @@ pub struct NotepadApp {
     // ---- style configurator ---------------------------------------------
     style_overrides: npp_core::UserStyles,
     style_dialog_open: bool,
+    style_lexer: Option<String>,
     style_selected: Option<usize>,
     style_color_input: gpui::Entity<TextInput>,
     style_bold: bool,
@@ -562,6 +563,7 @@ impl NotepadApp {
             match_count: None,
             style_overrides: npp_core::load_user_styles(),
             style_dialog_open: false,
+            style_lexer: None,
             style_selected: None,
             style_color_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.rrggbb").to_string(), cx)),
@@ -1573,6 +1575,8 @@ impl NotepadApp {
             cx.notify();
         } else if self.style_dialog_open {
             self.style_dialog_open = false;
+            self.style_lexer = None;
+            self.style_selected = None;
             self.focus_active(window, cx);
             cx.notify();
         } else if self.fif_open {

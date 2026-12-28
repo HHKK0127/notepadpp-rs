@@ -172,7 +172,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ウィンドウ操作: タイトルバー右の最小化（—）/ 最大化・復元（▢ / ▣）/ 閉じる（✕）ボタン、および Window メニューの最小化・最大化・閉じる
   - フォルダツリー（View メニュー「フォルダを開く…」）: 左パネルにフォルダ内容をツリー表示し、ディレクトリは開閉、ファイルはクリックで開く
   - プロジェクトパネル（View メニュー Project Panel 1/2/3）: プロジェクトワークスペース XML（`<Project>/<Folder>/<File>`、相対/絶対パス）を 3 スロットで開き、New / Open / Save / Save As / Save a Copy As / Reload、プロジェクト・フォルダ・ファイル（複数選択）・ディレクトリ（隠し項目とシンボリックリンクを除き再帰）の追加、削除、ファイルをクリックで開く。Project / Folder / File の rename（F2）、Move Up / Move Down（Ctrl+Up / Ctrl+Down）、ドラッグ&ドロップ移動、Modify File Path、右クリックコンテキストメニュー、存在しないファイルの `⚠` 表示、終了時の未保存ワークスペース確認、未知の XML 要素・属性の保持に対応。`config.xml` の `<ProjectPanels>` と相互変換
-  - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存
+  - スタイル設定（Settings メニュー「Style Configurator…」）: アクティブ言語のスタイルの色（RRGGBB）・bold/italic を編集し `~/.config/notepadpp-rs/stylers.json` に保存。`.php` 文書では基本スタイル `html` と埋め込み PHP の `php` を切り替えて編集可能
   - メニューバーのドロップダウン（File / Edit / Search / View / Encoding / Language / Settings / Tools / Macro / Run / Plugins / Window / Help）
     - 全トップメニューに項目を整備し、区切り線でグループ化。ショートカットはキーキャップ表示。状態を持つ項目（折り返し・行番号・アウトライン・ドキュメントマップ・分割・タブのピン・EOL / 文字コード / 言語・マクロ記録）は `✓` を表示
     - File に最近使ったファイル（`config.recent_files`）を一覧表示し、クリックで開く。末尾に「最近使ったファイルを消去」
