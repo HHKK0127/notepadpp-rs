@@ -133,13 +133,6 @@ impl TokenKind {
                 "CHARACTER",
                 "DOUBLE QUOTED STRING",
                 "DOUBLE STRING",
-                "TEMPLATE LIT. (CLIENT)",
-                "TEMPLATE LIT. (SERVER)",
-                "F STRING",
-                "F TRIPLE",
-                "F TRIPLEDOUBLE",
-                "TRIPLE",
-                "TRIPLE DOUBLE",
             ],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER"],
@@ -282,8 +275,18 @@ pub struct LexState {
     pub css_blocks: Vec<bool>,
     /// Whether a CSS declaration value (`after :`) is being tokenized.
     pub css_in_value: bool,
-    /// Whether the current CSS statement began with a grouping at-rule.
+    /// Whether the current CSS block was opened by a grouping at-rule
+    /// (`@media`, `@supports`, ...).
     pub css_group_at_rule: bool,
+    /// Whether the current CSS statement is an at-rule prelude (until `{`/`;`).
+    pub css_at_prelude: bool,
+    /// Parenthesis nesting depth in CSS selectors / at-rule preludes.
+    pub css_paren_depth: u16,
+    /// Inside a multi-line XML CDATA section.
+    pub in_cdata: bool,
+    /// Open bracket depth while continuing a multi-line `<!...>` declaration
+    /// (for example a DOCTYPE internal subset).
+    pub markup_declaration_depth: Option<u8>,
 }
 
 /// Which tokenizer family a language uses.
@@ -1270,7 +1273,7 @@ impl Lexer {
                 continue;
             }
             let in_decl = state.css_blocks.last().copied().unwrap_or(false);
-            let group_prelude = state.css_group_at_rule && !in_decl;
+            let prelude = state.css_at_prelude && !in_decl;
             if c == '@' {
                 let mut j = i + 1;
                 while j < n && is_css_ident_char(chars[j]) {
@@ -1286,6 +1289,7 @@ impl Lexer {
                     TokenKind::Directive
                 };
                 tokens.push(Token::new(i, j.max(i + 1), kind));
+                state.css_at_prelude = true;
                 if is_css_group_at_rule(&word) {
                     state.css_group_at_rule = true;
                 }
@@ -1296,7 +1300,9 @@ impl Lexer {
                 let declaration = !state.css_group_at_rule;
                 state.css_blocks.push(declaration);
                 state.css_group_at_rule = false;
+                state.css_at_prelude = false;
                 state.css_in_value = false;
+                state.css_paren_depth = 0;
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
                 i += 1;
                 continue;
@@ -1304,7 +1310,9 @@ impl Lexer {
             if c == '}' {
                 state.css_blocks.pop();
                 state.css_group_at_rule = false;
+                state.css_at_prelude = false;
                 state.css_in_value = false;
+                state.css_paren_depth = 0;
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
                 i += 1;
                 continue;
@@ -1312,6 +1320,8 @@ impl Lexer {
             if c == ';' {
                 state.css_in_value = false;
                 state.css_group_at_rule = false;
+                state.css_at_prelude = false;
+                state.css_paren_depth = 0;
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
                 i += 1;
                 continue;
@@ -1352,7 +1362,9 @@ impl Lexer {
                     continue;
                 }
             }
-            let number_start = in_decl && state.css_in_value || group_prelude;
+            let number_start = (in_decl && state.css_in_value)
+                || prelude
+                || (!in_decl && state.css_paren_depth > 0);
             let unsigned_number = c.is_ascii_digit()
                 || (c == '.' && i + 1 < n && chars[i + 1].is_ascii_digit())
                 || ((c == '-' || c == '+')
@@ -1415,7 +1427,7 @@ impl Lexer {
                 i = j;
                 continue;
             }
-            if !in_decl && c == ':' && !group_prelude {
+            if !in_decl && c == ':' && !prelude {
                 let double = i + 1 < n && chars[i + 1] == ':';
                 let mut j = i + if double { 2 } else { 1 };
                 if j < n && is_css_ident_start(chars[j]) {
@@ -1491,7 +1503,9 @@ impl Lexer {
                 i = j;
                 continue;
             }
-            if is_css_ident_start(c) {
+            let ident_start_ok = is_css_ident_start(c)
+                && (c != '-' || (i + 1 < n && is_css_ident_start(chars[i + 1])));
+            if ident_start_ok {
                 let mut j = i + 1;
                 while j < n && is_css_ident_char(chars[j]) {
                     j += 1;
@@ -1517,20 +1531,22 @@ impl Lexer {
                     }
                 } else if in_decl && state.css_in_value {
                     tokens.push(Token::new(i, j, TokenKind::Value));
-                } else if group_prelude {
+                } else if prelude {
                     let kind = if self.keywords.contains(&lower) {
                         TokenKind::Identifier
                     } else {
                         TokenKind::Value
                     };
                     tokens.push(Token::new(i, j, kind));
+                } else if state.css_paren_depth > 0 {
+                    tokens.push(Token::new(i, j, TokenKind::Value));
                 } else {
                     tokens.push(Token::new(i, j, TokenKind::Tag));
                 }
                 i = j;
                 continue;
             }
-            if !in_decl && !group_prelude && c == '*' {
+            if !in_decl && !prelude && c == '*' {
                 tokens.push(Token::new(i, i + 1, TokenKind::Tag));
                 i += 1;
                 continue;
@@ -1561,6 +1577,11 @@ impl Lexer {
                     | '$'
                     | '^'
             ) {
+                if c == '(' {
+                    state.css_paren_depth = state.css_paren_depth.saturating_add(1);
+                } else if c == ')' {
+                    state.css_paren_depth = state.css_paren_depth.saturating_sub(1);
+                }
                 let mut j = i + 1;
                 if j < n
                     && chars[j] == '='
@@ -1592,7 +1613,12 @@ impl Lexer {
                     Embedded::Php => "?>",
                     Embedded::None => unreachable!(),
                 };
-                let end = find_seq(&chars, i, marker).unwrap_or(n);
+                let end = if was_php {
+                    find_seq(&chars, i, marker)
+                } else {
+                    find_seq_ascii_case_insensitive(&chars, i, marker)
+                }
+                .unwrap_or(n);
                 if end > i {
                     self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens);
                 }
@@ -1616,13 +1642,60 @@ impl Lexer {
                     };
                     tokens.push(Token::new(end, e, kind));
                     state.embedded = Embedded::None;
+                    state.in_block_comment = false;
+                    state.in_string = None;
+                    state.in_triple = false;
                     state.css_blocks.clear();
                     state.css_in_value = false;
                     state.css_group_at_rule = false;
+                    state.css_at_prelude = false;
+                    state.css_paren_depth = 0;
                     i = e;
                 } else {
                     i = n;
                 }
+                continue;
+            }
+            if state.in_cdata {
+                match find_seq(&chars, 0, "]]>") {
+                    Some(pos) => {
+                        let e = pos + 3;
+                        tokens.push(Token::new(0, e, TokenKind::CData));
+                        state.in_cdata = false;
+                        i = e;
+                    }
+                    None => {
+                        if n > 0 {
+                            tokens.push(Token::new(0, n, TokenKind::CData));
+                        }
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if let Some(mut depth) = state.markup_declaration_depth {
+                let mut j = 0;
+                while j < n {
+                    match chars[j] {
+                        '[' => depth = depth.saturating_add(1),
+                        ']' => depth = depth.saturating_sub(1),
+                        '>' if depth == 0 => {
+                            j += 1;
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if j > 0 {
+                    tokens.push(Token::new(0, j, TokenKind::Directive));
+                }
+                state.markup_declaration_depth = if depth == 0 && j > 0 && chars[j - 1] == '>' {
+                    None
+                } else {
+                    Some(depth)
+                };
+                i = j;
                 continue;
             }
             if state.in_block_comment {
@@ -1656,48 +1729,72 @@ impl Lexer {
                 continue;
             }
             if starts_with(&chars, i, "<![CDATA[") {
-                let end = find_seq(&chars, i + 9, "]]>")
-                    .map(|pos| pos + 3)
-                    .unwrap_or(n);
-                tokens.push(Token::new(i, end, TokenKind::CData));
-                i = end;
+                match find_seq(&chars, i + 9, "]]>") {
+                    Some(pos) => {
+                        let end = pos + 3;
+                        tokens.push(Token::new(i, end, TokenKind::CData));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::CData));
+                        state.in_cdata = true;
+                        i = n;
+                    }
+                }
                 continue;
             }
             if chars[i] == '<' {
                 if starts_with(&chars, i, "<!") {
+                    let mut depth = 0u8;
                     let mut j = i + 2;
-                    while j < n && chars[j] != '>' {
-                        j += 1;
-                    }
-                    if j < n {
+                    let mut ended = false;
+                    while j < n {
+                        match chars[j] {
+                            '[' => depth = depth.saturating_add(1),
+                            ']' => depth = depth.saturating_sub(1),
+                            '>' if depth == 0 => {
+                                j += 1;
+                                ended = true;
+                                break;
+                            }
+                            _ => {}
+                        }
                         j += 1;
                     }
                     tokens.push(Token::new(i, j, TokenKind::Directive));
+                    if !ended {
+                        state.markup_declaration_depth = Some(depth);
+                    }
                     i = j;
                     continue;
                 }
-                // PHP opening tag (but `<?xml` is an XML declaration, not PHP).
-                if starts_with(&chars, i, "<?xml") {
-                    let mut j = i + 2;
-                    while j < n && chars[j] != '>' {
-                        j += 1;
+                // PHP opening tag (but `<?xml` / processing instructions are
+                // markup directives, not PHP).
+                if starts_with(&chars, i, "<?") {
+                    let is_php = starts_with_ascii_case_insensitive(&chars, i, "<?php")
+                        || starts_with(&chars, i, "<?=");
+                    if is_php {
+                        let e = i + if starts_with_ascii_case_insensitive(&chars, i, "<?php") {
+                            5
+                        } else {
+                            3
+                        };
+                        tokens.push(Token::new(i, e, TokenKind::Keyword));
+                        state.embedded = Embedded::Php;
+                        i = e;
+                        continue;
                     }
-                    if j < n {
-                        j += 1;
-                    }
-                    tokens.push(Token::new(i, j, TokenKind::Directive));
-                    i = j;
-                    continue;
-                }
-                if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
-                    let e = i + if starts_with(&chars, i, "<?php") {
-                        5
-                    } else {
-                        2
-                    };
-                    tokens.push(Token::new(i, e, TokenKind::Keyword));
-                    state.embedded = Embedded::Php;
-                    i = e;
+                    let end = find_seq(&chars, i + 2, "?>")
+                        .map(|pos| pos + 2)
+                        .unwrap_or_else(|| {
+                            let mut j = i + 2;
+                            while j < n && chars[j] != '>' {
+                                j += 1;
+                            }
+                            if j < n { j + 1 } else { n }
+                        });
+                    tokens.push(Token::new(i, end, TokenKind::Directive));
+                    i = end;
                     continue;
                 }
                 let is_close = chars.get(i + 1) == Some(&'/');
@@ -1825,17 +1922,6 @@ impl Lexer {
                 }
                 continue;
             }
-            if chars[i] == '"' || chars[i] == '\'' {
-                let (end, _) = self.scan_string(&chars, i, chars[i], false);
-                let kind = if chars[i] == '"' {
-                    TokenKind::String
-                } else {
-                    TokenKind::Char
-                };
-                tokens.push(Token::new(i, end, kind));
-                i = end.max(i + 1);
-                continue;
-            }
             i += 1;
         }
         (tokens, state)
@@ -1960,7 +2046,7 @@ fn is_tag_name_start(ch: char) -> bool {
 }
 
 fn is_tag_name_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.')
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.') || !ch.is_ascii()
 }
 
 fn is_css_ident_start(ch: char) -> bool {
@@ -2555,6 +2641,32 @@ fn is_operator(c: char) -> bool {
 fn starts_with(chars: &[char], at: usize, needle: &str) -> bool {
     let needle: Vec<char> = needle.chars().collect();
     !needle.is_empty() && chars[at..].starts_with(&needle)
+}
+
+fn starts_with_ascii_case_insensitive(chars: &[char], at: usize, needle: &str) -> bool {
+    let needle: Vec<char> = needle.chars().collect();
+    chars.get(at..at + needle.len()).is_some_and(|slice| {
+        slice
+            .iter()
+            .zip(&needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
+}
+
+fn find_seq_ascii_case_insensitive(chars: &[char], from: usize, needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return Some(from);
+    }
+    if from + needle.len() > chars.len() {
+        return None;
+    }
+    (from..=chars.len() - needle.len()).find(|&pos| {
+        chars[pos..pos + needle.len()]
+            .iter()
+            .zip(&needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
 }
 
 fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
@@ -3452,6 +3564,84 @@ mod tests {
     }
 
     #[test]
+    fn markup_edge_cases_and_embedded_state_reset() {
+        let lexer = lexer("html");
+        let kinds = tokens_of(&lexer, "<p>It's fine</p>");
+        assert!(
+            kinds.contains(&(TokenKind::TagEnd, "</p>".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(k, _)| *k == TokenKind::Char),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "<日本語 attr='値'>");
+        assert!(
+            kinds.contains(&(TokenKind::Tag, "<日本語".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Attribute, "attr".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Char, "'値'".into())),
+            "{kinds:?}"
+        );
+        let (tokens, state) = lexer.tokenize_line("<?target foo?>", LexState::default());
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::Directive);
+        assert_eq!(state.embedded, Embedded::None);
+
+        let (_, state) = lexer.tokenize_line("<SCRIPT>", LexState::default());
+        assert_eq!(state.embedded, Embedded::Script);
+        let (_, state) = lexer.tokenize_line("/* still open", state);
+        assert!(state.in_block_comment);
+        let (tokens, state) = lexer.tokenize_line("</SCRIPT>", state);
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(!state.in_block_comment);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::TagEnd),
+            "{tokens:?}"
+        );
+        let (tokens, _) = lexer.tokenize_line("<p>ok</p>", state);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Tag),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().all(|t| t.kind != TokenKind::Comment),
+            "{tokens:?}"
+        );
+
+        let (tokens, state) = lexer.tokenize_line("<![CDATA[x", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::CData);
+        assert!(state.in_cdata);
+        let (tokens, state) = lexer.tokenize_line("<a>&amp;</a>", state);
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::CData);
+        assert!(state.in_cdata);
+        let (tokens, state) = lexer.tokenize_line("]]><b>", state);
+        assert_eq!(tokens[0].kind, TokenKind::CData);
+        assert_eq!(tokens[0].start, 0);
+        assert_eq!(tokens[0].end, 3);
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Tag));
+        assert!(!state.in_cdata);
+
+        let (tokens, state) = lexer.tokenize_line("<!DOCTYPE note [", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Directive);
+        assert_eq!(state.markup_declaration_depth, Some(1));
+        let (tokens, state) = lexer.tokenize_line("<!ELEMENT note (to)>", state);
+        assert_eq!(tokens[0].kind, TokenKind::Directive);
+        assert_eq!(tokens[0].end, "<!ELEMENT note (to)>".chars().count());
+        assert_eq!(state.markup_declaration_depth, Some(1));
+        let (tokens, state) = lexer.tokenize_line("]>", state);
+        assert_eq!(tokens[0].kind, TokenKind::Directive);
+        assert_eq!(tokens[0].end, 2);
+        assert_eq!(state.markup_declaration_depth, None);
+    }
+
+    #[test]
     fn css_selectors_declarations_and_at_rules() {
         let lexer = lexer("css");
         let kinds = tokens_of(&lexer, "nav.top#main:hover::before > a[href=\"x\"] {");
@@ -3550,6 +3740,147 @@ mod tests {
             "{body:?}"
         );
         assert_eq!(state.css_blocks, vec![false, true]);
+        let (_, state) = lexer.tokenize_line("} }", state);
+        assert!(state.css_blocks.is_empty());
+    }
+
+    #[test]
+    fn css_selector_functions_and_at_rule_preludes() {
+        let lexer = lexer("css");
+        let kinds = tokens_of(&lexer, ":nth-child(2n+1)::after");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Pseudo && s == ":nth-child"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Value && s == "2n"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Value && s == "+1"),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(k, _)| *k == TokenKind::Tag),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "nav:not(.hidden)");
+        assert!(
+            kinds.contains(&(TokenKind::Class, ".hidden".into())),
+            "{kinds:?}"
+        );
+
+        let (declaration, _) = lexer.tokenize_line(
+            "margin: calc(100% - 20px);",
+            LexState {
+                css_blocks: vec![true],
+                ..LexState::default()
+            },
+        );
+        assert!(
+            declaration
+                .iter()
+                .any(|t| t.kind == TokenKind::Operator && t.start + 1 == t.end),
+            "{declaration:?}"
+        );
+        let text = |token: &Token| -> String {
+            "margin: calc(100% - 20px);"
+                .chars()
+                .skip(token.start)
+                .take(token.end - token.start)
+                .collect()
+        };
+        assert!(
+            declaration
+                .iter()
+                .any(|t| t.kind == TokenKind::Operator && text(t) == "-"),
+            "{declaration:?}"
+        );
+        assert!(
+            !declaration
+                .iter()
+                .any(|t| t.kind == TokenKind::Value && text(t) == "-"),
+            "{declaration:?}"
+        );
+
+        let kinds = tokens_of(
+            &lexer,
+            "@import url(\"x.css\") screen and (min-width: 1px);",
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Directive, "@import".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"x.css\"".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Value && s == "1px"),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(k, _)| *k == TokenKind::Tag),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn style_names_resolve_css_and_markup_styles() {
+        let table = crate::style::StyleTable::embedded();
+        let css = table.lexer("css").expect("css styles");
+        assert_eq!(
+            css.first_of(TokenKind::Identifier.style_names())
+                .map(|style| style.name.as_str()),
+            Some("IDENTIFIER")
+        );
+        assert_eq!(
+            css.first_of(TokenKind::Class.style_names())
+                .map(|style| style.name.as_str()),
+            Some("CLASS")
+        );
+        let html = table.lexer("html").expect("html styles");
+        assert_eq!(
+            html.first_of(TokenKind::Tag.style_names())
+                .map(|style| style.name.as_str()),
+            Some("TAG")
+        );
+        assert_eq!(
+            html.first_of(TokenKind::TagEnd.style_names())
+                .map(|style| style.name.as_str()),
+            Some("TAG END")
+        );
+        assert_eq!(
+            html.first_of(TokenKind::String.style_names())
+                .map(|style| style.name.as_str()),
+            Some("DOUBLE STRING")
+        );
+        assert_eq!(
+            html.first_of(TokenKind::Char.style_names())
+                .map(|style| style.name.as_str()),
+            Some("SINGLE STRING")
+        );
+        let js = table.lexer("javascript").expect("javascript styles");
+        assert_eq!(
+            js.first_of(TokenKind::String.style_names())
+                .map(|style| style.name.as_str()),
+            Some("DOUBLE STRING")
+        );
+        let python = table.lexer("python").expect("python styles");
+        assert_eq!(
+            python
+                .first_of(TokenKind::String.style_names())
+                .map(|style| style.name.as_str()),
+            Some("STRING")
+        );
     }
 
     #[test]
