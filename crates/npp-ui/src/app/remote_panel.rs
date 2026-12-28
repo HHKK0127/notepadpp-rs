@@ -1,4 +1,4 @@
-//! Remote file browser panel and FTP actions.
+//! Remote file browser panel and FTP/SFTP actions.
 
 use super::*;
 
@@ -11,7 +11,7 @@ impl NotepadApp {
         cx: &mut Context<Self>,
     ) {
         self.remote_status = loc_format(self.loc.get("remote.connecting"), &[&conn.host]);
-        match npp_core::remote::FtpSession::connect(conn) {
+        match npp_core::remote::RemoteSession::connect(conn) {
             Ok(mut session) => {
                 let files = session.list().unwrap_or_default();
                 self.remote_status = loc_format(
@@ -23,7 +23,7 @@ impl NotepadApp {
             }
             Err(e) => {
                 self.remote_status =
-                    loc_format(self.loc.get("remote.ftp_error"), &[&e.to_string()]);
+                    loc_format(self.loc.get("remote.connection_error"), &[&e.to_string()]);
                 self.remote_session = None;
                 self.remote_files.clear();
             }
@@ -53,21 +53,18 @@ impl NotepadApp {
     pub(super) fn remote_cd(&mut self, name: &str, cx: &mut Context<Self>) {
         if let Some(session) = self.remote_session.as_mut() {
             let target = if name == ".." {
-                let mut parts: Vec<&str> =
-                    session.pwd.split('/').filter(|s| !s.is_empty()).collect();
-                parts.pop();
-                format!("/{}", parts.join("/"))
+                npp_core::remote::parent_remote_path(session.pwd())
             } else if name.starts_with('/') {
                 name.to_string()
             } else {
-                format!("{}/{}", session.pwd.trim_end_matches('/'), name)
+                npp_core::remote::join_remote_path(session.pwd(), name)
             };
             match session.cwd(&target) {
                 Ok(()) => {
                     let files = session.list().unwrap_or_default();
                     self.remote_status = loc_format(
                         self.loc.get("remote.entries_in"),
-                        &[&files.len().to_string(), &session.pwd],
+                        &[&files.len().to_string(), session.pwd()],
                     );
                     self.remote_files = files;
                 }
@@ -85,7 +82,7 @@ impl NotepadApp {
         let Some(session) = self.remote_session.as_mut() else {
             return;
         };
-        let path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+        let path = npp_core::remote::join_remote_path(session.pwd(), name);
         match session.retrieve(&path) {
             Ok(bytes) => {
                 // Write to a temp file and open it.
@@ -134,7 +131,7 @@ impl NotepadApp {
             cx.notify();
             return;
         };
-        let remote_path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+        let remote_path = npp_core::remote::join_remote_path(session.pwd(), &name);
         match session.store(&remote_path, text.as_bytes()) {
             Ok(()) => {
                 self.remote_status = loc_format(self.loc.get("remote.uploaded"), &[&name]);
@@ -150,7 +147,7 @@ impl NotepadApp {
     /// Delete a remote file by name.
     pub(super) fn remote_delete(&mut self, name: &str, cx: &mut Context<Self>) {
         if let Some(session) = self.remote_session.as_mut() {
-            let path = format!("{}/{}", session.pwd.trim_end_matches('/'), name);
+            let path = npp_core::remote::join_remote_path(session.pwd(), name);
             match session.delete(&path) {
                 Ok(()) => {
                     self.remote_status = loc_format(self.loc.get("remote.deleted"), &[name]);
@@ -174,14 +171,15 @@ impl NotepadApp {
         }
         let name = self.remote_name_input.read(cx).value().trim().to_string();
         let name = if name.is_empty() { host.clone() } else { name };
+        let protocol = self.remote_protocol;
         let conn = npp_core::remote::RemoteConnection {
             name,
             host,
-            port: 21,
+            port: protocol.default_port(),
             username: self.remote_user_input.read(cx).value().trim().to_string(),
             password: self.remote_pass_input.read(cx).value().to_string(),
             remote_dir: "/".to_string(),
-            protocol: "ftp".to_string(),
+            protocol: protocol.as_str().to_string(),
         };
         let mut conns = npp_core::remote::load_connections();
         conns.retain(|c| c.name != conn.name);
@@ -212,7 +210,11 @@ impl NotepadApp {
                 let name = conn.name.clone();
                 let host = conn.host.clone();
                 let port = conn.port;
-                let label = format!("{name} ({host}:{port})");
+                let protocol = conn
+                    .protocol_kind()
+                    .map(|protocol| protocol.as_str().to_string())
+                    .unwrap_or_else(|_| conn.protocol.clone());
+                let label = format!("{name} ({protocol}://{host}:{port})");
                 let conn_clone = conn.clone();
                 div()
                     .id(gpui::SharedString::from(format!("remote-{i}")))
@@ -232,7 +234,7 @@ impl NotepadApp {
         let pwd = self
             .remote_session
             .as_ref()
-            .map(|s| s.pwd.clone())
+            .map(|s| s.pwd().to_string())
             .unwrap_or_default();
 
         // File listing rows (directories first).
@@ -339,6 +341,43 @@ impl NotepadApp {
                             .color(crate::components::DividerColor::Border),
                     )
                     // Quick-connect form.
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.protocol").to_string()),
+                            )
+                            .child(toggle_chip(
+                                format!(
+                                    "{} ({})",
+                                    npp_core::remote::RemoteProtocol::Ftp.label(),
+                                    npp_core::remote::RemoteProtocol::Ftp.default_port()
+                                ),
+                                "remote-proto-ftp",
+                                self.remote_protocol == npp_core::remote::RemoteProtocol::Ftp,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_protocol = npp_core::remote::RemoteProtocol::Ftp;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                format!(
+                                    "{} ({})",
+                                    npp_core::remote::RemoteProtocol::Sftp.label(),
+                                    npp_core::remote::RemoteProtocol::Sftp.default_port()
+                                ),
+                                "remote-proto-sftp",
+                                self.remote_protocol == npp_core::remote::RemoteProtocol::Sftp,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_protocol = npp_core::remote::RemoteProtocol::Sftp;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
