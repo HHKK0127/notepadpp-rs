@@ -1,8 +1,9 @@
 //! Remote file access: FTP/SFTP connection management.
 //!
-//! Supports connecting to FTP servers, listing directories, and
-//! uploading/downloading files. SFTP/SCP is planned but deferred (requires
-//! the `ssh2` crate).
+//! Supports connecting to FTP servers and SFTP (SSH) servers, listing
+//! directories, and uploading/downloading/deleting files. SFTP uses
+//! password authentication and verifies the server host key against
+//! `~/.ssh/known_hosts` before authenticating.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -14,6 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
+mod sftp;
+pub use sftp::SftpSession;
+
 /// Maximum length of one FTP control response line.
 const MAX_FTP_LINE: usize = 8 * 1024;
 /// Maximum continuation lines in one multiline FTP response.
@@ -22,6 +26,52 @@ const MAX_FTP_RESPONSE_LINES: usize = 100;
 const MAX_LIST_LINES: usize = 100_000;
 /// Maximum downloaded file size (64 MiB).
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Supported remote file transfer protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteProtocol {
+    /// Plain FTP (not FTPS).
+    #[default]
+    Ftp,
+    /// SFTP over SSH (password authentication).
+    Sftp,
+}
+
+impl RemoteProtocol {
+    /// Parse a connection profile's protocol string. Empty values default to
+    /// FTP for compatibility with older profiles.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "ftp" => Ok(Self::Ftp),
+            "sftp" => Ok(Self::Sftp),
+            other => Err(format!("Unsupported protocol: {other}")),
+        }
+    }
+
+    /// Canonical lowercase protocol name stored in connection profiles.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ftp => "ftp",
+            Self::Sftp => "sftp",
+        }
+    }
+
+    /// Display label shown in the protocol picker.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ftp => "FTP",
+            Self::Sftp => "SFTP",
+        }
+    }
+
+    /// Default TCP port for the protocol.
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Ftp => 21,
+            Self::Sftp => 22,
+        }
+    }
+}
 
 /// A saved remote connection profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +84,15 @@ pub struct RemoteConnection {
     /// Password (stored in plain text — for local-only use; consider keyring).
     pub password: String,
     pub remote_dir: String,
-    /// Protocol: "ftp" or "sftp" (sftp is read-only stub).
+    /// Protocol: "ftp" or "sftp".
     pub protocol: String,
+}
+
+impl RemoteConnection {
+    /// Resolve the profile's protocol, rejecting unknown values.
+    pub fn protocol_kind(&self) -> Result<RemoteProtocol, String> {
+        RemoteProtocol::parse(&self.protocol)
+    }
 }
 
 impl Default for RemoteConnection {
@@ -449,6 +506,123 @@ impl FtpSession {
     }
 }
 
+/// Join a name to a remote POSIX directory path. Absolute names replace the
+/// current directory; relative names are appended with a single `/`.
+pub fn join_remote_path(pwd: &str, name: &str) -> String {
+    if name.starts_with('/') {
+        return name.to_string();
+    }
+    let base = pwd.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("{base}/{name}")
+    }
+}
+
+/// Parent directory of a remote POSIX path, clamped at `/`.
+pub fn parent_remote_path(pwd: &str) -> String {
+    let mut parts: Vec<&str> = pwd.split('/').filter(|s| !s.is_empty()).collect();
+    parts.pop();
+    format!("/{}", parts.join("/"))
+}
+
+/// An active remote session over FTP or SFTP.
+pub enum RemoteSession {
+    Ftp(FtpSession),
+    Sftp(SftpSession),
+}
+
+impl RemoteSession {
+    /// Connect using the profile's protocol ("ftp" or "sftp").
+    pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
+        match conn.protocol_kind()? {
+            RemoteProtocol::Ftp => FtpSession::connect(conn).map(Self::Ftp),
+            RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
+        }
+    }
+
+    /// Protocol of this active session.
+    pub fn protocol(&self) -> RemoteProtocol {
+        match self {
+            Self::Ftp(_) => RemoteProtocol::Ftp,
+            Self::Sftp(_) => RemoteProtocol::Sftp,
+        }
+    }
+
+    /// Current remote directory.
+    pub fn pwd(&self) -> &str {
+        match self {
+            Self::Ftp(session) => &session.pwd,
+            Self::Sftp(session) => &session.pwd,
+        }
+    }
+
+    /// Change remote directory.
+    pub fn cwd(&mut self, dir: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(session) => session.cwd(dir),
+            Self::Sftp(session) => session.cwd(dir),
+        }
+    }
+
+    /// List the current directory.
+    pub fn list(&mut self) -> Result<Vec<RemoteFile>, String> {
+        match self {
+            Self::Ftp(session) => session.list(),
+            Self::Sftp(session) => session.list(),
+        }
+    }
+
+    /// Download a remote file into memory.
+    pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Ftp(session) => session.retrieve(remote_path),
+            Self::Sftp(session) => session.retrieve(remote_path),
+        }
+    }
+
+    /// Upload data to a remote file.
+    pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Ftp(session) => session.store(remote_path, data),
+            Self::Sftp(session) => session.store(remote_path, data),
+        }
+    }
+
+    /// Delete a remote file.
+    pub fn delete(&mut self, remote_path: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(session) => session.delete(remote_path),
+            Self::Sftp(session) => session.delete(remote_path),
+        }
+    }
+
+    /// Create a remote directory.
+    pub fn mkdir(&mut self, dir: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(session) => session.mkdir(dir),
+            Self::Sftp(session) => session.mkdir(dir),
+        }
+    }
+
+    /// Remove a remote directory.
+    pub fn rmdir(&mut self, dir: &str) -> Result<(), String> {
+        match self {
+            Self::Ftp(session) => session.rmdir(dir),
+            Self::Sftp(session) => session.rmdir(dir),
+        }
+    }
+
+    /// Gracefully close the connection.
+    pub fn quit(&mut self) {
+        match self {
+            Self::Ftp(session) => session.quit(),
+            Self::Sftp(session) => session.quit(),
+        }
+    }
+}
+
 /// Parse a PASV reply (`227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).`) into
 /// `host:port`. The `)` is looked up after the `(` so a stray `)` earlier in
 /// the line cannot invert the slice, and the port halves are range-checked
@@ -697,26 +871,97 @@ mod tests {
     }
 
     #[test]
+    fn protocol_selection_and_default_ports() {
+        assert_eq!(RemoteProtocol::parse("ftp").unwrap(), RemoteProtocol::Ftp);
+        assert_eq!(RemoteProtocol::parse("FTP").unwrap(), RemoteProtocol::Ftp);
+        assert_eq!(
+            RemoteProtocol::parse(" sftp ").unwrap(),
+            RemoteProtocol::Sftp
+        );
+        assert_eq!(RemoteProtocol::parse("SFTP").unwrap(), RemoteProtocol::Sftp);
+        assert_eq!(RemoteProtocol::parse("").unwrap(), RemoteProtocol::Ftp);
+        assert!(RemoteProtocol::parse("scp").is_err());
+        assert_eq!(RemoteProtocol::Ftp.default_port(), 21);
+        assert_eq!(RemoteProtocol::Sftp.default_port(), 22);
+        assert_eq!(RemoteProtocol::Sftp.as_str(), "sftp");
+        assert_eq!(RemoteProtocol::Sftp.label(), "SFTP");
+    }
+
+    #[test]
+    fn connection_defaults_and_serde_backward_compatibility() {
+        let default = RemoteConnection::default();
+        assert_eq!(default.protocol, "ftp");
+        assert_eq!(default.port, 21);
+        assert_eq!(default.protocol_kind().unwrap(), RemoteProtocol::Ftp);
+
+        // Older profiles may omit newer fields; defaults must stay FTP/21.
+        let legacy: RemoteConnection =
+            serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert_eq!(legacy.protocol, "ftp");
+        assert_eq!(legacy.port, 21);
+        assert_eq!(legacy.remote_dir, "/");
+
+        let sftp: RemoteConnection = serde_json::from_str(
+            r#"{"name":"ssh","host":"example.com","port":2222,"username":"u","password":"p","remote_dir":"/srv","protocol":"sftp"}"#,
+        )
+        .unwrap();
+        assert_eq!(sftp.protocol_kind().unwrap(), RemoteProtocol::Sftp);
+        assert_eq!(sftp.port, 2222);
+        let roundtrip = serde_json::to_string(&sftp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            sftp
+        );
+    }
+
+    #[test]
+    fn remote_path_helpers_match_ftp_listing_semantics() {
+        assert_eq!(join_remote_path("/", "file.txt"), "/file.txt");
+        assert_eq!(
+            join_remote_path("/home/user", "file.txt"),
+            "/home/user/file.txt"
+        );
+        assert_eq!(
+            join_remote_path("/home/user/", "file.txt"),
+            "/home/user/file.txt"
+        );
+        assert_eq!(join_remote_path("/home/user", "/etc/hosts"), "/etc/hosts");
+        assert_eq!(parent_remote_path("/home/user"), "/home");
+        assert_eq!(parent_remote_path("/home"), "/");
+        assert_eq!(parent_remote_path("/"), "/");
+        assert_eq!(parent_remote_path("relative/dir"), "/relative");
+    }
+
+    #[test]
     fn save_and_load_connections() {
         let dir = std::env::temp_dir().join(format!("npp-ftp-{}", std::process::id()));
         let previous = std::env::var_os("NPP_CONFIG_DIR");
         unsafe {
             std::env::set_var("NPP_CONFIG_DIR", dir.to_str().unwrap_or(""));
         }
-        let conns = vec![RemoteConnection {
-            name: "test-server".to_string(),
-            host: "example.com".to_string(),
-            port: 21,
-            username: "user".to_string(),
-            password: "pass".to_string(),
-            remote_dir: "/pub".to_string(),
-            protocol: "ftp".to_string(),
-        }];
+        let conns = vec![
+            RemoteConnection {
+                name: "test-server".to_string(),
+                host: "example.com".to_string(),
+                port: 21,
+                username: "user".to_string(),
+                password: "pass".to_string(),
+                remote_dir: "/pub".to_string(),
+                protocol: "ftp".to_string(),
+            },
+            RemoteConnection {
+                name: "ssh-server".to_string(),
+                host: "sftp.example.com".to_string(),
+                port: 22,
+                username: "user".to_string(),
+                password: "pass".to_string(),
+                remote_dir: "/srv".to_string(),
+                protocol: "sftp".to_string(),
+            },
+        ];
         save_connections(&conns).unwrap();
         let loaded = load_connections();
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, "test-server");
-        assert_eq!(loaded[0].host, "example.com");
+        assert_eq!(loaded, conns);
         // Restore the process-global variable so parallel tests are unaffected.
         unsafe {
             match previous {
