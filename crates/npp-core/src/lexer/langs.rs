@@ -18,6 +18,7 @@ const NO_COMMENT_BUT_HIGHLIGHT: &[&str] = &["diff", "nfo"];
 const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("python", LexerKind::Python),
     ("cython", LexerKind::Python),
+    ("css", LexerKind::Css),
     ("markdown", LexerKind::Markdown),
 ];
 

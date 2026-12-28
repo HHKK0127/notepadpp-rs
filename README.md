@@ -9,7 +9,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 > references and ports code from Notepad++ (GPL-3.0), this project is also
 > licensed **GPL-3.0-or-later**.
 
-## Status (M0–M38 complete; some carryovers)
+## Status (M0–M39 complete; some carryovers)
 
 - Workspace crates: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - Notepad++-style GPUI window: menu bar, tab bar, virtualized editor, status bar
@@ -38,7 +38,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 > **注意**: 本プロジェクトは Notepad++ および Don Ho 氏とは提携していません。
 > Notepad++ 本体（GPL-3.0）のコードを参考・移植するため、本プロジェクトも **GPL-3.0-or-later** を継承します。
 
-## 現在の状態（M0〜M38 完了・一部持ち越しあり）
+## 現在の状態（M0〜M39 完了・一部持ち越しあり）
 
 - ワークスペース構成: `npp-core` / `npp-editor` / `npp-plugin` / `npp-ui` / `npp-app` / `npp-mcp`
 - GPUI ウィンドウ（Linux/Wayland）で Notepad++ 風のレイアウトを表示
@@ -114,11 +114,11 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 参照用 API: `LexerStyle::style_by_name` / `style_by_id` / `first_of` / `default_style`
   - レクサー（`npp-core::lexer`）
     - 行単位トークナイザ。行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）を持ち越し、行ごとにトークンと次行の状態を返す
-    - `TokenKind`: `Default` / `Keyword` / `Type` / `Preprocessor` / `Number` / `String` / `Char` / `Operator` / `Comment` / `CommentLine` / `CommentDoc` / `Function`
+    - `TokenKind`: `Default` / `Keyword` / `Type` / `Preprocessor` / `Number` / `String` / `Char` / `Operator` / `Comment` / `CommentLine` / `CommentDoc` / `Function` に加え、CSS/マークアップ用の `Tag` / `TagEnd` / `Attribute` / `Value` / `Class` / `Id` / `Pseudo` / `PseudoElement` / `Important` / `Directive` / `Media` / `Variable` / `Identifier` / `UnknownIdentifier` / `Entity` / `CData`
     - キーワードは `langs.model.xml` の `instre1` → `Keyword`、`instre2` → `Keyword2`、`type1`〜`type4` → `Type`〜`Type4`（`type5`〜`type8` は `Type`）。`TokenKind::style_names()` が言語ごとに適切な `WordsStyle` 名（`KEYWORD2` / `MATH INSTRUCTION` / `BUILTINS` / `DIRECTIVE` 等）を候補として返し、色を引く。コメント構文は同 `commentLine` / `commentStart` / `commentEnd`
-    - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて Python・Markdown・コメント無しのデータ形式）。`--` コメントの `ada` / `haskell` / `lua` / `sql` は CLike へ統合し、`diff` / `nfo` 等のコメント無し言語も CLike として字句解析。`langs.model.xml` の **97 言語中 85 言語**で有効
+    - レクサー種別（`LexerKind`）は言語のコメント構文から自動判定（`<!-- -->` → Markup、`//`・`/* */` → C 系、その他の行コメント → Hash 系、加えて CSS・Python・Markdown・コメント無しのデータ形式）。`--` コメントの `ada` / `haskell` / `lua` / `sql` は CLike へ統合し、`diff` / `nfo` 等のコメント無し言語も CLike として字句解析。`langs.model.xml` の **97 言語中 85 言語**で有効
     - JavaScript / TypeScript は正規表現リテラル `/…/flags` を `Regex` として字句解析（直前が値なら除算）。数値は 16/2/8 進・指数・接尾辞（`f32` / `u64` / `L` 等）に対応。Python は文字列プレフィックス（`f"…"` / `r'…'` / `b"…"` / `rb"…"`）を、C 系は `#include <…>` / `#include "…"` のヘッダ名をそれぞれ 1 トークンとして扱う。Shell / Perl / Ruby はヒアドキュメント（`<<EOF` / `<<-EOF` / `<<'EOF'`）を終端行まで文字列として扱う。JS/TS のテンプレート文字列（`` `…` ``、行をまたいで保持）と Shell のバッククォートも文字列として扱う。Java / Kotlin / Scala / Groovy のテキストブロック（`"""…"""`）と C++ の raw 文字列（`R"(…)"`）にも対応。C# は verbatim / 補間文字列（`@"…"` / `$"…"`、`""` エスケープ）を、PHP はヒアドキュメント（`<<<EOT`）を終端行まで文字列として扱う。C# の生文字列（`"""…"""`）と Lua の長文字列（`[[…]]` / `[==[…]==]`、行をまたいで保持）にも対応。 Ruby / Perl は正規表現リテラル（`/…/i`）を `Regex` として扱う。SQL はドル引用文字列（`$$…$$` / `$tag$…$tag$`）に対応。 Rust のライフタイム（`'a` / `'static`、文字リテラル `'x'` とは区別）と、Ruby のパーセントリテラル（`%w[…]` / `%q(…)` / `%r{…}` / `%i[…]`）・Perl の引用リテラル（`q{…}` / `qq{…}` / `qw{…}` / `qr{…}` / `m{…}`）に対応。C# の verbatim 文字列は行をまたいで保持し、Perl の `s///` / `tr///` / `y///`（2部構成）にも対応。C# の補間付き生文字列（`$"""…"""`）も行をまたいで保持。Rust の raw 文字列（`r"…"` / `r#"…"#`、行をまたいで保持）と Go のバッククォート文字列にも対応。Swift の複数行文字列（`"""…"""`）と raw 文字列（`#"…"#` / `#"""…"""#`）にも対応。 GDScript / Nim の `"""…"""`、D のバッククォート文字列、Raku の `q{…}` 等の引用リテラルにも対応。 Haskell のネストしたブロックコメント（`{- … -}`）と D の `/+ … +/`（入れ子・複数行）にも対応。 Ruby の `=begin … =end` と Perl の POD（`=pod … =cut`）ブロックコメントにも対応。 D のトークン文字列（`q"(…)"` / `q"[…］"`）にも対応。 C++14 の `'` 桁区切り（`1'000'000`）とユーザー定義リテラル（`42_km` / `"hello"_s`）にも対応。 Shebang 行（`#!/usr/bin/env python`）をコメントとして扱う。 文書コメント（`///` `##` `/** */`）を CommentDoc として通常のコメントと色分けを分離。
-    - HTML / XML は埋め込み言語に対応（`<script>` は JS、`<style>` は CSS、`<?php … ?>` は PHP として、コメント・文字列・数値を色分け。ブロックコメントは行をまたいで持ち越す）JS/TS ファイルは `stylers.model.xml` の専用レクサー（`javascript` / `typescript`）を使う
+    - HTML / XML はタグ・閉じタグ・属性名・属性値・文字参照（`&amp;` 等）・DOCTYPE・CDATA をトークン化し、`<script>` は JS、`<style>` は CSS、`<?php … ?>` は PHP として、コメント・文字列・数値を色分け（ブロックコメントは行をまたいで持ち越す）。CSS は専用トークナイザ（`LexerKind::Css`）でセレクタ（要素・`.class`・`#id`・`:pseudo`・`::pseudo-element`・属性セレクタ）、宣言ブロックのプロパティ（既知/未知の `IDENTIFIER`）と値・`!important`・`@media`/その他 `@` ルール・カスタムプロパティ（`--name`）・コメント/文字列を色分けし、ブロックの入れ子と複数行コメントを保持する。JS/TS ファイルは `stylers.model.xml` の専用レクサー（`javascript` / `typescript`）を使う
   - 描画（`npp-ui`）
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
     - 行頭 lexer 状態を `LexCache` にキャッシュ。`EditorState::version()` と `change_line()` を使い、編集時は変更行以降のみ再レキシング（ファイル全体の再レキシングを回避）
@@ -126,7 +126,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
   - User Defined Language（UDL）: `~/.config/notepadpp-rs/userDefineLang.xml` と `~/.config/notepadpp-rs/udl/*.xml` を読み込み、拡張子が一致する文書に UDL のキーワード・コメント・スタイルを適用（`npp-core::udl`）
   - 残差（持ち越し）
-    - Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等は拡充済み。言語別の演算子・型の細かな色分け等は上流に劣る）
+    - Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザと HTML/XML のタグ・属性・エンティティ色分けを拡充済み。言語別の演算子・型の細かな色分け等は上流に劣る）
 
 - エディタ UI 拡張（M5〜M7）
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / メニュー「Settings」）
@@ -141,7 +141,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - スムーズフォント（Settings → Editing）: 有効時は GPUI のサブピクセル描画（`TextRenderingMode::Subpixel`）を要求（Linux では GPU の dual-source blending 対応や Opaque ウィンドウが必要で、未対応時はグレースケール描画のまま）
     - 仮想空白（Settings → Editing）: 行末を越えるキャレット・選択・Alt+ドラッグの矩形選択を仮想列で保持。入力・IME 置換・貼り付け時は必要な空白を文書へ実体化し、左右/上下移動・クリック・コピー/カット/削除・横スクロール追従にも対応
     - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
-    - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hash（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
+    - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hash（`#`）・Markup（HTML/XML）・CSS・Markdown の 6 種のトークナイザでカバー。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
     - プラグイン: 7 種類の内蔵プラグイン（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）を Plugins メニューから実行可能。`PluginContext` に選択範囲（selection）を渡すため、選択テキストのみを変換するプラグインも動作。動的プラグインは `plugins/` ディレクトリの `.so`/`.dylib`/`.dll` から読み込み（C ABI 経由）
     - 設定項目は `Config` 構造体に記録し、`config.json` で永続化、`Config::to_xml` は上流 `config.xml` の `<GUIConfig name="Edge" column="80">` へ相互変換
     - フォント選択: フォント欄の ▾ ボタンでインストール済みフォントを一覧表示し、各フォント名をその書体でプレビュー。選択でエディタへ反映
@@ -223,7 +223,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
     - SFTP / クラウド（FTP は基本機能のみ）: 上流の Cloud Link 相当は未実装
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
-    - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
+    - Lexilla の完全移植: 汎用 6 トークナイザで 85/97 言語をカバー（CSS と HTML/XML の基本色分けは拡充済みだが、言語固有の精度は上流に劣る）
     - 自動アップデート（上流の WinGUp / `gup.exe` 相当）: 不要と判断し未実装（`--version` と About のみ）
     - 印刷の本文折り返し・行送り（TrueType の実埋め込み・使用グリフのみのサブセット・`/FontFile2`・`/W`・`/ToUnicode`・構文トークン色は実装済み。本文の折り返し・行送りは等幅グリッド基準のままで非等幅フォントでは実測幅と差が出る）
     - 検索の Boost.Regex 固有構文の完全互換（`fancy-regex` 未対応構文）
@@ -379,9 +379,9 @@ Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
 Backward）はパネル上のチップで切り替えます。
 
 構文ハイライトは `stylers.model.xml` の色定義を使った簡易トークナイザで、C 系（`c` / `cpp` / `cs` /
-`java` / `javascript` / `json` / `json5` / `rust` / `go` / `css` / `typescript` / `swift` など）、
-Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、Markup（`html` /
-`xml`）、Markdown を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` / `lua` / `sql` などは
+`java` / `javascript` / `json` / `json5` / `rust` / `go` / `typescript` / `swift` など）、
+Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、CSS、Markup（`html` /
+`xml` のタグ・属性・エンティティ）、Markdown を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` / `lua` / `sql` などは
 CLike として字句解析）。
 
 ## パッケージング

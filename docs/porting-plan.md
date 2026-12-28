@@ -82,10 +82,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 
 ### M4: シンタックスハイライト（完了、一部持ち越し）
 - スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）
-- レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / Markdown）
+- レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / CSS / Markdown）
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
-- 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等を拡充済み。残るのは言語ごとの演算子・型の色分け等の細部）
+- 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザと HTML/XML のタグ・属性・エンティティ色分けを拡充済み。残るのは言語ごとの演算子・型・専用語の色分け等の細部）
 
 ### M5: エディタ UI の拡張（完了）
 - 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
@@ -178,7 +178,9 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   19. C++14 の `'` 桁区切り（`1'000'000`）、C++ ユーザー定義リテラル（`42_km` / `"hello"_s`）
   20. Shebang 行（`#!/usr/bin/env python`）をコメントとして扱う
   21. 文書コメント（`///` `##` `/** */`）を CommentDoc として通常のコメントと色分けを分離
-- 未対応: 言語ごとの細部（言語別の演算子・型の色分け、レクサー固有の細かな字句等）
+  22. CSS 専用トークナイザ（`LexerKind::Css`）でセレクタ・プロパティ・値・`!important`・`@media`/`@`ルール・カスタムプロパティ・コメント/文字列を色分け（M39）
+  23. HTML/XML のタグ・閉じタグ・属性名・属性値・文字参照・DOCTYPE・CDATA を個別トークン化（M39）
+- 未対応: 言語ごとの細部（言語別の演算子・型・専用語の色分け、埋め込み CSS への CSS スタイル適用、レクサー固有の細かな字句等）
 
 ### M15: メニューの作り込み（完了）
 - 全 13 トップメニューの項目整備、`✓` チェック表示、区切り線、Window のタブ一覧、Help の About ダイアログ
@@ -271,7 +273,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **テーマ切替**: `npp-ui::theme` を `Palette`（ライト / ダーク）と実行時アクセサへ再構成し、設定「テーマ」でライト・ダーク・システム追従を選択（`npp-core::config::ThemeMode`、`config.json` の `theme`、`config.xml` の `DarkMode` と相互変換）。ダーク時は UI クローム・ダイアログ・エディタ背景を切り替え、明るすぎる/暗すぎる構文色は可読性のため自動調整する。
 - **スペルチェック**: `npp-core::spell` に内蔵英語辞書（基本語彙 + ソースコードキーワード）と外部辞書ローダ（`spell/*.dic` / `spell.txt` / `/usr/share/dict` / Hunspell `.dic`）を追加。編集画面は可視行の誤りを赤下線で示し、右クリックメニューに編集距離 2 以内の修正候補を表示してクリックで置換する。設定「Spell check」で有効化（既定オフ、`config.json` の `spell_check`）。
 - **設定ダイアログ拡充**: 表示（Display）セクションに右端マージン（edge_column）、最終行以降スクロール（scroll_beyond_last_line）、複数行タブ（multi_line_tab）、折り返しマーカー（show_wrap_marker）の 4 項目を追加。各項目は `config.json` で永続化し、`config.xml` の `<GUIConfig name="Edge">` と相互変換。設定ドラフトはダイアログの Apply で反映される。
-- **レクサー改善（Lexilla 本格移植へ向けて）**: `npp-core::lexer` を単一ファイルからサブモジュール化（`lexer/mod.rs` + `lexer/langs.rs`）。`LexerKind` を `pub` にし、`langs.rs` に言語ごとの上書きテーブル（explicit_kind, is_cl_like_override, is_no_comment_but_highlight）を追加。`lexer_kind` 関数を再構成して上書きを優先適用。ハイライト対応言語数を 6 → 85 に拡大（`ada`/`haskell`/`lua`/`sql` を CLike へ統合、`diff`/`nfo` 等に基本 HL 追加）。JS/TS のテンプレートリテラル（バッククォート文字列）を認識。`css_properties` フィールドを予約（CSS プロパティ名ハイライト用）。
+- **レクサー改善（Lexilla 本格移植へ向けて）**: `npp-core::lexer` を単一ファイルからサブモジュール化（`lexer/mod.rs` + `lexer/langs.rs`）。`LexerKind` を `pub` にし、`langs.rs` に言語ごとの上書きテーブル（explicit_kind, is_cl_like_override, is_no_comment_but_highlight）を追加。`lexer_kind` 関数を再構成して上書きを優先適用。ハイライト対応言語数を 6 → 85 に拡大（`ada`/`haskell`/`lua`/`sql` を CLike へ統合、`diff`/`nfo` 等に基本 HL 追加）。JS/TS のテンプレートリテラル（バッククォート文字列）を認識。当初予約していた `css_properties` は後に `LexerKind::Css` として実装（M39）。
 - **プラグイン API 拡充**: 内蔵プラグインを 4 → 7 に増加（Statistics: 文字数/単語数/行統計、Encode/Decode: Base64・URL 変換、Join/Split: 行結合・CSV 整形）。Plugins メニューをプラグイン名ごとにグループ化して表示。`PluginContext` に選択範囲（selection）を引き渡すようにし、プラグインが選択テキストのみを処理できる。動的プラグインの C ABI vtable は維持。
 - **補助パネル / ワークスペース / IPC / リモート / 印刷 / マクロ**: クリップボード履歴と文字パネル（`npp-ui`）、ワークスペース（`npp-core::workspace`、`.npp-work`）、マルチインスタンス IPC（`npp-core::ipc`、Unix ドメインソケット）、FTP リモートファイルブラウザ（`npp-core::remote`）、印刷設定（`npp-core::pdf::PrintSettings`）、マクロの Cut/Copy/Paste 記録（`npp-editor::MacroStep`）を追加。
 
@@ -320,6 +322,13 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 対象: ステータス/エラー通知、ダイアログ見出し・ボタン・ツールチップ、OS ファイルダイアログのフィルタ名、テキスト入力プレースホルダ（`TextInput::set_placeholder`、UI 言語切替時も更新）、パネル見出し、比較タイトル、印刷プレビューのページ表記、Markdown 画像プレースホルダ、日時挿入の月名/曜日/AM-PM、プロジェクト既定名、`Severity::from_message` の日本語メッセージ判定。`macro_dialogs` の再生ボタンが誤って「次を検索」を表示していた不具合も修正。
 - `loc_format` を `pub(crate)` 化し、`english_keys_all_have_bundled_japanese_translations` テストで全英語キーの日本語訳存在と `{}` 個数一致を検証。
 - 対象外（意図的）: ログ出力、内部 ID、設定キー/ファイル名/コマンド名、エンコーディング名・フォント名・言語の自己名称、記号類、Windows `shell_open.rs` の OS エラー原文。
+
+### M39: レクサー色分け拡充（CSS・HTML/XML）
+- CSS 専用の `LexerKind::Css` と `LexState` の CSS ブロック状態（宣言ブロック/`@media` 等のルールリストブロック、値トークン中か、グループ at-rule ヘッダ中か）を追加。セレクタ（要素・`*`・`.class`・`#id`・`:pseudo`・`::pseudo-element`・属性セレクタ `[name=value]`）、宣言ブロックのプロパティ（`langs.model.xml` の `instre1` に一致する既知 `IDENTIFIER` / 未知 `UNKNOWN IDENTIFIER`）、値（数値・単位・色・識別子・文字列）、`!important`、`@media`（`MEDIA`）・その他 `@` ルール（`DIRECTIVE`）、`--custom-property`（`VARIABLE`）、複数行コメントを色分けする。ブロックの入れ子（`@media { selector { ... } }`）を複数行で保持する。
+- HTML/XML の Markup トークナイザを分割し、タグ名（`TAG`）・閉じタグ（`TAG END`）・属性名（`ATTRIBUTE`）・引用符付き/なし属性値（`STRING`/`CHARACTER`/`VALUE`）・`=`（`OPERATOR`）・文字参照 `&amp;` / `&#123;`（`ENTITY`）・DOCTYPE/PI（`DIRECTIVE`）・CDATA をトークン化。`<script>` / `<style>` / `<?php ?>` の埋め込み遷移と複数行コメントは維持する。
+- `TokenKind` に CSS/マークアップ用の種類を追加し、`style_names()` を `stylers.model.xml` の実際の WordsStyle 名（`DOUBLE STRING` / `SINGLE STRING` / `TEMPLATE LIT.` / `TRIPLE` / `TAG` / `TAG END` / `ATTRIBUTE` / `VALUE` / `CLASS` / `ID` / `PSEUDOCLASS` / `PSEUDOELEMENT` / `IMPORTANT` / `DIRECTIVE` / `MEDIA` / `VARIABLE` / `IDENTIFIER` / `ENTITY` 等）へ対応させた。`npp-ui::markdown_preview` のフォールバック色も追加。
+- テスト: CSS のセレクタ/宣言/`!important`/未知プロパティ/複数行コメント/`@media` 入れ子/カスタムプロパティ、HTML/XML のタグ・属性・値・エンティティ・閉じタグを検証。
+- 残差: `<style>` 埋め込み CSS は HTML レクサーの簡易トークナイザのままで CSS 用スタイルテーブルを引かない。Python の `CLASS NAME` / `DEF NAME` / `DECORATOR` 等の専用色、言語別の演算子・型の細部は未対応。
 
 ### M38: ドキュメントの未対応・持ち越し表記の棚卸し
 - `docs/upstream-deviations.md` を正典として README / `docs/porting-plan.md` の古い未対応表記を同期。検索履歴・Find in Files・スクロールバー操作など実装済みの項目を「対応済み」へ更新し、Lexilla の残差表現、X11/Windows 実機検証、コード署名、印刷フォント埋め込み、Boost.Regex 残差、パラメータヒント API XML の扱いを最新化。

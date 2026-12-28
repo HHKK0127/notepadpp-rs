@@ -51,6 +51,38 @@ pub enum TokenKind {
     Regex,
     /// A function name (currently unused by the tokenizer).
     Function,
+    /// A markup tag name (`<div`, `<div>`).
+    Tag,
+    /// A closing markup tag (`</div>`).
+    TagEnd,
+    /// A markup or CSS attribute / bracket attribute name.
+    Attribute,
+    /// An unquoted attribute value or CSS declaration value.
+    Value,
+    /// A CSS class selector (`.name`).
+    Class,
+    /// A CSS ID selector (`#name`).
+    Id,
+    /// A CSS pseudo-class (`:hover`).
+    Pseudo,
+    /// A CSS pseudo-element (`::before`).
+    PseudoElement,
+    /// A CSS `!important` marker.
+    Important,
+    /// A directive / at-rule (`@import`, `<!DOCTYPE>`).
+    Directive,
+    /// A CSS `@media` rule.
+    Media,
+    /// A CSS custom property (`--name`).
+    Variable,
+    /// A known CSS property / identifier.
+    Identifier,
+    /// An unknown CSS identifier.
+    UnknownIdentifier,
+    /// An HTML/XML character entity (`&amp;`).
+    Entity,
+    /// CDATA section content.
+    CData,
 }
 
 impl TokenKind {
@@ -100,14 +132,48 @@ impl TokenKind {
                 "LITERAL STRING",
                 "CHARACTER",
                 "DOUBLE QUOTED STRING",
+                "DOUBLE STRING",
+                "TEMPLATE LIT. (CLIENT)",
+                "TEMPLATE LIT. (SERVER)",
+                "F STRING",
+                "F TRIPLE",
+                "F TRIPLEDOUBLE",
+                "TRIPLE",
+                "TRIPLE DOUBLE",
             ],
-            TokenKind::Char => &["CHARACTER", "CHAR", "STRING"],
+            TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER"],
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
+            TokenKind::Tag => &["TAG", "TAG UNKNOWN", "KEYWORD", "KEYWORDS"],
+            TokenKind::TagEnd => &["TAG END", "TAG", "TAG UNKNOWN"],
+            TokenKind::Attribute => &["ATTRIBUTE", "ATTRIBUTE UNKNOWN"],
+            TokenKind::Value => &["VALUE", "SGML SIMPLESTRING"],
+            TokenKind::Class => &["CLASS"],
+            TokenKind::Id => &["ID"],
+            TokenKind::Pseudo => &["PSEUDOCLASS", "UNKNOWN PSEUDOCLASS", "EXTENDED PSEUDOCLASS"],
+            TokenKind::PseudoElement => &[
+                "PSEUDOELEMENT",
+                "LEGACY PSEUDOELEMENT",
+                "EXTENDED PSEUDOELEMENT",
+                "PSEUDOCLASS",
+            ],
+            TokenKind::Important => &["IMPORTANT"],
+            TokenKind::Directive => &["DIRECTIVE", "SGML COMMAND", "AT RULE"],
+            TokenKind::Media => &["MEDIA"],
+            TokenKind::Variable => &["VARIABLE"],
+            TokenKind::Identifier => &[
+                "IDENTIFIER",
+                "IDENTIFIER 2",
+                "IDENTIFIER 3",
+                "EXTENDED IDENTIFIER",
+            ],
+            TokenKind::UnknownIdentifier => &["UNKNOWN IDENTIFIER", "IDENTIFIER"],
+            TokenKind::Entity => &["ENTITY"],
+            TokenKind::CData => &["CDATA", "STRING"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -211,6 +277,13 @@ pub struct LexState {
     pub comment_depth: u8,
     /// Inside a Ruby `=begin … =end` or Perl POD (`=pod … =cut`) block.
     pub in_doc_comment: bool,
+    /// CSS block stack: `true` for declaration blocks, `false` for rule-list
+    /// blocks opened by grouping at-rules such as `@media`.
+    pub css_blocks: Vec<bool>,
+    /// Whether a CSS declaration value (`after :`) is being tokenized.
+    pub css_in_value: bool,
+    /// Whether the current CSS statement began with a grouping at-rule.
+    pub css_group_at_rule: bool,
 }
 
 /// Which tokenizer family a language uses.
@@ -224,6 +297,8 @@ pub enum LexerKind {
     Hash,
     /// HTML / XML: `<!-- -->` comments, tags.
     Markup,
+    /// CSS: selectors, property/value declarations, at-rules.
+    Css,
     /// Markdown.
     Markdown,
 }
@@ -297,8 +372,6 @@ pub struct Lexer {
     perl_pod: bool,
     /// Whether D token strings (`q"(…)"`, `q"[…]") are recognised.
     d_token_string: bool,
-    #[allow(dead_code)]
-    css_properties: bool,
 }
 
 impl Lexer {
@@ -378,7 +451,6 @@ impl Lexer {
             ruby_doc: language.name() == "ruby",
             perl_pod: language.name() == "perl",
             d_token_string: language.name() == "d",
-            css_properties: language.name() == "css",
             case_ignored: false,
         })
     }
@@ -443,7 +515,6 @@ impl Lexer {
             ruby_doc: false,
             perl_pod: false,
             d_token_string: false,
-            css_properties: false,
             case_ignored,
         }
     }
@@ -454,6 +525,7 @@ impl Lexer {
         match self.kind {
             LexerKind::Markdown => self.tokenize_markdown(line),
             LexerKind::Markup => self.tokenize_markup(line, state),
+            LexerKind::Css => self.tokenize_css(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -1142,6 +1214,369 @@ impl Lexer {
         (n, false)
     }
 
+    fn tokenize_css(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        if state.in_block_comment {
+            match find_seq(&chars, 0, "*/") {
+                Some(pos) => {
+                    let end = pos + 2;
+                    tokens.push(Token::new(0, end, TokenKind::Comment));
+                    state.in_block_comment = false;
+                    i = end;
+                }
+                None => {
+                    if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::Comment));
+                    }
+                    return (tokens, state);
+                }
+            }
+        }
+        while i < n {
+            let c = chars[i];
+            if c == '\n' || c == '\r' || c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+                match find_seq(&chars, i + 2, "*/") {
+                    Some(pos) => {
+                        let end = pos + 2;
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        state.in_block_comment = true;
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                let (end, _) = self.scan_string(&chars, i, c, false);
+                let kind = if c == '"' {
+                    TokenKind::String
+                } else {
+                    TokenKind::Char
+                };
+                if end > i {
+                    tokens.push(Token::new(i, end, kind));
+                }
+                i = end.max(i + 1);
+                continue;
+            }
+            let in_decl = state.css_blocks.last().copied().unwrap_or(false);
+            let group_prelude = state.css_group_at_rule && !in_decl;
+            if c == '@' {
+                let mut j = i + 1;
+                while j < n && is_css_ident_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[i + 1..j]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                let kind = if word == "media" {
+                    TokenKind::Media
+                } else {
+                    TokenKind::Directive
+                };
+                tokens.push(Token::new(i, j.max(i + 1), kind));
+                if is_css_group_at_rule(&word) {
+                    state.css_group_at_rule = true;
+                }
+                i = j.max(i + 1);
+                continue;
+            }
+            if c == '{' {
+                let declaration = !state.css_group_at_rule;
+                state.css_blocks.push(declaration);
+                state.css_group_at_rule = false;
+                state.css_in_value = false;
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if c == '}' {
+                state.css_blocks.pop();
+                state.css_group_at_rule = false;
+                state.css_in_value = false;
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if c == ';' {
+                state.css_in_value = false;
+                state.css_group_at_rule = false;
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if in_decl && c == ':' && !state.css_in_value {
+                state.css_in_value = true;
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if in_decl && state.css_in_value && c == '!' {
+                let mut j = i + 1;
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let word_start = j;
+                while j < n && chars[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let word: String = chars[word_start..j].iter().collect();
+                if word.eq_ignore_ascii_case("important") {
+                    tokens.push(Token::new(i, j, TokenKind::Important));
+                    i = j;
+                    continue;
+                }
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if in_decl && state.css_in_value && c == '#' {
+                let mut j = i + 1;
+                while j < n && chars[j].is_ascii_hexdigit() {
+                    j += 1;
+                }
+                if j > i + 1 {
+                    tokens.push(Token::new(i, j, TokenKind::Value));
+                    i = j;
+                    continue;
+                }
+            }
+            let number_start = in_decl && state.css_in_value || group_prelude;
+            let unsigned_number = c.is_ascii_digit()
+                || (c == '.' && i + 1 < n && chars[i + 1].is_ascii_digit())
+                || ((c == '-' || c == '+')
+                    && i + 1 < n
+                    && (chars[i + 1].is_ascii_digit()
+                        || (chars[i + 1] == '.' && i + 2 < n && chars[i + 2].is_ascii_digit())));
+            if number_start && unsigned_number {
+                let mut j = i;
+                if chars[j] == '-' || chars[j] == '+' {
+                    j += 1;
+                }
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < n && chars[j] == '.' {
+                    j += 1;
+                    while j < n && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                if j < n && (chars[j] == 'e' || chars[j] == 'E') {
+                    let mut exponent = j + 1;
+                    if exponent < n && (chars[exponent] == '+' || chars[exponent] == '-') {
+                        exponent += 1;
+                    }
+                    let digits_start = exponent;
+                    while exponent < n && chars[exponent].is_ascii_digit() {
+                        exponent += 1;
+                    }
+                    if exponent > digits_start {
+                        j = exponent;
+                    }
+                }
+                if j < n && chars[j] == '%' {
+                    j += 1;
+                } else {
+                    while j < n && chars[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                }
+                tokens.push(Token::new(i, j, TokenKind::Value));
+                i = j;
+                continue;
+            }
+            if !in_decl && c == '.' && i + 1 < n && is_css_ident_start(chars[i + 1]) {
+                let mut j = i + 1;
+                while j < n && is_css_ident_char(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Class));
+                i = j;
+                continue;
+            }
+            if !in_decl && c == '#' && i + 1 < n && is_css_ident_start(chars[i + 1]) {
+                let mut j = i + 1;
+                while j < n && is_css_ident_char(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Id));
+                i = j;
+                continue;
+            }
+            if !in_decl && c == ':' && !group_prelude {
+                let double = i + 1 < n && chars[i + 1] == ':';
+                let mut j = i + if double { 2 } else { 1 };
+                if j < n && is_css_ident_start(chars[j]) {
+                    let kind = if double {
+                        TokenKind::PseudoElement
+                    } else {
+                        TokenKind::Pseudo
+                    };
+                    while j < n && is_css_ident_char(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, kind));
+                    i = j;
+                    continue;
+                }
+            }
+            if !in_decl && c == '[' {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                let mut j = i + 1;
+                let mut expect_value = false;
+                while j < n && chars[j] != ']' {
+                    let ch = chars[j];
+                    if ch.is_whitespace() {
+                        j += 1;
+                        continue;
+                    }
+                    if ch == '"' || ch == '\'' {
+                        let (end, _) = self.scan_string(&chars, j, ch, false);
+                        let kind = if ch == '"' {
+                            TokenKind::String
+                        } else {
+                            TokenKind::Char
+                        };
+                        if end > j {
+                            tokens.push(Token::new(j, end, kind));
+                        }
+                        j = end.max(j + 1);
+                        expect_value = false;
+                        continue;
+                    }
+                    if matches!(ch, '=' | '~' | '|' | '^' | '$' | '*' | '!' | '<' | '>') {
+                        let mut end = j + 1;
+                        if end < n && chars[end] == '=' {
+                            end += 1;
+                        }
+                        tokens.push(Token::new(j, end, TokenKind::Operator));
+                        expect_value = chars[end - 1] == '=';
+                        j = end;
+                        continue;
+                    }
+                    if is_css_ident_start(ch) {
+                        let start = j;
+                        let mut end = j + 1;
+                        while end < n && is_css_ident_char(chars[end]) {
+                            end += 1;
+                        }
+                        let kind = if expect_value {
+                            TokenKind::Value
+                        } else {
+                            TokenKind::Attribute
+                        };
+                        tokens.push(Token::new(start, end, kind));
+                        j = end;
+                        expect_value = false;
+                        continue;
+                    }
+                    j += 1;
+                }
+                if j < n {
+                    tokens.push(Token::new(j, j + 1, TokenKind::Operator));
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            if is_css_ident_start(c) {
+                let mut j = i + 1;
+                while j < n && is_css_ident_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[i..j].iter().collect();
+                let lower = word.to_ascii_lowercase();
+                if word.starts_with("--") {
+                    tokens.push(Token::new(i, j, TokenKind::Variable));
+                } else if in_decl && !state.css_in_value {
+                    let mut next = j;
+                    while next < n && chars[next].is_whitespace() {
+                        next += 1;
+                    }
+                    if next < n && chars[next] == ':' {
+                        let kind = if self.keywords.contains(&lower) {
+                            TokenKind::Identifier
+                        } else {
+                            TokenKind::UnknownIdentifier
+                        };
+                        tokens.push(Token::new(i, j, kind));
+                    } else {
+                        tokens.push(Token::new(i, j, TokenKind::Value));
+                    }
+                } else if in_decl && state.css_in_value {
+                    tokens.push(Token::new(i, j, TokenKind::Value));
+                } else if group_prelude {
+                    let kind = if self.keywords.contains(&lower) {
+                        TokenKind::Identifier
+                    } else {
+                        TokenKind::Value
+                    };
+                    tokens.push(Token::new(i, j, kind));
+                } else {
+                    tokens.push(Token::new(i, j, TokenKind::Tag));
+                }
+                i = j;
+                continue;
+            }
+            if !in_decl && !group_prelude && c == '*' {
+                tokens.push(Token::new(i, i + 1, TokenKind::Tag));
+                i += 1;
+                continue;
+            }
+            if matches!(
+                c,
+                '{' | '}'
+                    | ':'
+                    | ','
+                    | ';'
+                    | '.'
+                    | '#'
+                    | '!'
+                    | '@'
+                    | '*'
+                    | '>'
+                    | '+'
+                    | '='
+                    | '~'
+                    | '|'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '/'
+                    | '-'
+                    | '&'
+                    | '$'
+                    | '^'
+            ) {
+                let mut j = i + 1;
+                if j < n
+                    && chars[j] == '='
+                    && matches!(c, '!' | '~' | '|' | '^' | '$' | '*' | '<' | '>' | '=')
+                {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Operator));
+                i = j;
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
     fn tokenize_markup(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
@@ -1150,6 +1585,7 @@ impl Lexer {
         while i < n {
             // Inside an embedded language: tokenize the code, then the closer.
             if state.embedded != Embedded::None {
+                let was_php = state.embedded == Embedded::Php;
                 let marker: &str = match state.embedded {
                     Embedded::Script => "</script",
                     Embedded::Style => "</style",
@@ -1161,7 +1597,7 @@ impl Lexer {
                     self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens);
                 }
                 if end < n {
-                    let e = if state.embedded == Embedded::Php {
+                    let e = if was_php {
                         end + 2
                     } else {
                         let mut j = end;
@@ -1173,8 +1609,16 @@ impl Lexer {
                         }
                         j
                     };
-                    tokens.push(Token::new(end, e, TokenKind::Keyword));
+                    let kind = if was_php {
+                        TokenKind::Keyword
+                    } else {
+                        TokenKind::TagEnd
+                    };
+                    tokens.push(Token::new(end, e, kind));
                     state.embedded = Embedded::None;
+                    state.css_blocks.clear();
+                    state.css_in_value = false;
+                    state.css_group_at_rule = false;
                     i = e;
                 } else {
                     i = n;
@@ -1211,12 +1655,41 @@ impl Lexer {
                 }
                 continue;
             }
+            if starts_with(&chars, i, "<![CDATA[") {
+                let end = find_seq(&chars, i + 9, "]]>")
+                    .map(|pos| pos + 3)
+                    .unwrap_or(n);
+                tokens.push(Token::new(i, end, TokenKind::CData));
+                i = end;
+                continue;
+            }
             if chars[i] == '<' {
+                if starts_with(&chars, i, "<!") {
+                    let mut j = i + 2;
+                    while j < n && chars[j] != '>' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Directive));
+                    i = j;
+                    continue;
+                }
                 // PHP opening tag (but `<?xml` is an XML declaration, not PHP).
                 if starts_with(&chars, i, "<?xml") {
-                    // Keep as literal text — the XML declaration is handled by
-                    // the markup tokenizer.
-                } else if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
+                    let mut j = i + 2;
+                    while j < n && chars[j] != '>' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Directive));
+                    i = j;
+                    continue;
+                }
+                if starts_with(&chars, i, "<?php") || starts_with(&chars, i, "<?") {
                     let e = i + if starts_with(&chars, i, "<?php") {
                         5
                     } else {
@@ -1229,33 +1702,138 @@ impl Lexer {
                 }
                 let is_close = chars.get(i + 1) == Some(&'/');
                 let name_start = i + if is_close { 2 } else { 1 };
+                if name_start >= n || !is_tag_name_start(chars[name_start]) {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    i += 1;
+                    continue;
+                }
                 let mut k = name_start;
-                while k < n && chars[k].is_ascii_alphanumeric() {
+                while k < n && is_tag_name_char(chars[k]) {
                     k += 1;
                 }
                 let name: String = chars[name_start..k].iter().collect();
-                let mut j = i + 1;
-                while j < n && chars[j] != '>' {
-                    j += 1;
+                if is_close {
+                    let mut j = k;
+                    while j < n && chars[j] != '>' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::TagEnd));
+                    i = j;
+                    continue;
                 }
-                if j < n {
-                    j += 1;
+                tokens.push(Token::new(i, k, TokenKind::Tag));
+                i = k;
+                let mut self_closing = false;
+                let mut expect_value = false;
+                while i < n {
+                    let c = chars[i];
+                    if c == '\n' || c == '\r' {
+                        i += 1;
+                        continue;
+                    }
+                    if c.is_whitespace() {
+                        i += 1;
+                        continue;
+                    }
+                    if c == '>' {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Tag));
+                        i += 1;
+                        break;
+                    }
+                    if c == '/' && i + 1 < n && chars[i + 1] == '>' {
+                        tokens.push(Token::new(i, i + 2, TokenKind::Tag));
+                        self_closing = true;
+                        i += 2;
+                        break;
+                    }
+                    if c == '=' {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                        expect_value = true;
+                        i += 1;
+                        continue;
+                    }
+                    if c == '"' || c == '\'' {
+                        let (end, _) = self.scan_string(&chars, i, c, false);
+                        let kind = if c == '"' {
+                            TokenKind::String
+                        } else {
+                            TokenKind::Char
+                        };
+                        if end > i {
+                            tokens.push(Token::new(i, end, kind));
+                        }
+                        i = end.max(i + 1);
+                        expect_value = false;
+                        continue;
+                    }
+                    if c == '/' {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                        i += 1;
+                        expect_value = false;
+                        continue;
+                    }
+                    let start = i;
+                    let mut end = i + 1;
+                    while end < n {
+                        let ch = chars[end];
+                        if ch.is_whitespace() || matches!(ch, '=' | '>' | '<' | '"' | '\'') {
+                            break;
+                        }
+                        if ch == '/' && end + 1 < n && chars[end + 1] == '>' {
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let kind = if expect_value {
+                        TokenKind::Value
+                    } else {
+                        TokenKind::Attribute
+                    };
+                    tokens.push(Token::new(start, end, kind));
+                    i = end;
+                    expect_value = false;
                 }
-                tokens.push(Token::new(i, j, TokenKind::Keyword));
-                if !is_close {
+                if !self_closing {
                     match name.to_ascii_lowercase().as_str() {
                         "script" => state.embedded = Embedded::Script,
                         "style" => state.embedded = Embedded::Style,
                         _ => {}
                     }
                 }
-                i = j;
+                continue;
+            }
+            if chars[i] == '&' {
+                let mut j = i + 1;
+                if j < n && chars[j] == '#' {
+                    j += 1;
+                    if j < n && (chars[j] == 'x' || chars[j] == 'X') {
+                        j += 1;
+                    }
+                }
+                let name_start = j;
+                while j < n && chars[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                if j > name_start && j < n && chars[j] == ';' && j - i <= 32 {
+                    tokens.push(Token::new(i, j + 1, TokenKind::Entity));
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             if chars[i] == '"' || chars[i] == '\'' {
                 let (end, _) = self.scan_string(&chars, i, chars[i], false);
-                tokens.push(Token::new(i, end, TokenKind::String));
-                i = end;
+                let kind = if chars[i] == '"' {
+                    TokenKind::String
+                } else {
+                    TokenKind::Char
+                };
+                tokens.push(Token::new(i, end, kind));
+                i = end.max(i + 1);
                 continue;
             }
             i += 1;
@@ -1377,6 +1955,29 @@ impl Lexer {
 
 /// Determine the tokenizer kind for `language`. Returns `None` (no
 /// highlighting) for languages without comments and without registered
+fn is_tag_name_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()
+}
+
+fn is_tag_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':' | '.')
+}
+
+fn is_css_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || ch == '-' || !ch.is_ascii()
+}
+
+fn is_css_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || !ch.is_ascii()
+}
+
+fn is_css_group_at_rule(name: &str) -> bool {
+    matches!(
+        name,
+        "media" | "supports" | "document" | "layer" | "container" | "scope"
+    ) || name.ends_with("keyframes")
+}
+
 /// special cases (Python, Markdown, comment-less data formats).
 fn lexer_kind(language: Language) -> Option<LexerKind> {
     let name = language.name();
@@ -2053,7 +2654,7 @@ mod tests {
         let (tokens, state) = lexer.tokenize_line("</script>", state);
         assert_eq!(state.embedded, Embedded::None);
         assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::Keyword),
+            tokens.iter().any(|t| t.kind == TokenKind::TagEnd),
             "{tokens:?}"
         );
 
@@ -2787,7 +3388,6 @@ mod tests {
             ruby_doc: false,
             perl_pod: false,
             d_token_string: false,
-            css_properties: false,
             case_ignored: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
@@ -2806,9 +3406,150 @@ mod tests {
     fn markup_tags_and_comments() {
         let lexer = lexer("xml");
         let kinds = tokens_of(&lexer, "<a href=\"x\">text</a>");
-        assert!(kinds.iter().any(|(k, _)| *k == TokenKind::Keyword));
+        assert!(
+            kinds.iter().any(|(k, s)| *k == TokenKind::Tag && s == "<a"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Attribute && s == "href"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s == "\"x\""),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::TagEnd && s == "</a>"),
+            "{kinds:?}"
+        );
         let kinds = tokens_of(&lexer, "<!-- c -->");
         assert_eq!(kinds[0].0, TokenKind::Comment);
+        let kinds = tokens_of(&lexer, "<p class=note>&amp;</p>");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Attribute && s == "class"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Value && s == "note"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Entity && s == "&amp;"),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn css_selectors_declarations_and_at_rules() {
+        let lexer = lexer("css");
+        let kinds = tokens_of(&lexer, "nav.top#main:hover::before > a[href=\"x\"] {");
+        assert!(kinds.contains(&(TokenKind::Tag, "nav".into())), "{kinds:?}");
+        assert!(
+            kinds.contains(&(TokenKind::Class, ".top".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Id, "#main".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Pseudo, ":hover".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::PseudoElement, "::before".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Attribute, "href".into())),
+            "{kinds:?}"
+        );
+
+        let (declaration, state) = lexer.tokenize_line(
+            "color: #ff0000 !important;",
+            LexState {
+                css_blocks: vec![true],
+                ..LexState::default()
+            },
+        );
+        assert!(
+            declaration.iter().any(|t| t.kind == TokenKind::Identifier),
+            "{declaration:?}"
+        );
+        assert!(
+            declaration.iter().any(|t| t.kind == TokenKind::Value),
+            "{declaration:?}"
+        );
+        assert!(
+            declaration.iter().any(|t| t.kind == TokenKind::Important),
+            "{declaration:?}"
+        );
+        assert!(!state.css_in_value);
+
+        let (comment, state) = lexer.tokenize_line("/* multi", LexState::default());
+        assert_eq!(comment[0].kind, TokenKind::Comment);
+        assert!(state.in_block_comment);
+        let (comment, state) = lexer.tokenize_line("line */ color", state);
+        assert_eq!(comment[0].kind, TokenKind::Comment);
+        assert!(!state.in_block_comment);
+        assert!(
+            comment.iter().any(|t| t.kind == TokenKind::Tag),
+            "{comment:?}"
+        );
+        let (unknown, _) = lexer.tokenize_line(
+            "unknown-prop: 1;",
+            LexState {
+                css_blocks: vec![true],
+                ..LexState::default()
+            },
+        );
+        assert!(
+            unknown
+                .iter()
+                .any(|t| t.kind == TokenKind::UnknownIdentifier),
+            "{unknown:?}"
+        );
+
+        let (media, state) =
+            lexer.tokenize_line("@media (max-width: 600px) {", LexState::default());
+        assert!(
+            media.iter().any(|t| t.kind == TokenKind::Media),
+            "{media:?}"
+        );
+        assert!(
+            media.iter().any(|t| t.kind == TokenKind::Identifier),
+            "{media:?}"
+        );
+        assert!(!state.css_group_at_rule);
+        assert_eq!(state.css_blocks, vec![false]);
+        let (selector, state) = lexer.tokenize_line(".narrow:hover {", state);
+        assert!(
+            selector.iter().any(|t| t.kind == TokenKind::Class),
+            "{selector:?}"
+        );
+        assert_eq!(state.css_blocks, vec![false, true]);
+        let (body, state) = lexer.tokenize_line("display: grid; --gap: 1rem;", state);
+        assert!(
+            body.iter().any(|t| t.kind == TokenKind::Identifier),
+            "{body:?}"
+        );
+        assert!(
+            body.iter().any(|t| t.kind == TokenKind::Variable),
+            "{body:?}"
+        );
+        assert_eq!(state.css_blocks, vec![false, true]);
     }
 
     #[test]

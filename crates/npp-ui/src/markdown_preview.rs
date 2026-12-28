@@ -1308,6 +1308,16 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Operator => 0x000080,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
         TokenKind::Function => 0x95004A,
+        TokenKind::Tag | TokenKind::TagEnd => 0x0000FF,
+        TokenKind::Attribute | TokenKind::Important => 0xFF0000,
+        TokenKind::Value | TokenKind::Pseudo | TokenKind::PseudoElement | TokenKind::CData => {
+            0xFF8000
+        }
+        TokenKind::Class => 0xFF0000,
+        TokenKind::Id | TokenKind::Directive | TokenKind::Media => 0x0080FF,
+        TokenKind::Variable => 0xDD9900,
+        TokenKind::Identifier => 0x8080C0,
+        TokenKind::UnknownIdentifier | TokenKind::Entity => default_rgb,
         TokenKind::Default => default_rgb,
     }
 }
