@@ -1341,7 +1341,9 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::FStringDouble
         | TokenKind::FTripleSingle
         | TokenKind::FTripleDouble
-        | TokenKind::TemplateString => 0x808080,
+        | TokenKind::TemplateString
+        | TokenKind::StringVariable
+        | TokenKind::ComplexVariable => 0x808080,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
@@ -2129,6 +2131,25 @@ mod tests {
         let (color, _, _) =
             code_token_format(Some(TokenKind::Variable), Embedded::None, &php_styles, 0);
         assert_eq!(color, theme::adapt_syntax_color(php_variable));
+        // PHP string interpolation in a Markdown php fence.
+        let php_interp = highlight_code_segments(Some("php"), "echo \"hi $name {$obj->x}\";");
+        for expected in [TokenKind::StringVariable, TokenKind::ComplexVariable] {
+            assert!(
+                php_interp.iter().any(|(_, _, kind, _)| *kind == expected),
+                "{expected:?}: {php_interp:?}"
+            );
+        }
+        for (kind, style) in [
+            (TokenKind::StringVariable, "STRING VARIABLE"),
+            (TokenKind::ComplexVariable, "COMPLEX VARIABLE"),
+        ] {
+            assert_eq!(
+                php_style
+                    .first_of(kind.style_names())
+                    .map(|style| style.name.as_str()),
+                Some(style)
+            );
+        }
         assert_eq!(language_for_fence("py").map(|l| l.name()), Some("python"));
         assert_eq!(language_for_fence("rust").map(|l| l.name()), Some("rust"));
         assert_eq!(language_for_fence("klingon"), None);

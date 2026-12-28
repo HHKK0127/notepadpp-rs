@@ -111,6 +111,10 @@ pub enum TokenKind {
     FTripleDouble,
     /// A JavaScript/TypeScript template literal, or another backtick string.
     TemplateString,
+    /// A PHP variable interpolated in a double-quoted string or heredoc (`$name`).
+    StringVariable,
+    /// A PHP complex interpolation (`{$expr}` / `${name}`).
+    ComplexVariable,
 }
 
 impl TokenKind {
@@ -278,6 +282,8 @@ impl TokenKind {
                 "STRING",
                 "DOUBLE STRING",
             ],
+            TokenKind::StringVariable => &["STRING VARIABLE", "VARIABLE", "STRING"],
+            TokenKind::ComplexVariable => &["COMPLEX VARIABLE", "VARIABLE", "STRING"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -322,12 +328,14 @@ pub struct HeredocState {
     dash: bool,
     /// PHP heredoc: the terminator may be followed by `;`.
     semicolon: bool,
+    /// PHP heredoc/nowdoc: whether `$name` / `{$expr}` are interpolated.
+    interpolate: bool,
     active: bool,
 }
 
 impl HeredocState {
     /// Start a heredoc with `term` (`None` when the terminator is empty).
-    pub fn new(term: &str, dash: bool, semicolon: bool) -> Option<Self> {
+    pub fn new(term: &str, dash: bool, semicolon: bool, interpolate: bool) -> Option<Self> {
         if term.is_empty() {
             return None;
         }
@@ -335,12 +343,18 @@ impl HeredocState {
             term: term.to_owned(),
             dash,
             semicolon,
+            interpolate,
             active: true,
         })
     }
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether variable interpolation is enabled in the heredoc body.
+    pub fn interpolates(&self) -> bool {
+        self.interpolate
     }
 
     /// Whether `line` starts with the heredoc terminator.
@@ -855,7 +869,11 @@ impl Lexer {
                     continue;
                 }
                 if n > 0 {
-                    tokens.push(Token::new(0, n, TokenKind::String));
+                    if self.php_mode && state.heredoc.interpolates() {
+                        scan_php_interpolated(&chars, 0, n, None, false, &mut tokens);
+                    } else {
+                        tokens.push(Token::new(0, n, TokenKind::String));
+                    }
                 }
                 return (tokens, state);
             }
@@ -932,6 +950,18 @@ impl Lexer {
             }
             // Continue a multi-line string.
             if let Some(quote) = state.in_string {
+                if self.php_mode && quote == '"' && !state.in_triple {
+                    let (end, closed) =
+                        scan_php_interpolated(&chars, i, n, Some('"'), false, &mut tokens);
+                    i = end;
+                    prev_value = true;
+                    if closed {
+                        state.in_string = None;
+                        state.in_triple = false;
+                        state.in_f_string = false;
+                    }
+                    continue;
+                }
                 let (end, closed) = self.scan_string_body(&chars, i, quote, state.in_triple);
                 let kind = if self.kind == LexerKind::Python {
                     python_string_kind(quote, state.in_triple, state.in_f_string)
@@ -1196,6 +1226,18 @@ impl Lexer {
             let is_template =
                 c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
+                if self.php_mode && c == '"' {
+                    let (end, closed) =
+                        scan_php_interpolated(&chars, i, n, Some('"'), true, &mut tokens);
+                    i = end;
+                    prev_value = true;
+                    if !closed {
+                        state.in_string = Some('"');
+                        state.in_triple = false;
+                        state.in_f_string = false;
+                    }
+                    continue;
+                }
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
                     let (end, closed) = self.scan_triple(&chars, e, c);
@@ -1516,8 +1558,13 @@ impl Lexer {
                 || (self.php_heredoc && starts_with(&chars, i, "<<<"));
             if heredoc_ok
                 && c == '<'
-                && let Some((term, dash, end)) = scan_heredoc(&chars, i)
-                && let Some(heredoc) = HeredocState::new(&term, dash, self.php_heredoc)
+                && let Some((term, dash, end, quote)) = scan_heredoc(&chars, i)
+                && let Some(heredoc) = HeredocState::new(
+                    &term,
+                    dash,
+                    self.php_heredoc,
+                    self.php_heredoc && quote != Some('\''),
+                )
             {
                 tokens.push(Token::new(i, end, TokenKind::Operator));
                 state.heredoc = heredoc;
@@ -2926,8 +2973,8 @@ fn is_decorator_expression_start(c: char) -> bool {
 }
 
 /// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`).
-/// Returns `(terminator, dash, end)`.
-fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
+/// Returns `(terminator, dash, end, quote)`.
+fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize, Option<char>)> {
     let n = chars.len();
     let mut j = i + 2;
     if chars.get(j) == Some(&'<') {
@@ -2958,7 +3005,130 @@ fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize)> {
     {
         j += 1;
     }
-    Some((term, dash, j))
+    Some((term, dash, j, quote))
+}
+
+/// Scan a PHP interpolated string segment (double-quoted string or heredoc
+/// body), emitting literal `String` tokens and `StringVariable` /
+/// `ComplexVariable` tokens for `$name`, `{$expr}`, and `${expr}`.
+/// `opening_quote` skips the opening quote of a new double-quoted string.
+/// Returns `(end, closed)`.
+fn scan_php_interpolated(
+    chars: &[char],
+    start: usize,
+    limit: usize,
+    closing_quote: Option<char>,
+    opening_quote: bool,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let mut j = start;
+    if opening_quote && j < limit {
+        j += 1;
+    }
+    let mut literal_start = start;
+    while j < limit {
+        let c = chars[j];
+        if c == '\\' {
+            j = (j + 2).min(limit);
+            continue;
+        }
+        if Some(c) == closing_quote {
+            j += 1;
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, TokenKind::String));
+            }
+            return (j, true);
+        }
+        if c == '{'
+            && chars.get(j + 1) == Some(&'$')
+            && let Some(end) = scan_php_brace_expr(chars, j, limit)
+        {
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, TokenKind::String));
+            }
+            tokens.push(Token::new(j, end, TokenKind::ComplexVariable));
+            j = end;
+            literal_start = end;
+            continue;
+        }
+        if c == '$'
+            && chars.get(j + 1) == Some(&'{')
+            && let Some(end) = scan_php_brace_expr(chars, j + 1, limit)
+        {
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, TokenKind::String));
+            }
+            tokens.push(Token::new(j, end, TokenKind::ComplexVariable));
+            j = end;
+            literal_start = end;
+            continue;
+        }
+        if c == '$' {
+            let mut name_start = j;
+            while name_start < limit && chars[name_start] == '$' {
+                name_start += 1;
+            }
+            if name_start > j && name_start < limit && is_ident_start(chars[name_start]) {
+                let mut end = name_start + 1;
+                while end < limit && is_ident_continue(chars[end]) {
+                    end += 1;
+                }
+                if j > literal_start {
+                    tokens.push(Token::new(literal_start, j, TokenKind::String));
+                }
+                tokens.push(Token::new(j, end, TokenKind::StringVariable));
+                j = end;
+                literal_start = end;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    if limit > literal_start {
+        tokens.push(Token::new(literal_start, limit, TokenKind::String));
+    }
+    (limit, false)
+}
+
+/// Find the matching `}` for a PHP complex interpolation starting at `open`
+/// (the `{` of `{$...}` or `${...}`). Returns the index just past `}`.
+fn scan_php_brace_expr(chars: &[char], open: usize, limit: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < limit {
+        match chars[j] {
+            '\\' => {
+                j = (j + 2).min(limit);
+                continue;
+            }
+            '\'' | '"' => {
+                let quote = chars[j];
+                j += 1;
+                while j < limit {
+                    if chars[j] == '\\' {
+                        j = (j + 2).min(limit);
+                        continue;
+                    }
+                    let ch = chars[j];
+                    j += 1;
+                    if ch == quote {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Scan a C++ raw string literal starting at the `"` after `R`. Returns the
@@ -3372,6 +3542,10 @@ mod tests {
 
     fn tokens_of(lexer: &Lexer, line: &str) -> Vec<(TokenKind, String)> {
         let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        token_texts(line, &tokens)
+    }
+
+    fn token_texts(line: &str, tokens: &[Token]) -> Vec<(TokenKind, String)> {
         tokens
             .iter()
             .map(|t| {
@@ -4080,6 +4254,252 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::String);
         let (_, state) = lexer.tokenize_line("EOT;", state);
         assert!(!state.heredoc.is_active(), "terminator with ; ends it");
+    }
+
+    #[test]
+    fn php_string_variable_interpolation() {
+        let php = Lexer::for_php_code().expect("php code lexer");
+        let kinds = tokens_of(&php, r#"echo "hello $name!";"#);
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"hello ".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::StringVariable, "$name".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::String, "!\"".into())),
+            "{kinds:?}"
+        );
+
+        // Identifier continuation characters and `$$var` are part of the
+        // interpolated variable token.
+        let kinds = tokens_of(&php, r#"echo "$name_suffix $$var";"#);
+        assert!(
+            kinds.contains(&(TokenKind::StringVariable, "$name_suffix".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::StringVariable, "$$var".into())),
+            "{kinds:?}"
+        );
+
+        // A string without interpolation stays a single String token, and
+        // single-quoted strings never interpolate.
+        let kinds = tokens_of(&php, r#"$s = "plain $ text";"#);
+        let strings: Vec<_> = kinds
+            .iter()
+            .filter(|(kind, _)| *kind == TokenKind::String)
+            .collect();
+        assert_eq!(strings.len(), 1, "{kinds:?}");
+        assert_eq!(strings[0].1, "\"plain $ text\"");
+        let kinds = tokens_of(&php, r#"$s = 'hi $name';"#);
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::StringVariable),
+            "{kinds:?}"
+        );
+
+        // Escaped `\$` and `\{` do not start interpolation.
+        let kinds = tokens_of(&php, r#"echo "\$name \{";"#);
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::Keyword, "echo".into()),
+                (TokenKind::String, "\"\\$name \\{\"".into()),
+                (TokenKind::Operator, ";".into()),
+            ],
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, r#"echo "\{$obj->name}";"#);
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::ComplexVariable),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, r#"echo "\\{$name}";"#);
+        assert!(
+            kinds.contains(&(TokenKind::ComplexVariable, "{$name}".into())),
+            "{kinds:?}"
+        );
+
+        // Complex interpolation `{$expr}` and `${name}`.
+        let kinds = tokens_of(&php, r#"echo "{$obj->name} ${name} ${$var}";"#);
+        for name in ["{$obj->name}", "${name}", "${$var}"] {
+            assert!(
+                kinds.contains(&(TokenKind::ComplexVariable, name.into())),
+                "{name}: {kinds:?}"
+            );
+        }
+        let kinds = tokens_of(&php, r#"echo "{$arr['key']}";"#);
+        assert!(
+            kinds.contains(&(TokenKind::ComplexVariable, "{$arr['key']}".into())),
+            "{kinds:?}"
+        );
+
+        // Multi-line double-quoted strings keep interpolating per line.
+        let first = r#"$s = "hello $name"#;
+        let (tokens, state) = php.tokenize_line(first, LexState::default());
+        let texts = token_texts(first, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "\"hello ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::StringVariable && text == "$name"),
+            "{texts:?}"
+        );
+        assert_eq!(state.in_string, Some('"'));
+        let continuation = "and {$obj->x} tail\"";
+        let (tokens, state) = php.tokenize_line(continuation, state);
+        let texts = token_texts(continuation, &tokens);
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::ComplexVariable && text == "{$obj->x}"),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::String && text == " tail\""),
+            "{texts:?}"
+        );
+        assert_eq!(state.in_string, None);
+
+        // Closing quote at column 0 of a continuation line.
+        let (_, state) = php.tokenize_line(r#"$s = "open"#, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let close_line = r#""; $x = 1;"#;
+        let (tokens, state) = php.tokenize_line(close_line, state);
+        let texts = token_texts(close_line, &tokens);
+        assert_eq!(state.in_string, None);
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::String && text == "\""),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Variable && text == "$x"),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn php_heredoc_interpolation_and_nowdoc() {
+        let php = Lexer::for_php_code().expect("php code lexer");
+        let (tokens, state) = php.tokenize_line("$s = <<<EOT", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Operator),
+            "{tokens:?}"
+        );
+        assert!(state.heredoc.is_active());
+        assert!(state.heredoc.interpolates());
+        let body = "  hello $name and {$obj->x}!";
+        let (tokens, state) = php.tokenize_line(body, state);
+        let texts = token_texts(body, &tokens);
+        assert_eq!(
+            texts,
+            vec![
+                (TokenKind::String, "  hello ".into()),
+                (TokenKind::StringVariable, "$name".into()),
+                (TokenKind::String, " and ".into()),
+                (TokenKind::ComplexVariable, "{$obj->x}".into()),
+                (TokenKind::String, "!".into()),
+            ],
+            "{texts:?}"
+        );
+        // Indented terminator followed by more code on the same line.
+        let end_line = "  EOT; $after = 1;";
+        let (tokens, state) = php.tokenize_line(end_line, state);
+        assert!(!state.heredoc.is_active());
+        let texts = token_texts(end_line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "  EOT".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Variable && text == "$after"),
+            "{texts:?}"
+        );
+
+        // Double-quoted heredoc interpolates just like an unquoted one.
+        let (_, state) = php.tokenize_line("$s = <<<\"EOT\"", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(state.heredoc.interpolates());
+        let body = "hi $name";
+        let (tokens, _) = php.tokenize_line(body, state);
+        let texts = token_texts(body, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::StringVariable, "$name".into())),
+            "{texts:?}"
+        );
+
+        // Nowdoc (`<<<'EOT'`) is not interpolated.
+        let (_, state) = php.tokenize_line("$s = <<<'EOT'", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(!state.heredoc.interpolates());
+        let body = "hi $name {$obj->x}";
+        let (tokens, state) = php.tokenize_line(body, state);
+        let texts = token_texts(body, &tokens);
+        assert_eq!(texts, vec![(TokenKind::String, body.into())], "{texts:?}");
+        let (_, state) = php.tokenize_line("EOT;", state);
+        assert!(!state.heredoc.is_active());
+    }
+
+    #[test]
+    fn php_interpolation_in_embedded_and_standalone_php() {
+        let html = lexer("html");
+        let line = r#"<p><?php echo "hi $name {$obj->x}"; ?></p>"#;
+        let (tokens, state) = html.tokenize_line(line, LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringVariable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::ComplexVariable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+
+        let php = lexer("php");
+        let line = r#"<?php echo "hi $name"; ?>"#;
+        let (tokens, state) = php.tokenize_line(line, LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringVariable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+
+        // Interpolating heredoc inside embedded PHP.
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active());
+        let body = "hello $name";
+        let (tokens, state) = html.tokenize_line(body, state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringVariable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (_, state) = html.tokenize_line("EOT;", state);
+        assert!(!state.heredoc.is_active());
     }
 
     #[test]
@@ -5476,6 +5896,18 @@ mod tests {
                 .first_of(TokenKind::Substyle(8).style_names())
                 .map(|style| style.name.as_str()),
             Some("FUNCS AND METHODS 2")
+        );
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::StringVariable.style_names())
+                .map(|style| style.name.as_str()),
+            Some("STRING VARIABLE")
+        );
+        assert_eq!(
+            php_styles
+                .first_of(TokenKind::ComplexVariable.style_names())
+                .map(|style| style.name.as_str()),
+            Some("COMPLEX VARIABLE")
         );
         let r_styles = table.lexer("r").expect("r styles");
         assert_eq!(
