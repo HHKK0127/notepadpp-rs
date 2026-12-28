@@ -9,7 +9,8 @@ impl NotepadApp {
                 let v = tab.view.read(cx);
                 let state = &v.state;
                 let (line, col) = state.line_col();
-                let (sel_start, sel_end) = state.selection();
+                let col = col + state.head_virtual();
+                let selected_count = state.selected_char_count();
                 let mixed = if state.has_mixed_eol() {
                     self.loc.get("status.mixed")
                 } else {
@@ -22,7 +23,7 @@ impl NotepadApp {
                     self.loc.get("status.col"),
                     col + 1,
                     self.loc.get("status.sel"),
-                    sel_end - sel_start,
+                    selected_count,
                     state.char_len(),
                     self.loc.get("status.chars"),
                     state.line_count(),

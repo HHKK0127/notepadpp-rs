@@ -113,6 +113,7 @@ impl NotepadApp {
         self.config = self.settings_draft.clone();
         self.backups = npp_core::BackupManager::new_default();
         npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
+        apply_text_rendering_mode(self.config.editing_smooth_font, cx);
         let max_recent = self.config.max_recent_files.min(30);
         self.config.recent_files.truncate(max_recent);
         self.config.recent_workspaces.truncate(max_recent);
@@ -261,6 +262,7 @@ impl NotepadApp {
         let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
         let editing_right_click = self.config.editing_right_click_keeps_selection;
         let editing_column_multi = self.config.editing_column_to_multi_editing;
+        let editing_virtual_space = self.config.editing_virtual_space;
         let show_border_edge = self.config.show_border_edge;
         let show_bookmark_margin = self.config.show_bookmark_margin;
         let show_change_history_margin = self.config.show_change_history_margin;
@@ -319,6 +321,7 @@ impl NotepadApp {
                     editing_column_multi,
                     cx,
                 );
+                view.set_virtual_space(editing_virtual_space, cx);
                 view.set_margin_options(
                     show_border_edge,
                     show_bookmark_margin,
@@ -513,5 +516,33 @@ impl NotepadApp {
         }
         self.status_menu = None;
         cx.notify();
+    }
+}
+
+/// Map Notepad++'s smoothFont option to GPUI's text rendering mode.
+pub(super) fn text_rendering_mode(smooth_font: bool) -> gpui::TextRenderingMode {
+    if smooth_font {
+        gpui::TextRenderingMode::Subpixel
+    } else {
+        gpui::TextRenderingMode::PlatformDefault
+    }
+}
+
+/// Apply the smooth-font preference to GPUI's text renderer.
+pub(super) fn apply_text_rendering_mode(smooth_font: bool, cx: &mut gpui::App) {
+    cx.set_text_rendering_mode(text_rendering_mode(smooth_font));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_font_maps_to_subpixel_rendering() {
+        assert_eq!(text_rendering_mode(true), gpui::TextRenderingMode::Subpixel);
+        assert_eq!(
+            text_rendering_mode(false),
+            gpui::TextRenderingMode::PlatformDefault
+        );
     }
 }

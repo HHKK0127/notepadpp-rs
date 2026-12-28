@@ -90,6 +90,10 @@ pub struct EditorState {
     rope: Rope,
     anchor: usize,
     head: usize,
+    /// Virtual spaces beyond the line end for the anchor / head (Scintilla
+    /// `SCVS_USERACCESSIBLE`). Always zero unless the position is at a line end.
+    anchor_virtual: usize,
+    head_virtual: usize,
     preferred_col: Option<usize>,
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
@@ -135,6 +139,8 @@ impl EditorState {
             rope: Rope::new(),
             anchor: 0,
             head: 0,
+            anchor_virtual: 0,
+            head_virtual: 0,
             preferred_col: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -527,15 +533,12 @@ impl EditorState {
 
     /// Ordered selection range (start..end) in character indices.
     pub fn selection(&self) -> (usize, usize) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
+        let ((start, _), (end, _)) = self.ordered_selection();
+        (start, end)
     }
 
     pub fn has_selection(&self) -> bool {
-        self.anchor != self.head
+        self.anchor != self.head || self.anchor_virtual != self.head_virtual
     }
 
     pub fn anchor(&self) -> usize {
@@ -546,9 +549,63 @@ impl EditorState {
         self.head
     }
 
-    /// Whether the selection is reversed (anchor after head).
+    /// Virtual columns beyond the line end for the head / anchor.
+    pub fn head_virtual(&self) -> usize {
+        self.head_virtual
+    }
+
+    pub fn anchor_virtual(&self) -> usize {
+        self.anchor_virtual
+    }
+
+    /// Whether either endpoint currently has virtual spaces.
+    pub fn has_virtual_space(&self) -> bool {
+        self.head_virtual > 0 || self.anchor_virtual > 0
+    }
+
+    /// Remove virtual spaces from both endpoints (e.g. when the preference is
+    /// disabled or before a non-virtual operation).
+    pub fn clear_virtual_space(&mut self) {
+        self.head_virtual = 0;
+        self.anchor_virtual = 0;
+    }
+
+    /// Ordered selection endpoints with their virtual spaces.
+    fn ordered_selection(&self) -> ((usize, usize), (usize, usize)) {
+        let anchor = (self.anchor, self.anchor_virtual);
+        let head = (self.head, self.head_virtual);
+        if anchor <= head {
+            (anchor, head)
+        } else {
+            (head, anchor)
+        }
+    }
+
+    /// Virtual spaces of the ordered selection start and end.
+    pub fn selection_virtual(&self) -> (usize, usize) {
+        let ((_, sv), (_, ev)) = self.ordered_selection();
+        (sv, ev)
+    }
+
+    /// Line-end character index for the line containing `pos`.
+    fn line_end_at(&self, pos: usize) -> usize {
+        self.line_char_range(self.line_of_char(pos))
+            .map(|(_, end)| end)
+            .unwrap_or(pos)
+    }
+
+    fn clamp_virtual(&self, pos: usize, virtual_space: usize) -> usize {
+        if virtual_space > 0 && pos == self.line_end_at(pos) {
+            virtual_space
+        } else {
+            0
+        }
+    }
+
+    /// Whether the selection is reversed (anchor after head, including virtual
+    /// space ordering).
     pub fn selection_reversed(&self) -> bool {
-        self.anchor > self.head
+        (self.head, self.head_virtual) < (self.anchor, self.anchor_virtual)
     }
 
     pub fn selected_text(&self) -> String {
@@ -561,14 +618,51 @@ impl EditorState {
                 if let Some((start, end)) = self.line_char_range(line) {
                     let len = end - start;
                     let a = start + c1.min(len);
-                    let b = start + c2.min(len);
-                    out.push(self.text_in_char_range(a, b));
+                    let b = start + c2.min(len).max(c1.min(len));
+                    let mut piece = self.text_in_char_range(a, b);
+                    let width = c2.saturating_sub(c1);
+                    let actual = b - a;
+                    if actual < width {
+                        piece.push_str(&" ".repeat(width - actual));
+                    }
+                    out.push(piece);
                 }
             }
             return out.join("\n");
         }
-        let (start, end) = self.selection();
-        self.text_in_char_range(start, end)
+        let ((spos, sv), (epos, ev)) = self.ordered_selection();
+        if spos == epos {
+            return " ".repeat(ev.saturating_sub(sv));
+        }
+        let mut text = self.text_in_char_range(spos, epos);
+        if ev > 0 {
+            text.push_str(&" ".repeat(ev));
+        }
+        text
+    }
+
+    /// Number of selected characters including virtual spaces (and newlines
+    /// between rectangular rows), without allocating the selected string.
+    pub fn selected_char_count(&self) -> usize {
+        if let Some((l1, c1, l2, c2)) = self.rect_bounds() {
+            if c2 <= c1 {
+                return 0;
+            }
+            let width = c2 - c1;
+            let rows = l2 - l1 + 1;
+            return width * rows + (rows - 1);
+        }
+        let ((spos, sv), (epos, ev)) = self.ordered_selection();
+        if spos == epos {
+            ev.saturating_sub(sv)
+        } else {
+            (epos - spos) + ev
+        }
+    }
+
+    /// Endpoints of the selection ordered by position and virtual space.
+    pub fn selection_positions(&self) -> ((usize, usize), (usize, usize)) {
+        self.ordered_selection()
     }
 
     pub fn text_in_char_range(&self, start: usize, end: usize) -> String {
@@ -618,6 +712,26 @@ impl EditorState {
         let len = self.char_len();
         self.anchor = anchor.min(len);
         self.head = head.min(len);
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
+        self.preferred_col = None;
+        self.rectangular = false;
+        self.extra_carets.clear();
+    }
+
+    /// Set a selection with explicit virtual spaces at either endpoint.
+    pub fn set_selection_virtual(
+        &mut self,
+        anchor: usize,
+        anchor_virtual: usize,
+        head: usize,
+        head_virtual: usize,
+    ) {
+        let len = self.char_len();
+        self.anchor = anchor.min(len);
+        self.head = head.min(len);
+        self.anchor_virtual = self.clamp_virtual(self.anchor, anchor_virtual);
+        self.head_virtual = self.clamp_virtual(self.head, head_virtual);
         self.preferred_col = None;
         self.rectangular = false;
         self.extra_carets.clear();
@@ -625,9 +739,22 @@ impl EditorState {
 
     /// Set a rectangular (column-mode) selection from `anchor` to `head`.
     pub fn set_rect_selection(&mut self, anchor: usize, head: usize) {
+        self.set_rect_selection_virtual(anchor, 0, head, 0);
+    }
+
+    /// Set a rectangular selection with explicit virtual columns.
+    pub fn set_rect_selection_virtual(
+        &mut self,
+        anchor: usize,
+        anchor_virtual: usize,
+        head: usize,
+        head_virtual: usize,
+    ) {
         let len = self.char_len();
         self.anchor = anchor.min(len);
         self.head = head.min(len);
+        self.anchor_virtual = self.clamp_virtual(self.anchor, anchor_virtual);
+        self.head_virtual = self.clamp_virtual(self.head, head_virtual);
         self.preferred_col = None;
         self.rectangular = true;
         self.extra_carets.clear();
@@ -645,6 +772,8 @@ impl EditorState {
         }
         let (a_line, a_col) = self.line_col_for_char(self.anchor);
         let (h_line, h_col) = self.line_col_for_char(self.head);
+        let a_col = a_col + self.anchor_virtual;
+        let h_col = h_col + self.head_virtual;
         Some((
             a_line.min(h_line),
             a_col.min(h_col),
@@ -658,7 +787,18 @@ impl EditorState {
         let (l1, c1, l2, c2) = self.rect_bounds()?;
         if c1 == c2 {
             // Width-zero rectangular selection: nothing to delete; never fall
-            // back to deleting the linear character range.
+            // back to deleting the linear character range. Collapse to the
+            // first line's column so it does not turn into a linear selection.
+            let caret = self
+                .line_char_range(l1)
+                .map(|(s, e)| s + c1.min(e - s))
+                .unwrap_or(0);
+            self.anchor = caret;
+            self.head = caret;
+            self.rectangular = false;
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
+            self.preferred_col = None;
             return Some((l1, c1));
         }
         self.run_batch(|ed| {
@@ -680,6 +820,8 @@ impl EditorState {
             .unwrap_or(0);
         self.anchor = caret;
         self.head = caret;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         self.rectangular = false;
         Some((l1, c1))
     }
@@ -689,8 +831,26 @@ impl EditorState {
         let len = self.char_len();
         let idx = char_idx.min(len);
         self.head = idx;
+        self.head_virtual = 0;
         if !extend {
             self.anchor = idx;
+            self.anchor_virtual = 0;
+            self.rectangular = false;
+        }
+        self.preferred_col = None;
+        self.extra_carets.clear();
+    }
+
+    /// Move the cursor to `char_idx` plus virtual spaces beyond a line end.
+    pub fn set_cursor_virtual(&mut self, char_idx: usize, virtual_space: usize, extend: bool) {
+        let len = self.char_len();
+        let idx = char_idx.min(len);
+        let virtual_space = self.clamp_virtual(idx, virtual_space);
+        self.head = idx;
+        self.head_virtual = virtual_space;
+        if !extend {
+            self.anchor = idx;
+            self.anchor_virtual = virtual_space;
             self.rectangular = false;
         }
         self.preferred_col = None;
@@ -700,6 +860,8 @@ impl EditorState {
     pub fn select_all(&mut self) {
         self.anchor = 0;
         self.head = self.char_len();
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         self.preferred_col = None;
         self.rectangular = false;
         self.extra_carets.clear();
@@ -715,32 +877,51 @@ impl EditorState {
             return;
         }
         if let Some((l1, c1, l2, c2)) = self.rect_bounds() {
-            // Replace the rectangular block with the text on every line.
+            // Replace the rectangular block with the text on every line,
+            // padding lines shorter than the left column with spaces.
             self.run_batch(|ed| {
                 for line in (l1..=l2).rev() {
                     if let Some((start, end)) = ed.line_char_range(line) {
                         let len = end - start;
                         let a = start + c1.min(len);
-                        let b = start + c2.min(len);
-                        ed.replace_chars(a, b, &normalized);
+                        let b = start + c2.min(len).max(c1.min(len));
+                        let pad = " ".repeat(c1.saturating_sub(len));
+                        let replacement = format!("{pad}{normalized}");
+                        ed.replace_chars(a, b, &replacement);
                     }
                 }
             });
             let caret = self
                 .line_char_range(l1)
-                .map(|(s, e)| s + c1.min(e - s))
+                .map(|(s, e)| {
+                    let col = c1 + normalized.chars().count();
+                    s + col.min(e - s)
+                })
                 .unwrap_or(0);
             self.anchor = caret;
             self.head = caret;
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
             self.rectangular = false;
             self.preferred_col = None;
             return;
         }
+        let was_virtual = self.has_virtual_space();
+        let leading = self.take_virtual_insert_spaces();
+        let had_virtual = was_virtual || !leading.is_empty();
+        let insertion = if leading.is_empty() {
+            normalized
+        } else {
+            format!("{leading}{normalized}")
+        };
         let (start, end) = self.selection();
         if start == end {
-            // Coalesce consecutive single-line typing into one undo step.
+            // Coalesce consecutive single-line typing into one undo step unless
+            // virtual spaces were realized (those must not merge with a prior
+            // edit before the caret moved into virtual space).
             if self.edit_batch.is_none()
-                && !normalized.contains('\n')
+                && !had_virtual
+                && !insertion.contains('\n')
                 && let Some(HistoryEntry::Single(last)) = self.undo_stack.last_mut()
             {
                 let last_len = last.inserted.chars().count();
@@ -750,9 +931,9 @@ impl EditorState {
                     && last.eol_before == last.eol_after
                     && last.removed_endings == last.inserted_endings
                 {
-                    self.rope.insert(self.head, &normalized);
-                    last.inserted.push_str(&normalized);
-                    self.head += normalized.chars().count();
+                    self.rope.insert(self.head, &insertion);
+                    last.inserted.push_str(&insertion);
+                    self.head += insertion.chars().count();
                     self.anchor = self.head;
                     self.redo_stack.clear();
                     self.dirty = true;
@@ -767,9 +948,11 @@ impl EditorState {
                 }
             }
         }
-        let new_head = self.replace_range_internal(start, end, &normalized);
+        let new_head = self.replace_range_internal(start, end, &insertion);
         self.anchor = new_head;
         self.head = new_head;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         self.preferred_col = None;
     }
 
@@ -782,7 +965,56 @@ impl EditorState {
         let new_head = self.replace_range_internal(start, end, &normalized);
         self.anchor = new_head;
         self.head = new_head;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         self.preferred_col = None;
+    }
+
+    /// Replace a range, routing through [`Self::insert_str`] when the range
+    /// matches a selection/caret that is currently in virtual space (so
+    /// virtual spaces are realized and a pure virtual selection is replaced).
+    /// Returns the new caret position.
+    pub fn replace_chars_virtual_aware(&mut self, start: usize, end: usize, text: &str) -> usize {
+        if self.read_only {
+            return self.head;
+        }
+        let normalized = normalize_input(text);
+        if self.is_rectangular() && self.selection() == (start, end) {
+            if normalized.is_empty() {
+                self.delete_rect_selection();
+                self.anchor_virtual = 0;
+                self.head_virtual = 0;
+                return self.head;
+            }
+            self.insert_str(text);
+            return self.head;
+        }
+        if self.has_virtual_space() && self.selection() == (start, end) {
+            if normalized.is_empty() {
+                if self.has_selection() {
+                    let ((spos, sv), (epos, _)) = self.ordered_selection();
+                    if spos < epos {
+                        let new_head = self.replace_range_internal(spos, epos, "");
+                        self.anchor = new_head;
+                        self.head = new_head;
+                        self.anchor_virtual = 0;
+                        self.head_virtual = 0;
+                    } else {
+                        // Pure virtual selection: collapse to its start.
+                        self.anchor = spos;
+                        self.head = spos;
+                        self.anchor_virtual = sv;
+                        self.head_virtual = sv;
+                    }
+                    self.preferred_col = None;
+                }
+                return self.head;
+            }
+            self.insert_str(text);
+            return self.head;
+        }
+        self.replace_chars(start, end, text);
+        self.head
     }
 
     fn splice_endings(&mut self, line: usize, remove_count: usize, insert: &[Eol]) -> Vec<Eol> {
@@ -951,7 +1183,43 @@ impl EditorState {
         for l in line..=last {
             self.changed_lines.insert(l);
         }
+        self.head_virtual = 0;
+        self.anchor_virtual = 0;
         start + inserted_chars
+    }
+
+    /// Resolve virtual space before inserting text: a virtual caret / pure
+    /// virtual selection collapses to its start and returns the leading spaces
+    /// that must be inserted with the text; a real selection drops its virtual
+    /// tail. Combining the spaces with the edit keeps them in one undo step.
+    fn take_virtual_insert_spaces(&mut self) -> String {
+        if !self.has_virtual_space() {
+            return String::new();
+        }
+        let ((spos, sv), (epos, ev)) = self.ordered_selection();
+        if spos < epos {
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
+            return String::new();
+        }
+        let v = sv.min(ev);
+        self.anchor = spos;
+        self.head = spos;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
+        self.preferred_col = None;
+        " ".repeat(v)
+    }
+
+    /// Realize leading virtual spaces immediately (used by multi-caret paths).
+    fn prepare_virtual_for_insert(&mut self) {
+        let spaces = self.take_virtual_insert_spaces();
+        if !spaces.is_empty() {
+            let new_pos = self.replace_range_internal(self.head, self.head, &spaces);
+            self.anchor = new_pos;
+            self.head = new_pos;
+            self.preferred_col = None;
+        }
     }
 
     pub fn backspace(&mut self) {
@@ -960,6 +1228,24 @@ impl EditorState {
         }
         if self.delete_rect_selection().is_some() {
             return;
+        }
+        if self.has_virtual_space() {
+            let ((spos, sv), (epos, _)) = self.ordered_selection();
+            if spos == epos && self.has_selection() {
+                // Pure virtual selection: collapse to its start.
+                self.anchor = spos;
+                self.head = spos;
+                self.anchor_virtual = sv;
+                self.head_virtual = sv;
+                return;
+            }
+            if !self.has_selection() && self.head_virtual > 0 {
+                self.head_virtual -= 1;
+                self.anchor_virtual = self.head_virtual;
+                return;
+            }
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
         }
         let (start, end) = self.selection();
         if start != end {
@@ -1019,6 +1305,21 @@ impl EditorState {
         }
         if self.delete_rect_selection().is_some() {
             return;
+        }
+        if self.has_virtual_space() {
+            let ((spos, sv), (epos, _)) = self.ordered_selection();
+            if spos == epos && self.has_selection() {
+                self.anchor = spos;
+                self.head = spos;
+                self.anchor_virtual = sv;
+                self.head_virtual = sv;
+                return;
+            }
+            if !self.has_selection() && self.head_virtual > 0 {
+                return;
+            }
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
         }
         let (start, end) = self.selection();
         if start != end {
@@ -1235,9 +1536,14 @@ impl EditorState {
             self.insert_str("\n");
             return;
         }
+        let leading = self.take_virtual_insert_spaces();
         let (line, col) = self.line_col();
         let (line_start, line_end) = self.line_char_range(line).unwrap_or((0, 0));
-        let before = self.text_in_char_range(line_start, line_start + col);
+        let before = format!(
+            "{}{}",
+            self.text_in_char_range(line_start, line_start + col),
+            leading
+        );
         let indent: String = before
             .chars()
             .take_while(|c| *c == ' ' || *c == '\t')
@@ -1262,13 +1568,15 @@ impl EditorState {
         if !is_python && opens && after.chars().next() == matching_close && self.anchor == self.head
         {
             let start = self.head;
-            let text = format!("\n{indent}{unit}\n{indent}");
+            let text = format!("{leading}\n{indent}{unit}\n{indent}");
             self.insert_str(&text);
-            let caret = start + 1 + indent.chars().count() + unit.chars().count();
+            let caret =
+                start + leading.chars().count() + 1 + indent.chars().count() + unit.chars().count();
             self.set_cursor(caret, false);
             return;
         }
-        let mut text = String::with_capacity(indent.len() + unit.len() + 1);
+        let mut text = String::with_capacity(leading.len() + indent.len() + unit.len() + 1);
+        text.push_str(&leading);
         text.push('\n');
         text.push_str(&indent);
         if opens {
@@ -1331,6 +1639,7 @@ impl EditorState {
                 visual += 1;
             }
         }
+        visual += self.head_virtual;
         width - (visual % width)
     }
 
@@ -1564,21 +1873,25 @@ impl EditorState {
         if self.read_only {
             return false;
         }
-        let (start, end) = self.selection();
-        if start != end {
+        if self.has_selection() {
             return false;
         }
         let Some(close) = opener_for(ch) else {
             return false;
         };
-        let text = format!("{ch}{close}");
-        let new_head = self.replace_range_internal(start, end, &text);
+        let leading = self.take_virtual_insert_spaces();
+        let (start, _) = self.selection();
+        let text = format!("{leading}{ch}{close}");
+        let new_head = self.replace_range_internal(start, start, &text);
         if new_head <= start {
             return false;
         }
         let caret = new_head - 1;
         self.anchor = caret;
         self.head = caret;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
+        self.rectangular = false;
         self.preferred_col = None;
         true
     }
@@ -1586,11 +1899,11 @@ impl EditorState {
     /// If the character after the caret is `ch`, step over it instead of
     /// inserting. Returns whether it skipped.
     pub fn skip_closer(&mut self, ch: char) -> bool {
-        if closer_for(ch).is_none() {
+        if closer_for(ch).is_none() || self.head_virtual > 0 {
             return false;
         }
         let (start, end) = self.selection();
-        if start != end {
+        if start != end || self.has_selection() {
             return false;
         }
         if self.head < self.char_len() && self.rope.char(self.head) == ch {
@@ -1662,14 +1975,15 @@ impl EditorState {
         if self.read_only {
             return;
         }
-        if self.extra_carets.is_empty() {
-            self.insert_str(text);
-            return;
-        }
         let normalized = normalize_input(text);
         if normalized.is_empty() {
             return;
         }
+        if self.extra_carets.is_empty() {
+            self.insert_str(text);
+            return;
+        }
+        self.prepare_virtual_for_insert();
         let added = normalized.chars().count();
         let carets = self.all_carets();
         let mut shift = 0usize;
@@ -1694,6 +2008,7 @@ impl EditorState {
             self.insert_newline_auto_indent();
             return;
         }
+        self.prepare_virtual_for_insert();
         let carets = self.all_carets();
         let mut positions = Vec::with_capacity(carets.len());
         self.run_batch(|ed| {
@@ -1714,6 +2029,10 @@ impl EditorState {
             return;
         }
         if self.extra_carets.is_empty() {
+            self.backspace();
+            return;
+        }
+        if !self.has_selection() && self.head_virtual > 0 {
             self.backspace();
             return;
         }
@@ -1744,6 +2063,9 @@ impl EditorState {
             self.delete_forward();
             return;
         }
+        if !self.has_selection() && self.head_virtual > 0 {
+            return;
+        }
         let carets = self.all_carets();
         let mut shift = 0usize;
         let mut positions = Vec::with_capacity(carets.len());
@@ -1769,12 +2091,16 @@ impl EditorState {
         let Some(&head) = positions.last() else {
             self.head = 0;
             self.anchor = 0;
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
             self.preferred_col = None;
             self.extra_carets.clear();
             return;
         };
         self.head = head;
         self.anchor = head;
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         self.preferred_col = None;
         self.extra_carets = positions[..positions.len() - 1]
             .iter()
@@ -2110,6 +2436,8 @@ impl EditorState {
     }
 
     fn apply_undo_edit(&mut self, edit: &Edit) {
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
         let len = self.char_len();
         let start = edit.start.min(len);
@@ -2160,6 +2488,8 @@ impl EditorState {
     }
 
     fn apply_redo_edit(&mut self, edit: &Edit) {
+        self.anchor_virtual = 0;
+        self.head_virtual = 0;
         let eol_only = edit.inserted.is_empty() && edit.removed.is_empty();
         let len = self.char_len();
         let start = edit.start.min(len);
@@ -2198,25 +2528,47 @@ impl EditorState {
 
     /// Move the cursor. `page_lines` is how many lines PageUp/PageDown jump.
     pub fn move_cursor(&mut self, motion: Motion, extend: bool, page_lines: usize) {
+        self.move_cursor_virtual(motion, extend, page_lines, false);
+    }
+
+    /// Move the cursor, optionally allowing user-accessible virtual space
+    /// beyond line ends (Notepad++ `virtualSpace` / Scintilla
+    /// `SCVS_USERACCESSIBLE`).
+    pub fn move_cursor_virtual(
+        &mut self,
+        motion: Motion,
+        extend: bool,
+        page_lines: usize,
+        virtual_space: bool,
+    ) {
         let len = self.char_len();
+        if !virtual_space {
+            self.anchor_virtual = 0;
+            self.head_virtual = 0;
+        }
         if !extend {
             self.rectangular = false;
         }
         self.extra_carets.clear();
-        let (sel_start, sel_end) = self.selection();
+        let had_selection = self.has_selection();
 
         // Collapse selection for horizontal movement when not extending.
-        if !extend && sel_start != sel_end {
+        if !extend && had_selection {
+            let ((start, start_v), (end, end_v)) = self.ordered_selection();
             match motion {
                 Motion::Left => {
-                    self.head = sel_start;
-                    self.anchor = sel_start;
+                    self.head = start;
+                    self.anchor = start;
+                    self.head_virtual = start_v;
+                    self.anchor_virtual = start_v;
                     self.preferred_col = None;
                     return;
                 }
                 Motion::Right => {
-                    self.head = sel_end;
-                    self.anchor = sel_end;
+                    self.head = end;
+                    self.anchor = end;
+                    self.head_virtual = end_v;
+                    self.anchor_virtual = end_v;
                     self.preferred_col = None;
                     return;
                 }
@@ -2225,12 +2577,33 @@ impl EditorState {
         }
 
         let (line, col) = self.line_col();
-
-        let new_head: usize = match motion {
-            Motion::Left => self.head.saturating_sub(1),
-            Motion::Right => (self.head + 1).min(len),
+        let current_visual = col + self.head_virtual;
+        let line_end = self.line_end_at(self.head);
+        match motion {
+            Motion::Left => {
+                if self.head_virtual > 0 {
+                    self.head_virtual -= 1;
+                } else {
+                    self.head = self.head.saturating_sub(1);
+                }
+            }
+            Motion::Right => {
+                if virtual_space && self.head == line_end {
+                    self.head_virtual = self.head_virtual.saturating_add(1);
+                } else if self.head == line_end && self.head_virtual == 0 {
+                    // Not in virtual mode: step over the line break normally.
+                    self.head = (self.head + 1).min(len);
+                } else if self.head < len {
+                    self.head = (self.head + 1).min(len);
+                    self.head_virtual = 0;
+                }
+            }
             Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => {
-                let preferred = self.preferred_col.unwrap_or(col);
+                let preferred = if virtual_space {
+                    self.preferred_col.unwrap_or(current_visual)
+                } else {
+                    self.preferred_col.unwrap_or(col)
+                };
                 let line_count = self.line_count();
                 let target_line = match motion {
                     Motion::Up => line.saturating_sub(1),
@@ -2239,20 +2612,44 @@ impl EditorState {
                     Motion::PageDown => (line + page_lines.max(1)).min(line_count - 1),
                     _ => line,
                 };
-                let (line_start, line_end) = self.line_char_range(target_line).unwrap_or((0, 0));
-                let line_len = line_end - line_start;
-                line_start + preferred.min(line_len)
+                let (target_start, target_end) =
+                    self.line_char_range(target_line).unwrap_or((0, 0));
+                let target_len = target_end - target_start;
+                if preferred <= target_len {
+                    self.head = target_start + preferred;
+                    self.head_virtual = 0;
+                } else if virtual_space {
+                    self.head = target_end;
+                    self.head_virtual = preferred - target_len;
+                } else {
+                    self.head = target_end;
+                    self.head_virtual = 0;
+                }
+                self.preferred_col = Some(preferred);
+                if !extend {
+                    self.anchor = self.head;
+                    self.anchor_virtual = self.head_virtual;
+                }
+                return;
             }
             Motion::Home => {
                 let (line_start, _) = self.line_char_range(line).unwrap_or((0, 0));
-                line_start
+                self.head = line_start;
+                self.head_virtual = 0;
             }
             Motion::End => {
                 let (_, line_end) = self.line_char_range(line).unwrap_or((0, 0));
-                line_end
+                self.head = line_end;
+                self.head_virtual = 0;
             }
-            Motion::DocStart => 0,
-            Motion::DocEnd => len,
+            Motion::DocStart => {
+                self.head = 0;
+                self.head_virtual = 0;
+            }
+            Motion::DocEnd => {
+                self.head = len;
+                self.head_virtual = 0;
+            }
             Motion::WordLeft => {
                 let mut idx = self.head;
                 while idx > 0 && !is_word_char(self.rope.char(idx - 1)) {
@@ -2261,7 +2658,8 @@ impl EditorState {
                 while idx > 0 && is_word_char(self.rope.char(idx - 1)) {
                     idx -= 1;
                 }
-                idx
+                self.head = idx;
+                self.head_virtual = 0;
             }
             Motion::WordRight => {
                 let mut idx = self.head;
@@ -2271,23 +2669,19 @@ impl EditorState {
                 while idx < len && is_word_char(self.rope.char(idx)) {
                     idx += 1;
                 }
-                idx
+                self.head = idx;
+                self.head_virtual = 0;
             }
-        };
-
-        self.head = new_head.min(len);
+        }
+        self.head = self.head.min(len);
+        self.head_virtual = self.clamp_virtual(self.head, self.head_virtual);
         if !extend {
             self.anchor = self.head;
+            self.anchor_virtual = self.head_virtual;
+        } else if !virtual_space {
+            self.anchor_virtual = 0;
         }
-        let keep_preferred = matches!(
-            motion,
-            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown
-        );
-        self.preferred_col = if keep_preferred {
-            Some(self.preferred_col.unwrap_or(col))
-        } else {
-            None
-        };
+        self.preferred_col = None;
     }
 }
 
@@ -3130,6 +3524,228 @@ mod tests {
         assert_eq!(decoded, "a\r\nb\r\n");
         // Changing EOL/encoding marks the document modified.
         assert!(ed.is_dirty());
+    }
+
+    #[test]
+    fn virtual_space_moves_past_line_end_and_realizes_on_type() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        assert_eq!(ed.selection(), (2, 2));
+        assert_eq!(ed.head_virtual(), 1);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        assert_eq!(ed.head_virtual(), 2);
+        ed.move_cursor_virtual(Motion::Left, false, 10, true);
+        assert_eq!(ed.head_virtual(), 1);
+        ed.insert_str("X");
+        assert_eq!(ed.text(), "ab X\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (4, 0));
+        assert!(!ed.has_virtual_space());
+        ed.undo();
+        assert_eq!(ed.text(), "ab\ncd");
+        ed.redo();
+        assert_eq!(ed.text(), "ab X\ncd");
+    }
+
+    #[test]
+    fn virtual_space_vertical_keeps_desired_column() {
+        let mut ed = editor_with("abcd\nx\nabcdef");
+        ed.set_cursor(3, false);
+        ed.move_cursor_virtual(Motion::Down, false, 10, true);
+        assert_eq!((ed.head(), ed.head_virtual()), (6, 2));
+        ed.move_cursor_virtual(Motion::Down, false, 10, true);
+        assert_eq!((ed.head(), ed.head_virtual()), (10, 0));
+        ed.move_cursor_virtual(Motion::Up, false, 10, true);
+        assert_eq!((ed.head(), ed.head_virtual()), (6, 2));
+        ed.move_cursor_virtual(Motion::Up, false, 10, true);
+        assert_eq!((ed.head(), ed.head_virtual()), (3, 0));
+        // Without virtual space the up/down move clamps to the line end.
+        ed.move_cursor(Motion::Down, false, 10);
+        assert_eq!((ed.head(), ed.head_virtual()), (6, 0));
+        // A non-line-end position ignores virtual space.
+        ed.set_cursor_virtual(5, 3, false);
+        assert_eq!(ed.head_virtual(), 0);
+    }
+
+    #[test]
+    fn virtual_space_backspace_delete_and_newline() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.backspace();
+        assert_eq!(ed.head_virtual(), 1);
+        assert_eq!(ed.text(), "ab\ncd");
+        ed.delete_forward();
+        assert_eq!(ed.head_virtual(), 1);
+        assert_eq!(ed.text(), "ab\ncd");
+        ed.insert_str("!");
+        assert_eq!(ed.text(), "ab !\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (4, 0));
+
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.insert_newline_auto_indent();
+        assert_eq!(ed.text(), "ab  \n\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
+        ed.undo();
+        assert_eq!(ed.text(), "ab\ncd");
+
+        // Multi-line paste and empty input keep the virtual spaces in the
+        // same undo entry (or do nothing for empty input).
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.insert_str_multi("");
+        assert_eq!(ed.text(), "ab\ncd");
+        assert_eq!(ed.head_virtual(), 2);
+        ed.insert_str_multi("a\nb");
+        assert_eq!(ed.text(), "ab  a\nb\ncd");
+        ed.undo();
+        assert_eq!(ed.text(), "ab\ncd");
+    }
+
+    #[test]
+    fn virtual_space_selection_copy_and_replace() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        assert!(ed.has_selection());
+        assert_eq!(ed.selection(), (2, 2));
+        assert_eq!(ed.selection_virtual(), (0, 1));
+        assert_eq!(ed.selected_text(), " ");
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        assert_eq!(ed.selected_text(), "  ");
+        ed.backspace();
+        assert!(!ed.has_selection());
+        assert_eq!((ed.head(), ed.head_virtual()), (2, 0));
+
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        assert_eq!(ed.selected_text(), "  ");
+        ed.insert_str("Z");
+        assert_eq!(ed.text(), "abZ\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (3, 0));
+
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(2, false);
+        for _ in 0..4 {
+            ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        }
+        ed.set_cursor_virtual(2, 2, false);
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        assert_eq!(ed.selection_virtual(), (2, 4));
+        assert_eq!(ed.selected_char_count(), 2);
+        ed.replace_chars_virtual_aware(2, 2, "Q");
+        assert_eq!(ed.text(), "ab  Q\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
+    }
+
+    #[test]
+    fn virtual_space_move_breaks_typing_undo_group() {
+        let mut ed = editor_with("ab");
+        ed.set_cursor(2, false);
+        ed.insert_str("A");
+        assert_eq!(ed.text(), "abA");
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.insert_str("B");
+        assert_eq!(ed.text(), "abA B");
+        ed.undo();
+        assert_eq!(ed.text(), "abA");
+
+        // Pure virtual selection (start virtual 0) also breaks the undo group.
+        let mut ed = editor_with("ab");
+        ed.set_cursor(2, false);
+        ed.insert_str("A");
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        ed.move_cursor_virtual(Motion::Right, true, 10, true);
+        assert_eq!(ed.selection_virtual(), (0, 2));
+        ed.insert_str("B");
+        assert_eq!(ed.text(), "abAB");
+        ed.undo();
+        assert_eq!(ed.text(), "abA");
+    }
+
+    #[test]
+    fn width_zero_rectangular_delete_collapses_to_first_line_column() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_rect_selection_virtual(2, 0, 5, 0);
+        assert_eq!(ed.rect_bounds(), Some((0, 2, 1, 2)));
+        ed.backspace();
+        assert_eq!(ed.text(), "ab\ncd");
+        assert!(!ed.is_rectangular());
+        assert!(!ed.has_selection());
+        assert_eq!(ed.selection(), (2, 2));
+    }
+
+    #[test]
+    fn virtual_aware_replace_handles_empty_and_rectangular_selection() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_selection_virtual(0, 0, 2, 2);
+        ed.replace_chars_virtual_aware(0, 2, "");
+        assert_eq!(ed.text(), "\ncd");
+        assert!(!ed.has_virtual_space());
+
+        let mut ed = editor_with("1234\n5678");
+        let end = ed.line_char_range(1).unwrap().0 + 3;
+        ed.set_rect_selection(1, end);
+        ed.replace_chars_virtual_aware(1, end, "X");
+        assert_eq!(ed.text(), "1X4\n5X8");
+
+        let mut ed = editor_with("1234\n5678");
+        let end = ed.line_char_range(1).unwrap().0 + 3;
+        ed.set_rect_selection(1, end);
+        ed.replace_chars_virtual_aware(1, end, "");
+        assert_eq!(ed.text(), "14\n58");
+    }
+
+    #[test]
+    fn virtual_space_auto_close_inserts_spaces_and_pair() {
+        let mut ed = editor_with("ab");
+        ed.set_cursor(2, false);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        ed.move_cursor_virtual(Motion::Right, false, 10, true);
+        assert!(ed.insert_auto_close('('));
+        assert_eq!(ed.text(), "ab  ()");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
+    }
+
+    #[test]
+    fn auto_close_clears_rectangular_selection_mode() {
+        let mut ed = editor_with("ab");
+        ed.set_rect_selection(2, 2);
+        assert!(ed.is_rectangular());
+        assert!(ed.insert_auto_close('('));
+        assert_eq!(ed.text(), "ab()");
+        assert!(!ed.is_rectangular());
+        assert_eq!((ed.head(), ed.head_virtual()), (3, 0));
+    }
+
+    #[test]
+    fn virtual_space_rectangular_selection_uses_virtual_columns() {
+        let mut ed = editor_with("ab\ncdef");
+        ed.set_rect_selection_virtual(2, 0, 7, 2);
+        assert_eq!(ed.rect_bounds(), Some((0, 2, 1, 6)));
+        assert_eq!(ed.selected_text(), "    \nef  ");
+        ed.insert_str("X");
+        assert_eq!(ed.text(), "abX\ncdX");
+        assert_eq!(ed.rect_bounds(), None);
+        assert_eq!((ed.head(), ed.head_virtual()), (3, 0));
+
+        let mut ed = editor_with("ab\ncdefgh");
+        ed.set_rect_selection_virtual(2, 2, 9, 0);
+        // Anchor at line 0 end (col 2) + virtual 2 = column 4; head at line 1
+        // end (col 6) = column 6.
+        assert_eq!(ed.rect_bounds(), Some((0, 4, 1, 6)));
+        assert_eq!(ed.selected_text(), "  \ngh");
+        assert_eq!(ed.selected_char_count(), 5);
+        ed.insert_str("X");
+        assert_eq!(ed.text(), "ab  X\ncdefX");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
     }
 
     #[test]

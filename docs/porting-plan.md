@@ -310,6 +310,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
 
+### M33: スムーズフォントと仮想空白の実描画
+- **スムーズフォント**: `editing_smooth_font`（config.xml `smoothFont`）を起動時と設定 Apply 時に GPUI の `App::set_text_rendering_mode` へ反映（有効時 `Subpixel`、無効時 `PlatformDefault`）。GPUI の設定はアプリ全体かつプラットフォーム依存で、Linux では Wayland/X11 とも GPU の dual-source blending 非対応時、および非 Opaque ウィンドウではグレースケールのままになる。上流の編集ビュー限定 `SCI_SETFONTQUALITY` とは適用範囲が異なる。
+- **仮想空白**: `editing_virtual_space`（config.xml `virtualSpace`）を `EditorView::set_virtual_space` へ反映し、`EditorState` に `anchor_virtual` / `head_virtual` を追加。Scintilla `SCVS_USERACCESSIBLE | SCVS_RECTANGULARSELECTION` 相当として、行末を越える右移動・クリック・上下移動の列保持・Shift 選択・純仮想選択のコピー/カット/削除、Alt+ドラッグ矩形選択の仮想列（設定 OFF でも矩形選択は仮想列可）、仮想位置からの入力・IME 置換・改行・貼り付け・自動補完時の空白実体化（単一キャレットでは必要空白を同じ編集に含め 1 回の Undo にまとまる）に対応。矩形選択のコピー/入力は行末より右の列を空白でパディングし、キャレット・選択・矩形選択・ステータスバー列・横スクロール追従を仮想列で描画する。
+- **テスト**: 仮想移動/縦移動の列保持/Backspace/Delete/改行・複数行貼り付け・空入力の Undo/選択/矩形選択のパディング/IME 仮想置換/自動補完/選択文字数/クリック列丸めと、`text_rendering_mode(true/false)` のマッピングを検証。
+- **残差**: 仮想空白は主キャレット/選択/矩形選択が対象で、マルチキャレットの各副キャレットに独立した仮想列は持たない。仮想位置での Delete キーは何もしない（上流は仮想空白を実体化して後続を削除）。横スクロールの最大量は平均文字幅ベースの近似で、非等幅フォントやタブでは描画の実測幅と差が出る。スムーズフォントは GPUI のアプリ全体設定のためプラットフォームがサブピクセル描画非対応なら効果が出ない。
+
 ### M32: Markdown プレビューの画像実表示・数式・コードブロックハイライト
 - **画像**: `![alt](src)` を `Run::image` として解析し、段落・見出し・リスト・テーブル・引用内でも GPUI の `img()` で表示。ローカル画像のみを対象とし、現在の文書ディレクトリを基準に相対パス・絶対パス・`%XX` パーセントデコードを解決して、正規化後のパスが文書ディレクトリ配下にあることを検証する。`../` によるディレクトリ外参照、http/https リモート、`file:` / `data:` / `javascript:` 等のスキーム、存在しないファイル、未対応拡張子、読み込み失敗は `[image: alt] src` の代替表示へフォールバックする（プレビューはネットワーク取得を行わない）。リンク内の画像はリンク先が安全な URL ならクリックで開く。表示は最大幅 100%・最大高 520px。
 - **数式**: インライン `$...$` とディスプレイ `$$...$$` を `latex-rust` 2.1.1（MIT OR Apache-2.0、STIX Two Math は OFL-1.1、dvipsnames は LPPL-1.3c、通知は `THIRD-PARTY.md` / `NOTICE` に収録）の SVG レンダラで画像化し、呼び出し元の文字色（引用の muted 等）を反映。レンダリング結果は `(latex, display, color)` でメモリキャッシュし、失敗結果もキャッシュする。SVG デコード失敗時は `with_fallback`、パース不能・未対応の LaTeX は `$...$` / `$$...$$` のコード表示へフォールバックする。リンク内の数式はリンク先が安全な URL ならクリックで開く。

@@ -137,6 +137,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 最終行以降スクロール（Display → Scroll beyond last line）: 編集領域の最終行より下方向へ余裕をもってスクロール
     - 複数行タブ（Display → Multi-line tab bar）: タブ数が多いときにタブバーを複数行に折り返す。オフ時は 1 行に収めスクロール
     - 空白・行末の表示（View → Show Whitespace / Show End of Line）: スペース・タブを可視記号（·/→）で、行末を ¶ で表示
+    - スムーズフォント（Settings → Editing）: 有効時は GPUI のサブピクセル描画（`TextRenderingMode::Subpixel`）を要求（Linux では GPU の dual-source blending 対応や Opaque ウィンドウが必要で、未対応時はグレースケール描画のまま）
+    - 仮想空白（Settings → Editing）: 行末を越えるキャレット・選択・Alt+ドラッグの矩形選択を仮想列で保持。入力・IME 置換・貼り付け時は必要な空白を文書へ実体化し、左右/上下移動・クリック・コピー/カット/削除・横スクロール追従にも対応
     - 折り返しマーカー（Display → Show wrap marker）: 折り返し行の先頭にマーカーを表示（予約）
     - ハイライト対応言語: 97 言語中 85 言語（`langs.model.xml` から自動判定）にハイライトを提供。C 系（CLike）・Python・Hash（`#`）・Markup（HTML/XML）・Markdown の 5 種のトークナイザでカバー。`crates/npp-core/src/lexer/langs.rs` で言語ごとの上書きルールを管理し、Lexilla 互換のための拡張ポイントを整備
     - プラグイン: 7 種類の内蔵プラグイン（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）を Plugins メニューから実行可能。`PluginContext` に選択範囲（selection）を渡すため、選択テキストのみを変換するプラグインも動作。動的プラグインは `plugins/` ディレクトリの `.so`/`.dylib`/`.dll` から読み込み（C ABI 経由）

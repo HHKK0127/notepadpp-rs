@@ -387,6 +387,7 @@ impl NotepadApp {
         let project_panel_workspaces = config.project_panel_workspaces.clone();
         npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         theme::apply(config.theme, system_is_dark(cx));
+        settings_actions::apply_text_rendering_mode(config.editing_smooth_font, cx);
         let loc = load_localization(&config);
         let mut app = Self {
             tabs: Vec::new(),
@@ -1136,6 +1137,7 @@ impl NotepadApp {
         let editing_disable_drag = self.config.editing_disable_selected_text_drag_drop;
         let editing_right_click = self.config.editing_right_click_keeps_selection;
         let editing_column_multi = self.config.editing_column_to_multi_editing;
+        let editing_virtual_space = self.config.editing_virtual_space;
         let smart_use_find = self.config.smart_highlight_use_find_settings;
         let find_match_case = self.match_case;
         let find_whole_word = self.whole_word;
@@ -1200,6 +1202,7 @@ impl NotepadApp {
                 editing_column_multi,
                 cx,
             );
+            v.set_virtual_space(editing_virtual_space, cx);
             v.set_margin_options(
                 show_border_edge,
                 show_bookmark_margin,

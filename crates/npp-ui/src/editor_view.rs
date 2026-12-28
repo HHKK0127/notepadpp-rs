@@ -173,6 +173,8 @@ pub struct EditorView {
     show_whitespace: bool,
     /// Show end-of-line markers (¶).
     show_eol: bool,
+    /// Allow the caret and selections to move beyond line ends (virtual space).
+    virtual_space: bool,
     /// Auto-close brackets and quotes while typing.
     auto_close: bool,
     auto_close_parens: bool,
@@ -435,6 +437,7 @@ impl EditorView {
             spell_check: false,
             show_whitespace: false,
             show_eol: false,
+            virtual_space: false,
             auto_close: true,
             auto_close_parens: true,
             auto_close_square: true,
@@ -866,8 +869,7 @@ impl EditorView {
             return;
         }
         self.ensure_words();
-        let (sel_start, sel_end) = self.state.selection();
-        if sel_start != sel_end {
+        if self.state.has_selection() {
             self.completion = None;
             cx.notify();
             return;
@@ -1063,7 +1065,10 @@ impl EditorView {
             MacroStep::Enter => self.state.insert_newline_auto_indent(),
             MacroStep::Tab => self.state.insert_tab(),
             MacroStep::Unindent => self.state.unindent_lines(),
-            MacroStep::Motion(motion, extend) => self.state.move_cursor(motion, extend, PAGE_LINES),
+            MacroStep::Motion(motion, extend) => {
+                self.state
+                    .move_cursor_virtual(motion, extend, PAGE_LINES, self.virtual_space)
+            }
             MacroStep::SelectAll => self.state.select_all(),
             MacroStep::Undo => {
                 let _ = self.state.undo();
@@ -1080,10 +1085,11 @@ impl EditorView {
                 let _ = self.state.move_lines(false);
             }
             MacroStep::Cut => {
-                let (start, end) = self.state.selection();
-                let selected = self.state.selected_text();
-                self.state.replace_chars(start, end, "");
-                self.clipboard = Some(selected);
+                if self.state.has_selection() {
+                    let selected = self.state.selected_text();
+                    self.state.backspace();
+                    self.clipboard = Some(selected);
+                }
             }
             MacroStep::Copy => {
                 self.clipboard = Some(self.state.selected_text());
@@ -1260,6 +1266,17 @@ impl EditorView {
     }
 
     /// Show or hide the line-number gutter.
+    /// Enable or disable virtual space beyond line ends.
+    pub fn set_virtual_space(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.virtual_space != enabled {
+            self.virtual_space = enabled;
+            if !enabled {
+                self.state.clear_virtual_space();
+            }
+            cx.notify();
+        }
+    }
+
     pub fn set_show_line_numbers(&mut self, show: bool, cx: &mut Context<Self>) {
         self.show_line_numbers = show;
         cx.notify();
@@ -1755,7 +1772,7 @@ impl EditorView {
     /// Replace the current selection with `text` (used by the replace panel).
     pub fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
         let (start, end) = self.state.selection();
-        self.state.replace_chars(start, end, text);
+        self.state.replace_chars_virtual_aware(start, end, text);
         self.marked_range = None;
         self.after_programmatic_change(cx);
     }
@@ -1813,13 +1830,16 @@ impl EditorView {
         if self.word_wrap {
             self.scroll_x = px(0.0);
         } else {
-            let max_chars = (0..self.state.line_count())
+            let max_line = (0..self.state.line_count())
                 .filter_map(|line| self.state.line_char_range(line))
                 .map(|(s, e)| e.saturating_sub(s))
                 .max()
                 .unwrap_or(0);
+            let caret_col = self.state.line_col().1 + self.state.head_virtual();
+            let max_chars = max_line.max(caret_col + 1);
             let text_w = self.last_char_width * max_chars as f32;
-            let visible_w = (self.viewport_width - self.gutter_width()).max(px(0.0));
+            let visible_w =
+                (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
             let max_x = (text_w - visible_w).max(px(0.0));
             self.scroll_x = self.scroll_x.clamp(px(0.0), max_x);
         }
@@ -1843,7 +1863,7 @@ impl EditorView {
             if !self.word_wrap {
                 let char_w = self.last_char_width;
                 let (_, col) = self.state.line_col();
-                let caret_x = char_w * col as f32;
+                let caret_x = char_w * (col + self.state.head_virtual()) as f32;
                 let visible_w =
                     (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
                 if caret_x < self.scroll_x {
@@ -1956,11 +1976,16 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(idx) = self.char_index_for_point(event.position, window) {
-            let (s, e) = self.state.selection();
-            let keep = s != e && self.right_click_keeps_selection;
-            if !(s != e && idx >= s && idx <= e) && !keep {
-                self.state.set_cursor(idx, false);
+        if let Some((idx, virtual_space)) =
+            self.char_position_for_point(event.position, window, self.virtual_space)
+        {
+            let ((s, sv), (e, ev)) = self.state.selection_positions();
+            let has_selection = self.state.has_selection();
+            let target = (idx, virtual_space);
+            let inside = has_selection && target >= (s, sv) && target <= (e, ev);
+            let keep = has_selection && self.right_click_keeps_selection;
+            if !inside && !keep {
+                self.state.set_cursor_virtual(idx, virtual_space, false);
             }
         }
         self.context_suggestions = if self.spell_check {
@@ -2331,7 +2356,8 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.record(MacroStep::Motion(motion, extend));
-        self.state.move_cursor(motion, extend, PAGE_LINES);
+        self.state
+            .move_cursor_virtual(motion, extend, PAGE_LINES, self.virtual_space);
         self.after_edit(window, cx);
     }
 
@@ -2611,7 +2637,10 @@ impl EditorView {
                 }
             }
         }
-        let Some(idx) = self.char_index_for_point(event.position, window) else {
+        let allow_virtual = self.virtual_space || event.modifiers.alt;
+        let Some((idx, virtual_space)) =
+            self.char_position_for_point(event.position, window, allow_virtual)
+        else {
             return;
         };
         if event.modifiers.control && !event.modifiers.alt {
@@ -2680,11 +2709,15 @@ impl EditorView {
             }
             return;
         }
-        let (sel_start, sel_end) = self.state.selection();
-        let inside = sel_start != sel_end && idx >= sel_start && idx <= sel_end;
+        let ((sel_start, sel_start_v), (sel_end, sel_end_v)) = self.state.selection_positions();
+        let target = (idx, virtual_space);
+        let inside = self.state.has_selection()
+            && target >= (sel_start, sel_start_v)
+            && target <= (sel_end, sel_end_v);
         if event.modifiers.alt {
             // Alt+drag starts a rectangular (column-mode) selection.
-            self.state.set_rect_selection(idx, idx);
+            self.state
+                .set_rect_selection_virtual(idx, virtual_space, idx, virtual_space);
             self.drag_start = None;
             self.dragging_text = false;
             self.is_selecting = true;
@@ -2702,7 +2735,8 @@ impl EditorView {
         }
         self.drag_start = None;
         self.dragging_text = false;
-        self.state.set_cursor(idx, event.modifiers.shift);
+        self.state
+            .set_cursor_virtual(idx, virtual_space, event.modifiers.shift);
         self.is_selecting = true;
         self.after_edit(window, cx);
     }
@@ -2739,13 +2773,19 @@ impl EditorView {
         if !self.is_selecting {
             return;
         }
-        if let Some(idx) = self.char_index_for_point(event.position, window) {
+        if let Some((idx, virtual_space)) = self.char_position_for_point(
+            event.position,
+            window,
+            self.virtual_space || self.rect_selecting,
+        ) {
+            let anchor = self.state.anchor();
+            let anchor_virtual = self.state.anchor_virtual();
             if self.rect_selecting {
-                let anchor = self.state.anchor();
-                self.state.set_rect_selection(anchor, idx);
+                self.state
+                    .set_rect_selection_virtual(anchor, anchor_virtual, idx, virtual_space);
             } else {
-                let anchor = self.state.anchor();
-                self.state.set_selection(anchor, idx);
+                self.state
+                    .set_selection_virtual(anchor, anchor_virtual, idx, virtual_space);
             }
             self.after_edit(window, cx);
         }
@@ -2798,6 +2838,17 @@ impl EditorView {
     }
 
     fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
+        self.char_position_for_point(position, window, self.virtual_space)
+            .map(|(index, _)| index)
+    }
+
+    /// Map a point to `(character index, virtual spaces beyond the line end)`.
+    fn char_position_for_point(
+        &self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        allow_virtual: bool,
+    ) -> Option<(usize, usize)> {
         let bounds = self.last_bounds?;
         let line_height = self.line_height();
         let rel_y = position.y - bounds.top() + self.scroll_y;
@@ -2827,17 +2878,33 @@ impl EditorView {
             .take(end.saturating_sub(start))
             .collect();
         let rel_x = position.x - bounds.left() - self.gutter_width() + self.scroll_x;
+        let font = editor_font(&self.font_family);
+        let font_size = px(self.font_size * self.zoom);
+        let color: gpui::Hsla = rgb(theme::editor_fg()).into();
+        let shaped = (!row_text.is_empty())
+            .then(|| shape_line(&row_text, &[], window, font.clone(), color, font_size));
+        let text_end_x = shaped
+            .as_ref()
+            .map(|s| s.x_for_index(row_text.len()))
+            .unwrap_or(px(0.0));
+        let at_line_end = end >= line_char_len;
+        if allow_virtual && at_line_end && rel_x > text_end_x {
+            let space_w = {
+                let measured = shape_line(" ", &[], window, font, color, font_size).width();
+                if measured > px(0.0) {
+                    measured
+                } else {
+                    self.last_char_width.max(px(1.0))
+                }
+            };
+            let virtual_space =
+                virtual_columns_from_extra_width((rel_x - text_end_x).as_f32(), space_w.as_f32());
+            return Some((line_start + line_char_len, virtual_space));
+        }
         let char_col = if row_text.is_empty() || rel_x <= px(0.0) {
             0
         } else {
-            let shaped = shape_line(
-                &row_text,
-                &[],
-                window,
-                editor_font(&self.font_family),
-                rgb(theme::editor_fg()).into(),
-                px(self.font_size * self.zoom),
-            );
+            let shaped = shaped.as_ref().expect("shaped non-empty row");
             let byte_idx = shaped.closest_index_for_x(rel_x);
             row_text
                 .get(..byte_idx.min(row_text.len()))
@@ -2845,8 +2912,16 @@ impl EditorView {
                 .unwrap_or(0)
         };
         let _ = line_end;
-        Some(line_start + (start + char_col).min(line_char_len))
+        Some((line_start + (start + char_col).min(line_char_len), 0))
     }
+}
+
+/// Convert a horizontal offset beyond the end of a line into virtual columns.
+fn virtual_columns_from_extra_width(extra_px: f32, space_width_px: f32) -> usize {
+    if extra_px <= 0.0 || space_width_px <= 0.0 {
+        return 0;
+    }
+    ((extra_px / space_width_px).round() as usize).min(10_000)
 }
 
 /// Glyph used for a folding-margin marker in `style`.
@@ -3030,7 +3105,7 @@ impl EntityInputHandler for EditorView {
         }
         self.record(MacroStep::Insert(new_text.to_string()));
         if explicit_range {
-            self.state.replace_chars(start, end, new_text);
+            self.state.replace_chars_virtual_aware(start, end, new_text);
         } else {
             // Dedent a whitespace-only line before typing a closing brace.
             if let Some(ch) = single
@@ -3068,16 +3143,17 @@ impl EntityInputHandler for EditorView {
         } else {
             self.state.selection()
         };
-        self.state.replace_chars(start, end, new_text);
+        let new_head = self.state.replace_chars_virtual_aware(start, end, new_text);
         let inserted_chars = new_text.chars().count();
+        let marked_start = new_head.saturating_sub(inserted_chars);
         if inserted_chars > 0 {
-            self.marked_range = Some(start..start + inserted_chars);
+            self.marked_range = Some(marked_start..new_head);
         } else {
             self.marked_range = None;
         }
         if let Some(sel) = new_selected_range_utf16 {
-            let s = start + utf16_offset_to_char(new_text, sel.start);
-            let e = start + utf16_offset_to_char(new_text, sel.end);
+            let s = marked_start + utf16_offset_to_char(new_text, sel.start);
+            let e = marked_start + utf16_offset_to_char(new_text, sel.end);
             self.state.set_selection(s, e);
         }
         self.after_content_change(window, cx);
@@ -3527,7 +3603,9 @@ impl Element for EditorElement {
         let gutter_color: Hsla = rgb(theme::gutter_fg()).into();
         let gutter_active_color: Hsla = rgb(theme::gutter_active_fg()).into();
         let (sel_start, sel_end) = state.selection();
-        let has_selection = sel_start != sel_end;
+        let (sel_virtual_start, sel_virtual_end) = state.selection_virtual();
+        let has_selection = state.has_selection();
+        let head_virtual = state.head_virtual();
         let rect = state.rect_bounds();
         let brackets = if view.large_file_policy.brace_match_allowed {
             state.matching_bracket()
@@ -3558,6 +3636,15 @@ impl Element for EditorElement {
             font_size,
         );
         let char_width = measure.width() / 10.0;
+        let space_width = {
+            let measured =
+                shape_line(" ", &[], window, editor_font.clone(), text_color, font_size).width();
+            if measured > px(0.0) {
+                measured
+            } else {
+                char_width
+            }
+        };
         let gutter = view.gutter_width_with(char_width);
         let bookmark_width = view.bookmark_margin_width();
         let text_left = bounds.left() + gutter;
@@ -3941,18 +4028,26 @@ impl Element for EditorElement {
                 }
             }
 
-            // Rectangular (column-mode) selection.
+            // Rectangular (column-mode) selection, including virtual columns.
             if let Some((rl1, rc1, rl2, rc2)) = rect
                 && line >= rl1
                 && line <= rl2
                 && rc2 > rc1
             {
-                let rel_cs = rc1.saturating_sub(start).min(row_len);
-                let rel_ce = rc2.saturating_sub(start).min(row_len).max(rel_cs);
-                let b1 = byte_index_of_char(&row_text, rel_cs);
-                let b2 = byte_index_of_char(&row_text, rel_ce);
-                let x1 = shaped.x_for_index(b1);
-                let x2 = shaped.x_for_index(b2).max(x1 + px(3.0));
+                let x_for_col = |col: usize| -> Pixels {
+                    if col <= end {
+                        let rel = col.saturating_sub(start).min(row_len);
+                        let byte = byte_index_of_char(&row_text, rel);
+                        shaped.x_for_index(byte)
+                    } else if at_line_end {
+                        let end_x = shaped.x_for_index(row_text.len());
+                        end_x + space_width * (col - end) as f32
+                    } else {
+                        shaped.x_for_index(row_text.len())
+                    }
+                };
+                let x1 = x_for_col(rc1);
+                let x2 = x_for_col(rc2).max(x1 + px(3.0));
                 let left = (text_origin_x + x1).max(text_left);
                 let right = text_origin_x + x2;
                 if right > left {
@@ -3963,27 +4058,45 @@ impl Element for EditorElement {
                 }
             }
 
-            if rect.is_none()
-                && has_selection
-                && sel_end > row_abs_start
-                && sel_start <= row_abs_end
-            {
-                let cs = sel_start.max(row_abs_start).min(row_abs_end);
-                let ce = sel_end.min(row_abs_end);
-                let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
-                let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
-                let x1 = shaped.x_for_index(b1);
-                let mut x2 = shaped.x_for_index(b2);
-                if sel_end > row_abs_end && at_line_end && has_newline {
-                    x2 = x2.max(x1 + px(4.0));
-                }
-                let left = (text_origin_x + x1).max(text_left);
-                let right = text_origin_x + x2;
-                if right > left {
-                    selections.push(fill(
-                        Bounds::new(point(left, row_top), size(right - left, line_height)),
-                        rgba(theme::selection()),
-                    ));
+            if rect.is_none() && has_selection {
+                if sel_start == sel_end {
+                    // Selection entirely in virtual space at a line end.
+                    if sel_virtual_end > sel_virtual_start
+                        && sel_start == row_abs_end
+                        && at_line_end
+                    {
+                        let base = shaped.x_for_index(row_text.len());
+                        let x1 = base + space_width * sel_virtual_start as f32;
+                        let x2 = base + space_width * sel_virtual_end as f32;
+                        let left = (text_origin_x + x1).max(text_left);
+                        let right = text_origin_x + x2;
+                        if right > left {
+                            selections.push(fill(
+                                Bounds::new(point(left, row_top), size(right - left, line_height)),
+                                rgba(theme::selection()),
+                            ));
+                        }
+                    }
+                } else if sel_end > row_abs_start && sel_start <= row_abs_end {
+                    let cs = sel_start.max(row_abs_start).min(row_abs_end);
+                    let ce = sel_end.min(row_abs_end);
+                    let b1 = byte_index_of_char(&row_text, cs - row_abs_start);
+                    let b2 = byte_index_of_char(&row_text, ce - row_abs_start);
+                    let x1 = shaped.x_for_index(b1);
+                    let mut x2 = shaped.x_for_index(b2);
+                    if sel_end == row_abs_end && at_line_end && sel_virtual_end > 0 {
+                        x2 += space_width * sel_virtual_end as f32;
+                    } else if sel_end > row_abs_end && at_line_end && has_newline {
+                        x2 = x2.max(x1 + px(4.0));
+                    }
+                    let left = (text_origin_x + x1).max(text_left);
+                    let right = text_origin_x + x2;
+                    if right > left {
+                        selections.push(fill(
+                            Bounds::new(point(left, row_top), size(right - left, line_height)),
+                            rgba(theme::selection()),
+                        ));
+                    }
                 }
             }
 
@@ -3992,7 +4105,12 @@ impl Element for EditorElement {
             if !has_selection && line == cursor_line && cursor_in_row {
                 let rel = cursor_col.saturating_sub(start).min(row_len);
                 let byte = byte_index_of_char(&row_text, rel);
-                let x = text_origin_x + shaped.x_for_index(byte);
+                let virtual_offset = if at_line_end && cursor_col == line_char_len {
+                    space_width * head_virtual as f32
+                } else {
+                    px(0.0)
+                };
+                let x = text_origin_x + shaped.x_for_index(byte) + virtual_offset;
                 cursor = Some(fill(
                     Bounds::new(point(x, row_top), size(px(2.0), line_height)),
                     rgb(theme::cursor()),
@@ -4654,6 +4772,16 @@ mod tests {
         let doc = lines("a:\n    b\n\n    c\nd:");
         let regions = compute_fold_regions(&doc);
         assert!(regions.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn virtual_columns_round_extra_width() {
+        assert_eq!(virtual_columns_from_extra_width(0.0, 10.0), 0);
+        assert_eq!(virtual_columns_from_extra_width(4.0, 10.0), 0);
+        assert_eq!(virtual_columns_from_extra_width(6.0, 10.0), 1);
+        assert_eq!(virtual_columns_from_extra_width(15.0, 10.0), 2);
+        assert_eq!(virtual_columns_from_extra_width(26.0, 10.0), 3);
+        assert_eq!(virtual_columns_from_extra_width(10.0, 0.0), 0);
     }
 
     #[test]
