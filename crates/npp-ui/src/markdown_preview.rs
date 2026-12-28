@@ -1271,6 +1271,25 @@ fn language_for_fence(info: &str) -> Option<Language> {
     Some(Language::from_name(&def.name))
 }
 
+/// Style-table lexer name used for a fenced code block.
+fn code_fence_style_lexer(language: Language) -> &'static str {
+    if language.name() == "php" {
+        "php"
+    } else {
+        language.lexer()
+    }
+}
+
+/// Lexer used for a fenced code block. PHP fences contain raw PHP code
+/// without `<?php` tags, so they use the PHP code lexer directly.
+fn code_fence_lexer(language: Language) -> Option<Lexer> {
+    if language.name() == "php" {
+        Lexer::for_php_code()
+    } else {
+        Lexer::for_language(language)
+    }
+}
+
 fn highlight_code_segments(
     lang: Option<&str>,
     text: &str,
@@ -1278,7 +1297,7 @@ fn highlight_code_segments(
     let Some(language) = lang.and_then(language_for_fence) else {
         return Vec::new();
     };
-    let Some(lexer) = Lexer::for_language(language) else {
+    let Some(lexer) = code_fence_lexer(language) else {
         return Vec::new();
     };
     let mut state = LexState::default();
@@ -1329,14 +1348,16 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Function => 0x95004A,
         TokenKind::Tag | TokenKind::TagEnd => 0x0000FF,
         TokenKind::Attribute | TokenKind::Important => 0xFF0000,
-        TokenKind::Value | TokenKind::Pseudo | TokenKind::PseudoElement | TokenKind::CData => {
-            0xFF8000
-        }
+        TokenKind::Value
+        | TokenKind::Pseudo
+        | TokenKind::PseudoElement
+        | TokenKind::LegacyPseudoElement
+        | TokenKind::CData => 0xFF8000,
         TokenKind::Class => 0xFF0000,
         TokenKind::Id | TokenKind::Directive | TokenKind::Media => 0x0080FF,
         TokenKind::Variable => 0xDD9900,
         TokenKind::Identifier => 0x8080C0,
-        TokenKind::UnknownIdentifier | TokenKind::Entity => default_rgb,
+        TokenKind::UnknownIdentifier | TokenKind::UnknownPseudo | TokenKind::Entity => default_rgb,
         TokenKind::Default => default_rgb,
     }
 }
@@ -1392,15 +1413,15 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
     let mono_family = crate::fonts::resolve_family("monospace");
     let default_rgb = theme::editor_fg();
     let language = lang.and_then(language_for_fence);
-    let base_style = language.and_then(|language| StyleTable::embedded().lexer(language.lexer()));
+    let style_lexer = language.map(code_fence_style_lexer);
+    let base_style = style_lexer.and_then(|name| StyleTable::embedded().lexer(name));
     let overridden = base_style.and_then(|base| {
-        env.user_styles
-            .and_then(|all| all.get(language?.lexer()))
-            .map(|o| {
-                let mut style = base.clone();
-                style.apply_overrides(o);
-                style
-            })
+        let name = style_lexer?;
+        env.user_styles.and_then(|all| all.get(name)).map(|o| {
+            let mut style = base.clone();
+            style.apply_overrides(o);
+            style
+        })
     });
     let lexer_style = overridden.as_ref().or(base_style);
     let styles = SyntaxStyles::new(lexer_style, env.user_styles);
@@ -2084,6 +2105,28 @@ mod tests {
         assert!(html_segments.iter().any(|(_, _, kind, embedded)| {
             *kind == TokenKind::TagEnd && *embedded == Embedded::None
         }));
+        let php = language_for_fence("php").expect("php fence");
+        assert_eq!(code_fence_style_lexer(php), "php");
+        let php_segments = highlight_code_segments(Some("php"), "$x = 1; // c\necho \"hi\";");
+        for expected in [
+            TokenKind::Variable,
+            TokenKind::CommentLine,
+            TokenKind::Keyword,
+        ] {
+            assert!(
+                php_segments.iter().any(|(_, _, kind, _)| *kind == expected),
+                "{expected:?}: {php_segments:?}"
+            );
+        }
+        let php_style = StyleTable::embedded().lexer("php").expect("php style");
+        let php_styles = SyntaxStyles::new(Some(php_style), None);
+        let php_variable = php_style
+            .style_by_name("VARIABLE")
+            .and_then(|style| style.fg_color)
+            .expect("php VARIABLE color");
+        let (color, _, _) =
+            code_token_format(Some(TokenKind::Variable), Embedded::None, &php_styles, 0);
+        assert_eq!(color, theme::adapt_syntax_color(php_variable));
         assert_eq!(language_for_fence("py").map(|l| l.name()), Some("python"));
         assert_eq!(language_for_fence("rust").map(|l| l.name()), Some("rust"));
         assert_eq!(language_for_fence("klingon"), None);

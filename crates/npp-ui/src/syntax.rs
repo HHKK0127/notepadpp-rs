@@ -1,5 +1,6 @@
 //! Shared syntax style resolution for the editor, printing and Markdown code
-//! fences, including dedicated style tables for embedded CSS and JavaScript.
+//! fences, including dedicated style tables for embedded CSS, JavaScript and
+//! PHP.
 
 use npp_core::{Embedded, LexerStyle, StyleDef, StyleTable, TokenKind, UserStyles};
 
@@ -9,19 +10,21 @@ pub struct SyntaxStyles<'a> {
     base: Option<&'a LexerStyle>,
     css: Option<LexerStyle>,
     javascript: Option<LexerStyle>,
+    php: Option<LexerStyle>,
 }
 
 impl<'a> SyntaxStyles<'a> {
     /// Build a resolver for the document's `base` style plus user overrides.
     ///
     /// `base` must already have the document language's user overrides applied
-    /// by the caller; `user_styles` is used for the embedded CSS and
-    /// JavaScript tables.
+    /// by the caller; `user_styles` is used for the embedded CSS, JavaScript
+    /// and PHP tables.
     pub fn new(base: Option<&'a LexerStyle>, user_styles: Option<&UserStyles>) -> Self {
         Self {
             base,
             css: overridden_lexer_style("css", user_styles),
             javascript: overridden_lexer_style("javascript", user_styles),
+            php: overridden_lexer_style("php", user_styles),
         }
     }
 
@@ -41,7 +44,8 @@ impl<'a> SyntaxStyles<'a> {
                 .javascript
                 .as_ref()
                 .or_else(|| table.lexer("javascript")),
-            Embedded::Php | Embedded::None => None,
+            Embedded::Php => self.php.as_ref().or_else(|| table.lexer("php")),
+            Embedded::None => None,
         };
         embedded_style
             .and_then(|style| style.first_of(kind.style_names()))
@@ -112,12 +116,25 @@ mod tests {
                 .map(|s| s.name.as_str()),
             Some("CDATA")
         );
-        // PHP falls back to the enclosing document style table.
+        // PHP uses its own table, then falls back to the document table for
+        // kinds the PHP table does not define (HTML ENTITY here).
         assert_eq!(
             styles
-                .style(TokenKind::Tag, Embedded::Php)
+                .style(TokenKind::Keyword, Embedded::Php)
                 .map(|s| s.name.as_str()),
-            Some("TAG")
+            Some("KEYWORDS")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Variable, Embedded::Php)
+                .map(|s| s.name.as_str()),
+            Some("VARIABLE")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Entity, Embedded::Php)
+                .map(|s| s.name.as_str()),
+            Some("ENTITY")
         );
     }
 
@@ -158,6 +175,23 @@ mod tests {
                 .style(TokenKind::Keyword, Embedded::Script)
                 .and_then(|s| s.fg_color),
             Some(0x654321)
+        );
+        overrides.insert(
+            "php".to_string(),
+            std::collections::HashMap::from([(
+                "VARIABLE".to_string(),
+                StyleOverride {
+                    fg_color: Some(0x111222),
+                    ..StyleOverride::default()
+                },
+            )]),
+        );
+        let styles = SyntaxStyles::new(Some(html), Some(&overrides));
+        assert_eq!(
+            styles
+                .style(TokenKind::Variable, Embedded::Php)
+                .and_then(|s| s.fg_color),
+            Some(0x111222)
         );
     }
 }

@@ -5650,6 +5650,19 @@ mod tests {
             "{:?}",
             lines[0]
         );
+
+        let php_keyword = StyleTable::embedded()
+            .lexer("php")
+            .and_then(|style| style.style_by_name("KEYWORDS"))
+            .and_then(|style| style.fg_color)
+            .expect("php KEYWORDS color");
+        let expected_php = theme::adapt_syntax_color(php_keyword);
+        let lines = build_print_syntax_lines("<p><?php echo $x; ?></p>", &lexer, &styles);
+        assert!(
+            lines[0].iter().any(|span| span.color == Some(expected_php)),
+            "{:?}",
+            lines[0]
+        );
     }
 
     #[test]

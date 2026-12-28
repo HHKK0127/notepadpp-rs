@@ -19,6 +19,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("python", LexerKind::Python),
     ("cython", LexerKind::Python),
     ("css", LexerKind::Css),
+    ("php", LexerKind::Markup),
     ("markdown", LexerKind::Markdown),
 ];
 
@@ -76,6 +77,7 @@ mod tests {
     fn explicit_kind_checks() {
         assert_eq!(explicit_kind("python"), Some(LexerKind::Python));
         assert_eq!(explicit_kind("markdown"), Some(LexerKind::Markdown));
+        assert_eq!(explicit_kind("php"), Some(LexerKind::Markup));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

@@ -160,6 +160,9 @@ impl LanguageTable {
                 def.lexer = match def.name.as_str() {
                     "javascript.js" => "javascript".to_string(),
                     "typescript" => "typescript".to_string(),
+                    // PHP files use HTML markup styles outside `<?php … ?>`
+                    // and the `php` style table for embedded PHP tokens.
+                    "php" => "html".to_string(),
                     _ => (*lexer).to_string(),
                 };
             } else {
@@ -592,6 +595,9 @@ mod tests {
         // TypeScript; we point the file languages at their own lexers.
         assert_eq!(Language::from_name("javascript.js").lexer(), "javascript");
         assert_eq!(Language::from_name("typescript").lexer(), "typescript");
+        // PHP files use HTML styles for markup and the embedded PHP table for
+        // `<?php … ?>` content.
+        assert_eq!(Language::from_name("php").lexer(), "html");
     }
 
     #[test]

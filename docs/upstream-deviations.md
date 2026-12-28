@@ -344,16 +344,28 @@
   宣言ブロックのプロパティ（instre1 の既知 IDENTIFIER / 未知 UNKNOWN IDENTIFIER）、
   値（数値・単位・色・文字列）、!important、@media（MEDIA）・@import 等（DIRECTIVE）、
   --custom-property（VARIABLE）、複数行コメント、バックスラッシュ改行で続く複数行文字列を
-  色分け。@media 等のグループ at-rule ブロックと宣言ブロックの入れ子を行またぎで保持する
+  色分け。@media 等のグループ at-rule ブロックと宣言ブロックの入れ子を行またぎで保持する。
+  疑似クラスは instre2 の既知（PSEUDOCLASS）/未知（UNKNOWN PSEUDOCLASS）、疑似要素は
+  type3 の既知（PSEUDOELEMENT）/未知（UNKNOWN PSEUDOCLASS）、単一コロンのレガシー疑似要素は
+  type5 から LEGACY PSEUDOELEMENT に分類する
 - HTML/XML: タグ・閉じタグ・属性名・引用符付き/なし属性値・=・文字参照・DOCTYPE/PI・
   CDATA を個別トークン化し、script/style/php の埋め込み遷移とブロックコメント継続を維持。
   埋め込みトークンは Token.embedded にスコープ（Style/Script/Php）を持ち、SyntaxStyles が
-  CSS は css スタイル表、JavaScript は javascript スタイル表（ユーザー上書き含む）を
-  引き、PHP は文書スタイルへフォールバックする。エディター・印刷・Markdown プレビューで共通
-- 埋め込み <style> / <script> は専用 CSS / JavaScript レクサーでトークン化し、CSS の
-  セレクタ・宣言・値・複数行ブロックコメント・複数行文字列と、JS のキーワード・テンプレート
-  文字列・正規表現・複数行文字列/コメントを扱う。終了タグでサブレクサー状態をリセットする。
-  PHP 埋め込みは汎用トークナイザのまま
+  CSS は css スタイル表、JavaScript は javascript スタイル表、PHP は php スタイル表
+  （ユーザー上書き含む）を引く。PHP 表に無い種別は文書スタイルへフォールバックする。
+  エディター・印刷・Markdown プレビューで共通
+- 埋め込み <style> / <script> / <?php ?> は専用 CSS / JavaScript / PHP レクサーで
+  トークン化し、CSS のセレクタ・宣言・値・複数行ブロックコメント・複数行文字列と、
+  JS のキーワード・テンプレート文字列・正規表現・複数行文字列/コメント、PHP の
+  キーワード・// と # の行コメント（#[ は属性開始として扱う）・ブロックコメント・
+  $var / $$var・バッククォート文字列・文字列・数値・ヒアドキュメントを扱う。終了タグで
+  サブレクサー状態をリセットする。PHP の終了タグ ?> は文字列（バッククォート実行文字列を
+  含む）・ヒアドキュメント本文・ブロックコメント内では終了しない（行コメント内では終了可、
+  ヒアドキュメント終端行の EOT; ?> は終端と終了タグを両方認識）。.php ファイルでも
+  <?php / ?> の外側は HTML として扱い、基本スタイルは html、<?php / ?> の区切りトークン
+  自体は embedded: None のマークアップ側トークン
+- Markdown の php コードフェンスは <?php を書かないコード断片を想定し、HTML 遷移なしの
+  PHP コードレクサー（Lexer::for_php_code）と php スタイル表で色分けする
 - TokenKind::style_names を stylers.model.xml の実際の WordsStyle 名（DOUBLE STRING /
   SINGLE STRING / TAG / TAG END / ATTRIBUTE / VALUE 等）へ対応
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
@@ -371,9 +383,12 @@
 
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな色分け、
-  PHP 埋め込みの専用レクサー状態、CSS 以外の専用レクサー状態（CSS の既知/未知/
-  レガシー疑似クラス・疑似要素の細分など）は未対応。HTML/XML の = は OPERATOR
-  スタイルが無いため既定色、ENTITY 色は既定色 (000000) のまま
+  PHP の定義済み関数・メソッド等の substyle（substyle6〜8）・文字列内の変数補間・
+  <?php / ?> 自体への QUESTION MARK スタイル適用・PHP 7.3 の柔軟なヒアドキュメント
+  （空白インデント終端・終端直後にコードが続く形式）、CSS（SCSS/Less 等）以外の専用
+  レクサー状態は未対応。.php 文書のスタイル設定ダイアログは基本スタイル html を表示し、
+  埋め込み PHP の php 上書きは GUI から新規作成できない（stylers.json 直接編集では有効）。
+  HTML/XML の = は OPERATOR スタイルが無いため既定色、ENTITY 色は既定色 (000000) のまま
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）

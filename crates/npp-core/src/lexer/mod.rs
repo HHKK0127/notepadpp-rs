@@ -67,6 +67,10 @@ pub enum TokenKind {
     Pseudo,
     /// A CSS pseudo-element (`::before`).
     PseudoElement,
+    /// An unknown CSS pseudo-class or pseudo-element.
+    UnknownPseudo,
+    /// A legacy single-colon CSS pseudo-element (`:after`).
+    LegacyPseudoElement,
     /// A CSS `!important` marker.
     Important,
     /// A directive / at-rule (`@import`, `<!DOCTYPE>`).
@@ -172,6 +176,12 @@ impl TokenKind {
                 "PSEUDOELEMENT",
                 "LEGACY PSEUDOELEMENT",
                 "EXTENDED PSEUDOELEMENT",
+                "PSEUDOCLASS",
+            ],
+            TokenKind::UnknownPseudo => &["UNKNOWN PSEUDOCLASS", "PSEUDOCLASS"],
+            TokenKind::LegacyPseudoElement => &[
+                "LEGACY PSEUDOELEMENT",
+                "EXTENDED PSEUDOCLASS",
                 "PSEUDOCLASS",
             ],
             TokenKind::Important => &["IMPORTANT"],
@@ -281,6 +291,29 @@ impl HeredocState {
             line.trim_end()
         };
         candidate == self.term
+    }
+
+    /// If `chars` starts with the heredoc terminator (including optional
+    /// leading tabs for `<<-` and trailing PHP `;`), return the index just
+    /// past the terminator and semicolons.
+    fn terminator_prefix_end(&self, chars: &[char]) -> Option<usize> {
+        let mut start = 0;
+        if self.dash {
+            while chars.get(start) == Some(&'\t') {
+                start += 1;
+            }
+        }
+        let term: Vec<char> = self.term.chars().collect();
+        if !chars[start..].starts_with(&term) {
+            return None;
+        }
+        let mut end = start + term.len();
+        if self.semicolon {
+            while chars.get(end) == Some(&';') {
+                end += 1;
+            }
+        }
+        Some(end)
     }
 }
 
@@ -456,12 +489,26 @@ pub struct Lexer {
     embedded_css: Option<Box<Lexer>>,
     /// Dedicated JavaScript lexer for `<script>` content in markup documents.
     embedded_js: Option<Box<Lexer>>,
+    /// Dedicated PHP lexer for `<?php … ?>` content in markup documents.
+    embedded_php: Option<Box<Lexer>>,
+    /// Whether PHP-specific `#` comments and `$variables` are recognised.
+    php_mode: bool,
 }
 
 impl Lexer {
     /// Build a lexer for `language`, or `None` for plain text (no highlighting).
     pub fn for_language(language: Language) -> Option<Lexer> {
         let kind = lexer_kind(language)?;
+        Self::build(language, kind, true)
+    }
+
+    /// Build the PHP code lexer (without HTML markup transitions), for PHP
+    /// code snippets such as Markdown fences.
+    pub fn for_php_code() -> Option<Lexer> {
+        Lexer::build(Language::from_name("php"), LexerKind::CLike, false)
+    }
+
+    fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
         let mut types = HashSet::new();
@@ -485,13 +532,20 @@ impl Lexer {
                 target.insert(word.to_string());
             }
         }
-        let embedded_css = if kind == LexerKind::Markup {
+        let embedded_css = if allow_embedded && kind == LexerKind::Markup {
             Lexer::for_language(Language::from_name("css")).map(Box::new)
         } else {
             None
         };
-        let embedded_js = if kind == LexerKind::Markup {
+        let embedded_js = if allow_embedded && kind == LexerKind::Markup {
             Lexer::for_language(Language::from_name("javascript.js")).map(Box::new)
+        } else {
+            None
+        };
+        let embedded_php = if allow_embedded && kind == LexerKind::Markup {
+            // The `php` document language uses Markup transitions; the
+            // sub-lexer for `<?php … ?>` content is always C-like code.
+            Lexer::build(Language::from_name("php"), LexerKind::CLike, false).map(Box::new)
         } else {
             None
         };
@@ -535,7 +589,7 @@ impl Lexer {
             rust_raw_string: language.name() == "rust",
             backtick_raw: matches!(
                 language.name(),
-                "go" | "d" | "javascript" | "typescript" | "javascript.js"
+                "go" | "d" | "javascript" | "typescript" | "javascript.js" | "php"
             ),
             swift_raw: language.name() == "swift",
             ruby_percent: language.name() == "ruby",
@@ -550,6 +604,8 @@ impl Lexer {
             case_ignored: false,
             embedded_css,
             embedded_js,
+            embedded_php,
+            php_mode: language.name() == "php" && kind == LexerKind::CLike,
         })
     }
 
@@ -617,6 +673,8 @@ impl Lexer {
             case_ignored,
             embedded_css: None,
             embedded_js: None,
+            embedded_php: None,
+            php_mode: false,
         }
     }
 
@@ -1271,6 +1329,19 @@ impl Lexer {
 
             // Preprocessor directives (`#include`, …) for C-like languages.
             if c == '#' && self.kind == LexerKind::CLike {
+                if self.php_mode {
+                    // PHP 8 attributes use `#[...]`; other `#` starts a line
+                    // comment.
+                    if chars.get(i + 1) == Some(&'[') {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                        prev_value = false;
+                        i += 1;
+                        continue;
+                    }
+                    tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                    i = n;
+                    continue;
+                }
                 let mut j = i + 1;
                 while j < n && chars[j].is_alphabetic() {
                     j += 1;
@@ -1349,6 +1420,24 @@ impl Lexer {
                 prev_value = false;
                 i = end;
                 continue;
+            }
+
+            // PHP variables (`$name`, `$$name`).
+            if self.php_mode && c == '$' {
+                let mut ident = i;
+                while ident < n && chars[ident] == '$' {
+                    ident += 1;
+                }
+                if ident > i && ident < n && is_ident_start(chars[ident]) {
+                    let mut j = ident + 1;
+                    while j < n && is_ident_continue(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Variable));
+                    prev_value = true;
+                    i = j;
+                    continue;
+                }
             }
 
             // Operators / delimiters.
@@ -1693,16 +1782,31 @@ impl Lexer {
             }
             if !in_decl && c == ':' && !prelude {
                 let double = i + 1 < n && chars[i + 1] == ':';
-                let mut j = i + if double { 2 } else { 1 };
+                let name_start = i + if double { 2 } else { 1 };
+                let mut j = name_start;
                 if j < n && is_css_ident_start(chars[j]) {
-                    let kind = if double {
-                        TokenKind::PseudoElement
-                    } else {
-                        TokenKind::Pseudo
-                    };
                     while j < n && is_css_ident_char(chars[j]) {
                         j += 1;
                     }
+                    let name: String = chars[name_start..j]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    // CSS's `type5` list (legacy pseudo-elements) is loaded
+                    // into `types`; CSS has no `type1` entries.
+                    let kind = if double {
+                        if self.types3.contains(&name) {
+                            TokenKind::PseudoElement
+                        } else {
+                            TokenKind::UnknownPseudo
+                        }
+                    } else if self.keywords2.contains(&name) {
+                        TokenKind::Pseudo
+                    } else if self.types.contains(&name) {
+                        TokenKind::LegacyPseudoElement
+                    } else {
+                        TokenKind::UnknownPseudo
+                    };
                     tokens.push(Token::new(i, j, kind));
                     i = j;
                     continue;
@@ -1878,7 +1982,7 @@ impl Lexer {
                     Embedded::None => unreachable!(),
                 };
                 let end = if was_php {
-                    find_seq(&chars, i, marker)
+                    find_php_close_tag(&chars, i, &state)
                 } else {
                     find_seq_ascii_case_insensitive(&chars, i, marker)
                 }
@@ -1927,7 +2031,30 @@ impl Lexer {
                                 );
                             }
                         }
-                        _ => self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens),
+                        Embedded::Php => {
+                            if let Some(php) = self.embedded_php.as_deref() {
+                                tokenize_embedded_with(
+                                    php,
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                    Embedded::Php,
+                                );
+                            } else {
+                                self.tokenize_embedded_code(
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                );
+                            }
+                        }
+                        Embedded::None => {
+                            self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens);
+                        }
                     }
                 }
                 if end < n {
@@ -2081,6 +2208,7 @@ impl Lexer {
                             3
                         };
                         tokens.push(Token::new(i, e, TokenKind::Keyword));
+                        state.reset_embedded_code_state();
                         state.embedded = Embedded::Php;
                         i = e;
                         continue;
@@ -2348,6 +2476,70 @@ impl Lexer {
         }
         (tokens, LexState::default())
     }
+}
+
+/// Find the next PHP closing tag `?>` at or after `start`, ignoring it inside
+/// single/double-quoted strings, heredoc bodies, and block comments. Line
+/// comments (`//`, `#`) do allow `?>` to close PHP, matching PHP semantics.
+fn find_php_close_tag(chars: &[char], start: usize, state: &LexState) -> Option<usize> {
+    if state.heredoc.is_active() {
+        let rel_end = state.heredoc.terminator_prefix_end(&chars[start..])?;
+        let end = start + rel_end;
+        let pos = find_seq(chars, end, "?>")?;
+        return chars[end..pos]
+            .iter()
+            .all(|ch| ch.is_whitespace())
+            .then_some(pos);
+    }
+    let n = chars.len();
+    let mut i = start;
+    let mut in_string = state.in_string;
+    let mut in_block_comment = state.in_block_comment;
+    while i < n {
+        if in_block_comment {
+            if starts_with(chars, i, "*/") {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = in_string {
+            if chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == quote {
+                in_string = None;
+            }
+            i += 1;
+            continue;
+        }
+        if starts_with(chars, i, "/*") {
+            in_block_comment = true;
+            i += 2;
+            continue;
+        }
+        if starts_with(chars, i, "//") || (chars[i] == '#' && chars.get(i + 1) != Some(&'[')) {
+            return find_seq(chars, i + 1, "?>");
+        }
+        if matches!(chars[i], '\'' | '"' | '`') {
+            in_string = Some(chars[i]);
+            i += 1;
+            continue;
+        }
+        if starts_with(chars, i, "<<<") && scan_heredoc(chars, i).is_some() {
+            // The heredoc body begins on the next line; `?>` on this line is
+            // part of the opener, not a closing tag.
+            return None;
+        }
+        if chars[i] == '?' && chars.get(i + 1) == Some(&'>') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Tokenize `chars[start..end]` with the dedicated embedded lexer `lexer`,
@@ -3358,12 +3550,25 @@ mod tests {
 
     #[test]
     fn html_embeds_php() {
-        let lexer = lexer("html");
-        let (tokens, state) = lexer.tokenize_line("<?php echo 1; // c", LexState::default());
+        let html = lexer("html");
+        let (tokens, state) = html.tokenize_line("<?php $x = 1; # note", LexState::default());
         assert_eq!(state.embedded, Embedded::Php);
         assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::CommentLine),
+            tokens.iter().any(|t| t.kind == TokenKind::Variable
+                && t.embedded == Embedded::Php
+                && t.start == 6
+                && t.end == 8),
             "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::CommentLine && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::Preprocessor),
+            "PHP # comment must not be a preprocessor: {tokens:?}"
         );
         assert!(
             tokens
@@ -3377,8 +3582,200 @@ mod tests {
             php_tokens.iter().all(|t| t.embedded == Embedded::Php),
             "{tokens:?}"
         );
-        let (_, state) = lexer.tokenize_line("?>", state);
+        let (_, state) = html.tokenize_line("?>", state);
         assert_eq!(state.embedded, Embedded::None);
+
+        // `?>` inside strings / block comments / heredoc bodies does not end
+        // the PHP block.
+        let line = "<p><?php $s = '?>'; $y = 2; ?></p>";
+        let (tokens, state) = html.tokenize_line(line, LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Char && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let line = "<?php /* ?> */ $x = 1; ?>";
+        let (tokens, state) = html.tokenize_line(line, LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = html.tokenize_line("?>", state);
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(state.heredoc.is_active());
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (tokens, state) = html.tokenize_line("EOT;", state);
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(!state.heredoc.is_active());
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (_, state) = html.tokenize_line("?>", state);
+        assert_eq!(state.embedded, Embedded::None);
+
+        // A heredoc terminator and `?>` on the same line end both the heredoc
+        // and the PHP block, leaving the following markup to HTML.
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (_, state) = html.tokenize_line("text", state);
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = html.tokenize_line("EOT; ?></p>", state);
+        assert!(!state.heredoc.is_active(), "{tokens:?}");
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Keyword
+                && t.embedded == Embedded::None
+                && t.start == 5
+                && t.end == 7),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
+        // Backtick strings and PHP attribute arguments containing `?>` do not
+        // end the PHP block.
+        let (tokens, state) =
+            html.tokenize_line("<?php $x = `echo \"?>\"`; ?>", LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (tokens, state) =
+            html.tokenize_line("<?php #[Foo(\"?>\")] $x = 1; ?>", LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+
+        // Both `//` and `#` comments plus `$variables` work in PHP sources.
+        let php = lexer("php");
+        let kinds = tokens_of(&php, "<?php echo $name; // line");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "echo".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Variable, "$name".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::CommentLine, "// line".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, "<?php # hash comment");
+        assert!(
+            kinds.contains(&(TokenKind::CommentLine, "# hash comment".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::Preprocessor),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, "<?php #[Route('/')]");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "#".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&php, "<?php $$name");
+        assert!(
+            kinds.contains(&(TokenKind::Variable, "$$name".into())),
+            "{kinds:?}"
+        );
+        // Standalone PHP files use markup transitions: HTML outside `<?php ?>`
+        // is not parsed as PHP code.
+        let (tokens, state) = php.tokenize_line("<?php $x = 1; ?>", LexState::default());
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        let (tokens, state) = php.tokenize_line("<p class=note>C# tips $word</p>", state);
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::CommentLine),
+            "{tokens:?}"
+        );
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::Variable),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Tag),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Attribute),
+            "{tokens:?}"
+        );
+        let (tokens, state) = php.tokenize_line("<?php $y = 2;", state);
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Variable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        // Variables are not recognised in other C-like languages.
+        let cpp = lexer("cpp");
+        assert!(
+            !tokens_of(&cpp, "$x")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::Variable)
+        );
     }
 
     #[test]
@@ -3443,7 +3840,8 @@ mod tests {
     #[test]
     fn php_heredoc() {
         let lexer = lexer("php");
-        let (_, state) = lexer.tokenize_line("$s = <<<EOT", LexState::default());
+        let (_, state) = lexer.tokenize_line("<?php $s = <<<EOT", LexState::default());
+        assert_eq!(state.embedded, Embedded::Php);
         assert!(state.heredoc.is_active(), "php heredoc should be active");
         let (tokens, state) = lexer.tokenize_line("  hello $name", state);
         assert_eq!(tokens[0].kind, TokenKind::String);
@@ -4365,6 +4763,8 @@ mod tests {
             case_ignored: false,
             embedded_css: None,
             embedded_js: None,
+            embedded_php: None,
+            php_mode: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -4729,6 +5129,50 @@ mod tests {
     }
 
     #[test]
+    fn css_pseudo_classes_and_elements_classify_known_legacy_and_unknown() {
+        let lexer = lexer("css");
+        let kinds = tokens_of(
+            &lexer,
+            "a:hover:before::before:after:unknown::unknown::selection",
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Pseudo, ":hover".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Pseudo, ":before".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::PseudoElement, "::before".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::PseudoElement, "::selection".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::LegacyPseudoElement, ":after".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::UnknownPseudo, ":unknown".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::UnknownPseudo, "::unknown".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "a:first-letter:first-line:HOVER");
+        for name in [":first-letter", ":first-line", ":HOVER"] {
+            assert!(
+                kinds.contains(&(TokenKind::Pseudo, name.into())),
+                "{name}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
     fn style_names_resolve_css_and_markup_styles() {
         let table = crate::style::StyleTable::embedded();
         let css = table.lexer("css").expect("css styles");
@@ -4741,6 +5185,16 @@ mod tests {
             css.first_of(TokenKind::Class.style_names())
                 .map(|style| style.name.as_str()),
             Some("CLASS")
+        );
+        assert_eq!(
+            css.first_of(TokenKind::UnknownPseudo.style_names())
+                .map(|style| style.name.as_str()),
+            Some("UNKNOWN PSEUDOCLASS")
+        );
+        assert_eq!(
+            css.first_of(TokenKind::LegacyPseudoElement.style_names())
+                .map(|style| style.name.as_str()),
+            Some("LEGACY PSEUDOELEMENT")
         );
         let html = table.lexer("html").expect("html styles");
         assert_eq!(
