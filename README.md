@@ -157,7 +157,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - Markdown プレビュー（View メニュー / Alt+P）: `pulldown-cmark` で CommonMark / GFM を解析し、左右分割ペインに描画（見出し・段落・太字 / 斜体 / 取り消し線・インラインコード・コードブロック（言語ラベル付き・言語別シンタックスハイライト）・引用・箇条書き（番号付き / タスクリスト / ネスト）・テーブル・水平線・リンク・画像実表示・インライン/ディスプレイ数式）。画像は文書ディレクトリ配下のローカルファイル（相対・絶対パス、`%XX` デコード対応）を表示し、ディレクトリ外・リモート URL・未対応スキーム・失敗時は代替テキスト（リモート画像は取得しない）。数式は `$...$` / `$$...$$` を `latex-rust`（STIX Two Math 同梱 OFL-1.1、dvipsnames LPPL-1.3c、通知は `THIRD-PARTY.md`）の SVG で描画し、未対応構文はコード表示へフォールバック。コードブロックはエディタのレクサーとスタイル（ユーザー上書き含む。スタイル定義の無い言語は内蔵フォールバック色）を再利用
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
-  - 印刷（File メニュー / Ctrl+P）: 文書を PDF（用紙 A4/Letter/Legal・フォントサイズ・余白・行番号・ヘッダー/フッター・フォームフィード改ページ・構文トークン色対応、自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`）。本文はエディタフォント、ヘッダー/フッターは設定フォントをシステムの TrueType フォントとして埋め込み（`/CIDFontType2` + `/FontFile2` + `/W` + `/ToUnicode`、グリフ ID 描画）、TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフは標準 PDF フォント/CJK Type0 へフォールバックする。ヘッダー/フッターは `$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)` を展開
+  - 印刷（File メニュー / Ctrl+P）: 文書を PDF（用紙 A4/Letter/Legal・フォントサイズ・余白・行番号・ヘッダー/フッター・フォームフィード改ページ・構文トークン色対応、自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`）。本文はエディタフォント、ヘッダー/フッターは設定フォントをシステムの TrueType フォントとして埋め込み（`/CIDFontType2` + `/FontFile2` + `/W` + `/ToUnicode`、グリフ ID 描画、使用グリフのみのサブセット）、TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフは標準 PDF フォント/CJK Type0 へフォールバックする。ヘッダー/フッターは `$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)` を展開
   - 印刷プレビュー（File メニュー）: 現在の印刷設定を反映した 1 ページ目（プレーンテキスト表示）とページ数をモーダルで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
@@ -207,7 +207,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
-  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。本文はエディタフォント、ヘッダー/フッターは設定フォントをシステムの TrueType フォントから検索して埋め込み、TTC/CFF/可変フォント/未検出や未収録グリフは標準 PDF フォント（Helvetica/Times/Courier 系 + Bold/Italic）または CJK Type0 へフォールバック。画面色 / 前景色白背景では構文トークン単位の前景色を反映。フォントサブセット化は未実装（フォントファイル全体を埋め込む）
+  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。本文はエディタフォント、ヘッダー/フッターは設定フォントをシステムの TrueType フォントから検索して埋め込み、TTC/CFF/可変フォント/未検出や未収録グリフは標準 PDF フォント（Helvetica/Times/Courier 系 + Bold/Italic）または CJK Type0 へフォールバック。画面色 / 前景色白背景では構文トークン単位の前景色を反映。本文字体は使用グリフのみの TrueType サブセット（グリフ ID 維持・複合グリフ構成要素を含む）を埋め込む
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
@@ -225,7 +225,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
     - Lexilla の完全移植: 汎用 5 トークナイザで 85/97 言語をカバー（言語固有の精度は上流に劣る）
     - 自動アップデート（上流の WinGUp / `gup.exe` 相当）: 不要と判断し未実装（`--version` と About のみ）
-    - 印刷のフォントサブセット（TrueType の実埋め込み・`/FontFile2`・`/W`・`/ToUnicode`・構文トークン色は実装済み。フォントファイル全体を埋め込み、使用グリフのみへの縮小は未実装。本文の折り返し・行送りは等幅グリッド基準のままで非等幅フォントでは実測幅と差が出る）
+    - 印刷の本文折り返し・行送り（TrueType の実埋め込み・使用グリフのみのサブセット・`/FontFile2`・`/W`・`/ToUnicode`・構文トークン色は実装済み。本文の折り返し・行送りは等幅グリッド基準のままで非等幅フォントでは実測幅と差が出る）
     - 検索の Boost.Regex 固有構文の完全互換（`fancy-regex` 未対応構文）
     - パラメータヒントの API XML は同梱せず、ユーザー配置の XML か文書内定義抽出を利用
 

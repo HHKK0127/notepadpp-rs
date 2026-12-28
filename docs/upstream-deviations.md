@@ -62,8 +62,9 @@
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
   ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
-  その他を CJK Type0 で描画する。フォントファイル全体を埋め込み、サブセット化は
-  未実装。printOption 0..3 は
+  その他を CJK Type0 で描画する。`/FontFile2` は使用グリフ（`.notdef`・複合グリフの
+  構成要素を含む）だけを残した TrueType サブセット（グリフ ID 維持、`post` 形式3、
+  可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を埋め込む。printOption 0..3 は
   Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
   PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
@@ -126,11 +127,13 @@
   Linux では Wayland/X11 とも GPU の dual-source blending 非対応時や非 Opaque
   ウィンドウでグレースケール描画のまま（上流の編集ビュー限定
   `SCI_SETFONTQUALITY` とは適用範囲が異なる）
-- 印刷のフォントサブセット化は未対応（フォントファイル全体の実埋め込みは実装済み）。
-  本文は `PrintContext::font_family` のエディタフォント、ヘッダー/フッターは
+- 本文は `PrintContext::font_family` のエディタフォント、ヘッダー/フッターは
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` 探索 +
   `ttf-parser` 解析）として `/CIDFontType2` + `/FontFile2` +
   `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` で埋め込み、グリフ ID で描画する。
+  `/FontFile2` は使用グリフ（`.notdef`・複合グリフの構成要素を再帰的に含む）だけを
+  残した TrueType サブセット（グリフ ID 維持、`post` 形式3、可能なら短縮 `loca`、
+  6 文字サブセットタグ+`+`）を生成し、失敗時はフォント全体へフォールバックする。
   TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）/
   未検出や未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
   `/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、ヘッダー/フッターは埋め込み
@@ -143,8 +146,8 @@
   printOption 0/3 では本文の構文トークンごとの前景色も反映する（`EditorView::
   print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから
   色ランを生成し、タブ展開・折り返し・改ページをまたいでも色を保持。1/2 は
-  単色）。残差はフォントサブセット化と、本文の折り返し・行送りが等幅グリッド
-  基準のままで非等幅フォントでは実測幅と差が出ること
+  単色）。残差は本文の折り返し・行送りが等幅グリッド基準のままで非等幅フォント
+  では実測幅と差が出ること
 ```
 
 ## 検索 / Find in Files
