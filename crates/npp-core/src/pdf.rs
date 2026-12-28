@@ -362,12 +362,6 @@ impl StandardFont {
             FontFamily::Courier => 600,
         }
     }
-
-    fn text_width(self, text: &str, size: i32) -> f32 {
-        text.chars()
-            .map(|ch| self.width_1000(ch) as f32 / 1000.0 * size as f32)
-            .sum()
-    }
 }
 
 // Standard-14 AFM advance widths in 1/1000 em for U+0020..=U+007E.
@@ -411,15 +405,19 @@ const TIMES_ITALIC_WIDTHS: [u16; 95] = [
     278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
 ];
 
+fn is_standard_encodable(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 0x7F || (0xA0..=0xFF).contains(&code)
+}
+
 /// Encode text for a standard PDF font's WinAnsiEncoding. Returns `None` for
 /// characters outside ASCII/Latin-1 so the caller can fall back to the CJK
 /// Type0 font.
 fn encode_standard_text(text: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        let code = ch as u32;
-        if code <= 0x7F || (0xA0..=0xFF).contains(&code) {
-            bytes.push(code as u8);
+        if is_standard_encodable(ch) {
+            bytes.push(ch as u8);
         } else {
             return None;
         }
@@ -516,16 +514,22 @@ impl EmbeddedFont {
         if face.is_variable() {
             return None;
         }
-        if let Some(os2) = tables.os2
-            && !os2.is_outline_embedding_allowed()
-        {
-            return None;
-        }
-        if matches!(
-            face.permissions(),
-            Some(ttf_parser::Permissions::Restricted)
-        ) {
-            return None;
+        if let Some(os2) = tables.os2 {
+            if !os2.is_outline_embedding_allowed() {
+                return None;
+            }
+            // PreviewAndPrint and Editable allow embedding for documents that
+            // are viewed/printed as-is; reject Restricted and malformed flags.
+            if !matches!(
+                os2.permissions(),
+                Some(
+                    ttf_parser::Permissions::Installable
+                        | ttf_parser::Permissions::PreviewAndPrint
+                        | ttf_parser::Permissions::Editable
+                )
+            ) {
+                return None;
+            }
         }
         let units_per_em = face.units_per_em() as f32;
         if units_per_em <= 0.0 {
@@ -616,15 +620,25 @@ impl PrintFonts {
                 let Some(info) = db.face(id) else {
                     continue;
                 };
-                let postscript = info.post_script_name.clone();
-                let Some((data, face_index)) =
-                    db.with_face_data(id, |data, face_index| (data.to_vec(), face_index))
-                else {
-                    continue;
-                };
-                if face_index != 0 {
+                let needs_bold = style & 1 != 0;
+                let needs_italic = style & 2 != 0;
+                if (needs_bold && info.weight.0 < 600)
+                    || (needs_italic && info.style == fontdb::Style::Normal)
+                {
                     continue;
                 }
+                let postscript = info.post_script_name.clone();
+                let Some(Some(data)) = db.with_face_data(id, |data, face_index| {
+                    if face_index != 0
+                        || data.starts_with(b"ttcf")
+                        || ttf_parser::fonts_in_collection(data).unwrap_or(1) > 1
+                    {
+                        return None;
+                    }
+                    Some(data.to_vec())
+                }) else {
+                    continue;
+                };
                 let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
                     continue;
                 };
@@ -950,7 +964,8 @@ impl TextRender<'_> {
         if text.is_empty() {
             return;
         }
-        if standard.is_some()
+        if embedded.is_none()
+            && standard.is_some()
             && let Some(bytes) = encode_standard_text(text)
         {
             self.buf.extend_from_slice(
@@ -970,25 +985,68 @@ impl TextRender<'_> {
             self.buf.extend_from_slice(b"> Tj\nET\n");
             return;
         }
-        if let Some(slot) = embedded {
-            self.buf
-                .extend_from_slice(format!("BT\n0 0 0 rg\n{:.2} {:.2} Td\n", x, y).as_bytes());
-            self.fg = 0;
-            self.font.clear();
-            self.emit(text, &[], 0, false, Some(slot));
+        let Some(slot) = embedded else {
+            self.buf.extend_from_slice(
+                format!(
+                    "BT\n0 0 0 rg\n/F1 {} Tf\n{:.2} {:.2} Td\n",
+                    self.size.max(1),
+                    x,
+                    y
+                )
+                .as_bytes(),
+            );
+            push_hex_tj(self.buf, text);
             self.buf.extend_from_slice(b"ET\n");
             return;
+        };
+        let embedded_resource = self.fonts.resource_name(slot);
+        self.buf
+            .extend_from_slice(format!("BT\n0 0 0 rg\n{:.2} {:.2} Td\n", x, y).as_bytes());
+        let mut current_resource = String::new();
+        let mut hex = String::new();
+        for ch in text.chars() {
+            let glyph_id = self.fonts.glyph(slot, ch);
+            let use_standard =
+                glyph_id.is_none() && standard.is_some() && is_standard_encodable(ch);
+            let resource = if glyph_id.is_some() {
+                embedded_resource.as_str()
+            } else if use_standard {
+                standard_resource
+            } else {
+                "F1"
+            };
+            if current_resource != resource {
+                if !hex.is_empty() {
+                    self.buf.push(b'<');
+                    self.buf.extend_from_slice(hex.as_bytes());
+                    self.buf.extend_from_slice(b"> Tj\n");
+                    hex.clear();
+                }
+                self.buf.extend_from_slice(
+                    format!("/{} {} Tf\n", resource, self.size.max(1)).as_bytes(),
+                );
+                current_resource.clear();
+                current_resource.push_str(resource);
+            }
+            match glyph_id {
+                Some(glyph_id) => {
+                    let _ = write!(&mut hex, "{:04X}", glyph_id);
+                }
+                None if use_standard => {
+                    let _ = write!(&mut hex, "{:02X}", ch as u32);
+                }
+                None => {
+                    for unit in encode_utf16_be(ch) {
+                        let _ = write!(&mut hex, "{:04X}", unit);
+                    }
+                }
+            }
         }
-        self.buf.extend_from_slice(
-            format!(
-                "BT\n0 0 0 rg\n/F1 {} Tf\n{:.2} {:.2} Td\n",
-                self.size.max(1),
-                x,
-                y
-            )
-            .as_bytes(),
-        );
-        push_hex_tj(self.buf, text);
+        if !hex.is_empty() {
+            self.buf.push(b'<');
+            self.buf.extend_from_slice(hex.as_bytes());
+            self.buf.extend_from_slice(b"> Tj\n");
+        }
         self.buf.extend_from_slice(b"ET\n");
     }
 }
@@ -1000,9 +1058,6 @@ fn measure_text_width(
     embedded: Option<usize>,
     fonts: &mut PrintFonts,
 ) -> f32 {
-    if let Some(font) = standard {
-        return font.text_width(text, size);
-    }
     let mut width = 0.0;
     for ch in text.chars() {
         if let Some(slot) = embedded
@@ -1015,6 +1070,12 @@ fn measure_text_width(
                 .copied()
                 .unwrap_or(1000);
             width += advance as f32 / 1000.0 * size as f32;
+            continue;
+        }
+        if let Some(font) = standard
+            && is_standard_encodable(ch)
+        {
+            width += font.width_1000(ch) as f32 / 1000.0 * size as f32;
             continue;
         }
         width += if ch.is_ascii() {
@@ -1334,22 +1395,27 @@ pub fn text_to_pdf_with_context_range(
     let catalog_num = doc.alloc();
     let pages_num = doc.alloc();
     let base_font_num = doc.alloc();
-    // Base CJK Type0 font with Identity-H encoding. Text encoded with this
-    // resource is written as UTF-16BE hex strings (fallback path).
+    // Base CJK Type0 font with UTF-16BE encoding. Text encoded with this
+    // resource is written as UTF-16BE hex strings and mapped to Adobe-Japan1
+    // CIDs by the standard predefined CMap (fallback path).
     doc.set(
         base_font_num,
-        b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H \
+        b"<< /Type /Font /Subtype /Type0 /Encoding /UniJIS-UTF16-H \
            /BaseFont /HeiseiMin-W3 \
-           /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 \
+           /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 \
              /BaseFont /HeiseiMin-W3 \
              /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 5 >> \
              /DW 1000 >>] \
         >>"
         .to_vec(),
     );
-    let mut embedded_nums = Vec::with_capacity(fonts.embedded.len());
+    let mut embedded_nums: Vec<Option<usize>> = Vec::with_capacity(fonts.embedded.len());
     for font in &fonts.embedded {
-        embedded_nums.push(emit_embedded_font(&mut doc, font));
+        if font.usage.unicode.is_empty() {
+            embedded_nums.push(None);
+        } else {
+            embedded_nums.push(Some(emit_embedded_font(&mut doc, font)));
+        }
     }
     let header_font = StandardFont::from_settings(&s.header_font_name, s.header_font_style);
     let footer_font = StandardFont::from_settings(&s.footer_font_name, s.footer_font_style);
@@ -1358,8 +1424,10 @@ pub fn text_to_pdf_with_context_range(
         format!("/F2 {}", header_font.dictionary()),
         format!("/F3 {}", footer_font.dictionary()),
     ];
-    for (index, &num) in embedded_nums.iter().enumerate() {
-        font_entries.push(format!("/F{} {} 0 R", 4 + index, num));
+    for (index, num) in embedded_nums.iter().enumerate() {
+        if let Some(num) = num {
+            font_entries.push(format!("/F{} {} 0 R", 4 + index, num));
+        }
     }
     let resources = format!("<< /Font << {} >> >>", font_entries.join(" "));
     let mut page_nums = Vec::with_capacity(content_streams.len());
@@ -1779,15 +1847,11 @@ fn content_stream(
         }
     }
     let body_slot = fonts.body;
-    let body_resource = body_slot
-        .map(|index| fonts.resource_name(index))
-        .unwrap_or_else(|| "F1".to_string());
-    // Body text.
+    // Body text. The font is selected on the first emitted run so an unused
+    // embedded font is neither emitted nor referenced.
     buf.extend_from_slice(
         format!(
-            "BT\n/{} {} Tf\n{:.1} TL\n{} {} {:.2} Td\n",
-            body_resource,
-            settings.font_size,
+            "BT\n{:.1} TL\n{} {} {:.2} Td\n",
             g.leading,
             rgb_fill(body_fg),
             settings.margin_left,
@@ -1802,7 +1866,7 @@ fn content_stream(
             fonts,
             size: settings.font_size,
             fg: body_fg,
-            font: body_resource,
+            font: String::new(),
         };
         for (i, line) in lines.iter().enumerate() {
             if i > 0 {
@@ -1855,11 +1919,7 @@ fn content_stream(
                 if text.is_empty() {
                     continue;
                 }
-                let standard = if header_slot.is_none() {
-                    encode_standard_text(&text).map(|_| header_font)
-                } else {
-                    None
-                };
+                let standard = Some(header_font);
                 let width = measure_text_width(
                     &text,
                     g.header_fs,
@@ -1887,11 +1947,7 @@ fn content_stream(
                 if text.is_empty() {
                     continue;
                 }
-                let standard = if footer_slot.is_none() {
-                    encode_standard_text(&text).map(|_| footer_font)
-                } else {
-                    None
-                };
+                let standard = Some(footer_font);
                 let width = measure_text_width(
                     &text,
                     g.footer_fs,
@@ -2379,7 +2435,11 @@ mod tests {
         assert_eq!(helv.width_1000('W'), 944);
         assert_eq!(helv.width_1000('é'), 556);
         assert_eq!(helv.width_1000('0'), 556);
-        assert!((helv.text_width("abc", 10) - 16.12).abs() < 0.001);
+        let abc_width: f32 = ['a', 'b', 'c']
+            .into_iter()
+            .map(|ch| helv.width_1000(ch) as f32 / 1000.0 * 10.0)
+            .sum();
+        assert!((abc_width - 16.12).abs() < 0.001);
         let bold = StandardFont::from_settings("Arial", 1);
         assert_eq!(bold.width_1000('b'), 611);
         let times = StandardFont::from_settings("Times New Roman", 0);
@@ -2545,6 +2605,114 @@ mod tests {
             .parse::<usize>()
             .expect("xref offset");
         assert!(pdf[offset..].starts_with(b"xref"));
+        let text = std::str::from_utf8(&pdf[offset..]).expect("xref text");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("xref"));
+        let header = lines.next().expect("xref subsection");
+        let mut fields = header.split_whitespace();
+        assert_eq!(fields.next(), Some("0"));
+        let count: usize = fields.next().expect("xref count").parse().expect("count");
+        assert!(count > 1);
+        let entries: Vec<&str> = lines.take(count).collect();
+        assert_eq!(entries.len(), count);
+        assert!(entries[0].starts_with("0000000000 65535 f"));
+        for (index, entry) in entries.iter().enumerate().skip(1) {
+            let mut fields = entry.split_whitespace();
+            let object_offset: usize = fields.next().unwrap().parse().unwrap();
+            assert_eq!(fields.next(), Some("00000"));
+            assert_eq!(fields.next(), Some("n"));
+            let prefix = format!("{index} 0 obj");
+            assert!(
+                pdf[object_offset..].starts_with(prefix.as_bytes()),
+                "object {index} offset points to the wrong object"
+            );
+        }
+    }
+
+    fn os2_table(data: &[u8]) -> Option<(usize, u16)> {
+        if data.len() < 12 {
+            return None;
+        }
+        let tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        for index in 0..tables {
+            let record = 12 + index * 16;
+            if record + 16 > data.len() {
+                return None;
+            }
+            if &data[record..record + 4] == b"OS/2" {
+                let offset =
+                    u32::from_be_bytes(data[record + 8..record + 12].try_into().ok()?) as usize;
+                if offset + 10 > data.len() {
+                    return None;
+                }
+                let version = u16::from_be_bytes([data[offset], data[offset + 1]]);
+                return Some((offset, version));
+            }
+        }
+        None
+    }
+
+    fn find_embedding_font_with_os2(
+        required: &[char],
+        min_version: u16,
+    ) -> Option<(String, Vec<u8>, usize, u16)> {
+        let db = system_font_database();
+        for info in db.faces() {
+            let Some((family, _)) = info.families.first() else {
+                continue;
+            };
+            for id in resolve_font_candidates(db, family, 0) {
+                let Some(resolved) = db.face(id) else {
+                    continue;
+                };
+                let Some(Some(data)) = db.with_face_data(id, |data, index| {
+                    if index != 0 || data.starts_with(b"ttcf") {
+                        return None;
+                    }
+                    Some(data.to_vec())
+                }) else {
+                    continue;
+                };
+                let Some(font) = EmbeddedFont::from_bytes(data, &resolved.post_script_name) else {
+                    continue;
+                };
+                let Some((os2, version)) = os2_table(&font.data) else {
+                    continue;
+                };
+                if version < min_version {
+                    continue;
+                }
+                let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
+                    continue;
+                };
+                let covers = |ch: char| face.glyph_index(ch).is_some_and(|glyph| glyph.0 != 0);
+                if required.iter().all(|&ch| covers(ch)) {
+                    return Some((family.clone(), font.data.clone(), os2, version));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn rejects_restricted_bitmap_only_and_malformed_os2_flags() {
+        let Some((family, data, os2, _version)) = find_embedding_font_with_os2(&['A'], 2) else {
+            return;
+        };
+        assert!(EmbeddedFont::from_bytes(data.clone(), &family).is_some());
+
+        let mut restricted = data.clone();
+        restricted[os2 + 8..os2 + 10].copy_from_slice(&0x0002u16.to_be_bytes());
+        assert!(EmbeddedFont::from_bytes(restricted, &family).is_none());
+
+        let mut bitmap_only = data.clone();
+        bitmap_only[os2 + 8..os2 + 10].copy_from_slice(&0x0200u16.to_be_bytes());
+        assert!(EmbeddedFont::from_bytes(bitmap_only, &family).is_none());
+
+        let mut malformed = data;
+        malformed[os2..os2 + 2].copy_from_slice(&3u16.to_be_bytes());
+        malformed[os2 + 8..os2 + 10].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert!(EmbeddedFont::from_bytes(malformed, &family).is_none());
     }
 
     #[test]
@@ -2579,7 +2747,73 @@ mod tests {
             let _ = write!(expected, "{:04X}", glyph);
         }
         assert!(s.contains(&format!("<{expected}> Tj")), "{family}");
-        assert!(s.contains("<0048>"), "ToUnicode H mapping missing");
+        let h_glyph = face.glyph_index('H').unwrap().0;
+        assert!(
+            s.contains(&format!("<{h_glyph:04X}> <0048>")),
+            "ToUnicode H mapping missing"
+        );
+    }
+
+    #[test]
+    fn page_range_embeds_only_selected_page_glyphs() {
+        let Some((family, _)) = find_embedding_font(&['A', 'B'], &[]) else {
+            return;
+        };
+        let context = PrintContext {
+            font_family: Some(&family),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let mut text = String::new();
+        for index in 0..71 {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push(if index < 61 { 'A' } else { 'B' });
+        }
+        let pdf = text_to_pdf_with_context_range(
+            &text,
+            "range-fonts",
+            &context,
+            Some(&settings),
+            Some(PrintPageRange::new(Some(2), Some(2))),
+        );
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/FontFile2"), "{family}");
+        assert!(s.contains("/Count 1"), "{s}");
+        let start = s.find("beginbfchar").expect("ToUnicode bfchar");
+        let end = s[start..]
+            .find("endbfchar")
+            .map(|index| start + index)
+            .unwrap_or(s.len());
+        let cmap = &s[start..end];
+        assert!(cmap.contains("<0042>"), "selected glyph B missing: {cmap}");
+        assert!(
+            !cmap.contains("<0041>"),
+            "unselected glyph A leaked: {cmap}"
+        );
+    }
+
+    #[test]
+    fn unused_body_font_is_not_embedded() {
+        let Some((family, _)) = find_embedding_font(&['A'], &[]) else {
+            return;
+        };
+        let context = PrintContext {
+            font_family: Some(&family),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("", "empty", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(!s.contains("/FontFile2"), "{family}: {s}");
+        assert!(!s.contains("/F4 "), "{family}: {s}");
     }
 
     #[test]

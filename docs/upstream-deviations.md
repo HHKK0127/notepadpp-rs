@@ -57,11 +57,13 @@
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` で探索、
   `ttf-parser` で解析）として埋め込む（`/Type0` + `/CIDFontType2` +
   `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、テキストは
-  グリフ ID）。TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフは安全に
-  フォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`）、ヘッダー/フッターは
-  標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic、
-  ASCII/Latin-1 は WinAnsiEncoding）または CJK Type0 で描画する。
-  フォントファイル全体を埋め込み、サブセット化は未実装。printOption 0..3 は
+  グリフ ID）。TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted /
+  bitmap-only）/未検出や未収録グリフは安全にフォールバックし、本文は標準 CJK
+  Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
+  ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
+  （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
+  その他を CJK Type0 で描画する。フォントファイル全体を埋め込み、サブセット化は
+  未実装。printOption 0..3 は
   Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
   PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
@@ -129,10 +131,12 @@
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` 探索 +
   `ttf-parser` 解析）として `/CIDFontType2` + `/FontFile2` +
   `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` で埋め込み、グリフ ID で描画する。
-  TTC/CFF/可変フォント/埋め込み制限/未検出や未収録グリフはフォールバックし、
-  本文は標準 CJK Type0（`/HeiseiMin-W3`）、ヘッダー/フッターは標準 PDF Type1
-  フォント（Helvetica / Times / Courier 系 + Bold/Italic、ASCII/Latin-1 は
-  WinAnsiEncoding）または CJK Type0 で描画する。printOption 0..3 は
+  TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）/
+  未検出や未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
+  `/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、ヘッダー/フッターは埋め込み
+  フォントに無い Latin-1 を標準 PDF Type1 フォント（Helvetica / Times / Courier 系
+  + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、その他を CJK Type0 で描画する。
+  printOption 0..3 は
   Scintilla と同じ意味（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）で
   PDF のページ背景・本文色・行番号色へ反映し、ヘッダー/フッターは常に黒で描画する。
   用紙・フォントサイズは config.xml の Print 要素に存在しないため JSON のみ。
