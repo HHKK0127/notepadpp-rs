@@ -9,6 +9,7 @@ Supported MenuItemName values (notepad++ names):
   Open in Default Viewer, Rename..., Move to Recycle Bin, Reload from Disk,
   Print..., Read-Only on Current Document, Read-Only Attribute in Windows,
   Copy Current Full File Path, Copy Current Filename, Copy Current Dir. Path,
+  Copy Document ID (port extension; not in upstream default menu),
   Move to Start, Move to End, Move to Other View, Clone to Other View,
   Move to New Instance, Open in New Instance, Apply Color 1..5, Remove Color.
   id="44048" = Pin/Unpin Tab, id="0" = separator.
@@ -30,5 +31,7 @@ Unsupported items are ignored.
     <Item id="0"/>
     <Item FolderName="Copy to Clipboard" MenuEntryName="Edit" MenuItemName="Copy Current Full File Path"/>
     <Item FolderName="Copy to Clipboard" MenuEntryName="Edit" MenuItemName="Copy Current Filename"/>
+    <!-- Port extension: copy the current tab's Doc ID (not shown in the default menu). -->
+    <Item FolderName="Copy to Clipboard" MenuEntryName="Edit" MenuItemName="Copy Document ID"/>
   </TabContextMenu>
 </NotepadPlus>

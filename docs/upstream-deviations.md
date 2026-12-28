@@ -25,12 +25,6 @@
   drawTopBar / reduce / tabCompactLabelLen）
 ```
 
-### 残差（未実装）
-
-```text
-- 既定メニューの独自扱いを一部維持（カスタム tabContextMenu.xml の Doc ID 対応）
-```
-
 ## 設定 / Preferences
 
 ### 一致させた項目・既定値
@@ -221,6 +215,10 @@
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
 - エディタフォントを config.json で保持（上流は stylers.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし
+- 文書 ID はステータスバーに表示する。既定のタブ右クリックメニューは上流と同じく
+  Doc ID 項目を含めないが、カスタム `tabContextMenu.xml` で
+  `MenuItemName="Copy Document ID"` を指定した場合のみ移植版拡張として
+  Copy Document ID を追加できる
 - Markdown プレビューは独自機能で、画像は文書ディレクトリ配下のローカル
   ファイルのみ（`../`・絶対パスでの外参照と http/https 等のリモートは
   安全・プライバシー上表示しない）、数式は `latex-rust` の SVG（未対応構文は

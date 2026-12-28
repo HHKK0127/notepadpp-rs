@@ -49,7 +49,6 @@ enum TabMenuAction {
     CopyFullPath(usize),
     CopyFilename(usize),
     CopyDirPath(usize),
-    #[allow(dead_code)]
     CopyDocId(usize),
     MoveToStart(usize),
     MoveToEnd(usize),
@@ -1242,7 +1241,7 @@ impl NotepadApp {
     fn tab_menu_rows(&self, index: usize, cx: &Context<Self>) -> Vec<MenuRow> {
         let default_rows = self.tab_menu_top_rows(index, cx);
         if let Some(custom) = &self.tab_menu_custom {
-            self.custom_tab_menu_rows(custom, &default_rows)
+            self.custom_tab_menu_rows(index, custom, &default_rows)
         } else {
             default_rows
         }
@@ -1264,11 +1263,13 @@ impl NotepadApp {
 
     fn custom_tab_menu_rows(
         &self,
+        index: usize,
         items: &[npp_core::TabContextMenuItem],
         default_rows: &[MenuRow],
     ) -> Vec<MenuRow> {
         let mut lookup = std::collections::HashMap::new();
         collect_menu_lookup(default_rows, &mut lookup);
+        insert_custom_extensions(index, self.loc.get("tabmenu.copy_doc_id"), &mut lookup);
         let mut top: Vec<MenuRow> = Vec::new();
         for item in items {
             if item.is_separator() {
@@ -1629,6 +1630,23 @@ fn collect_menu_lookup(
     }
 }
 
+/// Port-specific menu rows available to custom `tabContextMenu.xml` files via
+/// `MenuItemName` even though upstream's default menu does not show them.
+fn insert_custom_extensions(
+    index: usize,
+    copy_doc_id_label: &str,
+    lookup: &mut std::collections::HashMap<&'static str, MenuRow>,
+) {
+    lookup.insert(
+        "copy_doc_id",
+        MenuRow::item(
+            copy_doc_id_label.to_string(),
+            true,
+            TabMenuAction::CopyDocId(index),
+        ),
+    );
+}
+
 fn action_key(action: TabMenuAction) -> &'static str {
     match action {
         TabMenuAction::Close(_) => "close",
@@ -1763,5 +1781,43 @@ fn move_to_trash(path: &std::path::Path) -> std::io::Result<()> {
         Err(std::io::Error::other(format!(
             "powershell recycle exited with {status}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_copy_document_id_maps_to_extension_key() {
+        let items = npp_core::parse_tab_context_menu(
+            r#"<TabContextMenu><Item MenuEntryName="Edit" MenuItemName="Copy Document ID"/></TabContextMenu>"#,
+        )
+        .unwrap();
+        assert_eq!(xml_item_key(&items[0]), Some("copy_doc_id"));
+        let unknown = npp_core::parse_tab_context_menu(
+            r#"<TabContextMenu><Item MenuItemName="No Such Command"/></TabContextMenu>"#,
+        )
+        .unwrap();
+        assert_eq!(xml_item_key(&unknown[0]), None);
+    }
+
+    #[test]
+    fn custom_extensions_expose_copy_document_id_row() {
+        let mut lookup = std::collections::HashMap::new();
+        insert_custom_extensions(3, "Copy Document ID", &mut lookup);
+        match lookup.get("copy_doc_id").expect("copy_doc_id row") {
+            MenuRow::Item {
+                label,
+                action,
+                enabled,
+                ..
+            } => {
+                assert_eq!(label, "Copy Document ID");
+                assert!(matches!(action, TabMenuAction::CopyDocId(3)));
+                assert!(*enabled);
+            }
+            _ => panic!("expected item row"),
+        }
     }
 }

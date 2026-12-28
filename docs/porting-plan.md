@@ -310,6 +310,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
 
+### M34: カスタム tabContextMenu.xml の Doc ID 拡張
+- 既定のタブ右クリックメニューは上流と同じく Doc ID 項目を含めないまま、カスタム `tabContextMenu.xml` の `MenuItemName="Copy Document ID"` を移植版拡張として解決できるよう、カスタムメニュー構築時の lookup に `copy_doc_id` 行（`TabMenuAction::CopyDocId`）を注入する。`ItemNameAs` によるラベル上書き、`FolderName` による既存/新規サブメニュー配置、`id="0"` 区切りに対応し、未指定なら既定メニューに現れない。
+- テストで XML の `Copy Document ID` キー解決、未知項目の無視、拡張行のアクション/ラベルを検証。`docs/tabContextMenu.example.xml` に移植版拡張の例を追記。
+
 ### M33: スムーズフォントと仮想空白の実描画
 - **スムーズフォント**: `editing_smooth_font`（config.xml `smoothFont`）を起動時と設定 Apply 時に GPUI の `App::set_text_rendering_mode` へ反映（有効時 `Subpixel`、無効時 `PlatformDefault`）。GPUI の設定はアプリ全体かつプラットフォーム依存で、Linux では Wayland/X11 とも GPU の dual-source blending 非対応時、および非 Opaque ウィンドウではグレースケールのままになる。上流の編集ビュー限定 `SCI_SETFONTQUALITY` とは適用範囲が異なる。
 - **仮想空白**: `editing_virtual_space`（config.xml `virtualSpace`）を `EditorView::set_virtual_space` へ反映し、`EditorState` に `anchor_virtual` / `head_virtual` を追加。Scintilla `SCVS_USERACCESSIBLE | SCVS_RECTANGULARSELECTION` 相当として、行末を越える右移動・クリック・上下移動の列保持・Shift 選択・純仮想選択のコピー/カット/削除、Alt+ドラッグ矩形選択の仮想列（設定 OFF でも矩形選択は仮想列可）、仮想位置からの入力・IME 置換・改行・貼り付け・自動補完時の空白実体化（単一キャレットでは必要空白を同じ編集に含め 1 回の Undo にまとまる）に対応。矩形選択のコピー/入力は行末より右の列を空白でパディングし、キャレット・選択・矩形選択・ステータスバー列・横スクロール追従を仮想列で描画する。
