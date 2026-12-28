@@ -104,11 +104,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - プラグイン API（`npp-plugin` 新設）: Rust ネイティブの `Plugin` トレイト / `PluginRegistry` / `PluginContext`（本文テキスト・ファイル名・言語・選択範囲）。コマンドは Plugins メニューから実行し本文を変換。同梱プラグインは Whitespace（末尾/先頭トリム、タブ⇔スペース）、Sort（昇順/降順/重複除去）、Case（UPPER/lower/Title）、Line Tools（行番号付与/行逆順/空行削除）。動的 `.so` 読み込みは M13 で実装
 - セッション保存・復元（`npp-core::session`）: タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なし起動時に復元。未保存タブ本文も切り詰めず全文を保持し、パスは非UTF-8も含めて復元できる。設定「Remember last session」に連動
 - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 7 秒）。別インスタンスが稼働中または `--new-instance` のウィンドウは共有セッション/バックアップを読み書きしない
-- X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み、X11 実機のランタイム検証は未実施（CI にビルド検証ジョブあり）
+- X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 実環境（WSLg Xwayland `DISPLAY=:0`）で `--features x11` ビルドを起動し、ウィンドウ表示（`notepadpp-rs` ウィンドウ）・キー入力・Ctrl+S によるファイル保存を確認済み（CI にビルド検証ジョブあり）
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
 - 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
 - 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`、アイコン・バージョン情報埋め込み）で生成。関連付けテンプレート `.reg` も同梱
-- 未対応（持ち越し）: X11 の実機（ランタイム）検証
 
 ### M7: 持ち越し機能（完了）
 - word wrap 本体: 可視行（visual row）モデルに統一し、折り返し時もスクロール・キャレット・マウス位置・選択・検索ハイライト・行番号が正しく動作
@@ -148,10 +147,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - タブ操作: ピン留め・タブ色のサイクル・幅に応じた複数行折り返し
 - ドキュメントマップの改良: 行長の横棒から代表行テキストの縮小描画へ
 
-### M13: プラグイン・配布の完成（完了。実機検証は持ち越し）
+### M13: プラグイン・配布の完成（完了）
 - 動的プラグイン: `~/.config/notepadpp-rs/plugins/*.so` を `libloading` で読み込み、C ABI（`npp_plugin_vtable`）で実行。例プラグイン `plugins/reverse` を同梱
 - 配布: `scripts/package-tarball.sh` で tarball を生成、`packaging/` に `.desktop` と SVG アイコン、`.github/workflows/release.yml` で `v*` タグ時に Release へ添付、`npp-app` に `[package.metadata.deb]`
-- Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証。Windows は実機で GUI 起動を確認、X11 の実機検証は持ち越し
+- Win32 / X11: `--features windows` / `--features x11` を追加し、CI の `windows-build` / `x11-build` でコンパイルを検証。Windows は実機で GUI 起動を確認、X11 は WSLg Xwayland 上で起動・入力・保存を確認
 
 ### M14: Lexilla 相当のレクサー本格移植（完了）
 - 全21段の subtask を実装。Lexilla 相当の字句解析をカバー。
@@ -263,7 +262,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   配布は `scripts/package-tarball.sh`（tarball）・`cargo-deb`・AppImage（linuxdeploy 等）を想定し、
   `release.yml` が `v*` タグで Release へ添付する。`--features x11` / `--features windows`
   （`gpui/windows-manifest`）で各バックエンドを有効化し、CI の `x11-build` / `windows-build` が
-  コンパイルを検証する（実機のランタイム検証は持ち越し）。
+  コンパイルを検証する。X11 は WSLg Xwayland で起動・入力・保存を確認済み、Windows は実機で
+  GUI 起動を確認済み（Windows の ACL/ショートカット/印刷/シェル統合/関連付けは個別検証が残る）。
 - **Markdown プレビュー**: 上流 Notepad++ に Markdown プレビューは無いため、`marktext` の分割ペインレビューを参考にした独自機能。本文は `pulldown-cmark` のイベント列を `npp-ui::markdown_preview` の `MdBlock` / `Run`（インライン書式は `TextRun` のフォントウェイト・斜体・下線・背景色）へ変換し、GPUI 要素として描画する。WYSIWYG ではなく、ソースを編集する左ペインと読み取り専用の右ペインの分割表示。
 - **ライセンス**: 上流コードの翻訳・移植部分は GPL-3.0-or-later を継承。各ファイル冒頭に上流の参照元をコメントで明記する。
 
@@ -394,7 +394,6 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **常に手前（always on top）**: GPUI 0.3.0 に API が無い。
 - **Windows 統合（ファイル関連付け・シェル統合）**: Windows 実機での検証が必要。
 - **Windows コード署名**: EXE / インストーラは未署名（証明書と Secrets の準備待ち）。
-- **X11 実機検証**: CI の `x11-build` でコンパイルのみ検証済み（ランタイムは未検証）。
 - **上流プラグインの DLL 互換**: Win32/C++ ABI のため非現実的。Rust/C ABI のみ対応。
 - **SFTP / クラウド（Cloud Link）**: `ssh2` 等の依存追加が必要。
 - **自動アップデート（WinGUp 相当）**: 不要と判断し未実装（`--version` と About のみ）。
