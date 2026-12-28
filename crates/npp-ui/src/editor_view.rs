@@ -3781,6 +3781,36 @@ impl Render for EditorView {
 // ---- markdown preview ----------------------------------------------------
 
 impl EditorView {
+    /// Build per-source-line syntax foreground runs for PDF printing.
+    ///
+    /// Spans are aligned with `text.split('\n')` (after stripping a trailing
+    /// `\r`) and use the same lexer/style overrides as the on-screen editor.
+    pub fn print_syntax_lines(&self, text: &str) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
+        let language = self.state.language();
+        let lexer = self
+            .udl
+            .as_ref()
+            .map(Lexer::for_udl)
+            .or_else(|| Lexer::for_language(language));
+        let base_style = self
+            .udl
+            .as_ref()
+            .map(LexerStyle::from_udl)
+            .or_else(|| StyleTable::embedded().lexer(language.lexer()).cloned());
+        let overridden = base_style.as_ref().and_then(|base| {
+            self.style_overrides.get(language.lexer()).map(|overrides| {
+                let mut style = base.clone();
+                style.apply_overrides(overrides);
+                style
+            })
+        });
+        let lexer_style = overridden.as_ref().or(base_style.as_ref());
+        let Some(lexer) = lexer else {
+            return Vec::new();
+        };
+        build_print_syntax_lines(text, &lexer, lexer_style)
+    }
+
     fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
         let text = self.state.text();
         let base_dir = self.state.path().and_then(|path| path.parent());
@@ -5025,6 +5055,52 @@ impl Element for EditorElement {
     }
 }
 
+/// Build per-line foreground runs for printing using the given lexer/style.
+fn build_print_syntax_lines(
+    text: &str,
+    lexer: &Lexer,
+    lexer_style: Option<&LexerStyle>,
+) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
+    let mut state = LexState::default();
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let n = line.chars().count();
+        let (tokens, next) = lexer.tokenize_line(line, state);
+        state = next;
+        let mut colors: Vec<Option<u32>> = vec![None; n];
+        for token in tokens {
+            let start = token.start.min(n);
+            let end = token.end.min(n);
+            if end <= start {
+                continue;
+            }
+            let Some(fg) = lexer_style
+                .and_then(|style| style.first_of(token.kind.style_names()))
+                .and_then(|style| style.fg_color)
+            else {
+                continue;
+            };
+            let color = theme::adapt_syntax_color(fg);
+            for slot in &mut colors[start..end] {
+                *slot = Some(color);
+            }
+        }
+        let mut spans: Vec<npp_core::pdf::PrintSpan> = Vec::new();
+        for color in colors {
+            if let Some(last) = spans.last_mut()
+                && last.color == color
+            {
+                last.chars += 1;
+            } else {
+                spans.push(npp_core::pdf::PrintSpan { chars: 1, color });
+            }
+        }
+        lines.push(spans);
+    }
+    lines
+}
+
 /// One coloured piece of a line (character range).
 struct RunSeg {
     start: usize,
@@ -5460,6 +5536,23 @@ mod tests {
             // byte length of the signature.
             let _ = call_tip_styled_text(&text, font.clone(), normal, highlight);
         }
+    }
+
+    #[test]
+    fn print_syntax_lines_include_token_colors_and_cover_each_line() {
+        let lexer = Lexer::for_language(Language::from_name("rust")).expect("rust lexer");
+        let style = StyleTable::embedded().lexer("rust");
+        let text = "fn main() {\n    let x = 1;\n}\n";
+        let lines = build_print_syntax_lines(text, &lexer, style);
+        assert_eq!(lines.len(), 4);
+        let counts: Vec<usize> = lines
+            .iter()
+            .map(|spans| spans.iter().map(|s| s.chars).sum())
+            .collect();
+        assert_eq!(counts, vec![11, 14, 1, 0]);
+        assert!(lines[0].iter().any(|span| span.color.is_some()));
+        assert!(lines[1].iter().any(|span| span.color.is_some()));
+        assert!(lines[3].is_empty());
     }
 
     #[test]

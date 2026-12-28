@@ -21,6 +21,17 @@
 
 use std::path::Path;
 
+/// One foreground-colour run for the body text of a source line.
+///
+/// `chars` counts Unicode scalar values (the same units used by the editor
+/// lexer). `color` overrides the default body foreground for `printOption`
+/// 0 (screen colours) and 3 (colour on white); `None` keeps the body colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrintSpan {
+    pub chars: usize,
+    pub color: Option<u32>,
+}
+
 /// Header/footer expansion context and screen palette used by `printOption`.
 #[derive(Debug, Clone, Copy)]
 pub struct PrintContext<'a> {
@@ -33,6 +44,9 @@ pub struct PrintContext<'a> {
     pub screen_fg: u32,
     pub screen_bg: u32,
     pub line_number_fg: u32,
+    /// Optional per-source-line syntax highlight runs (aligned with
+    /// `text.split('\n')`). Only modes 0 and 3 apply these foreground colours.
+    pub syntax_lines: Option<&'a [Vec<PrintSpan>]>,
 }
 
 impl Default for PrintContext<'_> {
@@ -45,6 +59,7 @@ impl Default for PrintContext<'_> {
             screen_fg: 0x000000,
             screen_bg: 0xFFFFFF,
             line_number_fg: 0x606060,
+            syntax_lines: None,
         }
     }
 }
@@ -547,7 +562,7 @@ pub fn text_to_pdf_with_context_range(
     let s = settings.cloned().unwrap_or_default().sanitized();
     let source_lines = text.split('\n').count().max(1);
     let g = PageGeometry::new(&s, source_lines);
-    let all_pages = layout_pages(text, &s, &g);
+    let all_pages = layout_pages(text, &s, &g, context.syntax_lines);
     let total_pages = all_pages.len().max(1);
     let selected = range
         .map(|range| range.select(total_pages))
@@ -645,10 +660,13 @@ pub fn preview_first_page(
     let s = settings.clone().sanitized();
     let source_lines = text.split('\n').count().max(1);
     let g = PageGeometry::new(&s, source_lines);
-    let pages = layout_pages(text, &s, &g);
+    let pages = layout_pages(text, &s, &g, context.syntax_lines);
     let total_pages = pages.len().max(1);
     let total_lines = pages.iter().map(Vec::len).sum();
-    let first = pages.first().cloned().unwrap_or_default();
+    let first: Vec<String> = pages
+        .first()
+        .map(|lines| lines.iter().map(|line| line.text.clone()).collect())
+        .unwrap_or_default();
     let mut out = String::new();
     if g.header_present {
         let line = header_footer_line(&s, true, 1, title, context);
@@ -774,29 +792,97 @@ fn expand_tokens(template: &str, page: usize, title: &str, context: &PrintContex
     out
 }
 
-fn layout_pages(text: &str, settings: &PrintSettings, g: &PageGeometry) -> Vec<Vec<String>> {
-    let mut pages: Vec<Vec<String>> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyledLine {
+    text: String,
+    /// Foreground override per character in `text` (aligned with `text`).
+    colors: Vec<Option<u32>>,
+}
+
+impl StyledLine {
+    fn plain(text: String) -> Self {
+        let count = text.chars().count();
+        Self {
+            text,
+            colors: vec![None; count],
+        }
+    }
+}
+
+fn colors_for_source_line(line: &str, spans: Option<&Vec<PrintSpan>>) -> Vec<Option<u32>> {
+    let n = line.chars().count();
+    let Some(spans) = spans else {
+        return vec![None; n];
+    };
+    let mut colors = Vec::with_capacity(n);
+    for span in spans {
+        for _ in 0..span.chars {
+            colors.push(span.color);
+        }
+    }
+    colors.resize(n, None);
+    colors
+}
+
+fn split_styled_on(chars: Vec<(char, Option<u32>)>, split: char) -> Vec<Vec<(char, Option<u32>)>> {
+    let mut parts = vec![Vec::new()];
+    for item in chars {
+        if item.0 == split {
+            parts.push(Vec::new());
+        } else {
+            parts.last_mut().expect("parts is non-empty").push(item);
+        }
+    }
+    parts
+}
+
+fn layout_pages(
+    text: &str,
+    settings: &PrintSettings,
+    g: &PageGeometry,
+    syntax_lines: Option<&[Vec<PrintSpan>]>,
+) -> Vec<Vec<StyledLine>> {
+    let mut pages: Vec<Vec<StyledLine>> = Vec::new();
+    let mut current: Vec<StyledLine> = Vec::new();
     let mut line_no = 0usize;
     let mut pending_break = false;
-    let emit = |line: String, pages: &mut Vec<Vec<String>>, current: &mut Vec<String>| {
-        if current.len() >= g.lines_per_page {
-            pages.push(std::mem::take(current));
-        }
-        current.push(line);
-    };
-    let flush = |pages: &mut Vec<Vec<String>>, current: &mut Vec<String>| {
+    let emit =
+        |line: StyledLine, pages: &mut Vec<Vec<StyledLine>>, current: &mut Vec<StyledLine>| {
+            if current.len() >= g.lines_per_page {
+                pages.push(std::mem::take(current));
+            }
+            current.push(line);
+        };
+    let flush = |pages: &mut Vec<Vec<StyledLine>>, current: &mut Vec<StyledLine>| {
         if !current.is_empty() {
             pages.push(std::mem::take(current));
         }
     };
-    for raw in text.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw).replace('\t', "    ");
+    for (source_index, raw) in text.split('\n').enumerate() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
         line_no += 1;
-        let normalized: Vec<String> = if settings.form_feed_page_break {
-            raw.split('\x0C').map(str::to_string).collect()
+        let source_colors =
+            colors_for_source_line(raw, syntax_lines.and_then(|lines| lines.get(source_index)));
+        let mut styled: Vec<(char, Option<u32>)> = Vec::with_capacity(raw.chars().count());
+        for (index, ch) in raw.chars().enumerate() {
+            let color = source_colors.get(index).copied().flatten();
+            if ch == '\t' {
+                for _ in 0..4 {
+                    styled.push((' ', color));
+                }
+            } else {
+                styled.push((ch, color));
+            }
+        }
+        let normalized: Vec<Vec<(char, Option<u32>)>> = if settings.form_feed_page_break {
+            split_styled_on(styled, '\x0C')
         } else {
-            vec![raw.replace('\x0C', " ")]
+            vec![
+                styled
+                    .into_iter()
+                    .map(|(ch, color)| (if ch == '\x0C' { ' ' } else { ch }, color))
+                    .collect(),
+            ]
         };
         let last_part = normalized.len().saturating_sub(1);
         for (part_index, part) in normalized.iter().enumerate() {
@@ -811,18 +897,29 @@ fn layout_pages(text: &str, settings: &PrintSettings, g: &PageGeometry) -> Vec<V
                 pending_break = true;
                 continue;
             }
-            let chunks = wrap_chunks(part, g.chars_per_line);
+            let chunks = wrap_styled_chunks(part, g.chars_per_line);
             for (chunk_index, chunk) in chunks.into_iter().enumerate() {
                 let first_of_source_line = part_index == 0 && chunk_index == 0;
+                let chunk_text: String = chunk.iter().map(|(ch, _)| *ch).collect();
+                let chunk_colors: Vec<Option<u32>> =
+                    chunk.iter().map(|(_, color)| *color).collect();
                 let line = if g.gutter_width > 0 {
-                    if first_of_source_line {
+                    let prefix = if first_of_source_line {
                         let digits = g.gutter_width.saturating_sub(1);
-                        format!("{line_no:>digits$} {chunk}")
+                        format!("{line_no:>digits$} ")
                     } else {
-                        format!("{}{chunk}", " ".repeat(g.gutter_width))
-                    }
+                        " ".repeat(g.gutter_width)
+                    };
+                    let mut text = prefix;
+                    text.push_str(&chunk_text);
+                    let mut colors = vec![None; g.gutter_width];
+                    colors.extend(chunk_colors);
+                    StyledLine { text, colors }
                 } else {
-                    chunk
+                    StyledLine {
+                        text: chunk_text,
+                        colors: chunk_colors,
+                    }
                 };
                 emit(line, &mut pages, &mut current);
             }
@@ -830,21 +927,17 @@ fn layout_pages(text: &str, settings: &PrintSettings, g: &PageGeometry) -> Vec<V
     }
     flush(&mut pages, &mut current);
     if pages.is_empty() {
-        pages.push(vec![String::new()]);
+        pages.push(vec![StyledLine::plain(String::new())]);
     }
     pages
 }
 
-fn wrap_chunks(line: &str, cpl: usize) -> Vec<String> {
+fn wrap_styled_chunks(chars: &[(char, Option<u32>)], cpl: usize) -> Vec<Vec<(char, Option<u32>)>> {
     let cpl = cpl.max(1);
-    if line.is_empty() {
-        return vec![String::new()];
+    if chars.is_empty() {
+        return vec![Vec::new()];
     }
-    let chars: Vec<char> = line.chars().collect();
-    chars
-        .chunks(cpl)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
+    chars.chunks(cpl).map(|chunk| chunk.to_vec()).collect()
 }
 
 /// Number of text lines per page for the default layout (A4, 50pt margins, 10pt).
@@ -891,7 +984,7 @@ fn write_obj(out: &mut Vec<u8>, offsets: &mut [usize], num: usize, body: &[u8]) 
 }
 
 fn content_stream(
-    lines: &[String],
+    lines: &[StyledLine],
     page_num: usize,
     title: &str,
     context: &PrintContext<'_>,
@@ -958,22 +1051,43 @@ fn content_stream(
         )
         .as_bytes(),
     );
+    let syntax_enabled = matches!(settings.print_option, 0 | 3) && context.syntax_lines.is_some();
+    let mut current_fg = body_fg;
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             buf.extend_from_slice(b"T*\n");
         }
         if g.gutter_width > 0 {
-            let mut chars = line.chars();
-            let prefix: String = chars.by_ref().take(g.gutter_width).collect();
-            let rest: String = chars.collect();
+            let prefix: String = line.text.chars().take(g.gutter_width).collect();
+            let rest: String = line.text.chars().skip(g.gutter_width).collect();
             buf.extend_from_slice(format!("{}\n", rgb_fill(gutter_fg)).as_bytes());
             push_hex_tj(&mut buf, &prefix);
             buf.extend_from_slice(format!("{}\n", rgb_fill(body_fg)).as_bytes());
+            current_fg = body_fg;
+            let rest_colors = if line.colors.len() > g.gutter_width {
+                &line.colors[g.gutter_width..]
+            } else {
+                &[]
+            };
             if !rest.is_empty() {
-                push_hex_tj(&mut buf, &rest);
+                push_body_runs(
+                    &mut buf,
+                    &rest,
+                    rest_colors,
+                    body_fg,
+                    syntax_enabled,
+                    &mut current_fg,
+                );
             }
         } else {
-            push_hex_tj(&mut buf, line);
+            push_body_runs(
+                &mut buf,
+                &line.text,
+                &line.colors,
+                body_fg,
+                syntax_enabled,
+                &mut current_fg,
+            );
         }
     }
     buf.extend_from_slice(b"ET\n");
@@ -1034,6 +1148,51 @@ enum TextAnchor {
     Left,
     Center,
     Right,
+}
+
+fn push_body_runs(
+    buf: &mut Vec<u8>,
+    text: &str,
+    colors: &[Option<u32>],
+    default_color: u32,
+    syntax_enabled: bool,
+    current_fg: &mut u32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let mut run = String::new();
+    let mut run_color = default_color;
+    let flush = |buf: &mut Vec<u8>, run: &mut String, color: u32, current_fg: &mut u32| {
+        if run.is_empty() {
+            return;
+        }
+        if *current_fg != color {
+            buf.extend_from_slice(format!("{}\n", rgb_fill(color)).as_bytes());
+            *current_fg = color;
+        }
+        push_hex_tj(buf, run);
+        run.clear();
+    };
+    for (index, ch) in text.chars().enumerate() {
+        let color = if syntax_enabled {
+            colors
+                .get(index)
+                .copied()
+                .flatten()
+                .unwrap_or(default_color)
+        } else {
+            default_color
+        };
+        if run.is_empty() {
+            run_color = color;
+        } else if color != run_color {
+            flush(buf, &mut run, run_color, current_fg);
+            run_color = color;
+        }
+        run.push(ch);
+    }
+    flush(buf, &mut run, run_color, current_fg);
 }
 
 fn push_text_at(
@@ -1324,16 +1483,17 @@ mod tests {
         let source_lines = text.split('\n').count().max(1);
         let g = PageGeometry::new(&settings, source_lines);
         assert_eq!(g.gutter_width, 3);
-        let pages = layout_pages(&text, &settings, &g);
+        let pages = layout_pages(&text, &settings, &g, None);
         assert_eq!(pages.len(), 2, "{pages:?}");
-        assert_eq!(pages[0][9], "10 l10");
-        assert!(pages[1][0].starts_with("   "));
-        assert_eq!(pages[1][0].trim_start(), "tail");
+        assert_eq!(pages[0][9].text, "10 l10");
+        assert!(pages[1][0].text.starts_with("   "));
+        assert_eq!(pages[1][0].text.trim_start(), "tail");
         for page in &pages {
             for line in page {
                 assert!(
-                    line.chars().count() <= g.chars_per_line + g.gutter_width,
-                    "line too wide: {line:?}"
+                    line.text.chars().count() <= g.chars_per_line + g.gutter_width,
+                    "line too wide: {:?}",
+                    line.text
                 );
             }
         }
@@ -1592,6 +1752,80 @@ mod tests {
                 inverted_light(0x778899)
             )
         );
+    }
+
+    #[test]
+    fn syntax_foreground_colors_are_printed_in_modes_0_and_3() {
+        let spans = vec![vec![
+            PrintSpan {
+                chars: 2,
+                color: Some(0x0000FF),
+            },
+            PrintSpan {
+                chars: 1,
+                color: None,
+            },
+            PrintSpan {
+                chars: 4,
+                color: Some(0x008000),
+            },
+            PrintSpan {
+                chars: 2,
+                color: None,
+            },
+        ]];
+        let context = PrintContext {
+            screen_fg: 0x111111,
+            screen_bg: 0xF0F0F0,
+            line_number_fg: 0x606060,
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        for option in [0u8, 3] {
+            let settings = PrintSettings {
+                line_numbers: false,
+                print_option: option,
+                ..PrintSettings::default()
+            };
+            let pdf = text_to_pdf_with_context("fn main()", "t", &context, Some(&settings));
+            let s = String::from_utf8_lossy(&pdf);
+            assert!(s.contains(&rgb_fill(0x0000FF)), "option {option}: {s}");
+            assert!(s.contains(&rgb_fill(0x008000)), "option {option}: {s}");
+            assert!(s.contains(&hex_text("fn")), "option {option}: {s}");
+            assert!(s.contains(&hex_text("main")), "option {option}: {s}");
+            assert!(s.contains(&hex_text("()")), "option {option}: {s}");
+        }
+        let black = PrintSettings {
+            line_numbers: false,
+            print_option: 2,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("fn main()", "t", &context, Some(&black));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(!s.contains(&rgb_fill(0x0000FF)), "{s}");
+        assert!(!s.contains(&rgb_fill(0x008000)), "{s}");
+        assert!(s.contains(&hex_text("fn main()")), "{s}");
+    }
+
+    #[test]
+    fn syntax_span_colors_follow_tab_expansion() {
+        let spans = vec![vec![PrintSpan {
+            chars: 2,
+            color: Some(0xFF0000),
+        }]];
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            print_option: 3,
+            ..PrintSettings::default()
+        };
+        let pdf = text_to_pdf_with_context("\tX", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains(&rgb_fill(0xFF0000)), "{s}");
+        assert!(s.contains(&hex_text("    X")), "{s}");
     }
 
     #[test]

@@ -308,7 +308,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - ヘッダー/フッターフォント名・スタイルを標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic）へマップし、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は CJK Type0 フォールバックで描画。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
 - printOption 0..3 を反映（0=画面色、1=InvertLight、2=黒/白、3=前景色/白背景）。ページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒。画面色はテーマの editor_fg/editor_bg/gutter_fg を渡す。
-- 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。printOption 0/3 は本文の前景色がテーマ単色で、シンタックストークン単位の構文色は未反映。
+- 構文トークン色: `PrintContext::syntax_lines`（`PrintSpan`）を追加し、`EditorView::print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから行ごとの前景色ランを生成。printOption 0/3 では PDF 本文をトークン色で描画し（タブ展開・折り返し・フォームフィード改ページでも色を保持）、1/2 は単色にする。テストでモード 0/3 の色反映・モード 2 の無視・タブ展開を検証。
+- 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。
 
 ### M35: パラメータヒント（関数シグネチャ情報）
 - `npp-core::signatures` を追加し、上流 `autoCompletion/<lang>.xml` 形式（`Environment` / `KeyWord func="yes"` / `Overload` / `Param`）のパーサと `<config_dir>/{autoCompletion,APIs}/<lang>.xml` ローダを実装。`<Environment>` の `ignoreCase` / `startFunc` / `stopFunc` / `paramSeparator` / `terminal` / `additionalWordChar` を解釈し、前後括弧・文字列・ネスト・終端を上流 `FunctionCallTip.cpp` と同じ規則で解析する `call_context_at`、引数数からオーバーロードを選ぶ `choose_overload_index`、現在の引数を強調したシグネチャを組み立てる `format_call_tip` を追加。

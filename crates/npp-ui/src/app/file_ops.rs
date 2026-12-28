@@ -652,6 +652,7 @@ impl NotepadApp {
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd");
         let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy");
         let time = super::search_actions::format_datetime_local("HH:mm");
+        let syntax_lines = view.read(cx).print_syntax_lines(&text);
         let context = npp_core::pdf::PrintContext {
             file_path: source_path.as_deref(),
             short_date: &short_date,
@@ -660,6 +661,7 @@ impl NotepadApp {
             screen_fg: theme::editor_fg(),
             screen_bg: theme::editor_bg(),
             line_number_fg: theme::gutter_fg(),
+            syntax_lines: Some(&syntax_lines),
         };
         let pdf = npp_core::pdf::text_to_pdf_with_context_range(
             &text,
@@ -737,6 +739,7 @@ impl NotepadApp {
             screen_fg: theme::editor_fg(),
             screen_bg: theme::editor_bg(),
             line_number_fg: theme::gutter_fg(),
+            syntax_lines: None,
         };
         let preview =
             npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);

@@ -157,7 +157,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - ドキュメントマップ（Ctrl+Shift+M / View メニュー）: 代表行のテキストを縮小描画（160 バケット、4px）し、クリックでその行へジャンプ。表示中の範囲をインジケータで表示
   - Markdown プレビュー（View メニュー / Alt+P）: `pulldown-cmark` で CommonMark / GFM を解析し、左右分割ペインに描画（見出し・段落・太字 / 斜体 / 取り消し線・インラインコード・コードブロック（言語ラベル付き・言語別シンタックスハイライト）・引用・箇条書き（番号付き / タスクリスト / ネスト）・テーブル・水平線・リンク・画像実表示・インライン/ディスプレイ数式）。画像は文書ディレクトリ配下のローカルファイル（相対・絶対パス、`%XX` デコード対応）を表示し、ディレクトリ外・リモート URL・未対応スキーム・失敗時は代替テキスト（リモート画像は取得しない）。数式は `$...$` / `$$...$$` を `latex-rust`（STIX Two Math 同梱 OFL-1.1、dvipsnames LPPL-1.3c、通知は `THIRD-PARTY.md`）の SVG で描画し、未対応構文はコード表示へフォールバック。コードブロックはエディタのレクサーとスタイル（ユーザー上書き含む。スタイル定義の無い言語は内蔵フォールバック色）を再利用
   - ズーム（View メニュー / Ctrl+=・Ctrl+-・Ctrl+0 / Ctrl+ホイール）: エディタのフォントと行高を 40%〜400% で拡大縮小
-  - 印刷（File メニュー / Ctrl+P）: 文書を PDF（用紙 A4/Letter/Legal・フォントサイズ・余白・行番号・ヘッダー/フッター・フォームフィード改ページ対応、自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）。ヘッダー/フッターは `$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)` を展開
+  - 印刷（File メニュー / Ctrl+P）: 文書を PDF（用紙 A4/Letter/Legal・フォントサイズ・余白・行番号・ヘッダー/フッター・フォームフィード改ページ・構文トークン色対応、自動折り返し・複数ページ）へ書き出してシステムのビューアで開く（`npp-core::pdf`、依存なし）。ヘッダー/フッターは `$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)` を展開
   - 印刷プレビュー（File メニュー）: 現在の印刷設定を反映した 1 ページ目とページ数をモーダルで表示
   - カラムエディタ（Alt+C）: `npp-editor::insert_column` で選択行の同一カラムに文字列を挿入。`\i` で連番（開始値・増分を指定）
   - マクロ記録・再生（Ctrl+Shift+R / Ctrl+Shift+P）
@@ -206,7 +206,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Unix はユーザー専用ランタイムディレクトリの短いハッシュ名ソケット（`0o600`）を使用し、長い設定パスでも `sun_path` 上限に当たらない
   - リモートファイルブラウザ（FTP、View メニュー「Remote Files」）
     - クイック接続フォーム（名前・ホスト・ユーザー・パスワード）で接続プロファイルを保存・接続。ディレクトリ一覧・移動（enter / up）、ファイルのダウンロード（タブで開く）・アップロード・削除。`npp-core::remote`（`remote-connections.json` に平文で保存。パスワードはマスターパスワードで暗号化しないので注意）。SFTP / クラウドは未対応。平文 FTP のみ（FTPS/TLS 非対応）。操作結果は重要度別（情報・成功・警告・エラー）のバナーで表示
-  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。ヘッダー/フッターは標準 PDF フォントへ代替し、非 Latin-1 は CJK フォールバック。フォントファイルの実埋め込みと構文トークン単位の色分けは未対応
+  - 印刷設定（File → Print）: 用紙サイズ（A4 / Letter / Legal）・フォントサイズ・余白・行番号・フォームフィード改ページ・ページ範囲・ヘッダー/フッター（テキスト・フォント名・Bold/Italic・サイズ）・印刷オプション（画面色 / InvertLight / 黒白 / 前景色白背景）をダイアログで指定し PDF へ反映（`npp-core::pdf::PrintSettings`）。ヘッダー/フッターは標準 PDF フォントへ代替し、非 Latin-1 は CJK フォールバック。画面色 / 前景色白背景では構文トークン単位の前景色を反映。フォントファイルの実埋め込みは未対応
   - テーマ切替（Display → Theme）: ライト・ダーク・システム追従。`npp-core::config::ThemeMode`、`npp-ui::theme::Palette`。ダーク時は構文色を Oklab 明度で持ち上げ（色相・彩度を保つ、`npp-ui::oklab`）
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
