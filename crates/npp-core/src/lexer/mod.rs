@@ -343,29 +343,24 @@ impl HeredocState {
         self.active
     }
 
-    /// Whether `line` is the terminator (optionally tab-stripped).
+    /// Whether `line` starts with the heredoc terminator.
     pub fn is_terminator(&self, line: &str) -> bool {
-        let line = line.trim_end_matches(['\r', '\n']);
-        let line = if self.semicolon {
-            line.trim_end().trim_end_matches(';')
-        } else {
-            line.trim_end()
-        };
-        let candidate = if self.dash {
-            line.trim_start_matches('\t').trim_end()
-        } else {
-            line.trim_end()
-        };
-        candidate == self.term
+        let chars: Vec<char> = line.trim_end_matches(['\r', '\n']).chars().collect();
+        self.terminator_end(&chars).is_some()
     }
 
-    /// If `chars` starts with the heredoc terminator (including optional
-    /// leading tabs for `<<-` and trailing PHP `;`), return the index just
-    /// past the terminator and semicolons.
-    fn terminator_prefix_end(&self, chars: &[char]) -> Option<usize> {
+    /// If `chars` starts with the heredoc terminator, return the index just
+    /// past it (including leading indentation). `<<-` allows leading tabs;
+    /// PHP heredocs allow leading spaces/tabs and any non-identifier token
+    /// after the terminator (`EOT;`, `EOT);`, ...).
+    fn terminator_end(&self, chars: &[char]) -> Option<usize> {
         let mut start = 0;
         if self.dash {
             while chars.get(start) == Some(&'\t') {
+                start += 1;
+            }
+        } else if self.semicolon {
+            while chars.get(start).is_some_and(|ch| matches!(*ch, ' ' | '\t')) {
                 start += 1;
             }
         }
@@ -373,13 +368,17 @@ impl HeredocState {
         if !chars[start..].starts_with(&term) {
             return None;
         }
-        let mut end = start + term.len();
+        let end = start + term.len();
         if self.semicolon {
-            while chars.get(end) == Some(&';') {
-                end += 1;
+            if chars.get(end).is_some_and(|ch| is_ident_continue(*ch)) {
+                return None;
             }
+            Some(end)
+        } else if chars[end..].iter().all(|ch| ch.is_whitespace()) {
+            Some(end)
+        } else {
+            None
         }
-        Some(end)
     }
 }
 
@@ -561,6 +560,8 @@ pub struct Lexer {
     php_mode: bool,
     /// Keywords from `substyle1`..`substyle8`, indexed 0..8.
     substyles: [HashSet<String>; 8],
+    /// Whether identifiers may start with/contain `.` (R).
+    dot_identifiers: bool,
 }
 
 impl Lexer {
@@ -690,6 +691,7 @@ impl Lexer {
             embedded_php,
             php_mode: language.name() == "php" && kind == LexerKind::CLike,
             substyles,
+            dot_identifiers: language.name() == "r",
         })
     }
 
@@ -760,6 +762,7 @@ impl Lexer {
             embedded_php: None,
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
+            dot_identifiers: false,
         }
     }
 
@@ -840,14 +843,19 @@ impl Lexer {
                 continue;
             }
             // Continue a heredoc from a previous line: the whole line is a
-            // string until the terminator line.
+            // string until the terminator line. PHP flexible heredocs may
+            // continue with code after the terminator on the same line.
             if state.heredoc.is_active() {
-                let terminated = state.heredoc.is_terminator(line);
+                if let Some(end) = state.heredoc.terminator_end(&chars) {
+                    if end > 0 {
+                        tokens.push(Token::new(0, end, TokenKind::String));
+                    }
+                    state.heredoc = HeredocState::default();
+                    i = end;
+                    continue;
+                }
                 if n > 0 {
                     tokens.push(Token::new(0, n, TokenKind::String));
-                }
-                if terminated {
-                    state.heredoc = HeredocState::default();
                 }
                 return (tokens, state);
             }
@@ -1247,9 +1255,16 @@ impl Lexer {
             }
 
             // Identifiers and keywords.
-            if is_ident_start(c) {
+            let dot_ident_start = self.dot_identifiers
+                && c == '.'
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|ch| is_ident_start(*ch) || *ch == '.');
+            if is_ident_start(c) || dot_ident_start {
                 let mut j = i + 1;
-                while j < n && is_ident_continue(chars[j]) {
+                while j < n
+                    && (is_ident_continue(chars[j]) || (self.dot_identifiers && chars[j] == '.'))
+                {
                     j += 1;
                 }
                 let word: String = chars[i..j].iter().collect();
@@ -2587,13 +2602,13 @@ impl Lexer {
 /// comments (`//`, `#`) do allow `?>` to close PHP, matching PHP semantics.
 fn find_php_close_tag(chars: &[char], start: usize, state: &LexState) -> Option<usize> {
     if state.heredoc.is_active() {
-        let rel_end = state.heredoc.terminator_prefix_end(&chars[start..])?;
+        let rel_end = state.heredoc.terminator_end(&chars[start..])?;
         let end = start + rel_end;
-        let pos = find_seq(chars, end, "?>")?;
-        return chars[end..pos]
-            .iter()
-            .all(|ch| ch.is_whitespace())
-            .then_some(pos);
+        let mut rest_state = state.clone();
+        rest_state.heredoc = HeredocState::default();
+        rest_state.in_string = None;
+        rest_state.in_block_comment = false;
+        return find_php_close_tag(chars, end, &rest_state);
     }
     let n = chars.len();
     let mut i = start;
@@ -3769,6 +3784,54 @@ mod tests {
             "{tokens:?}"
         );
 
+        // Flexible PHP heredoc: indented terminator may be followed by code
+        // or a closing tag on the same line.
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (_, state) = html.tokenize_line("  body", state);
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = html.tokenize_line("    EOT . \"!\";", state);
+        assert!(!state.heredoc.is_active(), "{tokens:?}");
+        assert_eq!(state.embedded, Embedded::Php);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String
+                && t.embedded == Embedded::Php
+                && t.start == 0
+                && t.end == 7),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Operator && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Php && t.start > 7),
+            "{tokens:?}"
+        );
+
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        let (_, state) = html.tokenize_line("  body", state);
+        let (tokens, state) = html.tokenize_line("  EOT; ?></p>", state);
+        assert!(!state.heredoc.is_active(), "{tokens:?}");
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::QuestionMark
+                && t.embedded == Embedded::Php
+                && t.start == 7
+                && t.end == 9),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
         // Backtick strings and PHP attribute arguments containing `?>` do not
         // end the PHP block.
         let (tokens, state) =
@@ -3875,11 +3938,25 @@ mod tests {
             kinds.contains(&(TokenKind::Keyword, "TRUE".into())),
             "{kinds:?}"
         );
-        // R `substyle1` built-in objects.
+        // R `substyle1` built-in objects, including dot-prefixed/containing
+        // identifiers.
         let r = lexer("r");
         let kinds = tokens_of(&r, "LETTERS + pi");
         assert!(
             kinds.contains(&(TokenKind::Substyle(1), "LETTERS".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, ".ArgsEnv + ..deparseOpts + month.abb");
+        for name in [".ArgsEnv", "..deparseOpts", "month.abb"] {
+            assert!(
+                kinds.contains(&(TokenKind::Substyle(1), name.into())),
+                "{name}: {kinds:?}"
+            );
+        }
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Operator && text == "."),
             "{kinds:?}"
         );
         // Standalone PHP files use markup transitions: HTML outside `<?php ?>`
@@ -4922,6 +4999,7 @@ mod tests {
             embedded_php: None,
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
+            dot_identifiers: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
