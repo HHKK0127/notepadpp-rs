@@ -8,6 +8,7 @@ pub mod helpers;
 pub mod macros;
 pub mod markdown_preview;
 pub mod oklab;
+pub mod syntax;
 pub mod text_input;
 pub mod theme;
 

@@ -16,10 +16,11 @@ use gpui::{
     TextRun, UnderlineStyle, div, img, px, relative, rgb,
 };
 use npp_core::{
-    Language, LanguageTable, LexState, Lexer, LexerStyle, StyleTable, TokenKind, UserStyles,
+    Embedded, Language, LanguageTable, LexState, Lexer, StyleTable, TokenKind, UserStyles,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
+use crate::syntax::SyntaxStyles;
 use crate::theme;
 
 /// Render a Markdown document into a GPUI element tree.
@@ -1270,7 +1271,10 @@ fn language_for_fence(info: &str) -> Option<Language> {
     Some(Language::from_name(&def.name))
 }
 
-fn highlight_code_segments(lang: Option<&str>, text: &str) -> Vec<(usize, usize, TokenKind)> {
+fn highlight_code_segments(
+    lang: Option<&str>,
+    text: &str,
+) -> Vec<(usize, usize, TokenKind, Embedded)> {
     let Some(language) = lang.and_then(language_for_fence) else {
         return Vec::new();
     };
@@ -1286,7 +1290,12 @@ fn highlight_code_segments(lang: Option<&str>, text: &str) -> Vec<(usize, usize,
         let (tokens, next) = lexer.tokenize_line(lex_line, state);
         state = next;
         for token in tokens {
-            out.push((token.start + offset, token.end + offset, token.kind));
+            out.push((
+                token.start + offset,
+                token.end + offset,
+                token.kind,
+                token.embedded,
+            ));
         }
         offset += line.chars().count();
         if index + 1 < lines.len() {
@@ -1341,12 +1350,11 @@ fn fallback_token_weight(kind: TokenKind) -> (FontWeight, FontStyle) {
 
 fn code_token_format(
     kind: Option<TokenKind>,
-    lexer_style: Option<&LexerStyle>,
+    embedded: Embedded,
+    styles: &SyntaxStyles<'_>,
     default_rgb: u32,
 ) -> (u32, FontWeight, FontStyle) {
-    if let Some(style) =
-        kind.and_then(|kind| lexer_style.and_then(|ls| ls.first_of(kind.style_names())))
-    {
+    if let Some(style) = kind.and_then(|kind| styles.style(kind, embedded)) {
         return (
             style
                 .fg_color
@@ -1367,7 +1375,7 @@ fn code_token_format(
     // Built-in fallback colors apply only when the language has no style
     // table entry at all; unresolved token kinds in a known lexer keep the
     // default foreground color, matching the editor.
-    if lexer_style.is_none()
+    if !styles.has_base()
         && let Some(kind) = kind
     {
         let (weight, font_style) = fallback_token_weight(kind);
@@ -1395,6 +1403,7 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
             })
     });
     let lexer_style = overridden.as_ref().or(base_style);
+    let styles = SyntaxStyles::new(lexer_style, env.user_styles);
     let segments = if language.is_some() {
         highlight_code_segments(lang, text)
     } else {
@@ -1429,12 +1438,14 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
                         runs: &mut Vec<TextRun>,
                         start: usize,
                         end: usize,
-                        kind: Option<TokenKind>| {
+                        kind: Option<TokenKind>,
+                        embedded: Embedded| {
         if end <= start {
             return;
         }
         let slice = &text[char_offsets[start]..char_offsets[end]];
-        let (rgb_color, weight, font_style) = code_token_format(kind, lexer_style, default_rgb);
+        let (rgb_color, weight, font_style) =
+            code_token_format(kind, embedded, &styles, default_rgb);
         out_text.push_str(slice);
         runs.push(TextRun {
             len: slice.len(),
@@ -1452,20 +1463,27 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
         });
     };
     let mut pos = 0usize;
-    for &(start, end, kind) in &segments {
+    for &(start, end, kind, embedded) in &segments {
         let start = start.min(total_chars);
         let end = end.min(total_chars);
         if start > pos {
-            push_segment(&mut out_text, &mut runs, pos, start, None);
+            push_segment(&mut out_text, &mut runs, pos, start, None, Embedded::None);
             pos = start;
         }
         if end > pos {
-            push_segment(&mut out_text, &mut runs, pos, end, Some(kind));
+            push_segment(&mut out_text, &mut runs, pos, end, Some(kind), embedded);
             pos = end;
         }
     }
     if pos < total_chars {
-        push_segment(&mut out_text, &mut runs, pos, total_chars, None);
+        push_segment(
+            &mut out_text,
+            &mut runs,
+            pos,
+            total_chars,
+            None,
+            Embedded::None,
+        );
     }
     if out_text.is_empty() {
         out_text.push(' ');
@@ -2037,7 +2055,7 @@ mod tests {
         assert!(
             js_segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::TemplateString),
+                .any(|(_, _, kind, _)| *kind == TokenKind::TemplateString),
             "{js_segments:?}"
         );
         let js_style = StyleTable::embedded()
@@ -2055,6 +2073,17 @@ mod tests {
                 .map(|style| style.name.as_str()),
             Some("SYMBOLS")
         );
+        let html_segments =
+            highlight_code_segments(Some("html"), "<style>.top { color: red; }</style>");
+        assert!(
+            html_segments.iter().any(|(_, _, kind, embedded)| {
+                *kind == TokenKind::Class && *embedded == Embedded::Style
+            }),
+            "{html_segments:?}"
+        );
+        assert!(html_segments.iter().any(|(_, _, kind, embedded)| {
+            *kind == TokenKind::TagEnd && *embedded == Embedded::None
+        }));
         assert_eq!(language_for_fence("py").map(|l| l.name()), Some("python"));
         assert_eq!(language_for_fence("rust").map(|l| l.name()), Some("rust"));
         assert_eq!(language_for_fence("klingon"), None);
@@ -2064,17 +2093,17 @@ mod tests {
         assert!(
             segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::Keyword)
+                .any(|(_, _, kind, _)| *kind == TokenKind::Keyword)
         );
         assert!(
             segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::Number)
+                .any(|(_, _, kind, _)| *kind == TokenKind::Number)
         );
         assert!(
             segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::CommentLine)
+                .any(|(_, _, kind, _)| *kind == TokenKind::CommentLine)
         );
         assert!(highlight_code_segments(None, text).is_empty());
         assert!(highlight_code_segments(Some("text"), text).is_empty());
@@ -2088,17 +2117,17 @@ mod tests {
         assert!(
             md_segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::Keyword)
+                .any(|(_, _, kind, _)| *kind == TokenKind::Keyword)
         );
         assert!(
             md_segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::String)
+                .any(|(_, _, kind, _)| *kind == TokenKind::String)
         );
         assert!(
             md_segments
                 .iter()
-                .any(|(_, _, kind)| *kind == TokenKind::Operator)
+                .any(|(_, _, kind, _)| *kind == TokenKind::Operator)
         );
         assert_ne!(
             theme::adapt_syntax_color(fallback_token_color(TokenKind::Keyword, 0)),
@@ -2108,12 +2137,42 @@ mod tests {
 
         // Known languages with unresolved token kinds keep the default color.
         let rust_style = StyleTable::embedded().lexer("rust").expect("rust style");
-        let (color, _, _) =
-            code_token_format(Some(TokenKind::Function), Some(rust_style), 0x123456);
+        let rust_styles = SyntaxStyles::new(Some(rust_style), None);
+        let (color, _, _) = code_token_format(
+            Some(TokenKind::Function),
+            Embedded::None,
+            &rust_styles,
+            0x123456,
+        );
         assert_eq!(color, 0x123456);
-        let (keyword, _, _) =
-            code_token_format(Some(TokenKind::Keyword), Some(rust_style), 0x123456);
+        let (keyword, _, _) = code_token_format(
+            Some(TokenKind::Keyword),
+            Embedded::None,
+            &rust_styles,
+            0x123456,
+        );
         assert_ne!(keyword, 0);
+
+        // Embedded HTML fence tokens resolve against the CSS / JavaScript
+        // style tables rather than the enclosing HTML table.
+        let html_style = StyleTable::embedded().lexer("html").expect("html style");
+        let html_styles = SyntaxStyles::new(Some(html_style), None);
+        let css_class = StyleTable::embedded()
+            .lexer("css")
+            .and_then(|style| style.style_by_name("CLASS"))
+            .and_then(|style| style.fg_color)
+            .expect("css CLASS color");
+        let (color, _, _) =
+            code_token_format(Some(TokenKind::Class), Embedded::Style, &html_styles, 0);
+        assert_eq!(color, theme::adapt_syntax_color(css_class));
+        let js_keyword = StyleTable::embedded()
+            .lexer("javascript")
+            .and_then(|style| style.style_by_name("KEYWORD"))
+            .and_then(|style| style.fg_color)
+            .expect("javascript KEYWORD color");
+        let (color, _, _) =
+            code_token_format(Some(TokenKind::Keyword), Embedded::Script, &html_styles, 0);
+        assert_eq!(color, theme::adapt_syntax_color(js_keyword));
 
         // CRLF and non-ASCII offsets stay aligned with char indices.
         let crlf = "// コメント\r\nlet 名前 = \"値\";";
@@ -2123,17 +2182,17 @@ mod tests {
         assert!(
             segments
                 .iter()
-                .all(|(start, end, _)| *end <= total && start <= end)
+                .all(|(start, end, _, _)| *end <= total && start <= end)
         );
         let comment = segments
             .iter()
-            .find(|(_, _, kind)| *kind == TokenKind::CommentLine)
+            .find(|(_, _, kind, _)| *kind == TokenKind::CommentLine)
             .expect("comment token");
         let comment_text: String = chars[comment.0..comment.1].iter().collect();
         assert_eq!(comment_text, "// コメント");
         let string = segments
             .iter()
-            .find(|(_, _, kind)| *kind == TokenKind::String)
+            .find(|(_, _, kind, _)| *kind == TokenKind::String)
             .expect("string token");
         let string_text: String = chars[string.0..string.1].iter().collect();
         assert!(string_text.contains("値"), "{string_text:?}");

@@ -343,14 +343,23 @@
 - CSS: セレクタ（要素・.class・#id・:pseudo・::pseudo-element・属性セレクタ）、
   宣言ブロックのプロパティ（instre1 の既知 IDENTIFIER / 未知 UNKNOWN IDENTIFIER）、
   値（数値・単位・色・文字列）、!important、@media（MEDIA）・@import 等（DIRECTIVE）、
-  --custom-property（VARIABLE）、複数行コメントを色分け。@media 等のグループ at-rule
-  ブロックと宣言ブロックの入れ子を行またぎで保持する
+  --custom-property（VARIABLE）、複数行コメント、バックスラッシュ改行で続く複数行文字列を
+  色分け。@media 等のグループ at-rule ブロックと宣言ブロックの入れ子を行またぎで保持する
 - HTML/XML: タグ・閉じタグ・属性名・引用符付き/なし属性値・=・文字参照・DOCTYPE/PI・
-  CDATA を個別トークン化し、script/style/php の埋め込み遷移とブロックコメント継続を維持
+  CDATA を個別トークン化し、script/style/php の埋め込み遷移とブロックコメント継続を維持。
+  埋め込みトークンは Token.embedded にスコープ（Style/Script/Php）を持ち、SyntaxStyles が
+  CSS は css スタイル表、JavaScript は javascript スタイル表（ユーザー上書き含む）を
+  引き、PHP は文書スタイルへフォールバックする。エディター・印刷・Markdown プレビューで共通
+- 埋め込み <style> / <script> は専用 CSS / JavaScript レクサーでトークン化し、CSS の
+  セレクタ・宣言・値・複数行ブロックコメント・複数行文字列と、JS のキーワード・テンプレート
+  文字列・正規表現・複数行文字列/コメントを扱う。終了タグでサブレクサー状態をリセットする。
+  PHP 埋め込みは汎用トークナイザのまま
 - TokenKind::style_names を stylers.model.xml の実際の WordsStyle 名（DOUBLE STRING /
   SINGLE STRING / TAG / TAG END / ATTRIBUTE / VALUE 等）へ対応
-- Python: @decorator を DECORATOR（ドット区切りを検証、括弧内・バックスラッシュ
-  継続行の @ は演算子）、class/def の名前を CLASS NAME / DEF NAME（builtin/soft
+- Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
+  @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
+  Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
+  @foo. / @foo..bar は対象外）、class/def の名前を CLASS NAME / DEF NAME（builtin/soft
   keyword 名や行継続にも対応）、通常/三重引用符/f-string/raw 文字列を STRING /
   CHARACTER / TRIPLE / TRIPLE DOUBLE / F STRING / F CHARACTER / F TRIPLE /
   F TRIPLEDOUBLE へ振り分け、複数行継続でも f-string/三重引用符の状態を保持する
@@ -361,10 +370,10 @@
   バッククォートは STRING のまま）
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。PEP 614 の任意式デコレータ、
-  言語別の演算子・型の細かな色分け、CSS 以外の専用レクサー状態、埋め込み <style>
-  内の CSS 専用スタイル適用は未対応。HTML/XML の = は OPERATOR スタイルが無いため
-  既定色、ENTITY 色は既定色 (000000) のまま
+- Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな色分け、
+  PHP 埋め込みの専用レクサー状態、CSS 以外の専用レクサー状態（CSS の既知/未知/
+  レガシー疑似クラス・疑似要素の細分など）は未対応。HTML/XML の = は OPERATOR
+  スタイルが無いため既定色、ENTITY 色は既定色 (000000) のまま
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）

@@ -1,0 +1,163 @@
+//! Shared syntax style resolution for the editor, printing and Markdown code
+//! fences, including dedicated style tables for embedded CSS and JavaScript.
+
+use npp_core::{Embedded, LexerStyle, StyleDef, StyleTable, TokenKind, UserStyles};
+
+/// Resolves token colours against the document style table and, for tokens
+/// inside embedded languages, against that language's own style table.
+pub struct SyntaxStyles<'a> {
+    base: Option<&'a LexerStyle>,
+    css: Option<LexerStyle>,
+    javascript: Option<LexerStyle>,
+}
+
+impl<'a> SyntaxStyles<'a> {
+    /// Build a resolver for the document's `base` style plus user overrides.
+    ///
+    /// `base` must already have the document language's user overrides applied
+    /// by the caller; `user_styles` is used for the embedded CSS and
+    /// JavaScript tables.
+    pub fn new(base: Option<&'a LexerStyle>, user_styles: Option<&UserStyles>) -> Self {
+        Self {
+            base,
+            css: overridden_lexer_style("css", user_styles),
+            javascript: overridden_lexer_style("javascript", user_styles),
+        }
+    }
+
+    /// Whether the document itself has a style table (used by Markdown
+    /// fences to decide whether built-in fallback colours apply).
+    pub fn has_base(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// Resolve `kind` to a style, using the embedded language's style table
+    /// when the token belongs to an embedded script or style block.
+    pub fn style(&self, kind: TokenKind, embedded: Embedded) -> Option<&StyleDef> {
+        let table = StyleTable::embedded();
+        let embedded_style = match embedded {
+            Embedded::Style => self.css.as_ref().or_else(|| table.lexer("css")),
+            Embedded::Script => self
+                .javascript
+                .as_ref()
+                .or_else(|| table.lexer("javascript")),
+            Embedded::Php | Embedded::None => None,
+        };
+        embedded_style
+            .and_then(|style| style.first_of(kind.style_names()))
+            .or_else(|| {
+                self.base
+                    .and_then(|style| style.first_of(kind.style_names()))
+            })
+    }
+}
+
+fn overridden_lexer_style(name: &str, user_styles: Option<&UserStyles>) -> Option<LexerStyle> {
+    let overrides = user_styles.and_then(|all| all.get(name))?;
+    let mut style = StyleTable::embedded().lexer(name)?.clone();
+    style.apply_overrides(overrides);
+    Some(style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use npp_core::{StyleOverride, StyleTable};
+
+    #[test]
+    fn embedded_tokens_use_their_language_styles() {
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let styles = SyntaxStyles::new(Some(html), None);
+        assert_eq!(
+            styles
+                .style(TokenKind::Tag, Embedded::None)
+                .map(|s| s.name.as_str()),
+            Some("TAG")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Class, Embedded::Style)
+                .map(|s| s.name.as_str()),
+            Some("CLASS")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Identifier, Embedded::Style)
+                .map(|s| s.name.as_str()),
+            Some("IDENTIFIER")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Keyword, Embedded::Script)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORD")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::TemplateString, Embedded::Script)
+                .map(|s| s.name.as_str()),
+            Some("TEMPLATE LIT. (CLIENT)")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Operator, Embedded::Script)
+                .map(|s| s.name.as_str()),
+            Some("SYMBOLS")
+        );
+        // Kinds missing from the embedded table fall back to the document
+        // style table (HTML has CDATA, CSS does not).
+        assert_eq!(
+            styles
+                .style(TokenKind::CData, Embedded::Style)
+                .map(|s| s.name.as_str()),
+            Some("CDATA")
+        );
+        // PHP falls back to the enclosing document style table.
+        assert_eq!(
+            styles
+                .style(TokenKind::Tag, Embedded::Php)
+                .map(|s| s.name.as_str()),
+            Some("TAG")
+        );
+    }
+
+    #[test]
+    fn embedded_styles_honour_user_overrides() {
+        let mut overrides = UserStyles::new();
+        overrides.insert(
+            "css".to_string(),
+            std::collections::HashMap::from([(
+                "CLASS".to_string(),
+                StyleOverride {
+                    fg_color: Some(0x123456),
+                    ..StyleOverride::default()
+                },
+            )]),
+        );
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let styles = SyntaxStyles::new(Some(html), Some(&overrides));
+        assert_eq!(
+            styles
+                .style(TokenKind::Class, Embedded::Style)
+                .and_then(|s| s.fg_color),
+            Some(0x123456)
+        );
+        overrides.insert(
+            "javascript".to_string(),
+            std::collections::HashMap::from([(
+                "KEYWORD".to_string(),
+                StyleOverride {
+                    fg_color: Some(0x654321),
+                    ..StyleOverride::default()
+                },
+            )]),
+        );
+        let styles = SyntaxStyles::new(Some(html), Some(&overrides));
+        assert_eq!(
+            styles
+                .style(TokenKind::Keyword, Embedded::Script)
+                .and_then(|s| s.fg_color),
+            Some(0x654321)
+        );
+    }
+}

@@ -57,7 +57,7 @@ pub use find::{
     replace_in_files_filtered_with_options, replace_in_files_list,
 };
 pub use language::{LANG_NAMES, Language, LanguageDef, LanguageTable, detect_language};
-pub use lexer::{LexState, Lexer, Token, TokenKind};
+pub use lexer::{Embedded, LexState, Lexer, Token, TokenKind};
 pub use localization::{Localization, available_languages};
 pub use logging::LogLevel;
 pub use outline::{OutlineEntry, OutlineKind, outline};

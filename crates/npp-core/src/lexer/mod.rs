@@ -207,17 +207,34 @@ impl TokenKind {
     }
 }
 
+/// Embedded language active in markup (`<script>`, `<style>`, `<?php … ?>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Embedded {
+    #[default]
+    None,
+    Script,
+    Style,
+    Php,
+}
+
 /// A token as a range of character indices within one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     pub start: usize,
     pub end: usize,
     pub kind: TokenKind,
+    /// Embedded language whose style table colours this token.
+    pub embedded: Embedded,
 }
 
 impl Token {
     fn new(start: usize, end: usize, kind: TokenKind) -> Self {
-        Self { start, end, kind }
+        Self {
+            start,
+            end,
+            kind,
+            embedded: Embedded::None,
+        }
     }
 }
 
@@ -265,16 +282,6 @@ impl HeredocState {
         };
         candidate == self.term
     }
-}
-
-/// Embedded language inside markup (`<script>`, `<style>`, `<?php … ?>`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Embedded {
-    #[default]
-    None,
-    Script,
-    Style,
-    Php,
 }
 
 /// Lexer state carried from one line to the next.
@@ -332,6 +339,29 @@ pub struct LexState {
     pub python_paren_depth: u16,
     /// Whether the previous Python line ended with a backslash continuation.
     pub python_backslash_continuation: bool,
+}
+
+impl LexState {
+    /// Clear sub-lexer state when entering or leaving an embedded language in
+    /// markup, so stale string/comment/heredoc state cannot leak across tags.
+    fn reset_embedded_code_state(&mut self) {
+        self.in_block_comment = false;
+        self.in_string = None;
+        self.in_triple = false;
+        self.in_f_string = false;
+        self.heredoc = HeredocState::default();
+        self.in_long_bracket = 0;
+        self.in_verbatim = false;
+        self.raw_hashes = None;
+        self.raw_triple = false;
+        self.comment_depth = 0;
+        self.in_doc_comment = false;
+        self.css_blocks.clear();
+        self.css_in_value = false;
+        self.css_group_at_rule = false;
+        self.css_at_prelude = false;
+        self.css_paren_depth = 0;
+    }
 }
 
 /// Which tokenizer family a language uses.
@@ -422,6 +452,10 @@ pub struct Lexer {
     d_token_string: bool,
     /// Whether backtick strings are JavaScript/TypeScript template literals.
     template_literal: bool,
+    /// Dedicated CSS lexer for `<style>` content in markup documents.
+    embedded_css: Option<Box<Lexer>>,
+    /// Dedicated JavaScript lexer for `<script>` content in markup documents.
+    embedded_js: Option<Box<Lexer>>,
 }
 
 impl Lexer {
@@ -451,6 +485,16 @@ impl Lexer {
                 target.insert(word.to_string());
             }
         }
+        let embedded_css = if kind == LexerKind::Markup {
+            Lexer::for_language(Language::from_name("css")).map(Box::new)
+        } else {
+            None
+        };
+        let embedded_js = if kind == LexerKind::Markup {
+            Lexer::for_language(Language::from_name("javascript.js")).map(Box::new)
+        } else {
+            None
+        };
         Some(Lexer {
             kind,
             keywords,
@@ -504,6 +548,8 @@ impl Lexer {
             template_literal: language.name().starts_with("javascript")
                 || language.name().starts_with("typescript"),
             case_ignored: false,
+            embedded_css,
+            embedded_js,
         })
     }
 
@@ -569,6 +615,8 @@ impl Lexer {
             d_token_string: false,
             template_literal: false,
             case_ignored,
+            embedded_css: None,
+            embedded_js: None,
         }
     }
 
@@ -771,26 +819,39 @@ impl Lexer {
                 && !python_continued_line
                 && chars[..i].iter().all(|ch| ch.is_whitespace())
             {
-                let mut j = i + 1;
-                let mut valid = j < n && is_ident_start(chars[j]);
-                while valid {
-                    j += 1;
-                    while j < n && is_ident_continue(chars[j]) {
+                let mut start = i + 1;
+                while start < n && chars[start].is_whitespace() {
+                    start += 1;
+                }
+                if start < n && is_ident_start(chars[start]) {
+                    let mut j = start;
+                    let mut valid = true;
+                    loop {
                         j += 1;
-                    }
-                    if j < n && chars[j] == '.' {
-                        j += 1;
-                        if j >= n || !is_ident_start(chars[j]) {
-                            valid = false;
+                        while j < n && is_ident_continue(chars[j]) {
+                            j += 1;
+                        }
+                        if j < n && chars[j] == '.' {
+                            j += 1;
+                            if j >= n || !is_ident_start(chars[j]) {
+                                valid = false;
+                                break;
+                            }
+                        } else {
                             break;
                         }
-                    } else {
-                        break;
                     }
-                }
-                if valid {
-                    tokens.push(Token::new(i, j, TokenKind::Decorator));
-                    i = j;
+                    if valid {
+                        tokens.push(Token::new(i, j, TokenKind::Decorator));
+                        i = j;
+                        prev_value = false;
+                        continue;
+                    }
+                } else if start < n && is_decorator_expression_start(chars[start]) {
+                    // PEP 614: decorators may be arbitrary expressions such
+                    // as `@(factory())` or `@items[0]`; mark the `@` itself.
+                    tokens.push(Token::new(i, i + 1, TokenKind::Decorator));
+                    i += 1;
                     prev_value = false;
                     continue;
                 }
@@ -1433,6 +1494,16 @@ impl Lexer {
                 }
             }
         }
+        if let Some(quote) = state.in_string {
+            let (end, closed) = self.scan_string_body(&chars, 0, quote, false);
+            if end > 0 {
+                tokens.push(Token::new(0, end, css_string_kind(quote)));
+            }
+            if closed || !css_string_continues(&chars) {
+                state.in_string = None;
+            }
+            i = end;
+        }
         while i < n {
             let c = chars[i];
             if c == '\n' || c == '\r' || c.is_whitespace() {
@@ -1455,14 +1526,12 @@ impl Lexer {
                 continue;
             }
             if c == '"' || c == '\'' {
-                let (end, _) = self.scan_string(&chars, i, c, false);
-                let kind = if c == '"' {
-                    TokenKind::String
-                } else {
-                    TokenKind::Char
-                };
+                let (end, closed) = self.scan_string(&chars, i, c, false);
                 if end > i {
-                    tokens.push(Token::new(i, end, kind));
+                    tokens.push(Token::new(i, end, css_string_kind(c)));
+                }
+                if !closed && css_string_continues(&chars) {
+                    state.in_string = Some(c);
                 }
                 i = end.max(i + 1);
                 continue;
@@ -1815,7 +1884,51 @@ impl Lexer {
                 }
                 .unwrap_or(n);
                 if end > i {
-                    self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens);
+                    match state.embedded {
+                        Embedded::Style => {
+                            if let Some(css) = self.embedded_css.as_deref() {
+                                tokenize_embedded_with(
+                                    css,
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                    Embedded::Style,
+                                );
+                            } else {
+                                self.tokenize_embedded_code(
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                );
+                            }
+                        }
+                        Embedded::Script => {
+                            if let Some(js) = self.embedded_js.as_deref() {
+                                tokenize_embedded_with(
+                                    js,
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                    Embedded::Script,
+                                );
+                            } else {
+                                self.tokenize_embedded_code(
+                                    &chars,
+                                    i,
+                                    end,
+                                    &mut state,
+                                    &mut tokens,
+                                );
+                            }
+                        }
+                        _ => self.tokenize_embedded_code(&chars, i, end, &mut state, &mut tokens),
+                    }
                 }
                 if end < n {
                     let e = if was_php {
@@ -1836,15 +1949,8 @@ impl Lexer {
                         TokenKind::TagEnd
                     };
                     tokens.push(Token::new(end, e, kind));
+                    state.reset_embedded_code_state();
                     state.embedded = Embedded::None;
-                    state.in_block_comment = false;
-                    state.in_string = None;
-                    state.in_triple = false;
-                    state.css_blocks.clear();
-                    state.css_in_value = false;
-                    state.css_group_at_rule = false;
-                    state.css_at_prelude = false;
-                    state.css_paren_depth = 0;
                     i = e;
                 } else {
                     i = n;
@@ -2090,8 +2196,14 @@ impl Lexer {
                 }
                 if !self_closing {
                     match name.to_ascii_lowercase().as_str() {
-                        "script" => state.embedded = Embedded::Script,
-                        "style" => state.embedded = Embedded::Style,
+                        "script" => {
+                            state.reset_embedded_code_state();
+                            state.embedded = Embedded::Script;
+                        }
+                        "style" => {
+                            state.reset_embedded_code_state();
+                            state.embedded = Embedded::Style;
+                        }
                         _ => {}
                     }
                 }
@@ -2133,6 +2245,7 @@ impl Lexer {
         tokens: &mut Vec<Token>,
     ) {
         let embedded = state.embedded;
+        let first_token = tokens.len();
         let seg = &chars[..end];
         let mut i = start;
         while i < end {
@@ -2193,6 +2306,9 @@ impl Lexer {
             }
             i += 1;
         }
+        for token in &mut tokens[first_token..] {
+            token.embedded = embedded;
+        }
     }
 
     fn tokenize_markdown(&self, line: &str) -> (Vec<Token>, LexState) {
@@ -2234,6 +2350,30 @@ impl Lexer {
     }
 }
 
+/// Tokenize `chars[start..end]` with the dedicated embedded lexer `lexer`,
+/// shifting token offsets back to the enclosing line and tagging the style
+/// scope. The returned state is merged into `state` so multi-line strings and
+/// block comments carry over.
+fn tokenize_embedded_with(
+    lexer: &Lexer,
+    chars: &[char],
+    start: usize,
+    end: usize,
+    state: &mut LexState,
+    tokens: &mut Vec<Token>,
+    embedded: Embedded,
+) {
+    let segment: String = chars[start..end].iter().collect();
+    let (segment_tokens, next_state) = lexer.tokenize_line(&segment, state.clone());
+    *state = next_state;
+    for mut token in segment_tokens {
+        token.start += start;
+        token.end += start;
+        token.embedded = embedded;
+        tokens.push(token);
+    }
+}
+
 /// Determine the tokenizer kind for `language`. Returns `None` (no
 /// highlighting) for languages without comments and without registered
 fn is_tag_name_start(ch: char) -> bool {
@@ -2257,6 +2397,21 @@ fn is_css_group_at_rule(name: &str) -> bool {
         name,
         "media" | "supports" | "document" | "layer" | "container" | "scope"
     ) || name.ends_with("keyframes")
+}
+
+fn css_string_kind(quote: char) -> TokenKind {
+    if quote == '"' {
+        TokenKind::String
+    } else {
+        TokenKind::Char
+    }
+}
+
+/// CSS strings continue across lines only when the line ends with an
+/// unescaped backslash (an odd number of trailing backslashes).
+fn css_string_continues(chars: &[char]) -> bool {
+    let trailing = chars.iter().rev().take_while(|&&ch| ch == '\\').count();
+    trailing % 2 == 1
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -2447,6 +2602,16 @@ fn is_py_string_prefix(word: &str) -> bool {
         word.to_ascii_lowercase().as_str(),
         "r" | "u" | "b" | "f" | "rb" | "br" | "fr" | "rf"
     )
+}
+
+/// Whether `c` can begin a PEP 614 decorator expression.
+fn is_decorator_expression_start(c: char) -> bool {
+    is_ident_start(c)
+        || c.is_ascii_digit()
+        || matches!(
+            c,
+            '(' | '[' | '{' | '\'' | '"' | '.' | '-' | '+' | '~' | '*'
+        )
 }
 
 /// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`).
@@ -3010,12 +3175,206 @@ mod tests {
     }
 
     #[test]
+    fn html_embedded_css_and_script_use_dedicated_tokens() {
+        let lexer = lexer("html");
+        let (_, state) = lexer.tokenize_line("<style>", LexState::default());
+        assert_eq!(state.embedded, Embedded::Style);
+        let (tokens, state) = lexer.tokenize_line("nav.top:hover {", state);
+        assert!(
+            tokens.iter().all(|t| t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Tag && t.start == 0 && t.end == 3),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Class),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Pseudo),
+            "{tokens:?}"
+        );
+        assert_eq!(state.css_blocks, vec![true]);
+        let (tokens, state) =
+            lexer.tokenize_line("color: #ff0000 !important; }</style><p>x</p>", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Identifier && t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        let important = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::Important)
+            .expect("important token");
+        assert_eq!(important.embedded, Embedded::Style);
+        let tag_end = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::TagEnd)
+            .expect("closing style tag");
+        assert_eq!(tag_end.embedded, Embedded::None);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Tag
+                && t.start > tag_end.start
+                && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(state.css_blocks.is_empty());
+
+        // CSS block comments carry across lines inside <style>.
+        let (_, state) = lexer.tokenize_line("<style>/* start", LexState::default());
+        assert!(state.in_block_comment);
+        let (tokens, state) = lexer.tokenize_line("still */ .x { color: blue }", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Comment && t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        assert!(!state.in_block_comment);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Class && t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        let (tokens, state) = lexer.tokenize_line("</style>", state);
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
+        // <script> uses the JavaScript tokenizer and style scope.
+        let (_, state) = lexer.tokenize_line("<script>", LexState::default());
+        assert_eq!(state.embedded, Embedded::Script);
+        let (tokens, state) = lexer.tokenize_line("const s = `hi ${name}`; // c", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Keyword && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TemplateString && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::CommentLine && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        let (tokens, state) = lexer.tokenize_line("let r = /a+/gi;</script>", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Regex && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+        // Multi-line template strings carry over inside <script>.
+        let (_, state) = lexer.tokenize_line("<script>`line1", LexState::default());
+        assert_eq!(state.in_string, Some('`'));
+        let (tokens, state) = lexer.tokenize_line("line2`</script>", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TemplateString && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.embedded, Embedded::None);
+
+        // CSS backslash-newline strings continue across lines in <style>.
+        let (_, state) = lexer.tokenize_line("<style>a { content: \"x\\", LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = lexer.tokenize_line("y\"; }</style>", state);
+        assert_eq!(state.in_string, None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::String && t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        assert_eq!(state.embedded, Embedded::None);
+
+        // A JS block comment carries across lines, and an open string/comment
+        // is cleared when the closing tag ends the embedded block.
+        let (_, state) = lexer.tokenize_line("<script>/* start", LexState::default());
+        assert!(state.in_block_comment);
+        let (tokens, state) = lexer.tokenize_line("still */ const x = 1;", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Comment && t.embedded == Embedded::Script),
+            "{tokens:?}"
+        );
+        assert!(!state.in_block_comment);
+        let (_, state) = lexer.tokenize_line("const s = \"open", state);
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = lexer.tokenize_line("</script>", state);
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.embedded, Embedded::None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
+        // Same-line style content keeps offsets relative to the line.
+        let (tokens, state) =
+            lexer.tokenize_line("<style>.a{color:red}</style>", LexState::default());
+        let class = tokens
+            .iter()
+            .find(|t| t.kind == TokenKind::Class)
+            .expect("class selector");
+        assert_eq!((class.start, class.end), (7, 9));
+        assert_eq!(class.embedded, Embedded::Style);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Identifier && t.embedded == Embedded::Style),
+            "{tokens:?}"
+        );
+        assert_eq!(state.embedded, Embedded::None);
+    }
+
+    #[test]
     fn html_embeds_php() {
         let lexer = lexer("html");
         let (tokens, state) = lexer.tokenize_line("<?php echo 1; // c", LexState::default());
         assert_eq!(state.embedded, Embedded::Php);
         assert!(
             tokens.iter().any(|t| t.kind == TokenKind::CommentLine),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Keyword && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+        let php_tokens: Vec<_> = tokens.iter().filter(|t| t.start >= 5).collect();
+        assert!(!php_tokens.is_empty(), "{tokens:?}");
+        assert!(
+            php_tokens.iter().all(|t| t.embedded == Embedded::Php),
             "{tokens:?}"
         );
         let (_, state) = lexer.tokenize_line("?>", state);
@@ -3317,6 +3676,62 @@ mod tests {
             !kinds.iter().any(|(k, _)| *k == TokenKind::Decorator),
             "{kinds:?}"
         );
+
+        // PEP 614 arbitrary decorator expressions.
+        let kinds = tokens_of(&lexer, "@foo[0]");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@foo".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Number && s == "0"),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "@buttons[0].clicked.connect");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@buttons".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "@factory().attr");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@factory".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "@(a + b)");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "(".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "@ [f][0]");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "@lambda x: x");
+        assert!(
+            kinds.contains(&(TokenKind::Decorator, "@lambda".into())),
+            "{kinds:?}"
+        );
+        // Invalid trailing dots still stay operators.
+        let kinds = tokens_of(&lexer, "@foo.");
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "@".into())),
+            "{kinds:?}"
+        );
+        // Other valid expression forms still mark the leading `@`.
+        for line in ["@...", "@0", "@-x", "@'x'"] {
+            let kinds = tokens_of(&lexer, line);
+            assert!(
+                kinds.contains(&(TokenKind::Decorator, "@".into())),
+                "{line}: {kinds:?}"
+            );
+        }
     }
 
     #[test]
@@ -3948,6 +4363,8 @@ mod tests {
             d_token_string: false,
             template_literal: false,
             case_ignored: false,
+            embedded_css: None,
+            embedded_js: None,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -4189,6 +4606,37 @@ mod tests {
         assert_eq!(state.css_blocks, vec![false, true]);
         let (_, state) = lexer.tokenize_line("} }", state);
         assert!(state.css_blocks.is_empty());
+
+        // CSS strings continue across a backslash-newline.
+        let (tokens, state) = lexer.tokenize_line("a { content: \"x\\", LexState::default());
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = lexer.tokenize_line("y\"; }", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert_eq!((tokens[0].start, tokens[0].end), (0, 2));
+        assert_eq!(state.in_string, None);
+        // Single-quoted strings also continue and stay CHARACTER tokens.
+        let (_, state) = lexer.tokenize_line("a { content: 'x\\", LexState::default());
+        assert_eq!(state.in_string, Some('\''));
+        let (tokens, state) = lexer.tokenize_line("y'; }", state);
+        assert_eq!(tokens[0].kind, TokenKind::Char);
+        assert_eq!((tokens[0].start, tokens[0].end), (0, 2));
+        assert_eq!(state.in_string, None);
+        // An even number of trailing backslashes is an escaped backslash, not
+        // a line continuation, and an empty continuation line ends the string.
+        let (_, state) = lexer.tokenize_line("a { content: \"x\\\\", LexState::default());
+        assert_eq!(state.in_string, None);
+        let (_, state) = lexer.tokenize_line("a { content: \"x\\", LexState::default());
+        assert!(state.in_string.is_some());
+        let (tokens, state) = lexer.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert_eq!(state.in_string, None);
+        // An unclosed string without a trailing backslash does not carry over.
+        let (_, state) = lexer.tokenize_line("a { content: \"broken", LexState::default());
+        assert_eq!(state.in_string, None);
     }
 
     #[test]

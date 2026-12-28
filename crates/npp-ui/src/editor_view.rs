@@ -22,6 +22,7 @@ use npp_core::{
 };
 use npp_editor::{EditorState, MacroStep, Motion};
 
+use crate::syntax::SyntaxStyles;
 use crate::theme;
 
 actions!(
@@ -3840,7 +3841,8 @@ impl EditorView {
         let Some(lexer) = lexer else {
             return Vec::new();
         };
-        build_print_syntax_lines(text, &lexer, lexer_style)
+        let styles = SyntaxStyles::new(lexer_style, Some(&self.style_overrides));
+        build_print_syntax_lines(text, &lexer, &styles)
     }
 
     fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
@@ -4318,6 +4320,7 @@ impl Element for EditorElement {
             })
         });
         let lexer_style = overridden.as_ref().or(base_style);
+        let syntax_styles = SyntaxStyles::new(lexer_style, Some(&view.style_overrides));
 
         let measure = shape_line(
             "MMMMMMMMMM",
@@ -4420,6 +4423,7 @@ impl Element for EditorElement {
                             start: ts - start,
                             end: te - start,
                             kind: t.kind,
+                            embedded: t.embedded,
                         })
                     } else {
                         None
@@ -4429,7 +4433,7 @@ impl Element for EditorElement {
             let runs = build_line_runs(
                 &row_text,
                 &row_tokens,
-                lexer_style,
+                &syntax_styles,
                 marked.as_ref(),
                 row_abs_start,
                 &editor_font,
@@ -5092,7 +5096,7 @@ impl Element for EditorElement {
 fn build_print_syntax_lines(
     text: &str,
     lexer: &Lexer,
-    lexer_style: Option<&LexerStyle>,
+    styles: &SyntaxStyles<'_>,
 ) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
     let mut state = LexState::default();
     let mut lines = Vec::new();
@@ -5108,8 +5112,8 @@ fn build_print_syntax_lines(
             if end <= start {
                 continue;
             }
-            let Some(fg) = lexer_style
-                .and_then(|style| style.first_of(token.kind.style_names()))
+            let Some(fg) = styles
+                .style(token.kind, token.embedded)
                 .and_then(|style| style.fg_color)
             else {
                 continue;
@@ -5144,12 +5148,12 @@ struct RunSeg {
     underline: bool,
 }
 
-/// Build the `TextRun`s for one line: syntax colours from `lexer_style` plus
+/// Build the `TextRun`s for one line: syntax colours from `styles` plus
 /// the IME underline for the marked range.
 fn build_line_runs(
     text: &str,
     tokens: &[Token],
-    lexer_style: Option<&LexerStyle>,
+    styles: &SyntaxStyles<'_>,
     marked: Option<&Range<usize>>,
     line_start_char: usize,
     font: &Font,
@@ -5178,7 +5182,7 @@ fn build_line_runs(
             });
         }
         if e > s {
-            let style = lexer_style.and_then(|ls| ls.first_of(token.kind.style_names()));
+            let style = styles.style(token.kind, token.embedded);
             segs.push(RunSeg {
                 start: s,
                 end: e,
@@ -5602,7 +5606,8 @@ mod tests {
         let lexer = Lexer::for_language(Language::from_name("rust")).expect("rust lexer");
         let style = StyleTable::embedded().lexer("rust");
         let text = "fn main() {\n    let x = 1;\n}\n";
-        let lines = build_print_syntax_lines(text, &lexer, style);
+        let styles = SyntaxStyles::new(style, None);
+        let lines = build_print_syntax_lines(text, &lexer, &styles);
         assert_eq!(lines.len(), 4);
         let counts: Vec<usize> = lines
             .iter()
@@ -5612,6 +5617,39 @@ mod tests {
         assert!(lines[0].iter().any(|span| span.color.is_some()));
         assert!(lines[1].iter().any(|span| span.color.is_some()));
         assert!(lines[3].is_empty());
+    }
+
+    #[test]
+    fn print_syntax_lines_use_embedded_language_styles() {
+        let lexer = Lexer::for_language(Language::from_name("html")).expect("html lexer");
+        let html = StyleTable::embedded().lexer("html");
+        let styles = SyntaxStyles::new(html, None);
+        let css_class = StyleTable::embedded()
+            .lexer("css")
+            .and_then(|style| style.style_by_name("CLASS"))
+            .and_then(|style| style.fg_color)
+            .expect("css CLASS color");
+        let expected_css = theme::adapt_syntax_color(css_class);
+        let lines =
+            build_print_syntax_lines("<style>.top { color: red; }</style>", &lexer, &styles);
+        assert!(
+            lines[0].iter().any(|span| span.color == Some(expected_css)),
+            "{:?}",
+            lines[0]
+        );
+
+        let js_keyword = StyleTable::embedded()
+            .lexer("javascript")
+            .and_then(|style| style.style_by_name("KEYWORD"))
+            .and_then(|style| style.fg_color)
+            .expect("javascript KEYWORD color");
+        let expected_js = theme::adapt_syntax_color(js_keyword);
+        let lines = build_print_syntax_lines("<script>const x = 1;</script>", &lexer, &styles);
+        assert!(
+            lines[0].iter().any(|span| span.color == Some(expected_js)),
+            "{:?}",
+            lines[0]
+        );
     }
 
     #[test]
