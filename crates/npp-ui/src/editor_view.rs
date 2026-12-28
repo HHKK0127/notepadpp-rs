@@ -3252,7 +3252,13 @@ impl Render for EditorView {
 impl EditorView {
     fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
         let text = self.state.text();
-        crate::markdown_preview::render_markdown(&text, &self.font_family)
+        let base_dir = self.state.path().and_then(|path| path.parent());
+        crate::markdown_preview::render_markdown(
+            &text,
+            &self.font_family,
+            base_dir,
+            Some(&self.style_overrides),
+        )
     }
 }
 

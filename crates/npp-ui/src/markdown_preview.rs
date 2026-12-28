@@ -4,12 +4,19 @@
 //! in a read-only pane beside the source. This module converts the parser's
 //! event stream into a GPUI element tree for that split-pane preview.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, InteractiveText,
-    ParentElement, Pixels, SharedString, StrikethroughStyle, Styled, StyledText, TextRun,
-    UnderlineStyle, div, px, rgb,
+    AnyElement, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
+    ImageFormat, InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText,
+    TextRun, UnderlineStyle, div, img, px, relative, rgb,
+};
+use npp_core::{
+    Language, LanguageTable, LexState, Lexer, LexerStyle, StyleTable, TokenKind, UserStyles,
 };
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -18,17 +25,37 @@ use crate::theme;
 /// Render a Markdown document into a GPUI element tree.
 ///
 /// `font_family` is the editor's configured font, reused so the preview has the
-/// same glyph coverage (including the CJK fallback chain).
-pub fn render_markdown(text: &str, font_family: &str) -> Div {
+/// same glyph coverage (including the CJK fallback chain). Relative images
+/// resolve against `base_dir` (the current document's directory), and code
+/// fences use the editor style table plus any user style overrides.
+pub fn render_markdown(
+    text: &str,
+    font_family: &str,
+    base_dir: Option<&Path>,
+    user_styles: Option<&UserStyles>,
+) -> Div {
     let blocks = parse_markdown(text);
     let family = crate::fonts::resolve_family(font_family).to_string();
     let fallbacks = crate::editor_view::fallback_fonts();
+    let env = RenderEnv {
+        family: &family,
+        fallbacks: &fallbacks,
+        base_dir,
+        user_styles,
+    };
 
     let mut root = div().flex().flex_col().p(px(16.0));
     for (index, block) in blocks.into_iter().enumerate() {
-        root = root.child(render_block(&block, index, &family, &fallbacks));
+        root = root.child(render_block(&block, index, &env));
     }
     root
+}
+
+struct RenderEnv<'a> {
+    family: &'a str,
+    fallbacks: &'a FontFallbacks,
+    base_dir: Option<&'a Path>,
+    user_styles: Option<&'a UserStyles>,
 }
 
 // ---------------------------------------------------------------------------
@@ -45,13 +72,30 @@ struct InlineStyle {
     link: bool,
 }
 
-/// A contiguous run of text sharing one inline style.
+/// A parsed Markdown image reference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImageRef {
+    src: String,
+    alt: String,
+}
+
+/// A parsed math expression (`$...$` or `$$...$$`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MathExpr {
+    latex: String,
+    display: bool,
+}
+
+/// A contiguous run of text sharing one inline style, or an inline image /
+/// math atom.
 #[derive(Clone, Debug)]
 struct Run {
     text: String,
     style: InlineStyle,
     /// Destination URL when this run is a clickable link.
     url: Option<String>,
+    image: Option<ImageRef>,
+    math: Option<MathExpr>,
 }
 
 impl Run {
@@ -60,6 +104,8 @@ impl Run {
             text: text.into(),
             style: InlineStyle::default(),
             url: None,
+            image: None,
+            math: None,
         }
     }
 
@@ -68,6 +114,31 @@ impl Run {
             text: text.into(),
             style,
             url: None,
+            image: None,
+            math: None,
+        }
+    }
+
+    fn image(src: String, alt: String, url: Option<String>) -> Self {
+        Self {
+            text: String::new(),
+            style: InlineStyle {
+                link: url.is_some(),
+                ..InlineStyle::default()
+            },
+            url,
+            image: Some(ImageRef { src, alt }),
+            math: None,
+        }
+    }
+
+    fn math(latex: String, display: bool, style: InlineStyle, url: Option<String>) -> Self {
+        Self {
+            text: String::new(),
+            style,
+            url,
+            image: None,
+            math: Some(MathExpr { latex, display }),
         }
     }
 }
@@ -91,6 +162,9 @@ enum MdBlock {
     },
     Quote(Vec<Vec<Run>>),
     Table(Vec<TableRow>),
+    Math {
+        latex: String,
+    },
     Rule,
 }
 
@@ -143,6 +217,7 @@ struct RenderCtx {
     code_block_text: String,
     code_block_lang: Option<String>,
     in_blockquote: bool,
+    in_paragraph: bool,
     quote_paragraphs: Vec<Vec<Run>>,
     table: Option<TableState>,
     in_image: bool,
@@ -177,6 +252,28 @@ fn parse_markdown(text: &str) -> Vec<MdBlock> {
 
 impl RenderCtx {
     fn push_event(&mut self, event: Event<'_>) {
+        // Image alt text may contain inline markup; capture those events as
+        // plain alt text and ignore nested tags so the outer link/style state
+        // is not corrupted.
+        if self.in_image {
+            match event {
+                Event::End(TagEnd::Image) => self.end_tag(TagEnd::Image),
+                Event::Start(_) | Event::End(_) => {}
+                Event::Text(t)
+                | Event::Html(t)
+                | Event::Code(t)
+                | Event::InlineHtml(t)
+                | Event::InlineMath(t)
+                | Event::DisplayMath(t) => self.image_alt.push_str(&t),
+                Event::SoftBreak => self.image_alt.push(' '),
+                Event::HardBreak => self.image_alt.push('\n'),
+                Event::FootnoteReference(name) => {
+                    self.image_alt.push_str(&format!("[^{name}]"));
+                }
+                Event::Rule | Event::TaskListMarker(_) => {}
+            }
+            return;
+        }
         match event {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag_end) => self.end_tag(tag_end),
@@ -194,19 +291,34 @@ impl RenderCtx {
                 self.blocks
                     .push(MdBlock::Paragraph(vec![Run::plain(t.to_string())]));
             }
-            Event::InlineMath(t) => self.push_inline(
-                &format!("${t}$"),
-                InlineStyle {
-                    code: true,
-                    ..self.style
-                },
-            ),
+            Event::InlineMath(t) => {
+                let url = if self.style.link {
+                    self.current_url.clone()
+                } else {
+                    None
+                };
+                self.inline
+                    .push(Run::math(t.to_string(), false, self.style, url));
+            }
             Event::DisplayMath(t) => {
-                self.flush_inline();
-                self.blocks.push(MdBlock::CodeBlock {
-                    lang: None,
-                    text: t.to_string(),
-                });
+                let in_container = self.in_blockquote
+                    || self.in_paragraph
+                    || self.item_marker.is_some()
+                    || self.heading_level.is_some()
+                    || self.table.as_ref().is_some_and(|table| table.in_cell);
+                if in_container || !self.inline.is_empty() {
+                    let url = if self.style.link {
+                        self.current_url.clone()
+                    } else {
+                        None
+                    };
+                    self.inline
+                        .push(Run::math(t.to_string(), true, self.style, url));
+                } else {
+                    self.blocks.push(MdBlock::Math {
+                        latex: t.to_string(),
+                    });
+                }
             }
             Event::SoftBreak => self.push_inline(" ", self.style),
             Event::HardBreak => self.push_inline("\n", self.style),
@@ -236,6 +348,7 @@ impl RenderCtx {
         match tag {
             Tag::Paragraph => {
                 self.flush_inline();
+                self.in_paragraph = true;
                 if let Some(label) = self.footnote_label.take() {
                     self.push_inline(&format!("[^{label}]: "), self.style);
                 }
@@ -328,7 +441,10 @@ impl RenderCtx {
 
     fn end_tag(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph => self.flush_inline(),
+            TagEnd::Paragraph => {
+                self.flush_inline();
+                self.in_paragraph = false;
+            }
             TagEnd::Heading(_) => {
                 self.flush_inline();
                 self.heading_level = None;
@@ -385,21 +501,13 @@ impl RenderCtx {
             TagEnd::Image => {
                 self.in_image = false;
                 let alt = self.image_alt.trim().to_string();
-                let label = if alt.is_empty() {
-                    "[image]".to_string()
+                let src = self.image_url.clone();
+                let url = if self.style.link {
+                    self.current_url.clone()
                 } else {
-                    format!("[image: {alt}]")
+                    None
                 };
-                self.inline.push(Run::styled(
-                    label,
-                    InlineStyle {
-                        link: true,
-                        ..InlineStyle::default()
-                    },
-                ));
-                if !self.image_url.is_empty() {
-                    self.inline.push(Run::plain(format!(" {}", self.image_url)));
-                }
+                self.inline.push(Run::image(src, alt, url));
             }
             _ => {}
         }
@@ -437,6 +545,8 @@ impl RenderCtx {
             None
         };
         if let Some(last) = self.inline.last_mut()
+            && last.image.is_none()
+            && last.math.is_none()
             && last.style == style
             && last.url == url
         {
@@ -447,6 +557,8 @@ impl RenderCtx {
             text: text.to_string(),
             style,
             url,
+            image: None,
+            math: None,
         });
     }
 
@@ -474,6 +586,16 @@ impl RenderCtx {
                 depth: self.list_stack.len().saturating_sub(1),
                 marker,
                 runs,
+            });
+            return;
+        }
+        if runs.len() == 1
+            && runs[0].url.is_none()
+            && let Some(math) = &runs[0].math
+            && math.display
+        {
+            self.blocks.push(MdBlock::Math {
+                latex: math.latex.clone(),
             });
             return;
         }
@@ -506,7 +628,7 @@ fn heading_level(level: HeadingLevel) -> u8 {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFallbacks) -> Div {
+fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
     let fg = color(theme::text());
     let muted = color(theme::text_muted());
     match block {
@@ -514,57 +636,21 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
             .mt(px(12.0))
             .mb(px(6.0))
             .text_size(heading_px(*level))
-            .child(linkified_text(
-                id_for(format!("md-{index}-heading")),
+            .child(render_inline(
+                env,
+                format!("md-{index}-heading"),
                 runs,
-                family,
-                fallbacks,
                 fg,
                 true,
             )),
-        MdBlock::Paragraph(runs) => div().mb(px(6.0)).text_size(px(14.0)).child(linkified_text(
-            id_for(format!("md-{index}-paragraph")),
+        MdBlock::Paragraph(runs) => div().mb(px(6.0)).text_size(px(14.0)).child(render_inline(
+            env,
+            format!("md-{index}-paragraph"),
             runs,
-            family,
-            fallbacks,
             fg,
             false,
         )),
-        MdBlock::CodeBlock { lang, text } => {
-            let code = div()
-                .px(px(12.0))
-                .py(px(8.0))
-                .bg(color(theme::panel_bg()))
-                .text_size(px(13.0))
-                .child(linkified_text(
-                    id_for(format!("md-{index}-code")),
-                    &[Run::styled(
-                        text.trim_end(),
-                        InlineStyle {
-                            code: true,
-                            ..InlineStyle::default()
-                        },
-                    )],
-                    family,
-                    fallbacks,
-                    fg,
-                    false,
-                ));
-            div()
-                .flex()
-                .flex_col()
-                .my(px(6.0))
-                .children(lang.iter().map(|name| {
-                    div()
-                        .px(px(12.0))
-                        .py(px(2.0))
-                        .bg(color(theme::gutter_bg()))
-                        .text_size(px(11.0))
-                        .text_color(muted)
-                        .child(name.clone())
-                }))
-                .child(code)
-        }
+        MdBlock::CodeBlock { lang, text } => render_code_block(env, lang.as_deref(), text, index),
         MdBlock::ListItem {
             depth,
             marker,
@@ -582,11 +668,10 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
                     .text_color(muted)
                     .child(marker.clone()),
             )
-            .child(div().flex_1().min_w_0().child(linkified_text(
-                id_for(format!("md-{index}-item")),
+            .child(div().flex_1().min_w_0().child(render_inline(
+                env,
+                format!("md-{index}-item"),
                 runs,
-                family,
-                fallbacks,
                 fg,
                 false,
             ))),
@@ -609,11 +694,10 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
                     .min_w_0()
                     .text_size(px(14.0))
                     .children(paragraphs.iter().enumerate().map(|(p, runs)| {
-                        div().mb(px(2.0)).child(linkified_text(
-                            id_for(format!("md-{index}-quote-{p}")),
+                        div().mb(px(2.0)).child(render_inline(
+                            env,
+                            format!("md-{index}-quote-{p}"),
                             runs,
-                            family,
-                            fallbacks,
                             muted,
                             false,
                         ))
@@ -629,11 +713,10 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
                             .min_w_0()
                             .px(px(8.0))
                             .py(px(4.0))
-                            .child(linkified_text(
-                                id_for(format!("md-{index}-cell-{r}-{c}")),
+                            .child(render_inline(
+                                env,
+                                format!("md-{index}-cell-{r}-{c}"),
                                 cell,
-                                family,
-                                fallbacks,
                                 fg,
                                 row.header,
                             ))
@@ -643,6 +726,7 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
             }
             column
         }
+        MdBlock::Math { latex } => render_display_math(env, latex, index),
         MdBlock::Rule => div()
             .w_full()
             .h(px(1.0))
@@ -650,6 +734,763 @@ fn render_block(block: &MdBlock, index: usize, family: &str, fallbacks: &FontFal
             .bg(color(theme::chrome_border())),
     }
 }
+
+fn render_inline(
+    env: &RenderEnv<'_>,
+    id_base: String,
+    runs: &[Run],
+    color: Hsla,
+    force_bold: bool,
+) -> Div {
+    if !runs
+        .iter()
+        .any(|run| run.image.is_some() || run.math.is_some())
+    {
+        return div().child(linkified_text(
+            id_for(id_base),
+            runs,
+            env.family,
+            env.fallbacks,
+            color,
+            force_bold,
+        ));
+    }
+    let mut children: Vec<AnyElement> = Vec::new();
+    let mut chunk: Vec<Run> = Vec::new();
+    let mut chunk_index = 0usize;
+    let mut item_index = 0usize;
+    for run in runs {
+        if let Some(image) = &run.image {
+            flush_text_chunk(
+                env,
+                &id_base,
+                &mut chunk_index,
+                &mut chunk,
+                color,
+                force_bold,
+                &mut children,
+            );
+            children.push(
+                render_image(
+                    env,
+                    image,
+                    run.url.as_deref(),
+                    format!("{id_base}-i{item_index}"),
+                    color,
+                )
+                .into_any_element(),
+            );
+            item_index += 1;
+        } else if let Some(math) = &run.math {
+            flush_text_chunk(
+                env,
+                &id_base,
+                &mut chunk_index,
+                &mut chunk,
+                color,
+                force_bold,
+                &mut children,
+            );
+            children.push(
+                render_inline_math(
+                    env,
+                    math,
+                    run.style,
+                    run.url.as_deref(),
+                    format!("{id_base}-m{item_index}"),
+                    color,
+                    force_bold,
+                )
+                .into_any_element(),
+            );
+            item_index += 1;
+        } else {
+            chunk.push(run.clone());
+        }
+    }
+    flush_text_chunk(
+        env,
+        &id_base,
+        &mut chunk_index,
+        &mut chunk,
+        color,
+        force_bold,
+        &mut children,
+    );
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .children(children)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_text_chunk(
+    env: &RenderEnv<'_>,
+    id_base: &str,
+    chunk_index: &mut usize,
+    chunk: &mut Vec<Run>,
+    color: Hsla,
+    force_bold: bool,
+    children: &mut Vec<AnyElement>,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let id = id_for(format!("{id_base}-t{}", *chunk_index));
+    *chunk_index += 1;
+    let runs = std::mem::take(chunk);
+    children.push(
+        div()
+            .min_w_0()
+            .max_w(relative(1.0))
+            .child(linkified_text(
+                id,
+                &runs,
+                env.family,
+                env.fallbacks,
+                color,
+                force_bold,
+            ))
+            .into_any_element(),
+    );
+}
+
+// ---- images ---------------------------------------------------------------
+
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "avif", "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "tga", "dds", "bmp", "ico", "hdr",
+    "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
+];
+
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_base_dir(base_dir: Option<&Path>) -> Option<&Path> {
+    let base = base_dir?;
+    Some(if base.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        base
+    })
+}
+
+/// Lexically resolve `.` / `..` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a local Markdown image path to a canonical file under `base_dir`.
+///
+/// Remote URLs and other URI schemes are rejected (the preview intentionally
+/// performs no network requests), and absolute, UNC, or `..` paths that
+/// escape the document directory are refused before canonicalization.
+fn resolve_image_path(src: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    // Reject UNC network paths and URI schemes (`http:`, `file:`, `data:`,
+    // `javascript:`, …) while still allowing a Windows drive prefix such as
+    // `C:\dir\img.png`.
+    if src.starts_with("//") || src.starts_with(r"\\") {
+        return None;
+    }
+    if let Some(colon) = src.find(':') {
+        let scheme = &src[..colon];
+        let is_drive = colon == 1
+            && matches!(src.as_bytes().get(2), Some(b'/' | b'\\'))
+            && scheme.chars().all(|c| c.is_ascii_alphabetic());
+        if !is_drive
+            && !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+    }
+    let clean = src.split(['?', '#']).next().unwrap_or(src);
+    let decoded = percent_decode_path(clean);
+    let raw_path = Path::new(&decoded);
+    let base_input = normalize_base_dir(base_dir)?;
+    let base_abs = std::path::absolute(base_input).ok()?;
+    let base_lexical = normalize_lexical(&base_abs);
+    let candidate_lexical = if raw_path.is_absolute() {
+        normalize_lexical(raw_path)
+    } else {
+        normalize_lexical(&base_lexical.join(raw_path))
+    };
+    if !candidate_lexical.starts_with(&base_lexical) {
+        return None;
+    }
+    let base = std::fs::canonicalize(&base_lexical).ok()?;
+    let canonical = std::fs::canonicalize(&candidate_lexical).ok()?;
+    if !canonical.starts_with(&base) || !canonical.is_file() {
+        return None;
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())?;
+    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    Some(canonical)
+}
+
+fn image_placeholder(
+    env: &RenderEnv<'_>,
+    id: String,
+    label: &str,
+    fallback_color: Hsla,
+    url: Option<&str>,
+) -> Div {
+    let run = Run {
+        text: label.to_string(),
+        style: InlineStyle {
+            code: true,
+            link: url.is_some(),
+            ..InlineStyle::default()
+        },
+        url: url.map(str::to_string),
+        image: None,
+        math: None,
+    };
+    div().max_w(relative(1.0)).child(linkified_text(
+        id_for(id),
+        &[run],
+        env.family,
+        env.fallbacks,
+        fallback_color,
+        false,
+    ))
+}
+
+fn render_image(
+    env: &RenderEnv<'_>,
+    image: &ImageRef,
+    url: Option<&str>,
+    id: String,
+    color: Hsla,
+) -> Div {
+    let alt = image.alt.trim();
+    let label = if alt.is_empty() {
+        format!("[image] {}", image.src)
+    } else {
+        format!("[image: {alt}] {}", image.src)
+    };
+    let Some(path) = resolve_image_path(&image.src, env.base_dir) else {
+        return image_placeholder(env, id, &label, color, url);
+    };
+    let fallback_color = color;
+    let fallback_label = label;
+    let img_el = img(path)
+        .max_w(relative(1.0))
+        .max_h(px(520.0))
+        .with_fallback(move || {
+            div()
+                .text_size(px(13.0))
+                .text_color(fallback_color)
+                .child(fallback_label.clone())
+                .into_any_element()
+        })
+        .id(id_for(format!("{id}-img")));
+    let image_el: AnyElement = if let Some(url) = url.filter(|url| is_safe_link_url(url)) {
+        let url = url.to_string();
+        img_el
+            .on_click(move |_, _, cx| cx.open_url(&url))
+            .into_any_element()
+    } else {
+        img_el.into_any_element()
+    };
+    div()
+        .my(px(4.0))
+        .min_w_0()
+        .max_w(relative(1.0))
+        .child(image_el)
+}
+
+// ---- math -----------------------------------------------------------------
+
+#[derive(Default)]
+struct MathCache {
+    font: Option<latex_rust::MathFont>,
+    images: HashMap<MathCacheKey, Option<Arc<Image>>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MathCacheKey {
+    latex: String,
+    display: bool,
+    color: u32,
+}
+
+static MATH_CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
+
+fn render_math_svg(
+    font: &latex_rust::MathFont,
+    latex: &str,
+    display: bool,
+    color_rgb: u32,
+) -> Option<String> {
+    let options = latex_rust::SvgOptions {
+        font_size_pt: latex_rust::Dim::from_i64(if display { 15 } else { 10 }),
+        color: latex_rust::Color::rgb(
+            ((color_rgb >> 16) & 0xff) as u8,
+            ((color_rgb >> 8) & 0xff) as u8,
+            (color_rgb & 0xff) as u8,
+        ),
+        display,
+    };
+    latex_rust::latex_to_svg(latex, font, &options).ok()
+}
+
+fn math_image(latex: &str, display: bool, color_rgb: u32) -> Option<Arc<Image>> {
+    let key = MathCacheKey {
+        latex: latex.to_string(),
+        display,
+        color: color_rgb,
+    };
+    let mut cache = MATH_CACHE
+        .get_or_init(|| Mutex::new(MathCache::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.images.get(&key) {
+        return cached.clone();
+    }
+    if cache.font.is_none() {
+        cache.font = latex_rust::MathFont::stix_two_math().ok();
+    }
+    let image = cache
+        .font
+        .as_ref()
+        .and_then(|font| render_math_svg(font, latex, display, color_rgb))
+        .map(|svg| Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())));
+    if cache.images.len() >= 512 {
+        cache.images.clear();
+    }
+    cache.images.insert(key, image.clone());
+    image
+}
+
+fn hsla_to_rgb_u32(color: Hsla) -> u32 {
+    let rgba = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inline_math(
+    env: &RenderEnv<'_>,
+    math: &MathExpr,
+    run_style: InlineStyle,
+    url: Option<&str>,
+    id: String,
+    color: Hsla,
+    force_bold: bool,
+) -> Div {
+    let color_rgb = hsla_to_rgb_u32(color);
+    if let Some(image) = math_image(&math.latex, math.display, color_rgb) {
+        let label = if math.display {
+            format!("$${}$$", math.latex)
+        } else {
+            format!("${}$", math.latex)
+        };
+        let fallback_color = color;
+        let img_el = img(image)
+            .max_w(relative(1.0))
+            .with_fallback(move || {
+                div()
+                    .text_size(px(13.0))
+                    .text_color(fallback_color)
+                    .child(label.clone())
+                    .into_any_element()
+            })
+            .id(id_for(format!("{id}-svg")));
+        let image_el: AnyElement = if let Some(url) = url.filter(|url| is_safe_link_url(url)) {
+            let url = url.to_string();
+            img_el
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .into_any_element()
+        } else {
+            img_el.into_any_element()
+        };
+        let container = if math.display {
+            div().w_full().flex().justify_center().my(px(6.0))
+        } else {
+            div()
+                .mx(px(2.0))
+                .flex()
+                .items_center()
+                .min_w_0()
+                .max_w(relative(1.0))
+        };
+        return container.child(image_el);
+    }
+    let fallback = if math.display {
+        format!("$${}$$", math.latex)
+    } else {
+        format!("${}$", math.latex)
+    };
+    let run = Run {
+        text: fallback,
+        style: InlineStyle {
+            code: true,
+            link: url.is_some() && run_style.link,
+            bold: run_style.bold,
+            italic: run_style.italic,
+            strike: run_style.strike,
+        },
+        url: url.map(str::to_string),
+        image: None,
+        math: None,
+    };
+    div().min_w_0().max_w(relative(1.0)).child(linkified_text(
+        id_for(id),
+        &[run],
+        env.family,
+        env.fallbacks,
+        color,
+        force_bold,
+    ))
+}
+
+fn render_display_math(env: &RenderEnv<'_>, latex: &str, index: usize) -> Div {
+    if let Some(image) = math_image(latex, true, theme::text()) {
+        let label = format!("$${latex}$$");
+        let fallback_color = color(theme::text());
+        let img_el = img(image)
+            .max_w(relative(1.0))
+            .with_fallback(move || {
+                div()
+                    .text_size(px(13.0))
+                    .text_color(fallback_color)
+                    .child(label.clone())
+                    .into_any_element()
+            })
+            .id(id_for(format!("md-{index}-math-svg")));
+        return div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .min_w_0()
+            .my(px(8.0))
+            .child(img_el);
+    }
+    let fallback = format!("$${latex}$$");
+    let run = Run::styled(
+        fallback,
+        InlineStyle {
+            code: true,
+            ..InlineStyle::default()
+        },
+    );
+    div().my(px(6.0)).child(linkified_text(
+        id_for(format!("md-{index}-math")),
+        &[run],
+        env.family,
+        env.fallbacks,
+        color(theme::text()),
+        false,
+    ))
+}
+
+// ---- code blocks ----------------------------------------------------------
+
+fn language_for_fence(info: &str) -> Option<Language> {
+    let raw = info.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let alias: &str = match lower.as_str() {
+        "js" | "jsx" | "mjs" | "cjs" => "javascript",
+        "ts" | "tsx" => "typescript",
+        "py" | "py3" => "python",
+        "sh" | "shell" | "zsh" | "console" | "shellscript" => "bash",
+        "c++" | "cc" | "cxx" | "hpp" | "hxx" => "cpp",
+        "c#" | "csharp" => "cs",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "yml" => "yaml",
+        "md" | "mdown" => "markdown",
+        "ps1" | "pwsh" => "powershell",
+        "golang" => "go",
+        "htm" => "html",
+        "jsonc" => "json",
+        "text" | "txt" | "plain" | "plaintext" | "none" => return None,
+        _ => lower.as_str(),
+    };
+    let table = LanguageTable::embedded();
+    let def = table
+        .by_name(alias)
+        .or_else(|| table.by_ext(alias.trim_start_matches('.')))?;
+    if def.name == "normal" {
+        return None;
+    }
+    Some(Language::from_name(&def.name))
+}
+
+fn highlight_code_segments(lang: Option<&str>, text: &str) -> Vec<(usize, usize, TokenKind)> {
+    let Some(language) = lang.and_then(language_for_fence) else {
+        return Vec::new();
+    };
+    let Some(lexer) = Lexer::for_language(language) else {
+        return Vec::new();
+    };
+    let mut state = LexState::default();
+    let mut offset = 0usize;
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (index, line) in lines.iter().enumerate() {
+        let lex_line = line.strip_suffix('\r').unwrap_or(line);
+        let (tokens, next) = lexer.tokenize_line(lex_line, state);
+        state = next;
+        for token in tokens {
+            out.push((token.start + offset, token.end + offset, token.kind));
+        }
+        offset += line.chars().count();
+        if index + 1 < lines.len() {
+            offset += 1;
+        }
+    }
+    out
+}
+
+/// Built-in token colors for languages without an entry in
+/// `stylers.model.xml` (for example Markdown fences).
+fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
+    match kind {
+        TokenKind::Keyword | TokenKind::Keyword2 => 0x0000FF,
+        TokenKind::Type | TokenKind::Type2 | TokenKind::Type3 | TokenKind::Type4 => 0x8000FF,
+        TokenKind::Preprocessor => 0x804000,
+        TokenKind::Number => 0xFF8000,
+        TokenKind::String | TokenKind::Char | TokenKind::Regex => 0x808080,
+        TokenKind::Operator => 0x000080,
+        TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
+        TokenKind::Function => 0x95004A,
+        TokenKind::Default => default_rgb,
+    }
+}
+
+fn fallback_token_weight(kind: TokenKind) -> (FontWeight, FontStyle) {
+    match kind {
+        TokenKind::Keyword | TokenKind::Operator => (FontWeight::BOLD, FontStyle::Normal),
+        _ => (FontWeight::NORMAL, FontStyle::Normal),
+    }
+}
+
+fn code_token_format(
+    kind: Option<TokenKind>,
+    lexer_style: Option<&LexerStyle>,
+    default_rgb: u32,
+) -> (u32, FontWeight, FontStyle) {
+    if let Some(style) =
+        kind.and_then(|kind| lexer_style.and_then(|ls| ls.first_of(kind.style_names())))
+    {
+        return (
+            style
+                .fg_color
+                .map(theme::adapt_syntax_color)
+                .unwrap_or(default_rgb),
+            if style.is_bold() {
+                FontWeight::BOLD
+            } else {
+                FontWeight::NORMAL
+            },
+            if style.is_italic() {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            },
+        );
+    }
+    // Built-in fallback colors apply only when the language has no style
+    // table entry at all; unresolved token kinds in a known lexer keep the
+    // default foreground color, matching the editor.
+    if lexer_style.is_none()
+        && let Some(kind) = kind
+    {
+        let (weight, font_style) = fallback_token_weight(kind);
+        return (
+            theme::adapt_syntax_color(fallback_token_color(kind, default_rgb)),
+            weight,
+            font_style,
+        );
+    }
+    (default_rgb, FontWeight::NORMAL, FontStyle::Normal)
+}
+
+fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -> StyledText {
+    let mono_family = crate::fonts::resolve_family("monospace");
+    let default_rgb = theme::editor_fg();
+    let language = lang.and_then(language_for_fence);
+    let base_style = language.and_then(|language| StyleTable::embedded().lexer(language.lexer()));
+    let overridden = base_style.and_then(|base| {
+        env.user_styles
+            .and_then(|all| all.get(language?.lexer()))
+            .map(|o| {
+                let mut style = base.clone();
+                style.apply_overrides(o);
+                style
+            })
+    });
+    let lexer_style = overridden.as_ref().or(base_style);
+    let segments = if language.is_some() {
+        highlight_code_segments(lang, text)
+    } else {
+        Vec::new()
+    };
+    if text.is_empty() {
+        let run = TextRun {
+            len: 1,
+            font: Font {
+                family: mono_family,
+                features: Default::default(),
+                fallbacks: Some(env.fallbacks.clone()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            color: color(default_rgb),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        return StyledText::new(" ").with_runs(vec![run]);
+    }
+    let char_offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(byte, _)| byte)
+        .chain(std::iter::once(text.len()))
+        .collect();
+    let total_chars = char_offsets.len() - 1;
+    let mut out_text = String::with_capacity(text.len());
+    let mut runs: Vec<TextRun> = Vec::new();
+    let push_segment = |out_text: &mut String,
+                        runs: &mut Vec<TextRun>,
+                        start: usize,
+                        end: usize,
+                        kind: Option<TokenKind>| {
+        if end <= start {
+            return;
+        }
+        let slice = &text[char_offsets[start]..char_offsets[end]];
+        let (rgb_color, weight, font_style) = code_token_format(kind, lexer_style, default_rgb);
+        out_text.push_str(slice);
+        runs.push(TextRun {
+            len: slice.len(),
+            font: Font {
+                family: mono_family.clone(),
+                features: Default::default(),
+                fallbacks: Some(env.fallbacks.clone()),
+                weight,
+                style: font_style,
+            },
+            color: color(rgb_color),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    };
+    let mut pos = 0usize;
+    for &(start, end, kind) in &segments {
+        let start = start.min(total_chars);
+        let end = end.min(total_chars);
+        if start > pos {
+            push_segment(&mut out_text, &mut runs, pos, start, None);
+            pos = start;
+        }
+        if end > pos {
+            push_segment(&mut out_text, &mut runs, pos, end, Some(kind));
+            pos = end;
+        }
+    }
+    if pos < total_chars {
+        push_segment(&mut out_text, &mut runs, pos, total_chars, None);
+    }
+    if out_text.is_empty() {
+        out_text.push(' ');
+        runs.push(TextRun {
+            len: 1,
+            font: Font {
+                family: mono_family,
+                features: Default::default(),
+                fallbacks: Some(env.fallbacks.clone()),
+                weight: FontWeight::NORMAL,
+                style: FontStyle::Normal,
+            },
+            color: color(default_rgb),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    }
+    StyledText::new(out_text).with_runs(runs)
+}
+
+fn render_code_block(env: &RenderEnv<'_>, lang: Option<&str>, text: &str, index: usize) -> Div {
+    let display = text.trim_end();
+    let styled = build_code_styled_text(env, lang, display);
+    let code = div()
+        .px(px(12.0))
+        .py(px(8.0))
+        .bg(color(theme::panel_bg()))
+        .text_size(px(13.0))
+        .child(InteractiveText::new(
+            id_for(format!("md-{index}-code")),
+            styled,
+        ));
+    let muted = color(theme::text_muted());
+    div()
+        .flex()
+        .flex_col()
+        .my(px(6.0))
+        .children(lang.iter().map(|name| {
+            div()
+                .px(px(12.0))
+                .py(px(2.0))
+                .bg(color(theme::gutter_bg()))
+                .text_size(px(11.0))
+                .text_color(muted)
+                .child(name.to_string())
+        }))
+        .child(code)
+}
+
+// ---- text helpers ---------------------------------------------------------
 
 fn id_for(name: String) -> ElementId {
     ElementId::from(SharedString::from(name))
@@ -895,11 +1736,22 @@ mod tests {
         }
         match &blocks[1] {
             MdBlock::Paragraph(runs) => {
-                assert!(runs[0].text.contains("logo"));
-                assert!(runs.iter().any(|r| r.text.contains("img.png")));
+                let image = runs
+                    .iter()
+                    .find_map(|r| r.image.as_ref())
+                    .expect("image run");
+                assert_eq!(image.alt, "logo");
+                assert_eq!(image.src, "img.png");
             }
             other => panic!("expected image paragraph, got {other:?}"),
         }
+        let blocks = parse_markdown("before ![a](p.png) after");
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs[0].text, "before ");
+        assert_eq!(runs[1].image.as_ref().unwrap().src, "p.png");
+        assert_eq!(runs[2].text, " after");
     }
 
     #[test]
@@ -907,24 +1759,334 @@ mod tests {
         let blocks = parse_markdown("- ![logo](img.png)\n");
         match &blocks[0] {
             MdBlock::ListItem { runs, .. } => {
-                assert!(runs.iter().any(|r| r.text.contains("logo")));
+                assert!(runs.iter().any(|r| {
+                    r.image
+                        .as_ref()
+                        .is_some_and(|img| img.alt == "logo" && img.src == "img.png")
+                }));
             }
             other => panic!("expected list item, got {other:?}"),
         }
         let blocks = parse_markdown("| ![a](b.png) |\n|---|\n| x |\n");
         match &blocks[0] {
             MdBlock::Table(rows) => {
-                assert!(rows[0].cells[0].iter().any(|r| r.text.contains('a')));
+                assert!(
+                    rows[0].cells[0]
+                        .iter()
+                        .any(|r| r.image.as_ref().is_some_and(|img| img.alt == "a"))
+                );
             }
             other => panic!("expected table, got {other:?}"),
         }
         let blocks = parse_markdown("# ![h](i.png)\n");
         match &blocks[0] {
             MdBlock::Heading { runs, .. } => {
-                assert!(runs.iter().any(|r| r.text.contains('h')));
+                assert!(runs.iter().any(|r| {
+                    r.image
+                        .as_ref()
+                        .is_some_and(|img| img.alt == "h" && img.src == "i.png")
+                }));
             }
             other => panic!("expected heading, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_inline_and_display_math() {
+        let blocks = parse_markdown("Inline $x^2$ end.\n\n$$\n\\frac{1}{2}\n$$\n");
+        match &blocks[0] {
+            MdBlock::Paragraph(runs) => {
+                let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+                assert!(text.contains("Inline") && text.contains("end."));
+                let math = runs
+                    .iter()
+                    .find_map(|r| r.math.as_ref())
+                    .expect("inline math");
+                assert_eq!(math.latex, "x^2");
+                assert!(!math.display);
+            }
+            other => panic!("expected paragraph, got {other:?}"),
+        }
+        match &blocks[1] {
+            MdBlock::Math { latex } => assert_eq!(latex.trim(), r"\frac{1}{2}"),
+            other => panic!("expected display math, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolves_local_images_inside_the_document_directory_only() {
+        let dir = std::env::temp_dir().join(format!("npp-md-img-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("doc")).unwrap();
+        let image_path = dir.join("doc/img.png");
+        std::fs::write(&image_path, b"not-a-real-png").unwrap();
+        let spaced_path = dir.join("doc/a b.png");
+        std::fs::write(&spaced_path, b"x").unwrap();
+        std::fs::write(dir.join("outside.png"), b"x").unwrap();
+        let base = dir.join("doc");
+        let canonical_base = std::fs::canonicalize(&base).unwrap();
+
+        assert_eq!(
+            resolve_image_path("img.png", Some(&base)),
+            Some(std::fs::canonicalize(&image_path).unwrap())
+        );
+        assert_eq!(
+            resolve_image_path("a%20b.png", Some(&base)),
+            Some(std::fs::canonicalize(&spaced_path).unwrap())
+        );
+        let absolute = std::fs::canonicalize(&image_path)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert_eq!(
+            resolve_image_path(&absolute, Some(&base)),
+            Some(std::fs::canonicalize(&image_path).unwrap())
+        );
+        assert_eq!(resolve_image_path("img.png", None), None);
+        assert_eq!(resolve_image_path("missing.png", Some(&base)), None);
+        assert_eq!(resolve_image_path("../outside.png", Some(&base)), None);
+        let outside = dir.join("outside.png").to_string_lossy().to_string();
+        assert_eq!(resolve_image_path(&outside, Some(&base)), None);
+        assert_eq!(
+            resolve_image_path("https://example.com/a.png", Some(&base)),
+            None
+        );
+        assert_eq!(resolve_image_path("file:///etc/passwd", Some(&base)), None);
+        assert_eq!(
+            resolve_image_path("data:image/png;base64,AAAA", Some(&base)),
+            None
+        );
+        assert_eq!(resolve_image_path("note.txt", Some(&base)), None);
+        assert_eq!(
+            resolve_image_path("//server/share/img.png", Some(&base)),
+            None
+        );
+        assert_eq!(
+            normalize_base_dir(Some(Path::new(""))),
+            Some(Path::new("."))
+        );
+        assert!(canonical_base.ends_with("doc"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("outside.png"), base.join("escape.png")).unwrap();
+            assert_eq!(
+                resolve_image_path("escape.png", Some(&base)),
+                None,
+                "symlinks escaping the document directory are rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_alt_captures_inline_markup_and_links_survive() {
+        let blocks = parse_markdown("![a `b` $x$ c\nd](img.png)\n");
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let alt = &runs[0].image.as_ref().expect("image").alt;
+        for expected in ["a", "b", "x", "c", "d"] {
+            assert!(alt.contains(expected), "alt={alt:?}");
+        }
+        assert!(!alt.contains('$'));
+
+        let blocks = parse_markdown(
+            "[![alt](img.png)](https://example.com) and [$\\alpha$](https://example.com/m)",
+        );
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        let image = runs
+            .iter()
+            .find_map(|run| run.image.as_ref().map(|image| (image, run)))
+            .expect("linked image");
+        assert_eq!(image.0.src, "img.png");
+        assert_eq!(image.1.url.as_deref(), Some("https://example.com"));
+        assert!(image.1.style.link);
+        let math = runs
+            .iter()
+            .find_map(|run| run.math.as_ref().map(|math| (math, run)))
+            .expect("linked math");
+        assert_eq!(math.0.latex, "\\alpha");
+        assert_eq!(math.1.url.as_deref(), Some("https://example.com/m"));
+        assert!(math.1.style.link);
+
+        let blocks = parse_markdown("[![a $$m$$ *inner*](img.png)](https://outer)");
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        let image = runs[0].image.as_ref().expect("image");
+        assert!(image.alt.contains('m'), "alt={:?}", image.alt);
+        assert!(image.alt.contains("inner"), "alt={:?}", image.alt);
+        assert_eq!(runs[0].url.as_deref(), Some("https://outer"));
+    }
+
+    #[test]
+    fn display_math_stays_inside_containers() {
+        let blocks = parse_markdown("> $$x$$\n\n- $$y$$\n\n| $$z$$ |\n|---|\n| a |\n");
+        assert!(
+            !blocks
+                .iter()
+                .any(|block| matches!(block, MdBlock::Math { .. })),
+            "{blocks:?}"
+        );
+        assert!(matches!(
+            &blocks[0],
+            MdBlock::Quote(paragraphs)
+                if paragraphs.iter().flatten().any(|run| run
+                    .math
+                    .as_ref()
+                    .is_some_and(|math| math.display && math.latex == "x"))
+        ));
+        assert!(matches!(
+            &blocks[1],
+            MdBlock::ListItem { runs, .. }
+                if runs.iter().any(|run| run
+                    .math
+                    .as_ref()
+                    .is_some_and(|math| math.display && math.latex == "y"))
+        ));
+        assert!(matches!(
+            &blocks[2],
+            MdBlock::Table(rows)
+                if rows[0].cells[0].iter().any(|run| run
+                    .math
+                    .as_ref()
+                    .is_some_and(|math| math.display && math.latex == "z"))
+        ));
+
+        // Paragraph-leading display math stays in its paragraph when followed
+        // by text, and keeps the destination when wrapped in a link.
+        let blocks = parse_markdown("$$x$$ after");
+        assert!(matches!(
+            &blocks[0],
+            MdBlock::Paragraph(runs)
+                if runs.len() == 2
+                    && runs[0]
+                        .math
+                        .as_ref()
+                        .is_some_and(|math| math.display && math.latex == "x")
+                    && runs[1].text.contains("after")
+        ));
+        let blocks = parse_markdown("[$$x$$](https://example.com)");
+        assert!(matches!(
+            &blocks[0],
+            MdBlock::Paragraph(runs)
+                if runs.len() == 1
+                    && runs[0]
+                        .math
+                        .as_ref()
+                        .is_some_and(|math| math.display && math.latex == "x")
+                    && runs[0].url.as_deref() == Some("https://example.com")
+        ));
+    }
+
+    #[test]
+    fn math_svg_renders_and_cache_reuses_the_image() {
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
+        let svg = render_math_svg(&font, r"\frac{1}{2}", false, 0x123456).expect("svg");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("#123456"));
+        assert!(svg.contains("<path"));
+        assert!(render_math_svg(&font, r"\frac{1}{", false, 0).is_none());
+        let first = math_image(r"x^2+\alpha", false, 0).expect("math image");
+        let second = math_image(r"x^2+\alpha", false, 0).expect("cached math image");
+        assert!(Arc::ptr_eq(&first, &second));
+        let colored = math_image(r"x^2+\alpha", false, 0xFFFFFF).expect("colored math image");
+        assert!(!Arc::ptr_eq(&first, &colored));
+        assert!(math_image(r"\frac{1}{", false, 0).is_none());
+    }
+
+    #[test]
+    fn code_fences_map_aliases_and_highlight_tokens() {
+        assert_eq!(
+            language_for_fence("js").map(|l| l.name()),
+            Some("javascript")
+        );
+        assert_eq!(language_for_fence("py").map(|l| l.name()), Some("python"));
+        assert_eq!(language_for_fence("rust").map(|l| l.name()), Some("rust"));
+        assert_eq!(language_for_fence("klingon"), None);
+        assert_eq!(language_for_fence("text"), None);
+        let text = "fn main() {\n    let x = 42; // note\n}\n";
+        let segments = highlight_code_segments(Some("rust"), text);
+        assert!(
+            segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::Keyword)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::Number)
+        );
+        assert!(
+            segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::CommentLine)
+        );
+        assert!(highlight_code_segments(None, text).is_empty());
+        assert!(highlight_code_segments(Some("text"), text).is_empty());
+
+        // Markdown fences tokenize headings, inline code and emphasis
+        // markers, and use the built-in fallback colors when no style table
+        // entry exists.
+        assert!(StyleTable::embedded().lexer("markdown").is_none());
+        let md_text = "# Title\n`code` *x*";
+        let md_segments = highlight_code_segments(Some("md"), md_text);
+        assert!(
+            md_segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::Keyword)
+        );
+        assert!(
+            md_segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::String)
+        );
+        assert!(
+            md_segments
+                .iter()
+                .any(|(_, _, kind)| *kind == TokenKind::Operator)
+        );
+        assert_ne!(
+            theme::adapt_syntax_color(fallback_token_color(TokenKind::Keyword, 0)),
+            theme::adapt_syntax_color(fallback_token_color(TokenKind::String, 0))
+        );
+        assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
+
+        // Known languages with unresolved token kinds keep the default color.
+        let rust_style = StyleTable::embedded().lexer("rust").expect("rust style");
+        let (color, _, _) =
+            code_token_format(Some(TokenKind::Function), Some(rust_style), 0x123456);
+        assert_eq!(color, 0x123456);
+        let (keyword, _, _) =
+            code_token_format(Some(TokenKind::Keyword), Some(rust_style), 0x123456);
+        assert_ne!(keyword, 0);
+
+        // CRLF and non-ASCII offsets stay aligned with char indices.
+        let crlf = "// コメント\r\nlet 名前 = \"値\";";
+        let segments = highlight_code_segments(Some("rust"), crlf);
+        let chars: Vec<char> = crlf.chars().collect();
+        let total = chars.len();
+        assert!(
+            segments
+                .iter()
+                .all(|(start, end, _)| *end <= total && start <= end)
+        );
+        let comment = segments
+            .iter()
+            .find(|(_, _, kind)| *kind == TokenKind::CommentLine)
+            .expect("comment token");
+        let comment_text: String = chars[comment.0..comment.1].iter().collect();
+        assert_eq!(comment_text, "// コメント");
+        let string = segments
+            .iter()
+            .find(|(_, _, kind)| *kind == TokenKind::String)
+            .expect("string token");
+        let string_text: String = chars[string.0..string.1].iter().collect();
+        assert!(string_text.contains("値"), "{string_text:?}");
     }
 
     #[test]

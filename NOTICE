@@ -28,5 +28,14 @@ with clarifications and exceptions (the "Notepad++ exceptions").
 Code ported or adapted from Notepad++ carries those exceptions;
 all other code in this project is plain GPL-3.0-or-later.
 
-Third-party code with different licenses (MIT, BSD-3-Clause,
-Apache-2.0) is listed in THIRD-PARTY.md with its full license texts.
+Third-party code and data with different licenses (MIT, BSD-3-Clause,
+Apache-2.0, and the embedded-font/data licenses SIL OFL-1.1 and
+LPPL-1.3c) are listed in THIRD-PARTY.md with their full license texts.
+
+Markdown math rendering uses latex-rust (MIT OR Apache-2.0, Copyright
+2026 Jeffrey S Carr), embedding STIX Two Math (SIL Open Font License
+1.1, Copyright 2001-2021 The STIX Fonts Project Authors) and a modified
+copy of the dvips color names (LaTeX Project Public License 1.3c or
+later, Copyright 1994-2026 David Carlisle, Sebastian Rahtz, and The
+LaTeX Project). The full notices and license texts are in
+THIRD-PARTY.md.

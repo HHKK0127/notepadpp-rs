@@ -213,6 +213,12 @@
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
 - エディタフォントを config.json で保持（上流は stylers.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし
+- Markdown プレビューは独自機能で、画像は文書ディレクトリ配下のローカル
+  ファイルのみ（`../`・絶対パスでの外参照と http/https 等のリモートは
+  安全・プライバシー上表示しない）、数式は `latex-rust` の SVG（未対応構文は
+  コード表示）、コードフェンスは `npp-core` レクサーとスタイル上書きで
+  ハイライトする（`stylers.model.xml` に定義の無い言語は内蔵フォールバック色）。
+  `data:` URI 画像と完全な TeX/KaTeX 互換は残差
 - Backup on save (.bak) / Auto-Completion 詳細（候補ソース、最小文字数、
   Enter 確定、ペア別自動挿入）を実装済み。パラメータヒントは上流の
   プラグイン由来シグネチャ情報が本ポートに無いため未対応

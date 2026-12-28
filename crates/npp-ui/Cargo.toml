@@ -20,6 +20,7 @@ gpui_platform.workspace = true
 unicode-segmentation.workspace = true
 rfd.workspace = true
 pulldown-cmark.workspace = true
+latex-rust.workspace = true
 anyhow = "1"
 serde.workspace = true
 serde_json.workspace = true
