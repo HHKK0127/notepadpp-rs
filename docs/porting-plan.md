@@ -311,6 +311,13 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 構文トークン色: `PrintContext::syntax_lines`（`PrintSpan`）を追加し、`EditorView::print_syntax_lines` が画面と同じレクサー・スタイル・UDL・ユーザー上書きから行ごとの前景色ランを生成。printOption 0/3 では PDF 本文をトークン色で描画し（タブ展開・折り返し・フォームフィード改ページでも色を保持）、1/2 は単色にする。テストでモード 0/3 の色反映・モード 2 の無視・タブ展開を検証。
 - 残差: フォントファイルの実埋め込み・サブセット（標準 Type1 代替とビューアの CJK フォールバックで描画）。
 
+### M36: 検索 / Find in Files のマーカー系オプション
+- 上流 `FindReplaceDlg` の Mark タブ (`IDC_MARKLINE_CHECK` / `IDC_PURGE_CHECK`、`_doMarkLine` / `_doPurge`) と `FindHistory` の `bookmarkLine` / `purge`、`FinderConfig purgeBeforeEverySearch` 相当を実装。エディタの Mark All と Find in Files パネルにトグルを追加し、`config.json` と `config.xml` の `<FindHistory bookmarkLine purge>` / `<GUIConfig name="FinderConfig" purgeBeforeEverySearch>` を相互変換（既定は上流同様すべて無効）。
+- 「Bookmark line」有効時は Mark All の各一致が触れる行（複数行一致は全行、空一致は開始行）を既存ブックマークを維持して追加（`EditorState::bookmark_match_lines` / `add_bookmark`）。
+- 「Purge for each search」有効時は Mark All 前に既存の検索マークを消去し、Bookmark line 併用時はブックマークも消去（`EditorState::clear_bookmarks_in_range`、In selection 時は選択範囲のみ）。無効時の Mark All は既存マークへ追記し、Clear Marks も Bookmark line 有効時はブックマークを消去する。
+- Find in Files の「Purge for every search」無効時は検索結果を累積し、有効時は検索開始前に結果一覧を消去する。ローカライズキーを `localization.rs` と `docs/lang.example.json` に追加。
+- テストでブックマークの一致行付与（複数行・空一致）、範囲消去、マーク範囲クリップ、FIF 結果の累積/消去、config.json / config.xml 往復と旧設定の既定値を検証。
+
 ### M35: パラメータヒント（関数シグネチャ情報）
 - `npp-core::signatures` を追加し、上流 `autoCompletion/<lang>.xml` 形式（`Environment` / `KeyWord func="yes"` / `Overload` / `Param`）のパーサと `<config_dir>/{autoCompletion,APIs}/<lang>.xml` ローダを実装。`<Environment>` の `ignoreCase` / `startFunc` / `stopFunc` / `paramSeparator` / `terminal` / `additionalWordChar` を解釈し、前後括弧・文字列・ネスト・終端を上流 `FunctionCallTip.cpp` と同じ規則で解析する `call_context_at`、引数数からオーバーロードを選ぶ `choose_overload_index`、現在の引数を強調したシグネチャを組み立てる `format_call_tip` を追加。
 - API XML が無い言語・UDL や API に無い関数向けのフォールバックとして、現在文書の関数定義（最大 16 行 / 2048 バイトの複数行引数リスト対応）からシグネチャを抽出する `extract_signatures` を追加。Python / Rust / Go / JavaScript / TypeScript / PHP / Ruby / Lua / Pascal（`;` 区切り）/ VB / Swift / C・C++・C#・Java・D 系 / 汎用の定義を解析し、ネストした括弧・文字列内カンマ・行コメントを扱う。文書 200 万文字超または Large File Restriction の `allowAutoCompletion` 無効時は抽出をスキップする。

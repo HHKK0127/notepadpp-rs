@@ -592,6 +592,13 @@ pub struct Config {
     /// Show only one search-results entry per found line.
     #[serde(default = "default_true")]
     pub find_show_once_per_found_line: bool,
+    /// `FindHistory bookmarkLine`: Mark All bookmarks every matching line.
+    #[serde(default)]
+    pub mark_bookmark_line: bool,
+    /// `FindHistory purge`: clear persistent marks (and bookmarks when
+    /// `mark_bookmark_line` is set) before each Mark All search.
+    #[serde(default)]
+    pub mark_purge_before_search: bool,
     /// Prefer on-disk content over open buffers in Find in Files.
     #[serde(default)]
     pub fif_prefer_disk: bool,
@@ -604,6 +611,10 @@ pub struct Config {
     /// Find in Files: include hidden files and folders.
     #[serde(default)]
     pub fif_include_hidden: bool,
+    /// `FinderConfig purgeBeforeEverySearch`: clear the Find in Files results
+    /// before each search instead of appending to them.
+    #[serde(default)]
+    pub fif_purge_before_every_search: bool,
     /// Compact language menu.
     #[serde(default = "default_true")]
     pub language_menu_compact: bool,
@@ -888,10 +899,13 @@ impl Default for Config {
             find_monospaced_font: false,
             find_dialog_always_visible: false,
             find_show_once_per_found_line: true,
+            mark_bookmark_line: false,
+            mark_purge_before_search: false,
             fif_prefer_disk: false,
             fill_find_dir_from_active_doc: false,
             fif_recursive: true,
             fif_include_hidden: false,
+            fif_purge_before_every_search: false,
             language_menu_compact: true,
             excluded_languages: Vec::new(),
             backslash_escape_sql: true,
@@ -1594,7 +1608,8 @@ impl Config {
             yesno(self.fill_find_dir_from_active_doc)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"FinderConfig\" wrappedLines=\"no\" purgeBeforeEverySearch=\"no\" showOnlyOneEntryPerFoundLine=\"{}\" FiF_ignoreunsavedChangesInOpenedFiles=\"{}\" />\n",
+            "        <GUIConfig name=\"FinderConfig\" wrappedLines=\"no\" purgeBeforeEverySearch=\"{}\" showOnlyOneEntryPerFoundLine=\"{}\" FiF_ignoreunsavedChangesInOpenedFiles=\"{}\" />\n",
+            yesno(self.fif_purge_before_every_search),
             yesno(self.find_show_once_per_found_line),
             yesno(self.fif_prefer_disk)
         ));
@@ -1753,12 +1768,14 @@ impl Config {
         }
         out.push_str("    </History>\n");
         out.push_str(&format!(
-            "    <FindHistory fifRecuisive=\"{}\" fifInHiddenFolder=\"{}\" fifProjectPanel1=\"{}\" fifProjectPanel2=\"{}\" fifProjectPanel3=\"{}\" />\n",
+            "    <FindHistory fifRecuisive=\"{}\" fifInHiddenFolder=\"{}\" fifProjectPanel1=\"{}\" fifProjectPanel2=\"{}\" fifProjectPanel3=\"{}\" bookmarkLine=\"{}\" purge=\"{}\" />\n",
             yesno(self.fif_recursive),
             yesno(self.fif_include_hidden),
             yesno(self.fif_project_panels[0]),
             yesno(self.fif_project_panels[1]),
-            yesno(self.fif_project_panels[2])
+            yesno(self.fif_project_panels[2]),
+            yesno(self.mark_bookmark_line),
+            yesno(self.mark_purge_before_search)
         ));
         out.push_str("    <ProjectPanels>\n");
         for (id, path) in self.project_panel_workspaces.iter().enumerate() {
@@ -2106,6 +2123,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
         }
         "FinderConfig" => {
+            if let Some(v) = xml_bool(e, b"purgeBeforeEverySearch") {
+                config.fif_purge_before_every_search = v;
+            }
             if let Some(v) = xml_bool(e, b"showOnlyOneEntryPerFoundLine") {
                 config.find_show_once_per_found_line = v;
             }
@@ -2242,6 +2262,12 @@ fn apply_find_history_attrs(config: &mut Config, e: &quick_xml::events::BytesSta
         if let Some(v) = xml_bool(e, key) {
             config.fif_project_panels[index] = v;
         }
+    }
+    if let Some(v) = xml_bool(e, b"bookmarkLine") {
+        config.mark_bookmark_line = v;
+    }
+    if let Some(v) = xml_bool(e, b"purge") {
+        config.mark_purge_before_search = v;
     }
 }
 
@@ -3176,7 +3202,7 @@ mod tests {
         };
         let xml = c.to_xml();
         assert!(xml.contains(
-            "<FindHistory fifRecuisive=\"no\" fifInHiddenFolder=\"yes\" fifProjectPanel1=\"no\" fifProjectPanel2=\"no\" fifProjectPanel3=\"no\" />"
+            "<FindHistory fifRecuisive=\"no\" fifInHiddenFolder=\"yes\" fifProjectPanel1=\"no\" fifProjectPanel2=\"no\" fifProjectPanel3=\"no\" bookmarkLine=\"no\" purge=\"no\" />"
         ));
         let p = Config::from_xml(&xml);
         assert!(!p.fif_recursive);
@@ -3184,6 +3210,45 @@ mod tests {
         let legacy = Config::from_xml("<NotepadPlus><FindHistory /></NotepadPlus>");
         assert!(legacy.fif_recursive);
         assert!(!legacy.fif_include_hidden);
+    }
+
+    #[test]
+    fn search_marker_options_roundtrip_xml_and_json() {
+        let c = Config {
+            mark_bookmark_line: true,
+            mark_purge_before_search: true,
+            fif_purge_before_every_search: true,
+            ..Config::default()
+        };
+        let xml = c.to_xml();
+        assert!(xml.contains(
+            "<GUIConfig name=\"FinderConfig\" wrappedLines=\"no\" purgeBeforeEverySearch=\"yes\""
+        ));
+        assert!(xml.contains("bookmarkLine=\"yes\" purge=\"yes\" />"));
+        let p = Config::from_xml(&xml);
+        assert!(p.mark_bookmark_line);
+        assert!(p.mark_purge_before_search);
+        assert!(p.fif_purge_before_every_search);
+
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"mark_bookmark_line\":true"));
+        assert!(json.contains("\"mark_purge_before_search\":true"));
+        assert!(json.contains("\"fif_purge_before_every_search\":true"));
+        let q: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(q, c);
+
+        // Older config files without these keys default to off (upstream
+        // defaults for bookmarkLine / purge / purgeBeforeEverySearch).
+        let legacy_xml = Config::from_xml(
+            "<NotepadPlus><GUIConfigs><GUIConfig name=\"FinderConfig\" /></GUIConfigs><FindHistory /></NotepadPlus>",
+        );
+        assert!(!legacy_xml.mark_bookmark_line);
+        assert!(!legacy_xml.mark_purge_before_search);
+        assert!(!legacy_xml.fif_purge_before_every_search);
+        let legacy_json: Config = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_json.mark_bookmark_line);
+        assert!(!legacy_json.mark_purge_before_search);
+        assert!(!legacy_json.fif_purge_before_every_search);
     }
 
     #[test]
@@ -3199,7 +3264,7 @@ mod tests {
         };
         let xml = c.to_xml();
         assert!(xml.contains(
-            "<FindHistory fifRecuisive=\"yes\" fifInHiddenFolder=\"no\" fifProjectPanel1=\"yes\" fifProjectPanel2=\"no\" fifProjectPanel3=\"yes\" />"
+            "<FindHistory fifRecuisive=\"yes\" fifInHiddenFolder=\"no\" fifProjectPanel1=\"yes\" fifProjectPanel2=\"no\" fifProjectPanel3=\"yes\" bookmarkLine=\"no\" purge=\"no\" />"
         ));
         assert!(xml.contains("<ProjectPanels>"));
         assert!(xml.contains("<ProjectPanel id=\"1\" workSpaceFile=\"/tmp/p2 &amp; p3.xml\" />"));

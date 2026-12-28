@@ -2068,6 +2068,33 @@ impl EditorView {
     /// Set the persistent search marks (all matches of a search).
     pub fn set_marks(&mut self, matches: Vec<(usize, usize)>, cx: &mut Context<Self>) {
         self.mark_matches = matches;
+        self.mark_matches.sort_unstable_by_key(|m| (m.0, m.1));
+        cx.notify();
+    }
+
+    /// Add persistent search marks without removing existing marks, mirroring
+    /// Notepad++ Mark All when "Purge for each search" is off.
+    pub fn add_marks(&mut self, matches: &[(usize, usize)], cx: &mut Context<Self>) {
+        if matches.is_empty() {
+            return;
+        }
+        self.mark_matches.extend_from_slice(matches);
+        self.mark_matches.sort_unstable_by_key(|m| (m.0, m.1));
+        self.mark_matches.dedup();
+        cx.notify();
+    }
+
+    /// Remove persistent search marks overlapping `range` (all when `None`),
+    /// clipping partially overlapping marks to the surviving sides. Mirrors
+    /// `FindReplaceDlg::clearMarks` clearing a selection when "In selection"
+    /// is enabled.
+    pub fn clear_marks_in_range(&mut self, range: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        match range {
+            None => self.mark_matches.clear(),
+            Some((start, end)) => {
+                self.mark_matches = remove_marks_in_range(&self.mark_matches, start, end);
+            }
+        }
         cx.notify();
     }
 
@@ -5376,6 +5403,32 @@ fn find_url_spans(text: &str, schemes: &[String]) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Remove mark ranges intersecting `start..end`, keeping the portions outside.
+/// Caller guarantees `marks` is sorted by start offset.
+fn remove_marks_in_range(
+    marks: &[(usize, usize)],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    if start >= end {
+        return marks.to_vec();
+    }
+    let mut kept = Vec::with_capacity(marks.len());
+    for &(s, e) in marks {
+        if e <= start || s >= end {
+            kept.push((s, e));
+            continue;
+        }
+        if s < start {
+            kept.push((s, start));
+        }
+        if e > end {
+            kept.push((end, e));
+        }
+    }
+    kept
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5570,5 +5623,14 @@ mod tests {
             fold_marker_glyph(FolderStyle::Circle, false),
             fold_marker_glyph(FolderStyle::Box, false)
         );
+    }
+
+    #[test]
+    fn remove_marks_in_range_clips_and_preserves_order() {
+        let marks = [(0, 4), (5, 10), (12, 18)];
+        assert_eq!(remove_marks_in_range(&marks, 0, 20), Vec::new());
+        assert_eq!(remove_marks_in_range(&marks, 3, 14), vec![(0, 3), (14, 18)]);
+        assert_eq!(remove_marks_in_range(&marks, 4, 12), vec![(0, 4), (12, 18)]);
+        assert_eq!(remove_marks_in_range(&marks, 6, 6), marks.to_vec());
     }
 }

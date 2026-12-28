@@ -18,6 +18,20 @@ fn normalize_fs_path(path: &std::path::Path) -> PathBuf {
         .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
+/// Apply Finder's `purgeBeforeEverySearch` policy to completed results:
+/// replace the list when purging, otherwise append like Notepad++'s Finder.
+fn merge_fif_results(
+    existing: &mut Vec<npp_core::FileMatch>,
+    incoming: Vec<npp_core::FileMatch>,
+    purge: bool,
+) {
+    if purge {
+        *existing = incoming;
+    } else {
+        existing.extend(incoming);
+    }
+}
+
 fn directory_is_usable(path: &str) -> bool {
     let path = std::path::Path::new(path);
     path.is_dir() && std::fs::read_dir(path).is_ok()
@@ -109,9 +123,12 @@ impl NotepadApp {
         self.config.push_find_history(&pattern);
         let _ = self.config.save();
         let opts = self.current_options(Direction::Forward);
+        let purge_results = self.config.fif_purge_before_every_search;
         self.fif_running = true;
         self.fif_status = self.loc.get("fif.searching").to_string();
-        self.fif_results.clear();
+        if purge_results {
+            self.fif_results.clear();
+        }
         self.fif_generation = self.fif_generation.wrapping_add(1);
         let generation = self.fif_generation;
         cx.notify();
@@ -119,6 +136,7 @@ impl NotepadApp {
         let opts_for_fif = opts.clone();
         let filters_for_fif = filters.clone();
         let walk_for_fif = walk;
+        let purge_for_fif = purge_results;
         let root_for_update = if use_projects {
             PathBuf::new()
         } else {
@@ -162,7 +180,6 @@ impl NotepadApp {
                     Err(err) => {
                         this.fif_status =
                             loc_format(this.loc.get("fif.search_failed"), &[&err.to_string()]);
-                        this.fif_results.clear();
                         this.fif_running = false;
                         cx.notify();
                         return;
@@ -222,7 +239,6 @@ impl NotepadApp {
                         if let Some(err) = buffer_error {
                             this.fif_status =
                                 loc_format(this.loc.get("fif.search_failed"), &[&err.to_string()]);
-                            this.fif_results.clear();
                             this.fif_running = false;
                             cx.notify();
                             return;
@@ -237,9 +253,11 @@ impl NotepadApp {
                     let mut seen = std::collections::HashSet::new();
                     matches.retain(|item| seen.insert((item.path.clone(), item.line)));
                 }
-                this.fif_status =
-                    loc_format(this.loc.get("fif.matches"), &[&matches.len().to_string()]);
-                this.fif_results = matches;
+                merge_fif_results(&mut this.fif_results, matches, purge_for_fif);
+                this.fif_status = loc_format(
+                    this.loc.get("fif.matches"),
+                    &[&this.fif_results.len().to_string()],
+                );
                 this.fif_running = false;
                 cx.notify();
             })
@@ -896,6 +914,7 @@ impl NotepadApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(div().w(px(64.0)).flex_shrink_0())
@@ -917,6 +936,17 @@ impl NotepadApp {
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
                             this.fif_include_hidden = !this.fif_include_hidden;
                             this.config.fif_include_hidden = this.fif_include_hidden;
+                            let _ = this.config.save();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toggle_chip(
+                        self.loc.get("fif.purge_before_every_search").to_string(),
+                        "fif-purge",
+                        self.config.fif_purge_before_every_search,
+                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                            this.config.fif_purge_before_every_search =
+                                !this.config.fif_purge_before_every_search;
                             let _ = this.config.save();
                             cx.notify();
                         }),
@@ -1182,6 +1212,33 @@ impl NotepadApp {
                 }),
             ));
 
+        let mark_options_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().w(px(64.0)).flex_shrink_0())
+            .child(toggle_chip(
+                self.loc.get("find.bookmark_line").to_string(),
+                "opt-mark-bookmark-line",
+                self.config.mark_bookmark_line,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.config.mark_bookmark_line = !this.config.mark_bookmark_line;
+                    let _ = this.config.save();
+                    cx.notify();
+                }),
+            ))
+            .child(toggle_chip(
+                self.loc.get("find.purge_before_search").to_string(),
+                "opt-mark-purge",
+                self.config.mark_purge_before_search,
+                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    this.config.mark_purge_before_search = !this.config.mark_purge_before_search;
+                    let _ = this.config.save();
+                    cx.notify();
+                }),
+            ));
+
         let history_row = self.history_menu.map(|kind| {
             let entries = match kind {
                 HistoryKind::Find => self.config.find_history.clone(),
@@ -1237,6 +1294,7 @@ impl NotepadApp {
             .children(self.replace_mode.then_some(replace_row))
             .children(history_row)
             .child(options_row)
+            .child(mark_options_row)
     }
 
     pub(super) fn render_goto_dialog(
@@ -1309,5 +1367,30 @@ impl NotepadApp {
                             )),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_match(line: usize) -> npp_core::FileMatch {
+        npp_core::FileMatch {
+            path: PathBuf::from("/tmp/a.txt"),
+            line,
+            text: format!("line {line}"),
+        }
+    }
+
+    #[test]
+    fn fif_results_purge_or_accumulate() {
+        let mut existing = vec![file_match(0)];
+        merge_fif_results(&mut existing, vec![file_match(1)], false);
+        assert_eq!(
+            existing.iter().map(|m| m.line).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        merge_fif_results(&mut existing, vec![file_match(2)], true);
+        assert_eq!(existing.iter().map(|m| m.line).collect::<Vec<_>>(), vec![2]);
     }
 }

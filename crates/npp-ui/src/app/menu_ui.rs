@@ -174,7 +174,9 @@ impl NotepadApp {
             MenuCommand::FindInFiles => {
                 self.fif_open = true;
                 if !self.fif_running {
-                    self.fif_results.clear();
+                    // Keep previous results (Notepad++ Finder accumulates
+                    // them unless "Purge for every search" is enabled, which
+                    // is applied when the next search starts).
                     self.fif_status.clear();
                     self.fif_generation = self.fif_generation.wrapping_add(1);
                 }

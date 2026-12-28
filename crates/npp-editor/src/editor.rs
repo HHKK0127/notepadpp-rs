@@ -2162,6 +2162,49 @@ impl EditorState {
         }
     }
 
+    /// Add a bookmark to `line` without toggling an existing one off.
+    /// Returns `true` when the line was newly bookmarked.
+    pub fn add_bookmark(&mut self, line: usize) -> bool {
+        if line >= self.line_count() {
+            return false;
+        }
+        self.bookmarks.insert(line)
+    }
+
+    /// Bookmark every line spanned by `matches` (character ranges), matching
+    /// Notepad++ `ProcessMarkAll` with "Bookmark line": a zero-length match
+    /// bookmarks only the line at its start, and a multi-line match bookmarks
+    /// every touched line. Returns the number of newly bookmarked lines.
+    pub fn bookmark_match_lines(&mut self, matches: &[(usize, usize)]) -> usize {
+        let mut added = 0;
+        for &(start, end) in matches {
+            let first = self.line_of_char(start);
+            let last = if end > start {
+                self.line_of_char(end - 1)
+            } else {
+                first
+            };
+            for line in first..=last {
+                if self.add_bookmark(line) {
+                    added += 1;
+                }
+            }
+        }
+        added
+    }
+
+    /// Remove bookmarks on every line touched by the character range
+    /// `start..end`; an empty range removes the bookmark on `start`'s line.
+    pub fn clear_bookmarks_in_range(&mut self, start: usize, end: usize) {
+        let first = self.line_of_char(start);
+        let last = if end > start {
+            self.line_of_char(end - 1)
+        } else {
+            first
+        };
+        self.bookmarks.retain(|&line| line < first || line > last);
+    }
+
     /// Remove all bookmarks.
     pub fn clear_bookmarks(&mut self) {
         self.bookmarks.clear();
@@ -3251,6 +3294,29 @@ mod tests {
         assert!(!ed.toggle_bookmark(2));
         ed.clear_bookmarks();
         assert!(ed.bookmark_lines().is_empty());
+    }
+
+    #[test]
+    fn bookmark_match_lines_and_clear_range() {
+        let mut ed = editor_with("alpha\nbeta\ngamma\ndelta");
+        // Whole-line matches bookmark each matching line idempotently.
+        assert_eq!(ed.bookmark_match_lines(&[(0, 5), (6, 10)]), 2);
+        assert_eq!(ed.bookmark_lines(), vec![0, 1]);
+        assert_eq!(ed.bookmark_match_lines(&[(0, 5)]), 0);
+        // A multi-line range bookmarks every touched line, while a
+        // zero-length match bookmarks only its starting line.
+        assert_eq!(ed.bookmark_match_lines(&[(11, 18)]), 2); // "gamma\nd" spans lines 2..=3
+        assert_eq!(ed.bookmark_lines(), vec![0, 1, 2, 3]);
+        ed.clear_bookmarks();
+        assert_eq!(ed.bookmark_match_lines(&[(19, 19)]), 1); // line 3 only
+        assert_eq!(ed.bookmark_lines(), vec![3]);
+        // clear_bookmarks_in_range removes only touched lines.
+        ed.add_bookmark(0);
+        ed.add_bookmark(1);
+        ed.clear_bookmarks_in_range(7, 12); // "eta\nga" = lines 1..=2
+        assert_eq!(ed.bookmark_lines(), vec![0, 3]);
+        ed.clear_bookmarks_in_range(19, 19);
+        assert_eq!(ed.bookmark_lines(), vec![0]);
     }
 
     #[test]

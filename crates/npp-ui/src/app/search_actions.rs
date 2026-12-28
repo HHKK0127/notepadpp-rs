@@ -323,6 +323,24 @@ impl NotepadApp {
         opts.whole_word = self.config.mark_all_word_only;
         self.ensure_search_scope(&opts, &view, cx);
         let scope = self.active_scope(&opts);
+        let bookmark_line = self.config.mark_bookmark_line;
+        let purge = self.config.mark_purge_before_search;
+        if purge {
+            // Upstream `FindReplaceDlg::processAll(ProcessMarkAll)` clears
+            // existing marks before every Mark All when "Purge for each
+            // search" is checked; with "Bookmark line" it also clears
+            // bookmarks, restricted to the selection scope when active.
+            view.update(cx, |v, cx| {
+                v.clear_marks_in_range(scope, cx);
+                if bookmark_line {
+                    match scope {
+                        Some((start, end)) => v.state.clear_bookmarks_in_range(start, end),
+                        None => v.state.clear_bookmarks(),
+                    }
+                    cx.notify();
+                }
+            });
+        }
         match view
             .read(cx)
             .state
@@ -330,7 +348,13 @@ impl NotepadApp {
         {
             Ok(matches) => {
                 let count = matches.len();
-                view.update(cx, |v, cx| v.set_marks(matches, cx));
+                view.update(cx, |v, cx| {
+                    v.add_marks(&matches, cx);
+                    if bookmark_line {
+                        v.state.bookmark_match_lines(&matches);
+                        cx.notify();
+                    }
+                });
                 self.close_find_panel_if_configured(window, cx);
                 self.status_message = Some(format!("Marked {count} match(es) for \"{pattern}\""));
             }
@@ -341,14 +365,31 @@ impl NotepadApp {
         cx.notify();
     }
 
-    /// Remove all persistent search marks.
+    /// Remove persistent search marks (and bookmarks when "Bookmark line" is
+    /// enabled, scoped to the selection when "In selection" is active).
     pub(super) fn do_clear_marks(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self
             .tabs
             .get(self.active_index())
             .map(|tab| tab.view.clone())
         {
-            view.update(cx, |v, cx| v.clear_marks(cx));
+            let bookmark_line = self.config.mark_bookmark_line;
+            let selection = if self.in_selection {
+                let (start, end) = view.read(cx).state.selection();
+                (start != end).then_some((start, end))
+            } else {
+                None
+            };
+            view.update(cx, |v, cx| {
+                v.clear_marks_in_range(selection, cx);
+                if bookmark_line {
+                    match selection {
+                        Some((start, end)) => v.state.clear_bookmarks_in_range(start, end),
+                        None => v.state.clear_bookmarks(),
+                    }
+                    cx.notify();
+                }
+            });
         }
         self.status_message = Some("Marks cleared".to_string());
         cx.notify();

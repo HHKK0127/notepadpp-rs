@@ -163,12 +163,26 @@
   コードページで表現不能な置換・ロスありデコードのファイル・読み取り専用タブ・
   保存失敗は書き込まず未更新として件数報告する。2000 ファイル上限での打ち切りも表示する。
   `npp-core::find::replace_in_files_filtered_with_options` とテストを追加。
+- 検索マーカー系オプション: 上流 FindReplaceDlg の Mark タブ
+  (`IDC_MARKLINE_CHECK` / `IDC_PURGE_CHECK`、`_doMarkLine` / `_doPurge`) と
+  `FindHistory` の `bookmarkLine` / `purge`、Finder の
+  `FinderConfig purgeBeforeEverySearch` 相当。
+  - Mark All の「Bookmark line」(`mark_bookmark_line`): 一致が触れる行を
+    ブックマークする（複数行一致は全行、空一致は開始行、既存ブックマークは維持）。
+  - Mark All の「Purge for each search」(`mark_purge_before_search`): Mark All の
+    前に既存の永続検索マークを消去する。Bookmark line 併用時はブックマークも消去し、
+    In selection 有効時は選択範囲の行・範囲だけを対象にする。無効時の Mark All は
+    既存マークへ追記する（上流同様）。Clear Marks も Bookmark line 有効時は
+    ブックマークを消去する。
+  - Find in Files の「Purge for every search」(`fif_purge_before_every_search`):
+    有効時は検索開始前に結果一覧を消去し、無効時は上流 Finder 同様に結果を累積する。
+  - `config.json` と `config.xml` の `<FindHistory bookmarkLine purge>` /
+    `<GUIConfig name="FinderConfig" purgeBeforeEverySearch>` を相互変換。
 ```
 
 ### 残差（未実装）
 
 ```text
-- 検索 / Find in Files のマーカー系オプション（Bookmark line・Purge for each search 相当）
 - Boost.Regex 固有構文の完全互換（`fancy-regex` が未対応の構文は不正な正規表現、
   バックトラック上限超過は Find/Replace in Files を含む全経路でエラー表示する）
 ```
