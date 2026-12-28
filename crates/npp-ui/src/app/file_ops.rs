@@ -647,7 +647,7 @@ impl NotepadApp {
                 v.state.text(),
                 sanitize_suggested_file_name(&file_name),
                 v.state.path().map(std::path::Path::to_path_buf),
-                v.font_family().to_string(),
+                crate::fonts::resolve_family(v.font_family()).to_string(),
             )
         };
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
@@ -737,7 +737,7 @@ impl NotepadApp {
                 v.state.text(),
                 sanitize_suggested_file_name(&file_name),
                 v.state.path().map(std::path::Path::to_path_buf),
-                v.font_family().to_string(),
+                crate::fonts::resolve_family(v.font_family()).to_string(),
             )
         };
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);

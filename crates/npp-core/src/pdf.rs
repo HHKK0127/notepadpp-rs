@@ -521,6 +521,12 @@ impl EmbeddedFont {
         {
             return None;
         }
+        if matches!(
+            face.permissions(),
+            Some(ttf_parser::Permissions::Restricted)
+        ) {
+            return None;
+        }
         let units_per_em = face.units_per_em() as f32;
         if units_per_em <= 0.0 {
             return None;
@@ -602,32 +608,32 @@ impl PrintFonts {
             let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
                 return;
             };
-            let Some(id) = resolve_font_id(db, name, style) else {
-                return;
-            };
-            if let Some(&index) = by_id.get(&id) {
+            for id in resolve_font_candidates(db, name, style) {
+                if let Some(&index) = by_id.get(&id) {
+                    *slot = Some(index);
+                    return;
+                }
+                let Some(info) = db.face(id) else {
+                    continue;
+                };
+                let postscript = info.post_script_name.clone();
+                let Some((data, face_index)) =
+                    db.with_face_data(id, |data, face_index| (data.to_vec(), face_index))
+                else {
+                    continue;
+                };
+                if face_index != 0 {
+                    continue;
+                }
+                let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
+                    continue;
+                };
+                let index = fonts.embedded.len();
+                fonts.embedded.push(font);
+                by_id.insert(id, index);
                 *slot = Some(index);
                 return;
             }
-            let Some(info) = db.face(id) else {
-                return;
-            };
-            let postscript = info.post_script_name.clone();
-            let Some((data, face_index)) =
-                db.with_face_data(id, |data, face_index| (data.to_vec(), face_index))
-            else {
-                return;
-            };
-            if face_index != 0 {
-                return;
-            }
-            let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
-                return;
-            };
-            let index = fonts.embedded.len();
-            fonts.embedded.push(font);
-            by_id.insert(id, index);
-            *slot = Some(index);
         };
         resolve(context.font_family, 0, &mut fonts.body);
         if header_present {
@@ -681,14 +687,108 @@ impl PrintFonts {
     }
 }
 
-/// Resolve a CSS-like font family name with weight/italic style in the system
-/// font database. Generic family names (`monospace`, `serif`, ...) map to
-/// `fontdb` generic families; configured family names must match exactly.
-fn resolve_font_id(db: &fontdb::Database, name: &str, style: i32) -> Option<fontdb::ID> {
+fn style_weight(style: i32) -> (fontdb::Weight, fontdb::Style) {
+    let weight = if style & 1 != 0 {
+        fontdb::Weight::BOLD
+    } else {
+        fontdb::Weight::NORMAL
+    };
+    let font_style = if style & 2 != 0 {
+        fontdb::Style::Italic
+    } else {
+        fontdb::Style::Normal
+    };
+    (weight, font_style)
+}
+
+fn font_query<'a>(
+    families: &'a [fontdb::Family<'a>],
+    weight: fontdb::Weight,
+    style: fontdb::Style,
+) -> fontdb::Query<'a> {
+    fontdb::Query {
+        families,
+        weight,
+        stretch: fontdb::Stretch::Normal,
+        style,
+    }
+}
+
+fn generic_family_fallbacks(generic: fontdb::Family<'_>) -> &'static [&'static str] {
+    match generic {
+        fontdb::Family::Monospace => &[
+            "DejaVu Sans Mono",
+            "Ubuntu Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Consolas",
+            "Courier New",
+        ],
+        fontdb::Family::Serif => &[
+            "DejaVu Serif",
+            "Ubuntu Serif",
+            "Liberation Serif",
+            "Noto Serif",
+            "Times New Roman",
+        ],
+        fontdb::Family::SansSerif => &[
+            "DejaVu Sans",
+            "Ubuntu",
+            "Noto Sans",
+            "Liberation Sans",
+            "Segoe UI",
+            "Arial",
+        ],
+        fontdb::Family::Cursive => &["Comic Sans MS", "Apple Chancery", "URW Chancery L", "Z003"],
+        fontdb::Family::Fantasy => &["Impact", "Papyrus", "Herculanum"],
+        fontdb::Family::Name(_) => &[],
+    }
+}
+
+fn sort_face_candidates(
+    faces: &mut [&fontdb::FaceInfo],
+    weight: fontdb::Weight,
+    style: fontdb::Style,
+) {
+    let style_rank = |candidate: fontdb::Style| -> u8 {
+        match style {
+            fontdb::Style::Italic => match candidate {
+                fontdb::Style::Italic => 0,
+                fontdb::Style::Oblique => 1,
+                fontdb::Style::Normal => 2,
+            },
+            fontdb::Style::Oblique => match candidate {
+                fontdb::Style::Oblique => 0,
+                fontdb::Style::Italic => 1,
+                fontdb::Style::Normal => 2,
+            },
+            fontdb::Style::Normal => match candidate {
+                fontdb::Style::Normal => 0,
+                fontdb::Style::Oblique => 1,
+                fontdb::Style::Italic => 2,
+            },
+        }
+    };
+    faces.sort_by_key(|info| {
+        (
+            style_rank(info.style),
+            u8::from(info.stretch != fontdb::Stretch::Normal),
+            info.weight.0.abs_diff(weight.0),
+        )
+    });
+}
+
+/// Resolve a CSS-like font family name with weight/italic style into ordered
+/// candidate faces. Generic names are tried through `fontdb` aliases and
+/// cross-platform fallback families; configured family names match exactly
+/// first, then case-insensitively. Callers can skip candidates whose font
+/// format cannot be embedded and try the next one.
+fn resolve_font_candidates(db: &fontdb::Database, name: &str, style: i32) -> Vec<fontdb::ID> {
     let name = name.trim();
     if name.is_empty() {
-        return None;
+        return Vec::new();
     }
+    let (weight, font_style) = style_weight(style);
     let lower = name.to_ascii_lowercase();
     let generic = match lower.as_str() {
         "monospace" | "mono" | "fixed" | "fixed-width" => Some(fontdb::Family::Monospace),
@@ -698,25 +798,55 @@ fn resolve_font_id(db: &fontdb::Database, name: &str, style: i32) -> Option<font
         "fantasy" => Some(fontdb::Family::Fantasy),
         _ => None,
     };
-    let families = match generic {
-        Some(family) => vec![family],
-        None => vec![fontdb::Family::Name(name)],
+    let mut ids = Vec::new();
+    let push_unique = |ids: &mut Vec<fontdb::ID>, id: fontdb::ID| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     };
-    let query = fontdb::Query {
-        families: &families,
-        weight: if style & 1 != 0 {
-            fontdb::Weight::BOLD
-        } else {
-            fontdb::Weight::NORMAL
-        },
-        stretch: fontdb::Stretch::Normal,
-        style: if style & 2 != 0 {
-            fontdb::Style::Italic
-        } else {
-            fontdb::Style::Normal
-        },
-    };
-    db.query(&query)
+    if let Some(generic_family) = generic {
+        let generic_families = [generic_family];
+        let query = font_query(&generic_families, weight, font_style);
+        if let Some(id) = db.query(&query) {
+            push_unique(&mut ids, id);
+        }
+        for family in generic_family_fallbacks(generic_family) {
+            let families = [fontdb::Family::Name(family)];
+            let query = font_query(&families, weight, font_style);
+            if let Some(id) = db.query(&query) {
+                push_unique(&mut ids, id);
+            }
+        }
+        if generic_family == fontdb::Family::Monospace {
+            // `fontdb`'s fontconfig aliases can be missing on minimal systems;
+            // the face metadata still identifies monospaced fonts reliably.
+            let mut faces: Vec<&fontdb::FaceInfo> =
+                db.faces().filter(|info| info.monospaced).collect();
+            sort_face_candidates(&mut faces, weight, font_style);
+            for info in faces {
+                push_unique(&mut ids, info.id);
+            }
+        }
+        return ids;
+    }
+    let families = [fontdb::Family::Name(name)];
+    let query = font_query(&families, weight, font_style);
+    if let Some(id) = db.query(&query) {
+        push_unique(&mut ids, id);
+    }
+    let mut exact: Vec<&fontdb::FaceInfo> = db
+        .faces()
+        .filter(|info| {
+            info.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    sort_face_candidates(&mut exact, weight, font_style);
+    for info in exact {
+        push_unique(&mut ids, info.id);
+    }
+    ids
 }
 
 /// Advances text rendering with syntax/gutter colours and per-run font
@@ -2370,7 +2500,10 @@ mod tests {
             let Some((family, _)) = info.families.first() else {
                 continue;
             };
-            let Some(id) = resolve_font_id(db, family, 0) else {
+            let Some(id) = resolve_font_candidates(db, family, 0).into_iter().next() else {
+                continue;
+            };
+            let Some(resolved) = db.face(id) else {
                 continue;
             };
             let Some((data, face_index)) =
@@ -2381,7 +2514,7 @@ mod tests {
             if face_index != 0 {
                 continue;
             }
-            let Some(font) = EmbeddedFont::from_bytes(data, &info.post_script_name) else {
+            let Some(font) = EmbeddedFont::from_bytes(data, &resolved.post_script_name) else {
                 continue;
             };
             let Ok(face) = ttf_parser::Face::parse(&font.data, 0) else {
@@ -2557,8 +2690,37 @@ mod tests {
     }
 
     #[test]
+    fn generic_monospace_candidates_include_monospaced_faces() {
+        let db = system_font_database();
+        if !db.faces().any(|info| info.monospaced) {
+            return;
+        }
+        let ids = resolve_font_candidates(db, "monospace", 0);
+        assert!(
+            ids.iter()
+                .filter_map(|&id| db.face(id))
+                .any(|info| info.monospaced),
+            "expected a monospaced candidate, got {ids:?}"
+        );
+    }
+
+    #[test]
     fn generic_monospace_editor_font_embeds_when_available() {
-        if resolve_font_id(system_font_database(), "monospace", 0).is_none() {
+        let db = system_font_database();
+        let embeddable = resolve_font_candidates(db, "monospace", 0)
+            .into_iter()
+            .any(|id| {
+                let Some(info) = db.face(id) else {
+                    return false;
+                };
+                let Some((data, face_index)) =
+                    db.with_face_data(id, |data, index| (data.to_vec(), index))
+                else {
+                    return false;
+                };
+                face_index == 0 && EmbeddedFont::from_bytes(data, &info.post_script_name).is_some()
+            });
+        if !embeddable {
             return;
         }
         let context = PrintContext {
@@ -2573,6 +2735,8 @@ mod tests {
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains("/FontFile2"), "{s}");
         assert!(s.contains("/CIDFontType2"), "{s}");
+        // Body text must use the embedded font rather than CJK fallback.
+        assert!(!s.contains(&hex_text("fn main()")), "{s}");
     }
 
     #[test]
