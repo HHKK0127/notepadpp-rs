@@ -4320,6 +4320,12 @@ mod tests {
                 .any(|(kind, _)| *kind == TokenKind::ComplexVariable),
             "{kinds:?}"
         );
+        // Escaping only the `{` suppresses the complex interpolation; the
+        // following `$obj` is still a simple interpolated variable.
+        assert!(
+            kinds.contains(&(TokenKind::StringVariable, "$obj".into())),
+            "{kinds:?}"
+        );
         let kinds = tokens_of(&php, r#"echo "\\{$name}";"#);
         assert!(
             kinds.contains(&(TokenKind::ComplexVariable, "{$name}".into())),
