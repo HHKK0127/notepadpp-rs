@@ -454,6 +454,8 @@ pub struct LexState {
     /// PHP: brace depth inside a multi-line complex string interpolation
     /// (`{$...}` / `${...}`), 0 when not inside one.
     pub php_complex_depth: u8,
+    /// PHP: quote character inside a multi-line complex interpolation, if any.
+    pub php_complex_quote: Option<char>,
 }
 
 impl LexState {
@@ -472,6 +474,7 @@ impl LexState {
         self.comment_depth = 0;
         self.in_doc_comment = false;
         self.php_complex_depth = 0;
+        self.php_complex_quote = None;
         self.css_blocks.clear();
         self.css_in_value = false;
         self.css_group_at_rule = false;
@@ -870,20 +873,13 @@ impl Lexer {
                     }
                     state.heredoc = HeredocState::default();
                     state.php_complex_depth = 0;
+                    state.php_complex_quote = None;
                     i = end;
                     continue;
                 }
                 if n > 0 {
                     if self.php_mode && state.heredoc.interpolates() {
-                        scan_php_interpolated(
-                            &chars,
-                            0,
-                            n,
-                            None,
-                            false,
-                            &mut state.php_complex_depth,
-                            &mut tokens,
-                        );
+                        scan_php_interpolated(&chars, 0, n, None, false, &mut state, &mut tokens);
                     } else {
                         tokens.push(Token::new(0, n, TokenKind::String));
                     }
@@ -970,7 +966,7 @@ impl Lexer {
                         n,
                         Some('"'),
                         false,
-                        &mut state.php_complex_depth,
+                        &mut state,
                         &mut tokens,
                     );
                     i = end;
@@ -980,6 +976,7 @@ impl Lexer {
                         state.in_triple = false;
                         state.in_f_string = false;
                         state.php_complex_depth = 0;
+                        state.php_complex_quote = None;
                     }
                     continue;
                 }
@@ -1254,7 +1251,7 @@ impl Lexer {
                         n,
                         Some('"'),
                         true,
-                        &mut state.php_complex_depth,
+                        &mut state,
                         &mut tokens,
                     );
                     i = end;
@@ -1265,6 +1262,7 @@ impl Lexer {
                         state.in_f_string = false;
                     } else {
                         state.php_complex_depth = 0;
+                        state.php_complex_quote = None;
                     }
                     continue;
                 }
@@ -2685,12 +2683,16 @@ fn find_php_close_tag(chars: &[char], start: usize, state: &LexState) -> Option<
         rest_state.heredoc = HeredocState::default();
         rest_state.in_string = None;
         rest_state.in_block_comment = false;
+        rest_state.php_complex_depth = 0;
+        rest_state.php_complex_quote = None;
         return find_php_close_tag(chars, end, &rest_state);
     }
     let n = chars.len();
     let mut i = start;
     let mut in_string = state.in_string;
     let mut in_block_comment = state.in_block_comment;
+    let mut complex_depth = state.php_complex_depth;
+    let mut complex_quote = state.php_complex_quote;
     while i < n {
         if in_block_comment {
             if starts_with(chars, i, "*/") {
@@ -2701,6 +2703,18 @@ fn find_php_close_tag(chars: &[char], start: usize, state: &LexState) -> Option<
             }
             continue;
         }
+        if complex_depth > 0 {
+            let (closed, remaining_depth, remaining_quote) =
+                scan_php_brace_expr(chars, i, n, complex_depth, complex_quote);
+            if let Some(end) = closed {
+                complex_depth = 0;
+                complex_quote = None;
+                i = end;
+                continue;
+            }
+            let _ = (remaining_depth, remaining_quote);
+            return None;
+        }
         if let Some(quote) = in_string {
             if chars[i] == '\\' {
                 i += 2;
@@ -2708,6 +2722,26 @@ fn find_php_close_tag(chars: &[char], start: usize, state: &LexState) -> Option<
             }
             if chars[i] == quote {
                 in_string = None;
+                i += 1;
+                continue;
+            }
+            if quote == '"' {
+                if chars[i] == '{' && chars.get(i + 1) == Some(&'$') {
+                    let (closed, _, _) = scan_php_brace_expr(chars, i, n, 0, None);
+                    if let Some(end) = closed {
+                        i = end;
+                        continue;
+                    }
+                    return None;
+                }
+                if chars[i] == '$' && chars.get(i + 1) == Some(&'{') {
+                    let (closed, _, _) = scan_php_brace_expr(chars, i + 1, n, 0, None);
+                    if let Some(end) = closed {
+                        i = end;
+                        continue;
+                    }
+                    return None;
+                }
             }
             i += 1;
             continue;
@@ -3042,40 +3076,49 @@ fn scan_heredoc(chars: &[char], i: usize) -> Option<(String, bool, usize, Option
 /// body), emitting literal `String` tokens and `StringVariable` /
 /// `ComplexVariable` tokens for `$name` (including `$arr[...]` / `$obj->prop`
 /// shorthand), `{$expr}`, and `${expr}`. `opening_quote` skips the opening
-/// quote of a new double-quoted string. `complex_depth` carries an unfinished
-/// `{$...}` / `${...}` across lines.
-/// Returns `(end, closed)`.
+/// quote of a new double-quoted string. `state.php_complex_depth` and
+/// `state.php_complex_quote` carry an unfinished `{$...}` / `${...}` across
+/// lines. Returns `(end, closed)`.
 fn scan_php_interpolated(
     chars: &[char],
     start: usize,
     limit: usize,
     closing_quote: Option<char>,
     opening_quote: bool,
-    complex_depth: &mut u8,
+    state: &mut LexState,
     tokens: &mut Vec<Token>,
 ) -> (usize, bool) {
     let mut j = start;
     if opening_quote {
-        *complex_depth = 0;
+        state.php_complex_depth = 0;
+        state.php_complex_quote = None;
         if j < limit {
             j += 1;
         }
     }
     let mut literal_start = start;
-    if *complex_depth > 0 {
-        let (closed, remaining) = scan_php_brace_expr(chars, j, limit, *complex_depth);
+    if state.php_complex_depth > 0 {
+        let (closed, remaining_depth, remaining_quote) = scan_php_brace_expr(
+            chars,
+            j,
+            limit,
+            state.php_complex_depth,
+            state.php_complex_quote,
+        );
         if let Some(end) = closed {
             if end > j {
                 tokens.push(Token::new(j, end, TokenKind::ComplexVariable));
             }
-            *complex_depth = 0;
+            state.php_complex_depth = 0;
+            state.php_complex_quote = None;
             j = end;
             literal_start = end;
         } else {
             if limit > j {
                 tokens.push(Token::new(j, limit, TokenKind::ComplexVariable));
             }
-            *complex_depth = remaining;
+            state.php_complex_depth = remaining_depth;
+            state.php_complex_quote = remaining_quote;
             return (limit, false);
         }
     }
@@ -3090,14 +3133,16 @@ fn scan_php_interpolated(
             if j > literal_start {
                 tokens.push(Token::new(literal_start, j, TokenKind::String));
             }
-            *complex_depth = 0;
+            state.php_complex_depth = 0;
+            state.php_complex_quote = None;
             return (j, true);
         }
         if c == '{' && chars.get(j + 1) == Some(&'$') {
             if j > literal_start {
                 tokens.push(Token::new(literal_start, j, TokenKind::String));
             }
-            let (closed, remaining) = scan_php_brace_expr(chars, j, limit, 0);
+            let (closed, remaining_depth, remaining_quote) =
+                scan_php_brace_expr(chars, j, limit, 0, None);
             match closed {
                 Some(end) => {
                     tokens.push(Token::new(j, end, TokenKind::ComplexVariable));
@@ -3106,7 +3151,8 @@ fn scan_php_interpolated(
                 }
                 None => {
                     tokens.push(Token::new(j, limit, TokenKind::ComplexVariable));
-                    *complex_depth = remaining;
+                    state.php_complex_depth = remaining_depth;
+                    state.php_complex_quote = remaining_quote;
                     return (limit, false);
                 }
             }
@@ -3116,7 +3162,8 @@ fn scan_php_interpolated(
             if j > literal_start {
                 tokens.push(Token::new(literal_start, j, TokenKind::String));
             }
-            let (closed, remaining) = scan_php_brace_expr(chars, j + 1, limit, 0);
+            let (closed, remaining_depth, remaining_quote) =
+                scan_php_brace_expr(chars, j + 1, limit, 0, None);
             match closed {
                 Some(end) => {
                     tokens.push(Token::new(j, end, TokenKind::ComplexVariable));
@@ -3125,7 +3172,8 @@ fn scan_php_interpolated(
                 }
                 None => {
                     tokens.push(Token::new(j, limit, TokenKind::ComplexVariable));
-                    *complex_depth = remaining;
+                    state.php_complex_depth = remaining_depth;
+                    state.php_complex_quote = remaining_quote;
                     return (limit, false);
                 }
             }
@@ -3228,50 +3276,54 @@ fn scan_php_bracket(chars: &[char], open: usize, limit: usize) -> Option<usize> 
 }
 
 /// Scan a PHP complex interpolation starting at `start` with `initial_depth`
-/// open braces, returning `(Some(end), 0)` when the matching `}` is found, or
-/// `(None, remaining_depth)` when it continues onto the next line.
+/// open braces and an optional in-progress quote. Returns
+/// `(Some(end), 0, None)` when the matching `}` is found, or
+/// `(None, remaining_depth, remaining_quote)` when it continues onto the next
+/// line.
 fn scan_php_brace_expr(
     chars: &[char],
     start: usize,
     limit: usize,
     initial_depth: u8,
-) -> (Option<usize>, u8) {
+    initial_quote: Option<char>,
+) -> (Option<usize>, u8, Option<char>) {
     let mut depth = initial_depth;
+    let mut quote = initial_quote;
     let mut j = start;
     while j < limit {
+        if let Some(q) = quote {
+            if chars[j] == '\\' {
+                j = (j + 2).min(limit);
+                continue;
+            }
+            if chars[j] == q {
+                quote = None;
+            }
+            j += 1;
+            continue;
+        }
         match chars[j] {
             '\\' => {
                 j = (j + 2).min(limit);
                 continue;
             }
             '\'' | '"' => {
-                let quote = chars[j];
+                quote = Some(chars[j]);
                 j += 1;
-                while j < limit {
-                    if chars[j] == '\\' {
-                        j = (j + 2).min(limit);
-                        continue;
-                    }
-                    let ch = chars[j];
-                    j += 1;
-                    if ch == quote {
-                        break;
-                    }
-                }
                 continue;
             }
             '{' => depth = depth.saturating_add(1),
             '}' if depth > 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    return (Some(j + 1), 0);
+                    return (Some(j + 1), 0, None);
                 }
             }
             _ => {}
         }
         j += 1;
     }
-    (None, depth)
+    (None, depth, quote)
 }
 
 /// Scan a C++ raw string literal starting at the `"` after `R`. Returns the
@@ -4566,6 +4618,30 @@ mod tests {
         assert_eq!(state.in_string, None);
         assert_eq!(state.php_complex_depth, 0);
 
+        // Quoted strings inside complex interpolation may span lines.
+        let first = r#"$s = "x {$arr['a"#;
+        let (tokens, state) = php.tokenize_line(first, LexState::default());
+        let texts = token_texts(first, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::ComplexVariable, "{$arr['a".into())),
+            "{texts:?}"
+        );
+        assert_eq!(state.php_complex_quote, Some('\''));
+        let second = r#"} b']} tail";"#;
+        let (tokens, state) = php.tokenize_line(second, state);
+        let texts = token_texts(second, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::ComplexVariable, "} b']}".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::String, " tail\"".into())),
+            "{texts:?}"
+        );
+        assert_eq!(state.php_complex_depth, 0);
+        assert_eq!(state.php_complex_quote, None);
+        assert_eq!(state.in_string, None);
+
         // Multi-line double-quoted strings keep interpolating per line.
         let first = r#"$s = "hello $name"#;
         let (tokens, state) = php.tokenize_line(first, LexState::default());
@@ -4751,6 +4827,62 @@ mod tests {
             tokens
                 .iter()
                 .any(|t| t.kind == TokenKind::QuestionMark && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
+        // A `?>` inside a quoted string within a multi-line complex
+        // interpolation does not terminate PHP.
+        let first = r#"<p><?php echo "{$arr["a?>"#;
+        let (_, state) = html.tokenize_line(first, LexState::default());
+        assert_eq!(state.embedded, Embedded::Php);
+        assert_eq!(state.php_complex_quote, Some('"'));
+        let second = r#"b"]} tail"; ?></p>"#;
+        let (tokens, state) = html.tokenize_line(second, state);
+        assert_eq!(state.embedded, Embedded::None);
+        assert_eq!(state.php_complex_depth, 0);
+        assert_eq!(state.php_complex_quote, None);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::ComplexVariable && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::QuestionMark && t.embedded == Embedded::Php),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::TagEnd && t.embedded == Embedded::None),
+            "{tokens:?}"
+        );
+
+        // Unclosed complex interpolation in a heredoc does not prevent the
+        // terminator line's `?>` from closing the PHP block.
+        let (_, state) = html.tokenize_line("<?php $h = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (_, state) = html.tokenize_line("{$obj", state);
+        assert!(state.heredoc.is_active());
+        assert!(state.php_complex_depth > 0);
+        let (tokens, state) = html.tokenize_line("EOT; ?></p>", state);
+        assert!(!state.heredoc.is_active());
+        assert_eq!(state.embedded, Embedded::None);
+        assert_eq!(state.php_complex_depth, 0);
+        assert_eq!(state.php_complex_quote, None);
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::QuestionMark
+                && t.embedded == Embedded::Php
+                && t.start == 5
+                && t.end == 7),
             "{tokens:?}"
         );
         assert!(
