@@ -2,16 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: c8044dc5fa5619200b68875526694c5101d226e5 -->
+<!-- hash: 1226ff39e8237b5f0a0725c4f7ae33e52e550601 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
-  > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
-- [ ] `#115.1.002` PHP 文書のスタイル設定ダイアログで html/php 表を切り替えられるようにする
-  > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-style-dialog（ブランチ task-115-1-php-style-dialog）。完了後レビューして main へ cherry-pick。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -30,6 +26,7 @@
   > substyle1〜8 キーワード対応（TokenKind::Substyle(u8)、言語別 style_names 別名、PHP の PREDEFINED / FUNCS AND METHODS 1 / FUNCS AND METHODS 2、R の BUILTIN OBJECTS、PHP はキーワード・substyle 照合を大文字小文字無視し読み込み時も小文字化）と PHP 区切りタグの QUESTION MARK スタイル（TokenKind::QuestionMark + Embedded::Php、開始・終了タグ、印刷・Markdown 共通）を実装。第三者レビュー指摘（Substyle 別名候補不足、case_ignored 読み込みの非対称、大文字キーワード・QUESTION MARK のテスト追加）を修正。commit fea8abf、581 passed、fmt/clippy/deny/audit clean、CI run 52319469076 全ジョブ success。残差: PHP の文字列内変数補間・PHP 7.3 柔軟ヒアドキュメント・.php の php 上書き GUI 制約・R のドット始まり識別子・言語別演算子/型の細部・CSS(SCSS/Less 等)の専用状態・Lexilla 完全移植ではない。タスク #115.1 は継続中。
   > R のドット始まり・ドット含み識別子（.ArgsEnv / ..deparseOpts / month.abb を1トークン、Substyle(1) 解決）と PHP 7.3 柔軟ヒアドキュメント（空白/タブのインデント終端、終端後の ; やコード継続、終端行の ?>、EOTX の誤認なし）を実装。第三者レビューで問題なしを確認。commit d5b67bb、581 passed、fmt/clippy/deny/audit clean、CI run 52325090998 全ジョブ success。残差: PHP の文字列内変数補間、.php の php 上書き GUI 制約、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、Lexilla 完全移植ではない。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.1 PHP 文字列・ヒアドキュメント内の変数補間（worktree task-115-1-php-strings）、#115.1.2 PHP 文書のスタイル設定ダイアログ html/php 表切替（worktree task-115-1-php-style-dialog）。どちらも別 worktree で実装中で、完了後にレビューして main へ cherry-pick 統合予定。
+  > 並行実装2件を main へ統合: #115.1.1 PHP 文字列・ヒアドキュメント内変数補間（commit 4ede9f4、StringVariable/ComplexVariable、nowdoc 非補間、複数行文字列、埋め込み/単体/Markdown php フェンス）、#115.1.2 .php スタイル設定ダイアログ html/php 表切替（commit 23b507e、選択表への上書き保存と SyntaxStyles 反映、Esc/Close/メニュー再表示で既定へリセット）。第三者レビュー指摘（\{ の説明精密化とテスト、複数行複合補間・短縮補間を残差明記）を commit 5d1ea87 で修正。587 passed、fmt/clippy/deny/audit clean、CI run 52334703486 全ジョブ success。残差: Lexilla 完全移植ではない、PHP 複数行 {$...} と $arr[...] / $obj->prop 短縮補間、言語別演算子/型の細部、CSS(SCSS/Less 等)専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
 
 ## done
 
@@ -434,6 +431,12 @@
   > 現状はフォントファイル全体を埋め込むため 1 ページでも数百 KB〜数 MB 程度になる。サブセット化では glyf/loca/hmtx/cmap 等を再構築しつつ GID を維持し /CIDToGIDMap /Identity と /W・ToUnicode を整合させる必要がある。TTC/CFF/可変フォント/OS/2 fsType 埋め込み制限は引き続き標準フォントへフォールバック。
   > 実装完了: commit 2d5f76f + 8b4b11d。TrueType サブセット（Glyph ID 維持、.notdef 必須、複合グリフの構成要素を再帰収集、未使用グリフを空化、短縮/長縮 loca、post 形式3、head.indexToLocFormat・checkSumAdjustment 更新、6 文字大文字サブセットタグ、失敗時/非縮小時は元フォント全体へフォールバック）。第三者レビューで重大・中バグなし、指摘に合わせて合成 SFNT テスト（複合グリフ、長縮 loca、非縮小 None、PDF フォールバック、checksum 検証）を追加し README/porting-plan/upstream-deviations を同期。検証: cargo fmt --all -- --check 成功、cargo clippy --all-targets -- -D warnings 問題なし、cargo test --workspace 560 passed / 0 failed。生成 PDF は 1,107,089 → 101,798 bytes、抽出サブセットの全体チェックサム 0xB1B0AFBA・テーブルチェックサム一致・pdfminer 抽出成功を確認。
   > TrueType フォントサブセット化を実装し第三者レビュー指摘を反映。commit 2d5f76f / 8b4b11d、CI run 52250503014 は build-and-test / x11-build / windows-build success（audit / deny は既知の zbus RUSTSEC-2026-0724 failure）。cargo fmt --all -- --check、clippy、cargo test --workspace 560 passed / 0 failed を確認。 commit: 2d5f76f commit: 8b4b11d
+- [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
+  > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
+  > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
+- [x] `#115.1.002` PHP 文書のスタイル設定ダイアログで html/php 表を切り替えられるようにする
+  > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-style-dialog（ブランチ task-115-1-php-style-dialog）。完了後レビューして main へ cherry-pick。
+  > php 文書のスタイル設定ダイアログで html/php 表を切り替えて編集でき、php 上書きが埋め込み PHP トークンへ反映されるよう実装。状態リセットとヘルパーテスト追加。commit 23b507e。 commit: 23b507e
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
