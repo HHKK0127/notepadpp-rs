@@ -7,8 +7,8 @@
 //! When a TrueType font is available (system fonts are searched with
 //! `fontdb` and parsed with `ttf-parser`), the editor font and configured
 //! header/footer fonts are embedded as `/Type0` + `/CIDFontType2` with
-//! `/FontFile2` (a TrueType subset that keeps glyph IDs and expands composite
-//! components), `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
+//! `/FontFile2` (a TrueType subset that keeps glyph IDs and includes composite
+//! component glyphs), `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
 //! and a `/ToUnicode` CMap; text is written as 2-byte glyph IDs.
 //!
 //! Fonts that cannot be embedded (missing, TTC collections, CFF/OpenType
@@ -3007,6 +3007,173 @@ mod tests {
         None
     }
 
+    fn test_simple_glyph(x_min: i16, y_min: i16, x_max: i16, y_max: i16) -> Vec<u8> {
+        let mut glyph = Vec::new();
+        glyph.extend_from_slice(&1i16.to_be_bytes());
+        glyph.extend_from_slice(&x_min.to_be_bytes());
+        glyph.extend_from_slice(&y_min.to_be_bytes());
+        glyph.extend_from_slice(&x_max.to_be_bytes());
+        glyph.extend_from_slice(&y_max.to_be_bytes());
+        glyph.extend_from_slice(&3u16.to_be_bytes());
+        glyph.extend_from_slice(&0u16.to_be_bytes());
+        glyph.extend_from_slice(&[0x01; 4]);
+        for delta in [x_min, x_max - x_min, 0, x_min - x_max] {
+            glyph.extend_from_slice(&delta.to_be_bytes());
+        }
+        for delta in [y_min, 0, y_max - y_min, 0] {
+            glyph.extend_from_slice(&delta.to_be_bytes());
+        }
+        glyph
+    }
+
+    fn test_large_simple_glyph(point_count: usize) -> Vec<u8> {
+        let mut glyph = Vec::new();
+        glyph.extend_from_slice(&1i16.to_be_bytes());
+        for value in [10i16, 10, 110, 110] {
+            glyph.extend_from_slice(&value.to_be_bytes());
+        }
+        glyph.extend_from_slice(&((point_count - 1) as u16).to_be_bytes());
+        glyph.extend_from_slice(&0u16.to_be_bytes());
+        glyph.resize(glyph.len() + point_count, 0x01);
+        for index in 0..point_count {
+            let delta = if index == 0 { 10i16 } else { 0 };
+            glyph.extend_from_slice(&delta.to_be_bytes());
+        }
+        for index in 0..point_count {
+            let delta = if index == 0 { 10i16 } else { 0 };
+            glyph.extend_from_slice(&delta.to_be_bytes());
+        }
+        glyph
+    }
+
+    fn test_composite_glyph(components: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+        let mut glyph = Vec::new();
+        glyph.extend_from_slice(&(-1i16).to_be_bytes());
+        for value in [0i16, 0, 200, 200] {
+            glyph.extend_from_slice(&value.to_be_bytes());
+        }
+        for (index, (flags, gid, extra)) in components.iter().enumerate() {
+            let mut flags = *flags;
+            if index + 1 < components.len() {
+                flags |= 0x0020;
+            }
+            glyph.extend_from_slice(&flags.to_be_bytes());
+            glyph.extend_from_slice(&gid.to_be_bytes());
+            glyph.extend_from_slice(extra);
+        }
+        glyph
+    }
+
+    fn build_test_sfnt(glyphs: &[Vec<u8>], with_post: bool) -> Vec<u8> {
+        let num_glyphs = glyphs.len();
+        let mut glyf = Vec::new();
+        let mut offsets = Vec::new();
+        for glyph in glyphs {
+            offsets.push(glyf.len() as u32);
+            glyf.extend_from_slice(glyph);
+            while glyf.len() % 4 != 0 {
+                glyf.push(0);
+            }
+        }
+        offsets.push(glyf.len() as u32);
+        let long_loca = glyf.len() > 0x1FFFE;
+        let mut loca = Vec::new();
+        if long_loca {
+            for offset in &offsets {
+                loca.extend_from_slice(&offset.to_be_bytes());
+            }
+        } else {
+            for offset in &offsets {
+                loca.extend_from_slice(&((offset / 2) as u16).to_be_bytes());
+            }
+        }
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        head[40..42].copy_from_slice(&200i16.to_be_bytes());
+        head[42..44].copy_from_slice(&200i16.to_be_bytes());
+        let loca_format: u16 = if long_loca { 1 } else { 0 };
+        head[50..52].copy_from_slice(&loca_format.to_be_bytes());
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&(num_glyphs as u16).to_be_bytes());
+        let mut maxp = vec![0u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&(num_glyphs as u16).to_be_bytes());
+        let mut hmtx = Vec::new();
+        for gid in 0..num_glyphs {
+            hmtx.extend_from_slice(&(500u16 + gid as u16).to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+        ];
+        if with_post {
+            let mut post = vec![0u8; 64];
+            post[0..4].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+            tables.push((*b"post", post));
+        }
+        build_sfnt(0x0001_0000, tables).expect("test sfnt")
+    }
+
+    fn assert_valid_sfnt_structure(data: &[u8]) {
+        assert_eq!(data.len() % 4, 0);
+        assert_eq!(sfnt_checksum(data), 0xB1B0_AFBA);
+        let count = be_u16(data, 4).expect("table count") as usize;
+        let mut tags = Vec::with_capacity(count);
+        for index in 0..count {
+            let record = 12 + index * 16;
+            let tag: [u8; 4] = data[record..record + 4].try_into().expect("tag");
+            let stored = be_u32(data, record + 4).expect("checksum");
+            let offset = be_u32(data, record + 8).expect("offset") as usize;
+            let length = be_u32(data, record + 12).expect("length") as usize;
+            assert_eq!(offset % 4, 0, "table {tag:?} alignment");
+            let mut table = data[offset..offset + length].to_vec();
+            if &tag == b"head" {
+                table[8..12].fill(0);
+            }
+            assert_eq!(
+                sfnt_checksum(&table),
+                stored,
+                "table {} checksum",
+                String::from_utf8_lossy(&tag)
+            );
+            tags.push(tag);
+        }
+        assert!(tags.windows(2).all(|pair| pair[0] < pair[1]), "tags sorted");
+    }
+
+    fn test_embedded_font(data: Vec<u8>, used_gids: impl IntoIterator<Item = u16>) -> EmbeddedFont {
+        let mut widths = BTreeMap::new();
+        for gid in used_gids {
+            widths.insert(gid, 500u16);
+        }
+        EmbeddedFont {
+            base_name: "SynthFont".to_string(),
+            data,
+            units_per_em: 1000.0,
+            ascent: 800,
+            descent: -200,
+            cap_height: 700,
+            italic_angle: 0.0,
+            bbox: [0, 0, 200, 200],
+            flags: 4,
+            glyphs: HashMap::new(),
+            usage: EmbeddedFontUsage {
+                widths,
+                unicode: BTreeMap::new(),
+            },
+        }
+    }
+
     #[test]
     fn rejects_restricted_bitmap_only_and_malformed_os2_flags() {
         let Some((family, data, os2, _version)) = find_embedding_font_with_os2(&['A'], 2) else {
@@ -3029,7 +3196,7 @@ mod tests {
     }
 
     #[test]
-    fn composite_glyph_components_are_expanded() {
+    fn composite_glyph_components_are_included() {
         let mut glyf = Vec::new();
         // Glyph 0: simple dummy.
         glyf.extend_from_slice(&1i16.to_be_bytes());
@@ -3065,6 +3232,49 @@ mod tests {
         let requested = BTreeSet::from([1u16]);
         let used = collect_used_glyphs(5, &offsets, &glyf, &requested).expect("collect");
         assert_eq!(used.into_iter().collect::<Vec<_>>(), vec![0, 1, 2, 3, 4]);
+
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_composite_glyph(&[
+                (0x0001, 2, vec![0, 0, 0, 0]),
+                (0x0080, 3, vec![0, 0, 0x40, 0x00, 0, 0, 0, 0, 0x40, 0x00]),
+            ]),
+            test_composite_glyph(&[(0x0009, 4, vec![0, 0, 0, 0, 0x40, 0x00])]),
+            test_simple_glyph(20, 20, 120, 120),
+            test_simple_glyph(40, 40, 140, 140),
+            test_simple_glyph(60, 60, 160, 160),
+        ];
+        let font = build_test_sfnt(&glyphs, true);
+        let subset = subset_truetype_font(&font, &requested).expect("subset");
+        assert!(subset.len() < font.len());
+        assert_valid_sfnt_structure(&subset);
+        let original_face = ttf_parser::Face::parse(&font, 0).expect("original face");
+        let subset_face = ttf_parser::Face::parse(&subset, 0).expect("subset face");
+        assert_eq!(subset_face.number_of_glyphs(), 6);
+        for gid in 0..5u16 {
+            assert_eq!(
+                subset_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                original_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                "glyph {gid} outline changed"
+            );
+            assert_eq!(
+                subset_face.glyph_hor_advance(ttf_parser::GlyphId(gid)),
+                original_face.glyph_hor_advance(ttf_parser::GlyphId(gid)),
+                "glyph {gid} advance changed"
+            );
+        }
+        assert!(
+            subset_face
+                .glyph_bounding_box(ttf_parser::GlyphId(5))
+                .is_none()
+        );
+        let (_, tables) = parse_sfnt_tables(&subset).expect("subset tables");
+        let post = tables
+            .iter()
+            .find(|table| &table.tag == b"post")
+            .expect("post table");
+        assert_eq!(post.data.len(), 32);
+        assert_eq!(be_u32(post.data, 0), Some(0x0003_0000));
     }
 
     #[test]
@@ -3078,13 +3288,16 @@ mod tests {
             let gid = face.glyph_index(ch).expect("required glyph");
             gids.insert(gid.0);
         }
-        let subset = subset_truetype_font(&data, &gids).expect("subset");
+        let Some(subset) = subset_truetype_font(&data, &gids) else {
+            return;
+        };
         assert!(
             subset.len() < data.len(),
             "{family}: {} >= {}",
             subset.len(),
             data.len()
         );
+        assert_valid_sfnt_structure(&subset);
         let sub = ttf_parser::Face::parse(&subset, 0).expect("valid subset");
         assert_eq!(sub.number_of_glyphs(), face.number_of_glyphs());
         for ch in ['A', 'B'] {
@@ -3104,7 +3317,8 @@ mod tests {
         let tag = subset_font_tag(&family, &gids);
         assert_eq!(tag.len(), 6);
         assert!(tag.bytes().all(|byte| byte.is_ascii_uppercase()));
-        for ch in ['Ж', 'Ω', '漢'] {
+        let mut checked_unused = 0;
+        for ch in ['C', 'D', 'E', 'Z', '0', 'Ж', 'Ω', '漢'] {
             if let Some(gid) = face.glyph_index(ch)
                 && !gids.contains(&gid.0)
                 && face.glyph_bounding_box(gid).is_some()
@@ -3113,9 +3327,101 @@ mod tests {
                     sub.glyph_bounding_box(gid).is_none(),
                     "unused glyph for {ch} should be emptied in {family}"
                 );
-                break;
+                checked_unused += 1;
             }
         }
+        assert!(
+            checked_unused > 0,
+            "{family}: no unused non-empty glyph sampled"
+        );
+    }
+
+    #[test]
+    fn subset_truetype_font_uses_long_loca_for_large_glyf() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_large_simple_glyph(30_000),
+            test_simple_glyph(50, 50, 150, 150),
+        ];
+        let font = build_test_sfnt(&glyphs, true);
+        assert!(font.len() > 0x1FFFE);
+        let requested = BTreeSet::from([0u16, 1]);
+        let subset = subset_truetype_font(&font, &requested).expect("subset");
+        assert!(subset.len() < font.len());
+        assert!(subset.len() > 0x1FFFE);
+        assert_valid_sfnt_structure(&subset);
+        let (_, tables) = parse_sfnt_tables(&subset).expect("subset tables");
+        let head = tables
+            .iter()
+            .find(|table| &table.tag == b"head")
+            .expect("head table");
+        let loca = tables
+            .iter()
+            .find(|table| &table.tag == b"loca")
+            .expect("loca table");
+        assert_eq!(be_u16(head.data, 50), Some(1));
+        assert_eq!(loca.data.len(), 4 * 4);
+        let original_face = ttf_parser::Face::parse(&font, 0).expect("original face");
+        let subset_face = ttf_parser::Face::parse(&subset, 0).expect("subset face");
+        assert_eq!(subset_face.number_of_glyphs(), 3);
+        for gid in [0u16, 1] {
+            assert_eq!(
+                subset_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                original_face.glyph_bounding_box(ttf_parser::GlyphId(gid)),
+                "glyph {gid} outline changed"
+            );
+        }
+        assert!(
+            subset_face
+                .glyph_bounding_box(ttf_parser::GlyphId(2))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn subset_truetype_font_returns_none_when_not_smaller() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let font = build_test_sfnt(&glyphs, false);
+        let requested = BTreeSet::from([0u16, 1]);
+        assert!(subset_truetype_font(&font, &requested).is_none());
+    }
+
+    #[test]
+    fn emit_embedded_font_tags_subset_and_falls_back_to_full_font() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+            test_simple_glyph(40, 40, 140, 140),
+        ];
+        let font_data = build_test_sfnt(&glyphs, false);
+        let used = BTreeSet::from([1u16]);
+        let subset_font = test_embedded_font(font_data.clone(), [1u16]);
+        let subset_expected = subset_truetype_font(&font_data, &used).expect("subset");
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &subset_font);
+        let pdf = doc.finish("subset");
+        let s = String::from_utf8_lossy(&pdf);
+        let tag = subset_font_tag("SynthFont", &used);
+        assert!(s.contains(&format!("/BaseFont /{tag}+SynthFont")));
+        assert!(s.contains(&format!("/FontName /{tag}+SynthFont")));
+        assert!(s.contains(&format!("/Length1 {}", subset_expected.len())));
+        assert!(!s.contains(&format!("/Length1 {}", font_data.len())));
+
+        let full_font = test_embedded_font(font_data.clone(), [0u16, 1, 2]);
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &full_font);
+        let pdf = doc.finish("full");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/BaseFont /SynthFont "));
+        assert!(s.contains("/FontName /SynthFont "));
+        assert!(
+            !s.lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+'))
+        );
+        assert!(s.contains(&format!("/Length1 {}", font_data.len())));
     }
 
     #[test]
@@ -3159,18 +3465,24 @@ mod tests {
             .chars()
             .filter_map(|ch| face.glyph_index(ch).map(|gid| gid.0))
             .collect();
-        if subset_truetype_font(&data, &used).is_some() {
-            assert!(
-                s.lines()
-                    .any(|line| line.contains("/BaseFont /") && line.contains('+')),
-                "subset BaseFont tag missing: {family}"
-            );
-            assert!(
-                pdf.len() < data.len(),
-                "{family}: {} >= {}",
-                pdf.len(),
-                data.len()
-            );
+        match subset_truetype_font(&data, &used) {
+            Some(subset) => {
+                assert!(
+                    s.lines()
+                        .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+                    "subset BaseFont tag missing: {family}"
+                );
+                assert!(s.contains(&format!("/Length1 {}", subset.len())));
+                assert!(subset.len() < data.len());
+            }
+            None => {
+                assert!(
+                    !s.lines()
+                        .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+                    "unexpected subset tag for non-shrinking font: {family}"
+                );
+                assert!(s.contains(&format!("/Length1 {}", data.len())));
+            }
         }
     }
 

@@ -64,7 +64,8 @@
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
   その他を CJK Type0 で描画する。`/FontFile2` は使用グリフ（`.notdef`・複合グリフの
   構成要素を含む）だけを残した TrueType サブセット（グリフ ID 維持、`post` 形式3、
-  可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を埋め込む。printOption 0..3 は
+  可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を埋め込み、失敗時・非縮小時は
+  フォント全体へフォールバックする。printOption 0..3 は
   Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
   PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
