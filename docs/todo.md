@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 8 -->
-<!-- hash: bb4c31baab61b8c4a0f3596cb71d3dfc604bba4e -->
+<!-- hash: 8f5f00ed95bca825aa2405169d6263a4614b0c06 -->
 
 ## todo
 
@@ -24,6 +24,7 @@
   > 埋め込み <style>/<script> の専用 CSS/JavaScript レクサーと Token.embedded を追加し、SyntaxStyles で文書/埋め込みスタイル表（ユーザー上書き含む）を解決（エディター・印刷・Markdown プレビュー共通）。PEP 614 任意式デコレータ（@foo[0]/@(a+b)/@... 等）、CSS バックスラッシュ改行の複数行文字列、埋め込み開始・終了時のサブレクサー状態一括リセット、PHP 本文トークンへの Embedded::Php 付与を実装。第三者レビュー2回の指摘（WINDOW INSTRUCTION は実テーブルに無く撤回、PHP embedded、porting-plan の古い記述、@...、CSS 複数行文字列、リセット強化、テスト追加）を修正。commit a3430f1、テスト 580 passed、fmt/clippy/deny/audit clean、CI run 52300038243 全ジョブ success。残差: Lexilla 完全移植ではなく行単位トークナイザ、PHP 埋め込みは汎用トークナイザで文書スタイルへフォールバック、言語別の演算子・型の細かな色分け、CSS 既知/未知/レガシー疑似クラス・疑似要素の細分は未対応。タスク #115.1 は継続中。
   > CSS 疑似クラス/疑似要素の既知/レガシー/未知分類（UnknownPseudo/LegacyPseudoElement、instre2/type3/type5、大文字対応）と PHP 専用レクサーを実装。単体 .php を LexerKind::Markup 化し、$var/$$var、// と # コメント（#[ は属性）、バッククォート文字列、ヒアドキュメント、終了タグ ?> の字句状態対応（文字列/バッククォート/ブロックコメント/ヒアドキュメント本文では終了せず、行コメントでは終了可、EOT; ?> 同一行対応）を追加。SyntaxStyles に php 表（ユーザー上書き含む、未定義種別は文書表へフォールバック）を追加し、.php 基本スタイルは html。Markdown php フェンスは Lexer::for_php_code() と php 表を使用。第三者レビュー4回の指摘（PHP ?> 誤終了、単体 .php の HTML 混在、heredoc 終端と ?> の同一行、Markdown PHP フェンス、バッククォート文字列、.php の PHP 上書き GUI 制約の文書化等）を修正。commit d18c6f4、581 passed、fmt/clippy/deny/audit clean、CI run 52308453514 全ジョブ success。残差: PHP substyle6〜8・文字列内変数補間・QUESTION MARK スタイル・PHP 7.3 柔軟ヒアドキュメント・.php の php 上書き GUI 制約、言語別演算子・型の細部、Lexilla 完全移植ではない。タスク #115.1 は継続中。
   > substyle1〜8 キーワード対応（TokenKind::Substyle(u8)、言語別 style_names 別名、PHP の PREDEFINED / FUNCS AND METHODS 1 / FUNCS AND METHODS 2、R の BUILTIN OBJECTS、PHP はキーワード・substyle 照合を大文字小文字無視し読み込み時も小文字化）と PHP 区切りタグの QUESTION MARK スタイル（TokenKind::QuestionMark + Embedded::Php、開始・終了タグ、印刷・Markdown 共通）を実装。第三者レビュー指摘（Substyle 別名候補不足、case_ignored 読み込みの非対称、大文字キーワード・QUESTION MARK のテスト追加）を修正。commit fea8abf、581 passed、fmt/clippy/deny/audit clean、CI run 52319469076 全ジョブ success。残差: PHP の文字列内変数補間・PHP 7.3 柔軟ヒアドキュメント・.php の php 上書き GUI 制約・R のドット始まり識別子・言語別演算子/型の細部・CSS(SCSS/Less 等)の専用状態・Lexilla 完全移植ではない。タスク #115.1 は継続中。
+  > R のドット始まり・ドット含み識別子（.ArgsEnv / ..deparseOpts / month.abb を1トークン、Substyle(1) 解決）と PHP 7.3 柔軟ヒアドキュメント（空白/タブのインデント終端、終端後の ; やコード継続、終端行の ?>、EOTX の誤認なし）を実装。第三者レビューで問題なしを確認。commit d5b67bb、581 passed、fmt/clippy/deny/audit clean、CI run 52325090998 全ジョブ success。残差: PHP の文字列内変数補間、.php の php 上書き GUI 制約、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、Lexilla 完全移植ではない。タスク #115.1 は継続中。
 
 ## done
 
