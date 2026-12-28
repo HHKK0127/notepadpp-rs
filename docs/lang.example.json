@@ -115,7 +115,7 @@
     "project.folder_added": "フォルダを追加しました: {}",
     "project.removed": "プロジェクトから削除しました",
     "project.need_selection": "削除する項目を選択してください",
-    "project.save_copy_as": "コピーを名前を付けて保存…",
+    "project.save_copy_as": "別名でコピーを保存…",
     "project.new_workspace": "新しいワークスペース",
     "project.open_workspace": "ワークスペースを開く",
     "project.reload_workspace": "ワークスペースを再読込",

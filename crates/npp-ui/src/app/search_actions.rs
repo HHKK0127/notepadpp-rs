@@ -48,11 +48,10 @@ impl NotepadApp {
         if opts.search_in_selection {
             if !self.search_scope_ready {
                 let (start, end) = view.read(cx).state.selection();
-                self.search_scope = if start != end {
-                    Some((start, end))
-                } else {
-                    None
-                };
+                // Keep an empty selection as an empty range instead of
+                // falling back to the whole document (upstream In selection
+                // searches/clears nothing when no text is selected).
+                self.search_scope = Some((start, end));
                 self.search_scope_ready = true;
             }
         } else {
@@ -393,8 +392,7 @@ impl NotepadApp {
         {
             let bookmark_line = self.config.mark_bookmark_line;
             let selection = if self.in_selection {
-                let (start, end) = view.read(cx).state.selection();
-                (start != end).then_some((start, end))
+                Some(view.read(cx).state.selection())
             } else {
                 None
             };

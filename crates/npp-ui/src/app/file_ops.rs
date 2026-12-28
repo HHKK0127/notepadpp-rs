@@ -752,13 +752,14 @@ impl NotepadApp {
         };
         let preview =
             npp_core::pdf::preview_first_page(&text, &name, &context, &self.config.print_settings);
-        self.print_preview_text = loc_format(
+        let page_label = loc_format(
             self.loc.get("print.preview_page"),
             &[
                 &preview.total_pages.to_string(),
                 &preview.total_lines.to_string(),
             ],
         );
+        self.print_preview_text = compose_print_preview_text(&preview.page_one, &page_label);
         self.print_preview_open = true;
         cx.notify();
     }
@@ -1550,5 +1551,27 @@ impl NotepadApp {
             self.focus_active(window, cx);
             cx.notify();
         }
+    }
+}
+
+fn compose_print_preview_text(page_one: &str, page_label: &str) -> String {
+    if page_label.is_empty() {
+        page_one.to_string()
+    } else {
+        format!("{page_one}\n\n{page_label}")
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::compose_print_preview_text;
+
+    #[test]
+    fn print_preview_keeps_page_body_with_localized_label() {
+        let text =
+            compose_print_preview_text("first line\nsecond line", "-- page 1/2 (4 lines total) --");
+        assert!(text.starts_with("first line\nsecond line\n\n"));
+        assert!(text.ends_with("-- page 1/2 (4 lines total) --"));
+        assert_eq!(compose_print_preview_text("body", ""), "body");
     }
 }

@@ -171,7 +171,8 @@
     ブックマークする（複数行一致は全行、空一致は開始行、既存ブックマークは維持）。
   - Mark All の「Purge for each search」(`mark_purge_before_search`): Mark All の
     前に既存の永続検索マークを消去する。Bookmark line 併用時はブックマークも消去し、
-    In selection 有効時は選択範囲の行・範囲だけを対象にする。無効時の Mark All は
+    In selection 有効時は選択範囲の行・範囲だけを対象にする（選択が空なら
+    Mark All / Clear Marks / Purge は何も消去・検索しない）。無効時の Mark All は
     既存マークへ追記する（上流同様）。Clear Marks も Bookmark line 有効時は
     ブックマークを消去する。
   - Find in Files の「Purge for every search」(`fif_purge_before_every_search`):
@@ -223,12 +224,15 @@
   ツリーのドラッグ&ドロップは上流 TreeView の可否判定（Project はドラッグ不可、
   Folder/File のみドラッグ可、File へのドロップ不可、自分自身・現在の親・
   配下へのドロップ不可）に従い、Project / Folder への移動（別 Project 間も含む）
-  ができる。ドロップ後は移動先を展開して選択する
+  ができる。ドロップ後は移動先の Project と全祖先 Folder を展開して選択する。
+  ファイル行クリックでも選択後は Project Panel にフォーカスを残し、
+  F2 / Ctrl+Up / Ctrl+Down / Delete を継続して使える
 - Modify File Path: ファイル選択時に上流 FileRelocalizerDlg 相当の
   「Change file full path name」ダイアログを開き、フルパスを編集できる。
   相対パス入力はワークスペースファイルのディレクトリ基準で解決し
-  （`getAbsoluteFilePath` 相当）、存在しないファイルはツリー上で `⚠` と
-  エラー色、ツールチップで欠落を表示する（`INDEX_LEAF_INVALID` 相当）
+  （`getAbsoluteFilePath` 相当）、同じ解決結果なら変更なしとして dirty にしない。
+  存在しないファイルはツリー上で `⚠` とエラー色、ツールチップで欠落を表示する
+  （`INDEX_LEAF_INVALID` 相当）
 - Save a Copy As: 現在のワークスペースを別パスへ書き出す（書き出し先を基準に
   相対パスを再計算し、現在のパスと dirty 状態は変更しない。上流
   `saveWorkSpaceAs(true)` 相当）
@@ -251,6 +255,8 @@
   メニューではなく、コンパクトな個別ボタンと右クリックメニューで提供する
 - New / Open 時の dirty 確認は上流の Yes/No/Cancel ではなく、既存の
   「先に保存するか Reload で破棄」ブロックを維持する
+- 未知の子要素は内容を生 XML のまま保持するが、既知要素（Project/Folder/File）と
+  混在していた場合の相対順序は保持せず、保存時は既知要素の後に出力する
 ```
 
 ## パラメータヒント / Auto-Completion（照合済み: 2026-12-28）

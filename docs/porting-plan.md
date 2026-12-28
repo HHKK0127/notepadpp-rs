@@ -307,7 +307,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### M24: 印刷の上流追補
 - **PDF 印刷**: `PrintSettings` を上流 `Parameters.h` の `PrintSettings` 相当へ拡張（行番号、フォームフィード改ページ、printOption、ヘッダー/フッター左右中央、ヘッダー/フッターフォント名・スタイル・サイズ）。`npp-core::pdf` がヘッダー/フッターのトークン展開（`$(FULL_CURRENT_PATH)` / `$(FILE_NAME)` / `$(NAME_PART)` / `$(EXT_PART)` / `$(CURRENT_DIRECTORY)` / `$(CURRENT_PRINTING_PAGE)` / `$(SHORT_DATE)` / `$(LONG_DATE)` / `$(TIME)`）、行番号ガター、フォームフィード（`\x0C`）改ページ、表題付き PDF を生成。
 - **印刷ダイアログ / Preferences**: Print ダイアログに用紙・フォントサイズ・余白・行番号・フォームフィード・印刷オプション・ヘッダー/フッター 6 欄・ヘッダー/フッターフォントサイズを追加。Preferences の Print セクションに行番号・フォームフィードを追加。
-- **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目と総ページ数を表示。
+- **印刷プレビュー**: 実際の設定・ヘッダー/フッター・行番号を反映した 1 ページ目（構文色なしのプレーンテキスト）と総ページ数を表示。
 - **config.xml**: `<GUIConfig name="Print">` の全属性（lineNumber / formFeedPageBreak / printOption / header* / footer* / headerFont* / footerFont* / marge*）を相互変換。
 - ページ範囲印刷（From/To、空欄で先頭/末尾、1ベース、逆順は正規化）を Print ダイアログと PDF に追加。
 - ヘッダー/フッターフォント名・スタイルを標準 PDF Type1 フォント（Helvetica/Times/Courier 系 + Bold/Italic）へマップし、ASCII/Latin-1 は WinAnsiEncoding、非 Latin-1 は CJK Type0 フォールバックで描画。Print ダイアログにフォント名入力と Bold/Italic トグルを追加。
@@ -329,7 +329,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 上流 `FindReplaceDlg` の Mark タブ (`IDC_MARKLINE_CHECK` / `IDC_PURGE_CHECK`、`_doMarkLine` / `_doPurge`) と `FindHistory` の `bookmarkLine` / `purge`、`FinderConfig purgeBeforeEverySearch` 相当を実装。エディタの Mark All と Find in Files パネルにトグルを追加し、`config.json` と `config.xml` の `<FindHistory bookmarkLine purge>` / `<GUIConfig name="FinderConfig" purgeBeforeEverySearch>` を相互変換（既定は上流同様すべて無効）。
 - 「Bookmark line」有効時は Mark All の各一致が触れる行（複数行一致は全行、空一致は開始行）を既存ブックマークを維持して追加（`EditorState::bookmark_match_lines` / `add_bookmark`）。
 - 「Purge for each search」有効時は Mark All 前に既存の検索マークを消去し、Bookmark line 併用時はブックマークも消去（`EditorState::clear_bookmarks_in_range`、In selection 時は選択範囲のみ）。無効時の Mark All は既存マークへ追記し、Clear Marks も Bookmark line 有効時はブックマークを消去する。
-- Find in Files の「Purge for every search」無効時は検索結果を累積し、有効時は検索開始前に結果一覧を消去する。ローカライズキーを `localization.rs` と `docs/lang.example.json` に追加。
+- Find in Files の「Purge for every search」無効時は検索結果を累積し、有効時は検索開始前に結果一覧を消去する。In selection 有効で選択が空のときは Mark All / Clear Marks / Purge の対象範囲を空として扱い、文書全体を消去しない。ローカライズキーを `localization.rs` と `docs/lang.example.json` に追加。
 - テストでブックマークの一致行付与（複数行・空一致）、範囲消去、マーク範囲クリップ、FIF 結果の累積/消去、config.json / config.xml 往復と旧設定の既定値を検証。
 
 ### M35: パラメータヒント（関数シグネチャ情報）
@@ -372,10 +372,10 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - Find in Files に Project 1/2/3 トグルを追加。`find_in_files_list` / `replace_in_files_list` を追加し、選択パネルのファイルに対してワークスペース基準の相対パスでフィルタ（`!\dir` / `!+\dir` 含む）・走査オプション・未保存バッファ方針・確認ダイアログ・置換の安全装置をディレクトリ検索と共通で適用。
 - Project Panel の編集操作と終了時 dirty 確認を追加（上流 ProjectPanel.cpp / TreeView.cpp 照合）:
   - Project / Folder / File の rename（TextInput ダイアログ、ファイルは名前のみ変更）、兄弟要素の Move Up / Move Down（Project / Folder / File、選択・展開キー追従）、右クリックコンテキストメニュー（Workspace / Project / Folder / File）とショートカット（F2 / Ctrl+Up / Ctrl+Down / Delete）。
-  - ツリーのドラッグ&ドロップ（上流 TreeView の可否判定に従い Folder/File を Project/Folder へ移動、別 Project 間も可、File へのドロップ不可・循環防止）。ドロップは `move_entry_between` で実施し移動先を展開・選択。
-  - Modify File Path（上流 FileRelocalizerDlg 相当。相対パスはワークスペース基準で解決、存在しないファイルは `⚠` とエラー色・ツールチップで表示）、Save a Copy As（現在の状態を変えずコピー先基準の相対パスで保存）。
+  - ツリーのドラッグ&ドロップ（上流 TreeView の可否判定に従い Folder/File を Project/Folder へ移動、別 Project 間も可、File へのドロップ不可・循環防止）。ドロップは `move_entry_between` で実施し、移動先の Project と全祖先 Folder を展開して移動先を選択。
+  - Modify File Path（上流 FileRelocalizerDlg 相当。相対パスはワークスペース基準で解決、同じ解決結果なら変更なしとして dirty にしない、存在しないファイルは `⚠` とエラー色・ツールチップで表示）、Save a Copy As（現在の状態を変えずコピー先基準の相対パスで保存）。
   - 終了時は未保存の Project Panel ごとに Save / Don't Save / Cancel を確認し、Save As キャンセル・保存失敗時は終了を中止。回答後に他の dirty パネル・タブの確認へ継続する。
-  - 未知の XML 要素・属性を `<NotepadPlus>` / `<Project>` / `<Folder>` / `<File>` で保持（`ProjectFile` を追加し、未知属性は順序保持、未知子要素は生 XML のまま往復）。`npp-core::project` に rename/move/modify/save_copy/未知 XML 保持の単体テスト、`npp-ui` に欠落表示・ドロップ対象・名前検証・展開キー追従・ツリー行収集のテストを追加。ローカライズキーを英語・日本語の両方へ追加。
+  - 未知の XML 要素・属性を `<NotepadPlus>` / `<Project>` / `<Folder>` / `<File>` で保持（`ProjectFile` を追加し、未知属性は順序保持、未知子要素は生 XML のまま往復。既知要素と未知子要素の混在順序は保持せず、未知子要素は既知要素の後に出力）。`npp-core::project` に rename/move/modify/save_copy/未知 XML 保持の単体テスト、`npp-ui` に欠落表示・ドロップ対象・名前検証・展開キー追従・ツリー行収集のテストを追加。ローカライズキーを英語・日本語の両方へ追加。
 
 ### M28: Replace in Files
 - `replace_in_files_filtered_with_options` を追加（確認済みのパターン・置換語・フィルタ・走査オプションでディスクファイルを原子置換。検出文字コード/EOL を保持し、開いているタブは `skip_paths` で除外可能、失敗ファイルと打ち切りフラグを返す。コードページで表現不能な置換・ロスありデコードは書き込みを拒否）。

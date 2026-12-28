@@ -487,6 +487,9 @@ impl ProjectWorkspace {
         };
         match entries.get_mut(last) {
             Some(ProjectEntry::File(file)) => {
+                if file.path == resolved {
+                    return false;
+                }
                 file.path = resolved;
                 true
             }
@@ -1184,6 +1187,9 @@ mod tests {
         let abs = dir.join("sub").join("abs.rs");
         assert!(ws.set_file_path(p, &f, &abs.to_string_lossy(), Some(&ws_path)));
         assert!(matches!(ws.entry(p, &f), Some(ProjectEntry::File(file)) if file.path == abs));
+        // Re-applying the same resolved path is not a change.
+        assert!(!ws.set_file_path(p, &f, &abs.to_string_lossy(), Some(&ws_path)));
+        assert!(!ws.set_file_path(p, &f, "sub/abs.rs", Some(&ws_path)));
         assert!(!ws.set_file_path(p, &f, "   ", Some(&ws_path)));
         let folder = ws.add_folder(p, &[], "F").unwrap();
         assert!(!ws.set_file_path(p, &folder, "x.rs", Some(&ws_path)));

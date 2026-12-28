@@ -2193,15 +2193,15 @@ impl EditorState {
         added
     }
 
-    /// Remove bookmarks on every line touched by the character range
-    /// `start..end`; an empty range removes the bookmark on `start`'s line.
+    /// Remove bookmarks on every line touched by the non-empty character
+    /// range `start..end`. An empty range removes nothing (matching upstream
+    /// `clearMarks` with an empty In-selection range).
     pub fn clear_bookmarks_in_range(&mut self, start: usize, end: usize) {
+        if end <= start {
+            return;
+        }
         let first = self.line_of_char(start);
-        let last = if end > start {
-            self.line_of_char(end - 1)
-        } else {
-            first
-        };
+        let last = self.line_of_char(end - 1);
         self.bookmarks.retain(|&line| line < first || line > last);
     }
 
@@ -3316,7 +3316,7 @@ mod tests {
         ed.clear_bookmarks_in_range(7, 12); // "eta\nga" = lines 1..=2
         assert_eq!(ed.bookmark_lines(), vec![0, 3]);
         ed.clear_bookmarks_in_range(19, 19);
-        assert_eq!(ed.bookmark_lines(), vec![0]);
+        assert_eq!(ed.bookmark_lines(), vec![0, 3]);
     }
 
     #[test]

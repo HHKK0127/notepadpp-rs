@@ -152,6 +152,16 @@ fn container_key(project: usize, parent: &[usize]) -> String {
     }
 }
 
+/// Expansion keys needed to reveal `parent` (project root plus each ancestor).
+fn expansion_keys_for_ancestors(project: usize, parent: &[usize]) -> Vec<String> {
+    let mut keys = Vec::with_capacity(parent.len() + 1);
+    keys.push(project_key(project));
+    for depth in 1..=parent.len() {
+        keys.push(folder_key(project, &parent[..depth]));
+    }
+    keys
+}
+
 fn project_target(
     workspace: &ProjectWorkspace,
     selection: &Option<ProjectSelection>,
@@ -872,6 +882,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.project_panel_move_selected_up(cx);
     }
 
@@ -881,6 +894,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.project_panel_move_selected_down(cx);
     }
 
@@ -890,6 +906,9 @@ impl NotepadApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.project_panel_rename_selected(window, cx);
     }
 
@@ -899,6 +918,9 @@ impl NotepadApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_dialog_open() {
+            return;
+        }
         self.project_panel_remove_selected(cx);
     }
 
@@ -1092,6 +1114,18 @@ impl NotepadApp {
                     return;
                 }
                 let workspace_file = self.project_panels[panel].path.clone();
+                let resolved =
+                    npp_core::project::resolve_file_input(&value, workspace_file.as_deref());
+                let unchanged = matches!(
+                    self.project_panels[panel].workspace.entry(*project, path),
+                    Some(ProjectEntry::File(file)) if file.path == resolved
+                );
+                if unchanged {
+                    self.project_dialog = None;
+                    self.focus_active(window, cx);
+                    cx.notify();
+                    return;
+                }
                 let success = self.project_panels[panel].workspace.set_file_path(
                     *project,
                     path,
@@ -1238,7 +1272,7 @@ impl NotepadApp {
                 state.expanded.clear();
                 state
                     .expanded
-                    .insert(container_key(target_project, &new_parent));
+                    .extend(expansion_keys_for_ancestors(target_project, &new_parent));
                 state.selection = Some(ProjectSelection::Entry {
                     project: target_project,
                     path: new_path,
@@ -1748,7 +1782,8 @@ impl NotepadApp {
         let _ = self.config.save();
         self.fif_open = true;
         if !self.fif_running {
-            self.fif_results.clear();
+            // Like the normal Find in Files open path, keep existing results
+            // unless "Purge for every search" clears them when a search starts.
             self.fif_status.clear();
             self.fif_generation = self.fif_generation.wrapping_add(1);
         }
@@ -1805,16 +1840,15 @@ impl NotepadApp {
                         this.project_panels[panel].selection = Some(selection.clone());
                         if let Some(file) = file.clone() {
                             this.open_path(file, cx);
-                            this.focus_active(window, cx);
                         } else if let Some(key) = toggle_key.clone() {
-                            {
-                                let expanded = &mut this.project_panels[panel].expanded;
-                                if !expanded.remove(&key) {
-                                    expanded.insert(key);
-                                }
+                            let expanded = &mut this.project_panels[panel].expanded;
+                            if !expanded.remove(&key) {
+                                expanded.insert(key);
                             }
-                            window.focus(&this.project_panel_focus, cx);
                         }
+                        // Keep tree shortcuts (F2 / Ctrl+Up/Down / Delete)
+                        // working after selecting or opening a file row.
+                        window.focus(&this.project_panel_focus, cx);
                         cx.notify();
                     }))
                     .on_mouse_down(
@@ -2140,6 +2174,21 @@ mod tests {
         assert!(rows[3].drag_target.is_some());
         let _ = ws_file;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_expansion_keys_include_all_nested_ancestors() {
+        let keys = expansion_keys_for_ancestors(1, &[2, 0, 3]);
+        assert_eq!(
+            keys,
+            vec![
+                project_key(1),
+                folder_key(1, &[2]),
+                folder_key(1, &[2, 0]),
+                folder_key(1, &[2, 0, 3]),
+            ]
+        );
+        assert_eq!(expansion_keys_for_ancestors(0, &[]), vec![project_key(0)]);
     }
 
     #[test]
