@@ -2,12 +2,18 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 10f7dee20582dbeb0508fbe23bdccd30692e626b -->
+<!-- hash: f33ebd6264a535dc10c8f115a257168dcfa706e5 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
+- [ ] `#115.1.003` Rust の LIFETIME/MACRO スタイルを追加
+  > worktree task-115-1-rust-styles で実装中。Rust の lifetime を LIFETIME、macro を MACRO スタイルへ分離する。
+- [ ] `#115.1.004` Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイルを追加
+  > worktree task-115-1-shell-tokens で実装中。bash の $param / バッククォート / ヒアドキュメント delimiter を専用スタイルへ分離する。
+- [ ] `#115.1.005` HTML/XML ENTITY の背景色を描画
+  > worktree task-115-1-entity-bg で実装中。ENTITY の bgColor (FEFDE0) をエディターで描画する。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -32,6 +38,7 @@
   > R 専用構文を拡張: raw 文字列（r"(...)" / R'--[...]--'、複数行継続・任意ダッシュ数）、%in% / %>% などのインフィックス演算子（未閉は INFIXEOL）、バッククォート識別子（複数行継続）、... / ..1 キーワード、.5 などの先頭ドット数値、instre2/type1 の BASE PKG FUNCTION / REC PKG FUNCTION スタイルを実装。TokenKind に RawStringDouble/RawStringSingle/Infix/InfixEol/Backtick、LexState に r_raw/r_backtick を追加。第三者レビュー指摘（raw 非 opener・後続コード・raw 内 %/#、複数行バッククォート、ダッシュ上限撤廃）を反映。commit 60d528a、588 passed、fmt/clippy/deny/audit clean、CI run 52436532206 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
   > Ruby 専用構文を拡張: class/module/def 直後の名前を CLASS NAME / MODULE NAME / DEF NAME（def self.foo の receiver は除外、`.` 直後のメソッド呼び出しはキーワード/pending にしない）、特殊グローバルを含む $global / @ivar / @@cvar、:symbol（:@ivar / :$global・末尾 ?/!）、バッククォート文字列を BACKTICKS、単一引用符文字列（複数行継続も CHARACTER）、:: 演算子維持を実装。TokenKind に ModuleName/Global/InstanceVar/ClassVar/Symbol を追加し style_names と Markdown fallback を対応。第三者レビュー指摘（obj.class 後の誤 pending、複数行単一引用符、docs の古いバッククォート記述、特殊グローバル）を修正。commit cfd5262、589 passed、fmt/clippy/deny/audit clean、CI run 52440397180 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
   > キーワードクラスによるスタイル解決を実装: WordsStyle.keywordClass (instre1/instre2/type1〜type8/substyle1〜substyle8) で LexerStyle::style_for_kind が優先解決し、style_names() へフォールバック。type5〜type8 を Type5〜Type8 として独立保持（CSS レガシー疑似要素判定は types5 へ）。Rust KEYWORDS 1〜7・Lua FUNC1〜3/USER KEYWORDS・Go PREDECLARED IDENTIFIERS・SQL USER1/KEYWORD2・Ruby INSTRUCTION・MSSQL・JSON LD KEYWORD 等を正しいスタイルへ。第三者レビュー指摘で Go の実ランタイムが cpp 表だった問題を修正（Language::lexer の go→go 対応とテスト）、HTML/CSS の keywordClass 非キーワード用途をコメント・回帰テストで明示、UDL フォールバック・Type5〜8 Markdown フォールバック・Go 実経路のテスト追加、docs の過大表現を調整。commit 17fed1b、593 passed、fmt/clippy/deny/audit clean、CI run 52448805350 全ジョブ success。残差: Lexilla 完全移植ではない、言語固有の特殊トークン（Rust LIFETIME/MACRO、Perl 変数補間、Shell PARAM/HERE DELIM 等）、CSS 以外の専用レクサー状態、HTML/XML =/ENTITY 背景色。タスク #115.1 は継続中。
+  > 並行作業を開始: #115.1.3 Rust の LIFETIME/MACRO スタイル（worktree task-115-1-rust-styles）、#115.1.4 Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイル（worktree task-115-1-shell-tokens）、#115.1.5 HTML/XML ENTITY の背景色描画（worktree task-115-1-entity-bg）。3 ブランチで並行実装し、第三者レビュー後に main へ cherry-pick 統合予定。
 
 ## done
 
