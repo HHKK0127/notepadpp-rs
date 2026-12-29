@@ -2370,7 +2370,30 @@ impl Lexer {
                     .get(i + 1)
                     .is_some_and(|ch| is_ident_start(*ch) || *ch == '.');
             if is_ident_start(c) || dot_ident_start {
-                let mut j = if self.perl_mode {
+                // A Perl quote-like operator followed directly by a delimiter
+                // must stop before the legacy `'` package separator (e.g.
+                // `q'foo'` is the q operator, not package `q::foo`).
+                let perl_quote_operator_end = if self.perl_quote {
+                    ["qq", "qw", "qr", "qx", "tr", "q", "m", "s", "y"]
+                        .iter()
+                        .find_map(|op| {
+                            let end = i + op.len();
+                            if end < n
+                                && chars[i..end].iter().copied().eq(op.chars())
+                                && !chars[end].is_alphanumeric()
+                                && !chars[end].is_whitespace()
+                            {
+                                Some(end)
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                let mut j = if let Some(end) = perl_quote_operator_end {
+                    end
+                } else if self.perl_mode {
                     scan_perl_qualified_identifier(&chars, i).unwrap_or(i + 1)
                 } else {
                     let mut j = i + 1;
@@ -9577,8 +9600,18 @@ fn scan_yaml_explicit_key(
         return;
     }
     let c = chars[i];
-    if c == '[' || c == '{' {
-        scan_yaml_inline(keywords, chars, i, end, i, true, state, tokens);
+    if c == '[' {
+        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+        state.yaml_flow_stack.push(YamlFlowContext::KeySequence);
+        scan_yaml_inline(keywords, chars, i + 1, end, i, false, state, tokens);
+        return;
+    }
+    if c == '{' {
+        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+        state
+            .yaml_flow_stack
+            .push(YamlFlowContext::Mapping { expect_key: true });
+        scan_yaml_inline(keywords, chars, i + 1, end, i, false, state, tokens);
         return;
     }
     if c == '"' || c == '\'' {
@@ -9673,16 +9706,20 @@ fn scan_yaml_inline(
         }
         if at_value_start && matches!(c, '|' | '>') {
             if let Some(header_end) = scan_yaml_block_scalar_header(chars, i, end) {
-                tokens.push(Token::new(i, header_end, TokenKind::Text));
-                state.yaml_block_indent = Some(line_indent);
                 let mut k = header_end;
                 while k < end && matches!(chars[k], ' ' | '\t') {
                     k += 1;
                 }
-                if k < end && chars[k] == '#' {
+                if k < end && chars[k] != '#' {
+                    // Trailing junk after the header is an error and must not
+                    // start a block scalar body on following lines.
+                    tokens.push(Token::new(i, end, TokenKind::Error));
+                    break;
+                }
+                tokens.push(Token::new(i, header_end, TokenKind::Text));
+                state.yaml_block_indent = Some(line_indent);
+                if k < end {
                     tokens.push(Token::new(k, end, TokenKind::Comment));
-                } else if k < end {
-                    tokens.push(Token::new(k, end, TokenKind::Error));
                 }
                 break;
             }
@@ -12466,6 +12503,72 @@ mod tests {
             kinds.contains(&(TokenKind::Regex, "%r{ab}".to_string())),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn perl_quote_like_single_quote_delimiters_win_over_legacy_package_separator() {
+        let perl = lexer("perl");
+        for (line, expected_kind, expected_text) in [
+            ("my $q = q'foo';", TokenKind::String, "q'foo'"),
+            ("my $q = qq'hello';", TokenKind::String, "qq'hello'"),
+            ("my $q = qw'foo bar';", TokenKind::String, "qw'foo bar'"),
+            ("my $q = qr'foo';", TokenKind::Regex, "qr'foo'"),
+            ("my $q = qx'ls';", TokenKind::String, "qx'ls'"),
+            ("my $q = m'foo';", TokenKind::Regex, "m'foo'"),
+            ("my $q = s'foo'bar';", TokenKind::String, "s'foo'bar'"),
+            ("my $q = tr'a-z'A-Z';", TokenKind::String, "tr'a-z'A-Z'"),
+            ("my $q = y'a-z'A-Z';", TokenKind::String, "y'a-z'A-Z'"),
+        ] {
+            let (tokens, state) = perl.tokenize_line(line, LexState::default());
+            assert_eq!(state.in_string, None, "{line}");
+            let kinds = token_texts(line, &tokens);
+            assert!(
+                kinds
+                    .iter()
+                    .any(|(k, t)| *k == expected_kind && t == expected_text),
+                "{line}: {kinds:?}"
+            );
+        }
+        // Legacy package separators on plain identifiers still work.
+        assert_eq!(
+            token_texts(
+                "package Foo'Bar;",
+                &perl
+                    .tokenize_line("package Foo'Bar;", LexState::default())
+                    .0
+            ),
+            vec![
+                (TokenKind::Keyword, "package".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            perl.tokenize_line("package Foo'Bar;", LexState::default())
+                .1
+                .in_string,
+            None
+        );
+        // A multi-line q'...' literal keeps its state.
+        let (tokens, state) = perl.tokenize_line("my $q = q'line1", LexState::default());
+        assert_eq!(
+            token_texts("my $q = q'line1", &tokens),
+            vec![
+                (TokenKind::Keyword, "my".to_string()),
+                (TokenKind::PerlScalar, "$q".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "q'line1".to_string()),
+            ]
+        );
+        assert!(state.perl_quote.is_some());
+        let (tokens, state) = perl.tokenize_line("line2';", state);
+        assert_eq!(
+            token_texts("line2';", &tokens),
+            vec![
+                (TokenKind::String, "line2'".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert!(state.perl_quote.is_none());
     }
 
     #[test]
@@ -16196,6 +16299,25 @@ mod tests {
                 (TokenKind::Error, "|bad".to_string()),
             ]
         );
+        for line in ["key: | oops", "key: |2 oops", "key: >2- oops"] {
+            let (tokens, state) = yaml.tokenize_line(line, LexState::default());
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![
+                    (TokenKind::Identifier, "key".to_string()),
+                    (TokenKind::Operator, ":".to_string()),
+                    (TokenKind::Error, line[5..].to_string()),
+                ],
+                "{line}"
+            );
+            assert_eq!(state.yaml_block_indent, None, "{line}");
+            let (tokens, _) = yaml.tokenize_line("  next", state);
+            assert_eq!(
+                token_texts("  next", &tokens),
+                vec![(TokenKind::String, "next".to_string())],
+                "{line}"
+            );
+        }
         assert_eq!(
             tokens_of(&yaml, "\tkey: value"),
             vec![(TokenKind::Error, "\tkey: value".to_string())]
@@ -16592,10 +16714,28 @@ mod tests {
             vec![
                 (TokenKind::Operator, "?".to_string()),
                 (TokenKind::Operator, "[".to_string()),
-                (TokenKind::String, "a".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
                 (TokenKind::Operator, ",".to_string()),
-                (TokenKind::String, "b".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
                 (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+        let (tokens, state) = yaml.tokenize_line("? [a, b]", LexState::default());
+        assert!(state.yaml_flow_stack.is_empty());
+        assert_eq!(
+            token_texts("? [a, b]", &tokens)
+                .into_iter()
+                .filter(|(kind, _)| *kind == TokenKind::Identifier)
+                .map(|(_, text)| text)
+                .collect::<Vec<_>>(),
+            vec!["a".to_string(), "b".to_string()]
+        );
+        let (tokens, _) = yaml.tokenize_line(": value", state);
+        assert_eq!(
+            token_texts(": value", &tokens),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
             ]
         );
         // A `?` that is not followed by whitespace remains part of a plain key.
