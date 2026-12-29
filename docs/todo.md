@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: a1477e898b576cd03147e4d95d1406c7b1754b0b -->
+<!-- hash: 10f7dee20582dbeb0508fbe23bdccd30692e626b -->
 
 ## todo
 
@@ -31,6 +31,7 @@
   > PHP 複合補間式内の引用符文字列の複数行継続に対応: LexState.php_complex_quote を追加してスキャナ・リセットを更新し、find_php_close_tag も php_complex_depth/quote を考慮して式内の引用符に含まれる ?> で PHP ブロックを誤終了しないよう修正。埋め込み HTML のダブル/シングルクォート式内テスト、ヒアドキュメント内未閉複合補間＋終端行 ?> の状態リセット回帰テストを追加。第三者レビュー指摘（find_php_close_tag の heredoc 終端分岐で複合補間状態をリセットしていない）を修正。commit 9aa633d、587 passed、fmt/clippy/deny/audit clean、CI run 52404298556 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
   > R 専用構文を拡張: raw 文字列（r"(...)" / R'--[...]--'、複数行継続・任意ダッシュ数）、%in% / %>% などのインフィックス演算子（未閉は INFIXEOL）、バッククォート識別子（複数行継続）、... / ..1 キーワード、.5 などの先頭ドット数値、instre2/type1 の BASE PKG FUNCTION / REC PKG FUNCTION スタイルを実装。TokenKind に RawStringDouble/RawStringSingle/Infix/InfixEol/Backtick、LexState に r_raw/r_backtick を追加。第三者レビュー指摘（raw 非 opener・後続コード・raw 内 %/#、複数行バッククォート、ダッシュ上限撤廃）を反映。commit 60d528a、588 passed、fmt/clippy/deny/audit clean、CI run 52436532206 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
   > Ruby 専用構文を拡張: class/module/def 直後の名前を CLASS NAME / MODULE NAME / DEF NAME（def self.foo の receiver は除外、`.` 直後のメソッド呼び出しはキーワード/pending にしない）、特殊グローバルを含む $global / @ivar / @@cvar、:symbol（:@ivar / :$global・末尾 ?/!）、バッククォート文字列を BACKTICKS、単一引用符文字列（複数行継続も CHARACTER）、:: 演算子維持を実装。TokenKind に ModuleName/Global/InstanceVar/ClassVar/Symbol を追加し style_names と Markdown fallback を対応。第三者レビュー指摘（obj.class 後の誤 pending、複数行単一引用符、docs の古いバッククォート記述、特殊グローバル）を修正。commit cfd5262、589 passed、fmt/clippy/deny/audit clean、CI run 52440397180 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
+  > キーワードクラスによるスタイル解決を実装: WordsStyle.keywordClass (instre1/instre2/type1〜type8/substyle1〜substyle8) で LexerStyle::style_for_kind が優先解決し、style_names() へフォールバック。type5〜type8 を Type5〜Type8 として独立保持（CSS レガシー疑似要素判定は types5 へ）。Rust KEYWORDS 1〜7・Lua FUNC1〜3/USER KEYWORDS・Go PREDECLARED IDENTIFIERS・SQL USER1/KEYWORD2・Ruby INSTRUCTION・MSSQL・JSON LD KEYWORD 等を正しいスタイルへ。第三者レビュー指摘で Go の実ランタイムが cpp 表だった問題を修正（Language::lexer の go→go 対応とテスト）、HTML/CSS の keywordClass 非キーワード用途をコメント・回帰テストで明示、UDL フォールバック・Type5〜8 Markdown フォールバック・Go 実経路のテスト追加、docs の過大表現を調整。commit 17fed1b、593 passed、fmt/clippy/deny/audit clean、CI run 52448805350 全ジョブ success。残差: Lexilla 完全移植ではない、言語固有の特殊トークン（Rust LIFETIME/MACRO、Perl 変数補間、Shell PARAM/HERE DELIM 等）、CSS 以外の専用レクサー状態、HTML/XML =/ENTITY 背景色。タスク #115.1 は継続中。
 
 ## done
 
