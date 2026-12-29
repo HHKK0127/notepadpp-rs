@@ -1389,6 +1389,10 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::PerlArray => 0xCF34CF,
         TokenKind::PerlHash => 0x8080C0,
         TokenKind::PerlSymbolTable => 0xFF0000,
+        TokenKind::Document => 0x0000FF,
+        TokenKind::Reference => 0x804000,
+        TokenKind::Text => 0x808080,
+        TokenKind::Error => 0xFF0000,
         TokenKind::Default => default_rgb,
     }
 }

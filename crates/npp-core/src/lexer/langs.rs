@@ -21,6 +21,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("css", LexerKind::Css),
     ("php", LexerKind::Markup),
     ("markdown", LexerKind::Markdown),
+    ("yaml", LexerKind::Yaml),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -78,6 +79,7 @@ mod tests {
         assert_eq!(explicit_kind("python"), Some(LexerKind::Python));
         assert_eq!(explicit_kind("markdown"), Some(LexerKind::Markdown));
         assert_eq!(explicit_kind("php"), Some(LexerKind::Markup));
+        assert_eq!(explicit_kind("yaml"), Some(LexerKind::Yaml));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

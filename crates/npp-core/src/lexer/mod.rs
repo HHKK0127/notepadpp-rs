@@ -160,6 +160,14 @@ pub enum TokenKind {
     PerlHash,
     /// A Perl symbol table / typeglob (`*glob`, `*STDOUT`).
     PerlSymbolTable,
+    /// A YAML document marker (`---`, `...`).
+    Document,
+    /// A YAML anchor or alias (`&name`, `*name`).
+    Reference,
+    /// A YAML block scalar indicator or body line (`|`, `>`, indented text).
+    Text,
+    /// A YAML lexer error (tab indentation, invalid block scalar indicator).
+    Error,
 }
 
 impl TokenKind {
@@ -392,6 +400,10 @@ impl TokenKind {
             TokenKind::PerlArray => &["ARRAY"],
             TokenKind::PerlHash => &["HASH"],
             TokenKind::PerlSymbolTable => &["SYMBOL TABLE"],
+            TokenKind::Document => &["DOCUMENT"],
+            TokenKind::Reference => &["REFERENCE"],
+            TokenKind::Text => &["TEXT"],
+            TokenKind::Error => &["ERROR"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -655,6 +667,10 @@ pub struct LexState {
     pub r_backtick: bool,
     /// Ruby: pending class/module/def name token after a continuation.
     pub ruby_pending_name: Option<TokenKind>,
+    /// YAML: parent indentation while inside a block scalar (`|` / `>`)
+    /// body, `None` outside one. Continuation lines stay `TEXT` while they are
+    /// blank or indented deeper than the parent line.
+    pub yaml_block_indent: Option<usize>,
 }
 
 impl LexState {
@@ -685,6 +701,7 @@ impl LexState {
         self.css_group_at_rule = false;
         self.css_at_prelude = false;
         self.css_paren_depth = 0;
+        self.yaml_block_indent = None;
     }
 }
 
@@ -703,6 +720,8 @@ pub enum LexerKind {
     Css,
     /// Markdown.
     Markdown,
+    /// YAML: keys, block scalars, anchors/aliases, document markers.
+    Yaml,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1040,6 +1059,7 @@ impl Lexer {
             LexerKind::Markdown => self.tokenize_markdown(line),
             LexerKind::Markup => self.tokenize_markup(line, state),
             LexerKind::Css => self.tokenize_css(line, state),
+            LexerKind::Yaml => self.tokenize_yaml(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -2404,6 +2424,128 @@ impl Lexer {
                 &chars,
                 bash_arith_from,
                 n,
+            );
+        }
+
+        (tokens, state)
+    }
+
+    /// Tokenize one line of YAML (keys, comments, quoted strings, block
+    /// scalars, anchors, document markers, and plain/typed scalar values).
+    fn tokenize_yaml(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let end = chars
+            .iter()
+            .rposition(|ch| !matches!(ch, '\r' | '\n'))
+            .map_or(0, |pos| pos + 1);
+        let mut tokens = Vec::new();
+
+        // Continue a quoted scalar from the previous line.
+        if let Some(quote) = state.in_string {
+            let (token_end, closed) = scan_yaml_quote_body(&chars, 0, quote, end);
+            if token_end > 0 {
+                tokens.push(Token::new(0, token_end, TokenKind::String));
+            }
+            if closed {
+                state.in_string = None;
+                scan_yaml_inline(
+                    &self.keywords,
+                    &chars,
+                    token_end,
+                    end,
+                    yaml_space_count(&chars, end),
+                    false,
+                    &mut state,
+                    &mut tokens,
+                );
+            }
+            return (tokens, state);
+        }
+
+        // Continue a block scalar body while lines stay blank or deeper than
+        // the parent line's indentation.
+        if let Some(parent_indent) = state.yaml_block_indent {
+            let indent = yaml_space_count(&chars, end);
+            let blank = chars[..end].iter().all(|ch| ch.is_whitespace());
+            if indent > parent_indent || blank {
+                if end > 0 {
+                    tokens.push(Token::new(0, end, TokenKind::Text));
+                }
+                return (tokens, state);
+            }
+            state.yaml_block_indent = None;
+        }
+
+        if starts_with(&chars, 0, "---") || starts_with(&chars, 0, "...") {
+            if end > 0 {
+                tokens.push(Token::new(0, end, TokenKind::Document));
+            }
+            return (tokens, state);
+        }
+
+        let indent = yaml_space_count(&chars, end);
+        if indent >= end {
+            return (tokens, state);
+        }
+        if chars[indent] == '\t' {
+            tokens.push(Token::new(0, end, TokenKind::Error));
+            return (tokens, state);
+        }
+        if chars[indent] == '#' {
+            tokens.push(Token::new(indent, end, TokenKind::Comment));
+            return (tokens, state);
+        }
+
+        // Leading sequence indicators (`- item`, `- - item`).
+        let mut i = indent;
+        loop {
+            if i < end && chars[i] == '-' && (i + 1 >= end || chars[i + 1].is_whitespace()) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                while i < end && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if i >= end {
+            return (tokens, state);
+        }
+        if chars[i] == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            tokens.push(Token::new(i, end, TokenKind::Comment));
+            return (tokens, state);
+        }
+
+        if let Some(colon) = find_yaml_key_colon(&chars, i, end) {
+            let mut key_end = colon;
+            while key_end > i && chars[key_end - 1].is_whitespace() {
+                key_end -= 1;
+            }
+            if key_end > i {
+                tokens.push(Token::new(i, key_end, TokenKind::Identifier));
+            }
+            tokens.push(Token::new(colon, colon + 1, TokenKind::Operator));
+            scan_yaml_inline(
+                &self.keywords,
+                &chars,
+                colon + 1,
+                end,
+                indent,
+                true,
+                &mut state,
+                &mut tokens,
+            );
+        } else {
+            scan_yaml_inline(
+                &self.keywords,
+                &chars,
+                i,
+                end,
+                indent,
+                true,
+                &mut state,
+                &mut tokens,
             );
         }
 
@@ -5058,6 +5200,339 @@ fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
         return None;
     }
     (from..=chars.len().saturating_sub(needle.len())).find(|&i| chars[i..].starts_with(&needle))
+}
+
+/// Number of leading spaces before the first non-space character in
+/// `chars[..end]`.
+fn yaml_space_count(chars: &[char], end: usize) -> usize {
+    chars[..end].iter().take_while(|&&ch| ch == ' ').count()
+}
+
+/// Scan a YAML quoted string starting at `start` (which holds the opening
+/// quote). Returns `(end, closed)`.
+fn scan_yaml_quoted(chars: &[char], start: usize, quote: char, end: usize) -> (usize, bool) {
+    scan_yaml_quote_body(chars, start + 1, quote, end)
+}
+
+/// Scan the body of a YAML quoted string (no opening quote at `start`).
+/// Double-quoted strings use backslash escapes; single-quoted strings escape a
+/// quote by doubling it (`''`).
+fn scan_yaml_quote_body(chars: &[char], start: usize, quote: char, end: usize) -> (usize, bool) {
+    let mut j = start;
+    if quote == '"' {
+        while j < end {
+            if chars[j] == '\\' {
+                j += 2;
+                continue;
+            }
+            if chars[j] == '"' {
+                return (j + 1, true);
+            }
+            j += 1;
+        }
+        (end, false)
+    } else {
+        while j < end {
+            if chars[j] == '\'' {
+                if j + 1 < end && chars[j + 1] == '\'' {
+                    j += 2;
+                    continue;
+                }
+                return (j + 1, true);
+            }
+            j += 1;
+        }
+        (end, false)
+    }
+}
+
+/// Find a block-mapping `:` separator at top level in `chars[start..end]`,
+/// ignoring quotes, flow collections, and comments.
+fn find_yaml_key_colon(chars: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut i = start;
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    while i < end {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if q == '"' {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    quote = None;
+                }
+            } else if ch == '\'' {
+                if i + 1 < end && chars[i + 1] == '\'' {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' | '{' => depth += 1,
+            ']' | '}' => depth = depth.saturating_sub(1),
+            '#' if i == start || chars[i - 1].is_whitespace() => return None,
+            ':' if depth == 0 && yaml_colon_ends_token(chars, i, end) => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether the `:` at `at` terminates a mapping key / plain scalar token
+/// (followed by whitespace, line end, or a flow indicator).
+fn yaml_colon_ends_token(chars: &[char], at: usize, end: usize) -> bool {
+    at + 1 >= end
+        || chars[at + 1].is_whitespace()
+        || matches!(chars[at + 1], '[' | ']' | '{' | '}' | ',')
+}
+
+fn is_yaml_anchor_delim(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ',' | '[' | ']' | '{' | '}')
+}
+
+/// Tokenize a YAML value / scalar region `chars[start..end]`.
+#[allow(clippy::too_many_arguments)]
+fn scan_yaml_inline(
+    keywords: &HashSet<String>,
+    chars: &[char],
+    start: usize,
+    end: usize,
+    line_indent: usize,
+    mut at_value_start: bool,
+    state: &mut LexState,
+    tokens: &mut Vec<Token>,
+) {
+    let mut i = start;
+    while i < end {
+        while i < end && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        let c = chars[i];
+        if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            tokens.push(Token::new(i, end, TokenKind::Comment));
+            break;
+        }
+        if at_value_start && matches!(c, '|' | '>') {
+            let mut j = i + 1;
+            let mut chomp = false;
+            let mut indent_digit = false;
+            while j < end {
+                let d = chars[j];
+                if matches!(d, '+' | '-') && !chomp {
+                    chomp = true;
+                    j += 1;
+                } else if matches!(d, '1'..='9') && !indent_digit {
+                    indent_digit = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if j >= end || chars[j].is_whitespace() || chars[j] == '#' {
+                tokens.push(Token::new(i, j, TokenKind::Text));
+                state.yaml_block_indent = Some(line_indent);
+                let mut k = j;
+                while k < end && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < end && chars[k] == '#' {
+                    tokens.push(Token::new(k, end, TokenKind::Comment));
+                } else if k < end {
+                    tokens.push(Token::new(k, end, TokenKind::Error));
+                }
+                break;
+            }
+            tokens.push(Token::new(i, end, TokenKind::Error));
+            break;
+        }
+        at_value_start = false;
+        match c {
+            '"' | '\'' => {
+                let (j, closed) = scan_yaml_quoted(chars, i, c, end);
+                tokens.push(Token::new(i, j, TokenKind::String));
+                i = j;
+                if !closed {
+                    state.in_string = Some(c);
+                    break;
+                }
+                continue;
+            }
+            '&' | '*' => {
+                if i + 1 < end && !is_yaml_anchor_delim(chars[i + 1]) {
+                    let mut j = i + 1;
+                    while j < end && !is_yaml_anchor_delim(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Reference));
+                    i = j;
+                    continue;
+                }
+            }
+            '[' | ']' | '{' | '}' | ',' | ':' => {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        // Plain scalar: runs to a comment, flow indicator, or `:` separator.
+        let token_start = i;
+        let mut j = i;
+        while j < end {
+            let d = chars[j];
+            if matches!(d, '\r' | '\n') {
+                break;
+            }
+            if matches!(d, '[' | ']' | '{' | '}' | ',') {
+                break;
+            }
+            if d == ':' && yaml_colon_ends_token(chars, j, end) {
+                break;
+            }
+            if d == '#' && j > token_start && chars[j - 1].is_whitespace() {
+                break;
+            }
+            j += 1;
+        }
+        let mut token_end = j;
+        while token_end > token_start && chars[token_end - 1].is_whitespace() {
+            token_end -= 1;
+        }
+        if token_end > token_start {
+            let text: String = chars[token_start..token_end].iter().collect();
+            let kind = classify_yaml_scalar(keywords, &text);
+            tokens.push(Token::new(token_start, token_end, kind));
+            i = token_end;
+        } else {
+            i = j.max(i + 1);
+        }
+    }
+}
+
+fn classify_yaml_scalar(keywords: &HashSet<String>, text: &str) -> TokenKind {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return TokenKind::String;
+    }
+    if is_yaml_keyword(keywords, trimmed) {
+        return TokenKind::Keyword;
+    }
+    if is_yaml_number(trimmed) {
+        return TokenKind::Number;
+    }
+    TokenKind::String
+}
+
+fn is_yaml_keyword(keywords: &HashSet<String>, text: &str) -> bool {
+    if keywords.contains(text) {
+        return true;
+    }
+    // `langs.model.xml` lists `true false yes no`; YAML also defines `null`
+    // (and the YAML 1.1 forms) as core scalar keywords.
+    let lower = text.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
+    )
+}
+
+fn is_yaml_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return false;
+    }
+    if i + 1 < bytes.len()
+        && bytes[i] == b'0'
+        && matches!(bytes[i + 1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+    {
+        let kind = bytes[i + 1];
+        i += 2;
+        let mut digits = 0;
+        while i < bytes.len() {
+            let byte = bytes[i];
+            let valid = match kind {
+                b'x' | b'X' => byte.is_ascii_hexdigit(),
+                b'o' | b'O' => matches!(byte, b'0'..=b'7'),
+                _ => matches!(byte, b'0' | b'1'),
+            };
+            if valid {
+                digits += 1;
+                i += 1;
+            } else if byte == b'_' {
+                i += 1;
+            } else {
+                return false;
+            }
+        }
+        return digits > 0;
+    }
+    let mut digits = 0;
+    let mut saw_dot = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'0'..=b'9' => {
+                digits += 1;
+                i += 1;
+            }
+            b'_' => {
+                i += 1;
+            }
+            b',' if i > 0
+                && i + 1 < bytes.len()
+                && bytes[i - 1].is_ascii_digit()
+                && bytes[i + 1].is_ascii_digit() =>
+            {
+                i += 1;
+            }
+            b'.' if !saw_dot => {
+                saw_dot = true;
+                i += 1;
+            }
+            b'e' | b'E' => {
+                if digits == 0 {
+                    return false;
+                }
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                let mut exp_digits = 0;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'0'..=b'9' => {
+                            exp_digits += 1;
+                            i += 1;
+                        }
+                        b'_' => {
+                            i += 1;
+                        }
+                        _ => return false,
+                    }
+                }
+                return exp_digits > 0;
+            }
+            _ => return false,
+        }
+    }
+    digits > 0
 }
 
 #[cfg(test)]
@@ -9331,6 +9806,386 @@ mod tests {
                 .map(|style| style.name.as_str()),
             Some("STRING")
         );
+    }
+
+    #[test]
+    fn yaml_keys_comments_and_scalars() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "name: value # note"),
+            vec![
+                (TokenKind::Identifier, "name".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "  # full line"),
+            vec![(TokenKind::Comment, "# full line".to_string())]
+        );
+        // `#` without preceding whitespace stays part of a plain scalar.
+        assert_eq!(
+            tokens_of(&yaml, "url: a#b"),
+            vec![
+                (TokenKind::Identifier, "url".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "a#b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "key: value#not-comment"),
+            vec![
+                (TokenKind::Identifier, "key".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value#not-comment".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn yaml_quoted_strings() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "desc: \"a # b\" # c"),
+            vec![
+                (TokenKind::Identifier, "desc".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "\"a # b\"".to_string()),
+                (TokenKind::Comment, "# c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "msg: 'it''s # ok'"),
+            vec![
+                (TokenKind::Identifier, "msg".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "'it''s # ok'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "esc: \"a \\\"quoted\\\" # b\""),
+            vec![
+                (TokenKind::Identifier, "esc".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "\"a \\\"quoted\\\" # b\"".to_string()),
+            ]
+        );
+
+        // Multi-line double-quoted string continuation.
+        let (tokens, state) = yaml.tokenize_line("desc: \"first line", LexState::default());
+        assert_eq!(
+            token_texts("desc: \"first line", &tokens),
+            vec![
+                (TokenKind::Identifier, "desc".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "\"first line".to_string()),
+            ]
+        );
+        let (tokens, state) = yaml.tokenize_line("  second # not comment\" # done", state);
+        assert_eq!(
+            token_texts("  second # not comment\" # done", &tokens),
+            vec![
+                (TokenKind::String, "  second # not comment\"".to_string()),
+                (TokenKind::Comment, "# done".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+
+        // Multi-line single-quoted string continuation.
+        let (_, state) = yaml.tokenize_line("msg: 'first", LexState::default());
+        let (tokens, state) = yaml.tokenize_line("  second'", state);
+        assert_eq!(
+            token_texts("  second'", &tokens),
+            vec![(TokenKind::String, "  second'".to_string())]
+        );
+        assert_eq!(state.in_string, None);
+    }
+
+    #[test]
+    fn yaml_keywords_numbers_and_references() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "enabled: true"),
+            vec![
+                (TokenKind::Identifier, "enabled".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Keyword, "true".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "nothing: null"),
+            vec![
+                (TokenKind::Identifier, "nothing".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Keyword, "null".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "count: -42"),
+            vec![
+                (TokenKind::Identifier, "count".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "-42".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "ratio: 3.14"),
+            vec![
+                (TokenKind::Identifier, "ratio".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "3.14".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "hex: 0x1F"),
+            vec![
+                (TokenKind::Identifier, "hex".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "0x1F".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "base: &anchor"),
+            vec![
+                (TokenKind::Identifier, "base".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Reference, "&anchor".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "ref: *anchor # note"),
+            vec![
+                (TokenKind::Identifier, "ref".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Reference, "*anchor".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn yaml_document_markers() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "---"),
+            vec![(TokenKind::Document, "---".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "..."),
+            vec![(TokenKind::Document, "...".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "--- # start"),
+            vec![(TokenKind::Document, "--- # start".to_string())]
+        );
+    }
+
+    #[test]
+    fn yaml_block_scalars_span_lines() {
+        let yaml = lexer("yaml");
+        for indicator in ["|", "|-", "|+", ">", ">2", "|2-", ">-2"] {
+            let line = format!("script: {indicator}");
+            let (tokens, state) = yaml.tokenize_line(&line, LexState::default());
+            assert_eq!(
+                token_texts(&line, &tokens),
+                vec![
+                    (TokenKind::Identifier, "script".to_string()),
+                    (TokenKind::Operator, ":".to_string()),
+                    (TokenKind::Text, indicator.to_string()),
+                ],
+                "indicator {indicator}"
+            );
+            let (tokens, state) = yaml.tokenize_line("  echo hi", state);
+            assert_eq!(
+                token_texts("  echo hi", &tokens),
+                vec![(TokenKind::Text, "  echo hi".to_string())],
+                "body for {indicator}"
+            );
+            let (tokens, state) = yaml.tokenize_line("  echo # literal", state);
+            assert_eq!(
+                token_texts("  echo # literal", &tokens),
+                vec![(TokenKind::Text, "  echo # literal".to_string())],
+                "comment in body for {indicator}"
+            );
+            // Blank lines keep the block scalar active.
+            let (tokens, state) = yaml.tokenize_line("", state);
+            assert!(tokens.is_empty());
+            let (tokens, state) = yaml.tokenize_line("next: value", state);
+            assert_eq!(
+                token_texts("next: value", &tokens),
+                vec![
+                    (TokenKind::Identifier, "next".to_string()),
+                    (TokenKind::Operator, ":".to_string()),
+                    (TokenKind::String, "value".to_string()),
+                ],
+                "dedent after {indicator}"
+            );
+            let (tokens, _) = yaml.tokenize_line("  still: text", state);
+            assert!(tokens.iter().any(|t| t.kind == TokenKind::Identifier));
+        }
+
+        // Nested block scalar ends at the parent indentation.
+        let (tokens, state) = yaml.tokenize_line("  run: >", LexState::default());
+        assert_eq!(
+            token_texts("  run: >", &tokens),
+            vec![
+                (TokenKind::Identifier, "run".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Text, ">".to_string()),
+            ]
+        );
+        let (_, state) = yaml.tokenize_line("    line one", state);
+        let (tokens, state) = yaml.tokenize_line("  after: 1", state);
+        assert_eq!(
+            token_texts("  after: 1", &tokens),
+            vec![
+                (TokenKind::Identifier, "after".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        let (tokens, _) = yaml.tokenize_line("    - 2", state);
+        assert_eq!(
+            token_texts("    - 2", &tokens),
+            vec![
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+
+        // Comment after the indicator is still a comment; invalid text and
+        // tab indentation are errors.
+        let (tokens, state) = yaml.tokenize_line("key: | # note", LexState::default());
+        assert_eq!(
+            token_texts("key: | # note", &tokens),
+            vec![
+                (TokenKind::Identifier, "key".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Text, "|".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+        let (_, state) = yaml.tokenize_line("  body", state);
+        assert!(state.yaml_block_indent.is_some());
+        assert_eq!(
+            tokens_of(&yaml, "key: |bad"),
+            vec![
+                (TokenKind::Identifier, "key".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Error, "|bad".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "\tkey: value"),
+            vec![(TokenKind::Error, "\tkey: value".to_string())]
+        );
+    }
+
+    #[test]
+    fn yaml_nested_collections_and_crlf() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "server:"),
+            vec![
+                (TokenKind::Identifier, "server".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "  ports:"),
+            vec![
+                (TokenKind::Identifier, "ports".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "    - 80"),
+            vec![
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Number, "80".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "- name: foo # item"),
+            vec![
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Identifier, "name".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "foo".to_string()),
+                (TokenKind::Comment, "# item".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "list: [1, true, \"x\"]"),
+            vec![
+                (TokenKind::Identifier, "list".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Keyword, "true".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::String, "\"x\"".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+        // CRLF line endings do not leak `\r` into the value or comment token.
+        let (tokens, state) = yaml.tokenize_line("key: value\r", LexState::default());
+        assert_eq!(
+            token_texts("key: value\r", &tokens),
+            vec![
+                (TokenKind::Identifier, "key".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_block_indent, None);
+        let (tokens, _) = yaml.tokenize_line("# note\r", LexState::default());
+        assert_eq!(
+            token_texts("# note\r", &tokens),
+            vec![(TokenKind::Comment, "# note".to_string())]
+        );
+        let (_, state) = yaml.tokenize_line("key: |\r", LexState::default());
+        let (tokens, _) = yaml.tokenize_line("  body\r", state);
+        assert_eq!(
+            token_texts("  body\r", &tokens),
+            vec![(TokenKind::Text, "  body".to_string())]
+        );
+    }
+
+    #[test]
+    fn yaml_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let yaml = table.lexer("yaml").expect("yaml styles");
+        for (kind, style, color) in [
+            (TokenKind::Identifier, "IDENTIFIER", 0x000080),
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::Number, "NUMBER", 0xFF8040),
+            (TokenKind::Reference, "REFERENCE", 0x804000),
+            (TokenKind::Document, "DOCUMENT", 0x0000FF),
+            (TokenKind::Text, "TEXT", 0x808080),
+            (TokenKind::Error, "ERROR", 0xFF0000),
+        ] {
+            let resolved = yaml
+                .style_for_kind(kind)
+                .expect("style for yaml token kind");
+            assert_eq!(resolved.name, style, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            in_string: Some('"'),
+            yaml_block_indent: Some(2),
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.yaml_block_indent, None);
     }
 
     #[test]
