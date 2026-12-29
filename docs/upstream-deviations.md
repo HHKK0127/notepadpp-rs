@@ -383,7 +383,12 @@
   1トークンとして扱い、raw 文字列（r"(...)" / R'--[...]--'、複数行継続）、... / ..1
   キーワード、%in% などのインフィックス演算子（未閉は INFIXEOL）、バッククォート識別子（複数行継続）、
   .5 の先頭ドット数値、instre2/type1 の BASE PKG FUNCTION / REC PKG FUNCTION スタイルにも
-  対応する
+  対応する。Ruby は class/module/def 名を CLASS NAME / MODULE NAME / DEF NAME
+  （def self.foo の self はキーワードのまま）、$global / @ivar / @@cvar を GLOBAL /
+  INSTANCE VAR / CLASS VAR、:symbol（:@ivar / :$global を含む）を SYMBOL、バッククォート
+  文字列を BACKTICKS、単一引用符文字列（複数行継続を含む）を CHARACTER として色分けする。
+  `.` 直後のメソッド呼び出し（`obj.class` 等）はキーワード扱いせず pending 名も立てない。
+  `$!` / `$~` / `$1` / `$-w` などの特殊グローバルも GLOBAL として扱う
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
@@ -395,7 +400,8 @@
   （JavaScript は TEMPLATE LIT. (CLIENT)、TypeScript は同スタイル未定義のため
   STRING フォールバック。Markdown の js/jsx/mjs/cjs フェンスは javascript.js へ
   解決し、演算子は SYMBOLS スタイルを使う。Go/D の raw 文字列・Shell・Ruby・Perl の
-  バッククォートは STRING のまま）
+  バッククォートは STRING のまま。Ruby のバッククォート文字列と R のバッククォート識別子は
+  Backtick（BACKTICKS））
 
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな色分け、

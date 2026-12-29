@@ -125,6 +125,16 @@ pub enum TokenKind {
     InfixEol,
     /// An R backtick-quoted identifier.
     Backtick,
+    /// A Ruby `module Name` name.
+    ModuleName,
+    /// A Ruby global variable (`$name`).
+    Global,
+    /// A Ruby instance variable (`@name`).
+    InstanceVar,
+    /// A Ruby class variable (`@@name`).
+    ClassVar,
+    /// A Ruby symbol (`:name`).
+    Symbol,
 }
 
 impl TokenKind {
@@ -300,6 +310,11 @@ impl TokenKind {
             TokenKind::Infix => &["INFIX", "OPERATOR"],
             TokenKind::InfixEol => &["INFIXEOL", "INFIX", "OPERATOR"],
             TokenKind::Backtick => &["BACKTICKS", "STRING"],
+            TokenKind::ModuleName => &["MODULE NAME"],
+            TokenKind::Global => &["GLOBAL"],
+            TokenKind::InstanceVar => &["INSTANCE VAR"],
+            TokenKind::ClassVar => &["CLASS VAR"],
+            TokenKind::Symbol => &["SYMBOL"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -476,6 +491,8 @@ pub struct LexState {
     pub r_raw: Option<(char, char, usize)>,
     /// R: inside a multi-line backtick-quoted identifier.
     pub r_backtick: bool,
+    /// Ruby: pending class/module/def name token after a continuation.
+    pub ruby_pending_name: Option<TokenKind>,
 }
 
 impl LexState {
@@ -497,6 +514,7 @@ impl LexState {
         self.php_complex_quote = None;
         self.r_raw = None;
         self.r_backtick = false;
+        self.ruby_pending_name = None;
         self.css_blocks.clear();
         self.css_in_value = false;
         self.css_group_at_rule = false;
@@ -606,6 +624,9 @@ pub struct Lexer {
     /// Whether R-specific syntax (dot identifiers, raw strings, `%...%`
     /// infix operators, backtick identifiers) is recognised.
     r_mode: bool,
+    /// Whether Ruby-specific syntax (names, symbols, variables, backticks) is
+    /// recognised.
+    ruby_mode: bool,
 }
 
 impl Lexer {
@@ -736,6 +757,7 @@ impl Lexer {
             php_mode: language.name() == "php" && kind == LexerKind::CLike,
             substyles,
             r_mode: language.name() == "r",
+            ruby_mode: language.name() == "ruby",
         })
     }
 
@@ -807,6 +829,7 @@ impl Lexer {
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
             r_mode: false,
+            ruby_mode: false,
         }
     }
 
@@ -831,6 +854,8 @@ impl Lexer {
         let mut prev_value = false;
         // The next Python identifier after `class` / `def`.
         let mut pending_python_name = state.python_pending_name.take();
+        // The next Ruby identifier after `class` / `module` / `def`.
+        let mut pending_ruby_name = state.ruby_pending_name.take();
         let python_continued_line =
             self.kind == LexerKind::Python && state.python_backslash_continuation;
         state.python_backslash_continuation = false;
@@ -1057,6 +1082,10 @@ impl Lexer {
                 let (end, closed) = self.scan_string_body(&chars, i, quote, state.in_triple);
                 let kind = if self.kind == LexerKind::Python {
                     python_string_kind(quote, state.in_triple, state.in_f_string)
+                } else if quote == '`' && self.ruby_mode {
+                    TokenKind::Backtick
+                } else if quote == '\'' && self.ruby_mode {
+                    TokenKind::Char
                 } else if quote == '`' && self.template_literal {
                     TokenKind::TemplateString
                 } else {
@@ -1085,6 +1114,13 @@ impl Lexer {
                 && !is_ident_start(c)
             {
                 pending_python_name = None;
+            }
+            if pending_ruby_name.is_some()
+                && !c.is_whitespace()
+                && !trailing_backslash
+                && !is_ident_start(c)
+            {
+                pending_ruby_name = None;
             }
             if self.kind == LexerKind::Python
                 && c == '@'
@@ -1347,6 +1383,112 @@ impl Lexer {
                 continue;
             }
 
+            // Ruby globals, instance/class variables, and symbols.
+            if self.ruby_mode {
+                if c == '@' {
+                    let double = chars.get(i + 1) == Some(&'@');
+                    let start = i + if double { 2 } else { 1 };
+                    if chars.get(start).is_some_and(|ch| is_ident_start(*ch)) {
+                        let mut j = start + 1;
+                        while j < n && is_ident_continue(chars[j]) {
+                            j += 1;
+                        }
+                        let kind = if double {
+                            TokenKind::ClassVar
+                        } else {
+                            TokenKind::InstanceVar
+                        };
+                        tokens.push(Token::new(i, j, kind));
+                        i = j;
+                        prev_value = true;
+                        continue;
+                    }
+                }
+                if c == '$' {
+                    let next = chars.get(i + 1).copied();
+                    if next.is_some_and(|ch| is_ident_start(ch) || ch.is_ascii_digit()) {
+                        let mut j = i + 2;
+                        while j < n && is_ident_continue(chars[j]) {
+                            j += 1;
+                        }
+                        tokens.push(Token::new(i, j, TokenKind::Global));
+                        i = j;
+                        prev_value = true;
+                        continue;
+                    }
+                    if let Some(ch) = next {
+                        if ch == '-' && chars.get(i + 2).is_some_and(|ch| is_ident_continue(*ch)) {
+                            tokens.push(Token::new(i, i + 3, TokenKind::Global));
+                            i += 3;
+                            prev_value = true;
+                            continue;
+                        }
+                        if matches!(
+                            ch,
+                            '~' | '*'
+                                | '$'
+                                | '?'
+                                | '!'
+                                | '@'
+                                | '/'
+                                | '\\'
+                                | ';'
+                                | ','
+                                | '.'
+                                | '='
+                                | ':'
+                                | '<'
+                                | '>'
+                                | '"'
+                                | '&'
+                                | '`'
+                                | '\''
+                                | '+'
+                                | '_'
+                        ) {
+                            tokens.push(Token::new(i, i + 2, TokenKind::Global));
+                            i += 2;
+                            prev_value = true;
+                            continue;
+                        }
+                    }
+                }
+                if c == ':' && chars.get(i + 1) != Some(&':') {
+                    let next = chars.get(i + 1).copied();
+                    if let Some(ch) = next {
+                        if is_ident_start(ch) {
+                            let mut j = i + 2;
+                            while j < n && is_ident_continue(chars[j]) {
+                                j += 1;
+                            }
+                            if matches!(chars.get(j), Some('?') | Some('!')) {
+                                j += 1;
+                            }
+                            tokens.push(Token::new(i, j, TokenKind::Symbol));
+                            i = j;
+                            prev_value = true;
+                            continue;
+                        }
+                        if matches!(ch, '@' | '$') {
+                            let mut start = i + 2;
+                            if ch == '@' && chars.get(start) == Some(&'@') {
+                                start += 1;
+                            }
+                            if chars.get(start).is_some_and(|ch| is_ident_start(*ch)) {
+                                let mut j = start + 1;
+                                while j < n && is_ident_continue(chars[j]) {
+                                    j += 1;
+                                }
+                                tokens.push(Token::new(i, j, TokenKind::Symbol));
+                                i = j;
+                                prev_value = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Strings / chars / template literals.
             let is_template =
                 c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
@@ -1392,8 +1534,12 @@ impl Lexer {
                     continue;
                 }
                 let (end, closed) = self.scan_string(&chars, i, c, false);
-                let kind = if is_template && self.template_literal {
+                let kind = if c == '`' && self.ruby_mode {
+                    TokenKind::Backtick
+                } else if is_template && self.template_literal {
                     TokenKind::TemplateString
+                } else if c == '\'' && self.ruby_mode {
+                    TokenKind::Char
                 } else if self.kind == LexerKind::Python {
                     if c == '\'' {
                         TokenKind::Char
@@ -1565,13 +1711,28 @@ impl Lexer {
                     }
                     continue;
                 }
+                let ruby_after_dot = self.ruby_mode && ruby_follows_dot(&chars, i);
                 let pending = if self.kind == LexerKind::Python {
                     pending_python_name.take()
+                } else if self.ruby_mode {
+                    // `def self.foo` / `def obj.foo`: the receiver is not the
+                    // method name being defined.
+                    if pending_ruby_name == Some(TokenKind::DefName)
+                        && (chars.get(j) == Some(&'.')
+                            || (chars.get(j) == Some(&':') && chars.get(j + 1) == Some(&':')))
+                    {
+                        pending_ruby_name = None;
+                        None
+                    } else {
+                        pending_ruby_name.take()
+                    }
                 } else {
                     None
                 };
                 let kind = if let Some(kind) = pending {
                     kind
+                } else if ruby_after_dot {
+                    TokenKind::Default
                 } else {
                     let lookup = if self.case_ignored {
                         word.to_ascii_lowercase()
@@ -1607,6 +1768,14 @@ impl Lexer {
                         "class" => Some(TokenKind::ClassName),
                         "def" => Some(TokenKind::DefName),
                         _ => pending_python_name,
+                    };
+                }
+                if self.ruby_mode && kind == TokenKind::Keyword {
+                    pending_ruby_name = match word.as_str() {
+                        "class" => Some(TokenKind::ClassName),
+                        "module" => Some(TokenKind::ModuleName),
+                        "def" => Some(TokenKind::DefName),
+                        _ => pending_ruby_name,
                     };
                 }
                 prev_value = match kind {
@@ -1801,6 +1970,9 @@ impl Lexer {
         }
         if pending_python_name.is_some() && chars.last() == Some(&'\\') {
             state.python_pending_name = pending_python_name;
+        }
+        if pending_ruby_name.is_some() && chars.last() == Some(&'\\') {
+            state.ruby_pending_name = pending_ruby_name;
         }
         if self.kind == LexerKind::Python
             && chars.last() == Some(&'\\')
@@ -3476,6 +3648,21 @@ fn scan_php_brace_expr(
     (None, depth, quote)
 }
 
+/// Whether the identifier at `start` follows a `.` method separator
+/// (skipping spaces/tabs, matching LexRuby's `followsDot`).
+fn ruby_follows_dot(chars: &[char], start: usize) -> bool {
+    let mut k = start;
+    while k > 0 {
+        let ch = chars[k - 1];
+        if ch == ' ' || ch == '\t' {
+            k -= 1;
+        } else {
+            return ch == '.';
+        }
+    }
+    false
+}
+
 /// Whether `word` is an R dot-dot-dot identifier (`...`, `..1`, ...).
 fn is_r_dot_identifier(word: &str) -> bool {
     word == "..."
@@ -4014,17 +4201,24 @@ mod tests {
                 .any(|(k, s)| *k == TokenKind::String && s == "`date`"),
             "{kinds:?}"
         );
-        // Ruby/Perl backtick strings are not JS template literals.
-        for lang in ["ruby", "perl"] {
-            let lx = lexer(lang);
-            let kinds = tokens_of(&lx, "x = `echo hi`");
-            assert!(
-                kinds
-                    .iter()
-                    .any(|(k, s)| *k == TokenKind::String && s == "`echo hi`"),
-                "{lang}: {kinds:?}"
-            );
-        }
+        // Ruby backticks use RUBY BACKTICKS; Perl backticks stay strings and
+        // neither is a JS template literal.
+        let ruby = lexer("ruby");
+        let kinds = tokens_of(&ruby, "x = `echo hi`");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Backtick && s == "`echo hi`"),
+            "ruby: {kinds:?}"
+        );
+        let perl = lexer("perl");
+        let kinds = tokens_of(&perl, "x = `echo hi`");
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::String && s == "`echo hi`"),
+            "perl: {kinds:?}"
+        );
     }
 
     #[test]
@@ -6039,6 +6233,7 @@ mod tests {
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
             r_mode: false,
+            ruby_mode: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -6582,6 +6777,123 @@ mod tests {
     }
 
     #[test]
+    fn ruby_names_vars_symbols_and_backticks() {
+        let ruby = lexer("ruby");
+        let kinds = tokens_of(&ruby, "class Foo < Bar");
+        assert!(
+            kinds.contains(&(TokenKind::ClassName, "Foo".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&ruby, "def build(x)");
+        assert!(
+            kinds.contains(&(TokenKind::DefName, "build".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&ruby, "def self.build(x)");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "self".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::DefName && text == "self"),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&ruby, "module MyMod; end");
+        assert!(
+            kinds.contains(&(TokenKind::ModuleName, "MyMod".into())),
+            "{kinds:?}"
+        );
+
+        let kinds = tokens_of(
+            &ruby,
+            "@count += 1; @@total = $global; :sym; :@x; :$y; `echo hi`; 'c'; \"s\"",
+        );
+        for (kind, text) in [
+            (TokenKind::InstanceVar, "@count"),
+            (TokenKind::ClassVar, "@@total"),
+            (TokenKind::Global, "$global"),
+            (TokenKind::Symbol, ":sym"),
+            (TokenKind::Symbol, ":@x"),
+            (TokenKind::Symbol, ":$y"),
+            (TokenKind::Backtick, "`echo hi`"),
+            (TokenKind::Char, "'c'"),
+            (TokenKind::String, "\"s\""),
+        ] {
+            assert!(kinds.contains(&(kind, text.into())), "{text}: {kinds:?}");
+        }
+
+        let kinds = tokens_of(&ruby, "Foo::Bar :foo?");
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "::".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Symbol && text == "::"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Symbol, ":foo?".into())),
+            "{kinds:?}"
+        );
+
+        // Ruby special global variables.
+        let kinds = tokens_of(&ruby, "$! $~ $1 $-w $$ $&");
+        for text in ["$!", "$~", "$1", "$-w", "$$", "$&"] {
+            assert!(
+                kinds.contains(&(TokenKind::Global, text.into())),
+                "{text}: {kinds:?}"
+            );
+        }
+
+        // Method calls after `.` are not keywords and must not start pending
+        // class/def names.
+        for line in [
+            "obj.class then y end",
+            "obj.class rescue nil",
+            "obj.class if cond",
+        ] {
+            let kinds = tokens_of(&ruby, line);
+            assert!(
+                !kinds.iter().any(|(kind, _)| *kind == TokenKind::ClassName),
+                "{line}: {kinds:?}"
+            );
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|(kind, text)| *kind == TokenKind::Keyword && text == "class"),
+                "{line}: {kinds:?}"
+            );
+            let last = line.split_whitespace().nth(1).expect("keyword");
+            assert!(
+                kinds.contains(&(TokenKind::Keyword, last.into())),
+                "{line}: {kinds:?}"
+            );
+        }
+
+        // Multi-line single-quoted strings stay CHARACTER.
+        let (tokens, state) = ruby.tokenize_line("x = 'line1", LexState::default());
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Char && t.start == 4),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_string, Some('\''));
+        let (tokens, state) = ruby.tokenize_line("line2'", state);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::Char && t.start == 0 && t.end == 6),
+            "{tokens:?}"
+        );
+        assert_eq!(state.in_string, None);
+    }
+
+    #[test]
     fn style_names_resolve_css_and_markup_styles() {
         let table = crate::style::StyleTable::embedded();
         let css = table.lexer("css").expect("css styles");
@@ -6663,6 +6975,25 @@ mod tests {
                 .map(|style| style.name.as_str()),
             Some("COMPLEX VARIABLE")
         );
+        let ruby_styles = table.lexer("ruby").expect("ruby styles");
+        for (kind, name) in [
+            (TokenKind::ClassName, "CLASS NAME"),
+            (TokenKind::DefName, "DEF NAME"),
+            (TokenKind::ModuleName, "MODULE NAME"),
+            (TokenKind::Global, "GLOBAL"),
+            (TokenKind::InstanceVar, "INSTANCE VAR"),
+            (TokenKind::ClassVar, "CLASS VAR"),
+            (TokenKind::Symbol, "SYMBOL"),
+            (TokenKind::Backtick, "BACKTICKS"),
+        ] {
+            assert_eq!(
+                ruby_styles
+                    .first_of(kind.style_names())
+                    .map(|style| style.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
         let r_styles = table.lexer("r").expect("r styles");
         assert_eq!(
             r_styles
