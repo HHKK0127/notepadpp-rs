@@ -1417,6 +1417,14 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::AfterLabel => 0x008000,
         TokenKind::Target => 0xFF0000,
         TokenKind::Ideol => 0x000000,
+        TokenKind::Command => 0x0000FF,
+        TokenKind::Parameter => 0x8000FF,
+        TokenKind::UserDefined => 0x000080,
+        TokenKind::WhileDef => 0x0080FF,
+        TokenKind::ForeachDef => 0x008080,
+        TokenKind::IfDef => 0x8000FF,
+        TokenKind::MacroDef => 0xFF0000,
+        TokenKind::StringD | TokenKind::StringL | TokenKind::StringR => 0x808080,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2354,6 +2362,16 @@ mod tests {
             (TokenKind::AfterLabel, 0x008000),
             (TokenKind::Target, 0xFF0000),
             (TokenKind::Ideol, 0x000000),
+            (TokenKind::Command, 0x0000FF),
+            (TokenKind::Parameter, 0x8000FF),
+            (TokenKind::UserDefined, 0x000080),
+            (TokenKind::WhileDef, 0x0080FF),
+            (TokenKind::ForeachDef, 0x008080),
+            (TokenKind::IfDef, 0x8000FF),
+            (TokenKind::MacroDef, 0xFF0000),
+            (TokenKind::StringD, 0x808080),
+            (TokenKind::StringL, 0x808080),
+            (TokenKind::StringR, 0x808080),
         ] {
             assert_eq!(fallback_token_color(kind, 0), color, "{kind:?}");
         }

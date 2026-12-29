@@ -466,7 +466,7 @@
   define〜endef（LexState::in_make_define）、# コメント、演算子を色分けする。
   ターゲット LHS は空白区切りの要素ごとに走査し、$(TARGET): ... のような変数参照
   要素は TARGET ではなく IDENTIFIER として分割する（$(TARGET) extra: の混在も個別に
-  IDENTIFIER / TARGET）。CMake は Hash 系のまま。上流は $(...) のみだが ${...} も対応し、
+  IDENTIFIER / TARGET）。上流は $(...) のみだが ${...} も対応し、
   演算子も拡張。レシピ継続行・.RECIPEPREFIX・define ネスト・\# の偶奇判定は未対応
 - Properties/INI: LexerKind::Props / tokenize_props を追加し、props と ini を同じ
   トークナイザへ振り分ける（TokenKind::Section / Assignment / DefVal を追加）。
@@ -486,6 +486,20 @@
   LexState::batch_continued_line で次行へ持ち越す。バッチのスタイル表に STRING / NUMBER
   が無いため文字列・数値は上流同様 DEFAULT のまま。set の代入状態（直後の = 判定）は
   行内のみで保持し、複数行継続をまたぐ状態は未対応
+- CMake: LexerKind::Cmake / tokenize_cmake を追加し、instre1 のコマンド
+  （大文字小文字無視、COMMAND）、instre2 のパラメータ（大文字小文字区別、PARAMETER）、
+  type1 のユーザー定義語（USER DEFINED）、if/elseif/else/endif（IFDEF）、
+  while/endwhile（WHILEDEF）、foreach/endforeach（FOREACHDEF）、
+  macro/endmacro（MACRODEF）、${VAR} / $ENV{VAR} / $<...>（VARIABLE）、
+  "..." / '...' / `...` 文字列（STRING D / STRING R / STRING L）、文字列内の
+  変数補間（STRING VARIABLE）、数値（NUMBER）、# 行コメントを色分けする。
+  上流 LexCmake は # コメントの行末 \ 継続のみでブラケットコメント
+  #[[...]] / #[=[...]=] と $ENV{...} / $<...> は未対応のため、本移植は
+  #[[...]] / #[=[...]=] を複数行コメント（LexState::cmake_bracket_comment）として拡張し、
+  $ENV{...} と $<...> を VARIABLE、文字列内は STRING VARIABLE として扱う。
+  文字列は \ エスケープと行末 \ による複数行継続に対応（上流は通常の \ エスケープを
+  扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue。
+  折りたたみ（fold）と型付き数値（3.14 等）は上流同様に対象外
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -514,7 +528,8 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/Properties・INI は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI は対応済み）は未対応。
+  CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
 - bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは

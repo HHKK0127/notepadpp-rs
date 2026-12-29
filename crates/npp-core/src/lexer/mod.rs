@@ -222,6 +222,26 @@ pub enum TokenKind {
     Assignment,
     /// A Properties/INI `@` default-value marker at the start of a line.
     DefVal,
+    /// A CMake command name (`COMMAND`).
+    Command,
+    /// A CMake keyword parameter (`PARAMETER`, from `instre2`).
+    Parameter,
+    /// A CMake user-defined word (`USER DEFINED`, from `type1`).
+    UserDefined,
+    /// A CMake `while` / `endwhile` control word (`WHILEDEF`).
+    WhileDef,
+    /// A CMake `foreach` / `endforeach` control word (`FOREACHDEF`).
+    ForeachDef,
+    /// A CMake `if` / `elseif` / `else` / `endif` control word (`IFDEF`).
+    IfDef,
+    /// A CMake `macro` / `endmacro` control word (`MACRODEF`).
+    MacroDef,
+    /// A CMake double-quoted string (`STRING D`).
+    StringD,
+    /// A CMake backtick-quoted string (`STRING L`).
+    StringL,
+    /// A CMake single-quoted string (`STRING R`).
+    StringR,
 }
 
 impl TokenKind {
@@ -486,6 +506,16 @@ impl TokenKind {
             TokenKind::Section => &["SECTION"],
             TokenKind::Assignment => &["ASSIGNMENT"],
             TokenKind::DefVal => &["DEFVAL"],
+            TokenKind::Command => &["COMMAND"],
+            TokenKind::Parameter => &["PARAMETER"],
+            TokenKind::UserDefined => &["USER DEFINED"],
+            TokenKind::WhileDef => &["WHILEDEF"],
+            TokenKind::ForeachDef => &["FOREACHDEF"],
+            TokenKind::IfDef => &["IFDEF"],
+            TokenKind::MacroDef => &["MACRODEF"],
+            TokenKind::StringD => &["STRING D"],
+            TokenKind::StringL => &["STRING L"],
+            TokenKind::StringR => &["STRING R"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -781,6 +811,12 @@ pub struct LexState {
     /// keyword/command checking was disabled (`echo`, `set`, ...), so this
     /// line continues in default-text mode.
     pub batch_continued_line: bool,
+    /// CMake: inside a bracket comment `#[[...]]` / `#[=[...]=]`; the value
+    /// is the number of `=` characters in the opening delimiter.
+    pub cmake_bracket_comment: Option<u8>,
+    /// CMake: a `#` line comment continues on the next line because this one
+    /// ended with a backslash.
+    pub cmake_comment_continue: bool,
 }
 
 impl LexState {
@@ -816,6 +852,8 @@ impl LexState {
         self.toml_trim_indent = false;
         self.in_make_define = false;
         self.batch_continued_line = false;
+        self.cmake_bracket_comment = None;
+        self.cmake_comment_continue = false;
     }
 }
 
@@ -836,6 +874,8 @@ pub enum LexerKind {
     Make,
     /// Batch: labels, commands, variables, operators, `REM` / `::` comments.
     Batch,
+    /// CMake: commands, parameters, variables, quoted strings, comments.
+    Cmake,
     /// HTML / XML: `<!-- -->` comments, tags.
     Markup,
     /// CSS: selectors, property/value declarations, at-rules.
@@ -1206,6 +1246,7 @@ impl Lexer {
             LexerKind::Props => self.tokenize_props(line, state),
             LexerKind::Make => self.tokenize_make(line, state),
             LexerKind::Batch => self.tokenize_batch(line, state),
+            LexerKind::Cmake => self.tokenize_cmake(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4788,6 +4829,169 @@ impl Lexer {
         }
         (tokens, state)
     }
+    /// Tokenize one CMake line following Lexilla's `LexCmake` token classes.
+    /// Commands (`instre1`), parameters (`instre2`), user-defined words
+    /// (`type1`), control keywords, `${...}` variables, `$ENV{...}`,
+    /// generator expressions `$<...>`, numbers, comments, and quoted strings
+    /// (with `${...}` interpolation) are highlighted.
+    fn tokenize_cmake(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.trim_end_matches(['\r', '\n']).chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+
+        // Continue a `#` comment whose previous line ended with `\`.
+        if state.cmake_comment_continue {
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::Comment));
+                state.cmake_comment_continue = chars[n - 1] == '\\';
+            } else {
+                state.cmake_comment_continue = false;
+            }
+            return (tokens, state);
+        }
+
+        // Continue a bracket comment `#[[ ... ]]` / `#[=[ ... ]=]`.
+        if let Some(level) = state.cmake_bracket_comment {
+            match find_cmake_bracket_close(&chars, 0, level) {
+                Some(close_end) => {
+                    tokens.push(Token::new(0, close_end, TokenKind::Comment));
+                    state.cmake_bracket_comment = None;
+                    i = close_end;
+                }
+                None => {
+                    if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::Comment));
+                    }
+                    return (tokens, state);
+                }
+            }
+        }
+
+        // Continue a quoted string from the previous line (backslash line
+        // continuation).
+        if let Some(quote) = state.in_string {
+            if matches!(quote, '"' | '\'' | '`') {
+                let (next, closed, continued) =
+                    scan_cmake_string(&chars, 0, quote, false, &mut tokens);
+                i = next;
+                state.in_string = if closed || !continued {
+                    None
+                } else {
+                    Some(quote)
+                };
+                if state.in_string.is_some() {
+                    return (tokens, state);
+                }
+            } else {
+                state.in_string = None;
+            }
+        }
+
+        while i < n {
+            let c = chars[i];
+            if c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == '#' {
+                if let Some((level, content_start)) = cmake_bracket_comment_open(&chars, i) {
+                    match find_cmake_bracket_close(&chars, content_start, level) {
+                        Some(close_end) => {
+                            tokens.push(Token::new(i, close_end, TokenKind::Comment));
+                            i = close_end;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::Comment));
+                            state.cmake_bracket_comment = Some(level);
+                            return (tokens, state);
+                        }
+                    }
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::Comment));
+                    state.cmake_comment_continue = chars[n - 1] == '\\';
+                    return (tokens, state);
+                }
+                continue;
+            }
+            if matches!(c, '"' | '\'' | '`') {
+                let (next, closed, continued) = scan_cmake_string(&chars, i, c, true, &mut tokens);
+                i = next;
+                if !closed {
+                    if continued {
+                        state.in_string = Some(c);
+                        return (tokens, state);
+                    }
+                    state.in_string = None;
+                }
+                continue;
+            }
+            if c == '$' {
+                if let Some(var_end) = scan_cmake_variable(&chars, i) {
+                    tokens.push(Token::new(i, var_end, TokenKind::Variable));
+                    i = var_end;
+                } else {
+                    // Leave `$...` unclassified (LexCmake only colours
+                    // `${...}`-shaped words), consuming the following word so
+                    // it is not classified on its own.
+                    i += 1;
+                    while i < n && is_cmake_word_char(chars[i]) {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if is_cmake_word_char(c) {
+                let start = i;
+                i += 1;
+                while i < n && is_cmake_word_char(chars[i]) {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                if let Some(kind) = self.classify_cmake_word(&word) {
+                    tokens.push(Token::new(start, i, kind));
+                }
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
+    /// Classify one CMake word using the same precedence as
+    /// `classifyWordCmake`: control words, commands, parameters, user-defined
+    /// words, then plain decimal integers.
+    fn classify_cmake_word(&self, word: &str) -> Option<TokenKind> {
+        if word.eq_ignore_ascii_case("macro") || word.eq_ignore_ascii_case("endmacro") {
+            return Some(TokenKind::MacroDef);
+        }
+        if word.eq_ignore_ascii_case("if")
+            || word.eq_ignore_ascii_case("endif")
+            || word.eq_ignore_ascii_case("elseif")
+            || word.eq_ignore_ascii_case("else")
+        {
+            return Some(TokenKind::IfDef);
+        }
+        if word.eq_ignore_ascii_case("while") || word.eq_ignore_ascii_case("endwhile") {
+            return Some(TokenKind::WhileDef);
+        }
+        if word.eq_ignore_ascii_case("foreach") || word.eq_ignore_ascii_case("endforeach") {
+            return Some(TokenKind::ForeachDef);
+        }
+        if self.keywords.contains(&word.to_ascii_lowercase()) {
+            return Some(TokenKind::Command);
+        }
+        if self.keywords2.contains(word) {
+            return Some(TokenKind::Parameter);
+        }
+        if self.types.contains(word) {
+            return Some(TokenKind::UserDefined);
+        }
+        if is_cmake_number(word) {
+            return Some(TokenKind::Number);
+        }
+        None
+    }
 }
 
 /// Batch operator characters (LexBatch `IsBOperator`).
@@ -4902,6 +5106,193 @@ fn push_batch_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: Tok
         return;
     }
     tokens.push(Token::new(start, end, kind));
+}
+
+/// Whether `ch` continues a CMake word in LexCmake (`isCmakeChar`).
+fn is_cmake_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.')
+}
+
+/// Whether `word` is a non-empty string of ASCII decimal digits.
+fn is_cmake_number(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Recognize `#[[...]]` / `#[=[...]=]` at `start` and return the delimiter
+/// level (`=` count) and the index just after the opening bracket.
+fn cmake_bracket_comment_open(chars: &[char], start: usize) -> Option<(u8, usize)> {
+    if chars.get(start) != Some(&'#') || chars.get(start + 1) != Some(&'[') {
+        return None;
+    }
+    let mut j = start + 2;
+    let mut level = 0u8;
+    while j < chars.len() && chars[j] == '=' {
+        level = level.checked_add(1)?;
+        j += 1;
+    }
+    if chars.get(j) == Some(&'[') {
+        Some((level, j + 1))
+    } else {
+        None
+    }
+}
+
+/// Find the closing delimiter of a bracket comment starting at `from`.
+/// Returns the index just after the closing delimiter.
+fn find_cmake_bracket_close(chars: &[char], from: usize, level: u8) -> Option<usize> {
+    let level = usize::from(level);
+    let mut j = from;
+    while j < chars.len() {
+        if chars[j] == ']' {
+            let mut k = j + 1;
+            let mut equals = 0usize;
+            while k < chars.len() && chars[k] == '=' {
+                equals += 1;
+                k += 1;
+            }
+            if equals == level && chars.get(k) == Some(&']') {
+                return Some(k + 1);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scan a `${...}`, `$ENV{...}` / `$NAME{...}`, or `$<...>` reference
+/// beginning at `start` (`$`). Returns the index just after the reference.
+fn scan_cmake_variable(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    match *chars.get(start + 1)? {
+        '{' => scan_cmake_braced(chars, start + 2),
+        '<' => scan_cmake_genex(chars, start + 2),
+        next if next.is_ascii_alphabetic() || next == '_' => {
+            let mut j = start + 1;
+            while j < chars.len() && is_cmake_word_char(chars[j]) {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'{') {
+                scan_cmake_braced(chars, j + 1)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Scan the body of a braced CMake variable up to its matching `}`.
+fn scan_cmake_braced(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < chars.len() {
+        match chars[j] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scan a CMake generator expression `$<...>` body up to its matching `>`.
+fn scan_cmake_genex(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '$' && chars.get(j + 1) == Some(&'<') {
+            depth += 1;
+            j += 2;
+            continue;
+        }
+        if chars[j] == '>' {
+            depth -= 1;
+            j += 1;
+            if depth == 0 {
+                return Some(j);
+            }
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scan a CMake quoted string starting at `start` (with `has_opening` true
+/// when `start` points at the opening quote, false for a continued line).
+/// Returns `(next_index, closed, continues_to_next_line)`. Backslash escapes
+/// the next character; `${...}` / `$ENV{...}` / `$<...>` inside the string
+/// become `StringVariable` tokens.
+fn scan_cmake_string(
+    chars: &[char],
+    start: usize,
+    quote: char,
+    has_opening: bool,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool, bool) {
+    let n = chars.len();
+    let base = match quote {
+        '"' => TokenKind::StringD,
+        '\'' => TokenKind::StringR,
+        _ => TokenKind::StringL,
+    };
+    let mut segment_start = start;
+    let mut j = if has_opening { start + 1 } else { start };
+    while j < n {
+        let ch = chars[j];
+        if ch == '\\' {
+            j += if j + 1 < n { 2 } else { 1 };
+            continue;
+        }
+        if ch == quote {
+            j += 1;
+            if j > segment_start {
+                tokens.push(Token::new(segment_start, j, base));
+            }
+            return (j, true, false);
+        }
+        if ch == '$'
+            && let Some(var_end) = scan_cmake_variable(chars, j)
+        {
+            if j > segment_start {
+                tokens.push(Token::new(segment_start, j, base));
+            }
+            tokens.push(Token::new(j, var_end, TokenKind::StringVariable));
+            j = var_end;
+            segment_start = j;
+            continue;
+        }
+        j += 1;
+    }
+    if segment_start < n {
+        tokens.push(Token::new(segment_start, n, base));
+    }
+    (n, false, cmake_line_continues(chars))
+}
+
+/// Whether a line ends with an odd number of backslashes (ignoring trailing
+/// spaces/tabs), continuing a CMake quoted string onto the next line.
+fn cmake_line_continues(chars: &[char]) -> bool {
+    let mut end = chars.len();
+    while end > 0 && matches!(chars[end - 1], ' ' | '\t') {
+        end -= 1;
+    }
+    let trailing = chars[..end]
+        .iter()
+        .rev()
+        .take_while(|&&ch| ch == '\\')
+        .count();
+    trailing % 2 == 1
 }
 
 /// GNU make directives highlighted as `PREPROCESSOR`.
@@ -14276,7 +14667,7 @@ mod tests {
 
     #[test]
     fn makefile_lexer_does_not_regress_other_hash_languages() {
-        // CMake stays a Hash-family language, not the Make tokenizer.
+        // CMake uses its own lexer, not the Make tokenizer.
         let cmake = lexer("cmake");
         let cmake_tokens = tokens_of(&cmake, "foo: bar");
         assert!(
@@ -14289,7 +14680,7 @@ mod tests {
         assert!(
             cmake_comment
                 .iter()
-                .any(|(kind, _)| *kind == TokenKind::CommentLine),
+                .any(|(kind, _)| *kind == TokenKind::Comment),
             "{cmake_comment:?}"
         );
 
@@ -14702,6 +15093,70 @@ mod tests {
     }
 
     #[test]
+    fn cmake_commands_parameters_and_control_words() {
+        let cmake = lexer("cmake");
+        assert_eq!(
+            tokens_of(&cmake, "cmake_minimum_required(VERSION 3)"),
+            vec![
+                (TokenKind::Command, "cmake_minimum_required".to_string()),
+                (TokenKind::UserDefined, "VERSION".to_string()),
+                (TokenKind::Number, "3".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "SET(OUTPUT 42)"),
+            vec![
+                (TokenKind::Command, "SET".to_string()),
+                (TokenKind::UserDefined, "OUTPUT".to_string()),
+                (TokenKind::Number, "42".to_string()),
+            ]
+        );
+        for (line, word, kind) in [
+            ("if(FOO)", "if", TokenKind::IfDef),
+            ("elseif(BAR)", "elseif", TokenKind::IfDef),
+            ("else()", "else", TokenKind::IfDef),
+            ("endif()", "endif", TokenKind::IfDef),
+            ("while(X)", "while", TokenKind::WhileDef),
+            ("endwhile()", "endwhile", TokenKind::WhileDef),
+            ("foreach(x IN L)", "foreach", TokenKind::ForeachDef),
+            ("endforeach()", "endforeach", TokenKind::ForeachDef),
+            ("macro(foo)", "macro", TokenKind::MacroDef),
+            ("endmacro()", "endmacro", TokenKind::MacroDef),
+        ] {
+            let tokens = tokens_of(&cmake, line);
+            assert!(
+                tokens.contains(&(kind, word.to_string())),
+                "{line}: {tokens:?}"
+            );
+        }
+        // `function` is an instre1 command, not one of LexCmake's control
+        // words.
+        assert!(
+            tokens_of(&cmake, "function(foo)")
+                .contains(&(TokenKind::Command, "function".to_string()))
+        );
+        // Parameter words come from instre2 (empty in the stock model).
+        let mut custom = lexer("cmake");
+        custom.keywords2.insert("ARGS".to_string());
+        assert_eq!(
+            tokens_of(&custom, "ARGS"),
+            vec![(TokenKind::Parameter, "ARGS".to_string())]
+        );
+        // `${...}`, `$ENV{...}` and generator expressions are variables.
+        for (line, variable) in [
+            ("set(X ${PROJECT_NAME})", "${PROJECT_NAME}"),
+            ("set(X $ENV{HOME})", "$ENV{HOME}"),
+            ("set(X $<TARGET_FILE:app>)", "$<TARGET_FILE:app>"),
+        ] {
+            let tokens = tokens_of(&cmake, line);
+            assert!(
+                tokens.contains(&(TokenKind::Variable, variable.to_string())),
+                "{line}: {tokens:?}"
+            );
+        }
+    }
+
+    #[test]
     fn batch_continuation_state_spans_lines() {
         let batch = lexer("batch");
         let (_, state) = batch.tokenize_line("echo one ^", LexState::default());
@@ -14756,6 +15211,163 @@ mod tests {
     }
 
     #[test]
+    fn cmake_comments_and_bracket_comments() {
+        let cmake = lexer("cmake");
+        assert_eq!(
+            tokens_of(&cmake, "set(X) # note"),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+
+        // A trailing backslash continues a `#` comment onto the next line.
+        let (tokens, state) = cmake.tokenize_line("# continued \\", LexState::default());
+        assert_eq!(
+            token_texts("# continued \\", &tokens),
+            vec![(TokenKind::Comment, "# continued \\".to_string())]
+        );
+        assert!(state.cmake_comment_continue);
+        let (tokens, state) = cmake.tokenize_line("still comment", state);
+        assert_eq!(
+            token_texts("still comment", &tokens),
+            vec![(TokenKind::Comment, "still comment".to_string())]
+        );
+        assert!(!state.cmake_comment_continue);
+
+        // Bracket comments span lines until the matching `]...]`.
+        let (tokens, state) = cmake.tokenize_line("set(X) #[[ multi", LexState::default());
+        assert_eq!(
+            token_texts("set(X) #[[ multi", &tokens),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::Comment, "#[[ multi".to_string()),
+            ]
+        );
+        assert_eq!(state.cmake_bracket_comment, Some(0));
+        let (tokens, state) = cmake.tokenize_line("still comment]] set(Y)", state);
+        assert_eq!(
+            token_texts("still comment]] set(Y)", &tokens),
+            vec![
+                (TokenKind::Comment, "still comment]]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(state.cmake_bracket_comment, None);
+        assert_eq!(
+            tokens_of(&cmake, "#[=[ note ]=]"),
+            vec![(TokenKind::Comment, "#[=[ note ]=]".to_string())]
+        );
+    }
+
+    #[test]
+    fn cmake_strings_and_interpolation() {
+        let cmake = lexer("cmake");
+        assert_eq!(
+            tokens_of(&cmake, r#"set(X "hello")"#),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, "\"hello\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "set(X 'hello')"),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringR, "'hello'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "set(X `hello`)"),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringL, "`hello`".to_string()),
+            ]
+        );
+        // A backslash escapes the closing quote.
+        assert_eq!(
+            tokens_of(&cmake, r#"set(X "a\"b")"#),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, r#""a\"b""#.to_string()),
+            ]
+        );
+        // Variables inside a string are split out as STRING VARIABLE.
+        assert_eq!(
+            tokens_of(&cmake, r#"set(X "hi ${NAME} $ENV{HOME} $<UPPER_CASE:x>")"#),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, "\"hi ".to_string()),
+                (TokenKind::StringVariable, "${NAME}".to_string()),
+                (TokenKind::StringD, " ".to_string()),
+                (TokenKind::StringVariable, "$ENV{HOME}".to_string()),
+                (TokenKind::StringD, " ".to_string()),
+                (TokenKind::StringVariable, "$<UPPER_CASE:x>".to_string()),
+                (TokenKind::StringD, "\"".to_string()),
+            ]
+        );
+
+        // A trailing backslash continues a quoted string onto the next line.
+        let line1 = "set(X \"line1\\";
+        let (tokens, state) = cmake.tokenize_line(line1, LexState::default());
+        assert_eq!(
+            token_texts(line1, &tokens),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, "\"line1\\".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        let line2 = "line2\")";
+        let (tokens, state) = cmake.tokenize_line(line2, state);
+        assert_eq!(
+            token_texts(line2, &tokens),
+            vec![(TokenKind::StringD, "line2\"".to_string())]
+        );
+        assert_eq!(state.in_string, None);
+
+        // An unclosed string without a continuation resets at end of line.
+        let line = "set(X \"unterminated";
+        let (tokens, state) = cmake.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, "\"unterminated".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+    }
+
+    #[test]
+    fn cmake_styles_resolve() {
+        let styles = crate::style::StyleTable::embedded();
+        let cmake = styles.lexer("cmake").expect("cmake style table");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::StringD, "STRING D", 0x808080),
+            (TokenKind::StringL, "STRING L", 0x808080),
+            (TokenKind::StringR, "STRING R", 0x808080),
+            (TokenKind::Command, "COMMAND", 0x0000FF),
+            (TokenKind::Parameter, "PARAMETER", 0x8000FF),
+            (TokenKind::Variable, "VARIABLE", 0xFF8040),
+            (TokenKind::UserDefined, "USER DEFINED", 0x000080),
+            (TokenKind::WhileDef, "WHILEDEF", 0x0080FF),
+            (TokenKind::ForeachDef, "FOREACHDEF", 0x008080),
+            (TokenKind::IfDef, "IFDEF", 0x8000FF),
+            (TokenKind::MacroDef, "MACRODEF", 0xFF0000),
+            (TokenKind::StringVariable, "STRING VARIABLE", 0x808080),
+            (TokenKind::Number, "NUMBER", 0x804040),
+        ] {
+            let resolved = cmake
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn batch_state_resets_for_embedded_markup() {
         let mut state = LexState {
             batch_continued_line: true,
@@ -14763,6 +15375,20 @@ mod tests {
         };
         state.reset_embedded_code_state();
         assert!(!state.batch_continued_line);
+    }
+
+    #[test]
+    fn cmake_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            in_string: Some('"'),
+            cmake_bracket_comment: Some(1),
+            cmake_comment_continue: true,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.cmake_bracket_comment, None);
+        assert!(!state.cmake_comment_continue);
     }
 
     #[test]
