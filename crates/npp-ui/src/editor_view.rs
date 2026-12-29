@@ -2311,6 +2311,9 @@ impl EditorView {
     // ---- action handlers -------------------------------------------------
 
     fn on_backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Backspace);
         self.state.backspace_multi();
         self.marked_range = None;
@@ -2319,6 +2322,9 @@ impl EditorView {
     }
 
     fn on_delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Delete);
         self.state.delete_forward_multi();
         self.marked_range = None;
@@ -2326,6 +2332,9 @@ impl EditorView {
     }
 
     fn on_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if self.completion_enter_confirm && self.accept_completion(window, cx) {
             return;
         }
@@ -2340,6 +2349,9 @@ impl EditorView {
     }
 
     fn on_tab(&mut self, _: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if self.completion_tab_confirm && self.accept_completion(window, cx) {
             return;
         }
@@ -2355,6 +2367,9 @@ impl EditorView {
     }
 
     fn on_unindent(&mut self, _: &Unindent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Unindent);
         self.state.unindent_lines();
         self.marked_range = None;
@@ -2367,6 +2382,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::DuplicateLine);
         self.state.duplicate_line();
         self.marked_range = None;
@@ -2374,6 +2392,9 @@ impl EditorView {
     }
 
     fn on_delete_line(&mut self, _: &DeleteLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::DeleteLine);
         self.state.delete_line();
         self.marked_range = None;
@@ -2381,6 +2402,9 @@ impl EditorView {
     }
 
     fn on_move_line_up(&mut self, _: &MoveLineUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::MoveLineUp);
         if self.state.move_lines(true) {
             self.marked_range = None;
@@ -2389,6 +2413,9 @@ impl EditorView {
     }
 
     fn on_move_line_down(&mut self, _: &MoveLineDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::MoveLineDown);
         if self.state.move_lines(false) {
             self.marked_range = None;
@@ -2397,6 +2424,9 @@ impl EditorView {
     }
 
     fn on_match_bracket(&mut self, _: &MatchBracket, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if self.state.move_to_matching_bracket() {
             self.after_edit(window, cx);
         }
@@ -2675,6 +2705,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if !self.multi_editing {
             return;
         }
@@ -2689,6 +2722,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if !self.multi_editing {
             return;
         }
@@ -2844,6 +2880,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Motion(motion, extend));
         self.state
             .move_cursor_virtual(motion, extend, PAGE_LINES, self.virtual_space);
@@ -2952,12 +2991,18 @@ impl EditorView {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::SelectAll);
         self.state.select_all();
         self.after_edit(window, cx);
     }
 
     fn on_undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Undo);
         self.state.undo();
         self.marked_range = None;
@@ -2965,6 +3010,9 @@ impl EditorView {
     }
 
     fn on_redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.record(MacroStep::Redo);
         self.state.redo();
         self.marked_range = None;
@@ -3008,6 +3056,9 @@ impl EditorView {
     }
 
     fn on_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         let selected = self.state.selected_text();
         if !selected.is_empty() {
             self.copy_to_clipboard(selected, cx);
@@ -3025,6 +3076,9 @@ impl EditorView {
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.record(MacroStep::Paste(text.clone()));
             self.state.insert_str_multi(&text);
@@ -3506,6 +3560,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         let start = self.state.utf16_to_char(range_utf16.start);
         let end = self.state.utf16_to_char(range_utf16.end);
         self.state.set_selection(start, end);
@@ -3531,6 +3588,9 @@ impl EntityInputHandler for EditorView {
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         self.marked_range = None;
         self.after_text_input_change(window, cx);
         if self.call_tip.is_some() {
@@ -3545,6 +3605,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         // GPUI may pass `None` on commit; prefer the active IME marked range
         // over the selection so composing text is replaced rather than kept.
         let explicit_range = range_utf16.is_some() || self.marked_range.is_some();
@@ -3635,6 +3698,9 @@ impl EntityInputHandler for EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         let (start, end) = if let Some(range) = range_utf16 {
             (
                 self.state.utf16_to_char(range.start),

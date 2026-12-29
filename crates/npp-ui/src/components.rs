@@ -551,6 +551,7 @@ impl Severity {
             || message.contains("失敗")
             || message.contains("エラー")
             || message.contains("できません")
+            || message.contains("不正")
             || message.starts_with("無効")
         {
             Severity::Error
@@ -2720,6 +2721,14 @@ mod tests {
         assert_eq!(
             Severity::from_message("接続 'x' を保存しました"),
             Severity::Success
+        );
+        assert_eq!(
+            Severity::from_message("接続設定が不正です: invalid port"),
+            Severity::Error
+        );
+        assert_eq!(
+            Severity::from_message("Invalid connection settings: invalid port"),
+            Severity::Error
         );
         assert_eq!(Severity::from_message("接続中..."), Severity::Info);
     }

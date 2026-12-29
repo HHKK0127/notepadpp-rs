@@ -660,11 +660,10 @@ pub fn resolve_quick_connect_settings(
         parse_remote_port(protocol, port_text)?
     };
     let remote_dir = if remote_dir_text.trim().is_empty() {
-        matching
-            .map(|old| old.remote_dir.trim())
-            .filter(|dir| !dir.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| "/".to_string())
+        match matching.map(|old| old.remote_dir.as_str()) {
+            Some(dir) if !dir.trim().is_empty() => normalize_remote_dir(dir)?,
+            _ => "/".to_string(),
+        }
     } else {
         normalize_remote_dir(remote_dir_text)?
     };
@@ -1209,6 +1208,23 @@ mod tests {
         let fallback = resolve_quick_connect_settings(Ftp, "", "", Some(&legacy)).unwrap();
         assert_eq!(fallback.port, 21);
         assert_eq!(fallback.remote_dir, "/");
+
+        // Invalid values carried by an existing profile are rejected rather
+        // than passed through when the form fields are left empty.
+        let corrupted = RemoteConnection {
+            name: "bad".to_string(),
+            host: "example.com".to_string(),
+            port: 22,
+            remote_dir: "../secret".to_string(),
+            protocol: "sftp".to_string(),
+            ..RemoteConnection::default()
+        };
+        assert!(resolve_quick_connect_settings(Sftp, "", "", Some(&corrupted)).is_err());
+        let bad_dir = RemoteConnection {
+            remote_dir: "/a\\b".to_string(),
+            ..corrupted
+        };
+        assert!(resolve_quick_connect_settings(Sftp, "", "", Some(&bad_dir)).is_err());
     }
 
     #[test]
