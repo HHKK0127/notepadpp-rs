@@ -126,8 +126,8 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - Makefile は専用レクサー（`LexerKind::Make`）でターゲット（`TARGET`）、レシピ行（`IDEOL`、変数参照のみ色分け）、変数代入・参照（`$(VAR)` / `${VAR}`）、ディレクティブ（`include` / `ifeq` / `define` / `override define` 等 → `PREPROCESSOR`）、`define`〜`endef` の複数行状態、`#` コメント、演算子を色分けする
     - Properties/INI は専用レクサー（`LexerKind::Props`）で行頭コメント（`#` / `!` / `;` → `COMMENT`）、`[section]`（`SECTION`）、行頭 `@`（`DEFVAL`）、最初の `=` / `:` のキー（`KEY`）と代入演算子（`ASSIGNMENT`）を色分けする
     - Batch は専用レクサー（`LexerKind::Batch`）で `REM` / `::` コメント、`:label`（`LABEL`）とラベル後（`AFTER LABEL`）、`@`（`HIDE SYMBOL`）、内部/外部コマンド（`KEYWORDS` / `COMMAND`）、`%VAR%` / `%1` / `%%i` / `!var!`（`VARIABLE`）、演算子、行末 `^` 継続状態を色分けする
-    - CMake は専用レクサー（`LexerKind::Cmake`）でコマンド（`COMMAND`）、パラメータ（`PARAMETER`）、ユーザー定義語（`USER DEFINED`）、制御キーワード（`IFDEF` / `WHILEDEF` / `FOREACHDEF` / `MACRODEF`）、変数（`VARIABLE`）、引用符文字列と補間（`STRING D` / `STRING L` / `STRING R` / `STRING VARIABLE`）、数値、`#` コメントと `#[[...]]` ブラケットコメント、複数行文字列継続を色分けする
-    - PowerShell は専用レクサー（`LexerKind::PowerShell`）で `#` コメント、`<# ... #>` コメントストリーム、コメントヘルプキーワード（`.SYNOPSIS` 等 → `COMMENT DOC KEYWORD`）、単一/二重引用符文字列と here-string（`HERE STRING` / `HERE CHARACTER`、複数行状態保持）、`$var`（`VARIABLE`）、数値、演算子、キーワードクラス（`INSTRUCTION WORD` / `CMDLET` / `ALIAS` / `FUNCTION` / `USER KEYWORDS`）を色分けする
+    - CMake は専用レクサー（`LexerKind::Cmake`）でコマンド（`COMMAND`）、パラメータ（`PARAMETER`）、ユーザー定義語（`USER DEFINED`）、制御キーワード（`IFDEF` / `WHILEDEF` / `FOREACHDEF` / `MACRODEF`）、変数（`VARIABLE`）、引用符文字列と補間（`STRING D` / `STRING L` / `STRING R` / `STRING VARIABLE`）、数値、`#` コメントと `#[[...]]` ブラケットコメント、複数行文字列継続を色分けする（同梱 `langs.model.xml` では `instre2` が空のため `PARAMETER` は語彙追加時のみ発火）
+    - PowerShell は専用レクサー（`LexerKind::PowerShell`）で `#` コメント、`<# ... #>` コメントストリーム、コメントヘルプキーワード（`.SYNOPSIS` 等 → `COMMENT DOC KEYWORD`）、単一/二重引用符文字列と here-string（`HERE STRING` / `HERE CHARACTER`、複数行状態保持）、`$var`（`VARIABLE`）、数値、演算子、キーワードクラス（`INSTRUCTION WORD` / `CMDLET` / `ALIAS` / `FUNCTION` / `USER KEYWORDS`）を色分けする（同梱モデルでは `type3` が空のため `USER KEYWORDS` は語彙追加時のみ発火）
     - HTML/XML の `=` は LexHTML の `SCE_H_OTHER`（styleID 8）相当だが、`stylers.model.xml` の html/xml に styleID 8 の WordsStyle が無いため Notepad++ 同様に既定色（トークンは `Operator`）になる
   - 描画（`npp-ui`）
     - `editor_view` で可視行のみをトークン化し、`stylers.model.xml` の前景色（および bold / italic）で `TextRun` を構築して描画
@@ -392,8 +392,9 @@ Backward）はパネル上のチップで切り替えます。
 
 構文ハイライトは `stylers.model.xml` の色定義を使った簡易トークナイザで、C 系（`c` / `cpp` / `cs` /
 `java` / `javascript` / `json` / `json5` / `rust` / `go` / `typescript` / `swift` など）、
-Python、Hash 系（`bash` / `yaml` / `toml` / `ini` / `makefile` / `batch` / `cmake`）、CSS、Markup（`html` /
-`xml` のタグ・属性・エンティティ）、Markdown を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` / `lua` / `sql` などは
+Python、Hash 系（`bash` など）、専用レクサー（`yaml` / `toml` / `ini` / `props` / `batch` / `makefile` /
+`cmake` / `powershell` / `css` / `markdown`）、Markup（`html` /
+`xml` のタグ・属性・エンティティ）を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` / `lua` / `sql` などは
 CLike として字句解析）。
 
 ## パッケージング

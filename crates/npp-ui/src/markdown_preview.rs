@@ -2355,6 +2355,9 @@ mod tests {
         for (kind, color) in [
             (TokenKind::Table, 0x804000),
             (TokenKind::Key, 0x0000FF),
+            (TokenKind::Section, 0x8000FF),
+            (TokenKind::Assignment, 0xFF0000),
+            (TokenKind::DefVal, 0xFF0000),
             (TokenKind::Datetime, 0xFF8040),
             (TokenKind::EscapeChar, 0x8080FF),
             (TokenKind::Label, 0xFF0000),
@@ -2372,6 +2375,10 @@ mod tests {
             (TokenKind::StringD, 0x808080),
             (TokenKind::StringL, 0x808080),
             (TokenKind::StringR, 0x808080),
+            (TokenKind::CommentStream, 0x008000),
+            (TokenKind::CommentDocKeyword, 0x008000),
+            (TokenKind::HereString, 0x808080),
+            (TokenKind::HereCharacter, 0x808080),
         ] {
             assert_eq!(fallback_token_color(kind, 0), color, "{kind:?}");
         }

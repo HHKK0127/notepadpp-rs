@@ -4868,8 +4868,12 @@ impl Lexer {
         // Continue a `#` comment whose previous line ended with `\`.
         if state.cmake_comment_continue {
             if n > 0 {
-                tokens.push(Token::new(0, n, TokenKind::Comment));
-                state.cmake_comment_continue = chars[n - 1] == '\\';
+                let continues = chars[n - 1] == '\\';
+                let comment_end = if continues { n - 1 } else { n };
+                if comment_end > 0 {
+                    tokens.push(Token::new(0, comment_end, TokenKind::Comment));
+                }
+                state.cmake_comment_continue = continues;
             } else {
                 state.cmake_comment_continue = false;
             }
@@ -4933,8 +4937,12 @@ impl Lexer {
                         }
                     }
                 } else {
-                    tokens.push(Token::new(i, n, TokenKind::Comment));
-                    state.cmake_comment_continue = chars[n - 1] == '\\';
+                    let continues = chars[n - 1] == '\\';
+                    let comment_end = if continues { n - 1 } else { n };
+                    if comment_end > i {
+                        tokens.push(Token::new(i, comment_end, TokenKind::Comment));
+                    }
+                    state.cmake_comment_continue = continues;
                     return (tokens, state);
                 }
                 continue;
@@ -4956,13 +4964,18 @@ impl Lexer {
                     tokens.push(Token::new(i, var_end, TokenKind::Variable));
                     i = var_end;
                 } else {
-                    // Leave `$...` unclassified (LexCmake only colours
-                    // `${...}`-shaped words), consuming the following word so
-                    // it is not classified on its own.
-                    i += 1;
-                    while i < n && is_cmake_word_char(chars[i]) {
-                        i += 1;
+                    // Leave an unclosed `$...` reference unclassified until the
+                    // next whitespace or syntactic token start, so words inside
+                    // it (for example `${STATUS)`) are not classified on their
+                    // own.
+                    let mut j = i + 1;
+                    while j < n
+                        && !chars[j].is_whitespace()
+                        && !matches!(chars[j], '"' | '\'' | '`' | '#')
+                    {
+                        j += 1;
                     }
+                    i = j;
                 }
                 continue;
             }
@@ -5455,15 +5468,22 @@ fn scan_cmake_variable(chars: &[char], start: usize) -> Option<usize> {
         return None;
     }
     match *chars.get(start + 1)? {
-        '{' => scan_cmake_braced(chars, start + 2),
-        '<' => scan_cmake_genex(chars, start + 2),
+        '{' => {
+            let end = scan_cmake_braced(chars, start + 2)?;
+            (end - start > 3).then_some(end)
+        }
+        '<' => {
+            let end = scan_cmake_genex(chars, start + 2)?;
+            (end - start > 3).then_some(end)
+        }
         next if next.is_ascii_alphabetic() || next == '_' => {
             let mut j = start + 1;
             while j < chars.len() && is_cmake_word_char(chars[j]) {
                 j += 1;
             }
             if chars.get(j) == Some(&'{') {
-                scan_cmake_braced(chars, j + 1)
+                let end = scan_cmake_braced(chars, j + 1)?;
+                (end > j + 2).then_some(end)
             } else {
                 None
             }
@@ -15537,6 +15557,20 @@ mod tests {
                 "{line}: {tokens:?}"
             );
         }
+        // Unclosed variables and empty `${}` stay unclassified (the inner
+        // words are not classified separately).
+        for line in [
+            "set(X ${STATUS)",
+            "set(X $<TARGET",
+            "set(X ${})",
+            "set(X $ENV{})",
+        ] {
+            assert_eq!(
+                tokens_of(&cmake, line),
+                vec![(TokenKind::Command, "set".to_string())],
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -15604,11 +15638,18 @@ mod tests {
             ]
         );
 
-        // A trailing backslash continues a `#` comment onto the next line.
+        // A trailing backslash continues a `#` comment onto the next line;
+        // like LexCmake, the backslash itself stays DEFAULT.
         let (tokens, state) = cmake.tokenize_line("# continued \\", LexState::default());
         assert_eq!(
             token_texts("# continued \\", &tokens),
-            vec![(TokenKind::Comment, "# continued \\".to_string())]
+            vec![(TokenKind::Comment, "# continued ".to_string())]
+        );
+        assert!(state.cmake_comment_continue);
+        let (tokens, state) = cmake.tokenize_line("still comment \\", state);
+        assert_eq!(
+            token_texts("still comment \\", &tokens),
+            vec![(TokenKind::Comment, "still comment ".to_string())]
         );
         assert!(state.cmake_comment_continue);
         let (tokens, state) = cmake.tokenize_line("still comment", state);

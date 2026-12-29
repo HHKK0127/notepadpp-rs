@@ -498,8 +498,11 @@
   #[[...]] / #[=[...]=] を複数行コメント（LexState::cmake_bracket_comment）として拡張し、
   $ENV{...} と $<...> を VARIABLE、文字列内は STRING VARIABLE として扱う。
   文字列は \ エスケープと行末 \ による複数行継続に対応（上流は通常の \ エスケープを
-  扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue。
-  折りたたみ（fold）と型付き数値（3.14 等）は上流同様に対象外
+  扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue、
+  継続行末の \ 自体は上流同様 COMMENT に含めず DEFAULT。未閉じの ${...} / $<...> と
+  空の ${} / $ENV{} は未分類とし、内部の語を単独で分類しない。同梱 langs.model.xml では
+  instre2 が空のため PARAMETER は語彙追加時のみ発火する。折りたたみ（fold）と
+  型付き数値（3.14 等）は上流同様に対象外
 - PowerShell: LexerKind::PowerShell / tokenize_powershell を追加し、# 行コメントと
   <# ... #> コメントストリーム（COMMENT / COMMENT STREAM、<#> は上流同様に開始側の #
   で閉じる）、コメントストリーム継続行の先頭 .SYNOPSIS 等（type4 の語 → COMMENT DOC
@@ -510,7 +513,8 @@
   （instre1 → INSTRUCTION WORD、instre2 → CMDLET、type1 → ALIAS、type2 → FUNCTION、
   type3 → USER KEYWORDS）を色分けする。単一引用符・二重引用符文字列も上流同様に行を
   またいで状態を保持する。スコープ付き変数 $env:PATH は上流が : で分断するのに対し
-  1 つの VARIABLE にまとめる独自拡張。上流の折りたたみや region コメントは対象外
+  1 つの VARIABLE にまとめる独自拡張。同梱モデルでは type3 が空のため USER KEYWORDS は
+  語彙追加時のみ発火する。上流の折りたたみや region コメントは対象外
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
