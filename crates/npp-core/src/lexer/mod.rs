@@ -693,6 +693,8 @@ struct BashExpansionFrame {
     /// Whether the open quote is a `$'...'` / `$"..."` form where backslash
     /// escapes the next character.
     ansi_quote: bool,
+    /// Quote character currently open inside a backtick command substitution.
+    backtick_quote: Option<char>,
 }
 
 /// Literal context in which a continued bash expansion started.
@@ -2815,6 +2817,7 @@ impl Lexer {
                         depth: 1,
                         quote: None,
                         ansi_quote: false,
+                        backtick_quote: None,
                     }];
                     let (end, closed) = push_bash_expansion_tokens(
                         &chars,
@@ -2842,6 +2845,7 @@ impl Lexer {
                         depth: 1,
                         quote: None,
                         ansi_quote: false,
+                        backtick_quote: None,
                     }];
                     let (end, closed) = push_bash_expansion_tokens(
                         &chars,
@@ -6735,6 +6739,7 @@ fn bash_arithmetic_depth_after(
                 depth: 1,
                 quote: None,
                 ansi_quote: false,
+                backtick_quote: None,
             }];
             let scan = scan_bash_expansion(chars, i + 2, &mut frames);
             if scan.closed {
@@ -7002,6 +7007,13 @@ fn scan_bash_interpolated(
     (i, closed_string)
 }
 
+/// Whether a `#` at `i` inside backtick command substitution content starts a
+/// comment. In addition to line start, whitespace, and shell metacharacters,
+/// a `#` immediately after the opening backtick begins the substituted command.
+fn bash_backtick_comment_starts_at(chars: &[char], i: usize) -> bool {
+    bash_comment_starts_at(chars, i) || (i > 0 && chars[i - 1] == '`')
+}}
+
 /// Result of scanning a bash expansion on one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BashExpansionScan {
@@ -7070,6 +7082,39 @@ fn scan_bash_expansion(
                 j = (j + 2).min(n);
                 continue;
             }
+            if q == '`' {
+                if ch == '`' {
+                    frames[index].quote = None;
+                    frames[index].ansi_quote = false;
+                    frames[index].backtick_quote = None;
+                    j += 1;
+                    continue;
+                }
+                if let Some(inner) = frames[index].backtick_quote {
+                    if ch == inner {
+                        frames[index].backtick_quote = None;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if matches!(ch, '\'' | '"') {
+                    frames[index].backtick_quote = Some(ch);
+                    j += 1;
+                    continue;
+                }
+                if ch == '#' && bash_backtick_comment_starts_at(chars, j) {
+                    // A shell comment inside backticks hides the rest of the
+                    // line, including any closing backtick or expansion
+                    // delimiter, but keeps the backtick and outer frames open.
+                    return BashExpansionScan {
+                        end: n,
+                        closed: false,
+                        comment_start: Some(j),
+                    };
+                }
+                j += 1;
+                continue;
+            }
             if ch == q {
                 frames[index].quote = None;
                 frames[index].ansi_quote = false;
@@ -7084,12 +7129,14 @@ fn scan_bash_expansion(
         if ch == '$' && matches!(chars.get(j + 1), Some('\'') | Some('"')) {
             frames[index].quote = chars.get(j + 1).copied();
             frames[index].ansi_quote = true;
+            frames[index].backtick_quote = None;
             j += 2;
             continue;
         }
         if matches!(ch, '\'' | '"' | '`') {
             frames[index].quote = Some(ch);
             frames[index].ansi_quote = false;
+            frames[index].backtick_quote = None;
             j += 1;
             continue;
         }
@@ -7111,6 +7158,7 @@ fn scan_bash_expansion(
                             depth: 1,
                             quote: None,
                             ansi_quote: false,
+                            backtick_quote: None,
                         });
                         j += 2;
                     }
@@ -7142,6 +7190,7 @@ fn scan_bash_expansion(
                         depth: 1,
                         quote: None,
                         ansi_quote: false,
+                        backtick_quote: None,
                     });
                     j += 2;
                 }
@@ -14648,6 +14697,125 @@ mod tests {
             token_texts(")", &tokens),
             vec![(TokenKind::Backtick, ")".into())]
         );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn bash_expansion_backtick_comments_split_into_comment_line() {
+        let bash = lexer("bash");
+
+        // A `#` at the start of backtick content inside `$()` is a comment
+        // and hides the closing backtick and `)`.
+        let line = "$(echo `# comment`)";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, "$(echo `".into()),
+                (TokenKind::CommentLine, "# comment`)".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("`)", state);
+        assert_eq!(
+            token_texts("`)", &tokens),
+            vec![(TokenKind::Backtick, "`)".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A `#` after whitespace or a shell metacharacter inside backticks
+        // splits the Backtick token and the comment hides the stop of line.
+        for (line, prefix, comment) in [
+            ("$(echo `echo a # c`)", "$(echo `echo a ", "# c`)"),
+            ("$(echo `echo a;# c`)", "$(echo `echo a;", "# c`)"),
+            ("$(echo `echo a & # c`)", "$(echo `echo a & ", "# c`)"),
+            ("$(echo `echo a | # c`)", "$(echo `echo a | ", "# c`)"),
+            ("$(echo `echo a (# c`)", "$(echo `echo a (", "# c`)"),
+            ("$(echo `echo a <# c`)", "$(echo `echo a <", "# c`)"),
+            ("$(echo `echo a ># c`)", "$(echo `echo a >", "# c`)"),
+        ] {
+            let (tokens, state) = bash.tokenize_line(line, LexState::default());
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![
+                    (TokenKind::Backtick, prefix.into()),
+                    (TokenKind::CommentLine, comment.into())
+                ],
+                "{line}"
+            );
+            assert!(!state.bash_expansion.is_empty(), "{line}");
+        }
+
+        // The comment hides both `)` and the closing backtick; the next line
+        // continues inside the backtick and then closes the outer expansion.
+        let line = "$(echo `date # hidden ) `";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, "$(echo `date ".into()),
+                (TokenKind::CommentLine, "# hidden ) `".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line = "next` ) tail";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        let texts = token_texts(line, &tokens);
+        assert_eq!(texts[0], (TokenKind::Backtick, "next` )".into()));
+        assert!(texts.iter().any(|(_, text)| text == "tail"), "{texts:?}");
+        assert_eq!(state, LexState::default());
+
+        // Backtick comments keep every nested expansion frame.
+        let line = "${var:-$(echo `date # c `";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Param, "${var:-$(echo `date ".into()),
+                (TokenKind::CommentLine, "# c `".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line = "` ) }";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Param, "` ) }".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A `#` glued to a word, escaped, or inside quotes is not a comment.
+        for line in [
+            "$(echo `echo a#b`)",
+            r"$(echo `echo \# not`)",
+            r#"$(echo `echo "a # b"`)"#,
+            "$(echo `echo ' # b'`)",
+        ] {
+            let (tokens, state) = bash.tokenize_line(line, LexState::default());
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![(TokenKind::Backtick, line.into())],
+                "{line}"
+            );
+            assert_eq!(state, LexState::default(), "{line}");
+        }
+
+        // Escaped nested backticks and quotes inside expansions stay one
+        // Backtick token, and a comment still starts only in command context.
+        let line = r#"echo $(echo `echo \`date\``) tail"#;
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert_eq!(
+            texts[1],
+            (TokenKind::Backtick, r"$(echo `echo \`date\``)".into())
+        );
+        assert!(texts.iter().any(|(_, text)| text == "tail"), "{texts:?}");
+        assert_eq!(state, LexState::default());
+
+        // Reset clears a state that is open inside a backtick comment.
+        let (_, mut state) = bash.tokenize_line("$(echo `date # c", LexState::default());
+        assert!(!state.bash_expansion.is_empty());
+        state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
     }
 
