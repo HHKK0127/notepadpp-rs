@@ -1374,6 +1374,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::ModuleName => 0x804000,
         TokenKind::Global => 0x000080,
         TokenKind::InstanceVar | TokenKind::ClassVar | TokenKind::Symbol => default_rgb,
+        TokenKind::Lifetime => 0x007F7F,
+        TokenKind::Macro => 0x7F7F00,
         TokenKind::Default => default_rgb,
     }
 }

@@ -139,6 +139,10 @@ pub enum TokenKind {
     ClassVar,
     /// A Ruby symbol (`:name`).
     Symbol,
+    /// A Rust lifetime (`'a`, `'static`).
+    Lifetime,
+    /// A Rust macro name (`println!`, `vec!`, `macro_rules!`).
+    Macro,
 }
 
 impl TokenKind {
@@ -361,6 +365,8 @@ impl TokenKind {
             TokenKind::InstanceVar => &["INSTANCE VAR"],
             TokenKind::ClassVar => &["CLASS VAR"],
             TokenKind::Symbol => &["SYMBOL"],
+            TokenKind::Lifetime => &["LIFETIME"],
+            TokenKind::Macro => &["MACRO"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -638,6 +644,8 @@ pub struct Lexer {
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
     rust_raw_string: bool,
+    /// Whether Rust macro names (`name!`) are recognised (`rust`).
+    rust_macro: bool,
     /// Whether backtick raw strings (`` `…` ``) are recognised (Go / D).
     backtick_raw: bool,
     /// Whether Swift raw strings (`#"…"#`, `#"""…"""#`) are recognised.
@@ -795,6 +803,7 @@ impl Lexer {
             sql_backslash_escape: sql_backslash_escape_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
+            rust_macro: language.name() == "rust",
             backtick_raw: matches!(
                 language.name(),
                 "go" | "d" | "javascript" | "typescript" | "javascript.js" | "php"
@@ -879,6 +888,7 @@ impl Lexer {
             sql_backslash_escape: true,
             rust_lifetime: false,
             rust_raw_string: false,
+            rust_macro: false,
             backtick_raw: false,
             swift_raw: false,
             ruby_percent: false,
@@ -1388,7 +1398,7 @@ impl Lexer {
                 while j < n && is_ident_continue(chars[j]) {
                     j += 1;
                 }
-                tokens.push(Token::new(i, j, TokenKind::Type));
+                tokens.push(Token::new(i, j, TokenKind::Lifetime));
                 i = j;
                 prev_value = true;
                 continue;
@@ -1756,6 +1766,16 @@ impl Lexer {
                     tokens.push(Token::new(i, end, TokenKind::String));
                     i = end;
                     prev_value = true;
+                    continue;
+                }
+                // Rust macro names (`println!`, `vec!`, `macro_rules!`):
+                // matching LexRust, an identifier immediately followed by
+                // `!` is a macro (including the `!`). `!=` is an operator.
+                if self.rust_macro && chars.get(j) == Some(&'!') && chars.get(j + 1) != Some(&'=') {
+                    let end = j + 1;
+                    tokens.push(Token::new(i, end, TokenKind::Macro));
+                    prev_value = true;
+                    i = end;
                     continue;
                 }
                 // Python string prefixes (`f"…"`, `r'…'`, `b"…"`, `rb"…"`).
@@ -6031,7 +6051,7 @@ mod tests {
         let lexer = lexer("rust");
         let kinds = tokens_of(&lexer, "fn f<'a>(x: &'a str) {}");
         assert!(
-            kinds.contains(&(TokenKind::Type, "'a".to_string())),
+            kinds.contains(&(TokenKind::Lifetime, "'a".to_string())),
             "{kinds:?}"
         );
         assert!(
@@ -6040,10 +6060,59 @@ mod tests {
                 .any(|(k, _)| *k == TokenKind::String || *k == TokenKind::Char),
             "{kinds:?}"
         );
+        let kinds = tokens_of(&lexer, "fn f<'static>(x: &'static str) {}");
+        assert!(
+            kinds.contains(&(TokenKind::Lifetime, "'static".to_string())),
+            "{kinds:?}"
+        );
         // A real character literal is still a `Char`.
         let kinds = tokens_of(&lexer, "let c = 'x';");
         assert!(
             kinds.contains(&(TokenKind::Char, "'x'".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn rust_macros_are_classified() {
+        let lexer = lexer("rust");
+        let kinds = tokens_of(&lexer, "println!(\"{}\", x);");
+        assert!(
+            kinds.contains(&(TokenKind::Macro, "println!".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "let v = vec![1, 2, 3];");
+        assert!(
+            kinds.contains(&(TokenKind::Macro, "vec!".to_string())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "macro_rules! m { () => {} }");
+        assert!(
+            kinds.contains(&(TokenKind::Macro, "macro_rules!".to_string())),
+            "{kinds:?}"
+        );
+        // `!=` and a unary `!` are operators, not macros.
+        let kinds = tokens_of(&lexer, "if a != b && !flag { x!(); }");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Macro && (s == "!" || s.contains("!="))),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Operator && s == "!="),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|(k, s)| *k == TokenKind::Operator && s == "!"),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Macro, "x!".to_string())),
             "{kinds:?}"
         );
     }
@@ -6188,6 +6257,8 @@ mod tests {
             (TokenKind::Type3, "KEYWORDS 5"),
             (TokenKind::Type4, "KEYWORDS 6"),
             (TokenKind::Type5, "KEYWORDS 7"),
+            (TokenKind::Lifetime, "LIFETIME"),
+            (TokenKind::Macro, "MACRO"),
         ] {
             assert_eq!(
                 rust.style_for_kind(kind).map(|s| s.name.as_str()),
@@ -6402,6 +6473,7 @@ mod tests {
             sql_backslash_escape: true,
             rust_lifetime: false,
             rust_raw_string: false,
+            rust_macro: false,
             backtick_raw: false,
             swift_raw: false,
             ruby_percent: false,
