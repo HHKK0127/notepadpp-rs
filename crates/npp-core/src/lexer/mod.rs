@@ -790,6 +790,9 @@ impl BashHeredocQueue {
 pub enum YamlFlowContext {
     /// Flow sequence (`[a, b]`): entries are values, not mapping keys.
     Sequence,
+    /// Flow sequence used as a mapping key (`{[a, b]: c}`): direct scalar
+    /// entries are key tokens (`IDENTIFIER`).
+    KeySequence,
     /// Flow mapping (`{a: 1}`): `expect_key` is true before a key and after
     /// a `,`; it becomes false after the `:` separator.
     Mapping { expect_key: bool },
@@ -842,6 +845,18 @@ pub struct PerlQuoteState {
     literal_kind: TokenKind,
     var_kind: Option<TokenKind>,
     is_pattern: bool,
+}
+
+/// Pending block explicit key (`? key`) carried to following lines.
+///
+/// The value separator (`:`) may appear on a later line at the same
+/// indentation as the `?` indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YamlExplicitKey {
+    /// Column of the `?` indicator.
+    pub indent: usize,
+    /// Whether key content has been seen on the indicator line or after it.
+    pub has_key: bool,
 }
 
 /// Lexer state carried from one line to the next.
@@ -926,6 +941,9 @@ pub struct LexState {
     pub yaml_block_indent: Option<usize>,
     /// YAML: stack of open flow collections (`[` / `{`) carried across lines.
     pub yaml_flow_stack: Vec<YamlFlowContext>,
+    /// YAML: pending block explicit key (`? key`) whose value separator may
+    /// appear on a following line.
+    pub yaml_explicit_key: Option<YamlExplicitKey>,
     /// TOML: open `[` / `{` bracket and brace depth for multi-line arrays and
     /// inline tables, 0 outside them.
     pub toml_brace_depth: u8,
@@ -983,6 +1001,7 @@ impl LexState {
         self.css_paren_depth = 0;
         self.yaml_block_indent = None;
         self.yaml_flow_stack.clear();
+        self.yaml_explicit_key = None;
         self.toml_brace_depth = 0;
         self.toml_trim_indent = false;
         self.in_make_define = false;
@@ -2999,9 +3018,15 @@ impl Lexer {
 
         // Continue a quoted scalar from the previous line.
         if let Some(quote) = state.in_string {
+            let in_explicit_key = state.yaml_explicit_key.is_some();
             let (token_end, closed) = scan_yaml_quote_body(&chars, 0, quote, end);
             if token_end > 0 {
-                tokens.push(Token::new(0, token_end, TokenKind::String));
+                let kind = if in_explicit_key {
+                    TokenKind::Identifier
+                } else {
+                    TokenKind::String
+                };
+                tokens.push(Token::new(0, token_end, kind));
             }
             if closed {
                 state.in_string = None;
@@ -3065,6 +3090,7 @@ impl Lexer {
                 .get(3)
                 .is_none_or(|ch| ch.is_whitespace() || *ch == '#');
         if document_marker {
+            state.yaml_explicit_key = None;
             if end > 0 {
                 tokens.push(Token::new(0, end, TokenKind::Document));
             }
@@ -3082,6 +3108,46 @@ impl Lexer {
         if chars[indent] == '#' {
             tokens.push(Token::new(indent, end, TokenKind::Comment));
             return (tokens, state);
+        }
+
+        // Finish a block explicit key entry whose `?` indicator appeared on an
+        // earlier line. Indented lines are key body/continuation, while a `:`
+        // at the indicator column is the explicit value separator.
+        if let Some(explicit) = state.yaml_explicit_key {
+            if indent > explicit.indent {
+                scan_yaml_explicit_key(
+                    &self.keywords,
+                    &chars,
+                    indent,
+                    end,
+                    &mut state,
+                    &mut tokens,
+                );
+                state.yaml_explicit_key = Some(YamlExplicitKey {
+                    indent: explicit.indent,
+                    has_key: true,
+                });
+                return (tokens, state);
+            }
+            if indent == explicit.indent
+                && chars[indent] == ':'
+                && yaml_colon_ends_token(&chars, indent, end)
+            {
+                state.yaml_explicit_key = None;
+                tokens.push(Token::new(indent, indent + 1, TokenKind::Operator));
+                scan_yaml_inline(
+                    &self.keywords,
+                    &chars,
+                    indent + 1,
+                    end,
+                    explicit.indent,
+                    true,
+                    &mut state,
+                    &mut tokens,
+                );
+                return (tokens, state);
+            }
+            state.yaml_explicit_key = None;
         }
 
         // Leading sequence indicators (`- item`, `- - item`).
@@ -3106,6 +3172,7 @@ impl Lexer {
         }
 
         // Explicit key indicator (`? key`).
+        let explicit_indent = i;
         let explicit_key = chars[i] == '?' && (i + 1 >= end || chars[i + 1].is_whitespace());
         if explicit_key {
             tokens.push(Token::new(i, i + 1, TokenKind::Operator));
@@ -3114,16 +3181,24 @@ impl Lexer {
                 i += 1;
             }
             if i >= end {
+                state.yaml_explicit_key = Some(YamlExplicitKey {
+                    indent: explicit_indent,
+                    has_key: false,
+                });
                 return (tokens, state);
             }
             if chars[i] == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
                 tokens.push(Token::new(i, end, TokenKind::Comment));
+                state.yaml_explicit_key = Some(YamlExplicitKey {
+                    indent: explicit_indent,
+                    has_key: false,
+                });
                 return (tokens, state);
             }
         }
 
         if let Some(colon) = find_yaml_key_colon(&chars, i, end) {
-            emit_yaml_block_key(&chars, i, colon, &mut tokens);
+            emit_yaml_block_key(&self.keywords, &chars, i, colon, &mut state, &mut tokens);
             tokens.push(Token::new(colon, colon + 1, TokenKind::Operator));
             scan_yaml_inline(
                 &self.keywords,
@@ -3137,6 +3212,10 @@ impl Lexer {
             );
         } else if explicit_key {
             scan_yaml_explicit_key(&self.keywords, &chars, i, end, &mut state, &mut tokens);
+            state.yaml_explicit_key = Some(YamlExplicitKey {
+                indent: explicit_indent,
+                has_key: true,
+            });
         } else {
             scan_yaml_inline(
                 &self.keywords,
@@ -9404,8 +9483,16 @@ fn scan_yaml_tag(chars: &[char], start: usize, end: usize) -> usize {
 }
 
 /// Emit tokens for a block mapping key `chars[start..colon]`: leading tags
-/// and anchors/aliases become `REFERENCE`, and the key itself `IDENTIFIER`.
-fn emit_yaml_block_key(chars: &[char], start: usize, colon: usize, tokens: &mut Vec<Token>) {
+/// and anchors/aliases become `REFERENCE`, a flow collection key is parsed
+/// as flow syntax, and the key itself is `IDENTIFIER`.
+fn emit_yaml_block_key(
+    keywords: &HashSet<String>,
+    chars: &[char],
+    start: usize,
+    colon: usize,
+    state: &mut LexState,
+    tokens: &mut Vec<Token>,
+) {
     let mut key_end = colon;
     while key_end > start && chars[key_end - 1].is_whitespace() {
         key_end -= 1;
@@ -9431,6 +9518,15 @@ fn emit_yaml_block_key(chars: &[char], start: usize, colon: usize, tokens: &mut 
                 }
                 tokens.push(Token::new(i, j, TokenKind::Reference));
                 i = j;
+            }
+            '[' | '{' => {
+                let stack_len = state.yaml_flow_stack.len();
+                state
+                    .yaml_flow_stack
+                    .push(YamlFlowContext::Mapping { expect_key: true });
+                scan_yaml_inline(keywords, chars, i, key_end, start, true, state, tokens);
+                state.yaml_flow_stack.truncate(stack_len);
+                i = key_end;
             }
             _ => {
                 tokens.push(Token::new(i, key_end, TokenKind::Identifier));
@@ -9521,6 +9617,34 @@ fn scan_yaml_explicit_key(
     }
 }
 
+/// Scan a YAML block scalar header (`|` / `>`) at `start`. A valid header has
+/// at most one chomping indicator (`+` / `-`) and at most one indentation
+/// digit (`1`..=`9`), in either order, followed by whitespace, a comment, or
+/// end of line. Returns the header end offset when valid.
+fn scan_yaml_block_scalar_header(chars: &[char], start: usize, end: usize) -> Option<usize> {
+    let mut j = start + 1;
+    let mut chomp = false;
+    let mut indent_digit = false;
+    while j < end {
+        match chars[j] {
+            '+' | '-' if !chomp => {
+                chomp = true;
+                j += 1;
+            }
+            '1'..='9' if !indent_digit => {
+                indent_digit = true;
+                j += 1;
+            }
+            _ => break,
+        }
+    }
+    if j >= end || chars[j].is_whitespace() || chars[j] == '#' {
+        Some(j)
+    } else {
+        None
+    }
+}
+
 /// Tokenize a YAML value / scalar region `chars[start..end]`.
 #[allow(clippy::too_many_arguments)]
 fn scan_yaml_inline(
@@ -9547,25 +9671,10 @@ fn scan_yaml_inline(
             break;
         }
         if at_value_start && matches!(c, '|' | '>') {
-            let mut j = i + 1;
-            let mut chomp = false;
-            let mut indent_digit = false;
-            while j < end {
-                let d = chars[j];
-                if matches!(d, '+' | '-') && !chomp {
-                    chomp = true;
-                    j += 1;
-                } else if matches!(d, '1'..='9') && !indent_digit {
-                    indent_digit = true;
-                    j += 1;
-                } else {
-                    break;
-                }
-            }
-            if j >= end || chars[j].is_whitespace() || chars[j] == '#' {
-                tokens.push(Token::new(i, j, TokenKind::Text));
+            if let Some(header_end) = scan_yaml_block_scalar_header(chars, i, end) {
+                tokens.push(Token::new(i, header_end, TokenKind::Text));
                 state.yaml_block_indent = Some(line_indent);
-                let mut k = j;
+                let mut k = header_end;
                 while k < end && matches!(chars[k], ' ' | '\t') {
                     k += 1;
                 }
@@ -9583,6 +9692,10 @@ fn scan_yaml_inline(
             state.yaml_flow_stack.last(),
             Some(YamlFlowContext::Mapping { expect_key: true })
         );
+        let in_key_sequence = matches!(
+            state.yaml_flow_stack.last(),
+            Some(YamlFlowContext::KeySequence)
+        );
         let in_flow = !state.yaml_flow_stack.is_empty();
         match c {
             '"' | '\'' => {
@@ -9592,7 +9705,7 @@ fn scan_yaml_inline(
                 while k < end && matches!(chars[k], ' ' | '\t') {
                     k += 1;
                 }
-                let kind = if flow_expects_key && k < end && chars[k] == ':' {
+                let kind = if in_key_sequence || (flow_expects_key && k < end && chars[k] == ':') {
                     TokenKind::Identifier
                 } else {
                     TokenKind::String
@@ -9634,7 +9747,15 @@ fn scan_yaml_inline(
             '[' | '{' if in_flow || at_value_start => {
                 at_value_start = false;
                 let context = if c == '[' {
-                    YamlFlowContext::Sequence
+                    let parent_expects_key = matches!(
+                        state.yaml_flow_stack.last(),
+                        Some(YamlFlowContext::Mapping { expect_key: true })
+                    );
+                    if parent_expects_key || in_key_sequence {
+                        YamlFlowContext::KeySequence
+                    } else {
+                        YamlFlowContext::Sequence
+                    }
                 } else {
                     YamlFlowContext::Mapping { expect_key: true }
                 };
@@ -9647,8 +9768,10 @@ fn scan_yaml_inline(
                 at_value_start = false;
                 let closes = matches!(
                     (c, state.yaml_flow_stack.last()),
-                    (']', Some(YamlFlowContext::Sequence))
-                        | ('}', Some(YamlFlowContext::Mapping { .. }))
+                    (
+                        ']',
+                        Some(YamlFlowContext::Sequence | YamlFlowContext::KeySequence)
+                    ) | ('}', Some(YamlFlowContext::Mapping { .. }))
                 );
                 if closes {
                     state.yaml_flow_stack.pop();
@@ -9674,6 +9797,9 @@ fn scan_yaml_inline(
                     state.yaml_flow_stack.last_mut()
                 {
                     *expect_key = false;
+                }
+                if state.yaml_flow_stack.is_empty() {
+                    state.yaml_explicit_key = None;
                 }
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
                 i += 1;
@@ -9713,10 +9839,11 @@ fn scan_yaml_inline(
             while k < end && matches!(chars[k], ' ' | '\t') {
                 k += 1;
             }
-            let kind = if flow_expects_key
-                && k < end
-                && chars[k] == ':'
-                && yaml_colon_ends_token(chars, k, end)
+            let kind = if in_key_sequence
+                || (flow_expects_key
+                    && k < end
+                    && chars[k] == ':'
+                    && yaml_colon_ends_token(chars, k, end))
             {
                 TokenKind::Identifier
             } else {
@@ -16496,6 +16623,269 @@ mod tests {
     }
 
     #[test]
+    fn yaml_flow_compound_keys() {
+        let yaml = lexer("yaml");
+        assert_eq!(
+            tokens_of(&yaml, "m: {[a]: b}"),
+            vec![
+                (TokenKind::Identifier, "m".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "flow: {? [a, b]: c}"),
+            vec![
+                (TokenKind::Identifier, "flow".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Operator, "?".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "c".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        // A flow mapping used as a key keeps its own key/value classification.
+        assert_eq!(
+            tokens_of(&yaml, "m: { {a: 1}: b }"),
+            vec![
+                (TokenKind::Identifier, "m".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        // Block-level single-line flow collection keys are parsed as flow too.
+        assert_eq!(
+            tokens_of(&yaml, "[a]: b"),
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&yaml, "{a: 1}: b"),
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "b".to_string()),
+            ]
+        );
+
+        // Multiline compound key keeps its KeySequence context and closes it.
+        let (tokens, state) = yaml.tokenize_line("obj: {[a,", LexState::default());
+        assert_eq!(
+            token_texts("obj: {[a,", &tokens),
+            vec![
+                (TokenKind::Identifier, "obj".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert_eq!(
+            state.yaml_flow_stack,
+            vec![
+                YamlFlowContext::Mapping { expect_key: true },
+                YamlFlowContext::KeySequence,
+            ]
+        );
+        let (tokens, state) = yaml.tokenize_line("  b]: c}", state);
+        assert_eq!(
+            token_texts("  b]: c}", &tokens),
+            vec![
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "c".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        assert!(state.yaml_flow_stack.is_empty());
+    }
+
+    #[test]
+    fn yaml_multiline_explicit_keys() {
+        let yaml = lexer("yaml");
+        let (tokens, state) = yaml.tokenize_line("? key", LexState::default());
+        assert_eq!(
+            token_texts("? key", &tokens),
+            vec![
+                (TokenKind::Operator, "?".to_string()),
+                (TokenKind::Identifier, "key".to_string()),
+            ]
+        );
+        assert_eq!(
+            state.yaml_explicit_key,
+            Some(YamlExplicitKey {
+                indent: 0,
+                has_key: true,
+            })
+        );
+        let (tokens, state) = yaml.tokenize_line(": value", state);
+        assert_eq!(
+            token_texts(": value", &tokens),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+
+        // Bare `?` with the key on the next indented line.
+        let (tokens, state) = yaml.tokenize_line("?", LexState::default());
+        assert_eq!(
+            token_texts("?", &tokens),
+            vec![(TokenKind::Operator, "?".to_string())]
+        );
+        assert_eq!(
+            state.yaml_explicit_key,
+            Some(YamlExplicitKey {
+                indent: 0,
+                has_key: false,
+            })
+        );
+        let (tokens, state) = yaml.tokenize_line("  key", state);
+        assert_eq!(
+            token_texts("  key", &tokens),
+            vec![(TokenKind::Identifier, "key".to_string())]
+        );
+        assert_eq!(
+            state.yaml_explicit_key,
+            Some(YamlExplicitKey {
+                indent: 0,
+                has_key: true,
+            })
+        );
+        let (tokens, state) = yaml.tokenize_line(": value", state);
+        assert_eq!(
+            token_texts(": value", &tokens),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+
+        // Continuation line of a multi-line key stays a key token.
+        let (_, state) = yaml.tokenize_line("? multi", LexState::default());
+        let (tokens, state) = yaml.tokenize_line("  line key", state);
+        assert_eq!(
+            token_texts("  line key", &tokens),
+            vec![(TokenKind::Identifier, "line key".to_string())]
+        );
+        assert_eq!(
+            state.yaml_explicit_key,
+            Some(YamlExplicitKey {
+                indent: 0,
+                has_key: true,
+            })
+        );
+
+        // A lone `:` separator followed by an indented value line.
+        let (tokens, state) = yaml.tokenize_line(":", state);
+        assert_eq!(
+            token_texts(":", &tokens),
+            vec![(TokenKind::Operator, ":".to_string())]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+        let (tokens, state) = yaml.tokenize_line("  value", state);
+        assert_eq!(
+            token_texts("  value", &tokens),
+            vec![(TokenKind::String, "value".to_string())]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+
+        // A dedented ordinary mapping line ends the pending explicit entry.
+        let (_, state) = yaml.tokenize_line("? key", LexState::default());
+        let (tokens, state) = yaml.tokenize_line("next: value", state);
+        assert_eq!(
+            token_texts("next: value", &tokens),
+            vec![
+                (TokenKind::Identifier, "next".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+    }
+
+    #[test]
+    fn yaml_block_scalar_indent_indicator_validation() {
+        let yaml = lexer("yaml");
+        for indicator in ["|1", "|9", "|2-", "|-2", "|2+", "|+2", ">+2", ">2-"] {
+            let line = format!("key: {indicator}");
+            let (tokens, state) = yaml.tokenize_line(&line, LexState::default());
+            assert_eq!(
+                token_texts(&line, &tokens),
+                vec![
+                    (TokenKind::Identifier, "key".to_string()),
+                    (TokenKind::Operator, ":".to_string()),
+                    (TokenKind::Text, indicator.to_string()),
+                ],
+                "valid indicator {indicator}"
+            );
+            assert_eq!(state.yaml_block_indent, Some(0), "{indicator}");
+        }
+        let (tokens, state) = yaml.tokenize_line("key: |2- # note", LexState::default());
+        assert_eq!(
+            token_texts("key: |2- # note", &tokens),
+            vec![
+                (TokenKind::Identifier, "key".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Text, "|2-".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_block_indent, Some(0));
+
+        for indicator in [
+            "|0", ">0", "|10", "|12", "|11", "|22", "|2+3", "|1-2", "|+-", "|-+", "|2--", "|1++",
+            ">+2+", "|0-",
+        ] {
+            let line = format!("key: {indicator}");
+            let (tokens, state) = yaml.tokenize_line(&line, LexState::default());
+            assert_eq!(
+                token_texts(&line, &tokens),
+                vec![
+                    (TokenKind::Identifier, "key".to_string()),
+                    (TokenKind::Operator, ":".to_string()),
+                    (TokenKind::Error, indicator.to_string()),
+                ],
+                "invalid indicator {indicator}"
+            );
+            assert_eq!(state.yaml_block_indent, None, "{indicator}");
+        }
+    }
+
+    #[test]
     fn yaml_styles_resolve() {
         let table = crate::style::StyleTable::embedded();
         let yaml = table.lexer("yaml").expect("yaml styles");
@@ -16523,12 +16913,17 @@ mod tests {
             in_string: Some('"'),
             yaml_block_indent: Some(2),
             yaml_flow_stack: vec![YamlFlowContext::Mapping { expect_key: false }],
+            yaml_explicit_key: Some(YamlExplicitKey {
+                indent: 0,
+                has_key: true,
+            }),
             ..LexState::default()
         };
         state.reset_embedded_code_state();
         assert_eq!(state.in_string, None);
         assert_eq!(state.yaml_block_indent, None);
         assert!(state.yaml_flow_stack.is_empty());
+        assert_eq!(state.yaml_explicit_key, None);
     }
 
     #[test]

@@ -473,14 +473,24 @@
   [ / { / , はフロー状態を開かない）を色分けする。フローマッピング内キーは {a: 1, b: [x, y]}
   のように : 直前のプレーンスカラー/クォートキーを IDENTIFIER とし、フローシーケンス値・
   入れ子コレクション・同一行の複数エントリを扱い、LexState::yaml_flow_stack
-  （YamlFlowContext のスタックで Mapping の key/value 位置と Sequence を保持）で
-  複数行にまたがる {...} / [...] を継続する（reset_embedded_code_state でクリア）。
-  ? key 明示キーは ? を OPERATOR、後続キーを IDENTIFIER として扱い、? key: value や
-  フロー内 {? key: value} にも対応する。残差: 数字インデント指定子の厳密検証、複数行に
-  分かれた明示キーと値の対応付け、フローコレクション自体をキーにする複合キー（[a]: b）の
-  フローとしての内部解析は未対応（ブロックでは [a]: b 全体を1つの IDENTIFIER にする）。
-  YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
-  プレーンスカラーは実表では既定色になる
+  （YamlFlowContext のスタックで Mapping の key/value 位置と Sequence / KeySequence を
+  保持）で複数行にまたがる {...} / [...] を継続する（reset_embedded_code_state でクリア）。
+  フローコレクション自体をキーにする複合キー（{[a]: b}、{? [a, b]: c}、{ {a: 1}: b }、
+  単一行のブロックキー [a]: b / {a: 1}: b）はフローとして内部を解析し、キー位置の
+  フローシーケンス直下の要素を IDENTIFIER、内側のフローマッピングは key/value 位置に
+  従って分類する。? key 明示キーは ? を OPERATOR、後続キーを IDENTIFIER として扱い、
+  ? key: value やフロー内 {? key: value} にも対応する。複数行の明示キーは
+  LexState::yaml_explicit_key（YamlExplicitKey: ? の桁とキー本体の有無）を保持し、
+  ? と同じ桁の : 行を値区切り（: 単独の場合は次行を通常のブロック値）として扱い、
+  それより深い行をキー本体/継続として IDENTIFIER にする。| / > のヘッダは
+  1〜9 の数字インデント指定子を1つまで、chomping (+/-) を1つまで任意順で許可し、
+  0・複数桁・重複指定子は ERROR、ヘッダの後に空白/コメント以外のテキストが続く場合も
+  その部分を ERROR にする。残差: ブロックレベルで複数行にまたがるフローコレクション
+  キー（[a, 改行 b]: c）の内部要素はキーモードへ昇格せず通常のフロー分類のまま。
+  明示キー本体が複数行のブロックノード（ブロックマッピング/シーケンス/ブロックスカラー）
+  になる場合の内部構文解析は未対応（1行のキーとフローコレクションは扱う）。
+  YAML スタイル表に OPERATOR / STRING が
+  無いため、コレクション記号とプレーンスカラーは実表では既定色になる
 - JSON/JSON5: LexerKind::Json / tokenize_json を追加し、直後に : が続く文字列を
   PROPERTY NAME、文字列内エスケープを ESCAPE SEQUENCE、未閉文字列を STRING EOL、
   数値、true/false/null（KEYWORD）、JSON-LD instre2（LD KEYWORD）、URI / Compact IRI、
