@@ -4363,22 +4363,19 @@ impl Lexer {
 
         if allow_lhs && let Some(delimiter) = find_make_lhs_delimiter(&chars, i, end) {
             if delimiter.lhs_end > delimiter.lhs_start {
-                let lhs_ref = chars.get(delimiter.lhs_start) == Some(&'$')
-                    && matches!(chars.get(delimiter.lhs_start + 1), Some('(') | Some('{'));
-                if delimiter.target && lhs_ref {
-                    scan_make_references(
+                if delimiter.target {
+                    scan_make_target_lhs(
                         &chars,
                         delimiter.lhs_start,
                         delimiter.lhs_end,
                         &mut tokens,
                     );
                 } else {
-                    let kind = if delimiter.target {
-                        TokenKind::Target
-                    } else {
-                        TokenKind::Identifier
-                    };
-                    tokens.push(Token::new(delimiter.lhs_start, delimiter.lhs_end, kind));
+                    tokens.push(Token::new(
+                        delimiter.lhs_start,
+                        delimiter.lhs_end,
+                        TokenKind::Identifier,
+                    ));
                 }
             }
             tokens.push(Token::new(
@@ -4521,6 +4518,41 @@ fn make_assignment_op_len(chars: &[char], i: usize, end: usize) -> Option<usize>
         }
     }
     None
+}
+
+/// Tokenize a target list LHS: whitespace-separated names become `Target`,
+/// while `$(...)` / `${...}` elements become `Identifier` (or `Ideol` when
+/// unclosed).
+fn scan_make_target_lhs(chars: &[char], start: usize, end: usize, tokens: &mut Vec<Token>) {
+    let mut i = start;
+    while i < end {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '$' && i + 1 < end && matches!(chars[i + 1], '(' | '{') {
+            let (ref_end, closed) = scan_make_reference(chars, i, end);
+            let kind = if closed {
+                TokenKind::Identifier
+            } else {
+                TokenKind::Ideol
+            };
+            tokens.push(Token::new(i, ref_end, kind));
+            i = ref_end;
+            if !closed {
+                return;
+            }
+            continue;
+        }
+        let name_start = i;
+        while i < end
+            && !chars[i].is_whitespace()
+            && !(chars[i] == '$' && i + 1 < end && matches!(chars[i + 1], '(' | '{'))
+        {
+            i += 1;
+        }
+        tokens.push(Token::new(name_start, i, TokenKind::Target));
+    }
 }
 
 /// Scan a `$(...)` / `${...}` reference starting at `start` (which points at
@@ -13423,6 +13455,22 @@ mod tests {
                 (TokenKind::Identifier, "$(OBJ)".to_string()),
             ]
         );
+        assert_eq!(
+            tokens_of(&make, "$(TARGET) extra: dep"),
+            vec![
+                (TokenKind::Identifier, "$(TARGET)".to_string()),
+                (TokenKind::Target, "extra".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "extra $(TARGET): dep"),
+            vec![
+                (TokenKind::Target, "extra".to_string()),
+                (TokenKind::Identifier, "$(TARGET)".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
         // Inline recipe separator is an operator; recipe text stays default.
         let inline = tokens_of(&make, "target: dep ; echo hi");
         assert!(inline.contains(&(TokenKind::Target, "target".to_string())));
@@ -13467,16 +13515,22 @@ mod tests {
                 (TokenKind::Identifier, "$(info $(test))".to_string()),
             ]
         );
-        for line in ["X = $(if $(A),(yes),(no))", "X = $(shell (echo hi))"] {
-            assert!(
-                tokens_of(&make, line).iter().any(|(kind, text)| {
-                    *kind == TokenKind::Identifier && text.starts_with("$(if ")
-                        || text == "$(shell (echo hi))"
-                }),
-                "{line}: {:?}",
-                tokens_of(&make, line)
-            );
-        }
+        assert_eq!(
+            tokens_of(&make, "X = $(if $(A),(yes),(no))"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(if $(A),(yes),(no))".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "X = $(shell (echo hi))"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(shell (echo hi))".to_string()),
+            ]
+        );
         assert_eq!(
             tokens_of(&make, "X = $(foo ${BAR})"),
             vec![

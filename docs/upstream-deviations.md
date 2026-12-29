@@ -464,8 +464,9 @@
   ( / { もネストとして数え、$(if ...) や $(shell (cmd)) を1参照として扱う）、GNU make
   主要ディレクティブ（include / ifeq / define / override define 等 → PREPROCESSOR）、
   define〜endef（LexState::in_make_define）、# コメント、演算子を色分けする。
-  $(TARGET): ... のように LHS が変数参照で始まる場合は TARGET ではなく IDENTIFIER と
-  して参照を分割する。CMake は Hash 系のまま。上流は $(...) のみだが ${...} も対応し、
+  ターゲット LHS は空白区切りの要素ごとに走査し、$(TARGET): ... のような変数参照
+  要素は TARGET ではなく IDENTIFIER として分割する（$(TARGET) extra: の混在も個別に
+  IDENTIFIER / TARGET）。CMake は Hash 系のまま。上流は $(...) のみだが ${...} も対応し、
   演算子も拡張。レシピ継続行・.RECIPEPREFIX・define ネスト・\# の偶奇判定は未対応
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
