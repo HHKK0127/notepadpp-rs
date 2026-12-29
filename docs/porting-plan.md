@@ -423,7 +423,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   - ツリーのドラッグ&ドロップ（上流 TreeView の可否判定に従い Folder/File を Project/Folder へ移動、別 Project 間も可、File へのドロップ不可・循環防止）。ドロップは `move_entry_between` で実施し、移動先の Project と全祖先 Folder を展開して移動先を選択。
   - Modify File Path（上流 FileRelocalizerDlg 相当。相対パスはワークスペース基準で解決、同じ解決結果なら変更なしとして dirty にしない、存在しないファイルは `⚠` とエラー色・ツールチップで表示）、Save a Copy As（現在の状態を変えずコピー先基準の相対パスで保存）。
   - 終了時は未保存の Project Panel ごとに Save / Don't Save / Cancel を確認し、Save As キャンセル・保存失敗時は終了を中止。回答後に他の dirty パネル・タブの確認へ継続する。
-  - 未知の XML 要素・属性を `<NotepadPlus>` / `<Project>` / `<Folder>` / `<File>` で保持（`ProjectFile` を追加し、未知属性は順序保持、未知子要素は生 XML のまま往復。既知要素と未知子要素の混在順序は保持せず、未知子要素は既知要素の後に出力）。`npp-core::project` に rename/move/modify/save_copy/未知 XML 保持の単体テスト、`npp-ui` に欠落表示・ドロップ対象・名前検証・展開キー追従・ツリー行収集のテストを追加。ローカライズキーを英語・日本語の両方へ追加。
+  - 未知の XML 要素・属性を `<NotepadPlus>` / `<Project>` / `<Folder>` / `<File>` で保持（`ProjectFile` を追加し、未知属性は順序保持、未知子要素は生 XML のまま往復。未知子要素が既知要素（Project/Folder/File）と混在する場合も `child_order` で読み込み時の相対順序を保持し、追加・削除・移動・Project 削除の編集操作後も未知要素の位置を維持する）。`npp-core::project` に rename/move/modify/save_copy/未知 XML 保持（混在順序・ネスト・round-trip・編集後）の単体テスト、`npp-ui` に欠落表示・ドロップ対象・名前検証・展開キー追従・ツリー行収集のテストを追加。ローカライズキーを英語・日本語の両方へ追加。
 
 ### M28: Replace in Files
 - `replace_in_files_filtered_with_options` を追加（確認済みのパターン・置換語・フィルタ・走査オプションでディスクファイルを原子置換。検出文字コード/EOL を保持し、開いているタブは `skip_paths` で除外可能、失敗ファイルと打ち切りフラグを返す。コードページで表現不能な置換・ロスありデコードは書き込みを拒否）。

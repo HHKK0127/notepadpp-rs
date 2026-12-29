@@ -15,17 +15,20 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
 /// One saved project workspace (a Project Panel's tree).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ProjectWorkspace {
     pub projects: Vec<Project>,
     /// Unknown attributes on `<NotepadPlus>` (kept in document order).
     pub extra_attributes: Vec<(String, String)>,
     /// Unknown child elements of `<NotepadPlus>` (raw XML).
     pub extra_elements: Vec<String>,
+    /// Document order of `projects` and `extra_elements`. Empty means the
+    /// legacy order: all projects followed by all extra elements.
+    pub child_order: Vec<ProjectChild>,
 }
 
 /// A top-level project node.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct Project {
     pub name: String,
     pub entries: Vec<ProjectEntry>,
@@ -33,6 +36,9 @@ pub struct Project {
     pub extra_attributes: Vec<(String, String)>,
     /// Unknown child elements of `<Project>` (raw XML).
     pub extra_elements: Vec<String>,
+    /// Document order of `entries` and `extra_elements`. Empty means the
+    /// legacy order: all entries followed by all extra elements.
+    pub child_order: Vec<ProjectChild>,
 }
 
 /// A node inside a project or folder, preserving document order.
@@ -42,8 +48,17 @@ pub enum ProjectEntry {
     File(ProjectFile),
 }
 
+/// Reference to one child in a project workspace document order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectChild {
+    /// Index into `entries` (or `projects` for the workspace root).
+    Entry(usize),
+    /// Index into `extra_elements`.
+    Extra(usize),
+}
+
 /// A project folder containing nested folders and files.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct ProjectFolder {
     pub name: String,
     pub entries: Vec<ProjectEntry>,
@@ -51,6 +66,9 @@ pub struct ProjectFolder {
     pub extra_attributes: Vec<(String, String)>,
     /// Unknown child elements of `<Folder>` (raw XML).
     pub extra_elements: Vec<String>,
+    /// Document order of `entries` and `extra_elements`. Empty means the
+    /// legacy order: all entries followed by all extra elements.
+    pub child_order: Vec<ProjectChild>,
 }
 
 /// A project file leaf.
@@ -85,6 +103,38 @@ impl ProjectEntry {
     }
 }
 
+impl PartialEq for ProjectWorkspace {
+    fn eq(&self, other: &Self) -> bool {
+        self.extra_attributes == other.extra_attributes
+            && ordered_children(&self.projects, &self.extra_elements, &self.child_order)
+                == ordered_children(&other.projects, &other.extra_elements, &other.child_order)
+    }
+}
+
+impl Eq for ProjectWorkspace {}
+
+impl PartialEq for Project {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.extra_attributes == other.extra_attributes
+            && ordered_children(&self.entries, &self.extra_elements, &self.child_order)
+                == ordered_children(&other.entries, &other.extra_elements, &other.child_order)
+    }
+}
+
+impl Eq for Project {}
+
+impl PartialEq for ProjectFolder {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.extra_attributes == other.extra_attributes
+            && ordered_children(&self.entries, &self.extra_elements, &self.child_order)
+                == ordered_children(&other.entries, &other.extra_elements, &other.child_order)
+    }
+}
+
+impl Eq for ProjectFolder {}
+
 impl ProjectWorkspace {
     /// Parse a project workspace XML string. Relative file paths are resolved
     /// against the directory containing `workspace_file`, when given.
@@ -105,19 +155,20 @@ impl ProjectWorkspace {
                 Event::Start(e) => match e.local_name().as_ref() {
                     b"NotepadPlus" => stack.push(OpenNode::Root {
                         extra_attributes: extra_attributes(&e, &[]),
-                        extra_elements: Vec::new(),
                     }),
                     b"Project" => stack.push(OpenNode::Project(Project {
                         name: attr(&e, b"name"),
                         entries: Vec::new(),
                         extra_attributes: extra_attributes(&e, &[b"name"]),
                         extra_elements: Vec::new(),
+                        child_order: Vec::new(),
                     })),
                     b"Folder" => stack.push(OpenNode::Folder(ProjectFolder {
                         name: attr(&e, b"name"),
                         entries: Vec::new(),
                         extra_attributes: extra_attributes(&e, &[b"name"]),
                         extra_elements: Vec::new(),
+                        child_order: Vec::new(),
                     })),
                     b"File" => {
                         let name = attr(&e, b"name");
@@ -140,12 +191,14 @@ impl ProjectWorkspace {
                         workspace.extra_attributes = extra_attributes(&e, &[]);
                     }
                     b"Project" => {
-                        workspace.projects.push(Project {
+                        let project = Project {
                             name: attr(&e, b"name"),
                             entries: Vec::new(),
                             extra_attributes: extra_attributes(&e, &[b"name"]),
                             extra_elements: Vec::new(),
-                        });
+                            child_order: Vec::new(),
+                        };
+                        push_project(&mut workspace, project);
                     }
                     b"Folder" => {
                         let folder = ProjectFolder {
@@ -153,6 +206,7 @@ impl ProjectWorkspace {
                             entries: Vec::new(),
                             extra_attributes: extra_attributes(&e, &[b"name"]),
                             extra_elements: Vec::new(),
+                            child_order: Vec::new(),
                         };
                         attach_entry(&mut stack, ProjectEntry::Folder(folder));
                     }
@@ -192,13 +246,12 @@ impl ProjectWorkspace {
                     }
                     b"Project" => {
                         if let Some(project) = pop_project(&mut stack) {
-                            workspace.projects.push(project);
+                            push_project(&mut workspace, project);
                         }
                     }
                     b"NotepadPlus" => {
-                        if let Some((extra_attributes, extra_elements)) = pop_root(&mut stack) {
+                        if let Some(extra_attributes) = pop_root(&mut stack) {
                             workspace.extra_attributes = extra_attributes;
-                            workspace.extra_elements = extra_elements;
                         }
                     }
                     _ => {}
@@ -218,24 +271,21 @@ impl ProjectWorkspace {
         out.push_str("<NotepadPlus");
         write_extra_attrs(&mut out, &self.extra_attributes);
         out.push_str(">\n");
-        for project in &self.projects {
-            out.push_str("    <Project name=\"");
-            out.push_str(&xml_escape(&project.name));
-            out.push('"');
-            write_extra_attrs(&mut out, &project.extra_attributes);
-            out.push_str(">\n");
-            write_entries(&mut out, &project.entries, base, 8);
-            for extra in &project.extra_elements {
-                out.push_str("        ");
-                out.push_str(extra);
-                out.push('\n');
+        for child in resolved_child_order(
+            self.projects.len(),
+            self.extra_elements.len(),
+            &self.child_order,
+        ) {
+            match child {
+                ProjectChild::Entry(index) => {
+                    write_project(&mut out, &self.projects[index], base, 4);
+                }
+                ProjectChild::Extra(index) => {
+                    out.push_str("    ");
+                    out.push_str(&self.extra_elements[index]);
+                    out.push('\n');
+                }
             }
-            out.push_str("    </Project>\n");
-        }
-        for extra in &self.extra_elements {
-            out.push_str("    ");
-            out.push_str(extra);
-            out.push('\n');
         }
         out.push_str("</NotepadPlus>\n");
         out
@@ -310,12 +360,11 @@ impl ProjectWorkspace {
 
     /// Add a project and return its index.
     pub fn add_project(&mut self, name: impl Into<String>) -> usize {
-        let index = self.projects.len();
-        self.projects.push(Project {
+        let project = Project {
             name: name.into(),
             ..Project::default()
-        });
-        index
+        };
+        push_project(self, project)
     }
 
     /// Add a folder under a project or nested folder (`parent_path` empty =
@@ -326,9 +375,8 @@ impl ProjectWorkspace {
         parent_path: &[usize],
         name: impl Into<String>,
     ) -> Option<Vec<usize>> {
-        let entries = container_entries_mut(self.projects.get_mut(project)?, parent_path)?;
-        let index = entries.len();
-        entries.push(ProjectEntry::Folder(ProjectFolder {
+        let mut container = container_mut(self.projects.get_mut(project)?, parent_path)?;
+        let index = container.push_entry(ProjectEntry::Folder(ProjectFolder {
             name: name.into(),
             ..ProjectFolder::default()
         }));
@@ -344,9 +392,8 @@ impl ProjectWorkspace {
         parent_path: &[usize],
         folder: ProjectFolder,
     ) -> Option<Vec<usize>> {
-        let entries = container_entries_mut(self.projects.get_mut(project)?, parent_path)?;
-        let index = entries.len();
-        entries.push(ProjectEntry::Folder(folder));
+        let mut container = container_mut(self.projects.get_mut(project)?, parent_path)?;
+        let index = container.push_entry(ProjectEntry::Folder(folder));
         let mut path = parent_path.to_vec();
         path.push(index);
         Some(path)
@@ -364,9 +411,8 @@ impl ProjectWorkspace {
         parent_path: &[usize],
         path: PathBuf,
     ) -> Option<Vec<usize>> {
-        let entries = container_entries_mut(self.projects.get_mut(project)?, parent_path)?;
-        let index = entries.len();
-        entries.push(ProjectEntry::File(ProjectFile {
+        let mut container = container_mut(self.projects.get_mut(project)?, parent_path)?;
+        let index = container.push_entry(ProjectEntry::File(ProjectFile {
             path,
             ..ProjectFile::default()
         }));
@@ -378,13 +424,23 @@ impl ProjectWorkspace {
     /// Remove a project or entry at `path`. Returns the removed entry.
     pub fn remove_entry(&mut self, project: usize, path: &[usize]) -> Option<ProjectEntry> {
         let (last, prefix) = path.split_last()?;
-        let entries = container_entries_mut(self.projects.get_mut(project)?, prefix)?;
-        (last < &entries.len()).then(|| entries.remove(*last))
+        let mut container = container_mut(self.projects.get_mut(project)?, prefix)?;
+        container.remove_entry(*last)
     }
 
     /// Remove a whole project by index.
     pub fn remove_project(&mut self, project: usize) -> Option<Project> {
-        (project < self.projects.len()).then(|| self.projects.remove(project))
+        if project >= self.projects.len() {
+            return None;
+        }
+        self.child_order = resolved_child_order(
+            self.projects.len(),
+            self.extra_elements.len(),
+            &self.child_order,
+        );
+        let removed = self.projects.remove(project);
+        self.child_order = remove_order_entry(std::mem::take(&mut self.child_order), project);
+        Some(removed)
     }
 
     /// Rename a project.
@@ -579,9 +635,8 @@ impl ProjectWorkspace {
             self.entry(from_project, from_path)?;
             self.container_entries(to_project, target_parent)?;
             let removed = self.remove_entry(from_project, from_path)?;
-            let entries = container_entries_mut(self.projects.get_mut(to_project)?, target_parent)?;
-            let index = entries.len();
-            entries.push(removed);
+            let mut container = container_mut(self.projects.get_mut(to_project)?, target_parent)?;
+            let index = container.push_entry(removed);
             let mut new_path = target_parent.to_vec();
             new_path.push(index);
             return Some(new_path);
@@ -604,9 +659,8 @@ impl ProjectWorkspace {
             adjusted[prefix_len] -= 1;
         }
         let removed = self.remove_entry(from_project, from_path)?;
-        let entries = container_entries_mut(self.projects.get_mut(from_project)?, &adjusted)?;
-        let index = entries.len();
-        entries.push(removed);
+        let mut container = container_mut(self.projects.get_mut(from_project)?, &adjusted)?;
+        let index = container.push_entry(removed);
         let mut new_path = adjusted;
         new_path.push(index);
         Some(new_path)
@@ -633,12 +687,19 @@ pub fn project_folder_from_directory(name: impl Into<String>, dir: &Path) -> Pro
         ..ProjectFolder::default()
     };
     let mut visited = std::collections::HashSet::new();
-    collect_directory_entries(&mut folder.entries, dir, 0, &mut visited);
+    collect_directory_entries(
+        &mut folder.entries,
+        &mut folder.child_order,
+        dir,
+        0,
+        &mut visited,
+    );
     folder
 }
 
 fn collect_directory_entries(
     entries: &mut Vec<ProjectEntry>,
+    child_order: &mut Vec<ProjectChild>,
     dir: &Path,
     depth: usize,
     visited: &mut std::collections::HashSet<PathBuf>,
@@ -692,48 +753,99 @@ fn collect_directory_entries(
             name,
             ..ProjectFolder::default()
         };
-        collect_directory_entries(&mut child.entries, &path, depth + 1, visited);
+        collect_directory_entries(
+            &mut child.entries,
+            &mut child.child_order,
+            &path,
+            depth + 1,
+            visited,
+        );
+        let index = entries.len();
         entries.push(ProjectEntry::Folder(child));
+        child_order.push(ProjectChild::Entry(index));
     }
     for path in files {
+        let index = entries.len();
         entries.push(ProjectEntry::File(ProjectFile {
             path,
             ..ProjectFile::default()
         }));
+        child_order.push(ProjectChild::Entry(index));
     }
 }
 
-fn write_entries(out: &mut String, entries: &[ProjectEntry], base: Option<&Path>, indent: usize) {
+fn write_project(out: &mut String, project: &Project, base: Option<&Path>, indent: usize) {
     let pad = " ".repeat(indent);
-    for entry in entries {
-        match entry {
-            ProjectEntry::Folder(folder) => {
-                out.push_str(&format!("{pad}<Folder name=\""));
-                out.push_str(&xml_escape(&folder.name));
-                out.push('"');
-                write_extra_attrs(out, &folder.extra_attributes);
-                out.push_str(">\n");
-                write_entries(out, &folder.entries, base, indent + 4);
-                for extra in &folder.extra_elements {
-                    out.push_str(&format!("{pad}    {extra}\n"));
-                }
-                out.push_str(&format!("{pad}</Folder>\n"));
+    let inner = " ".repeat(indent + 4);
+    out.push_str(&format!("{pad}<Project name=\""));
+    out.push_str(&xml_escape(&project.name));
+    out.push('"');
+    write_extra_attrs(out, &project.extra_attributes);
+    out.push_str(">\n");
+    for child in resolved_child_order(
+        project.entries.len(),
+        project.extra_elements.len(),
+        &project.child_order,
+    ) {
+        match child {
+            ProjectChild::Entry(index) => {
+                write_entry(out, &project.entries[index], base, indent + 4);
             }
-            ProjectEntry::File(file) => {
-                let name = relative_name(&file.path, base);
-                out.push_str(&format!("{pad}<File name=\""));
-                out.push_str(&xml_escape(&name));
-                out.push('"');
-                write_extra_attrs(out, &file.extra_attributes);
-                if file.extra_elements.is_empty() {
-                    out.push_str(" />\n");
-                } else {
-                    out.push_str(">\n");
-                    for extra in &file.extra_elements {
-                        out.push_str(&format!("{pad}    {extra}\n"));
+            ProjectChild::Extra(index) => {
+                out.push_str(&inner);
+                out.push_str(&project.extra_elements[index]);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str(&format!("{pad}</Project>\n"));
+}
+
+fn write_entry(out: &mut String, entry: &ProjectEntry, base: Option<&Path>, indent: usize) {
+    let pad = " ".repeat(indent);
+    match entry {
+        ProjectEntry::Folder(folder) => {
+            out.push_str(&format!("{pad}<Folder name=\""));
+            out.push_str(&xml_escape(&folder.name));
+            out.push('"');
+            write_extra_attrs(out, &folder.extra_attributes);
+            out.push_str(">\n");
+            let inner = " ".repeat(indent + 4);
+            for child in resolved_child_order(
+                folder.entries.len(),
+                folder.extra_elements.len(),
+                &folder.child_order,
+            ) {
+                match child {
+                    ProjectChild::Entry(index) => {
+                        write_entry(out, &folder.entries[index], base, indent + 4);
                     }
-                    out.push_str(&format!("{pad}</File>\n"));
+                    ProjectChild::Extra(index) => {
+                        out.push_str(&inner);
+                        out.push_str(&folder.extra_elements[index]);
+                        out.push('\n');
+                    }
                 }
+            }
+            out.push_str(&format!("{pad}</Folder>\n"));
+        }
+        ProjectEntry::File(file) => {
+            let name = relative_name(&file.path, base);
+            out.push_str(&format!("{pad}<File name=\""));
+            out.push_str(&xml_escape(&name));
+            out.push('"');
+            write_extra_attrs(out, &file.extra_attributes);
+            if file.extra_elements.is_empty() {
+                out.push_str(" />\n");
+            } else {
+                out.push_str(">\n");
+                let inner = " ".repeat(indent + 4);
+                for extra in &file.extra_elements {
+                    out.push_str(&inner);
+                    out.push_str(extra);
+                    out.push('\n');
+                }
+                out.push_str(&format!("{pad}</File>\n"));
             }
         }
     }
@@ -766,6 +878,156 @@ fn resolve_file(name: &str, base: Option<&Path>) -> PathBuf {
         base.join(path)
     } else {
         path
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OrderedChild<'a, T> {
+    Entry(&'a T),
+    Extra(&'a str),
+}
+
+fn ordered_children<'a, T>(
+    entries: &'a [T],
+    extra_elements: &'a [String],
+    child_order: &[ProjectChild],
+) -> Vec<OrderedChild<'a, T>> {
+    resolved_child_order(entries.len(), extra_elements.len(), child_order)
+        .into_iter()
+        .map(|child| match child {
+            ProjectChild::Entry(index) => OrderedChild::Entry(&entries[index]),
+            ProjectChild::Extra(index) => OrderedChild::Extra(&extra_elements[index]),
+        })
+        .collect()
+}
+
+fn resolved_child_order(
+    entry_count: usize,
+    extra_count: usize,
+    child_order: &[ProjectChild],
+) -> Vec<ProjectChild> {
+    if child_order.is_empty() {
+        return (0..entry_count)
+            .map(ProjectChild::Entry)
+            .chain((0..extra_count).map(ProjectChild::Extra))
+            .collect();
+    }
+    let mut seen_entries = vec![false; entry_count];
+    let mut seen_extras = vec![false; extra_count];
+    let mut resolved = Vec::with_capacity(entry_count + extra_count);
+    for &child in child_order {
+        match child {
+            ProjectChild::Entry(index) if index < entry_count && !seen_entries[index] => {
+                seen_entries[index] = true;
+                resolved.push(child);
+            }
+            ProjectChild::Extra(index) if index < extra_count && !seen_extras[index] => {
+                seen_extras[index] = true;
+                resolved.push(child);
+            }
+            _ => {}
+        }
+    }
+    for (index, seen) in seen_entries.iter().enumerate() {
+        if !seen {
+            resolved.push(ProjectChild::Entry(index));
+        }
+    }
+    for (index, seen) in seen_extras.iter().enumerate() {
+        if !seen {
+            resolved.push(ProjectChild::Extra(index));
+        }
+    }
+    resolved
+}
+
+fn remove_order_entry(order: Vec<ProjectChild>, index: usize) -> Vec<ProjectChild> {
+    order
+        .into_iter()
+        .filter_map(|child| match child {
+            ProjectChild::Entry(entry) if entry == index => None,
+            ProjectChild::Entry(entry) if entry > index => Some(ProjectChild::Entry(entry - 1)),
+            other => Some(other),
+        })
+        .collect()
+}
+
+fn push_project(workspace: &mut ProjectWorkspace, project: Project) -> usize {
+    workspace.child_order = resolved_child_order(
+        workspace.projects.len(),
+        workspace.extra_elements.len(),
+        &workspace.child_order,
+    );
+    let index = workspace.projects.len();
+    workspace.projects.push(project);
+    workspace.child_order.push(ProjectChild::Entry(index));
+    index
+}
+
+struct ContainerMut<'a> {
+    entries: &'a mut Vec<ProjectEntry>,
+    extra_elements: &'a mut Vec<String>,
+    child_order: &'a mut Vec<ProjectChild>,
+}
+
+impl ContainerMut<'_> {
+    fn normalize_order(&mut self) {
+        let order = resolved_child_order(
+            self.entries.len(),
+            self.extra_elements.len(),
+            self.child_order,
+        );
+        *self.child_order = order;
+    }
+
+    fn push_entry(&mut self, entry: ProjectEntry) -> usize {
+        self.normalize_order();
+        let index = self.entries.len();
+        self.entries.push(entry);
+        self.child_order.push(ProjectChild::Entry(index));
+        index
+    }
+
+    fn remove_entry(&mut self, index: usize) -> Option<ProjectEntry> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        self.normalize_order();
+        let removed = self.entries.remove(index);
+        let order = std::mem::take(self.child_order);
+        *self.child_order = remove_order_entry(order, index);
+        Some(removed)
+    }
+}
+
+fn container_mut<'a>(project: &'a mut Project, path: &[usize]) -> Option<ContainerMut<'a>> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(ContainerMut {
+            entries: &mut project.entries,
+            extra_elements: &mut project.extra_elements,
+            child_order: &mut project.child_order,
+        });
+    };
+    match project.entries.get_mut(*first)? {
+        ProjectEntry::Folder(folder) => folder_container_mut(folder, rest),
+        ProjectEntry::File(_) => None,
+    }
+}
+
+fn folder_container_mut<'a>(
+    folder: &'a mut ProjectFolder,
+    path: &[usize],
+) -> Option<ContainerMut<'a>> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(ContainerMut {
+            entries: &mut folder.entries,
+            extra_elements: &mut folder.extra_elements,
+            child_order: &mut folder.child_order,
+        });
+    };
+    match folder.entries.get_mut(*first)? {
+        ProjectEntry::Folder(inner) => folder_container_mut(inner, rest),
+        ProjectEntry::File(_) => None,
     }
 }
 
@@ -832,7 +1094,6 @@ fn prefix_entries_mut<'a>(
 enum OpenNode {
     Root {
         extra_attributes: Vec<(String, String)>,
-        extra_elements: Vec<String>,
     },
     Project(Project),
     Folder(ProjectFolder),
@@ -841,18 +1102,37 @@ enum OpenNode {
 
 fn push_extra(stack: &mut [OpenNode], workspace: &mut ProjectWorkspace, raw: String) {
     match stack.last_mut() {
-        Some(OpenNode::Root { extra_elements, .. }) => extra_elements.push(raw),
-        Some(OpenNode::Project(project)) => project.extra_elements.push(raw),
-        Some(OpenNode::Folder(folder)) => folder.extra_elements.push(raw),
+        Some(OpenNode::Root { .. }) | None => {
+            let index = workspace.extra_elements.len();
+            workspace.extra_elements.push(raw);
+            workspace.child_order.push(ProjectChild::Extra(index));
+        }
+        Some(OpenNode::Project(project)) => {
+            let index = project.extra_elements.len();
+            project.extra_elements.push(raw);
+            project.child_order.push(ProjectChild::Extra(index));
+        }
+        Some(OpenNode::Folder(folder)) => {
+            let index = folder.extra_elements.len();
+            folder.extra_elements.push(raw);
+            folder.child_order.push(ProjectChild::Extra(index));
+        }
         Some(OpenNode::File(file, _)) => file.extra_elements.push(raw),
-        None => workspace.extra_elements.push(raw),
     }
 }
 
 fn attach_entry(stack: &mut [OpenNode], entry: ProjectEntry) {
     match stack.last_mut() {
-        Some(OpenNode::Project(project)) => project.entries.push(entry),
-        Some(OpenNode::Folder(folder)) => folder.entries.push(entry),
+        Some(OpenNode::Project(project)) => {
+            let index = project.entries.len();
+            project.entries.push(entry);
+            project.child_order.push(ProjectChild::Entry(index));
+        }
+        Some(OpenNode::Folder(folder)) => {
+            let index = folder.entries.len();
+            folder.entries.push(entry);
+            folder.child_order.push(ProjectChild::Entry(index));
+        }
         _ => {}
     }
 }
@@ -885,16 +1165,12 @@ fn pop_file(stack: &mut Vec<OpenNode>) -> Option<(ProjectFile, bool)> {
 }
 
 type ExtraAttributes = Vec<(String, String)>;
-type ExtraElements = Vec<String>;
 
-fn pop_root(stack: &mut Vec<OpenNode>) -> Option<(ExtraAttributes, ExtraElements)> {
+fn pop_root(stack: &mut Vec<OpenNode>) -> Option<ExtraAttributes> {
     if matches!(stack.last(), Some(OpenNode::Root { .. }))
-        && let Some(OpenNode::Root {
-            extra_attributes,
-            extra_elements,
-        }) = stack.pop()
+        && let Some(OpenNode::Root { extra_attributes }) = stack.pop()
     {
-        return Some((extra_attributes, extra_elements));
+        return Some(extra_attributes);
     }
     None
 }
@@ -960,6 +1236,16 @@ fn xml_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_ordered(haystack: &str, needles: &[&str]) {
+        let mut cursor = 0;
+        for needle in needles {
+            let position = haystack[cursor..].find(needle).unwrap_or_else(|| {
+                panic!("missing {needle:?} after byte {cursor} in:\n{haystack}")
+            });
+            cursor += position + needle.len();
+        }
+    }
 
     #[test]
     fn workspace_xml_roundtrip_resolves_relative_and_absolute_files() {
@@ -1293,6 +1579,257 @@ mod tests {
             matches!(&zsub.entries[0], ProjectEntry::File(file) if file.path.ends_with("c.rs"))
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_unknown_children_keep_relative_order_on_roundtrip() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<NotepadPlus rootAttr="keep">
+    <RootBefore />
+    <Project name="P" pid="42">
+        <ProjectBefore a="1" />
+        <Folder name="F">
+            <FolderBefore />
+            <File name="a.rs" />
+            <FolderBetween><Nested File="not-a-file" /></FolderBetween>
+            <File name="b.rs" />
+            <FolderAfter>tail &amp; more</FolderAfter>
+        </Folder>
+        <ProjectBetween />
+        <File name="c.rs" />
+        <ProjectAfter><File name="fake.rs" /></ProjectAfter>
+    </Project>
+    <RootAfter>tail</RootAfter>
+</NotepadPlus>
+"#;
+        let base = Path::new("/tmp/npp-order/demo.xml");
+        let ws = ProjectWorkspace::from_xml(xml, Some(base)).unwrap();
+        assert_eq!(
+            ws.extra_attributes,
+            vec![("rootAttr".to_string(), "keep".to_string())]
+        );
+        let project = &ws.projects[0];
+        assert_eq!(
+            project.extra_attributes,
+            vec![("pid".to_string(), "42".to_string())]
+        );
+        assert_eq!(project.entries.len(), 2);
+        assert_eq!(project.extra_elements.len(), 3);
+        let ProjectEntry::Folder(folder) = &project.entries[0] else {
+            panic!("expected folder");
+        };
+        assert_eq!(folder.entries.len(), 2);
+        assert_eq!(folder.extra_elements.len(), 3);
+        // Unknown elements that contain `<File>`-looking markup stay raw.
+        assert_eq!(ws.all_files().len(), 3);
+
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<RootBefore />",
+                "<Project name=\"P\" pid=\"42\">",
+                "<ProjectBefore a=\"1\" />",
+                "<Folder name=\"F\">",
+                "<FolderBefore />",
+                "<File name=\"a.rs\" />",
+                "<FolderBetween><Nested File=\"not-a-file\" /></FolderBetween>",
+                "<File name=\"b.rs\" />",
+                "<FolderAfter>tail &amp; more</FolderAfter>",
+                "</Folder>",
+                "<ProjectBetween />",
+                "<File name=\"c.rs\" />",
+                "<ProjectAfter><File name=\"fake.rs\" /></ProjectAfter>",
+                "</Project>",
+                "<RootAfter>tail</RootAfter>",
+            ],
+        );
+        let reparsed = ProjectWorkspace::from_xml(&saved, Some(base)).unwrap();
+        assert_eq!(reparsed, ws);
+        assert_eq!(reparsed.to_xml(Some(base)), saved);
+    }
+
+    #[test]
+    fn edits_keep_unknown_children_in_relative_order() {
+        let xml = r#"<NotepadPlus>
+    <RootBefore />
+    <Project name="P">
+        <Before />
+        <File name="a.rs" />
+        <Between />
+        <File name="b.rs" />
+        <After />
+    </Project>
+    <Project name="Q">
+        <QBefore />
+        <Folder name="Sub">
+            <SubBefore />
+            <File name="x.rs" />
+            <SubAfter />
+        </Folder>
+    </Project>
+    <RootAfter />
+</NotepadPlus>
+"#;
+        let base = Path::new("/tmp/npp-order-edit/ws.xml");
+        let mut ws = ProjectWorkspace::from_xml(xml, Some(base)).unwrap();
+
+        // Reordering known siblings swaps their slots; unknown siblings stay put.
+        assert!(ws.move_entry_up(0, &[1]));
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<Before />",
+                "<File name=\"b.rs\" />",
+                "<Between />",
+                "<File name=\"a.rs\" />",
+                "<After />",
+            ],
+        );
+
+        // Renaming and changing the file path leave the unknown positions intact.
+        assert!(ws.rename_file(0, &[0], "renamed.rs"));
+        assert!(ws.set_file_path(0, &[1], "sub/moved.rs", Some(base)));
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<Before />",
+                "<File name=\"renamed.rs\" />",
+                "<Between />",
+                "<File name=\"sub/moved.rs\" />",
+                "<After />",
+            ],
+        );
+
+        // Adding into a nested folder appends after its existing children, then
+        // moving it up swaps slots while the folder's unknown case stays.
+        ws.add_file(1, &[0], PathBuf::from("/tmp/npp-order-edit/Sub/y.rs"))
+            .unwrap();
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<Folder name=\"Sub\">",
+                "<SubBefore />",
+                "<File name=\"x.rs\" />",
+                "<SubAfter />",
+                "<File name=\"Sub/y.rs\" />",
+                "</Folder>",
+            ],
+        );
+        assert!(ws.move_entry_up(1, &[0, 1]));
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<SubBefore />",
+                "<File name=\"Sub/y.rs\" />",
+                "<SubAfter />",
+                "<File name=\"x.rs\" />",
+                "</Folder>",
+            ],
+        );
+
+        // Removing a known entry drops only its slot.
+        assert!(ws.remove_entry(0, &[0]).is_some());
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<Project name=\"P\">",
+                "<Before />",
+                "<Between />",
+                "<File name=\"sub/moved.rs\" />",
+                "<After />",
+                "</Project>",
+            ],
+        );
+
+        // Cross-project drag & drop appends in the target project and keeps the
+        // source project's unknown children in order.
+        let moved = ws.move_entry_between(0, &[0], 1, &[]).unwrap();
+        assert_eq!(moved, vec![1]);
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<Project name=\"P\">",
+                "<Before />",
+                "<Between />",
+                "<After />",
+                "</Project>",
+                "<Project name=\"Q\">",
+                "<QBefore />",
+                "<Folder name=\"Sub\">",
+                "</Folder>",
+                "<File name=\"sub/moved.rs\" />",
+                "</Project>",
+            ],
+        );
+
+        // Removing a project updates the root child order without moving the
+        // root's unknown elements around the remaining projects.
+        assert!(ws.remove_project(0).is_some());
+        let saved = ws.to_xml(Some(base));
+        assert_ordered(
+            &saved,
+            &[
+                "<RootBefore />",
+                "<Project name=\"Q\">",
+                "<QBefore />",
+                "<Folder name=\"Sub\">",
+                "</Folder>",
+                "<File name=\"sub/moved.rs\" />",
+                "</Project>",
+                "<RootAfter />",
+            ],
+        );
+        let reparsed = ProjectWorkspace::from_xml(&saved, Some(base)).unwrap();
+        assert_eq!(reparsed, ws);
+    }
+
+    #[test]
+    fn legacy_child_order_writes_entries_then_extra_elements() {
+        let mut project = Project {
+            name: "P".into(),
+            ..Project::default()
+        };
+        project.entries.push(ProjectEntry::File(ProjectFile {
+            path: PathBuf::from("/tmp/legacy/a.rs"),
+            ..ProjectFile::default()
+        }));
+        let mut folder = ProjectFolder {
+            name: "F".into(),
+            ..ProjectFolder::default()
+        };
+        folder.entries.push(ProjectEntry::File(ProjectFile {
+            path: PathBuf::from("/tmp/legacy/b.rs"),
+            ..ProjectFile::default()
+        }));
+        folder.extra_elements.push("<FolderExtra />".into());
+        project.entries.push(ProjectEntry::Folder(folder));
+        project.extra_elements.push("<LegacyExtra />".into());
+        let ws = ProjectWorkspace {
+            projects: vec![project],
+            ..ProjectWorkspace::default()
+        };
+        let saved = ws.to_xml(None);
+        assert_ordered(
+            &saved,
+            &[
+                "<File name=\"/tmp/legacy/a.rs\" />",
+                "<Folder name=\"F\">",
+                "<File name=\"/tmp/legacy/b.rs\" />",
+                "<FolderExtra />",
+                "</Folder>",
+                "<LegacyExtra />",
+                "</Project>",
+            ],
+        );
+        let reparsed = ProjectWorkspace::from_xml(&saved, None).unwrap();
+        assert_eq!(reparsed, ws);
     }
 
     #[test]
