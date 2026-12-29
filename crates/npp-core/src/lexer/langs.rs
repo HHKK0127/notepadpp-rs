@@ -12,7 +12,7 @@ const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "lua", "mssql", "sql"];
 
 /// Languages that have no comment syntax but should still get basic
 /// highlighting (strings, numbers, identifiers).
-const NO_COMMENT_BUT_HIGHLIGHT: &[&str] = &["diff", "nfo"];
+const NO_COMMENT_BUT_HIGHLIGHT: &[&str] = &["nfo"];
 
 /// Languages whose `lexer_kind` overrides the heuristic.
 const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
@@ -31,6 +31,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("batch", LexerKind::Batch),
     ("cmake", LexerKind::Cmake),
     ("powershell", LexerKind::PowerShell),
+    ("diff", LexerKind::Diff),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -80,7 +81,8 @@ mod tests {
 
     #[test]
     fn no_comment_languages_get_highlighting() {
-        assert!(is_no_comment_but_highlight("diff"));
+        assert!(is_no_comment_but_highlight("nfo"));
+        assert!(!is_no_comment_but_highlight("diff"));
     }
 
     #[test]
@@ -98,6 +100,7 @@ mod tests {
         assert_eq!(explicit_kind("batch"), Some(LexerKind::Batch));
         assert_eq!(explicit_kind("cmake"), Some(LexerKind::Cmake));
         assert_eq!(explicit_kind("powershell"), Some(LexerKind::PowerShell));
+        assert_eq!(explicit_kind("diff"), Some(LexerKind::Diff));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

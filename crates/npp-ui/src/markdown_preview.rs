@@ -1426,6 +1426,10 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::StringD | TokenKind::StringL | TokenKind::StringR => 0x808080,
         TokenKind::CommentStream | TokenKind::CommentDocKeyword => 0x008000,
         TokenKind::HereString | TokenKind::HereCharacter => 0x808080,
+        TokenKind::Header => 0x8000FF,
+        TokenKind::Position => 0xFF8000,
+        TokenKind::Deleted => 0x808040,
+        TokenKind::Added => 0x0080FF,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2379,6 +2383,10 @@ mod tests {
             (TokenKind::CommentDocKeyword, 0x008000),
             (TokenKind::HereString, 0x808080),
             (TokenKind::HereCharacter, 0x808080),
+            (TokenKind::Header, 0x8000FF),
+            (TokenKind::Position, 0xFF8000),
+            (TokenKind::Deleted, 0x808040),
+            (TokenKind::Added, 0x0080FF),
         ] {
             assert_eq!(fallback_token_color(kind, 0), color, "{kind:?}");
         }

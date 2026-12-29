@@ -532,6 +532,16 @@
   またいで状態を保持する。スコープ付き変数 $env:PATH は上流が : で分断するのに対し
   1 つの VARIABLE にまとめる独自拡張。同梱モデルでは type3 が空のため USER KEYWORDS は
   語彙追加時のみ発火する。上流の折りたたみや region コメントは対象外
+- Diff: LexerKind::Diff / tokenize_diff を追加し、上流 LexDiff の StyleForLine と同じ
+  行単位・無状態の判定で diff / Index: （COMMAND）、--- / +++ / *** / ==== / ? ヘッダ
+  （HEADER、--- / +++ / *** の数値かつ / を含まない位置行は POSITION）、@@ ... @@ や
+  先頭数字行（POSITION）、- / <（DELETED）、+ / >（ADDED）、!（COMMAND）、先頭空白以外の
+  自由文（Only in ... / Binary files ... differ 等、COMMENT）を色分けする。上流の
+  styles 7〜11（CHANGED / PATCH_ADD / PATCH_DELETE / REMOVED_PATCH_ADD /
+  REMOVED_PATCH_DELETE）は同梱 stylers.model.xml の diff 表に無いため、CHANGED（! 行）は
+  COMMAND、PATCH_ADD / PATCH_DELETE（++ / +-）は ADDED、REMOVED_PATCH_ADD /
+  REMOVED_PATCH_DELETE（-+ / --）は DELETED へ割り当てる独自差分。行末の CR/LF はトークン
+  範囲から除き、空行はトークンを出さない。上流の折りたたみ（fold）は対象外
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -558,9 +568,10 @@
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like の一部・
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like の一部、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
+  Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
 - bash は展開内の # コメントを CommentLine に分割するが、展開内のバッククォート内コメントとダブルクォート文字列/heredoc 内の展開色分けは未対応。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と

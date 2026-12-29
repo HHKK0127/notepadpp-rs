@@ -248,6 +248,14 @@ pub enum TokenKind {
     HereString,
     /// A PowerShell single-quoted here-string (`@'...'@`).
     HereCharacter,
+    /// A diff file header line (`--- a/file`, `+++ b/file`, `*** ...`, `====`).
+    Header,
+    /// A diff hunk position line (`@@ -1,3 +1,3 @@`).
+    Position,
+    /// A diff deleted line (`-...`, `<...`).
+    Deleted,
+    /// A diff added line (`+...`, `>...`).
+    Added,
 }
 
 impl TokenKind {
@@ -534,6 +542,10 @@ impl TokenKind {
             TokenKind::CommentDocKeyword => &["COMMENT DOC KEYWORD"],
             TokenKind::HereString => &["HERE STRING"],
             TokenKind::HereCharacter => &["HERE CHARACTER"],
+            TokenKind::Header => &["HEADER"],
+            TokenKind::Position => &["POSITION"],
+            TokenKind::Deleted => &["DELETED"],
+            TokenKind::Added => &["ADDED"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -923,6 +935,8 @@ pub enum LexerKind {
     Json,
     /// PowerShell: comments, here-strings, variables, cmdlets/keywords.
     PowerShell,
+    /// Diff: file headers, hunk positions, added/deleted lines, comments.
+    Diff,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1285,6 +1299,7 @@ impl Lexer {
             LexerKind::Batch => self.tokenize_batch(line, state),
             LexerKind::Cmake => self.tokenize_cmake(line, state),
             LexerKind::PowerShell => self.tokenize_powershell(line, state),
+            LexerKind::Diff => self.tokenize_diff(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4558,6 +4573,36 @@ impl Lexer {
         (tokens, state)
     }
 
+    /// Tokenize one line of a diff / patch file following Lexilla's
+    /// `LexDiff` (`StyleForLine`).
+    ///
+    /// Like upstream, each line receives a single style covering the whole
+    /// line and no state is carried across lines. `diff ` / `Index: ` lines
+    /// are `COMMAND`, `---` / `+++` / `***` / `====` / `? ` file markers are
+    /// `HEADER`, hunk positions (`@@ ... @@`, context-diff position markers,
+    /// `@...`, and lines starting with a digit) are `POSITION`, `-` / `<`
+    /// lines are `DELETED`, `+` / `>` lines are `ADDED`, `!` lines (upstream
+    /// `CHANGED`) are `COMMAND`, and other non-space-prefixed lines (such as
+    /// `Only in ...` or `Binary files ... differ`) are `COMMENT`. Context
+    /// lines starting with a space stay in the default style.
+    fn tokenize_diff(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let end = chars
+            .iter()
+            .rposition(|ch| !matches!(ch, '\r' | '\n'))
+            .map_or(0, |pos| pos + 1);
+        let mut tokens = Vec::new();
+        if end == 0 {
+            return (tokens, state);
+        }
+        let text: String = chars[..end].iter().collect();
+        let kind = diff_line_kind(&text);
+        if kind != TokenKind::Default {
+            tokens.push(Token::new(0, end, kind));
+        }
+        (tokens, state)
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -6166,6 +6211,94 @@ fn tokenize_embedded_with(
 /// highlighting) for languages without comments and without registered
 fn is_tag_name_start(ch: char) -> bool {
     ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()
+}
+
+/// Classify one diff line like Lexilla's `StyleForLine`.
+fn diff_line_kind(line: &str) -> TokenKind {
+    let chars: Vec<char> = line.chars().collect();
+    let at = |index: usize| chars.get(index).copied();
+    if line.starts_with("diff ") || line.starts_with("Index: ") {
+        return TokenKind::Command;
+    }
+    if line.starts_with("---") && at(3) != Some('-') {
+        // In a context diff, `---` appears in both headers and position
+        // markers. A bare `---` line matches upstream's newline case.
+        return match at(3) {
+            Some(' ') => {
+                if diff_atoi_nonzero(&chars[4..]) && !line.contains('/') {
+                    TokenKind::Position
+                } else {
+                    TokenKind::Header
+                }
+            }
+            None | Some('\r') | Some('\n') => TokenKind::Position,
+            _ => TokenKind::Deleted,
+        };
+    }
+    if line.starts_with("+++ ") {
+        // Upstream applies the same numeric/no-slash test as `--- ` lines.
+        return if diff_atoi_nonzero(&chars[4..]) && !line.contains('/') {
+            TokenKind::Position
+        } else {
+            TokenKind::Header
+        };
+    }
+    if line.starts_with("====") {
+        return TokenKind::Header;
+    }
+    if line.starts_with("***") {
+        return match at(3) {
+            Some(' ') if diff_atoi_nonzero(&chars[4..]) && !line.contains('/') => {
+                TokenKind::Position
+            }
+            Some('*') => TokenKind::Position,
+            _ => TokenKind::Header,
+        };
+    }
+    if line.starts_with("? ") {
+        return TokenKind::Header;
+    }
+    let first = at(0).unwrap_or('\0');
+    if first == '@' || first.is_ascii_digit() {
+        return TokenKind::Position;
+    }
+    if line.starts_with("++") || line.starts_with("+-") {
+        // Upstream styles `++` as PATCH_ADD and `+-` as PATCH_DELETE; the
+        // bundled diff styler table has no styles 7..11, so both fall back
+        // to the outer line marker (`ADDED`).
+        return TokenKind::Added;
+    }
+    if line.starts_with("-+") || line.starts_with("--") {
+        // REMOVED_PATCH_ADD / REMOVED_PATCH_DELETE fall back to DELETED.
+        return TokenKind::Deleted;
+    }
+    match first {
+        '-' | '<' => TokenKind::Deleted,
+        '+' | '>' => TokenKind::Added,
+        '!' => TokenKind::Command,
+        ' ' => TokenKind::Default,
+        _ => TokenKind::Comment,
+    }
+}
+
+/// Whether C `atoi`-style numeric text at the start is non-zero.
+fn diff_atoi_nonzero(chars: &[char]) -> bool {
+    let mut index = 0;
+    while index < chars.len() && chars[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if index < chars.len() && matches!(chars[index], '+' | '-') {
+        index += 1;
+    }
+    let mut value: u64 = 0;
+    while index < chars.len() {
+        let Some(digit) = chars[index].to_digit(10) else {
+            break;
+        };
+        value = value.saturating_mul(10).saturating_add(u64::from(digit));
+        index += 1;
+    }
+    value != 0
 }
 
 fn is_tag_name_char(ch: char) -> bool {
@@ -17182,6 +17315,175 @@ mod tests {
     }
 
     #[test]
+    fn diff_headers_positions_and_lines() {
+        let diff = lexer("diff");
+        let full_line = |line: &str, kind: TokenKind| {
+            vec![(kind, line.trim_end_matches(['\r', '\n']).to_string())]
+        };
+        // Commands: `diff ` (including `diff --git` / `diff --cc`) and
+        // Subversion's `Index: ` (with the required trailing space).
+        for line in ["diff --git a/x b/x", "diff --cc x", "Index: a/file"] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Command),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&diff, "Index:a/file"),
+            full_line("Index:a/file", TokenKind::Comment)
+        );
+
+        // File headers.
+        for line in [
+            "--- a/file",
+            "+++ b/file",
+            "--- /dev/null",
+            "+++ /dev/null",
+            "--- foo/bar 1,4 ----",
+            "--- 0,0 ----",
+            "*** a/file",
+            "====",
+            "? line",
+        ] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Header),
+                "{line}"
+            );
+        }
+
+        // Hunk positions (unified, context diff, and bare markers).
+        for line in [
+            "@@ -1,3 +1,3 @@",
+            "@ custom",
+            "1,3c1,3",
+            "---",
+            "--- 1,4 ----",
+            "+++ 1,4 ----",
+            "*** 1,4 ****",
+            "****",
+        ] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Position),
+                "{line}"
+            );
+        }
+
+        // Added, deleted, changed, and patch-prefix fallbacks.
+        for line in ["+added", ">added", "++ patch add", "+- patch delete"] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Added),
+                "{line}"
+            );
+        }
+        for line in ["-deleted", "<deleted", "-- removed add", "-+ removed add"] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Deleted),
+                "{line}"
+            );
+        }
+        // Upstream CHANGED has no WordsStyle in the bundled diff table, so it
+        // maps to COMMAND.
+        assert_eq!(
+            tokens_of(&diff, "!changed"),
+            full_line("!changed", TokenKind::Command)
+        );
+
+        // Free-form leading comments and `===` (not `====`).
+        for line in ["Only in a: b", "Binary files a and b differ", "==="] {
+            assert_eq!(
+                tokens_of(&diff, line),
+                full_line(line, TokenKind::Comment),
+                "{line}"
+            );
+        }
+        // `---x` has a fourth character `x`, so upstream treats it as a
+        // deleted line (`SCE_DIFF_DELETED`).
+        assert_eq!(
+            tokens_of(&diff, "---x"),
+            full_line("---x", TokenKind::Deleted)
+        );
+
+        // Context lines and blank lines stay default (no tokens).
+        for line in [" context", "   ", "", "\r\n"] {
+            assert!(tokens_of(&diff, line).is_empty(), "{line:?}");
+        }
+        // Trailing CR/LF is not part of the token range.
+        assert_eq!(
+            token_texts(
+                "diff --git a/x b/x\r\n",
+                &diff
+                    .tokenize_line("diff --git a/x b/x\r\n", LexState::default())
+                    .0
+            ),
+            vec![(TokenKind::Command, "diff --git a/x b/x".to_string())]
+        );
+        // No state is carried between lines (multiple-file diff).
+        let mut state = LexState::default();
+        let mut kinds = Vec::new();
+        for line in [
+            "diff --git a/a b/a",
+            "--- a/a",
+            "+++ b/a",
+            "@@ -1 +1 @@",
+            "-old",
+            "+new",
+            " context",
+            "diff --git a/b b/b",
+            "Binary files a/b and b/b differ",
+        ] {
+            let (tokens, next) = diff.tokenize_line(line, state);
+            state = next;
+            kinds.push(tokens.first().map(|token| token.kind));
+        }
+        assert_eq!(
+            kinds,
+            vec![
+                Some(TokenKind::Command),
+                Some(TokenKind::Header),
+                Some(TokenKind::Header),
+                Some(TokenKind::Position),
+                Some(TokenKind::Deleted),
+                Some(TokenKind::Added),
+                None,
+                Some(TokenKind::Command),
+                Some(TokenKind::Comment),
+            ]
+        );
+    }
+
+    #[test]
+    fn diff_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let diff = table.lexer("diff").expect("diff styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Command, "COMMAND", 0x0000FF),
+            (TokenKind::Header, "HEADER", 0x8000FF),
+            (TokenKind::Position, "POSITION", 0xFF8000),
+            (TokenKind::Deleted, "DELETED", 0x808040),
+            (TokenKind::Added, "ADDED", 0x0080FF),
+        ] {
+            let resolved = diff
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        assert_eq!(
+            lexer("diff")
+                .tokenize_line("+x", LexState::default())
+                .0
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn comment_syntax_drives_lexer_family() {
         // Languages whose tokenizer is picked from their comment syntax.
         for name in [
@@ -17203,6 +17505,7 @@ mod tests {
             "makefile",
             "batch",
             "cmake",
+            "diff",
             "ruby",
             "perl",
             "r",
