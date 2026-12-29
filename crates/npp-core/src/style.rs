@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use crate::lexer::TokenKind;
+
 pub const FONTSTYLE_BOLD: u8 = 1;
 pub const FONTSTYLE_ITALIC: u8 = 2;
 pub const FONTSTYLE_UNDERLINE: u8 = 4;
@@ -98,6 +100,26 @@ impl LexerStyle {
     /// slightly different style names lexers use).
     pub fn first_of(&self, names: &[&str]) -> Option<&StyleDef> {
         names.iter().find_map(|name| self.style_by_name(name))
+    }
+
+    /// Resolve a token kind to its style, preferring the `<WordsStyle>` whose
+    /// `keywordClass` matches the token's keyword class (`instre1`, `type1`,
+    /// …) and falling back to the conventional style names.
+    ///
+    /// For HTML/CSS tables `keywordClass` labels non-keyword styles (e.g.
+    /// HTML `TAG` is `instre1`, CSS `PSEUDOCLASS` is `instre2`), so callers
+    /// must pass the dedicated kinds those tokenizers emit (`Tag`, `Pseudo`,
+    /// `PseudoElement`, …) rather than `Keyword`.
+    pub fn style_for_kind(&self, kind: TokenKind) -> Option<&StyleDef> {
+        if let Some(class) = kind.keyword_class()
+            && let Some(style) = self
+                .styles
+                .iter()
+                .find(|style| style.keyword_class.as_deref() == Some(class))
+        {
+            return Some(style);
+        }
+        self.first_of(kind.style_names())
     }
 
     /// Apply user overrides (from the Style Configurator) to this lexer.
@@ -390,6 +412,54 @@ mod tests {
     }
 
     #[test]
+    fn style_for_kind_prefers_keyword_class_styles() {
+        let table = StyleTable::embedded();
+        let rust = table.lexer("rust").unwrap();
+        for (kind, name) in [
+            (TokenKind::Keyword, "KEYWORDS 1"),
+            (TokenKind::Keyword2, "KEYWORDS 2"),
+            (TokenKind::Type, "KEYWORDS 3"),
+            (TokenKind::Type2, "KEYWORDS 4"),
+            (TokenKind::Type3, "KEYWORDS 5"),
+            (TokenKind::Type4, "KEYWORDS 6"),
+            (TokenKind::Type5, "KEYWORDS 7"),
+        ] {
+            assert_eq!(
+                rust.style_for_kind(kind).map(|s| s.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
+        let lua = table.lexer("lua").unwrap();
+        assert_eq!(
+            lua.style_for_kind(TokenKind::Keyword2)
+                .map(|s| s.name.as_str()),
+            Some("FUNC1")
+        );
+        assert_eq!(
+            lua.style_for_kind(TokenKind::Type).map(|s| s.name.as_str()),
+            Some("FUNC2")
+        );
+        assert_eq!(
+            lua.style_for_kind(TokenKind::Type5)
+                .map(|s| s.name.as_str()),
+            Some("USER KEYWORDS 3")
+        );
+        // Fallback to the conventional names when no style declares the
+        // keyword class.
+        let cpp = table.lexer("cpp").unwrap();
+        assert_eq!(
+            cpp.style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("INSTRUCTION WORD")
+        );
+        assert_eq!(
+            cpp.style_for_kind(TokenKind::Type).map(|s| s.name.as_str()),
+            Some("TYPE WORD")
+        );
+    }
+
+    #[test]
     fn global_styles_are_parsed() {
         let table = StyleTable::embedded();
         assert!(!table.globals().is_empty());
@@ -431,6 +501,48 @@ mod tests {
         assert!(style.first_of(&["COMMENT LINE"]).is_some());
         assert!(style.first_of(&["NUMBER"]).is_some());
         assert!(style.default_style().is_some());
+        // UDL styles have no `keywordClass`, so `style_for_kind` falls back
+        // to the alias-normalised style names.
+        assert_eq!(
+            style
+                .style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORDS1")
+        );
+    }
+
+    #[test]
+    fn keyword_class_for_non_keyword_markup_and_css_tables() {
+        let table = StyleTable::embedded();
+        // HTML/CSS assign `keywordClass` to non-keyword styles, but their
+        // tokenizers emit the dedicated token kinds; keep that behaviour
+        // pinned so a future `Keyword`-producing change is caught.
+        let html = table.lexer("html").unwrap();
+        assert_eq!(
+            html.style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("TAG")
+        );
+        assert_eq!(
+            html.style_for_kind(TokenKind::Tag).map(|s| s.name.as_str()),
+            Some("TAG")
+        );
+        let css = table.lexer("css").unwrap();
+        assert_eq!(
+            css.style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("IDENTIFIER")
+        );
+        assert_eq!(
+            css.style_for_kind(TokenKind::LegacyPseudoElement)
+                .map(|s| s.name.as_str()),
+            Some("LEGACY PSEUDOELEMENT")
+        );
+        assert_eq!(
+            css.style_for_kind(TokenKind::Type5)
+                .map(|s| s.name.as_str()),
+            Some("LEGACY PSEUDOELEMENT")
+        );
     }
 
     #[test]

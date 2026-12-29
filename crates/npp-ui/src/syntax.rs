@@ -48,11 +48,8 @@ impl<'a> SyntaxStyles<'a> {
             Embedded::None => None,
         };
         embedded_style
-            .and_then(|style| style.first_of(kind.style_names()))
-            .or_else(|| {
-                self.base
-                    .and_then(|style| style.first_of(kind.style_names()))
-            })
+            .and_then(|style| style.style_for_kind(kind))
+            .or_else(|| self.base.and_then(|style| style.style_for_kind(kind)))
     }
 }
 
@@ -147,6 +144,30 @@ mod tests {
                 .style(TokenKind::Entity, Embedded::Php)
                 .map(|s| s.name.as_str()),
             Some("ENTITY")
+        );
+    }
+
+    #[test]
+    fn keyword_classes_resolve_against_document_styles() {
+        let rust = StyleTable::embedded().lexer("rust").expect("rust style");
+        let styles = SyntaxStyles::new(Some(rust), None);
+        assert_eq!(
+            styles
+                .style(TokenKind::Keyword, Embedded::None)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORDS 1")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Keyword2, Embedded::None)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORDS 2")
+        );
+        assert_eq!(
+            styles
+                .style(TokenKind::Type5, Embedded::None)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORDS 7")
         );
     }
 

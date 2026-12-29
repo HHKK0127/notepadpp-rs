@@ -389,6 +389,17 @@
   文字列を BACKTICKS、単一引用符文字列（複数行継続を含む）を CHARACTER として色分けする。
   `.` 直後のメソッド呼び出し（`obj.class` 等）はキーワード扱いせず pending 名も立てない。
   `$!` / `$~` / `$1` / `$-w` などの特殊グローバルも GLOBAL として扱う
+- キーワードクラスは WordsStyle の keywordClass 属性（instre1 / instre2 / type1〜type8 /
+  substyle1〜substyle8）で解決し、対応が無い場合のみ従来のスタイル名候補へフォールバックする。
+  type5〜type8 は独立した TokenKind（Type5〜Type8）として保持する。これにより Rust
+  （KEYWORDS 1〜7）、Lua（FUNC1〜3 / USER KEYWORDS 1〜8）、Go（PREDECLARED
+  IDENTIFIERS）、SQL（USER1 / KEYWORD2）、Ruby（INSTRUCTION）、MSSQL（STATEMENT /
+  DATA TYPE / SYSTEM TABLE / GLOBAL / FUNCTION / SYSTEM STORED PROC）、JSON
+  （LD KEYWORD）等の言語別キーワードクラスが正しいスタイルで描画される（実際に語が
+  入っているクラスは langs.model.xml の定義による。HTML/CSS は keywordClass を
+  TAG / IDENTIFIER / PSEUDOCLASS 等の非キーワード用途に使い、専用 TokenKind を
+  発行するため影響しない）。Go は上流の _lexerID が cpp でも専用の go スタイル表を
+  引くよう Language::lexer() の対応を追加した
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
@@ -404,9 +415,10 @@
   Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。言語別の演算子・型の細かな色分け、
-  CSS（SCSS/Less 等）以外の専用レクサー状態は未対応。HTML/XML の = は OPERATOR
-  スタイルが無いため既定色、ENTITY 色は既定色 (000000) のまま
+- Lexilla の完全移植ではなく行単位トークナイザ。言語固有の特殊トークン（Rust の
+  LIFETIME / MACRO、Perl の変数・補間類、Shell の PARAM / HERE DELIM、CSS 以外の
+  専用レクサー状態等）は未対応。HTML/XML の = は OPERATOR スタイルが無いため既定色、
+  ENTITY は前景色 (000000) と斜体のみで背景色 (FEFDE0) は描画しない
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）

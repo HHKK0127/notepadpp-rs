@@ -1329,7 +1329,14 @@ fn highlight_code_segments(
 fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
     match kind {
         TokenKind::Keyword | TokenKind::Keyword2 => 0x0000FF,
-        TokenKind::Type | TokenKind::Type2 | TokenKind::Type3 | TokenKind::Type4 => 0x8000FF,
+        TokenKind::Type
+        | TokenKind::Type2
+        | TokenKind::Type3
+        | TokenKind::Type4
+        | TokenKind::Type5
+        | TokenKind::Type6
+        | TokenKind::Type7
+        | TokenKind::Type8 => 0x8000FF,
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
         TokenKind::String
@@ -2093,13 +2100,13 @@ mod tests {
             .expect("javascript style");
         assert_eq!(
             js_style
-                .first_of(TokenKind::TemplateString.style_names())
+                .style_for_kind(TokenKind::TemplateString)
                 .map(|style| style.name.as_str()),
             Some("TEMPLATE LIT. (CLIENT)")
         );
         assert_eq!(
             js_style
-                .first_of(TokenKind::Operator.style_names())
+                .style_for_kind(TokenKind::Operator)
                 .map(|style| style.name.as_str()),
             Some("SYMBOLS")
         );
@@ -2150,7 +2157,7 @@ mod tests {
         ] {
             assert_eq!(
                 php_style
-                    .first_of(kind.style_names())
+                    .style_for_kind(kind)
                     .map(|style| style.name.as_str()),
                 Some(style)
             );
@@ -2207,6 +2214,14 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
         assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
+        for kind in [
+            TokenKind::Type5,
+            TokenKind::Type6,
+            TokenKind::Type7,
+            TokenKind::Type8,
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), 0x8000FF, "{kind:?}");
+        }
 
         // Known languages with unresolved token kinds keep the default color.
         let rust_style = StyleTable::embedded().lexer("rust").expect("rust style");
@@ -2224,7 +2239,11 @@ mod tests {
             &rust_styles,
             0x123456,
         );
-        assert_ne!(keyword, 0);
+        let rust_keyword = rust_style
+            .style_for_kind(TokenKind::Keyword)
+            .and_then(|style| style.fg_color)
+            .expect("rust keyword color");
+        assert_eq!(keyword, theme::adapt_syntax_color(rust_keyword));
 
         // Embedded HTML fence tokens resolve against the CSS / JavaScript
         // style tables rather than the enclosing HTML table.

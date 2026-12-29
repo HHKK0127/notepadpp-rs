@@ -27,10 +27,14 @@ pub enum TokenKind {
     Keyword2,
     /// A type keyword (`type1`).
     Type,
-    /// Secondary type keyword lists (`type2`..`type4`).
+    /// Secondary type keyword lists (`type2`..`type8`).
     Type2,
     Type3,
     Type4,
+    Type5,
+    Type6,
+    Type7,
+    Type8,
     /// A keyword from one of the `substyle1`..`substyle8` lists (1-based).
     Substyle(u8),
     /// A preprocessor directive (`#include`, `#define`, …).
@@ -138,6 +142,38 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// Keyword class (`instre1`, `instre2`, `type1`..`type8`,
+    /// `substyle1`..`substyle8`) that produced this token kind, matched
+    /// against each `<WordsStyle>`'s `keywordClass` attribute.
+    ///
+    /// HTML/CSS reuse `keywordClass` for non-keyword styles (HTML `TAG` /
+    /// `SGML COMMAND`, CSS `IDENTIFIER` / `PSEUDOCLASS` / `PSEUDOELEMENT`),
+    /// but their tokenizers emit dedicated token kinds (`Tag`, `Identifier`,
+    /// `Pseudo`, …) instead of `Keyword` / `Keyword2`.
+    pub fn keyword_class(self) -> Option<&'static str> {
+        match self {
+            TokenKind::Keyword => Some("instre1"),
+            TokenKind::Keyword2 => Some("instre2"),
+            TokenKind::Type => Some("type1"),
+            TokenKind::Type2 => Some("type2"),
+            TokenKind::Type3 => Some("type3"),
+            TokenKind::Type4 => Some("type4"),
+            TokenKind::Type5 => Some("type5"),
+            TokenKind::Type6 => Some("type6"),
+            TokenKind::Type7 => Some("type7"),
+            TokenKind::Type8 => Some("type8"),
+            TokenKind::Substyle(1) => Some("substyle1"),
+            TokenKind::Substyle(2) => Some("substyle2"),
+            TokenKind::Substyle(3) => Some("substyle3"),
+            TokenKind::Substyle(4) => Some("substyle4"),
+            TokenKind::Substyle(5) => Some("substyle5"),
+            TokenKind::Substyle(6) => Some("substyle6"),
+            TokenKind::Substyle(7) => Some("substyle7"),
+            TokenKind::Substyle(8) => Some("substyle8"),
+            _ => None,
+        }
+    }
+
     /// Candidate `WordsStyle` names (in priority order) for this kind.
     pub fn style_names(self) -> &'static [&'static str] {
         match self {
@@ -178,6 +214,16 @@ impl TokenKind {
                 "TYPE WORD",
                 "KEYWORDS",
             ],
+            TokenKind::Type5 => &[
+                "KEYWORDS 7",
+                "KEYWORD 6",
+                "TYPE WORD 5",
+                "TYPE WORD",
+                "KEYWORDS",
+            ],
+            TokenKind::Type6 => &["TYPE WORD 6", "KEYWORD 7", "TYPE WORD", "KEYWORDS"],
+            TokenKind::Type7 => &["TYPE WORD 7", "TYPE WORD", "KEYWORDS"],
+            TokenKind::Type8 => &["TYPE WORD 8", "TYPE WORD", "KEYWORDS"],
             TokenKind::Substyle(1) => &[
                 "BUILTIN OBJECTS",
                 "USER TAGS1",
@@ -561,6 +607,10 @@ pub struct Lexer {
     types2: HashSet<String>,
     types3: HashSet<String>,
     types4: HashSet<String>,
+    types5: HashSet<String>,
+    types6: HashSet<String>,
+    types7: HashSet<String>,
+    types8: HashSet<String>,
     preprocessor: HashSet<String>,
     comment_line: Option<String>,
     comment_start: Option<String>,
@@ -650,6 +700,10 @@ impl Lexer {
         let mut types2 = HashSet::new();
         let mut types3 = HashSet::new();
         let mut types4 = HashSet::new();
+        let mut types5 = HashSet::new();
+        let mut types6 = HashSet::new();
+        let mut types7 = HashSet::new();
+        let mut types8 = HashSet::new();
         let mut substyles: [HashSet<String>; 8] = std::array::from_fn(|_| HashSet::new());
         for (class, words) in language.keywords() {
             let target = match class.as_str() {
@@ -659,9 +713,10 @@ impl Lexer {
                 "type2" => &mut types2,
                 "type3" => &mut types3,
                 "type4" => &mut types4,
-                // `type5`..`type8` are fold/directive keywords; colour them as
-                // type words so they are still highlighted.
-                "type5" | "type6" | "type7" | "type8" => &mut types,
+                "type5" => &mut types5,
+                "type6" => &mut types6,
+                "type7" => &mut types7,
+                "type8" => &mut types8,
                 "substyle1" => &mut substyles[0],
                 "substyle2" => &mut substyles[1],
                 "substyle3" => &mut substyles[2],
@@ -706,6 +761,10 @@ impl Lexer {
             types2,
             types3,
             types4,
+            types5,
+            types6,
+            types7,
+            types8,
             preprocessor: HashSet::new(),
             comment_line: language.comment_line().map(str::to_string),
             comment_start: language.comment_start().map(str::to_string),
@@ -771,6 +830,10 @@ impl Lexer {
             .chain(self.types2.iter())
             .chain(self.types3.iter())
             .chain(self.types4.iter())
+            .chain(self.types5.iter())
+            .chain(self.types6.iter())
+            .chain(self.types7.iter())
+            .chain(self.types8.iter())
             .map(String::as_str)
     }
 
@@ -797,6 +860,10 @@ impl Lexer {
             types2: HashSet::new(),
             types3: HashSet::new(),
             types4: HashSet::new(),
+            types5: HashSet::new(),
+            types6: HashSet::new(),
+            types7: HashSet::new(),
+            types8: HashSet::new(),
             preprocessor: HashSet::new(),
             comment_line: udl.comment_line.clone(),
             comment_start: udl.comment_start.clone(),
@@ -1751,6 +1818,14 @@ impl Lexer {
                         TokenKind::Type3
                     } else if self.types4.contains(&lookup) {
                         TokenKind::Type4
+                    } else if self.types5.contains(&lookup) {
+                        TokenKind::Type5
+                    } else if self.types6.contains(&lookup) {
+                        TokenKind::Type6
+                    } else if self.types7.contains(&lookup) {
+                        TokenKind::Type7
+                    } else if self.types8.contains(&lookup) {
+                        TokenKind::Type8
                     } else if let Some(index) =
                         self.substyles.iter().position(|set| set.contains(&lookup))
                     {
@@ -2293,8 +2368,8 @@ impl Lexer {
                         .iter()
                         .collect::<String>()
                         .to_ascii_lowercase();
-                    // CSS's `type5` list (legacy pseudo-elements) is loaded
-                    // into `types`; CSS has no `type1` entries.
+                    // CSS's `type5` list holds legacy pseudo-elements and
+                    // `type3` the known pseudo-elements.
                     let kind = if double {
                         if self.types3.contains(&name) {
                             TokenKind::PseudoElement
@@ -2303,7 +2378,7 @@ impl Lexer {
                         }
                     } else if self.keywords2.contains(&name) {
                         TokenKind::Pseudo
-                    } else if self.types.contains(&name) {
+                    } else if self.types5.contains(&name) {
                         TokenKind::LegacyPseudoElement
                     } else {
                         TokenKind::UnknownPseudo
@@ -6101,6 +6176,113 @@ mod tests {
     }
 
     #[test]
+    fn keyword_classes_resolve_to_language_styles() {
+        use crate::style::StyleTable;
+        let table = StyleTable::embedded();
+        let rust = table.lexer("rust").expect("rust styles");
+        for (kind, name) in [
+            (TokenKind::Keyword, "KEYWORDS 1"),
+            (TokenKind::Keyword2, "KEYWORDS 2"),
+            (TokenKind::Type, "KEYWORDS 3"),
+            (TokenKind::Type2, "KEYWORDS 4"),
+            (TokenKind::Type3, "KEYWORDS 5"),
+            (TokenKind::Type4, "KEYWORDS 6"),
+            (TokenKind::Type5, "KEYWORDS 7"),
+        ] {
+            assert_eq!(
+                rust.style_for_kind(kind).map(|s| s.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
+        let rust_lexer = lexer("rust");
+        let kinds = tokens_of(&rust_lexer, "fn main() { let x: i32 = 1; }");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "fn".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Keyword2, "i32".into())),
+            "{kinds:?}"
+        );
+
+        let go_lang = crate::language::Language::from_name("go");
+        assert_eq!(go_lang.lexer(), "go");
+        let go = table.lexer(go_lang.lexer()).expect("go styles");
+        assert_eq!(
+            go.style_for_kind(TokenKind::Keyword2)
+                .map(|s| s.name.as_str()),
+            Some("PREDECLARED IDENTIFIERS")
+        );
+        assert_eq!(
+            go.style_for_kind(TokenKind::Type).map(|s| s.name.as_str()),
+            Some("TYPE WORD")
+        );
+        let go_lexer = Lexer::for_language(go_lang).expect("go lexer");
+        let kinds = tokens_of(&go_lexer, "append");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword2, "append".into())),
+            "{kinds:?}"
+        );
+
+        let lua = table.lexer("lua").expect("lua styles");
+        for (kind, name) in [
+            (TokenKind::Keyword, "INSTRUCTION WORD"),
+            (TokenKind::Keyword2, "FUNC1"),
+            (TokenKind::Type, "FUNC2"),
+            (TokenKind::Type2, "FUNC3"),
+            (TokenKind::Type3, "USER KEYWORDS 1"),
+            (TokenKind::Type4, "USER KEYWORDS 2"),
+            (TokenKind::Type5, "USER KEYWORDS 3"),
+            (TokenKind::Type6, "USER KEYWORDS 4"),
+            (TokenKind::Substyle(1), "USER KEYWORDS 5"),
+        ] {
+            assert_eq!(
+                lua.style_for_kind(kind).map(|s| s.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
+
+        let sql = table.lexer("sql").expect("sql styles");
+        assert_eq!(
+            sql.style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORD")
+        );
+        assert_eq!(
+            sql.style_for_kind(TokenKind::Keyword2)
+                .map(|s| s.name.as_str()),
+            Some("USER1")
+        );
+        assert_eq!(
+            sql.style_for_kind(TokenKind::Type3)
+                .map(|s| s.name.as_str()),
+            Some("KEYWORD2")
+        );
+
+        let ruby = table.lexer("ruby").expect("ruby styles");
+        assert_eq!(
+            ruby.style_for_kind(TokenKind::Keyword)
+                .map(|s| s.name.as_str()),
+            Some("INSTRUCTION")
+        );
+        let python = table.lexer("python").expect("python styles");
+        assert_eq!(
+            python
+                .style_for_kind(TokenKind::Keyword2)
+                .map(|s| s.name.as_str()),
+            Some("BUILTINS")
+        );
+        let json = table.lexer("json").expect("json styles");
+        assert_eq!(
+            json.style_for_kind(TokenKind::Keyword2)
+                .map(|s| s.name.as_str()),
+            Some("LD KEYWORD")
+        );
+    }
+
+    #[test]
     fn cpp_keywords_comments_and_strings() {
         let lexer = lexer("cpp");
         let kinds = tokens_of(&lexer, "int x = 42; // hi");
@@ -6201,6 +6383,10 @@ mod tests {
             types2: HashSet::new(),
             types3: HashSet::new(),
             types4: HashSet::new(),
+            types5: HashSet::new(),
+            types6: HashSet::new(),
+            types7: HashSet::new(),
+            types8: HashSet::new(),
             preprocessor: HashSet::new(),
             comment_line: None,
             comment_start: None,
