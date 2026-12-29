@@ -1380,6 +1380,10 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::InstanceVar | TokenKind::ClassVar | TokenKind::Symbol => default_rgb,
         TokenKind::Lifetime => 0x007F7F,
         TokenKind::Macro => 0x7F7F00,
+        TokenKind::PerlScalar => 0xFF8000,
+        TokenKind::PerlArray => 0xCF34CF,
+        TokenKind::PerlHash => 0x8080C0,
+        TokenKind::PerlSymbolTable => 0xFF0000,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2226,6 +2230,13 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::HereQ, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::Lifetime, 0), 0x007F7F);
         assert_eq!(fallback_token_color(TokenKind::Macro, 0), 0x7F7F00);
+        assert_eq!(fallback_token_color(TokenKind::PerlScalar, 0), 0xFF8000);
+        assert_eq!(fallback_token_color(TokenKind::PerlArray, 0), 0xCF34CF);
+        assert_eq!(fallback_token_color(TokenKind::PerlHash, 0), 0x8080C0);
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlSymbolTable, 0),
+            0xFF0000
+        );
         for kind in [
             TokenKind::Type5,
             TokenKind::Type6,

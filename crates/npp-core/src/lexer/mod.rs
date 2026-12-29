@@ -152,6 +152,14 @@ pub enum TokenKind {
     Lifetime,
     /// A Rust macro name (`println!`, `vec!`, `macro_rules!`).
     Macro,
+    /// A Perl scalar variable (`$name`, `$_`, `$1`, `$Foo::Bar`).
+    PerlScalar,
+    /// A Perl array variable (`@name`, `@_`).
+    PerlArray,
+    /// A Perl hash variable (`%name`, `%ENV`).
+    PerlHash,
+    /// A Perl symbol table / typeglob (`*glob`, `*STDOUT`).
+    PerlSymbolTable,
 }
 
 impl TokenKind {
@@ -380,6 +388,10 @@ impl TokenKind {
             TokenKind::Symbol => &["SYMBOL"],
             TokenKind::Lifetime => &["LIFETIME"],
             TokenKind::Macro => &["MACRO"],
+            TokenKind::PerlScalar => &["SCALAR"],
+            TokenKind::PerlArray => &["ARRAY"],
+            TokenKind::PerlHash => &["HASH"],
+            TokenKind::PerlSymbolTable => &["SYMBOL TABLE"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -752,6 +764,9 @@ pub struct Lexer {
     /// Whether bash-specific syntax (parameters, dedicated heredoc styles,
     /// backtick command substitution) is recognised.
     bash_mode: bool,
+    /// Whether Perl sigil variables (`$scalar`, `@array`, `%hash`, `*glob`)
+    /// are recognised.
+    perl_mode: bool,
 }
 
 impl Lexer {
@@ -894,6 +909,7 @@ impl Lexer {
             r_mode: language.name() == "r",
             ruby_mode: language.name() == "ruby",
             bash_mode: language.lexer() == "bash" || language.name() == "bash",
+            perl_mode: language.name() == "perl",
         })
     }
 
@@ -976,6 +992,7 @@ impl Lexer {
             r_mode: false,
             ruby_mode: false,
             bash_mode: false,
+            perl_mode: false,
         }
     }
 
@@ -1665,6 +1682,16 @@ impl Lexer {
                 }
             }
 
+            // Perl sigil variables (`$scalar`, `@array`, `%hash`, `*glob`).
+            if self.perl_mode
+                && let Some((end, kind)) = scan_perl_variable(&chars, i, prev_value)
+            {
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                prev_value = true;
+                continue;
+            }
+
             // Strings / chars / template literals.
             let is_template =
                 c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
@@ -2265,6 +2292,9 @@ impl Lexer {
             if is_operator(c) {
                 let mut j = i + 1;
                 while j < n && is_operator(chars[j]) {
+                    if self.perl_mode && scan_perl_variable(&chars, j, false).is_some() {
+                        break;
+                    }
                     j += 1;
                 }
                 let last = chars[j - 1];
@@ -4545,6 +4575,198 @@ fn scan_d_token_string(chars: &[char], delim_at: usize) -> Option<usize> {
     None
 }
 
+/// Scan a Perl package-qualified identifier at `start` (`name`, `Foo::Bar`,
+/// or `::Foo`). Returns the end index, or `None` when no identifier starts
+/// there.
+fn scan_perl_qualified_identifier(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    if chars.get(j) == Some(&':') && chars.get(j + 1) == Some(&':') {
+        if !chars.get(j + 2).is_some_and(|ch| is_ident_start(*ch)) {
+            return None;
+        }
+        j += 2;
+    } else if !chars.get(j).is_some_and(|ch| is_ident_start(*ch)) {
+        return None;
+    }
+    j += 1;
+    while j < n && is_ident_continue(chars[j]) {
+        j += 1;
+    }
+    loop {
+        if chars.get(j) == Some(&':')
+            && chars.get(j + 1) == Some(&':')
+            && chars.get(j + 2).is_some_and(|ch| is_ident_start(*ch))
+        {
+            j += 3;
+            while j < n && is_ident_continue(chars[j]) {
+                j += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(j)
+}
+
+/// Scan `$` dereference sigils followed by a qualified name (`@$ref`,
+/// `%$hashref`). Returns the end index when a name follows.
+fn scan_perl_deref_name(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j < n && chars[j] == '$' {
+        j += 1;
+    }
+    if j == start {
+        return None;
+    }
+    scan_perl_qualified_identifier(chars, j)
+}
+
+/// Whether `c` is one of the punctuation characters in Perl special scalar
+/// variables (`$?`, `$@`, `$!`, `$&`, `$$`, `$"`, ...).
+fn is_perl_scalar_special(c: char) -> bool {
+    matches!(
+        c,
+        '?' | '@'
+            | '!'
+            | '&'
+            | '`'
+            | '\''
+            | '"'
+            | '/'
+            | '\\'
+            | ','
+            | ';'
+            | '.'
+            | '='
+            | '-'
+            | '~'
+            | '+'
+            | ':'
+            | '*'
+            | '<'
+            | '>'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '%'
+            | '|'
+            | '^'
+    )
+}
+
+/// Scan a Perl sigil variable at `i` (`$scalar`, `@array`, `%hash`, `*glob`)
+/// and return `(end, kind)`. `prev_value` disambiguates `%` and `*` operators
+/// that follow a value. Returns `None` for bare sigils and operators.
+fn scan_perl_variable(chars: &[char], i: usize, prev_value: bool) -> Option<(usize, TokenKind)> {
+    let n = chars.len();
+    let sigil = *chars.get(i)?;
+    let next = *chars.get(i + 1)?;
+    match sigil {
+        '$' => {
+            if next == '{' {
+                // `${name}`: style the sigil; the brace stays an operator.
+                return Some((i + 1, TokenKind::PerlScalar));
+            }
+            if next == '#' {
+                let mut end = i + 2;
+                if chars.get(end).is_some_and(|ch| is_ident_start(*ch))
+                    && let Some(qualified) = scan_perl_qualified_identifier(chars, end)
+                {
+                    end = qualified;
+                }
+                return Some((end, TokenKind::PerlScalar));
+            }
+            if next.is_ascii_digit() {
+                let mut j = i + 2;
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                return Some((j, TokenKind::PerlScalar));
+            }
+            if next == '$' {
+                let mut j = i + 1;
+                while j < n && chars[j] == '$' {
+                    j += 1;
+                }
+                if chars.get(j).is_some_and(|ch| is_ident_start(*ch))
+                    && let Some(end) = scan_perl_qualified_identifier(chars, j)
+                {
+                    j = end;
+                }
+                return Some((j, TokenKind::PerlScalar));
+            }
+            if next == '^' {
+                if chars.get(i + 2).is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                    return Some((i + 3, TokenKind::PerlScalar));
+                }
+                return None;
+            }
+            if let Some(end) = scan_perl_qualified_identifier(chars, i + 1) {
+                return Some((end, TokenKind::PerlScalar));
+            }
+            if is_perl_scalar_special(next) {
+                return Some((i + 2, TokenKind::PerlScalar));
+            }
+            None
+        }
+        '@' if next != '{' && next != '[' => {
+            if let Some(end) = scan_perl_qualified_identifier(chars, i + 1) {
+                return Some((end, TokenKind::PerlArray));
+            }
+            if next == '$'
+                && let Some(end) = scan_perl_deref_name(chars, i + 1)
+            {
+                return Some((end, TokenKind::PerlArray));
+            }
+            if matches!(next, '+' | '-') {
+                return Some((i + 2, TokenKind::PerlArray));
+            }
+            None
+        }
+        '%' if !prev_value => {
+            if next == '{' {
+                return Some((i + 1, TokenKind::PerlHash));
+            }
+            if let Some(end) = scan_perl_qualified_identifier(chars, i + 1) {
+                return Some((end, TokenKind::PerlHash));
+            }
+            if next == '$'
+                && let Some(end) = scan_perl_deref_name(chars, i + 1)
+            {
+                return Some((end, TokenKind::PerlHash));
+            }
+            if next == '^' {
+                if chars.get(i + 2).is_some_and(|ch| ch.is_ascii_alphabetic()) {
+                    return Some((i + 3, TokenKind::PerlHash));
+                }
+                return None;
+            }
+            if matches!(next, '!' | '+' | '-') {
+                return Some((i + 2, TokenKind::PerlHash));
+            }
+            None
+        }
+        '*' if !prev_value && !(i > 0 && chars[i - 1] == '*') => {
+            if let Some(end) = scan_perl_qualified_identifier(chars, i + 1) {
+                return Some((end, TokenKind::PerlSymbolTable));
+            }
+            if next == '{' {
+                return Some((i + 1, TokenKind::PerlSymbolTable));
+            }
+            if next == '$'
+                && let Some(end) = scan_perl_deref_name(chars, i + 1)
+            {
+                return Some((end, TokenKind::PerlSymbolTable));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Whether `chars` begins with `word` followed by end-of-line or whitespace.
 fn starts_with_word(chars: &[char], at: usize, word: &str) -> bool {
     if !starts_with(chars, at, word) {
@@ -6722,6 +6944,240 @@ mod tests {
     }
 
     #[test]
+    fn perl_variables_use_dedicated_styles() {
+        let perl = lexer("perl");
+        let kinds = tokens_of(&perl, "my ($scalar, @array, %hash, *glob) = @_;");
+        for (kind, text) in [
+            (TokenKind::PerlScalar, "$scalar"),
+            (TokenKind::PerlArray, "@array"),
+            (TokenKind::PerlHash, "%hash"),
+            (TokenKind::PerlSymbolTable, "*glob"),
+            (TokenKind::PerlArray, "@_"),
+        ] {
+            assert!(
+                kinds.contains(&(kind, text.to_string())),
+                "{text}: {kinds:?}"
+            );
+        }
+
+        // Special variables, array last-index syntax, and package-qualified
+        // identifiers follow the upstream LexPerl classification.
+        let kinds = tokens_of(
+            &perl,
+            "my @special = ($_, @_, %ENV, $1, $?, $@, $!, $$, $&, $#array, $Foo::Bar);",
+        );
+        for (kind, text) in [
+            (TokenKind::PerlScalar, "$_"),
+            (TokenKind::PerlArray, "@_"),
+            (TokenKind::PerlHash, "%ENV"),
+            (TokenKind::PerlScalar, "$1"),
+            (TokenKind::PerlScalar, "$?"),
+            (TokenKind::PerlScalar, "$@"),
+            (TokenKind::PerlScalar, "$!"),
+            (TokenKind::PerlScalar, "$$"),
+            (TokenKind::PerlScalar, "$&"),
+            (TokenKind::PerlScalar, "$#array"),
+            (TokenKind::PerlScalar, "$Foo::Bar"),
+        ] {
+            assert!(
+                kinds.contains(&(kind, text.to_string())),
+                "{text}: {kinds:?}"
+            );
+        }
+        let kinds = tokens_of(
+            &perl,
+            "my ($Foo::Bar, @Baz::Qux, %Main::Hash, *STDOUT::Handle) = @_;",
+        );
+        for (kind, text) in [
+            (TokenKind::PerlScalar, "$Foo::Bar"),
+            (TokenKind::PerlArray, "@Baz::Qux"),
+            (TokenKind::PerlHash, "%Main::Hash"),
+            (TokenKind::PerlSymbolTable, "*STDOUT::Handle"),
+        ] {
+            assert!(
+                kinds.contains(&(kind, text.to_string())),
+                "{text}: {kinds:?}"
+            );
+        }
+
+        // Bare sigils and `%` / `*` operators are not variables.
+        let kinds = tokens_of(&perl, "my $ = 10 % 3 * 2;");
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "$".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "%".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "*".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(kind, _)| matches!(
+                kind,
+                TokenKind::PerlScalar
+                    | TokenKind::PerlArray
+                    | TokenKind::PerlHash
+                    | TokenKind::PerlSymbolTable
+            )),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&perl, "$a % $b");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| matches!(kind, TokenKind::PerlHash | TokenKind::PerlSymbolTable)),
+            "{kinds:?}"
+        );
+
+        let table = crate::style::StyleTable::embedded();
+        let perl_styles = table.lexer("perl").expect("perl styles");
+        for (kind, name, color) in [
+            (TokenKind::PerlScalar, "SCALAR", 0xFF8000),
+            (TokenKind::PerlArray, "ARRAY", 0xCF34CF),
+            (TokenKind::PerlHash, "HASH", 0x8080C0),
+            (TokenKind::PerlSymbolTable, "SYMBOL TABLE", 0xFF0000),
+        ] {
+            let style = perl_styles.style_for_kind(kind).expect("perl style");
+            assert_eq!(style.name, name, "{kind:?}");
+            assert_eq!(style.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn perl_variables_not_highlighted_in_literals() {
+        let perl = lexer("perl");
+        let is_perl_var = |kind: TokenKind| {
+            matches!(
+                kind,
+                TokenKind::PerlScalar
+                    | TokenKind::PerlArray
+                    | TokenKind::PerlHash
+                    | TokenKind::PerlSymbolTable
+            )
+        };
+        let perl_vars = |line: &str| -> Vec<(TokenKind, String)> {
+            tokens_of(&perl, line)
+                .into_iter()
+                .filter(|(kind, _)| is_perl_var(*kind))
+                .collect()
+        };
+
+        // Comments, strings, quote-like literals, regexes, heredocs, and POD.
+        assert!(perl_vars("# $notvar @notarray %nothash *notglob").is_empty());
+        assert!(perl_vars("'$notvar @notarray'").is_empty());
+        assert!(perl_vars("\"$notvar @notarray %nothash *notglob\"").is_empty());
+        assert_eq!(
+            perl_vars("my $q = q{$notvar @array};"),
+            vec![(TokenKind::PerlScalar, "$q".to_string())]
+        );
+        assert_eq!(
+            perl_vars("my $qq = qq{hello $notvar};"),
+            vec![(TokenKind::PerlScalar, "$qq".to_string())]
+        );
+        assert_eq!(
+            perl_vars("$x =~ s/foo/$bar/g;"),
+            vec![(TokenKind::PerlScalar, "$x".to_string())]
+        );
+        assert_eq!(
+            perl_vars("my $re = /$notvar\\d+/;"),
+            vec![(TokenKind::PerlScalar, "$re".to_string())]
+        );
+        assert_eq!(
+            perl_vars("my $m = m{$notvar};"),
+            vec![(TokenKind::PerlScalar, "$m".to_string())]
+        );
+
+        let (tokens, state) = perl.tokenize_line("my $x = <<'EOF';", LexState::default());
+        assert!(state.heredoc.is_active());
+        let vars: Vec<String> = token_texts("my $x = <<'EOF';", &tokens)
+            .into_iter()
+            .filter(|(kind, _)| is_perl_var(*kind))
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(vars, vec!["$x".to_string()]);
+        let body = "body $notvar @notarray %nothash";
+        let (tokens, state) = perl.tokenize_line(body, state);
+        assert!(
+            tokens.iter().all(|token| !is_perl_var(token.kind)),
+            "{tokens:?}"
+        );
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![(TokenKind::String, body.to_string())]
+        );
+        let (tokens, state) = perl.tokenize_line("EOF", state);
+        assert!(
+            tokens.iter().all(|token| !is_perl_var(token.kind)),
+            "{tokens:?}"
+        );
+        assert!(!state.heredoc.is_active());
+
+        let (tokens, state) = perl.tokenize_line("=pod", LexState::default());
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(state.in_doc_comment);
+        let (tokens, state) = perl.tokenize_line("my $notvar = @notarray;", state);
+        assert!(
+            tokens.iter().all(|token| !is_perl_var(token.kind)),
+            "{tokens:?}"
+        );
+        let (tokens, state) = perl.tokenize_line("=cut", state);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+        assert!(!state.in_doc_comment);
+        let kinds = tokens_of(&perl, "my $y = 1;");
+        assert!(kinds.contains(&(TokenKind::PerlScalar, "$y".to_string())));
+    }
+
+    #[test]
+    fn perl_variables_do_not_change_other_languages() {
+        let ruby = lexer("ruby");
+        let kinds = tokens_of(&ruby, "$global = 1");
+        assert!(kinds.contains(&(TokenKind::Global, "$global".to_string())));
+        assert!(!kinds.iter().any(|(kind, _)| matches!(
+            kind,
+            TokenKind::PerlScalar
+                | TokenKind::PerlArray
+                | TokenKind::PerlHash
+                | TokenKind::PerlSymbolTable
+        )));
+
+        let php = lexer("php");
+        let kinds = tokens_of(&php, "<?php $var = 1; ?>");
+        assert!(kinds.contains(&(TokenKind::Variable, "$var".to_string())));
+        assert!(!kinds.iter().any(|(kind, _)| matches!(
+            kind,
+            TokenKind::PerlScalar
+                | TokenKind::PerlArray
+                | TokenKind::PerlHash
+                | TokenKind::PerlSymbolTable
+        )));
+
+        let bash = lexer("bash");
+        let kinds = tokens_of(&bash, "echo $var ${name}");
+        assert!(kinds.contains(&(TokenKind::Scalar, "$var".to_string())));
+        assert!(kinds.contains(&(TokenKind::Param, "${name}".to_string())));
+        assert!(!kinds.iter().any(|(kind, _)| matches!(
+            kind,
+            TokenKind::PerlScalar
+                | TokenKind::PerlArray
+                | TokenKind::PerlHash
+                | TokenKind::PerlSymbolTable
+        )));
+
+        let r = lexer("r");
+        let kinds = tokens_of(&r, "x <- df$col");
+        assert!(!kinds.iter().any(|(kind, _)| matches!(
+            kind,
+            TokenKind::PerlScalar
+                | TokenKind::PerlArray
+                | TokenKind::PerlHash
+                | TokenKind::PerlSymbolTable
+        )));
+    }
+
+    #[test]
     fn ruby_perl_regex_literals() {
         let ruby = lexer("ruby");
         let kinds = tokens_of(&ruby, "re = /ab[/]c/i");
@@ -7459,6 +7915,7 @@ mod tests {
             r_mode: false,
             ruby_mode: false,
             bash_mode: false,
+            perl_mode: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
