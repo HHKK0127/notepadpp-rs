@@ -168,6 +168,24 @@ pub enum TokenKind {
     Text,
     /// A YAML lexer error (tab indentation, invalid block scalar indicator).
     Error,
+    /// A Perl interpolated variable inside a double-quoted string (`VAR IN STRING`).
+    PerlVarInString,
+    /// A Perl interpolated variable inside backticks (`VAR IN BACKTICKS`).
+    PerlVarInBackticks,
+    /// A Perl interpolated variable inside a double-quoted heredoc.
+    PerlVarInHeredocDoubleQuote,
+    /// A Perl interpolated variable inside a backtick heredoc.
+    PerlVarInHeredocBacktick,
+    /// A Perl interpolated variable inside a `qq` literal.
+    PerlVarInStringQq,
+    /// A Perl interpolated variable inside a `qx` literal.
+    PerlVarInStringQx,
+    /// A Perl interpolated variable inside a `qr` literal.
+    PerlVarInStringQr,
+    /// A Perl interpolated variable inside a regex pattern.
+    PerlVarInRegex,
+    /// A Perl interpolated variable inside a regex substitution.
+    PerlVarInRegexSubstitution,
 }
 
 impl TokenKind {
@@ -404,6 +422,15 @@ impl TokenKind {
             TokenKind::Reference => &["REFERENCE"],
             TokenKind::Text => &["TEXT"],
             TokenKind::Error => &["ERROR"],
+            TokenKind::PerlVarInString => &["VAR IN STRING"],
+            TokenKind::PerlVarInBackticks => &["VAR IN BACKTICKS"],
+            TokenKind::PerlVarInHeredocDoubleQuote => &["VAR IN HEREDOC DOUBLEQUOTE"],
+            TokenKind::PerlVarInHeredocBacktick => &["VAR IN HEREDOC BACKTICK"],
+            TokenKind::PerlVarInStringQq => &["VAR IN STRING QQ"],
+            TokenKind::PerlVarInStringQx => &["VAR IN STRING QX"],
+            TokenKind::PerlVarInStringQr => &["VAR IN STRING QR"],
+            TokenKind::PerlVarInRegex => &["VAR IN REGEX"],
+            TokenKind::PerlVarInRegexSubstitution => &["VAR IN REGEX SUBSTITUTION"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -450,6 +477,8 @@ pub struct HeredocState {
     semicolon: bool,
     /// PHP heredoc/nowdoc: whether `$name` / `{$expr}` are interpolated.
     interpolate: bool,
+    /// Perl interpolated variable token kind for the heredoc body.
+    perl_var_kind: Option<TokenKind>,
     active: bool,
 }
 
@@ -464,8 +493,21 @@ impl HeredocState {
             dash,
             semicolon,
             interpolate,
+            perl_var_kind: None,
             active: true,
         })
+    }
+
+    /// Tag this heredoc with the Perl interpolated-variable token kind used in
+    /// its body.
+    fn with_perl_var_kind(mut self, kind: TokenKind) -> Self {
+        self.perl_var_kind = Some(kind);
+        self
+    }
+
+    /// Perl interpolated-variable token kind for the heredoc body.
+    fn perl_var_kind(&self) -> Option<TokenKind> {
+        self.perl_var_kind
     }
 
     pub fn is_active(&self) -> bool {
@@ -1175,6 +1217,24 @@ impl Lexer {
                         scan_php_interpolated(&chars, 0, n, None, false, &mut state, &mut tokens);
                     } else if self.bash_mode {
                         tokens.push(Token::new(0, n, TokenKind::HereQ));
+                    } else if self.perl_mode && state.heredoc.interpolates() {
+                        let var_kind = state
+                            .heredoc
+                            .perl_var_kind()
+                            .unwrap_or(TokenKind::PerlVarInHeredocDoubleQuote);
+                        emit_perl_interpolated_region(
+                            &chars,
+                            0,
+                            0,
+                            n,
+                            None,
+                            PerlInterpolation {
+                                var_kind,
+                                literal_kind: TokenKind::String,
+                                is_pattern: false,
+                            },
+                            &mut tokens,
+                        );
                     } else {
                         tokens.push(Token::new(0, n, TokenKind::String));
                     }
@@ -1341,6 +1401,34 @@ impl Lexer {
                         state.in_f_string = false;
                         state.php_complex_depth = 0;
                         state.php_complex_quote = None;
+                    }
+                    continue;
+                }
+                if self.perl_mode && !state.in_triple && matches!(quote, '"' | '`') {
+                    let var_kind = if quote == '"' {
+                        TokenKind::PerlVarInString
+                    } else {
+                        TokenKind::PerlVarInBackticks
+                    };
+                    let (end, closed) = emit_perl_interpolated_region(
+                        &chars,
+                        0,
+                        0,
+                        n,
+                        Some((None, quote)),
+                        PerlInterpolation {
+                            var_kind,
+                            literal_kind: TokenKind::String,
+                            is_pattern: false,
+                        },
+                        &mut tokens,
+                    );
+                    i = end;
+                    prev_value = true;
+                    if closed {
+                        state.in_string = None;
+                        state.in_triple = false;
+                        state.in_f_string = false;
                     }
                     continue;
                 }
@@ -1768,6 +1856,34 @@ impl Lexer {
             let is_template =
                 c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
             if c == '"' || c == '\'' || is_template {
+                if self.perl_mode && matches!(c, '"' | '`') {
+                    let var_kind = if c == '"' {
+                        TokenKind::PerlVarInString
+                    } else {
+                        TokenKind::PerlVarInBackticks
+                    };
+                    let (end, closed) = emit_perl_interpolated_region(
+                        &chars,
+                        i,
+                        i + 1,
+                        n,
+                        Some((None, c)),
+                        PerlInterpolation {
+                            var_kind,
+                            literal_kind: TokenKind::String,
+                            is_pattern: false,
+                        },
+                        &mut tokens,
+                    );
+                    i = end;
+                    prev_value = true;
+                    if !closed {
+                        state.in_string = Some(c);
+                        state.in_triple = false;
+                        state.in_f_string = false;
+                    }
+                    continue;
+                }
                 if self.php_mode && c == '"' {
                     let (end, closed) = scan_php_interpolated(
                         &chars,
@@ -1925,15 +2041,17 @@ impl Lexer {
                 if self.perl_quote
                     && matches!(
                         word.as_str(),
-                        "q" | "qq" | "qw" | "qr" | "m" | "s" | "tr" | "y"
+                        "q" | "qq" | "qw" | "qr" | "qx" | "m" | "s" | "tr" | "y"
                     )
                     && j < n
                     && !chars[j].is_alphanumeric()
                     && !chars[j].is_whitespace()
                     && let Some(mut end) = scan_delimited(&chars, j + 1, chars[j])
                 {
+                    let open = chars[j];
+                    let mut first_end = end;
+                    let mut second = None;
                     if matches!(word.as_str(), "s" | "tr" | "y") && end < n {
-                        let open = chars[j];
                         let nested = matches!(open, '(' | '[' | '{' | '<');
                         let (s2, d2) = if nested
                             && !chars[end].is_alphanumeric()
@@ -1944,15 +2062,85 @@ impl Lexer {
                             (end, open)
                         };
                         if let Some(e2) = scan_delimited(&chars, s2, d2) {
+                            first_end = end;
+                            second = Some((s2, d2));
                             end = e2;
                         }
                     }
-                    let kind = if matches!(word.as_str(), "qr" | "m") {
+                    let literal_kind = if matches!(word.as_str(), "qr" | "m") {
                         TokenKind::Regex
                     } else {
                         TokenKind::String
                     };
-                    tokens.push(Token::new(i, end, kind));
+                    if word == "s" {
+                        let base = tokens.len();
+                        let var_kind = TokenKind::PerlVarInRegexSubstitution;
+                        let (open1, close1) = perl_delimiter_pair(open);
+                        if open != '\'' {
+                            emit_perl_interpolated_region(
+                                &chars,
+                                i,
+                                j + 1,
+                                first_end,
+                                Some((open1, close1)),
+                                PerlInterpolation {
+                                    var_kind,
+                                    literal_kind,
+                                    is_pattern: true,
+                                },
+                                &mut tokens,
+                            );
+                        } else if first_end > i {
+                            tokens.push(Token::new(i, first_end, literal_kind));
+                        }
+                        if let Some((s2, d2)) = second {
+                            if d2 != '\'' {
+                                let (open2, close2) = perl_delimiter_pair(d2);
+                                emit_perl_interpolated_region(
+                                    &chars,
+                                    first_end,
+                                    s2,
+                                    end,
+                                    Some((open2, close2)),
+                                    PerlInterpolation {
+                                        var_kind,
+                                        literal_kind,
+                                        is_pattern: false,
+                                    },
+                                    &mut tokens,
+                                );
+                            } else if end > first_end {
+                                tokens.push(Token::new(first_end, end, literal_kind));
+                            }
+                        }
+                        merge_adjacent_same_tokens(&mut tokens, base);
+                    } else {
+                        let interpolated = match word.as_str() {
+                            "qq" => Some((TokenKind::PerlVarInStringQq, false)),
+                            "qx" if open != '\'' => Some((TokenKind::PerlVarInStringQx, false)),
+                            "qr" if open != '\'' => Some((TokenKind::PerlVarInStringQr, true)),
+                            "m" if open != '\'' => Some((TokenKind::PerlVarInRegex, true)),
+                            _ => None,
+                        };
+                        if let Some((var_kind, is_pattern)) = interpolated {
+                            let (open_nest, close) = perl_delimiter_pair(open);
+                            emit_perl_interpolated_region(
+                                &chars,
+                                i,
+                                j + 1,
+                                end,
+                                Some((open_nest, close)),
+                                PerlInterpolation {
+                                    var_kind,
+                                    literal_kind,
+                                    is_pattern,
+                                },
+                                &mut tokens,
+                            );
+                        } else {
+                            tokens.push(Token::new(i, end, literal_kind));
+                        }
+                    }
                     i = end;
                     prev_value = true;
                     continue;
@@ -2172,7 +2360,18 @@ impl Lexer {
                 && !prev_value
                 && let Some(end) = scan_regex(&chars, i)
             {
-                tokens.push(Token::new(i, end, TokenKind::Regex));
+                if self.perl_mode {
+                    emit_perl_regex_tokens(
+                        &chars,
+                        i,
+                        end,
+                        TokenKind::PerlVarInRegex,
+                        TokenKind::Regex,
+                        &mut tokens,
+                    );
+                } else {
+                    tokens.push(Token::new(i, end, TokenKind::Regex));
+                }
                 i = end;
                 prev_value = true;
                 continue;
@@ -2220,9 +2419,23 @@ impl Lexer {
                     &term,
                     dash,
                     self.php_heredoc,
-                    self.php_heredoc && quote != Some('\''),
+                    if self.perl_mode {
+                        quote != Some('\'')
+                    } else {
+                        self.php_heredoc && quote != Some('\'')
+                    },
                 )
             {
+                let heredoc = if self.perl_mode && heredoc.interpolates() {
+                    let var_kind = if quote == Some('`') {
+                        TokenKind::PerlVarInHeredocBacktick
+                    } else {
+                        TokenKind::PerlVarInHeredocDoubleQuote
+                    };
+                    heredoc.with_perl_var_kind(var_kind)
+                } else {
+                    heredoc
+                };
                 // Upstream LexBash styles the whole opener (including quoted
                 // delimiters such as `<<'EOF'` / `<<"EOF"`) as HERE DELIM.
                 let kind = if self.bash_mode {
@@ -5037,6 +5250,297 @@ fn scan_perl_variable(chars: &[char], i: usize, prev_value: bool) -> Option<(usi
         }
         _ => None,
     }
+}
+
+/// Whether `c` is one of the punctuation characters in Perl interpolated
+/// special scalar variables (`$$`, `$&`, `$'`, `$/`, `$;`, ...), matching
+/// Lexilla's `InterpolateSegment`.
+fn is_perl_interpolated_special_scalar(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '$'
+            | ';'
+            | '<'
+            | '>'
+            | '&'
+            | '`'
+            | '\''
+            | '+'
+            | ','
+            | '.'
+            | '/'
+            | '\\'
+            | '%'
+            | ':'
+            | '='
+            | '~'
+            | '!'
+            | '?'
+            | '@'
+            | '['
+            | ']'
+    )
+}
+
+/// Scan a Perl variable interpolated in a string, backtick, heredoc, or
+/// regex (`$name`, `@name`, `${name}`, `$#array`, `$1`, `$_`, `$?`, `@_`,
+/// `@$ref`, `$^W`, ...). Returns the end index. `limit` excludes any closing
+/// delimiter, and `closing` prevents a special-character variable from
+/// consuming the delimiter itself. `is_pattern` follows Lexilla's regex
+/// pattern mode, where `$(`, `$)`, `$|`, `@+`, and `@-` are not variables.
+fn scan_perl_interpolated_variable(
+    chars: &[char],
+    i: usize,
+    limit: usize,
+    is_pattern: bool,
+    closing: Option<char>,
+) -> Option<usize> {
+    let limit = limit.min(chars.len());
+    if i >= limit {
+        return None;
+    }
+    let sigil = chars[i];
+    if sigil != '$' && sigil != '@' {
+        return None;
+    }
+
+    // Word, braced word, `$#array`, and `@$ref` forms.
+    let mut s = i + 1;
+    let mut braces = false;
+    if sigil == '$' && s < limit && chars[s] == '#' {
+        s += 1;
+    }
+    while s < limit && chars[s] == '$' {
+        s += 1;
+    }
+    if s < limit && chars[s] == '{' {
+        s += 1;
+        braces = true;
+    }
+    let mut word = false;
+    if s < limit {
+        if is_ident_start(chars[s]) {
+            s += 1;
+            while s < limit && is_ident_continue(chars[s]) {
+                s += 1;
+            }
+            word = true;
+        } else if braces && s == i + 2 && chars[s].is_ascii_digit() {
+            s += 1;
+            word = true;
+        }
+    }
+    if braces && word && s < limit && chars[s] == '}' {
+        return Some(s + 1);
+    }
+    if !braces && word {
+        return Some(s);
+    }
+
+    // Single-character special variables (`$1`, `$?`, `$^W`, `@+`, ...).
+    if i + 1 >= limit {
+        return None;
+    }
+    let next = chars[i + 1];
+    if closing == Some(next) {
+        return None;
+    }
+    if sigil == '$' {
+        if next.is_ascii_digit() {
+            let mut end = i + 2;
+            while end < limit && chars[end].is_ascii_digit() {
+                end += 1;
+            }
+            return Some(end);
+        }
+        if is_perl_interpolated_special_scalar(next) {
+            return Some(i + 2);
+        }
+        if !is_pattern && matches!(next, '(' | ')' | '|') {
+            return Some(i + 2);
+        }
+        if next == '^'
+            && i + 2 < limit
+            && matches!(
+                chars[i + 2],
+                'A' | 'C'
+                    | 'D'
+                    | 'E'
+                    | 'F'
+                    | 'H'
+                    | 'I'
+                    | 'L'
+                    | 'M'
+                    | 'N'
+                    | 'O'
+                    | 'P'
+                    | 'R'
+                    | 'S'
+                    | 'T'
+                    | 'V'
+                    | 'W'
+                    | 'X'
+            )
+        {
+            return Some(i + 3);
+        }
+    } else if !is_pattern && matches!(next, '+' | '-') {
+        return Some(i + 2);
+    }
+    None
+}
+
+/// Delimiter pair for a Perl quote-like literal: `(open_for_nesting, close)`.
+fn perl_delimiter_pair(open: char) -> (Option<char>, char) {
+    match open {
+        '(' => (Some('('), ')'),
+        '[' => (Some('['), ']'),
+        '{' => (Some('{'), '}'),
+        '<' => (Some('<'), '>'),
+        c => (None, c),
+    }
+}
+
+/// Token styling for a Perl interpolated region.
+#[derive(Clone, Copy)]
+struct PerlInterpolation {
+    var_kind: TokenKind,
+    literal_kind: TokenKind,
+    is_pattern: bool,
+}
+
+/// Emit literal and interpolated-variable tokens for a Perl string-like
+/// region. `literal_start` includes any opening delimiter/prefix, while
+/// `content_start` is where scanning begins. When `delimiter` is `None`
+/// (heredoc bodies), the region runs to `limit`. Returns `(end, closed)`.
+fn emit_perl_interpolated_region(
+    chars: &[char],
+    literal_start: usize,
+    content_start: usize,
+    limit: usize,
+    delimiter: Option<(Option<char>, char)>,
+    style: PerlInterpolation,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let limit = limit.min(chars.len());
+    let mut literal_start = literal_start;
+    let mut j = content_start.min(limit);
+    let mut depth = 1usize;
+    while j < limit {
+        let c = chars[j];
+        if c == '\\' {
+            j = (j + 2).min(limit);
+            continue;
+        }
+        if let Some((open_nest, close)) = delimiter {
+            if c == close {
+                depth = depth.saturating_sub(1);
+                j += 1;
+                if depth == 0 {
+                    if j > literal_start {
+                        tokens.push(Token::new(literal_start, j, style.literal_kind));
+                    }
+                    return (j, true);
+                }
+                continue;
+            }
+            if open_nest == Some(c) {
+                depth = depth.saturating_add(1);
+                j += 1;
+                continue;
+            }
+        }
+        let closing = delimiter.map(|(_, close)| close).filter(|_| depth == 1);
+        if (c == '$' || c == '@')
+            && let Some(end) =
+                scan_perl_interpolated_variable(chars, j, limit, style.is_pattern, closing)
+        {
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, style.literal_kind));
+            }
+            tokens.push(Token::new(j, end, style.var_kind));
+            j = end;
+            literal_start = j;
+            continue;
+        }
+        j += 1;
+    }
+    if limit > literal_start {
+        tokens.push(Token::new(literal_start, limit, style.literal_kind));
+    }
+    (limit, false)
+}
+
+/// Emit tokens for a Perl `/regex/flags` literal, refining a single
+/// `literal_kind` span into interpolated variable tokens where needed.
+fn emit_perl_regex_tokens(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    var_kind: TokenKind,
+    literal_kind: TokenKind,
+    tokens: &mut Vec<Token>,
+) {
+    let limit = end.min(chars.len());
+    let mut literal_start = start;
+    let mut j = start + 1;
+    let mut in_class = false;
+    while j < limit {
+        let c = chars[j];
+        if c == '\\' {
+            j = (j + 2).min(limit);
+            continue;
+        }
+        if c == '[' {
+            in_class = true;
+            j += 1;
+            continue;
+        }
+        if c == ']' {
+            in_class = false;
+            j += 1;
+            continue;
+        }
+        if c == '/' && !in_class {
+            break;
+        }
+        if (c == '$' || c == '@')
+            && let Some(vend) = scan_perl_interpolated_variable(chars, j, limit, true, Some('/'))
+        {
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, literal_kind));
+            }
+            tokens.push(Token::new(j, vend, var_kind));
+            j = vend;
+            literal_start = j;
+            continue;
+        }
+        j += 1;
+    }
+    if limit > literal_start {
+        tokens.push(Token::new(literal_start, limit, literal_kind));
+    }
+}
+
+/// Merge adjacent tokens with the same kind and embedding starting at
+/// `from`. Used after emitting the two halves of a Perl `s///` literal so a
+/// variable-free substitution stays a single token.
+fn merge_adjacent_same_tokens(tokens: &mut Vec<Token>, from: usize) {
+    let start = from.min(tokens.len());
+    let mut merged: Vec<Token> = Vec::new();
+    for token in tokens.drain(start..) {
+        match merged.last_mut() {
+            Some(last)
+                if last.kind == token.kind
+                    && last.end == token.start
+                    && last.embedded == token.embedded =>
+            {
+                last.end = token.end;
+            }
+            _ => merged.push(token),
+        }
+    }
+    tokens.extend(merged);
 }
 
 /// Whether `chars` begins with `word` followed by end-of-line or whitespace.
@@ -8019,6 +8523,291 @@ mod tests {
         assert!(!state.in_doc_comment);
         let kinds = tokens_of(&perl, "my $y = 1;");
         assert!(kinds.contains(&(TokenKind::PerlScalar, "$y".to_string())));
+    }
+
+    #[test]
+    fn perl_interpolated_variables_in_strings_and_backticks() {
+        let perl = lexer("perl");
+        let is_interpolated = |kind: TokenKind| {
+            matches!(
+                kind,
+                TokenKind::PerlVarInString
+                    | TokenKind::PerlVarInBackticks
+                    | TokenKind::PerlVarInHeredocDoubleQuote
+                    | TokenKind::PerlVarInHeredocBacktick
+                    | TokenKind::PerlVarInStringQq
+                    | TokenKind::PerlVarInStringQx
+                    | TokenKind::PerlVarInStringQr
+                    | TokenKind::PerlVarInRegex
+                    | TokenKind::PerlVarInRegexSubstitution
+            )
+        };
+        let vars = |line: &str| -> Vec<(TokenKind, String)> {
+            tokens_of(&perl, line)
+                .into_iter()
+                .filter(|(kind, _)| is_interpolated(*kind))
+                .collect()
+        };
+
+        assert_eq!(
+            vars(r#"my $s = "hello $name and @items and $1 $? $_ ${braced} $#array @$ref $^W";"#),
+            vec![
+                (TokenKind::PerlVarInString, "$name".to_string()),
+                (TokenKind::PerlVarInString, "@items".to_string()),
+                (TokenKind::PerlVarInString, "$1".to_string()),
+                (TokenKind::PerlVarInString, "$?".to_string()),
+                (TokenKind::PerlVarInString, "$_".to_string()),
+                (TokenKind::PerlVarInString, "${braced}".to_string()),
+                (TokenKind::PerlVarInString, "$#array".to_string()),
+                (TokenKind::PerlVarInString, "@$ref".to_string()),
+                (TokenKind::PerlVarInString, "$^W".to_string()),
+            ]
+        );
+        // `%hash` and `*glob` are not interpolated in double-quoted strings.
+        assert_eq!(
+            vars(r#"my $s = "%nothash *notglob";"#),
+            Vec::<(TokenKind, String)>::new()
+        );
+        // Escapes: `\$` is literal, `\\$` interpolates.
+        assert_eq!(
+            vars(r#"my $s = "cost \$notvar and $real";"#),
+            vec![(TokenKind::PerlVarInString, "$real".to_string())]
+        );
+        assert_eq!(
+            vars(r#"my $s = "\\$real";"#),
+            vec![(TokenKind::PerlVarInString, "$real".to_string())]
+        );
+        // A trailing sigil before the closing quote is not a variable.
+        assert_eq!(
+            vars(r#"my $s = "trailing $";"#),
+            Vec::<(TokenKind, String)>::new()
+        );
+        // Single-quoted strings are not interpolated.
+        assert_eq!(
+            vars(r#"my $s = 'single $notvar @nope';"#),
+            Vec::<(TokenKind, String)>::new()
+        );
+        // Multiline double-quoted strings keep interpolating.
+        let line1 = r#"my $s = "hello $name"#;
+        let (tokens, state) = perl.tokenize_line(line1, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        assert!(
+            token_texts(line1, &tokens)
+                .contains(&(TokenKind::PerlVarInString, "$name".to_string()))
+        );
+        let line2 = r#"and @more";"#;
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert_eq!(state.in_string, None);
+        assert!(
+            token_texts(line2, &tokens)
+                .contains(&(TokenKind::PerlVarInString, "@more".to_string()))
+        );
+
+        // Backticks use VAR IN BACKTICKS.
+        assert_eq!(
+            vars(r#"my $out = `echo $dir $1`;"#),
+            vec![
+                (TokenKind::PerlVarInBackticks, "$dir".to_string()),
+                (TokenKind::PerlVarInBackticks, "$1".to_string()),
+            ]
+        );
+        assert_eq!(
+            vars(r#"my $out = `echo \$notvar`;"#),
+            Vec::<(TokenKind, String)>::new()
+        );
+    }
+
+    #[test]
+    fn perl_interpolated_variables_in_heredocs() {
+        let perl = lexer("perl");
+        let is_interpolated = |kind: TokenKind| {
+            matches!(
+                kind,
+                TokenKind::PerlVarInString
+                    | TokenKind::PerlVarInBackticks
+                    | TokenKind::PerlVarInHeredocDoubleQuote
+                    | TokenKind::PerlVarInHeredocBacktick
+                    | TokenKind::PerlVarInStringQq
+                    | TokenKind::PerlVarInStringQx
+                    | TokenKind::PerlVarInStringQr
+                    | TokenKind::PerlVarInRegex
+                    | TokenKind::PerlVarInRegexSubstitution
+            )
+        };
+
+        // Unquoted and double-quoted heredocs interpolate.
+        for opener in [r#"my $x = <<EOF;"#, r#"my $x = <<"EOF";"#] {
+            let (_, state) = perl.tokenize_line(opener, LexState::default());
+            assert!(state.heredoc.is_active(), "{opener}");
+            let body = r#"hello $name and @items and $1 and %nothash"#;
+            let (tokens, state) = perl.tokenize_line(body, state);
+            assert_eq!(
+                token_texts(body, &tokens),
+                vec![
+                    (TokenKind::String, "hello ".to_string()),
+                    (TokenKind::PerlVarInHeredocDoubleQuote, "$name".to_string()),
+                    (TokenKind::String, " and ".to_string()),
+                    (TokenKind::PerlVarInHeredocDoubleQuote, "@items".to_string()),
+                    (TokenKind::String, " and ".to_string()),
+                    (TokenKind::PerlVarInHeredocDoubleQuote, "$1".to_string()),
+                    (TokenKind::String, " and %nothash".to_string()),
+                ],
+                "{body}"
+            );
+            let (_, state) = perl.tokenize_line("EOF", state);
+            assert!(!state.heredoc.is_active());
+        }
+
+        // Backtick heredocs use VAR IN HEREDOC BACKTICK.
+        let (_, state) = perl.tokenize_line(r#"my $x = <<`EOF`;"#, LexState::default());
+        assert!(state.heredoc.is_active());
+        let body = r#"out $file"#;
+        let (tokens, state) = perl.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![
+                (TokenKind::String, "out ".to_string()),
+                (TokenKind::PerlVarInHeredocBacktick, "$file".to_string()),
+            ]
+        );
+        let (_, state) = perl.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+
+        // Single-quoted heredocs are not interpolated.
+        let (_, state) = perl.tokenize_line(r#"my $x = <<'EOF';"#, LexState::default());
+        assert!(state.heredoc.is_active());
+        let body = r#"body $notvar @notarray %nothash"#;
+        let (tokens, state) = perl.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![(TokenKind::String, body.to_string())]
+        );
+        assert!(
+            tokens.iter().all(|token| !is_interpolated(token.kind)),
+            "{tokens:?}"
+        );
+        let (_, state) = perl.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+    }
+
+    #[test]
+    fn perl_quote_like_interpolated_variables() {
+        let perl = lexer("perl");
+        let is_interpolated = |kind: TokenKind| {
+            matches!(
+                kind,
+                TokenKind::PerlVarInString
+                    | TokenKind::PerlVarInBackticks
+                    | TokenKind::PerlVarInHeredocDoubleQuote
+                    | TokenKind::PerlVarInHeredocBacktick
+                    | TokenKind::PerlVarInStringQq
+                    | TokenKind::PerlVarInStringQx
+                    | TokenKind::PerlVarInStringQr
+                    | TokenKind::PerlVarInRegex
+                    | TokenKind::PerlVarInRegexSubstitution
+            )
+        };
+        let vars = |line: &str| -> Vec<(TokenKind, String)> {
+            tokens_of(&perl, line)
+                .into_iter()
+                .filter(|(kind, _)| is_interpolated(*kind))
+                .collect()
+        };
+
+        // Non-interpolating quote-like literals.
+        assert_eq!(vars("my $q = q{hi $name};"), Vec::new());
+        assert_eq!(vars("my $qw = qw($name @items);"), Vec::new());
+        assert_eq!(vars("my $tr = tr/a-z/$foo/;"), Vec::new());
+        // `qq` and `qx` interpolate.
+        assert_eq!(
+            vars("my $qq = qq{hi $name @vals};"),
+            vec![
+                (TokenKind::PerlVarInStringQq, "$name".to_string()),
+                (TokenKind::PerlVarInStringQq, "@vals".to_string()),
+            ]
+        );
+        assert_eq!(
+            vars(r#"my $qq = qq{hi \$notvar $name};"#),
+            vec![(TokenKind::PerlVarInStringQq, "$name".to_string())]
+        );
+        assert_eq!(
+            vars("my $qx = qx{ls $dir $1};"),
+            vec![
+                (TokenKind::PerlVarInStringQx, "$dir".to_string()),
+                (TokenKind::PerlVarInStringQx, "$1".to_string()),
+            ]
+        );
+        assert_eq!(
+            vars(r#"my $qr = qr/^$prefix\d+$/;"#),
+            vec![(TokenKind::PerlVarInStringQr, "$prefix".to_string())]
+        );
+        assert_eq!(vars("my $qr = qr'^$notvar';"), Vec::new());
+        // Regex match interpolation, including `$` at the end staying literal.
+        assert_eq!(
+            vars(r#"my $m = m{^$prefix\d+$};"#),
+            vec![(TokenKind::PerlVarInRegex, "$prefix".to_string())]
+        );
+        assert_eq!(
+            vars(r#"my $re = /^$prefix\d+$/;"#),
+            vec![(TokenKind::PerlVarInRegex, "$prefix".to_string())]
+        );
+        assert_eq!(vars(r#"my $re = /foo$/;"#), Vec::new());
+        // Substitution patterns and replacements interpolate.
+        assert_eq!(
+            vars(r#"$x =~ s/$pat/$rep/g;"#),
+            vec![
+                (TokenKind::PerlVarInRegexSubstitution, "$pat".to_string()),
+                (TokenKind::PerlVarInRegexSubstitution, "$rep".to_string()),
+            ]
+        );
+        assert_eq!(
+            vars(r#"my $x = s{foo}{$bar};"#),
+            vec![(TokenKind::PerlVarInRegexSubstitution, "$bar".to_string())]
+        );
+        // Variable-free substitutions stay one token.
+        let kinds = tokens_of(&perl, "s{a}{b}");
+        assert!(
+            kinds.contains(&(TokenKind::String, "s{a}{b}".to_string())),
+            "{kinds:?}"
+        );
+        // Escaped delimiters do not close a quote-like literal early.
+        assert_eq!(
+            vars(r#"my $qq = qq{a \} $name};"#),
+            vec![(TokenKind::PerlVarInStringQq, "$name".to_string())]
+        );
+    }
+
+    #[test]
+    fn perl_interpolated_variable_styles_match_upstream_names() {
+        let table = crate::style::StyleTable::embedded();
+        let perl_styles = table.lexer("perl").expect("perl styles");
+        for (kind, name, color) in [
+            (TokenKind::PerlVarInString, "VAR IN STRING", 0x808080),
+            (TokenKind::PerlVarInBackticks, "VAR IN BACKTICKS", 0xFFFF00),
+            (
+                TokenKind::PerlVarInHeredocDoubleQuote,
+                "VAR IN HEREDOC DOUBLEQUOTE",
+                0x7F007F,
+            ),
+            (
+                TokenKind::PerlVarInHeredocBacktick,
+                "VAR IN HEREDOC BACKTICK",
+                0x8000FF,
+            ),
+            (TokenKind::PerlVarInStringQq, "VAR IN STRING QQ", 0x804080),
+            (TokenKind::PerlVarInStringQx, "VAR IN STRING QX", 0x8000FF),
+            (TokenKind::PerlVarInStringQr, "VAR IN STRING QR", 0x8080FF),
+            (TokenKind::PerlVarInRegex, "VAR IN REGEX", 0x8080FF),
+            (
+                TokenKind::PerlVarInRegexSubstitution,
+                "VAR IN REGEX SUBSTITUTION",
+                0x8080C0,
+            ),
+        ] {
+            let style = perl_styles.style_for_kind(kind).expect("perl style");
+            assert_eq!(style.name, name, "{kind:?}");
+            assert_eq!(style.fg_color, Some(color), "{kind:?}");
+        }
     }
 
     #[test]

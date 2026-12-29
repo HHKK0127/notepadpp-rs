@@ -1393,6 +1393,15 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Reference => 0x804000,
         TokenKind::Text => 0x808080,
         TokenKind::Error => 0xFF0000,
+        TokenKind::PerlVarInString => 0x808080,
+        TokenKind::PerlVarInBackticks => 0xFFFF00,
+        TokenKind::PerlVarInHeredocDoubleQuote => 0x7F007F,
+        TokenKind::PerlVarInHeredocBacktick => 0x8000FF,
+        TokenKind::PerlVarInStringQq => 0x804080,
+        TokenKind::PerlVarInStringQx => 0x8000FF,
+        TokenKind::PerlVarInStringQr => 0x8080FF,
+        TokenKind::PerlVarInRegex => 0x8080FF,
+        TokenKind::PerlVarInRegexSubstitution => 0x8080C0,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2275,6 +2284,39 @@ mod tests {
         assert_eq!(
             fallback_token_color(TokenKind::PerlSymbolTable, 0),
             0xFF0000
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInString, 0),
+            0x808080
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInBackticks, 0),
+            0xFFFF00
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInHeredocDoubleQuote, 0),
+            0x7F007F
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInHeredocBacktick, 0),
+            0x8000FF
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInStringQq, 0),
+            0x804080
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInStringQx, 0),
+            0x8000FF
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInStringQr, 0),
+            0x8080FF
+        );
+        assert_eq!(fallback_token_color(TokenKind::PerlVarInRegex, 0), 0x8080FF);
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlVarInRegexSubstitution, 0),
+            0x8080C0
         );
         for kind in [
             TokenKind::Type5,
