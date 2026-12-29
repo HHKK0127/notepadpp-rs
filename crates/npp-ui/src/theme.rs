@@ -150,9 +150,15 @@ pub fn adapt_syntax_color(color: u32) -> u32 {
 }
 
 /// Maximum Oklab lightness of an explicit syntax background in dark mode.
-/// Dark enough to sit behind light foreground colours without glare, but
-/// brighter than the dark editor background so the highlight stays visible.
-const DARK_SYNTAX_BG_MAX_LIGHTNESS: f32 = 0.38;
+/// Dark enough to sit behind foregrounds brightened by
+/// [`adapt_syntax_color_on_background`] (WCAG AA contrast >= 4.5:1) while
+/// remaining visibly lighter than the dark editor background.
+const DARK_SYNTAX_BG_MAX_LIGHTNESS: f32 = 0.32;
+
+/// Minimum Oklab lightness for foreground colours drawn over an explicit
+/// syntax background in dark mode. Higher than [`adapt_syntax_color`]'s
+/// target so tokens keep WCAG AA contrast against the highlighted background.
+const DARK_SYNTAX_FG_ON_BG_LIGHTNESS: f32 = 0.85;
 
 /// Adapt an explicit syntax background colour (a `WordsStyle` `bgColor` that
 /// differs from its lexer's `DEFAULT` background) to the active theme.
@@ -160,12 +166,22 @@ const DARK_SYNTAX_BG_MAX_LIGHTNESS: f32 = 0.38;
 /// Light-theme colours are returned unchanged. In dark mode bright pastel
 /// backgrounds from the light style table (e.g. HTML/XML `ENTITY`'s
 /// `FEFDE0`) are darkened while keeping their hue and chroma, so foreground
-/// colours adapted by [`adapt_syntax_color`] remain readable.
+/// colours adapted by [`adapt_syntax_color_on_background`] remain readable.
 pub fn adapt_syntax_background_color(color: u32) -> u32 {
     if !is_dark() {
         return color;
     }
     crate::oklab::darken(color, DARK_SYNTAX_BG_MAX_LIGHTNESS)
+}
+
+/// Brighten dark syntax foreground colours drawn over an explicit syntax
+/// background in dark mode, preserving hue and chroma. Light-theme colours
+/// are returned unchanged.
+pub fn adapt_syntax_color_on_background(color: u32) -> u32 {
+    if !is_dark() {
+        return color;
+    }
+    crate::oklab::lighten(color, DARK_SYNTAX_FG_ON_BG_LIGHTNESS)
 }
 
 pub fn editor_bg() -> u32 {
@@ -340,6 +356,55 @@ mod tests {
         );
         // Already-dark backgrounds are left alone.
         assert_eq!(adapt_syntax_background_color(0x202020), 0x202020);
+        apply(ThemeMode::Light, false);
+    }
+
+    fn relative_luminance(color: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = ((color >> shift) & 0xFF) as f64 / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f64 {
+        let (la, lb) = (relative_luminance(a), relative_luminance(b));
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn dark_syntax_backgrounds_keep_wcag_contrast_with_foregrounds() {
+        let _guard = palette_lock();
+        apply(ThemeMode::Dark, false);
+        // Representative styled foreground/background pairs from
+        // stylers.model.xml: ENTITY, SGML COMMAND, PARAM, SCALAR, HERE Q.
+        let pairs = [
+            (0x000000, 0xFEFDE0),
+            (0x0000FF, 0xCFE2F7),
+            (0x008080, 0x00FFFF),
+            (0xFF8040, 0xFFFFD9),
+            (0xFF0000, 0xFFFF80),
+        ];
+        for (fg, bg) in pairs {
+            let adapted_fg = adapt_syntax_color_on_background(fg);
+            let adapted_bg = adapt_syntax_background_color(bg);
+            let ratio = contrast_ratio(adapted_fg, adapted_bg);
+            assert!(
+                ratio >= 4.5,
+                "insufficient contrast for fg {fg:06X} on bg {bg:06X}: \
+                 {adapted_fg:06X} on {adapted_bg:06X} = {ratio:.2}"
+            );
+            let editor_ratio = contrast_ratio(adapted_bg, DARK.editor_bg);
+            assert!(
+                editor_ratio > 1.05,
+                "background {adapted_bg:06X} should stand out from editor background"
+            );
+        }
         apply(ThemeMode::Light, false);
     }
 }

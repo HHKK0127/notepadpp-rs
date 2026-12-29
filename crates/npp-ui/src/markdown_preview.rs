@@ -1371,6 +1371,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Substyle(_) => 0x3333FF,
         TokenKind::RawStringDouble | TokenKind::RawStringSingle | TokenKind::Backtick => 0x808080,
         TokenKind::Param => 0x008080,
+        TokenKind::Scalar => 0xFF8040,
         TokenKind::HereDelim => 0x000000,
         TokenKind::HereQ => 0xFF0000,
         TokenKind::Infix | TokenKind::InfixEol => 0x804000,
@@ -2220,8 +2221,11 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
         assert_eq!(fallback_token_color(TokenKind::Param, 0), 0x008080);
+        assert_eq!(fallback_token_color(TokenKind::Scalar, 0), 0xFF8040);
         assert_eq!(fallback_token_color(TokenKind::HereDelim, 0), 0x000000);
         assert_eq!(fallback_token_color(TokenKind::HereQ, 0), 0xFF0000);
+        assert_eq!(fallback_token_color(TokenKind::Lifetime, 0), 0x007F7F);
+        assert_eq!(fallback_token_color(TokenKind::Macro, 0), 0x7F7F00);
         for kind in [
             TokenKind::Type5,
             TokenKind::Type6,

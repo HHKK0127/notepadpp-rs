@@ -130,8 +130,10 @@ pub enum TokenKind {
     /// A backtick-quoted string or identifier (Ruby/R/Shell command
     /// substitution).
     Backtick,
-    /// A bash parameter expansion (`$var`, `${var}`, `$1`, `$?`, ...).
+    /// A bash braced parameter expansion (`${var}`, `${var:-x}`, ...).
     Param,
+    /// A bash scalar parameter (`$var`, `$1`, `$?`, `$@`, ...).
+    Scalar,
     /// A bash heredoc delimiter or terminator (`<<EOF`, `EOF`).
     HereDelim,
     /// A bash heredoc body line (`HERE Q`).
@@ -368,6 +370,7 @@ impl TokenKind {
             TokenKind::InfixEol => &["INFIXEOL", "INFIX", "OPERATOR"],
             TokenKind::Backtick => &["BACKTICKS", "STRING"],
             TokenKind::Param => &["PARAM", "SCALAR"],
+            TokenKind::Scalar => &["SCALAR", "PARAM"],
             TokenKind::HereDelim => &["HERE DELIM", "OPERATOR"],
             TokenKind::HereQ => &["HERE Q", "STRING"],
             TokenKind::ModuleName => &["MODULE NAME"],
@@ -500,6 +503,9 @@ pub struct LexState {
     pub in_triple: bool,
     /// Active heredoc (`<<EOF … EOF`), if any.
     pub heredoc: HeredocState,
+    /// bash: parenthesis depth of an unclosed `$((...))` / `((...))`
+    /// arithmetic expansion carried across lines.
+    pub bash_arith_depth: usize,
     /// Embedded language active in markup.
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
@@ -566,6 +572,7 @@ impl LexState {
         self.in_triple = false;
         self.in_f_string = false;
         self.heredoc = HeredocState::default();
+        self.bash_arith_depth = 0;
         self.in_long_bracket = 0;
         self.in_verbatim = false;
         self.raw_hashes = None;
@@ -939,6 +946,7 @@ impl Lexer {
     fn tokenize_code(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
+        let initial_in_string = state.in_string;
         let mut tokens = Vec::new();
         let mut i = 0;
         // Whether the previous significant token ends a value (so `/` is
@@ -952,6 +960,10 @@ impl Lexer {
             self.kind == LexerKind::Python && state.python_backslash_continuation;
         state.python_backslash_continuation = false;
         let mut python_line_comment = false;
+        // Whether a heredoc carried over from the previous line still needs
+        // its body/terminator line. Set false after an opener on this line so
+        // same-line trailing code (`cat <<EOF > out`) is tokenized normally.
+        let heredoc_at_line_start = state.heredoc.is_active();
 
         // Continue a Ruby `=begin … =end` / Perl POD (`=pod … =cut`) block:
         // every line is a comment until the terminator line.
@@ -1006,7 +1018,7 @@ impl Lexer {
             // Continue a heredoc from a previous line: the whole line is a
             // string until the terminator line. PHP flexible heredocs may
             // continue with code after the terminator on the same line.
-            if state.heredoc.is_active() {
+            if state.heredoc.is_active() && heredoc_at_line_start {
                 if let Some(end) = state.heredoc.terminator_end(&chars) {
                     if end > 0 {
                         let kind = if self.bash_mode {
@@ -1687,7 +1699,23 @@ impl Lexer {
                 while j < n && (is_ident_continue(chars[j]) || (self.r_mode && chars[j] == '.')) {
                     j += 1;
                 }
-                let word: String = chars[i..j].iter().collect();
+                let mut word: String = chars[i..j].iter().collect();
+                // Rust raw identifier (`r#foo`): consume as one identifier so
+                // the `#` is not misread as a preprocessor directive.
+                let mut rust_raw_ident = false;
+                if self.rust_macro
+                    && word == "r"
+                    && chars.get(j) == Some(&'#')
+                    && chars.get(j + 1).is_some_and(|ch| is_ident_start(*ch))
+                {
+                    let mut k = j + 2;
+                    while k < n && is_ident_continue(chars[k]) {
+                        k += 1;
+                    }
+                    j = k;
+                    word = chars[i..j].iter().collect();
+                    rust_raw_ident = true;
+                }
                 // R raw string literal (`r"(...)"`, `R'--[...]--'`).
                 if self.r_mode
                     && matches!(word.as_str(), "r" | "R")
@@ -1793,7 +1821,11 @@ impl Lexer {
                 // Rust macro names (`println!`, `vec!`, `macro_rules!`):
                 // matching LexRust, an identifier immediately followed by
                 // `!` is a macro (including the `!`). `!=` is an operator.
-                if self.rust_macro && chars.get(j) == Some(&'!') && chars.get(j + 1) != Some(&'=') {
+                if self.rust_macro
+                    && !rust_raw_ident
+                    && chars.get(j) == Some(&'!')
+                    && chars.get(j + 1) != Some(&'=')
+                {
                     let end = j + 1;
                     tokens.push(Token::new(i, end, TokenKind::Macro));
                     prev_value = true;
@@ -2003,10 +2035,18 @@ impl Lexer {
             }
 
             // Heredoc opener (`<<EOF`, `<<-EOF`, `<<'EOF'`, PHP `<<<EOT`).
-            // Bash `<<<` is a here-string, not a heredoc opener.
+            // Bash `<<<` is a here-string and `<<` inside `$((...))` / `((...))`
+            // is a shift operator, not a heredoc opener.
             let heredoc_ok = (self.heredoc
                 && chars.get(i + 1) == Some(&'<')
-                && !(self.bash_mode && chars.get(i + 2) == Some(&'<')))
+                && !(self.bash_mode
+                    && (chars.get(i + 2) == Some(&'<')
+                        || bash_arithmetic_depth_after(
+                            state.bash_arith_depth,
+                            initial_in_string,
+                            &chars,
+                            i,
+                        ) > 0)))
                 || (self.php_heredoc && starts_with(&chars, i, "<<<"));
             if heredoc_ok
                 && c == '<'
@@ -2032,8 +2072,24 @@ impl Lexer {
                 continue;
             }
 
+            // In bash, handle a backslash separately so `\$` / `\\$`
+            // parity is preserved instead of consuming `$` into an operator
+            // run.
+            if self.bash_mode && c == '\\' {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                prev_value = false;
+                continue;
+            }
+
             // Bash parameter expansions and `$`-prefixed constructs.
             if self.bash_mode && c == '$' {
+                if preceded_by_odd_backslashes(&chars, i) {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    i += 1;
+                    prev_value = false;
+                    continue;
+                }
                 let next = chars.get(i + 1).copied();
                 if next == Some('{') {
                     let end = scan_bash_brace_param(&chars, i).unwrap_or(n);
@@ -2071,13 +2127,13 @@ impl Lexer {
                     while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
                         j += 1;
                     }
-                    tokens.push(Token::new(i, j, TokenKind::Param));
+                    tokens.push(Token::new(i, j, TokenKind::Scalar));
                     i = j;
                     prev_value = true;
                     continue;
                 }
                 if next.is_some_and(|ch| matches!(ch, '*' | '@' | '#' | '?' | '-' | '$' | '!')) {
-                    tokens.push(Token::new(i, i + 2, TokenKind::Param));
+                    tokens.push(Token::new(i, i + 2, TokenKind::Scalar));
                     i += 2;
                     prev_value = true;
                     continue;
@@ -2165,6 +2221,10 @@ impl Lexer {
             && !python_line_comment
         {
             state.python_backslash_continuation = true;
+        }
+        if self.bash_mode {
+            state.bash_arith_depth =
+                bash_arithmetic_depth_after(state.bash_arith_depth, initial_in_string, &chars, n);
         }
 
         (tokens, state)
@@ -3542,6 +3602,92 @@ fn is_decorator_expression_start(c: char) -> bool {
         )
 }
 
+/// Whether the `$` at `i` is escaped by an odd number of backslashes.
+fn preceded_by_odd_backslashes(chars: &[char], i: usize) -> bool {
+    let mut count = 0usize;
+    let mut k = i;
+    while k > 0 && chars[k - 1] == '\\' {
+        count += 1;
+        k -= 1;
+    }
+    count % 2 == 1
+}
+
+/// Parenthesis depth of a bash arithmetic expansion (`$((...))` / `((...))`)
+/// after scanning `chars[..end]`, starting from `depth` carried from earlier
+/// lines. A positive result means a `<<` inside is a shift operator, not a
+/// heredoc opener.
+fn bash_arithmetic_depth_after(
+    mut depth: usize,
+    initial_quote: Option<char>,
+    chars: &[char],
+    end: usize,
+) -> usize {
+    let mut quote: Option<char> = initial_quote;
+    let mut i = 0usize;
+    while i < end {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                i = (i + 2).min(end);
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            i = (i + 2).min(end);
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if depth == 0
+            && ch == '#'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')'))
+        {
+            // A shell comment hides anything later on the line.
+            break;
+        }
+        if depth == 0
+            && ch == '$'
+            && chars.get(i + 1) == Some(&'(')
+            && chars.get(i + 2) == Some(&'(')
+        {
+            depth += 2;
+            i += 3;
+            continue;
+        }
+        if depth == 0
+            && ch == '('
+            && chars.get(i + 1) == Some(&'(')
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '&' | '|' | '('))
+        {
+            depth += 2;
+            i += 2;
+            continue;
+        }
+        if depth > 0 {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    depth
+}
+
 /// Scan a bash brace parameter expansion starting at `start` (which points at
 /// `$` and is followed by `{`). Returns the index just past the matching `}`,
 /// or `None` when the expansion is not closed on this line.
@@ -3564,6 +3710,13 @@ fn scan_bash_brace_param(chars: &[char], start: usize) -> Option<usize> {
             continue;
         }
         match ch {
+            '$' if chars.get(j + 1) == Some(&'(') => {
+                if let Some(end) = scan_bash_command_substitution(chars, j) {
+                    j = end;
+                } else {
+                    j += 1;
+                }
+            }
             '\\' => {
                 j = (j + 2).min(n);
                 continue;
@@ -3617,6 +3770,15 @@ fn scan_bash_command_substitution(chars: &[char], start: usize) -> Option<usize>
             '\'' | '"' => {
                 quote = Some(ch);
                 j += 1;
+            }
+            '#' if j == start + 2
+                || chars[j - 1].is_whitespace()
+                || matches!(chars[j - 1], ';' | '&' | '|' | '(') =>
+            {
+                // A shell comment runs to end of line; any `)` before the
+                // newline is commented out, so the substitution is not closed
+                // on this line.
+                return None;
             }
             '(' => {
                 depth += 1;
@@ -6412,6 +6574,39 @@ mod tests {
             kinds.contains(&(TokenKind::Macro, "x!".to_string())),
             "{kinds:?}"
         );
+
+        // `'_` is a lifetime, `'\n'` is a character literal.
+        let kinds = tokens_of(&lexer, r"fn f<'a, '_>(x: &'a str) { let c = '\n'; }");
+        assert!(
+            kinds.contains(&(TokenKind::Lifetime, "'_".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Char, "'\\n'".to_string())),
+            "{kinds:?}"
+        );
+        // Strings/comments containing `!` are not macros.
+        let kinds = tokens_of(&lexer, "let s = \"x!\"; // y!");
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::Macro),
+            "{kinds:?}"
+        );
+
+        // Raw identifiers are one identifier (not a `#` preprocessor token).
+        let kinds = tokens_of(&lexer, "let r#match = 1;");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| kind == &TokenKind::Preprocessor),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "r#foo!();");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| matches!(kind, TokenKind::Preprocessor | TokenKind::Macro)),
+            "{kinds:?}"
+        );
     }
 
     #[test]
@@ -6744,17 +6939,33 @@ mod tests {
         let bash = lexer("bash");
         let line = "echo $var ${name} $1 $? $@ $* $# $$ $! $- $_";
         let kinds = tokens_of(&bash, line);
-        for text in [
-            "$var", "${name}", "$1", "$?", "$@", "$*", "$#", "$$", "$!", "$-", "$_",
-        ] {
+        for text in ["$var", "$1", "$?", "$@", "$*", "$#", "$$", "$!", "$-", "$_"] {
             assert!(
-                kinds.contains(&(TokenKind::Param, text.into())),
+                kinds.contains(&(TokenKind::Scalar, text.into())),
                 "{text}: {kinds:?}"
             );
         }
+        assert!(
+            kinds.contains(&(TokenKind::Param, "${name}".into())),
+            "{kinds:?}"
+        );
+        let styles = crate::style::StyleTable::embedded();
+        let bash_styles = styles.lexer("bash").expect("bash styles");
+        assert_eq!(
+            bash_styles
+                .style_for_kind(TokenKind::Scalar)
+                .map(|s| s.name.as_str()),
+            Some("SCALAR")
+        );
+        assert_eq!(
+            bash_styles
+                .style_for_kind(TokenKind::Param)
+                .map(|s| s.name.as_str()),
+            Some("PARAM")
+        );
 
-        // A bare `$` and `$` followed by punctuation stay operators instead
-        // of becoming parameter expansions.
+        // A bare `$`, escaped `\$var`, and `$` followed by punctuation stay
+        // operators instead of becoming parameter expansions.
         let kinds = tokens_of(&bash, "echo $");
         assert!(
             kinds.contains(&(TokenKind::Operator, "$".into())),
@@ -6767,6 +6978,21 @@ mod tests {
             "{kinds:?}"
         );
         assert!(!kinds.iter().any(|(kind, _)| *kind == TokenKind::Param));
+        for text in [r"echo \$var", r"echo \${var}", r"echo \\\$var"] {
+            let kinds = tokens_of(&bash, text);
+            assert!(
+                !kinds
+                    .iter()
+                    .any(|(kind, _)| matches!(kind, TokenKind::Param | TokenKind::Scalar)),
+                "{text}: {kinds:?}"
+            );
+        }
+        // An even number of backslashes leaves `$var` expandable.
+        let kinds = tokens_of(&bash, r"echo \\$var");
+        assert!(
+            kinds.contains(&(TokenKind::Scalar, "$var".into())),
+            "{kinds:?}"
+        );
 
         // Command substitution uses BACKTICKS; arithmetic stays operators.
         let kinds = tokens_of(&bash, "echo $(date) $((1+2))");
@@ -6850,6 +7076,117 @@ mod tests {
             "{tokens:?}"
         );
         assert_eq!(state.in_string, None);
+    }
+
+    #[test]
+    fn bash_heredoc_edges_and_arithmetic_shift() {
+        let bash = lexer("bash");
+
+        // `<<` inside arithmetic is a shift operator, not a heredoc.
+        for line in ["echo $((1 << 2))", "(( x << 2 ))"] {
+            let (tokens, state) = bash.tokenize_line(line, LexState::default());
+            assert!(!state.heredoc.is_active(), "{line}: {tokens:?}");
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::HereDelim | TokenKind::HereQ)),
+                "{line}: {tokens:?}"
+            );
+            assert!(
+                token_texts(line, &tokens).contains(&(TokenKind::Operator, "<<".into())),
+                "{line}: {tokens:?}"
+            );
+        }
+
+        // Multi-line arithmetic carries its depth to the next line.
+        let (_, state) = bash.tokenize_line("x=$((1 +", LexState::default());
+        assert_eq!(state.bash_arith_depth, 2);
+        let (tokens, state) = bash.tokenize_line("  2 << 3))", state);
+        assert!(!state.heredoc.is_active(), "{tokens:?}");
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| matches!(t.kind, TokenKind::HereDelim | TokenKind::HereQ)),
+            "{tokens:?}"
+        );
+        assert_eq!(state.bash_arith_depth, 0);
+        let (_, state) = bash.tokenize_line("(( x = 1 +", LexState::default());
+        assert_eq!(state.bash_arith_depth, 2);
+        let (tokens, state) = bash.tokenize_line("  y << 2 ))", state);
+        assert!(!state.heredoc.is_active(), "{tokens:?}");
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| matches!(t.kind, TokenKind::HereDelim | TokenKind::HereQ)),
+            "{tokens:?}"
+        );
+        assert_eq!(state.bash_arith_depth, 0);
+
+        // Comments and multi-line strings must not leak arithmetic depth.
+        let (_, state) = bash.tokenize_line("# ((", LexState::default());
+        assert_eq!(state.bash_arith_depth, 0);
+        let (tokens, state) = bash.tokenize_line("cat <<EOF", state);
+        assert!(state.heredoc.is_active(), "{tokens:?}");
+        assert!(
+            token_texts("cat <<EOF", &tokens).contains(&(TokenKind::HereDelim, "<<EOF".into())),
+            "{tokens:?}"
+        );
+        let (_, state) = bash.tokenize_line("echo \"hello", LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let (_, state) = bash.tokenize_line("(( world\"", state);
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.bash_arith_depth, 0);
+        let (tokens, state) = bash.tokenize_line("cat <<EOF", state);
+        assert!(state.heredoc.is_active(), "{tokens:?}");
+        assert!(
+            token_texts("cat <<EOF", &tokens).contains(&(TokenKind::HereDelim, "<<EOF".into())),
+            "{tokens:?}"
+        );
+
+        // Trailing code on the opener line is tokenized normally and does not
+        // emit a HereQ token overlapping it.
+        let line = "cat <<EOF > out";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert!(state.heredoc.is_active(), "{tokens:?}");
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<<EOF".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Operator, ">".into())),
+            "{texts:?}"
+        );
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::HereQ),
+            "{tokens:?}"
+        );
+        let line_len = line.chars().count();
+        assert!(tokens.iter().all(|t| t.end <= line_len), "{tokens:?}");
+        let (tokens, state) = bash.tokenize_line("body", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereQ);
+        assert!(state.heredoc.is_active());
+
+        // `#` comments inside `$(...)` hide `)`, and `${...}` skips `$()`.
+        let kinds = tokens_of(&bash, "echo $(echo a # ) b)");
+        assert!(
+            !kinds.iter().any(|(kind, text)| {
+                *kind == TokenKind::Backtick && text.starts_with("$(echo a")
+            }),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&bash, "echo ${var:-$(echo })}");
+        assert!(
+            kinds.contains(&(TokenKind::Param, "${var:-$(echo })}".into())),
+            "{kinds:?}"
+        );
+
+        // Unclosed `${` falls back to the end of the line.
+        let kinds = tokens_of(&bash, "echo ${var");
+        assert!(
+            kinds.contains(&(TokenKind::Param, "${var".into())),
+            "{kinds:?}"
+        );
     }
 
     #[test]
@@ -7647,6 +7984,7 @@ mod tests {
         let bash_styles = table.lexer("bash").expect("bash styles");
         for (kind, name) in [
             (TokenKind::Param, "PARAM"),
+            (TokenKind::Scalar, "SCALAR"),
             (TokenKind::Backtick, "BACKTICKS"),
             (TokenKind::HereDelim, "HERE DELIM"),
             (TokenKind::HereQ, "HERE Q"),

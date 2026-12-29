@@ -5200,15 +5200,24 @@ fn build_line_runs(
             });
         }
         if e > s {
-            let style = styles.style(token.kind, token.embedded);
+            let resolved = styles.style_and_background(token.kind, token.embedded);
+            let style = resolved.map(|(style, _)| style);
+            let background = resolved.and_then(|(_, background)| background);
+            let color = style
+                .and_then(|st| st.fg_color)
+                .map(|fg| {
+                    if background.is_some() {
+                        theme::adapt_syntax_color_on_background(fg)
+                    } else {
+                        theme::adapt_syntax_color(fg)
+                    }
+                })
+                .unwrap_or(default_rgb);
             segs.push(RunSeg {
                 start: s,
                 end: e,
-                color: style
-                    .and_then(|st| st.fg_color)
-                    .map(theme::adapt_syntax_color)
-                    .unwrap_or(default_rgb),
-                background: styles.background_color(token.kind, token.embedded),
+                color,
+                background,
                 bold: style.map(|st| st.is_bold()).unwrap_or(false),
                 italic: style.map(|st| st.is_italic()).unwrap_or(false),
                 underline: false,

@@ -63,22 +63,39 @@ impl<'a> SyntaxStyles<'a> {
         self.resolve(kind, embedded).map(|(style, _)| style)
     }
 
+    /// Resolve `kind` once to both its style and explicit background colour.
+    pub fn style_and_background(
+        &self,
+        kind: TokenKind,
+        embedded: Embedded,
+    ) -> Option<(&StyleDef, Option<u32>)> {
+        let (style, lexer) = self.resolve(kind, embedded)?;
+        let background = explicit_background(style, lexer);
+        Some((style, background))
+    }
+
     /// Explicit background colour for `kind`, when its style's `bgColor`
     /// differs from its own lexer's `DEFAULT` background.
     ///
     /// `stylers.model.xml` repeats the normal page background (usually white)
     /// on nearly every style; treating those as painted backgrounds would hide
-    /// the editor background and break dark mode. Only styles that opt into a
-    /// distinct background (e.g. HTML/XML `ENTITY`) are returned.
+    /// the editor background and break dark mode. Styles with a distinct
+    /// `bgColor` are painted generically (e.g. HTML/XML `ENTITY` and `VALUE`,
+    /// `SGML COMMAND`, CSS `UNKNOWN PSEUDOCLASS`, Ruby `DEF NAME`, bash
+    /// `PARAM` / `HERE Q`).
     pub fn background_color(&self, kind: TokenKind, embedded: Embedded) -> Option<u32> {
         let (style, lexer) = self.resolve(kind, embedded)?;
-        let background = style.bg_color?;
-        let default_bg = lexer
-            .default_style()
-            .and_then(|style| style.bg_color)
-            .unwrap_or(0xFFFFFF);
-        (background != default_bg).then_some(background)
+        explicit_background(style, lexer)
     }
+}
+
+fn explicit_background(style: &StyleDef, lexer: &LexerStyle) -> Option<u32> {
+    let background = style.bg_color?;
+    let default_bg = lexer
+        .default_style()
+        .and_then(|style| style.bg_color)
+        .unwrap_or(0xFFFFFF);
+    (background != default_bg).then_some(background)
 }
 
 fn overridden_lexer_style(name: &str, user_styles: Option<&UserStyles>) -> Option<LexerStyle> {
@@ -215,6 +232,38 @@ mod tests {
         assert_eq!(
             xml_styles.background_color(TokenKind::Tag, Embedded::None),
             None
+        );
+
+        // Explicit non-default backgrounds are painted generically.
+        assert_eq!(
+            styles.background_color(TokenKind::Value, Embedded::None),
+            Some(0xFEFDE0)
+        );
+        assert_eq!(
+            styles.background_color(TokenKind::Directive, Embedded::None),
+            Some(0xCFE2F7)
+        );
+        let css = StyleTable::embedded().lexer("css").expect("css style");
+        let css_styles = SyntaxStyles::new(Some(css), None);
+        assert_eq!(
+            css_styles.background_color(TokenKind::UnknownPseudo, Embedded::None),
+            Some(0xFFA448)
+        );
+        let ruby = StyleTable::embedded().lexer("ruby").expect("ruby style");
+        let ruby_styles = SyntaxStyles::new(Some(ruby), None);
+        assert_eq!(
+            ruby_styles.background_color(TokenKind::DefName, Embedded::None),
+            Some(0xFFFFCC)
+        );
+        let bash = StyleTable::embedded().lexer("bash").expect("bash style");
+        let bash_styles = SyntaxStyles::new(Some(bash), None);
+        assert_eq!(
+            bash_styles.background_color(TokenKind::Param, Embedded::None),
+            Some(0x00FFFF)
+        );
+        assert_eq!(
+            bash_styles.background_color(TokenKind::HereQ, Embedded::None),
+            Some(0xFFFF80)
         );
     }
 

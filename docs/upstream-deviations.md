@@ -400,6 +400,28 @@
   TAG / IDENTIFIER / PSEUDOCLASS 等の非キーワード用途に使い、専用 TokenKind を
   発行するため影響しない）。Go は上流の _lexerID が cpp でも専用の go スタイル表を
   引くよう Language::lexer() の対応を追加した
+- Rust: lifetime（'a / 'static / '_）を Lifetime（LIFETIME）として文字リテラルと
+  区別し、識別子直後の ! を Macro（MACRO）とする（println! / vec! / macro_rules! 等）。
+  != は演算子を優先し、a!=b のように空白なしでも = 側を優先する点は上流 LexRust と
+  異なる意図的な差分。raw identifier r#foo は1識別子として消費し（# をプリプロセッサに
+  しない）、後続の ! はマクロにせず演算子のままとする
+- bash: ${...} を Param（PARAM）、$var / $1 / $? / $@ / $* / $# / $$ / $! / $- / $_ を
+  Scalar（SCALAR）として色分けする。\$ は展開しない。バッククォートと同一行の $(...)
+  （ネスト括弧・引用符・# コメントを考慮）を Backtick（BACKTICKS）にする。heredoc の
+  開始デリミタと終端行を HereDelim（HERE DELIM）、本文行を HereQ（HERE Q）として
+  色分けする。<<< here-string、$((...)) / ((...)) 内の << シフト、開始行の後続コード
+  （cat <<EOF > out）は heredoc と誤認しない。複数行のコマンド置換 $(...) と ${...} は
+  状態を保持しない（算術展開 $((...)) / ((...)) は行をまたいで深さを保持する）。
+  ダブルクォート文字列内・heredoc 本文内の変数展開色分けも上流既定と同じく未対応
+  （styling.inside.* = false 相当）。複数 heredoc の同時進行と $(...) 内の引用符/コメントの
+  深いネストは簡易スキャンの範囲
+- 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
+  （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
+  Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
+  エディターの TextRun.background_color で描画する。アクティブ行の上、検索・選択
+  ハイライトの下に描き、IME 分割・折り返しでも保持する。ダークテーマでは背景を
+  Oklab で L<=0.32 に暗くし、背景付きトークンの前景を L>=0.85 に上げてコントラスト比
+  4.5 以上を保つ。印刷 PDF と Markdown プレビューは前景色のみで背景色は描画しない
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
@@ -410,15 +432,17 @@
 - JS/TS: バッククォートテンプレートリテラルを TemplateString として扱う
   （JavaScript は TEMPLATE LIT. (CLIENT)、TypeScript は同スタイル未定義のため
   STRING フォールバック。Markdown の js/jsx/mjs/cjs フェンスは javascript.js へ
-  解決し、演算子は SYMBOLS スタイルを使う。Go/D の raw 文字列・Shell・Ruby・Perl の
-  バッククォートは STRING のまま。Ruby のバッククォート文字列と R のバッククォート識別子は
-  Backtick（BACKTICKS））
+  解決し、演算子は SYMBOLS スタイルを使う。Go/D の raw 文字列と Perl のバッククォートは
+  STRING のまま。Ruby のバッククォート文字列、bash のバッククォート/同一行 $(...)、
+  R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。言語固有の特殊トークン（Rust の
-  LIFETIME / MACRO、Perl の変数・補間類、Shell の PARAM / HERE DELIM、CSS 以外の
-  専用レクサー状態等）は未対応。HTML/XML の = は OPERATOR スタイルが無いため既定色、
-  ENTITY は前景色 (000000) と斜体のみで背景色 (FEFDE0) は描画しない
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の変数・補間類、Shell/Perl の
+  データセクション等の言語固有トークン、CSS 以外の専用レクサー状態は未対応。
+- bash の複数行 $(...) / ${...} の状態保持、複数 heredoc の同時進行、$(...) 内部の
+  深いコメント/引用符ネストは簡易スキャンの範囲。HTML/XML の = は OPERATOR スタイルが
+  無いため既定色。
+- 明示的背景色の描画はエディターのみで、印刷 PDF と Markdown プレビューは前景色のみ
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）
