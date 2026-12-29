@@ -551,6 +551,36 @@ impl BashExpansionState {
     }
 }
 
+/// Pending bash heredocs queued behind the active [`LexState::heredoc`].
+///
+/// bash reads heredoc bodies in the order their openers appear on the command
+/// line (`cat <<A <<B`). The first opener drives `LexState::heredoc` and later
+/// openers wait here until the active terminator is reached. The default state
+/// has no queued heredocs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BashHeredocQueue {
+    pending: Vec<HeredocState>,
+}
+
+impl BashHeredocQueue {
+    /// Whether no heredoc is waiting behind the active one.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    fn push(&mut self, heredoc: HeredocState) {
+        self.pending.push(heredoc);
+    }
+
+    fn pop_next(&mut self) -> Option<HeredocState> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -562,6 +592,9 @@ pub struct LexState {
     pub in_triple: bool,
     /// Active heredoc (`<<EOF … EOF`), if any.
     pub heredoc: HeredocState,
+    /// bash: additional heredoc openers on the same command line queued
+    /// behind the active [`Self::heredoc`].
+    pub bash_heredoc_queue: BashHeredocQueue,
     /// bash: parenthesis depth of an unclosed `$((...))` / `((...))`
     /// arithmetic expansion carried across lines.
     pub bash_arith_depth: usize,
@@ -633,6 +666,7 @@ impl LexState {
         self.in_triple = false;
         self.in_f_string = false;
         self.heredoc = HeredocState::default();
+        self.bash_heredoc_queue = BashHeredocQueue::default();
         self.bash_arith_depth = 0;
         self.bash_expansion = BashExpansionState::default();
         self.in_long_bracket = 0;
@@ -1040,7 +1074,7 @@ impl Lexer {
         // Whether a heredoc carried over from the previous line still needs
         // its body/terminator line. Set false after an opener on this line so
         // same-line trailing code (`cat <<EOF > out`) is tokenized normally.
-        let heredoc_at_line_start = state.heredoc.is_active();
+        let mut heredoc_at_line_start = state.heredoc.is_active();
 
         // Continue a Ruby `=begin … =end` / Perl POD (`=pod … =cut`) block:
         // every line is a comment until the terminator line.
@@ -1105,9 +1139,14 @@ impl Lexer {
                         };
                         tokens.push(Token::new(0, end, kind));
                     }
-                    state.heredoc = HeredocState::default();
+                    state.heredoc = if self.bash_mode {
+                        state.bash_heredoc_queue.pop_next().unwrap_or_default()
+                    } else {
+                        HeredocState::default()
+                    };
                     state.php_complex_depth = 0;
                     state.php_complex_quote = None;
+                    heredoc_at_line_start = false;
                     i = end;
                     continue;
                 }
@@ -2172,7 +2211,11 @@ impl Lexer {
                     TokenKind::Operator
                 };
                 tokens.push(Token::new(i, end, kind));
-                state.heredoc = heredoc;
+                if self.bash_mode && state.heredoc.is_active() {
+                    state.bash_heredoc_queue.push(heredoc);
+                } else {
+                    state.heredoc = heredoc;
+                }
                 prev_value = false;
                 i = end;
                 continue;
@@ -6296,6 +6339,257 @@ mod tests {
         assert!(state.heredoc.is_active());
         let (_, state) = lexer.tokenize_line("\tEOF", state);
         assert!(!state.heredoc.is_active());
+    }
+
+    #[test]
+    fn bash_multiple_heredocs_process_in_opener_order() {
+        let bash = lexer("bash");
+        let line = "cat <<A <<B";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<<A".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<<B".into())),
+            "{texts:?}"
+        );
+        assert!(state.heredoc.is_active());
+        assert!(!state.bash_heredoc_queue.is_empty());
+
+        // `B` is still body text while `A` is the active terminator.
+        let (tokens, state) = bash.tokenize_line("B", state);
+        assert_eq!(
+            token_texts("B", &tokens),
+            vec![(TokenKind::HereQ, "B".into())]
+        );
+        assert!(state.heredoc.is_active());
+        assert!(!state.bash_heredoc_queue.is_empty());
+
+        // Finishing `A` promotes `B` to the active heredoc.
+        let (tokens, state) = bash.tokenize_line("A", state);
+        assert_eq!(
+            token_texts("A", &tokens),
+            vec![(TokenKind::HereDelim, "A".into())]
+        );
+        assert!(state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+
+        let (tokens, state) = bash.tokenize_line("body b", state);
+        assert_eq!(
+            token_texts("body b", &tokens),
+            vec![(TokenKind::HereQ, "body b".into())]
+        );
+        assert!(state.heredoc.is_active());
+
+        let (tokens, state) = bash.tokenize_line("B", state);
+        assert_eq!(
+            token_texts("B", &tokens),
+            vec![(TokenKind::HereDelim, "B".into())]
+        );
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn bash_multiple_heredocs_support_dash_quotes_and_whitespace() {
+        let bash = lexer("bash");
+        let line = "cat <<-A << 'B' <<\"C D\"";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        for expected in ["<<-A", "<< 'B'", "<<\"C D\""] {
+            assert!(
+                texts.contains(&(TokenKind::HereDelim, expected.into())),
+                "{expected}: {texts:?}"
+            );
+        }
+        assert!(state.heredoc.is_active());
+
+        let (tokens, state) = bash.tokenize_line("a body", state);
+        assert_eq!(
+            token_texts("a body", &tokens),
+            vec![(TokenKind::HereQ, "a body".into())]
+        );
+        let (tokens, state) = bash.tokenize_line("\tA", state);
+        assert_eq!(
+            token_texts("\tA", &tokens),
+            vec![(TokenKind::HereDelim, "\tA".into())]
+        );
+        assert!(state.heredoc.is_active());
+
+        let (tokens, state) = bash.tokenize_line("b body", state);
+        assert_eq!(
+            token_texts("b body", &tokens),
+            vec![(TokenKind::HereQ, "b body".into())]
+        );
+        let (tokens, state) = bash.tokenize_line("B", state);
+        assert_eq!(
+            token_texts("B", &tokens),
+            vec![(TokenKind::HereDelim, "B".into())]
+        );
+        assert!(state.heredoc.is_active());
+
+        let (tokens, state) = bash.tokenize_line("c body", state);
+        assert_eq!(
+            token_texts("c body", &tokens),
+            vec![(TokenKind::HereQ, "c body".into())]
+        );
+        let (tokens, state) = bash.tokenize_line("C D", state);
+        assert_eq!(
+            token_texts("C D", &tokens),
+            vec![(TokenKind::HereDelim, "C D".into())]
+        );
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
+
+        // Whitespace between the operator and each delimiter is also accepted.
+        let line = "cat << A << B";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<< A".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<< B".into())),
+            "{texts:?}"
+        );
+        assert!(state.heredoc.is_active());
+        assert!(!state.bash_heredoc_queue.is_empty());
+        let (_, state) = bash.tokenize_line("A", state);
+        assert!(state.heredoc.is_active());
+        let (_, state) = bash.tokenize_line("B", state);
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+    }
+
+    #[test]
+    fn bash_multiple_heredocs_with_trailing_code_on_opener_line() {
+        let bash = lexer("bash");
+        let line = "cat <<A <<B > out";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<<A".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::HereDelim, "<<B".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Operator, ">".into())),
+            "{texts:?}"
+        );
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::HereQ),
+            "{tokens:?}"
+        );
+        let line_len = line.chars().count();
+        assert!(tokens.iter().all(|t| t.end <= line_len), "{tokens:?}");
+        assert!(state.heredoc.is_active());
+
+        let (tokens, state) = bash.tokenize_line("a body", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereQ);
+        let (tokens, state) = bash.tokenize_line("A", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereDelim);
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = bash.tokenize_line("b body", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereQ);
+        let (tokens, state) = bash.tokenize_line("B", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereDelim);
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+    }
+
+    #[test]
+    fn bash_heredoc_queue_regressions() {
+        let bash = lexer("bash");
+
+        // Here-strings are not heredoc openers.
+        let (tokens, state) = bash.tokenize_line("cat <<<EOF", LexState::default());
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        assert!(
+            token_texts("cat <<<EOF", &tokens).contains(&(TokenKind::Operator, "<<<".into())),
+            "{tokens:?}"
+        );
+
+        // `<<` inside arithmetic stays a shift operator.
+        for line in ["echo $((1 << 2))", "(( x << 2 ))"] {
+            let (tokens, state) = bash.tokenize_line(line, LexState::default());
+            assert!(!state.heredoc.is_active(), "{line}: {tokens:?}");
+            assert!(state.bash_heredoc_queue.is_empty(), "{line}");
+            assert!(
+                !tokens
+                    .iter()
+                    .any(|t| matches!(t.kind, TokenKind::HereDelim | TokenKind::HereQ)),
+                "{line}: {tokens:?}"
+            );
+        }
+
+        // A single bash heredoc keeps using the existing state with an empty
+        // queue.
+        let (_, state) = bash.tokenize_line("cat <<EOF", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        let (tokens, state) = bash.tokenize_line("body", state);
+        assert_eq!(
+            token_texts("body", &tokens),
+            vec![(TokenKind::HereQ, "body".into())]
+        );
+        let (tokens, state) = bash.tokenize_line("EOF", state);
+        assert_eq!(
+            token_texts("EOF", &tokens),
+            vec![(TokenKind::HereDelim, "EOF".into())]
+        );
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
+
+        // Non-bash heredocs remain String-styled and never use the bash queue.
+        for (lang, opener) in [("ruby", "x = <<EOF"), ("perl", "my $x = <<'EOF';")] {
+            let lexer = lexer(lang);
+            let (_, state) = lexer.tokenize_line(opener, LexState::default());
+            assert!(state.heredoc.is_active(), "{lang}");
+            assert!(state.bash_heredoc_queue.is_empty(), "{lang}");
+            let (tokens, state) = lexer.tokenize_line("body", state);
+            assert_eq!(tokens[0].kind, TokenKind::String, "{lang}");
+            let (tokens, state) = lexer.tokenize_line("EOF", state);
+            assert_eq!(tokens[0].kind, TokenKind::String, "{lang}");
+            assert!(!state.heredoc.is_active(), "{lang}");
+            assert!(state.bash_heredoc_queue.is_empty(), "{lang}");
+        }
+        let php = lexer("php");
+        let (_, state) = php.tokenize_line("<?php $s = <<<EOT", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        let (tokens, state) = php.tokenize_line("body", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        let (tokens, state) = php.tokenize_line("EOT;", state);
+        assert_eq!(tokens[0].kind, TokenKind::String);
+        assert!(!state.heredoc.is_active());
+    }
+
+    #[test]
+    fn bash_heredoc_queue_reset_clears_pending_heredocs() {
+        let bash = lexer("bash");
+        assert!(LexState::default().bash_heredoc_queue.is_empty());
+
+        let (_, state) = bash.tokenize_line("cat <<A <<B", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(!state.bash_heredoc_queue.is_empty());
+        let (_, mut state) = bash.tokenize_line("A body", state);
+        assert!(state.heredoc.is_active());
+        assert!(!state.bash_heredoc_queue.is_empty());
+
+        state.reset_embedded_code_state();
+        assert!(!state.heredoc.is_active());
+        assert!(state.bash_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
