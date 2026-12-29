@@ -750,6 +750,10 @@ pub struct LexState {
     /// TOML: open `[` / `{` bracket and brace depth for multi-line arrays and
     /// inline tables, 0 outside them.
     pub toml_brace_depth: u8,
+    /// TOML: after a line-ending backslash in a multi-line basic string,
+    /// leading whitespace on the next line is trimmed and not part of the
+    /// string token.
+    pub toml_trim_indent: bool,
     /// Makefile: inside a multi-line `define ... endef` block.
     pub in_make_define: bool,
 }
@@ -784,6 +788,7 @@ impl LexState {
         self.css_paren_depth = 0;
         self.yaml_block_indent = None;
         self.toml_brace_depth = 0;
+        self.toml_trim_indent = false;
         self.in_make_define = false;
     }
 }
@@ -2936,8 +2941,19 @@ impl Lexer {
                 } else {
                     TokenKind::TripleSingle
                 };
+                let mut start = 0usize;
+                if state.toml_trim_indent {
+                    while start < n && matches!(chars[start], ' ' | '\t') {
+                        start += 1;
+                    }
+                    if start >= n {
+                        state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
+                        return (tokens, state);
+                    }
+                    state.toml_trim_indent = false;
+                }
                 let (next, closed) =
-                    scan_toml_triple_string(&chars, 0, 0, quote, kind, &mut tokens);
+                    scan_toml_triple_string(&chars, start, start, quote, kind, &mut tokens);
                 if chars[..next].iter().any(|ch| !ch.is_whitespace()) {
                     seen_visible = true;
                 }
@@ -2946,12 +2962,15 @@ impl Lexer {
                     state.in_string = None;
                     state.in_triple = false;
                 } else {
+                    state.toml_trim_indent = quote == '"' && toml_ends_with_continuation(&chars);
                     state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
                     return (tokens, state);
                 }
             } else {
                 state.in_triple = false;
             }
+        } else {
+            state.toml_trim_indent = false;
         }
 
         while i < n {
@@ -3017,6 +3036,7 @@ impl Lexer {
                     }
                     state.in_string = Some(quote);
                     state.in_triple = true;
+                    state.toml_trim_indent = quote == '"' && toml_ends_with_continuation(&chars);
                     state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
                     return (tokens, state);
                 }
@@ -4343,12 +4363,23 @@ impl Lexer {
 
         if allow_lhs && let Some(delimiter) = find_make_lhs_delimiter(&chars, i, end) {
             if delimiter.lhs_end > delimiter.lhs_start {
-                let kind = if delimiter.target {
-                    TokenKind::Target
+                let lhs_ref = chars.get(delimiter.lhs_start) == Some(&'$')
+                    && matches!(chars.get(delimiter.lhs_start + 1), Some('(') | Some('{'));
+                if delimiter.target && lhs_ref {
+                    scan_make_references(
+                        &chars,
+                        delimiter.lhs_start,
+                        delimiter.lhs_end,
+                        &mut tokens,
+                    );
                 } else {
-                    TokenKind::Identifier
-                };
-                tokens.push(Token::new(delimiter.lhs_start, delimiter.lhs_end, kind));
+                    let kind = if delimiter.target {
+                        TokenKind::Target
+                    } else {
+                        TokenKind::Identifier
+                    };
+                    tokens.push(Token::new(delimiter.lhs_start, delimiter.lhs_end, kind));
+                }
             }
             tokens.push(Token::new(
                 delimiter.pos,
@@ -4496,32 +4527,46 @@ fn make_assignment_op_len(chars: &[char], i: usize, end: usize) -> Option<usize>
 /// `$`). Returns `(end, closed)` with `end` exclusive; unclosed references
 /// extend to `end`.
 fn scan_make_reference(chars: &[char], start: usize, end: usize) -> (usize, bool) {
-    let mut stack = Vec::new();
+    let mut stack: Vec<(char, char)> = Vec::new();
     if start + 1 >= end {
         return (end, false);
     }
-    stack.push(if chars[start + 1] == '(' { ')' } else { '}' });
+    stack.push(if chars[start + 1] == '(' {
+        ('(', ')')
+    } else {
+        ('{', '}')
+    });
     let mut j = start + 2;
     while j < end {
         if chars[j] == '$' && j + 1 < end {
-            let closer = match chars[j + 1] {
-                '(' => Some(')'),
-                '{' => Some('}'),
-                _ => None,
-            };
-            if let Some(closer) = closer {
-                stack.push(closer);
-                j += 2;
-                continue;
+            match chars[j + 1] {
+                '(' => {
+                    stack.push(('(', ')'));
+                    j += 2;
+                    continue;
+                }
+                '{' => {
+                    stack.push(('{', '}'));
+                    j += 2;
+                    continue;
+                }
+                _ => {}
             }
         }
-        if stack.last() == Some(&chars[j]) {
-            stack.pop();
-            j += 1;
-            if stack.is_empty() {
-                return (j, true);
+        if let Some(&(open, close)) = stack.last() {
+            if chars[j] == open {
+                stack.push((open, close));
+                j += 1;
+                continue;
             }
-            continue;
+            if chars[j] == close {
+                stack.pop();
+                j += 1;
+                if stack.is_empty() {
+                    return (j, true);
+                }
+                continue;
+            }
         }
         j += 1;
     }
@@ -6785,6 +6830,11 @@ fn toml_key_follows(chars: &[char], after: usize) -> bool {
 }
 
 /// Find the closing quote of a single-line TOML string starting at `start`.
+fn toml_ends_with_continuation(chars: &[char]) -> bool {
+    let trailing = chars.iter().rev().take_while(|&&ch| ch == '\\').count();
+    trailing % 2 == 1
+}
+
 fn find_toml_single_line_close(chars: &[char], start: usize, quote: char) -> Option<usize> {
     let n = chars.len();
     let mut j = start + 1;
@@ -6802,23 +6852,41 @@ fn find_toml_single_line_close(chars: &[char], start: usize, quote: char) -> Opt
     None
 }
 
-/// Length in characters of a TOML escape sequence beginning with `\` at `i`.
-fn toml_escape_len(chars: &[char], i: usize) -> usize {
+/// Length in characters of a valid TOML escape sequence beginning with `\`
+/// at `i`, or `None` when the escape is invalid or has too few hex digits.
+fn toml_escape_len(chars: &[char], i: usize) -> Option<usize> {
+    let next = *chars.get(i + 1)?;
+    match next {
+        'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\' => Some(2),
+        'x' if toml_hex_digits(chars, i + 2, 2) => Some(4),
+        'u' if toml_hex_digits(chars, i + 2, 4) => Some(6),
+        'U' if toml_hex_digits(chars, i + 2, 8) => Some(10),
+        _ => None,
+    }
+}
+
+fn toml_hex_digits(chars: &[char], start: usize, count: usize) -> bool {
+    chars
+        .get(start..start.saturating_add(count))
+        .is_some_and(|slice| slice.len() == count && slice.iter().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// Characters to consume for an invalid escape at `i` (never past the closing
+/// quote, which is handled by the caller's string bounds).
+fn toml_escape_error_len(chars: &[char], i: usize) -> usize {
     let n = chars.len();
-    let Some(&next) = chars.get(i + 1) else {
+    if i + 1 >= n {
         return 1;
-    };
-    let max_digits = match next {
+    }
+    let digits = match chars[i + 1] {
         'x' => 2,
         'u' => 4,
         'U' => 8,
         _ => return 2.min(n - i),
     };
     let mut len = 2;
-    let mut digits = 0;
-    while digits < max_digits && i + len < n && chars[i + len].is_ascii_hexdigit() {
+    while len - 2 < digits && i + len < n && chars[i + len].is_ascii_hexdigit() {
         len += 1;
-        digits += 1;
     }
     len.min(n - i)
 }
@@ -6834,11 +6902,15 @@ fn emit_toml_string_tokens(
     let mut j = start + 1;
     while j + 1 < end {
         if chars[j] == '\\' {
-            let len = toml_escape_len(chars, j).min(end - j);
+            let (len, token_kind) = match toml_escape_len(chars, j) {
+                Some(len) => (len, TokenKind::EscapeChar),
+                None => (toml_escape_error_len(chars, j), TokenKind::Error),
+            };
+            let len = len.max(1).min(end - j);
             if j > segment_start {
                 tokens.push(Token::new(segment_start, j, kind));
             }
-            tokens.push(Token::new(j, j + len, TokenKind::EscapeChar));
+            tokens.push(Token::new(j, j + len, token_kind));
             j += len;
             segment_start = j;
         } else {
@@ -6868,12 +6940,15 @@ fn scan_toml_triple_string(
         let ch = chars[i];
         if quote == '"' && ch == '\\' {
             if i + 1 < n {
-                let len = toml_escape_len(chars, i);
+                let (len, token_kind) = match toml_escape_len(chars, i) {
+                    Some(len) => (len, TokenKind::EscapeChar),
+                    None => (toml_escape_error_len(chars, i), TokenKind::Error),
+                };
                 if i > segment_start {
                     tokens.push(Token::new(segment_start, i, kind));
                 }
-                let escape_end = (i + len).min(n);
-                tokens.push(Token::new(i, escape_end, TokenKind::EscapeChar));
+                let escape_end = (i + len.max(1)).min(n);
+                tokens.push(Token::new(i, escape_end, token_kind));
                 i = escape_end;
                 segment_start = i;
                 continue;
@@ -12880,6 +12955,43 @@ mod tests {
     }
 
     #[test]
+    fn toml_invalid_escapes_are_errors() {
+        let toml = lexer("toml");
+        for line in [
+            r#"s = "\q""#,
+            r#"s = "\x4""#,
+            r#"s = "\u12""#,
+            r#"s = "\U1234""#,
+        ] {
+            let kinds = tokens_of(&toml, line);
+            assert!(
+                kinds.iter().any(|(kind, _)| *kind == TokenKind::Error),
+                "{line}: {kinds:?}"
+            );
+            assert!(
+                !kinds.iter().any(|(kind, _)| *kind == TokenKind::EscapeChar),
+                "{line}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn toml_multiline_continuation_trims_leading_whitespace() {
+        let toml = lexer("toml");
+        let first = "s = \"\"\"line1\\";
+        let (_, state) = toml.tokenize_line(first, LexState::default());
+        assert!(state.in_triple);
+        assert!(state.toml_trim_indent);
+        let second = "    line2";
+        let (tokens, state) = toml.tokenize_line(second, state);
+        assert_eq!(
+            token_texts(second, &tokens),
+            vec![(TokenKind::TripleDouble, "line2".to_string())]
+        );
+        assert!(state.in_triple);
+    }
+
+    #[test]
     fn toml_multiline_strings() {
         let toml = lexer("toml");
         let first = "s = \"\"\"line1\\";
@@ -13303,6 +13415,14 @@ mod tests {
                 (TokenKind::Operator, "::".to_string()),
             ]
         );
+        assert_eq!(
+            tokens_of(&make, "$(TARGET): $(OBJ)"),
+            vec![
+                (TokenKind::Identifier, "$(TARGET)".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Identifier, "$(OBJ)".to_string()),
+            ]
+        );
         // Inline recipe separator is an operator; recipe text stays default.
         let inline = tokens_of(&make, "target: dep ; echo hi");
         assert!(inline.contains(&(TokenKind::Target, "target".to_string())));
@@ -13347,6 +13467,16 @@ mod tests {
                 (TokenKind::Identifier, "$(info $(test))".to_string()),
             ]
         );
+        for line in ["X = $(if $(A),(yes),(no))", "X = $(shell (echo hi))"] {
+            assert!(
+                tokens_of(&make, line).iter().any(|(kind, text)| {
+                    *kind == TokenKind::Identifier && text.starts_with("$(if ")
+                        || text == "$(shell (echo hi))"
+                }),
+                "{line}: {:?}",
+                tokens_of(&make, line)
+            );
+        }
         assert_eq!(
             tokens_of(&make, "X = $(foo ${BAR})"),
             vec![

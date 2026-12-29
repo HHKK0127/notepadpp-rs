@@ -1357,10 +1357,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::StringVariable
         | TokenKind::ComplexVariable => 0x808080,
         TokenKind::PropertyName => 0x8000FF,
-        TokenKind::EscapeSequence
-        | TokenKind::EscapeChar
-        | TokenKind::Uri
-        | TokenKind::CompactIri => 0x0000FF,
+        TokenKind::EscapeSequence | TokenKind::Uri | TokenKind::CompactIri => 0x0000FF,
+        TokenKind::EscapeChar => 0x8080FF,
         TokenKind::StringEol => 0x808080,
         TokenKind::Error => 0xCC0000,
         TokenKind::Table => 0x804000,
@@ -2339,6 +2337,16 @@ mod tests {
         }
         assert_eq!(fallback_token_color(TokenKind::StringEol, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Error, 0), 0xCC0000);
+        for (kind, color) in [
+            (TokenKind::Table, 0x804000),
+            (TokenKind::Key, 0x0000FF),
+            (TokenKind::Datetime, 0xFF8040),
+            (TokenKind::EscapeChar, 0x8080FF),
+            (TokenKind::Target, 0xFF0000),
+            (TokenKind::Ideol, 0x000000),
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), color, "{kind:?}");
+        }
         for kind in [
             TokenKind::Type5,
             TokenKind::Type6,

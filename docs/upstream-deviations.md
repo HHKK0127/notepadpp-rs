@@ -452,6 +452,21 @@
   独自寛容モードを持ち、json 言語のキーワード集合（instre1 / instre2）を継承する。
   JSON5 の識別子は先頭以外の数字と Unicode 英数字を許可する。16進リテラルは上流同様に
   ERROR 扱い。TokenKind::Error は YAML と共通化し、Markdown フォールバック色は 0xCC0000
+- TOML: LexerKind::Toml / tokenize_toml を追加し、[table] / [[array]]（TABLE）、
+  キー（KEY、ドット/クォートキー）、基本/リテラル/複数行文字列、エスケープ
+  （ESCAPE CHAR）、数値、日時（DATETIME）、true/false/inf/nan（KEYWORD）、# コメント、
+  演算子、複数行配列/インラインテーブル（LexState::toml_brace_depth）、ERROR を色分け
+  する。許可外エスケープや桁不足の \x / \u / \U は ERROR、複数行基本文字列の行末 \
+  後の先頭空白はトリムする（LexState::toml_trim_indent）。上流の折りたたみや lineState の
+  tableLevel は対象外。値位置の不正文字は ERROR として明示する
+- Makefile: LexerKind::Make / tokenize_make を追加し、ターゲット（TARGET）、レシピ行
+  （IDEOL、変数参照のみ）、変数代入/参照（= := += ?=、$(VAR) / ${VAR}。内部の生の
+  ( / { もネストとして数え、$(if ...) や $(shell (cmd)) を1参照として扱う）、GNU make
+  主要ディレクティブ（include / ifeq / define / override define 等 → PREPROCESSOR）、
+  define〜endef（LexState::in_make_define）、# コメント、演算子を色分けする。
+  $(TARGET): ... のように LHS が変数参照で始まる場合は TARGET ではなく IDENTIFIER と
+  して参照を分割する。CMake は Hash 系のまま。上流は $(...) のみだが ${...} も対応し、
+  演算子も拡張。レシピ継続行・.RECIPEPREFIX・define ネスト・\# の偶奇判定は未対応
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -480,7 +495,7 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
-  CSS 以外の専用レクサー状態（YAML/JSON は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile は対応済み）は未対応。
 - bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
