@@ -653,7 +653,9 @@ impl NotepadApp {
         let short_date = super::search_actions::format_datetime_local("yyyy-MM-dd", &self.loc);
         let long_date = super::search_actions::format_datetime_local("MMMM d, yyyy", &self.loc);
         let time = super::search_actions::format_datetime_local("HH:mm", &self.loc);
-        let syntax_lines = view.read(cx).print_syntax_lines(&text);
+        let syntax_lines = view
+            .read(cx)
+            .print_syntax_lines(&text, settings.print_option);
         let context = npp_core::pdf::PrintContext {
             file_path: source_path.as_deref(),
             short_date: &short_date,

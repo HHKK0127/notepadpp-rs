@@ -406,22 +406,35 @@
   異なる意図的な差分。raw identifier r#foo は1識別子として消費し（# をプリプロセッサに
   しない）、後続の ! はマクロにせず演算子のままとする
 - bash: ${...} を Param（PARAM）、$var / $1 / $? / $@ / $* / $# / $$ / $! / $- / $_ を
-  Scalar（SCALAR）として色分けする。\$ は展開しない。バッククォートと同一行の $(...)
-  （ネスト括弧・引用符・# コメントを考慮）を Backtick（BACKTICKS）にする。heredoc の
-  開始デリミタと終端行を HereDelim（HERE DELIM）、本文行を HereQ（HERE Q）として
-  色分けする。<<< here-string、$((...)) / ((...)) 内の << シフト、開始行の後続コード
-  （cat <<EOF > out）は heredoc と誤認しない。複数行のコマンド置換 $(...) と ${...} は
-  状態を保持しない（算術展開 $((...)) / ((...)) は行をまたいで深さを保持する）。
-  ダブルクォート文字列内・heredoc 本文内の変数展開色分けも上流既定と同じく未対応
-  （styling.inside.* = false 相当）。複数 heredoc の同時進行と $(...) 内の引用符/コメントの
-  深いネストは簡易スキャンの範囲
+  Scalar（SCALAR）として色分けする。\$ は展開しない。バッククォートと $(...)
+  （ネスト括弧・引用符・# コメント・$'...' を含む）を Backtick（BACKTICKS）にする。
+  複数行にまたがる $(...) / ${...} は LexState::bash_expansion のフレームスタックで
+  状態を持ち越し、ネスト・クォート・バックスラッシュ・# コメント・$'...' / $"..."・
+  ネストしたバッククォートを扱う。代入 x=$(...) / x=${...} でも展開が開始され、
+  展開内の (( が算術深度へ漏れない。heredoc の開始デリミタと終端行を HereDelim
+  （HERE DELIM）、本文行を HereQ（HERE Q）として色分けする。<<< here-string、
+  $((...)) / ((...)) 内の << シフト（複数行の算術深度を含む）、開始行の後続コード
+  （cat <<EOF > out）は heredoc と誤認しない。複数 heredoc の同時進行、展開内の
+  コメント部分の CommentLine 分割、ダブルクォート文字列内・heredoc 本文内の変数展開
+  色分けは未対応（後者は上流既定 styling.inside.* = false 相当）
+- Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
+  PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
+  （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
+  @$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
+  @{$ref} はシジルのみ ARRAY、${name} はシジルのみ SCALAR（波括弧は演算子）。
+  文字列・引用リテラル・正規表現・heredoc・POD・コメント内では発火しない。
+  文字列内補間（VAR IN STRING 等）と旧式パッケージ区切り $Foo'Bar は未対応
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
   エディターの TextRun.background_color で描画する。アクティブ行の上、検索・選択
   ハイライトの下に描き、IME 分割・折り返しでも保持する。ダークテーマでは背景を
   Oklab で L<=0.32 に暗くし、背景付きトークンの前景を L>=0.85 に上げてコントラスト比
-  4.5 以上を保つ。印刷 PDF と Markdown プレビューは前景色のみで背景色は描画しない
+  4.5 以上を保つ。印刷 PDF では printOption 0（画面色）のときだけ背景矩形を描画し
+  （タブ展開・折り返し・フォームフィード・行番号ガターと整合、等幅グリッド基準）、
+  1/2/3 は描画しない。printOption 3 の白背景では背景付きトークンにも通常の前景補正
+  （adapt_syntax_color）を使う。Markdown プレビューのコードフェンスも
+  TextRun.background_color に反映し、hypertext フェンスを html スタイル表へマップする
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な
@@ -433,16 +446,18 @@
   （JavaScript は TEMPLATE LIT. (CLIENT)、TypeScript は同スタイル未定義のため
   STRING フォールバック。Markdown の js/jsx/mjs/cjs フェンスは javascript.js へ
   解決し、演算子は SYMBOLS スタイルを使う。Go/D の raw 文字列と Perl のバッククォートは
-  STRING のまま。Ruby のバッククォート文字列、bash のバッククォート/同一行 $(...)、
+  STRING のまま。Ruby のバッククォート文字列、bash のバッククォート/$(...)、
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の変数・補間類、Shell/Perl の
-  データセクション等の言語固有トークン、CSS 以外の専用レクサー状態は未対応。
-- bash の複数行 $(...) / ${...} の状態保持、複数 heredoc の同時進行、$(...) 内部の
-  深いコメント/引用符ネストは簡易スキャンの範囲。HTML/XML の = は OPERATOR スタイルが
-  無いため既定色。
-- 明示的背景色の描画はエディターのみで、印刷 PDF と Markdown プレビューは前景色のみ
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の文字列内補間（VAR IN STRING 等）・
+  旧式パッケージ区切り $Foo'Bar、Shell/Perl のデータセクション等の言語固有トークン、
+  CSS 以外の専用レクサー状態は未対応。
+- bash の複数 heredoc の同時進行は未対応。展開内の # コメントは CommentLine に分割されず
+  展開トークンの一部になる。HTML/XML の = は OPERATOR スタイルが無いため既定色。
+- 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
+  差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
+  トークン背景色を描画しない
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）

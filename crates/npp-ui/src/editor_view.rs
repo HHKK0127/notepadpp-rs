@@ -3818,7 +3818,11 @@ impl EditorView {
     ///
     /// Spans are aligned with `text.split('\n')` (after stripping a trailing
     /// `\r`) and use the same lexer/style overrides as the on-screen editor.
-    pub fn print_syntax_lines(&self, text: &str) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
+    pub fn print_syntax_lines(
+        &self,
+        text: &str,
+        print_option: u8,
+    ) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
         let language = self.state.language();
         let lexer = self
             .udl
@@ -3842,7 +3846,7 @@ impl EditorView {
             return Vec::new();
         };
         let styles = SyntaxStyles::new(lexer_style, Some(&self.style_overrides));
-        build_print_syntax_lines(text, &lexer, &styles)
+        build_print_syntax_lines(text, &lexer, &styles, print_option)
     }
 
     fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
@@ -5112,6 +5116,7 @@ fn build_print_syntax_lines(
     text: &str,
     lexer: &Lexer,
     styles: &SyntaxStyles<'_>,
+    print_option: u8,
 ) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
     let mut state = LexState::default();
     let mut lines = Vec::new();
@@ -5132,14 +5137,17 @@ fn build_print_syntax_lines(
             else {
                 continue;
             };
+            let paint_background = print_option == 0 && background.is_some();
             let color = style.fg_color.map(|fg| {
-                if background.is_some() {
+                if paint_background {
                     theme::adapt_syntax_color_on_background(fg)
                 } else {
                     theme::adapt_syntax_color(fg)
                 }
             });
-            let background = background.map(theme::adapt_syntax_background_color);
+            let background = paint_background
+                .then(|| background.map(theme::adapt_syntax_background_color))
+                .flatten();
             for slot in &mut colors[start..end] {
                 *slot = color;
             }
@@ -5752,11 +5760,13 @@ mod tests {
 
     #[test]
     fn print_syntax_lines_include_token_colors_and_cover_each_line() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
         let lexer = Lexer::for_language(Language::from_name("rust")).expect("rust lexer");
         let style = StyleTable::embedded().lexer("rust");
         let text = "fn main() {\n    let x = 1;\n}\n";
         let styles = SyntaxStyles::new(style, None);
-        let lines = build_print_syntax_lines(text, &lexer, &styles);
+        let lines = build_print_syntax_lines(text, &lexer, &styles, 0);
         assert_eq!(lines.len(), 4);
         let counts: Vec<usize> = lines
             .iter()
@@ -5770,6 +5780,8 @@ mod tests {
 
     #[test]
     fn print_syntax_lines_use_embedded_language_styles() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
         let lexer = Lexer::for_language(Language::from_name("html")).expect("html lexer");
         let html = StyleTable::embedded().lexer("html");
         let styles = SyntaxStyles::new(html, None);
@@ -5780,7 +5792,7 @@ mod tests {
             .expect("css CLASS color");
         let expected_css = theme::adapt_syntax_color(css_class);
         let lines =
-            build_print_syntax_lines("<style>.top { color: red; }</style>", &lexer, &styles);
+            build_print_syntax_lines("<style>.top { color: red; }</style>", &lexer, &styles, 0);
         assert!(
             lines[0].iter().any(|span| span.color == Some(expected_css)),
             "{:?}",
@@ -5793,7 +5805,7 @@ mod tests {
             .and_then(|style| style.fg_color)
             .expect("javascript KEYWORD color");
         let expected_js = theme::adapt_syntax_color(js_keyword);
-        let lines = build_print_syntax_lines("<script>const x = 1;</script>", &lexer, &styles);
+        let lines = build_print_syntax_lines("<script>const x = 1;</script>", &lexer, &styles, 0);
         assert!(
             lines[0].iter().any(|span| span.color == Some(expected_js)),
             "{:?}",
@@ -5806,7 +5818,7 @@ mod tests {
             .and_then(|style| style.fg_color)
             .expect("php KEYWORDS color");
         let expected_php = theme::adapt_syntax_color(php_keyword);
-        let lines = build_print_syntax_lines("<p><?php echo $x; ?></p>", &lexer, &styles);
+        let lines = build_print_syntax_lines("<p><?php echo $x; ?></p>", &lexer, &styles, 0);
         assert!(
             lines[0].iter().any(|span| span.color == Some(expected_php)),
             "{:?}",
@@ -5834,7 +5846,7 @@ mod tests {
         let lexer = Lexer::for_language(Language::from_name("html")).expect("html lexer");
         let html = StyleTable::embedded().lexer("html");
         let styles = SyntaxStyles::new(html, None);
-        let lines = build_print_syntax_lines("<p>&amp;</p>", &lexer, &styles);
+        let lines = build_print_syntax_lines("<p>&amp;</p>", &lexer, &styles, 0);
         let entity = html
             .and_then(|table| table.style_for_kind(npp_core::TokenKind::Entity))
             .expect("html ENTITY style");
@@ -5854,6 +5866,40 @@ mod tests {
             "{:?}",
             lines[0]
         );
+    }
+
+    #[test]
+    fn print_option_three_keeps_plain_foreground_for_background_tokens() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Dark, false);
+        let lexer = Lexer::for_language(Language::from_name("html")).expect("html lexer");
+        let html = StyleTable::embedded().lexer("html");
+        let styles = SyntaxStyles::new(html, None);
+        let entity = html
+            .and_then(|table| table.style_for_kind(npp_core::TokenKind::Entity))
+            .expect("html ENTITY style");
+        let raw_fg = entity.fg_color.expect("ENTITY fg");
+        let expected_plain = theme::adapt_syntax_color(raw_fg);
+        let expected_on_bg = theme::adapt_syntax_color_on_background(raw_fg);
+        let expected_bg = theme::adapt_syntax_background_color(0xFEFDE0);
+
+        let lines = build_print_syntax_lines("<p>&amp;</p>", &lexer, &styles, 3);
+        let span3 = lines[0]
+            .iter()
+            .find(|span| span.chars == 5)
+            .expect("ENTITY span for printOption 3");
+        assert_eq!(span3.background, None);
+        assert_eq!(span3.color, Some(expected_plain));
+        assert_ne!(expected_plain, expected_on_bg);
+
+        let lines = build_print_syntax_lines("<p>&amp;</p>", &lexer, &styles, 0);
+        let span0 = lines[0]
+            .iter()
+            .find(|span| span.chars == 5)
+            .expect("ENTITY span for printOption 0");
+        assert_eq!(span0.background, Some(expected_bg));
+        assert_eq!(span0.color, Some(expected_on_bg));
+        theme::apply(npp_core::config::ThemeMode::Light, false);
     }
 
     #[test]
