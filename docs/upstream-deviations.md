@@ -354,6 +354,9 @@
   CSS は css スタイル表、JavaScript は javascript スタイル表、PHP は php スタイル表
   （ユーザー上書き含む）を引く。PHP 表に無い種別は文書スタイルへフォールバックする。
   エディター・印刷・Markdown プレビューで共通
+- HTML/XML の `=` は上流 LexHTML の `SCE_H_OTHER`（styleID 8）相当だが、
+  `stylers.model.xml` の html/xml に styleID 8 の WordsStyle が無いため Notepad++
+  同様に既定色（トークンは `Operator`）になる。上流準拠として変更しない
 - .php 文書のスタイル設定ダイアログは html（基本）と php（埋め込み PHP）のスタイル表を
   切り替えて編集でき、php 表への上書きは埋め込み PHP トークンに反映される
 - 埋め込み <style> / <script> / <?php ?> は専用 CSS / JavaScript / PHP レクサーで
@@ -414,16 +417,41 @@
   展開内の (( が算術深度へ漏れない。heredoc の開始デリミタと終端行を HereDelim
   （HERE DELIM）、本文行を HereQ（HERE Q）として色分けする。<<< here-string、
   $((...)) / ((...)) 内の << シフト（複数行の算術深度を含む）、開始行の後続コード
-  （cat <<EOF > out）は heredoc と誤認しない。複数 heredoc の同時進行、展開内の
-  コメント部分の CommentLine 分割、ダブルクォート文字列内・heredoc 本文内の変数展開
-  色分けは未対応（後者は上流既定 styling.inside.* = false 相当）
+  （cat <<EOF > out）は heredoc と誤認しない。同一行の複数 heredoc（cat <<A <<B）は
+  BashHeredocQueue で指定順に処理する。展開内のコメント部分の CommentLine 分割、
+  ダブルクォート文字列内・heredoc 本文内の変数展開色分けは未対応（後者は上流既定
+  styling.inside.* = false 相当）
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
   @$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
   @{$ref} はシジルのみ ARRAY、${name} はシジルのみ SCALAR（波括弧は演算子）。
-  文字列・引用リテラル・正規表現・heredoc・POD・コメント内では発火しない。
-  文字列内補間（VAR IN STRING 等）と旧式パッケージ区切り $Foo'Bar は未対応
+  ダブルクォート文字列・バッククォート・補間ヒアドキュメント・qq / qx / qr・
+  正規表現 / s/// 内の変数補間を VAR IN STRING / VAR IN BACKTICKS /
+  VAR IN HEREDOC DOUBLEQUOTE / VAR IN HEREDOC BACKTICK / VAR IN STRING QQ /
+  VAR IN STRING QX / VAR IN STRING QR / VAR IN REGEX / VAR IN REGEX SUBSTITUTION の
+  専用スタイルへ分割する（単一引用符・q{} / qw()・単一引用符ヒアドキュメントは
+  非補間、%hash / *glob は文字列内で補間しない）。旧式パッケージ区切り $Foo'Bar、
+  複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
+- YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
+  （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
+  true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias（REFERENCE）、
+  --- / ...（DOCUMENT、直後が行末/空白/# のときのみ）、| / > ブロックリテラル
+  インジケータと本文（TEXT、LexState::yaml_block_indent で親インデントより深い行を
+  継続、空行または同深度以下で終了。`- key: |` はキー桁、`- |` はシーケンス桁を親
+  インデントにし、`&anchor |` の後もインジケータとして扱う）を色分けする。
+  フローマッピング内キー（{a: 1}）、!!str タグ、? 明示キー、数字インデント指定子の
+  厳密検証は未対応。YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
+  プレーンスカラーは実表では既定色になる
+- JSON/JSON5: LexerKind::Json / tokenize_json を追加し、直後に : が続く文字列を
+  PROPERTY NAME、文字列内エスケープを ESCAPE SEQUENCE、未閉文字列を STRING EOL、
+  数値、true/false/null（KEYWORD）、JSON-LD instre2（LD KEYWORD）、URI / Compact IRI、
+  演算子、不正トークン/エスケープを ERROR として色分けする。JSON 本体は
+  lexer.json.allow.comments 既定無効に合わせてコメント無効（// 等は ERROR）、JSON5 は
+  モデルのコメント設定に従い // と /* */ を許可し、単一引用符・非引用キーも受理する
+  独自寛容モードを持ち、json 言語のキーワード集合（instre1 / instre2）を継承する。
+  JSON5 の識別子は先頭以外の数字と Unicode 英数字を許可する。16進リテラルは上流同様に
+  ERROR 扱い。TokenKind::Error は YAML と共通化し、Markdown フォールバック色は 0xCC0000
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -450,11 +478,10 @@
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の文字列内補間（VAR IN STRING 等）・
-  旧式パッケージ区切り $Foo'Bar、Shell/Perl のデータセクション等の言語固有トークン、
-  CSS 以外の専用レクサー状態は未対応。
-- bash の複数 heredoc の同時進行は未対応。展開内の # コメントは CommentLine に分割されず
-  展開トークンの一部になる。HTML/XML の = は OPERATOR スタイルが無いため既定色。
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
+  複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
+  CSS 以外の専用レクサー状態（YAML/JSON は対応済み）は未対応。
+- bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
   トークン背景色を描画しない

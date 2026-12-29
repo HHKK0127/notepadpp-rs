@@ -944,6 +944,18 @@ impl Lexer {
                 target.insert(word);
             }
         }
+        if language.name() == "json5" {
+            for (class, words) in Language::from_name("json").keywords() {
+                let target = match class.as_str() {
+                    "instre1" => &mut keywords,
+                    "instre2" => &mut keywords2,
+                    _ => continue,
+                };
+                for word in words.split_whitespace() {
+                    target.insert(word.to_string());
+                }
+            }
+        }
         let embedded_css = if allow_embedded && kind == LexerKind::Markup {
             Lexer::for_language(Language::from_name("css")).map(Box::new)
         } else {
@@ -2712,7 +2724,11 @@ impl Lexer {
             state.yaml_block_indent = None;
         }
 
-        if starts_with(&chars, 0, "---") || starts_with(&chars, 0, "...") {
+        let document_marker = (starts_with(&chars, 0, "---") || starts_with(&chars, 0, "..."))
+            && chars
+                .get(3)
+                .is_none_or(|ch| ch.is_whitespace() || *ch == '#');
+        if document_marker {
             if end > 0 {
                 tokens.push(Token::new(0, end, TokenKind::Document));
             }
@@ -2767,7 +2783,7 @@ impl Lexer {
                 &chars,
                 colon + 1,
                 end,
-                indent,
+                i,
                 true,
                 &mut state,
                 &mut tokens,
@@ -2958,7 +2974,7 @@ impl Lexer {
                 i += 1;
                 continue;
             }
-            if is_json_word_char(c) {
+            if is_json_word_start(c) {
                 let start = i;
                 let mut j = i + 1;
                 while j < n && is_json_word_char(chars[j]) {
@@ -5908,8 +5924,12 @@ fn json_is_property_name(chars: &[char], open: usize, quote: char) -> bool {
     false
 }
 
+fn is_json_word_start(c: char) -> bool {
+    c.is_alphabetic() || matches!(c, '$' | '_')
+}
+
 fn is_json_word_char(c: char) -> bool {
-    c.is_ascii_alphabetic() || matches!(c, '$' | '_')
+    c.is_alphanumeric() || matches!(c, '$' | '_')
 }
 
 fn is_json_compact_iri_char(c: char) -> bool {
@@ -6316,9 +6336,9 @@ fn scan_yaml_inline(
             tokens.push(Token::new(i, end, TokenKind::Error));
             break;
         }
-        at_value_start = false;
         match c {
             '"' | '\'' => {
+                at_value_start = false;
                 let (j, closed) = scan_yaml_quoted(chars, i, c, end);
                 tokens.push(Token::new(i, j, TokenKind::String));
                 i = j;
@@ -6336,15 +6356,20 @@ fn scan_yaml_inline(
                     }
                     tokens.push(Token::new(i, j, TokenKind::Reference));
                     i = j;
+                    // An anchor/alias may precede a block scalar indicator.
                     continue;
                 }
+                at_value_start = false;
             }
             '[' | ']' | '{' | '}' | ',' | ':' => {
+                at_value_start = false;
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
                 i += 1;
                 continue;
             }
-            _ => {}
+            _ => {
+                at_value_start = false;
+            }
         }
         // Plain scalar: runs to a comment, flow indicator, or `:` separator.
         let token_start = i;
@@ -9699,6 +9724,41 @@ mod tests {
     }
 
     #[test]
+    fn json5_keywords_and_unicode_identifiers() {
+        let json5 = lexer("json5");
+        let kinds = tokens_of(&json5, "true");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "true".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&json5, "{foo1: null}");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "null".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::Error),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&json5, "日本語: true");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "true".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::Error),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&json5, r#""@id": 1"#);
+        assert!(
+            kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Keyword2 && text == "@id"),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn json_unterminated_string_is_string_eol_and_resets() {
         let json = lexer("json");
         let (tokens, state) = json.tokenize_line(r#"{"a": "oops"#, LexState::default());
@@ -11567,6 +11627,53 @@ mod tests {
             tokens_of(&yaml, "--- # start"),
             vec![(TokenKind::Document, "--- # start".to_string())]
         );
+        let kinds = tokens_of(&yaml, "---foo");
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::Document),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn yaml_sequence_block_scalars_and_anchors() {
+        let yaml = lexer("yaml");
+        let (tokens, state) = yaml.tokenize_line("- key: |", LexState::default());
+        assert_eq!(state.yaml_block_indent, Some(2), "{tokens:?}");
+        assert!(
+            token_texts("- key: |", &tokens).contains(&(TokenKind::Text, "|".into())),
+            "{tokens:?}"
+        );
+        let (tokens, state) = yaml.tokenize_line("    body", state);
+        assert_eq!(
+            token_texts("    body", &tokens),
+            vec![(TokenKind::Text, "    body".to_string())]
+        );
+        let (tokens, state) = yaml.tokenize_line("  other: 1", state);
+        let texts = token_texts("  other: 1", &tokens);
+        assert!(
+            texts.contains(&(TokenKind::Identifier, "other".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Number, "1".into())),
+            "{texts:?}"
+        );
+        assert_eq!(state.yaml_block_indent, None);
+
+        let (tokens, state) = yaml.tokenize_line("val: &a |", LexState::default());
+        let texts = token_texts("val: &a |", &tokens);
+        assert!(
+            texts.contains(&(TokenKind::Reference, "&a".into())),
+            "{texts:?}"
+        );
+        assert!(texts.contains(&(TokenKind::Text, "|".into())), "{texts:?}");
+        assert_eq!(state.yaml_block_indent, Some(0));
+        let (tokens, state) = yaml.tokenize_line("  # literal", state);
+        assert_eq!(
+            token_texts("  # literal", &tokens),
+            vec![(TokenKind::Text, "  # literal".to_string())]
+        );
+        assert_eq!(state.yaml_block_indent, Some(0));
     }
 
     #[test]
