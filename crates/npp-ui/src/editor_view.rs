@@ -443,6 +443,42 @@ impl CallTip {
             self.function_name == name
         }
     }
+
+    /// Overload index after shifting by `delta` (wrapping modulo the overload
+    /// count), constrained to an overload that fits the current parameter
+    /// count like upstream `FunctionCallTip::showCalltip`.
+    fn shifted_overload_index(&self, delta: isize) -> Option<usize> {
+        if self.overloads.is_empty() {
+            return None;
+        }
+        let count = self.overloads.len() as isize;
+        let proposed = (self.overload_index as isize + delta).rem_euclid(count) as usize;
+        Some(npp_core::choose_overload_index(
+            &self.overloads,
+            self.param_index,
+            proposed,
+        ))
+    }
+}
+
+/// Overload arrow clicked in the parameter hint. Mirrors Scintilla's
+/// `SCN_CALLTIPCLICK` positions (up arrow = previous, down arrow = next).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallTipArrow {
+    /// Up arrow: show the previous overload (position 1).
+    Prev,
+    /// Down arrow: show the next overload (position 2).
+    Next,
+}
+
+impl CallTipArrow {
+    /// Overload index delta for this arrow click.
+    fn index_delta(self) -> isize {
+        match self {
+            Self::Prev => -1,
+            Self::Next => 1,
+        }
+    }
 }
 
 /// API signature file cache for the active language/UDL.
@@ -1298,14 +1334,20 @@ impl EditorView {
         let Some(tip) = self.call_tip.as_mut() else {
             return;
         };
-        let count = tip.overloads.len();
-        if count == 0 {
+        let Some(fitted) = tip.shifted_overload_index(delta) else {
             return;
-        }
-        let proposed = ((tip.overload_index as isize + delta).rem_euclid(count as isize)) as usize;
-        let fitted = npp_core::choose_overload_index(&tip.overloads, tip.param_index, proposed);
+        };
         tip.overload_index = fitted;
         cx.notify();
+    }
+
+    /// Click on an overload arrow in the parameter hint. Mirrors upstream
+    /// `AutoCompletion::callTipClick`: up shows the previous overload, down
+    /// shows the next, and clicks elsewhere do nothing.
+    fn click_parameter_hint_arrow(&mut self, arrow: CallTipArrow, cx: &mut Context<Self>) {
+        if self.parameter_hint_can_cycle() {
+            self.shift_parameter_hint(arrow.index_delta(), cx);
+        }
     }
 
     /// Start/stop macro recording. Starting clears any previous recording.
@@ -3699,6 +3741,7 @@ impl Render for EditorView {
                     viewport_h,
                     editor_font(&self.font_family),
                     px((self.font_size * self.zoom).max(11.0)),
+                    cx,
                 ))
             } else {
                 None
@@ -4049,6 +4092,25 @@ fn call_tip_text_units(text: &str) -> f32 {
         .sum()
 }
 
+/// Clickable overload arrow for the parameter hint.
+fn render_call_tip_arrow(
+    glyph: &'static str,
+    id: &'static str,
+    arrow: CallTipArrow,
+    cx: &mut Context<EditorView>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(2.0))
+        .rounded(px(2.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(rgb(theme::hover_bg())))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+            this.click_parameter_hint_arrow(arrow, cx);
+        }))
+        .child(glyph)
+}
+
 /// Build the highlighted parameter-hint popup near `anchor`.
 #[allow(clippy::too_many_arguments)]
 fn render_call_tip_popup(
@@ -4059,6 +4121,7 @@ fn render_call_tip_popup(
     viewport_h: f32,
     font: Font,
     font_size: Pixels,
+    cx: &mut Context<EditorView>,
 ) -> gpui::AnyElement {
     let font_px = font_size.as_f32();
     let line_height = (font_px * 1.5).max(16.0);
@@ -4074,7 +4137,7 @@ fn render_call_tip_popup(
         .fold(0.0_f32, f32::max);
     let label_units = overload_label
         .as_deref()
-        .map(call_tip_text_units)
+        .map(|label| call_tip_text_units(label) + 4.0)
         .unwrap_or(0.0);
     let longest = signature_units
         .max(description_units)
@@ -4121,10 +4184,26 @@ fn render_call_tip_popup(
     if let Some(label) = overload_label {
         content = content.child(
             div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
                 .text_size(px(label_font))
                 .text_color(rgb(theme::text_muted()))
                 .whitespace_nowrap()
-                .child(label),
+                .child(render_call_tip_arrow(
+                    "▲",
+                    "call-tip-overload-prev",
+                    CallTipArrow::Prev,
+                    cx,
+                ))
+                .child(label)
+                .child(render_call_tip_arrow(
+                    "▼",
+                    "call-tip-overload-next",
+                    CallTipArrow::Next,
+                    cx,
+                )),
         );
     }
     content = content.child(
@@ -4143,6 +4222,8 @@ fn render_call_tip_popup(
         );
     }
     div()
+        .id("call-tip-popup")
+        .occlude()
         .absolute()
         .left(px(x))
         .top(px(y))
@@ -5634,6 +5715,54 @@ mod tests {
         };
         assert!(sensitive.matches_function("foo"));
         assert!(!sensitive.matches_function("FOO"));
+    }
+
+    fn call_tip_with_overloads(overloads: Vec<FunctionOverload>, param_index: usize) -> CallTip {
+        CallTip {
+            function_name: "foo".to_string(),
+            overloads,
+            overload_index: 0,
+            param_index,
+            env: ApiEnvironment::default(),
+            language: Language::plain(),
+            udl_rev: 0,
+        }
+    }
+
+    fn overload_with_params(params: &[&str]) -> FunctionOverload {
+        FunctionOverload {
+            ret_val: "int".to_string(),
+            params: params.iter().map(|param| param.to_string()).collect(),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn call_tip_arrow_click_wraps_and_fits_overloads() {
+        assert_eq!(CallTipArrow::Prev.index_delta(), -1);
+        assert_eq!(CallTipArrow::Next.index_delta(), 1);
+
+        let overloads = vec![
+            overload_with_params(&["a"]),
+            overload_with_params(&["a", "b"]),
+        ];
+        let mut tip = call_tip_with_overloads(overloads.clone(), 0);
+        assert_eq!(tip.shifted_overload_index(-1), Some(1));
+        assert_eq!(tip.shifted_overload_index(1), Some(1));
+        tip.overload_index = 1;
+        assert_eq!(tip.shifted_overload_index(1), Some(0));
+        assert_eq!(tip.shifted_overload_index(-1), Some(0));
+
+        // Parameter index 2 only fits the second overload, so both arrows land there.
+        let wide = call_tip_with_overloads(overloads, 2);
+        assert_eq!(wide.shifted_overload_index(1), Some(1));
+        assert_eq!(wide.shifted_overload_index(-1), Some(1));
+
+        let empty = call_tip_with_overloads(Vec::new(), 0);
+        assert_eq!(empty.shifted_overload_index(1), None);
+
+        let single = call_tip_with_overloads(vec![overload_with_params(&["a"])], 0);
+        assert_eq!(single.shifted_overload_index(1), Some(0));
     }
 
     #[test]

@@ -308,7 +308,11 @@
 - Edit メニュー: Function Parameters Hint（Ctrl+Shift+Space / 上流
   IDM_EDIT_FUNCCALLTIP）、Previous Hint（Alt+Up / 同 PREVIOUS）、Next Hint
   （Alt+Down / 同 NEXT）。オーバーロードが複数あるヒント表示中は前後へ
-  切替える。Esc で閉じる。文字入力以外の編集やキャレット移動で閉じる
+  切替える。ポップアップには上流 Scintilla のコールチップ矢印
+  （`\001` / `\002`）に相当する前後矢印を表示し、矢印クリックで前後の
+  オーバーロードへ切替える（`SCN_CALLTIPCLICK` の位置 1 = 前 / 2 = 次、
+  それ以外のクリックは上流同様に何もしない）。Esc で閉じる。文字入力以外の
+  編集やキャレット移動で閉じる
 - config.xml `<GUIConfig name="auto-completion" funcParams="...">` と
   Preferences の設定は既存の `npp-core::config` 経由で相互変換する
 
@@ -335,7 +339,6 @@
 - 上流の 1 行 256 バイト上限（FunctionCallTip.cpp の maxLen）は設けない。
   `retVal` が空のとき上流は先頭に空白を出すが本ポートは省く。設定で
   function parameter hints を OFF にした時点で表示中のヒントを閉じる
-- ヒントのクリックによるオーバーロード切替は未対応（メニュー / キーで操作）
 ```
 
 ## 構文ハイライト / レクサー
