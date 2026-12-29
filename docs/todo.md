@@ -2,12 +2,16 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: d61bc3028616cbcb66bf6a632ac97571a802cb37 -->
+<!-- hash: 0e1ab8da923e745ee06e2b8adff608887c912096 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
+- [ ] `#115.1.013` TOML 専用レクサー状態を追加
+  > worktree task-115-1-toml-lexer で実装中。LexTOML.cxx に合わせてテーブル/キー/文字列/日時等を色分けする。
+- [ ] `#115.1.014` Makefile 専用レクサー状態を追加
+  > worktree task-115-1-make-lexer で実装中。LexMake.cxx に合わせてターゲット/レシピ/変数等を色分けする。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -39,6 +43,7 @@
   > 並行作業を開始: #115.1.9 bash 複数 heredoc 同時進行 (worktree task-115-1-bash-heredoc-queue)、#115.1.10 Perl 文字列・ヒアドキュメント内変数補間 (task-115-1-perl-interpolation)、#115.1.11 YAML 専用レクサー状態 (task-115-1-yaml-lexer)。実装後にレビューして main へ cherry-pick 予定。
   > 並行作業を追加開始: #115.1.12 JSON 専用レクサー状態 (worktree task-115-1-json-lexer)。既存の #115.1.9〜#115.1.11 と並行で実装し、レビュー後に main へ cherry-pick 予定。
   > 並行 4 タスクを main へ統合: #115.1.9 bash 複数 heredoc キュー (dddf03b)、#115.1.10 Perl 文字列内補間 (78cde69)、#115.1.11 YAML 専用レクサー (abd0108)、#115.1.12 JSON/JSON5 専用レクサー (ca2007e)。cherry-pick 時に YAML/JSON の TokenKind::Error 重複を共通 Error に統合（fallback 0xCC0000）。640 passed、fmt/clippy clean、docs 同期済み。レビュー/CI 確認中。残差: Perl 旧式パッケージ区切り・複数行 quote-like 一部、CSS 以外のその他の専用レクサー状態、印刷 PDF の等幅グリッド近似、HTML/XML = は上流準拠の既定色。タスク #115.1 は継続中。
+  > 並行作業を追加開始: #115.1.13 TOML 専用レクサー (task-115-1-toml-lexer)、#115.1.14 Makefile 専用レクサー (task-115-1-make-lexer)。既存のレビュー待ち 4 変更と並行で実装し、レビュー後に main へ cherry-pick 予定。
 
 ## done
 
