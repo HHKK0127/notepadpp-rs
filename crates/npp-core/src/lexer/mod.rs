@@ -492,6 +492,50 @@ impl HeredocState {
     }
 }
 
+/// Which bash construct an open expansion frame belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BashExpansionKind {
+    /// `$(...)` command substitution, styled as `Backtick`.
+    CommandSubstitution,
+    /// `${...}` brace parameter expansion, styled as `Param`.
+    BraceParameter,
+}
+
+/// One open bash expansion delimiter nest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BashExpansionFrame {
+    kind: BashExpansionKind,
+    /// Open delimiter depth; 1 means only the opening delimiter is unmatched.
+    depth: usize,
+    /// Quote character currently open inside this frame, if any.
+    quote: Option<char>,
+}
+
+/// Open bash `$(...)` / `${...}` expansions carried across lines.
+///
+/// Frames are ordered outermost to innermost so nested command substitutions
+/// and brace parameter expansions keep their delimiters and quotes across line
+/// breaks. The default state has no open frames.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BashExpansionState {
+    frames: Vec<BashExpansionFrame>,
+}
+
+impl BashExpansionState {
+    /// Whether no bash expansion is currently open.
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Token kind used for the outermost open expansion.
+    fn token_kind(&self) -> Option<TokenKind> {
+        self.frames.first().map(|frame| match frame.kind {
+            BashExpansionKind::CommandSubstitution => TokenKind::Backtick,
+            BashExpansionKind::BraceParameter => TokenKind::Param,
+        })
+    }
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -506,6 +550,8 @@ pub struct LexState {
     /// bash: parenthesis depth of an unclosed `$((...))` / `((...))`
     /// arithmetic expansion carried across lines.
     pub bash_arith_depth: usize,
+    /// bash: open `$(...)` / `${...}` expansions carried across lines.
+    pub bash_expansion: BashExpansionState,
     /// Embedded language active in markup.
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
@@ -573,6 +619,7 @@ impl LexState {
         self.in_f_string = false;
         self.heredoc = HeredocState::default();
         self.bash_arith_depth = 0;
+        self.bash_expansion = BashExpansionState::default();
         self.in_long_bracket = 0;
         self.in_verbatim = false;
         self.raw_hashes = None;
@@ -1044,6 +1091,24 @@ impl Lexer {
                     }
                 }
                 return (tokens, state);
+            }
+            // Continue a bash `$(...)` / `${...}` expansion from a previous
+            // line. The whole continuation stays one token of the outer type
+            // until the matching delimiter closes, then normal tokenization
+            // resumes on the rest of the line.
+            if self.bash_mode
+                && !state.bash_expansion.is_empty()
+                && let Some(kind) = state.bash_expansion.token_kind()
+            {
+                let (end, closed) =
+                    scan_bash_expansion(&chars, i, &mut state.bash_expansion.frames);
+                tokens.push(Token::new(i, end, kind));
+                if closed {
+                    state.bash_expansion.frames.clear();
+                }
+                i = end;
+                prev_value = true;
+                continue;
             }
             // Continue an R backtick-quoted identifier.
             if self.r_mode && state.r_backtick {
@@ -2092,19 +2157,37 @@ impl Lexer {
                 }
                 let next = chars.get(i + 1).copied();
                 if next == Some('{') {
-                    let end = scan_bash_brace_param(&chars, i).unwrap_or(n);
+                    let mut frames = vec![BashExpansionFrame {
+                        kind: BashExpansionKind::BraceParameter,
+                        depth: 1,
+                        quote: None,
+                    }];
+                    let (end, closed) = scan_bash_expansion(&chars, i + 2, &mut frames);
                     tokens.push(Token::new(i, end, TokenKind::Param));
+                    if closed {
+                        state.bash_expansion.frames.clear();
+                    } else {
+                        state.bash_expansion.frames = frames;
+                    }
                     i = end;
                     prev_value = true;
                     continue;
                 }
                 // `$((...))` is arithmetic; `$(...)` is command substitution
                 // (styled as BACKTICKS by upstream LexBash).
-                if next == Some('(')
-                    && chars.get(i + 2) != Some(&'(')
-                    && let Some(end) = scan_bash_command_substitution(&chars, i)
-                {
+                if next == Some('(') && chars.get(i + 2) != Some(&'(') {
+                    let mut frames = vec![BashExpansionFrame {
+                        kind: BashExpansionKind::CommandSubstitution,
+                        depth: 1,
+                        quote: None,
+                    }];
+                    let (end, closed) = scan_bash_expansion(&chars, i + 2, &mut frames);
                     tokens.push(Token::new(i, end, TokenKind::Backtick));
+                    if closed {
+                        state.bash_expansion.frames.clear();
+                    } else {
+                        state.bash_expansion.frames = frames;
+                    }
                     i = end;
                     prev_value = true;
                     continue;
@@ -3688,76 +3771,35 @@ fn bash_arithmetic_depth_after(
     depth
 }
 
-/// Scan a bash brace parameter expansion starting at `start` (which points at
-/// `$` and is followed by `{`). Returns the index just past the matching `}`,
-/// or `None` when the expansion is not closed on this line.
-fn scan_bash_brace_param(chars: &[char], start: usize) -> Option<usize> {
-    let n = chars.len();
-    let mut j = start + 2;
-    let mut depth = 1usize;
-    let mut quote: Option<char> = None;
-    while j < n {
-        let ch = chars[j];
-        if let Some(q) = quote {
-            if q == '"' && ch == '\\' {
-                j = (j + 2).min(n);
-                continue;
-            }
-            if ch == q {
-                quote = None;
-            }
-            j += 1;
-            continue;
-        }
-        match ch {
-            '$' if chars.get(j + 1) == Some(&'(') => {
-                if let Some(end) = scan_bash_command_substitution(chars, j) {
-                    j = end;
-                } else {
-                    j += 1;
-                }
-            }
-            '\\' => {
-                j = (j + 2).min(n);
-                continue;
-            }
-            '\'' | '"' => {
-                quote = Some(ch);
-                j += 1;
-            }
-            '{' => {
-                depth += 1;
-                j += 1;
-            }
-            '}' => {
-                depth -= 1;
-                j += 1;
-                if depth == 0 {
-                    return Some(j);
-                }
-            }
-            _ => j += 1,
-        }
-    }
-    None
+/// Whether a bash `#` at `i` starts a word-boundary comment.
+fn bash_comment_starts_at(chars: &[char], i: usize) -> bool {
+    i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ';' | '&' | '|' | '(')
 }
 
-/// Scan a bash command substitution `$(...)` starting at `start` (the `$`).
-/// Returns the index just past the matching `)` when it closes on this line.
-fn scan_bash_command_substitution(chars: &[char], start: usize) -> Option<usize> {
+/// Scan an open bash `$(...)` / `${...}` expansion from `start`, updating the
+/// frame stack until the outermost expansion closes or the line ends (for
+/// example at a `#` comment inside `$(...)`). Returns `(end, closed)`, where
+/// `end` is just past the closing delimiter when `closed` is true, or
+/// `chars.len()` when the expansion continues on the next line.
+fn scan_bash_expansion(
+    chars: &[char],
+    start: usize,
+    frames: &mut Vec<BashExpansionFrame>,
+) -> (usize, bool) {
     let n = chars.len();
-    let mut j = start + 2;
-    let mut depth = 1usize;
-    let mut quote: Option<char> = None;
+    let mut j = start;
     while j < n {
+        let Some(index) = frames.len().checked_sub(1) else {
+            return (j, true);
+        };
         let ch = chars[j];
-        if let Some(q) = quote {
+        if let Some(q) = frames[index].quote {
             if q == '"' && ch == '\\' {
                 j = (j + 2).min(n);
                 continue;
             }
             if ch == q {
-                quote = None;
+                frames[index].quote = None;
             }
             j += 1;
             continue;
@@ -3768,33 +3810,73 @@ fn scan_bash_command_substitution(chars: &[char], start: usize) -> Option<usize>
                 continue;
             }
             '\'' | '"' => {
-                quote = Some(ch);
+                frames[index].quote = Some(ch);
                 j += 1;
+                continue;
             }
-            '#' if j == start + 2
-                || chars[j - 1].is_whitespace()
-                || matches!(chars[j - 1], ';' | '&' | '|' | '(') =>
-            {
-                // A shell comment runs to end of line; any `)` before the
-                // newline is commented out, so the substitution is not closed
-                // on this line.
-                return None;
-            }
-            '(' => {
-                depth += 1;
-                j += 1;
-            }
-            ')' => {
-                depth -= 1;
-                j += 1;
-                if depth == 0 {
-                    return Some(j);
+            _ => {}
+        }
+        match frames[index].kind {
+            BashExpansionKind::CommandSubstitution => {
+                if ch == '#' && bash_comment_starts_at(chars, j) {
+                    // A shell comment hides the rest of the line, including
+                    // any closing delimiter, but the expansion stays open.
+                    return (n, false);
+                }
+                match ch {
+                    '$' if chars.get(j + 1) == Some(&'{') => {
+                        frames.push(BashExpansionFrame {
+                            kind: BashExpansionKind::BraceParameter,
+                            depth: 1,
+                            quote: None,
+                        });
+                        j += 2;
+                    }
+                    '(' => {
+                        frames[index].depth += 1;
+                        j += 1;
+                    }
+                    ')' => {
+                        frames[index].depth -= 1;
+                        j += 1;
+                        if frames[index].depth == 0 {
+                            frames.pop();
+                            if frames.is_empty() {
+                                return (j, true);
+                            }
+                        }
+                    }
+                    _ => j += 1,
                 }
             }
-            _ => j += 1,
+            BashExpansionKind::BraceParameter => match ch {
+                '$' if chars.get(j + 1) == Some(&'(') => {
+                    frames.push(BashExpansionFrame {
+                        kind: BashExpansionKind::CommandSubstitution,
+                        depth: 1,
+                        quote: None,
+                    });
+                    j += 2;
+                }
+                '{' => {
+                    frames[index].depth += 1;
+                    j += 1;
+                }
+                '}' => {
+                    frames[index].depth -= 1;
+                    j += 1;
+                    if frames[index].depth == 0 {
+                        frames.pop();
+                        if frames.is_empty() {
+                            return (j, true);
+                        }
+                    }
+                }
+                _ => j += 1,
+            },
         }
     }
-    None
+    (n, false)
 }
 
 /// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`,
@@ -7167,14 +7249,22 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::HereQ);
         assert!(state.heredoc.is_active());
 
-        // `#` comments inside `$(...)` hide `)`, and `${...}` skips `$()`.
-        let kinds = tokens_of(&bash, "echo $(echo a # ) b)");
+        // `#` comments inside `$(...)` hide `)` on the line, so the
+        // substitution stays open to the next line. `${...}` skips `$()`.
+        let line = "echo $(echo a # ) b)";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
         assert!(
-            !kinds.iter().any(|(kind, text)| {
-                *kind == TokenKind::Backtick && text.starts_with("$(echo a")
-            }),
-            "{kinds:?}"
+            texts.contains(&(TokenKind::Backtick, "$(echo a # ) b)".into())),
+            "{texts:?}"
         );
+        assert!(!state.bash_expansion.is_empty(), "{state:?}");
+        let (tokens, state) = bash.tokenize_line(")", state);
+        assert_eq!(
+            token_texts(")", &tokens),
+            vec![(TokenKind::Backtick, ")".into())]
+        );
+        assert_eq!(state, LexState::default());
         let kinds = tokens_of(&bash, "echo ${var:-$(echo })}");
         assert!(
             kinds.contains(&(TokenKind::Param, "${var:-$(echo })}".into())),
@@ -7187,6 +7277,135 @@ mod tests {
             kinds.contains(&(TokenKind::Param, "${var".into())),
             "{kinds:?}"
         );
+    }
+
+    #[test]
+    fn bash_multiline_command_substitution_and_brace_param() {
+        let bash = lexer("bash");
+
+        // Command substitution: both lines stay Backtick, then state clears.
+        let line = "echo $(echo a";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert_eq!(
+            texts.last().map(|(kind, text)| (*kind, text.as_str())),
+            Some((TokenKind::Backtick, "$(echo a"))
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("b)", state);
+        assert_eq!(
+            token_texts("b)", &tokens),
+            vec![(TokenKind::Backtick, "b)".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Nested parens, quotes, and `#` comments survive line breaks, and
+        // tokens after the closing `)` are tokenized normally.
+        let (_, state) = bash.tokenize_line("echo $(echo \"a)b\" $(pwd", LexState::default());
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("# ) comment", state);
+        assert_eq!(
+            token_texts("# ) comment", &tokens),
+            vec![(TokenKind::Backtick, "# ) comment".into())]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line = ")) echo done";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        let texts = token_texts(line, &tokens);
+        assert_eq!(texts[0], (TokenKind::Backtick, "))".into()));
+        assert!(texts.iter().any(|(_, text)| text == "done"), "{texts:?}");
+        assert_eq!(state, LexState::default());
+
+        // Quotes and backslash escapes that span lines keep the expansion open.
+        let (_, state) = bash.tokenize_line("echo $(echo \"a)b", LexState::default());
+        assert!(!state.bash_expansion.is_empty());
+        let line = "c)\" d)";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Backtick, line.into())]
+        );
+        assert_eq!(state, LexState::default());
+        let (_, state) = bash.tokenize_line("echo $(echo a \\)", LexState::default());
+        assert!(!state.bash_expansion.is_empty());
+
+        // Brace parameter expansion: both lines stay Param, then state clears.
+        let line = "echo ${foo:-";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        assert_eq!(
+            texts.last().map(|(kind, text)| (*kind, text.as_str())),
+            Some((TokenKind::Param, "${foo:-"))
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("bar}", state);
+        assert_eq!(
+            token_texts("bar}", &tokens),
+            vec![(TokenKind::Param, "bar}".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A `}` inside a nested `$(...)` does not close the outer `${...}`.
+        let line = "echo ${var:-$(echo }";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert!(
+            token_texts(line, &tokens).contains(&(TokenKind::Param, "${var:-$(echo }".into())),
+            "{tokens:?}"
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line(")}", state);
+        assert_eq!(
+            token_texts(")}", &tokens),
+            vec![(TokenKind::Param, ")}".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Unclosed expansions keep carrying across more than one line.
+        let (_, state) = bash.tokenize_line("echo $(a", LexState::default());
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("b", state);
+        assert_eq!(
+            token_texts("b", &tokens),
+            vec![(TokenKind::Backtick, "b".into())]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line("c)", state);
+        assert_eq!(
+            token_texts("c)", &tokens),
+            vec![(TokenKind::Backtick, "c)".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Plain `$var`, arithmetic, heredoc bodies, strings, and comments do
+        // not enter the multi-line expansion state.
+        let kinds = tokens_of(&bash, "echo $var");
+        assert!(kinds.contains(&(TokenKind::Scalar, "$var".into())));
+        let kinds = tokens_of(&bash, "echo $((1 << 2))");
+        assert!(!kinds.iter().any(|(kind, _)| *kind == TokenKind::Backtick));
+        let (tokens, state) = bash.tokenize_line("cat <<EOF", LexState::default());
+        assert!(
+            token_texts("cat <<EOF", &tokens).contains(&(TokenKind::HereDelim, "<<EOF".into()))
+        );
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = bash.tokenize_line("echo $(inside", state);
+        assert_eq!(tokens[0].kind, TokenKind::HereQ);
+        assert!(!tokens.iter().any(|t| t.kind == TokenKind::Backtick));
+        assert!(state.bash_expansion.is_empty());
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = bash.tokenize_line("echo \"$(foo", LexState::default());
+        assert!(state.bash_expansion.is_empty());
+        assert!(!tokens.iter().any(|t| t.kind == TokenKind::Backtick));
+        assert_eq!(state.in_string, Some('"'));
+        let kinds = tokens_of(&bash, "# $(foo");
+        assert!(
+            kinds.contains(&(TokenKind::CommentLine, "# $(foo".into())),
+            "{kinds:?}"
+        );
+
+        // Embedded-language resets clear pending bash expansion state.
+        let (_, mut state) = bash.tokenize_line("echo $(foo", LexState::default());
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
