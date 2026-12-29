@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 32648a75ef8254fc1dc200c8a4e519b4acde6f2a -->
+<!-- hash: 360b6677eb6a8b8bcb1e8ac7ca1cf5dc5aedb591 -->
 
 ## todo
 
@@ -14,6 +14,8 @@
   > worktree task-115-1-perl-interpolation で実装中。ダブルクォート文字列・バッククォート・ヒアドキュメント・qq/qx 等の変数補間を専用スタイルにする。
 - [ ] `#115.1.011` YAML 専用レクサー状態を追加
   > worktree task-115-1-yaml-lexer で実装中。LexYAML.cxx に合わせてキー/アンカー/文献マーカー/ブロックスカラー等を色分けする。
+- [ ] `#115.1.012` JSON 専用レクサー状態を追加
+  > worktree task-115-1-json-lexer で実装中。LexJSON.cxx に合わせて PROPERTY NAME / ESCAPE SEQUENCE / KEYWORD 等を色分けする。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -43,6 +45,7 @@
   > 並行作業を開始: #115.1.6 Perl 変数/シンボルテーブル (worktree task-115-1-perl-vars)、#115.1.7 bash 複数行 $(...)/${...} の状態保持 (task-115-1-bash-multiline)、#115.1.8 印刷 PDF/Markdown プレビューへの明示的背景色反映 (task-115-1-bg-media)。実装後にレビューして main へ cherry-pick 予定。
   > 並行 3 タスクを main へ統合完了: #115.1.6 Perl 変数 (d30d188)、#115.1.7 bash 複数行展開 (02cd780)、#115.1.8 印刷 PDF/Markdown プレビュー背景 (dc97e7c)。第三者レビュー3回の指摘を修正 (9a6951a): bash 代入・演算子隣接 $var、複数行算術と展開閉鎖後算術、$'...'/バッククォートネスト、展開継続行の heredoc 判定、Perl `}` 後 %/*・@{$ref}、PDF printOption 3 前景補正、docs 同期。616 passed、fmt/clippy/deny/audit clean、CI run 52501743462 全ジョブ success。D ドライブを CARGO_TARGET_DIR=/mnt/d/Temp/notepadpp_rs/target で使用（8.4GB、TMPDIR は D にしない）。残差: Perl 文字列内補間、bash 複数 heredoc、CSS 以外の専用レクサー状態（YAML 等）、HTML/XML = 既定色。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.9 bash 複数 heredoc 同時進行 (worktree task-115-1-bash-heredoc-queue)、#115.1.10 Perl 文字列・ヒアドキュメント内変数補間 (task-115-1-perl-interpolation)、#115.1.11 YAML 専用レクサー状態 (task-115-1-yaml-lexer)。実装後にレビューして main へ cherry-pick 予定。
+  > 並行作業を追加開始: #115.1.12 JSON 専用レクサー状態 (worktree task-115-1-json-lexer)。既存の #115.1.9〜#115.1.11 と並行で実装し、レビュー後に main へ cherry-pick 予定。
 
 ## done
 
