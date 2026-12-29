@@ -53,8 +53,16 @@ pub enum TokenKind {
     Uri,
     /// A JSON-LD compact IRI string (`"schema:name"`).
     CompactIri,
-    /// An invalid JSON token or escape sequence.
+    /// An invalid token or escape sequence.
     Error,
+    /// A TOML table header (`[table]`, `[[array.of.tables]]`).
+    Table,
+    /// A TOML key name.
+    Key,
+    /// A TOML date/time literal.
+    Datetime,
+    /// A TOML escape sequence inside a double-quoted string.
+    EscapeChar,
     /// A character literal.
     Char,
     /// An operator or delimiter.
@@ -350,6 +358,7 @@ impl TokenKind {
                 "CHARACTER",
                 "DOUBLE QUOTED STRING",
                 "DOUBLE STRING",
+                "STRING DQ",
             ],
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
@@ -357,7 +366,11 @@ impl TokenKind {
             TokenKind::Uri => &["URI"],
             TokenKind::CompactIri => &["COMPACT IRI"],
             TokenKind::Error => &["ERROR"],
-            TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING"],
+            TokenKind::Table => &["TABLE"],
+            TokenKind::Key => &["KEY"],
+            TokenKind::Datetime => &["DATETIME"],
+            TokenKind::EscapeChar => &["ESCAPE CHAR"],
+            TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
@@ -400,8 +413,8 @@ impl TokenKind {
             TokenKind::ClassName => &["CLASS NAME"],
             TokenKind::DefName => &["DEF NAME"],
             TokenKind::Decorator => &["DECORATOR"],
-            TokenKind::TripleSingle => &["TRIPLE", "TRIPLE DOUBLE", "STRING"],
-            TokenKind::TripleDouble => &["TRIPLE DOUBLE", "TRIPLE", "STRING"],
+            TokenKind::TripleSingle => &["TRIPLE", "TRIPLE DOUBLE", "STRING", "TRIPLE STRING SQ"],
+            TokenKind::TripleDouble => &["TRIPLE DOUBLE", "TRIPLE", "STRING", "TRIPLE STRING DQ"],
             TokenKind::FStringSingle => &["F CHARACTER", "F STRING", "STRING"],
             TokenKind::FStringDouble => &["F STRING", "F CHARACTER", "STRING"],
             TokenKind::FTripleSingle => &["F TRIPLE", "F TRIPLEDOUBLE", "TRIPLE"],
@@ -728,6 +741,9 @@ pub struct LexState {
     /// body, `None` outside one. Continuation lines stay `TEXT` while they are
     /// blank or indented deeper than the parent line.
     pub yaml_block_indent: Option<usize>,
+    /// TOML: open `[` / `{` bracket and brace depth for multi-line arrays and
+    /// inline tables, 0 outside them.
+    pub toml_brace_depth: u8,
 }
 
 impl LexState {
@@ -759,6 +775,7 @@ impl LexState {
         self.css_at_prelude = false;
         self.css_paren_depth = 0;
         self.yaml_block_indent = None;
+        self.toml_brace_depth = 0;
     }
 }
 
@@ -769,8 +786,10 @@ pub enum LexerKind {
     CLike,
     /// Python: `#`, triple-quoted strings.
     Python,
-    /// Shell / YAML / TOML / ini / makefile: `#` comments.
+    /// Shell / YAML / ini / makefile: `#` comments.
     Hash,
+    /// TOML: tables, keys, date/time literals, triple-quoted strings.
+    Toml,
     /// HTML / XML: `<!-- -->` comments, tags.
     Markup,
     /// CSS: selectors, property/value declarations, at-rules.
@@ -1137,6 +1156,7 @@ impl Lexer {
             LexerKind::Css => self.tokenize_css(line, state),
             LexerKind::Yaml => self.tokenize_yaml(line, state),
             LexerKind::Json => self.tokenize_json(line, state),
+            LexerKind::Toml => self.tokenize_toml(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -2879,6 +2899,213 @@ impl Lexer {
             return (n, true);
         }
         (n, false)
+    }
+
+    /// Tokenize one line of TOML following Lexilla's `LexTOML`.
+    ///
+    /// Table headers, dotted/quoted keys, basic/literal/triple strings,
+    /// escape sequences, numbers, date/time literals, comments, and operators
+    /// are distinguished. The bracket/brace depth is carried in
+    /// [`LexState::toml_brace_depth`] so keys in multi-line arrays and inline
+    /// tables still tokenize correctly on continuation lines.
+    fn tokenize_toml(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.trim_end_matches(['\r', '\n']).chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        let mut depth = state.toml_brace_depth as usize;
+        let mut seen_visible = false;
+
+        // Continue a multi-line triple-quoted string from the previous line.
+        if state.in_triple {
+            if let Some(quote) = state.in_string {
+                let kind = if quote == '"' {
+                    TokenKind::TripleDouble
+                } else {
+                    TokenKind::TripleSingle
+                };
+                let (next, closed) =
+                    scan_toml_triple_string(&chars, 0, 0, quote, kind, &mut tokens);
+                if chars[..next].iter().any(|ch| !ch.is_whitespace()) {
+                    seen_visible = true;
+                }
+                i = next;
+                if closed {
+                    state.in_string = None;
+                    state.in_triple = false;
+                } else {
+                    state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
+                    return (tokens, state);
+                }
+            } else {
+                state.in_triple = false;
+            }
+        }
+
+        while i < n {
+            let c = chars[i];
+            if matches!(c, ' ' | '\t' | '\r' | '\n') {
+                i += 1;
+                continue;
+            }
+            if c == '#' {
+                tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                break;
+            }
+            // A line whose first non-whitespace character is `[` starts a
+            // table header (`[table]` / `[[array.of.tables]]`).
+            if !seen_visible && depth == 0 && c == '[' {
+                let end = scan_toml_table_header(&chars, i);
+                tokens.push(Token::new(i, end, TokenKind::Table));
+                i = end;
+                seen_visible = true;
+                continue;
+            }
+            // The first token on a top-level line is a (possibly dotted or
+            // quoted) key.
+            if !seen_visible && depth == 0 {
+                if c == '"' || c == '\'' || is_toml_unquoted_key_char(c) {
+                    let end = scan_toml_dotted_key(&chars, i, &mut tokens);
+                    i = end;
+                    seen_visible = true;
+                    continue;
+                }
+                // Malformed line start (for example `~~~~ = true`): LexTOML
+                // keeps ERROR until the next comment or the end of the line.
+                let err_end = chars[i..]
+                    .iter()
+                    .position(|&ch| ch == '#')
+                    .map_or(n, |offset| i + offset);
+                let mut token_end = err_end;
+                while token_end > i && chars[token_end - 1].is_whitespace() {
+                    token_end -= 1;
+                }
+                tokens.push(Token::new(i, token_end, TokenKind::Error));
+                i = err_end;
+                seen_visible = true;
+                continue;
+            }
+            if c == '"' || c == '\'' {
+                let quote = c;
+                let triple = chars
+                    .get(i..i + 3)
+                    .is_some_and(|slice| slice.iter().all(|&ch| ch == quote));
+                if triple {
+                    let kind = if quote == '"' {
+                        TokenKind::TripleDouble
+                    } else {
+                        TokenKind::TripleSingle
+                    };
+                    let (end, closed) =
+                        scan_toml_triple_string(&chars, i, i + 3, quote, kind, &mut tokens);
+                    i = end;
+                    seen_visible = true;
+                    if closed {
+                        continue;
+                    }
+                    state.in_string = Some(quote);
+                    state.in_triple = true;
+                    state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
+                    return (tokens, state);
+                }
+                let Some(close) = find_toml_single_line_close(&chars, i, quote) else {
+                    tokens.push(Token::new(i, n, TokenKind::StringEol));
+                    i = n;
+                    seen_visible = true;
+                    continue;
+                };
+                let end = close + 1;
+                // Inside an array or inline table, a quoted string followed
+                // by `=`, `.`, or `-` is a quoted key.
+                if depth > 0 && toml_key_follows(&chars, end) {
+                    tokens.push(Token::new(i, end, TokenKind::Key));
+                } else if quote == '"' {
+                    emit_toml_string_tokens(&chars, i, end, TokenKind::String, &mut tokens);
+                } else {
+                    tokens.push(Token::new(i, end, TokenKind::Char));
+                }
+                i = end;
+                seen_visible = true;
+                continue;
+            }
+            if c.is_ascii_digit() {
+                let (mut end, mut kind) = scan_toml_number_or_datetime(&chars, i);
+                while end > i && chars[end - 1].is_whitespace() {
+                    end -= 1;
+                }
+                if depth > 0 && toml_key_follows(&chars, end) {
+                    kind = TokenKind::Key;
+                }
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                seen_visible = true;
+                continue;
+            }
+            if is_ident_start(c) {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && is_ident_continue(chars[j]) {
+                    j += 1;
+                }
+                if depth > 0 {
+                    // Allow hyphenated bare keys inside inline tables.
+                    while j + 1 < n && chars[j] == '-' && is_toml_unquoted_key_char(chars[j + 1]) {
+                        j += 2;
+                        while j < n && is_ident_continue(chars[j]) {
+                            j += 1;
+                        }
+                    }
+                }
+                let mut kind = TokenKind::Identifier;
+                if depth > 0 && toml_key_follows(&chars, j) {
+                    kind = TokenKind::Key;
+                } else {
+                    let word: String = chars[start..j].iter().collect();
+                    if self.keywords.contains(&word.to_ascii_lowercase()) {
+                        kind = TokenKind::Keyword;
+                    }
+                }
+                tokens.push(Token::new(start, j, kind));
+                i = j;
+                seen_visible = true;
+                continue;
+            }
+            if is_toml_operator(c) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                match c {
+                    '[' | '{' => depth += 1,
+                    ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                i += 1;
+                seen_visible = true;
+                continue;
+            }
+            // Unexpected characters in a value position are marked as ERROR.
+            let start = i;
+            while i < n {
+                let ch = chars[i];
+                if ch.is_whitespace()
+                    || ch == '#'
+                    || ch == '"'
+                    || ch == '\''
+                    || ch.is_ascii_digit()
+                    || is_ident_start(ch)
+                    || is_toml_operator(ch)
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i == start {
+                i += 1;
+            }
+            tokens.push(Token::new(start, i, TokenKind::Error));
+            seen_visible = true;
+        }
+
+        state.toml_brace_depth = depth.min(u8::MAX as usize) as u8;
+        (tokens, state)
     }
 
     /// Tokenize one line of JSON / JSON5 following Lexilla's `LexJSON`.
@@ -6180,6 +6407,273 @@ fn find_seq(chars: &[char], from: usize, needle: &str) -> Option<usize> {
         return None;
     }
     (from..=chars.len().saturating_sub(needle.len())).find(|&i| chars[i..].starts_with(&needle))
+}
+
+fn is_toml_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn is_toml_unquoted_key_char(ch: char) -> bool {
+    is_toml_ident_char(ch) || ch == '-'
+}
+
+fn is_toml_operator(ch: char) -> bool {
+    matches!(ch, '[' | ']' | '{' | '}' | ',' | '=' | '.' | '+' | '-')
+}
+
+fn is_toml_number_continue(prev: Option<char>, ch: char, next: Option<char>) -> bool {
+    ((ch == '+' || ch == '-') && matches!(prev, Some('e' | 'E')))
+        || (ch == '.' && next != Some('.'))
+}
+
+fn is_toml_datetime_continue(ch: char, next: Option<char>) -> bool {
+    ((matches!(ch, '+' | '-' | ':' | '.')) && next.is_some_and(|n| n.is_ascii_digit()))
+        || (ch == ' ' && next.is_some_and(|n| matches!(n, '+' | '-') || n.is_ascii_digit()))
+}
+
+/// Whether the next non-whitespace character after `after` makes the
+/// preceding token a key inside an array or inline table.
+fn toml_key_follows(chars: &[char], after: usize) -> bool {
+    let mut j = after;
+    while j < chars.len() && matches!(chars[j], ' ' | '\t') {
+        j += 1;
+    }
+    matches!(chars.get(j), Some('=' | '.' | '-'))
+}
+
+/// Find the closing quote of a single-line TOML string starting at `start`.
+fn find_toml_single_line_close(chars: &[char], start: usize, quote: char) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start + 1;
+    while j < n {
+        let ch = chars[j];
+        if quote == '"' && ch == '\\' {
+            j += if j + 1 < n { 2 } else { 1 };
+            continue;
+        }
+        if ch == quote {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Length in characters of a TOML escape sequence beginning with `\` at `i`.
+fn toml_escape_len(chars: &[char], i: usize) -> usize {
+    let n = chars.len();
+    let Some(&next) = chars.get(i + 1) else {
+        return 1;
+    };
+    let max_digits = match next {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => return 2.min(n - i),
+    };
+    let mut len = 2;
+    let mut digits = 0;
+    while digits < max_digits && i + len < n && chars[i + len].is_ascii_hexdigit() {
+        len += 1;
+        digits += 1;
+    }
+    len.min(n - i)
+}
+
+fn emit_toml_string_tokens(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+    tokens: &mut Vec<Token>,
+) {
+    let mut segment_start = start;
+    let mut j = start + 1;
+    while j + 1 < end {
+        if chars[j] == '\\' {
+            let len = toml_escape_len(chars, j).min(end - j);
+            if j > segment_start {
+                tokens.push(Token::new(segment_start, j, kind));
+            }
+            tokens.push(Token::new(j, j + len, TokenKind::EscapeChar));
+            j += len;
+            segment_start = j;
+        } else {
+            j += 1;
+        }
+    }
+    if end > segment_start {
+        tokens.push(Token::new(segment_start, end, kind));
+    }
+}
+
+/// Scan a triple-quoted string from `content_start` (the token itself starts
+/// at `token_start`, including the opening quotes). Returns the next index
+/// and whether the closing delimiter was found.
+fn scan_toml_triple_string(
+    chars: &[char],
+    token_start: usize,
+    content_start: usize,
+    quote: char,
+    kind: TokenKind,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let n = chars.len();
+    let mut i = content_start;
+    let mut segment_start = token_start;
+    while i < n {
+        let ch = chars[i];
+        if quote == '"' && ch == '\\' {
+            if i + 1 < n {
+                let len = toml_escape_len(chars, i);
+                if i > segment_start {
+                    tokens.push(Token::new(segment_start, i, kind));
+                }
+                let escape_end = (i + len).min(n);
+                tokens.push(Token::new(i, escape_end, TokenKind::EscapeChar));
+                i = escape_end;
+                segment_start = i;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == quote {
+            let mut run_end = i;
+            while run_end < n && chars[run_end] == quote {
+                run_end += 1;
+            }
+            if run_end - i >= 3 {
+                i = run_end;
+                if i > segment_start {
+                    tokens.push(Token::new(segment_start, i, kind));
+                }
+                return (i, true);
+            }
+            i = run_end;
+            continue;
+        }
+        i += 1;
+    }
+    if i > segment_start {
+        tokens.push(Token::new(segment_start, i, kind));
+    }
+    (i, false)
+}
+
+/// Scan a top-level line-start dotted/quoted key at `start`, emitting `Key`
+/// tokens and `Operator` dots, and return the next index.
+fn scan_toml_dotted_key(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> usize {
+    let n = chars.len();
+    let mut i = start;
+    loop {
+        if i >= n {
+            return i;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            match find_toml_single_line_close(chars, i, quote) {
+                Some(close) => {
+                    tokens.push(Token::new(i, close + 1, TokenKind::Key));
+                    i = close + 1;
+                }
+                None => {
+                    tokens.push(Token::new(i, n, TokenKind::Key));
+                    return n;
+                }
+            }
+        } else if is_toml_unquoted_key_char(chars[i]) {
+            let component_start = i;
+            while i < n && is_toml_unquoted_key_char(chars[i]) {
+                i += 1;
+            }
+            tokens.push(Token::new(component_start, i, TokenKind::Key));
+        } else {
+            return i;
+        }
+        let mut dot = i;
+        while dot < n && matches!(chars[dot], ' ' | '\t') {
+            dot += 1;
+        }
+        if dot < n && chars[dot] == '.' {
+            tokens.push(Token::new(dot, dot + 1, TokenKind::Operator));
+            i = dot + 1;
+            while i < n && matches!(chars[i], ' ' | '\t') {
+                i += 1;
+            }
+            if i < n && (chars[i] == '"' || chars[i] == '\'' || is_toml_unquoted_key_char(chars[i]))
+            {
+                continue;
+            }
+            return i;
+        }
+        return i;
+    }
+}
+
+/// Scan a `[table]` / `[[array.of.tables]]` header starting at `[`.
+fn scan_toml_table_header(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let array = chars.get(start + 1) == Some(&'[');
+    let mut i = start + if array { 2 } else { 1 };
+    let mut quote: Option<char> = None;
+    while i < n {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                i += if i + 1 < n { 2 } else { 1 };
+                continue;
+            }
+            if ch == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ']' {
+            i += 1;
+            if array && chars.get(i) == Some(&']') {
+                i += 1;
+            }
+            return i;
+        }
+        i += 1;
+    }
+    n
+}
+
+/// Scan a TOML number or date/time literal starting at a digit.
+fn scan_toml_number_or_datetime(chars: &[char], start: usize) -> (usize, TokenKind) {
+    let n = chars.len();
+    let mut i = start + 1;
+    while i < n {
+        let prev = Some(chars[i - 1]);
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if is_toml_ident_char(ch) || is_toml_number_continue(prev, ch, next) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if i < n && is_toml_datetime_continue(chars[i], chars.get(i + 1).copied()) {
+        while i < n {
+            let ch = chars[i];
+            let next = chars.get(i + 1).copied();
+            if is_toml_ident_char(ch) || is_toml_datetime_continue(ch, next) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        return (i, TokenKind::Datetime);
+    }
+    (i, TokenKind::Number)
 }
 
 /// Number of leading spaces before the first non-space character in
@@ -11881,6 +12375,513 @@ mod tests {
         state.reset_embedded_code_state();
         assert_eq!(state.in_string, None);
         assert_eq!(state.yaml_block_indent, None);
+    }
+
+    #[test]
+    fn toml_tables_keys_and_operators() {
+        let toml = lexer("toml");
+        assert_eq!(
+            tokens_of(&toml, "[table-1]"),
+            vec![(TokenKind::Table, "[table-1]".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&toml, "  [[products]]  # empty"),
+            vec![
+                (TokenKind::Table, "[[products]]".to_string()),
+                (TokenKind::CommentLine, "# empty".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "[ dog.\"tater.man\" ]"),
+            vec![(TokenKind::Table, "[ dog.\"tater.man\" ]".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&toml, "\"127.0.0.1\" = \"value\""),
+            vec![
+                (TokenKind::Key, "\"127.0.0.1\"".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"value\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "'key2' = \"value\""),
+            vec![
+                (TokenKind::Key, "'key2'".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"value\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "site.\"google.com\" = true"),
+            vec![
+                (TokenKind::Key, "site".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Key, "\"google.com\"".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Keyword, "true".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "fruit . color = \"yellow\"  # c"),
+            vec![
+                (TokenKind::Key, "fruit".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Key, "color".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"yellow\"".to_string()),
+                (TokenKind::CommentLine, "# c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "1234 = \"value\""),
+            vec![
+                (TokenKind::Key, "1234".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"value\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "bare-key_1 = 1"),
+            vec![
+                (TokenKind::Key, "bare-key_1".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "invalid"),
+            vec![(TokenKind::Key, "invalid".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&toml, "true = false"),
+            vec![
+                (TokenKind::Key, "true".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Keyword, "false".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn toml_strings_and_escapes() {
+        let toml = lexer("toml");
+        assert_eq!(
+            tokens_of(&toml, r#"str = "a\nb\"c""#),
+            vec![
+                (TokenKind::Key, "str".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"a".to_string()),
+                (TokenKind::EscapeChar, "\\n".to_string()),
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::EscapeChar, "\\\"".to_string()),
+                (TokenKind::String, "c\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, r#"esc = "\x41\u00E9\U0001F600""#),
+            vec![
+                (TokenKind::Key, "esc".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"".to_string()),
+                (TokenKind::EscapeChar, "\\x41".to_string()),
+                (TokenKind::EscapeChar, "\\u00E9".to_string()),
+                (TokenKind::EscapeChar, "\\U0001F600".to_string()),
+                (TokenKind::String, "\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, r#"winpath = 'C:\Users\nodejs'"#),
+            vec![
+                (TokenKind::Key, "winpath".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Char, r#"'C:\Users\nodejs'"#.to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, r#"s = """are the same""""#),
+            vec![
+                (TokenKind::Key, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::TripleDouble, r#""""are the same""""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "s = '''type'''"),
+            vec![
+                (TokenKind::Key, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::TripleSingle, "'''type'''".to_string()),
+            ]
+        );
+        // Unterminated single-line strings are STRING EOL and reset next line.
+        let (tokens, state) = toml.tokenize_line("key = \"unterminated", LexState::default());
+        assert_eq!(
+            token_texts("key = \"unterminated", &tokens),
+            vec![
+                (TokenKind::Key, "key".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "\"unterminated".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+        let (tokens, state) = toml.tokenize_line("key = 'other", LexState::default());
+        assert_eq!(
+            token_texts("key = 'other", &tokens),
+            vec![
+                (TokenKind::Key, "key".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "'other".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn toml_multiline_strings() {
+        let toml = lexer("toml");
+        let first = "s = \"\"\"line1\\";
+        let (tokens, state) = toml.tokenize_line(first, LexState::default());
+        assert_eq!(
+            token_texts(first, &tokens),
+            vec![
+                (TokenKind::Key, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::TripleDouble, "\"\"\"line1\\".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.in_triple);
+
+        let second = "line2\\nline3";
+        let (tokens, state) = toml.tokenize_line(second, state);
+        assert_eq!(
+            token_texts(second, &tokens),
+            vec![
+                (TokenKind::TripleDouble, "line2".to_string()),
+                (TokenKind::EscapeChar, "\\n".to_string()),
+                (TokenKind::TripleDouble, "line3".to_string()),
+            ]
+        );
+        assert!(state.in_triple);
+
+        let third = "last\"\"\" # done";
+        let (tokens, state) = toml.tokenize_line(third, state);
+        assert_eq!(
+            token_texts(third, &tokens),
+            vec![
+                (TokenKind::TripleDouble, "last\"\"\"".to_string()),
+                (TokenKind::CommentLine, "# done".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.in_triple);
+
+        let (tokens, state) = toml.tokenize_line("raw = '''line", LexState::default());
+        assert_eq!(
+            token_texts("raw = '''line", &tokens),
+            vec![
+                (TokenKind::Key, "raw".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::TripleSingle, "'''line".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, Some('\''));
+        assert!(state.in_triple);
+        let second = "it's '' ok";
+        let (tokens, state) = toml.tokenize_line(second, state);
+        assert_eq!(
+            token_texts(second, &tokens),
+            vec![(TokenKind::TripleSingle, "it's '' ok".to_string())]
+        );
+        assert!(state.in_triple);
+        let third = "end'''";
+        let (tokens, state) = toml.tokenize_line(third, state);
+        assert_eq!(
+            token_texts(third, &tokens),
+            vec![(TokenKind::TripleSingle, "end'''".to_string())]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn toml_numbers_datetimes_keywords_and_identifiers() {
+        let toml = lexer("toml");
+        for (line, text) in [
+            ("int = 42", "42"),
+            ("hex = 0xDEAD_BEEF", "0xDEAD_BEEF"),
+            ("oct = 0o755", "0o755"),
+            ("bin = 0b1101", "0b1101"),
+            ("flt = 3.1415", "3.1415"),
+            ("exp = 6.626e-34", "6.626e-34"),
+            ("sep = 1_000_000", "1_000_000"),
+        ] {
+            let kinds = tokens_of(&toml, line);
+            assert!(
+                kinds.contains(&(TokenKind::Number, text.to_string())),
+                "{line}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&toml, "neg = -17"),
+            vec![
+                (TokenKind::Key, "neg".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Number, "17".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "pos = +99"),
+            vec![
+                (TokenKind::Key, "pos".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "99".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "sf = +inf"),
+            vec![
+                (TokenKind::Key, "sf".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Keyword, "inf".to_string()),
+            ]
+        );
+        for (line, word) in [
+            ("bool1 = true", "true"),
+            ("bool2 = false", "false"),
+            ("n = nan", "nan"),
+            ("i = inf", "inf"),
+        ] {
+            let kinds = tokens_of(&toml, line);
+            assert!(
+                kinds.contains(&(TokenKind::Keyword, word.to_string())),
+                "{line}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&toml, "key = identifier"),
+            vec![
+                (TokenKind::Key, "key".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "identifier".to_string()),
+            ]
+        );
+        for (line, text) in [
+            ("odt = 1979-05-27T07:32:00Z", "1979-05-27T07:32:00Z"),
+            (
+                "odt = 1979-05-27 00:32:00-07:00",
+                "1979-05-27 00:32:00-07:00",
+            ),
+            (
+                "ldt = 1979-05-27T00:32:00.999999",
+                "1979-05-27T00:32:00.999999",
+            ),
+            ("ld = 1979-05-27", "1979-05-27"),
+            ("lt = 07:32:00", "07:32:00"),
+            ("lt = 00:32:00.999999", "00:32:00.999999"),
+        ] {
+            let kinds = tokens_of(&toml, line);
+            assert!(
+                kinds.contains(&(TokenKind::Datetime, text.to_string())),
+                "{line}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&toml, "ld = 1979-05-27 # date"),
+            vec![
+                (TokenKind::Key, "ld".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Datetime, "1979-05-27".to_string()),
+                (TokenKind::CommentLine, "# date".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn toml_arrays_inline_tables_and_crlf() {
+        let toml = lexer("toml");
+        assert_eq!(
+            tokens_of(
+                &toml,
+                "arr = [ 1, 2, { name = \"x\", nested = { a = true } } ]"
+            ),
+            vec![
+                (TokenKind::Key, "arr".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Key, "name".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"x\"".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Key, "nested".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Key, "a".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Keyword, "true".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "cfg = { a.b = 1, \"c.d\" = 2, 'e' = 3 }"),
+            vec![
+                (TokenKind::Key, "cfg".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Key, "a".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Key, "b".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Key, "\"c.d\"".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Key, "'e'".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "3".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+
+        let line1 = "points = [ { x = 1, y = 2 },\r";
+        let (tokens, state) = toml.tokenize_line(line1, LexState::default());
+        let kinds = token_texts(line1, &tokens);
+        for expected in [
+            (TokenKind::Key, "points".to_string()),
+            (TokenKind::Key, "x".to_string()),
+            (TokenKind::Key, "y".to_string()),
+            (TokenKind::Number, "1".to_string()),
+        ] {
+            assert!(kinds.contains(&expected), "{kinds:?}");
+        }
+        assert!(
+            !kinds.iter().any(|(_, text)| text.contains('\r')),
+            "{kinds:?}"
+        );
+        assert_eq!(state.toml_brace_depth, 1);
+
+        let line2 = "           { x = 7, y = 8 } ]\r";
+        let (tokens, state) = toml.tokenize_line(line2, state);
+        let kinds = token_texts(line2, &tokens);
+        for expected in [
+            (TokenKind::Key, "x".to_string()),
+            (TokenKind::Key, "y".to_string()),
+            (TokenKind::Number, "7".to_string()),
+            (TokenKind::Number, "8".to_string()),
+        ] {
+            assert!(kinds.contains(&expected), "{kinds:?}");
+        }
+        assert!(!kinds.iter().any(|(_, text)| text.contains('\r')));
+        assert_eq!(state, LexState::default());
+
+        let (tokens, state) = toml.tokenize_line("key = \"value\"\r", LexState::default());
+        assert_eq!(
+            token_texts("key = \"value\"\r", &tokens),
+            vec![
+                (TokenKind::Key, "key".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "\"value\"".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+        let (tokens, _) = toml.tokenize_line("[t]\r", LexState::default());
+        assert_eq!(
+            token_texts("[t]\r", &tokens),
+            vec![(TokenKind::Table, "[t]".to_string())]
+        );
+        let (tokens, _) = toml.tokenize_line("# note\r", LexState::default());
+        assert_eq!(
+            token_texts("# note\r", &tokens),
+            vec![(TokenKind::CommentLine, "# note".to_string())]
+        );
+    }
+
+    #[test]
+    fn toml_invalid_input_and_state_reset() {
+        let toml = lexer("toml");
+        assert_eq!(
+            tokens_of(&toml, "~~~~ = true # invalid"),
+            vec![
+                (TokenKind::Error, "~~~~ = true".to_string()),
+                (TokenKind::CommentLine, "# invalid".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "key = ~~~"),
+            vec![
+                (TokenKind::Key, "key".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Error, "~~~".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&toml, "[unclosed"),
+            vec![(TokenKind::Table, "[unclosed".to_string())]
+        );
+
+        let mut state = LexState {
+            in_string: Some('"'),
+            in_triple: true,
+            toml_brace_depth: 2,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state.in_string, None);
+        assert!(!state.in_triple);
+        assert_eq!(state.toml_brace_depth, 0);
+        assert_eq!(LexState::default().toml_brace_depth, 0);
+    }
+
+    #[test]
+    fn toml_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let toml = table.lexer("toml").expect("toml styles");
+        for (kind, style, color) in [
+            (TokenKind::CommentLine, "COMMENT", 0x008000),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (TokenKind::Keyword, "KEYWORD", 0x8000FF),
+            (TokenKind::Number, "NUMBER", 0xFF0000),
+            (TokenKind::Table, "TABLE", 0x804000),
+            (TokenKind::Key, "KEY", 0x0000FF),
+            (TokenKind::Error, "ERROR", 0xFFFF80),
+            (TokenKind::Operator, "OPERATOR", 0x808000),
+            (TokenKind::Char, "STRING SQ", 0x808080),
+            (TokenKind::String, "STRING DQ", 0x808080),
+            (TokenKind::TripleSingle, "TRIPLE STRING SQ", 0x808080),
+            (TokenKind::TripleDouble, "TRIPLE STRING DQ", 0x808080),
+            (TokenKind::EscapeChar, "ESCAPE CHAR", 0x8080FF),
+            (TokenKind::Datetime, "DATETIME", 0xFF8040),
+        ] {
+            let resolved = toml
+                .style_for_kind(kind)
+                .expect("style for toml token kind");
+            assert_eq!(resolved.name, style, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn toml_override_leaves_other_languages_alone() {
+        assert_eq!(langs::explicit_kind("ini"), None);
+        let ini = lexer("ini");
+        let (tokens, _) = ini.tokenize_line("[section]", LexState::default());
+        assert!(tokens.iter().all(|token| token.kind != TokenKind::Table));
+        let sh = lexer("bash");
+        assert_eq!(
+            tokens_of(&sh, "# note"),
+            vec![(TokenKind::CommentLine, "# note".to_string())]
+        );
     }
 
     #[test]

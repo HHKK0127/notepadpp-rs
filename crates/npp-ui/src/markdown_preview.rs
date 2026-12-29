@@ -1357,9 +1357,15 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::StringVariable
         | TokenKind::ComplexVariable => 0x808080,
         TokenKind::PropertyName => 0x8000FF,
-        TokenKind::EscapeSequence | TokenKind::Uri | TokenKind::CompactIri => 0x0000FF,
+        TokenKind::EscapeSequence
+        | TokenKind::EscapeChar
+        | TokenKind::Uri
+        | TokenKind::CompactIri => 0x0000FF,
         TokenKind::StringEol => 0x808080,
         TokenKind::Error => 0xCC0000,
+        TokenKind::Table => 0x804000,
+        TokenKind::Key => 0x0000FF,
+        TokenKind::Datetime => 0xFF8040,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
