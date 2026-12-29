@@ -582,6 +582,95 @@ pub fn validate_remote_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Port and initial remote directory resolved from the quick-connect form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickConnectSettings {
+    /// TCP port used for the connection.
+    pub port: u16,
+    /// Initial remote directory; empty input resolves to `/`.
+    pub remote_dir: String,
+}
+
+/// Parse quick-connect port text. Empty text means the protocol's default
+/// port (FTP 21 / SFTP 22); non-empty text must be `1..=65535`.
+pub fn parse_remote_port(protocol: RemoteProtocol, value: &str) -> Result<u16, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(protocol.default_port());
+    }
+    let port = trimmed
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid port: {trimmed}"))?;
+    if port == 0 {
+        return Err("Invalid port: must be between 1 and 65535".to_string());
+    }
+    Ok(port)
+}
+
+/// Normalize quick-connect remote directory text. Empty text means `/`;
+/// non-empty text must be a valid remote POSIX path.
+pub fn normalize_remote_dir(value: &str) -> Result<String, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok("/".to_string());
+    }
+    validate_remote_path(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+/// Port field text after switching the quick-connect protocol.
+///
+/// Empty fields and the previous protocol's default port follow the new
+/// protocol default (FTP 21 / SFTP 22); a custom port is kept.
+pub fn port_text_after_protocol_switch(
+    current_text: &str,
+    previous: RemoteProtocol,
+    next: RemoteProtocol,
+) -> String {
+    let trimmed = current_text.trim();
+    if trimmed.is_empty() || trimmed == previous.default_port().to_string() {
+        next.default_port().to_string()
+    } else {
+        current_text.to_string()
+    }
+}
+
+/// Resolve the quick-connect port and remote directory fields.
+///
+/// Empty fields keep the matching existing profile's values (same name and
+/// protocol) and otherwise fall back to protocol defaults (port 21/22,
+/// remote directory `/`). Non-empty fields are validated and override any
+/// existing profile value.
+pub fn resolve_quick_connect_settings(
+    protocol: RemoteProtocol,
+    port_text: &str,
+    remote_dir_text: &str,
+    existing: Option<&RemoteConnection>,
+) -> Result<QuickConnectSettings, String> {
+    let matching = existing.filter(|old| {
+        old.protocol_kind()
+            .is_ok_and(|old_protocol| old_protocol == protocol)
+    });
+    let port = if port_text.trim().is_empty() {
+        matching
+            .map(|old| old.port)
+            .filter(|&port| port != 0)
+            .unwrap_or_else(|| protocol.default_port())
+    } else {
+        parse_remote_port(protocol, port_text)?
+    };
+    let remote_dir = if remote_dir_text.trim().is_empty() {
+        matching
+            .map(|old| old.remote_dir.trim())
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "/".to_string())
+    } else {
+        normalize_remote_dir(remote_dir_text)?
+    };
+    Ok(QuickConnectSettings { port, remote_dir })
+}
+
 /// Parent directory of a remote POSIX path, clamped at `/`.
 pub fn parent_remote_path(pwd: &str) -> String {
     let mut parts: Vec<&str> = pwd.split('/').filter(|s| !s.is_empty()).collect();
@@ -1020,6 +1109,109 @@ mod tests {
     }
 
     #[test]
+    fn quick_connect_port_field_follows_defaults_and_keeps_custom_values() {
+        use RemoteProtocol::{Ftp, Sftp};
+        assert_eq!(port_text_after_protocol_switch("", Ftp, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch("21", Ftp, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch(" 21 ", Ftp, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch("22", Sftp, Ftp), "21");
+        assert_eq!(port_text_after_protocol_switch("2222", Ftp, Sftp), "2222");
+        assert_eq!(port_text_after_protocol_switch("2121", Sftp, Ftp), "2121");
+        assert_eq!(port_text_after_protocol_switch("", Sftp, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch("21", Ftp, Ftp), "21");
+    }
+
+    #[test]
+    fn quick_connect_resolves_custom_and_default_settings() {
+        use RemoteProtocol::{Ftp, Sftp};
+        assert_eq!(
+            resolve_quick_connect_settings(Sftp, "", "", None).unwrap(),
+            QuickConnectSettings {
+                port: 22,
+                remote_dir: "/".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_quick_connect_settings(Ftp, "  ", " ", None).unwrap(),
+            QuickConnectSettings {
+                port: 21,
+                remote_dir: "/".to_string(),
+            }
+        );
+
+        let custom = resolve_quick_connect_settings(Sftp, " 2222 ", " /srv/app ", None).unwrap();
+        assert_eq!(custom.port, 2222);
+        assert_eq!(custom.remote_dir, "/srv/app");
+        assert_eq!(parse_remote_port(Sftp, "").unwrap(), 22);
+        assert_eq!(parse_remote_port(Ftp, "2121").unwrap(), 2121);
+        assert_eq!(normalize_remote_dir("").unwrap(), "/");
+        assert_eq!(normalize_remote_dir("/home/user").unwrap(), "/home/user");
+
+        for bad in ["0", "65536", "abc", "-1", "22x", "22 22"] {
+            assert!(
+                resolve_quick_connect_settings(Sftp, bad, "", None).is_err(),
+                "port {bad:?}"
+            );
+        }
+        for bad in ["../secret", "/a/../b", "/a\\b", "/a\0b", "/a\nb"] {
+            assert!(
+                resolve_quick_connect_settings(Sftp, "22", bad, None).is_err(),
+                "dir {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn quick_connect_empty_fields_keep_existing_profile_values() {
+        use RemoteProtocol::{Ftp, Sftp};
+        let existing = RemoteConnection {
+            name: "srv".to_string(),
+            host: "example.com".to_string(),
+            port: 2222,
+            username: "u".to_string(),
+            password: "p".to_string(),
+            remote_dir: "/srv/data".to_string(),
+            protocol: "sftp".to_string(),
+        };
+        let kept = resolve_quick_connect_settings(Sftp, "", "", Some(&existing)).unwrap();
+        assert_eq!(
+            kept,
+            QuickConnectSettings {
+                port: 2222,
+                remote_dir: "/srv/data".to_string(),
+            }
+        );
+
+        // Explicit form values override the existing profile.
+        let overridden =
+            resolve_quick_connect_settings(Sftp, "2200", "/home/u", Some(&existing)).unwrap();
+        assert_eq!(overridden.port, 2200);
+        assert_eq!(overridden.remote_dir, "/home/u");
+
+        // A profile for another protocol is not reused.
+        let other = resolve_quick_connect_settings(Ftp, "", "", Some(&existing)).unwrap();
+        assert_eq!(
+            other,
+            QuickConnectSettings {
+                port: 21,
+                remote_dir: "/".to_string(),
+            }
+        );
+
+        // A legacy profile without port/remote_dir falls back to defaults.
+        let legacy = RemoteConnection {
+            name: "old".to_string(),
+            host: "example.com".to_string(),
+            port: 0,
+            remote_dir: String::new(),
+            ..RemoteConnection::default()
+        };
+        let fallback = resolve_quick_connect_settings(Ftp, "", "", Some(&legacy)).unwrap();
+        assert_eq!(fallback.port, 21);
+        assert_eq!(fallback.remote_dir, "/");
+    }
+
+    #[test]
     fn save_and_load_connections() {
         let dir = std::env::temp_dir().join(format!("npp-ftp-{}", std::process::id()));
         let previous = std::env::var_os("NPP_CONFIG_DIR");
@@ -1043,6 +1235,15 @@ mod tests {
                 username: "user".to_string(),
                 password: "pass".to_string(),
                 remote_dir: "/srv".to_string(),
+                protocol: "sftp".to_string(),
+            },
+            RemoteConnection {
+                name: "custom-sftp".to_string(),
+                host: "sftp.example.com".to_string(),
+                port: 2222,
+                username: "user".to_string(),
+                password: "pass".to_string(),
+                remote_dir: "/srv/app".to_string(),
                 protocol: "sftp".to_string(),
             },
         ];

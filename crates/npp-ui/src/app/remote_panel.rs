@@ -34,6 +34,42 @@ fn local_download_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(local)
 }
 
+/// Quick-connect form values extracted from the dialog inputs.
+struct QuickConnectForm {
+    name: String,
+    host: String,
+    username: String,
+    password: String,
+    protocol: npp_core::remote::RemoteProtocol,
+    port_text: String,
+    remote_dir_text: String,
+}
+
+impl QuickConnectForm {
+    /// Build a connection profile, keeping `existing` profile values for
+    /// empty port/remote_dir fields. The caller validates `name` and `host`.
+    fn to_connection(
+        &self,
+        existing: Option<&npp_core::remote::RemoteConnection>,
+    ) -> Result<npp_core::remote::RemoteConnection, String> {
+        let settings = npp_core::remote::resolve_quick_connect_settings(
+            self.protocol,
+            &self.port_text,
+            &self.remote_dir_text,
+            existing,
+        )?;
+        Ok(npp_core::remote::RemoteConnection {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: settings.port,
+            username: self.username.clone(),
+            password: self.password.clone(),
+            remote_dir: settings.remote_dir,
+            protocol: self.protocol.as_str().to_string(),
+        })
+    }
+}
+
 impl NotepadApp {
     #[allow(dead_code)]
     /// Connect to `conn` and refresh the listing.
@@ -226,6 +262,24 @@ impl NotepadApp {
         cx.notify();
     }
 
+    /// Switch the quick-connect protocol, following the protocol default port
+    /// (FTP 21 / SFTP 22) while keeping a user-entered custom port.
+    pub(super) fn remote_switch_protocol(
+        &mut self,
+        protocol: npp_core::remote::RemoteProtocol,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.remote_protocol;
+        self.remote_protocol = protocol;
+        let current = self.remote_port_input.read(cx).value().to_string();
+        let next = npp_core::remote::port_text_after_protocol_switch(&current, previous, protocol);
+        if next != current {
+            self.remote_port_input
+                .update(cx, |input, cx| input.set_value(next, cx));
+        }
+        cx.notify();
+    }
+
     /// Save the quick-connect form as a connection profile.
     pub(super) fn remote_save_connection(&mut self, cx: &mut Context<Self>) {
         let host = self.remote_host_input.read(cx).value().trim().to_string();
@@ -236,33 +290,34 @@ impl NotepadApp {
         }
         let name = self.remote_name_input.read(cx).value().trim().to_string();
         let name = if name.is_empty() { host.clone() } else { name };
-        let protocol = self.remote_protocol;
-        let mut conns = npp_core::remote::load_connections();
-        let existing = conns.iter().find(|c| c.name == name).cloned();
-        let port = existing
-            .as_ref()
-            .filter(|old| {
-                old.protocol_kind()
-                    .is_ok_and(|old_protocol| old_protocol == protocol)
-            })
-            .map(|old| old.port)
-            .unwrap_or_else(|| protocol.default_port());
-        let remote_dir = existing
-            .and_then(|old| (!old.remote_dir.is_empty()).then_some(old.remote_dir))
-            .unwrap_or_else(|| "/".to_string());
-        let conn = npp_core::remote::RemoteConnection {
+        let form = QuickConnectForm {
             name,
             host,
-            port,
             username: self.remote_user_input.read(cx).value().trim().to_string(),
             password: self.remote_pass_input.read(cx).value().to_string(),
-            remote_dir,
-            protocol: protocol.as_str().to_string(),
+            protocol: self.remote_protocol,
+            port_text: self.remote_port_input.read(cx).value().to_string(),
+            remote_dir_text: self.remote_dir_input.read(cx).value().to_string(),
+        };
+        let mut conns = npp_core::remote::load_connections();
+        let existing = conns.iter().find(|c| c.name == form.name).cloned();
+        let conn = match form.to_connection(existing.as_ref()) {
+            Ok(conn) => conn,
+            Err(error) => {
+                self.remote_status = loc_format(self.loc.get("remote.invalid_settings"), &[&error]);
+                cx.notify();
+                return;
+            }
         };
         conns.retain(|c| c.name != conn.name);
         conns.push(conn.clone());
         match npp_core::remote::save_connections(&conns) {
             Ok(()) => {
+                self.remote_port_input
+                    .update(cx, |input, cx| input.set_value(conn.port.to_string(), cx));
+                let remote_dir = conn.remote_dir.clone();
+                self.remote_dir_input
+                    .update(cx, |input, cx| input.set_value(remote_dir, cx));
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -437,8 +492,10 @@ impl NotepadApp {
                                 "remote-proto-ftp",
                                 self.remote_protocol == npp_core::remote::RemoteProtocol::Ftp,
                                 cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.remote_protocol = npp_core::remote::RemoteProtocol::Ftp;
-                                    cx.notify();
+                                    this.remote_switch_protocol(
+                                        npp_core::remote::RemoteProtocol::Ftp,
+                                        cx,
+                                    );
                                 }),
                             ))
                             .child(toggle_chip(
@@ -450,8 +507,10 @@ impl NotepadApp {
                                 "remote-proto-sftp",
                                 self.remote_protocol == npp_core::remote::RemoteProtocol::Sftp,
                                 cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.remote_protocol = npp_core::remote::RemoteProtocol::Sftp;
-                                    cx.notify();
+                                    this.remote_switch_protocol(
+                                        npp_core::remote::RemoteProtocol::Sftp,
+                                        cx,
+                                    );
                                 }),
                             )),
                     )
@@ -489,7 +548,25 @@ impl NotepadApp {
                                     .w(px(60.0))
                                     .child(self.loc.get("remote.pass").to_string()),
                             )
-                            .child(input_box(self.remote_pass_input.clone(), "rpass"))
+                            .child(input_box(self.remote_pass_input.clone(), "rpass")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.port").to_string()),
+                            )
+                            .child(input_box(self.remote_port_input.clone(), "rport"))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.dir").to_string()),
+                            )
+                            .child(input_box(self.remote_dir_input.clone(), "rdir"))
                             .child(dialog_button(
                                 self.loc.get("remote.connect").to_string(),
                                 "remote-connect",
@@ -591,5 +668,71 @@ mod tests {
         for bad in ["../escape", "a/b", "a\\b", ".", "..", "", "nul\0byte"] {
             assert!(local_download_path(&dir, bad).is_err(), "{bad:?}");
         }
+    }
+
+    fn sftp_form(port_text: &str, remote_dir_text: &str) -> QuickConnectForm {
+        QuickConnectForm {
+            name: "dev".to_string(),
+            host: "example.com".to_string(),
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            protocol: npp_core::remote::RemoteProtocol::Sftp,
+            port_text: port_text.to_string(),
+            remote_dir_text: remote_dir_text.to_string(),
+        }
+    }
+
+    #[test]
+    fn quick_connect_form_builds_connection_with_custom_port_and_dir() {
+        let conn = sftp_form(" 2222 ", " /srv/app ")
+            .to_connection(None)
+            .expect("valid form");
+        assert_eq!(conn.name, "dev");
+        assert_eq!(conn.host, "example.com");
+        assert_eq!(conn.username, "alice");
+        assert_eq!(conn.password, "secret");
+        assert_eq!(conn.protocol, "sftp");
+        assert_eq!(
+            conn.protocol_kind().unwrap(),
+            npp_core::remote::RemoteProtocol::Sftp
+        );
+        assert_eq!(conn.port, 2222);
+        assert_eq!(conn.remote_dir, "/srv/app");
+    }
+
+    #[test]
+    fn quick_connect_form_defaults_and_existing_profile_preservation() {
+        let defaults = sftp_form("", "").to_connection(None).expect("defaults");
+        assert_eq!(defaults.port, 22);
+        assert_eq!(defaults.remote_dir, "/");
+
+        let existing = npp_core::remote::RemoteConnection {
+            name: "dev".to_string(),
+            host: "old.example.com".to_string(),
+            port: 2200,
+            username: "old".to_string(),
+            password: String::new(),
+            remote_dir: "/srv/data".to_string(),
+            protocol: "sftp".to_string(),
+        };
+        let kept = sftp_form("", "")
+            .to_connection(Some(&existing))
+            .expect("kept");
+        assert_eq!(kept.port, 2200);
+        assert_eq!(kept.remote_dir, "/srv/data");
+        assert_eq!(kept.host, "example.com");
+
+        let overridden = sftp_form("2022", "/opt/app")
+            .to_connection(Some(&existing))
+            .expect("override");
+        assert_eq!(overridden.port, 2022);
+        assert_eq!(overridden.remote_dir, "/opt/app");
+    }
+
+    #[test]
+    fn quick_connect_form_rejects_invalid_port_and_remote_dir() {
+        assert!(sftp_form("0", "").to_connection(None).is_err());
+        assert!(sftp_form("not-a-port", "").to_connection(None).is_err());
+        assert!(sftp_form("22", "../escape").to_connection(None).is_err());
     }
 }

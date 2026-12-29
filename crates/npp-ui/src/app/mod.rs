@@ -316,6 +316,8 @@ pub struct NotepadApp {
     remote_user_input: gpui::Entity<TextInput>,
     remote_pass_input: gpui::Entity<TextInput>,
     remote_name_input: gpui::Entity<TextInput>,
+    remote_port_input: gpui::Entity<TextInput>,
+    remote_dir_input: gpui::Entity<TextInput>,
     history_menu: Option<HistoryKind>,
     /// Distraction-free mode: hide the chrome and show only the editor.
     zen_mode: bool,
@@ -541,6 +543,18 @@ impl NotepadApp {
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_pass").to_string(), cx)),
             remote_name_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_name").to_string(), cx)),
+            remote_port_input: cx.new(|cx| {
+                let mut input = TextInput::new(loc.get("placeholder.remote_port").to_string(), cx);
+                input.set_value(
+                    npp_core::remote::RemoteProtocol::Ftp
+                        .default_port()
+                        .to_string(),
+                    cx,
+                );
+                input
+            }),
+            remote_dir_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_dir").to_string(), cx)),
             history_menu: None,
             zen_mode: false,
             fif_open: false,
@@ -830,6 +844,8 @@ impl NotepadApp {
             (&self.udl_ext_input, "placeholder.udl_extensions"),
             (&self.udl_keywords_input, "placeholder.udl_keywords"),
             (&self.remote_host_input, "placeholder.remote_host"),
+            (&self.remote_port_input, "placeholder.remote_port"),
+            (&self.remote_dir_input, "placeholder.remote_dir"),
             (&self.remote_user_input, "placeholder.remote_user"),
             (&self.remote_pass_input, "placeholder.remote_pass"),
             (&self.remote_name_input, "placeholder.remote_name"),
