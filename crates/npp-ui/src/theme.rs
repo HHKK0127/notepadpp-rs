@@ -149,6 +149,25 @@ pub fn adapt_syntax_color(color: u32) -> u32 {
     crate::oklab::lighten(color, 0.72)
 }
 
+/// Maximum Oklab lightness of an explicit syntax background in dark mode.
+/// Dark enough to sit behind light foreground colours without glare, but
+/// brighter than the dark editor background so the highlight stays visible.
+const DARK_SYNTAX_BG_MAX_LIGHTNESS: f32 = 0.38;
+
+/// Adapt an explicit syntax background colour (a `WordsStyle` `bgColor` that
+/// differs from its lexer's `DEFAULT` background) to the active theme.
+///
+/// Light-theme colours are returned unchanged. In dark mode bright pastel
+/// backgrounds from the light style table (e.g. HTML/XML `ENTITY`'s
+/// `FEFDE0`) are darkened while keeping their hue and chroma, so foreground
+/// colours adapted by [`adapt_syntax_color`] remain readable.
+pub fn adapt_syntax_background_color(color: u32) -> u32 {
+    if !is_dark() {
+        return color;
+    }
+    crate::oklab::darken(color, DARK_SYNTAX_BG_MAX_LIGHTNESS)
+}
+
 pub fn editor_bg() -> u32 {
     palette().editor_bg
 }
@@ -240,15 +259,26 @@ pub fn spell_error() -> u32 {
     palette().spell_error
 }
 
+/// Serialises unit tests that mutate or assert on the process-global active
+/// palette.
+#[cfg(test)]
+pub(crate) fn theme_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::MutexGuard;
 
     /// Serialises tests that mutate the process-global active palette.
     fn palette_lock() -> MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        theme_test_lock()
+    }
+
+    fn channel_sum(color: u32) -> u32 {
+        ((color >> 16) & 0xFF) + ((color >> 8) & 0xFF) + (color & 0xFF)
     }
 
     #[test]
@@ -283,6 +313,33 @@ mod tests {
         let lum = ((adapted >> 16) & 0xFF) + ((adapted >> 8) & 0xFF) + (adapted & 0xFF);
         assert!(lum > 300, "expected a brighter colour, got {adapted:06X}");
         assert_eq!(adapt_syntax_color(0xFFCC00), 0xFFCC00);
+        apply(ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn syntax_backgrounds_darken_only_in_dark_mode() {
+        let _guard = palette_lock();
+        let pastel = 0xFEFDE0;
+        apply(ThemeMode::Light, false);
+        assert_eq!(adapt_syntax_background_color(pastel), pastel);
+        apply(ThemeMode::Dark, false);
+        let dark_bg = adapt_syntax_background_color(pastel);
+        assert_ne!(dark_bg, pastel);
+        assert!(
+            channel_sum(dark_bg) < channel_sum(pastel),
+            "dark background should be darker: {dark_bg:06X}"
+        );
+        assert!(
+            channel_sum(dark_bg) > channel_sum(DARK.editor_bg),
+            "highlight should stay visible above the editor background: {dark_bg:06X}"
+        );
+        let adapted_fg = adapt_syntax_color(0x000000);
+        assert!(
+            channel_sum(dark_bg) < channel_sum(adapted_fg),
+            "foreground should remain lighter than the background: {dark_bg:06X} vs {adapted_fg:06X}"
+        );
+        // Already-dark backgrounds are left alone.
+        assert_eq!(adapt_syntax_background_color(0x202020), 0x202020);
         apply(ThemeMode::Light, false);
     }
 }

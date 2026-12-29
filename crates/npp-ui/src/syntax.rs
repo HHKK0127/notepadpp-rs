@@ -34,11 +34,12 @@ impl<'a> SyntaxStyles<'a> {
         self.base.is_some()
     }
 
-    /// Resolve `kind` to a style, using the embedded language's style table
-    /// when the token belongs to an embedded script or style block.
-    pub fn style(&self, kind: TokenKind, embedded: Embedded) -> Option<&StyleDef> {
+    /// Resolve `kind` to a style and the lexer table it came from, using the
+    /// embedded language's style table when the token belongs to an embedded
+    /// script or style block.
+    fn resolve(&self, kind: TokenKind, embedded: Embedded) -> Option<(&StyleDef, &LexerStyle)> {
         let table = StyleTable::embedded();
-        let embedded_style = match embedded {
+        let embedded_lexer = match embedded {
             Embedded::Style => self.css.as_ref().or_else(|| table.lexer("css")),
             Embedded::Script => self
                 .javascript
@@ -47,9 +48,36 @@ impl<'a> SyntaxStyles<'a> {
             Embedded::Php => self.php.as_ref().or_else(|| table.lexer("php")),
             Embedded::None => None,
         };
-        embedded_style
-            .and_then(|style| style.style_for_kind(kind))
-            .or_else(|| self.base.and_then(|style| style.style_for_kind(kind)))
+        if let Some(lexer) = embedded_lexer
+            && let Some(style) = lexer.style_for_kind(kind)
+        {
+            return Some((style, lexer));
+        }
+        self.base
+            .and_then(|lexer| lexer.style_for_kind(kind).map(|style| (style, lexer)))
+    }
+
+    /// Resolve `kind` to a style, using the embedded language's style table
+    /// when the token belongs to an embedded script or style block.
+    pub fn style(&self, kind: TokenKind, embedded: Embedded) -> Option<&StyleDef> {
+        self.resolve(kind, embedded).map(|(style, _)| style)
+    }
+
+    /// Explicit background colour for `kind`, when its style's `bgColor`
+    /// differs from its own lexer's `DEFAULT` background.
+    ///
+    /// `stylers.model.xml` repeats the normal page background (usually white)
+    /// on nearly every style; treating those as painted backgrounds would hide
+    /// the editor background and break dark mode. Only styles that opt into a
+    /// distinct background (e.g. HTML/XML `ENTITY`) are returned.
+    pub fn background_color(&self, kind: TokenKind, embedded: Embedded) -> Option<u32> {
+        let (style, lexer) = self.resolve(kind, embedded)?;
+        let background = style.bg_color?;
+        let default_bg = lexer
+            .default_style()
+            .and_then(|style| style.bg_color)
+            .unwrap_or(0xFFFFFF);
+        (background != default_bg).then_some(background)
     }
 }
 
@@ -144,6 +172,85 @@ mod tests {
                 .style(TokenKind::Entity, Embedded::Php)
                 .map(|s| s.name.as_str()),
             Some("ENTITY")
+        );
+    }
+
+    #[test]
+    fn entity_styles_expose_explicit_background_only() {
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let styles = SyntaxStyles::new(Some(html), None);
+        assert_eq!(
+            styles.background_color(TokenKind::Entity, Embedded::None),
+            Some(0xFEFDE0)
+        );
+        for kind in [
+            TokenKind::Default,
+            TokenKind::Tag,
+            TokenKind::Attribute,
+            TokenKind::String,
+        ] {
+            assert_eq!(
+                styles.background_color(kind, Embedded::None),
+                None,
+                "{kind:?} should use the default background"
+            );
+        }
+        // Embedded tables use their own DEFAULT background for comparison.
+        assert_eq!(
+            styles.background_color(TokenKind::Class, Embedded::Style),
+            None
+        );
+        // PHP falls back to the HTML table, so its ENTITY keeps the tint.
+        assert_eq!(
+            styles.background_color(TokenKind::Entity, Embedded::Php),
+            Some(0xFEFDE0)
+        );
+
+        let xml = StyleTable::embedded().lexer("xml").expect("xml style");
+        let xml_styles = SyntaxStyles::new(Some(xml), None);
+        assert_eq!(
+            xml_styles.background_color(TokenKind::Entity, Embedded::None),
+            Some(0xFEFDE0)
+        );
+        assert_eq!(
+            xml_styles.background_color(TokenKind::Tag, Embedded::None),
+            None
+        );
+    }
+
+    #[test]
+    fn background_overrides_follow_default_comparison() {
+        let mut overrides = UserStyles::new();
+        overrides.insert(
+            "html".to_string(),
+            std::collections::HashMap::from([
+                (
+                    "ENTITY".to_string(),
+                    StyleOverride {
+                        bg_color: Some(0x112233),
+                        ..StyleOverride::default()
+                    },
+                ),
+                (
+                    "TAG".to_string(),
+                    StyleOverride {
+                        bg_color: Some(0xFEFDE0),
+                        ..StyleOverride::default()
+                    },
+                ),
+            ]),
+        );
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let mut styled = html.clone();
+        styled.apply_overrides(overrides.get("html").unwrap());
+        let styles = SyntaxStyles::new(Some(&styled), None);
+        assert_eq!(
+            styles.background_color(TokenKind::Entity, Embedded::None),
+            Some(0x112233)
+        );
+        assert_eq!(
+            styles.background_color(TokenKind::Tag, Embedded::None),
+            Some(0xFEFDE0)
         );
     }
 

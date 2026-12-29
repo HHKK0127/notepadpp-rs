@@ -60,6 +60,18 @@ pub fn lighten(color: u32, min_lightness: f32) -> u32 {
     oklab_to_rgb(lab)
 }
 
+/// Lower the lightness of a packed `0xRRGGBB` colour to at most
+/// `max_lightness`, keeping its hue and chroma. Colours already at or below
+/// the target are returned unchanged.
+pub fn darken(color: u32, max_lightness: f32) -> u32 {
+    let mut lab = rgb_to_oklab(color);
+    if lab[0] <= max_lightness {
+        return color;
+    }
+    lab[0] = max_lightness;
+    oklab_to_rgb(lab)
+}
+
 fn srgb_to_linear(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.040_45 {
@@ -117,5 +129,20 @@ mod tests {
         assert!(lum > 300, "expected a brighter colour, got {adapted:06X}");
         // Hue is roughly preserved (blue dominates).
         assert!((adapted & 0xFF) > ((adapted >> 16) & 0xFF));
+    }
+
+    #[test]
+    fn darken_only_lowers_bright_colours() {
+        // Already dark: unchanged.
+        assert_eq!(darken(0x202020, 0.38), 0x202020);
+        // Pale yellow becomes visibly darker but keeps the yellow tint.
+        let adapted = darken(0xFEFDE0, 0.38);
+        assert_ne!(adapted, 0xFEFDE0);
+        let lum = ((adapted >> 16) & 0xFF) + ((adapted >> 8) & 0xFF) + (adapted & 0xFF);
+        assert!(lum < 250, "expected a darker colour, got {adapted:06X}");
+        assert!(
+            ((adapted >> 16) & 0xFF) > (adapted & 0xFF),
+            "expected warm hue to survive, got {adapted:06X}"
+        );
     }
 }

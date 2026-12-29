@@ -4961,6 +4961,23 @@ impl Element for EditorElement {
         for quad in prepaint.active_line_frame.drain(..) {
             window.paint_quad(quad);
         }
+        let line_height = prepaint.line_height;
+        let text_left = bounds.left() + prepaint.gutter - prepaint.scroll_x;
+        let scroll_y = prepaint.scroll_y;
+        // Run backgrounds sit above the active-line tint but below search,
+        // selection and other highlight overlays painted next.
+        for (i, line) in prepaint.lines.iter().enumerate() {
+            let row_index = prepaint.first_row + i;
+            let top = bounds.top() + line_height * row_index as f32 - scroll_y;
+            let _ = line.paint_background(
+                point(text_left, top),
+                line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
         let edge_enabled = {
             let view = self.view.read(cx);
             view.edge_column > 0 && view.show_border_edge
@@ -4998,9 +5015,6 @@ impl Element for EditorElement {
             window.paint_quad(quad);
         }
 
-        let line_height = prepaint.line_height;
-        let text_left = bounds.left() + prepaint.gutter - prepaint.scroll_x;
-        let scroll_y = prepaint.scroll_y;
         for (i, line) in prepaint.lines.iter().enumerate() {
             let row_index = prepaint.first_row + i;
             let top = bounds.top() + line_height * row_index as f32 - scroll_y;
@@ -5143,6 +5157,9 @@ struct RunSeg {
     start: usize,
     end: usize,
     color: u32,
+    /// Explicit syntax background (`WordsStyle` `bgColor` differing from the
+    /// lexer `DEFAULT`), still unadapted to the active theme.
+    background: Option<u32>,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -5176,6 +5193,7 @@ fn build_line_runs(
                 start: pos,
                 end: s,
                 color: default_rgb,
+                background: None,
                 bold: false,
                 italic: false,
                 underline: false,
@@ -5190,6 +5208,7 @@ fn build_line_runs(
                     .and_then(|st| st.fg_color)
                     .map(theme::adapt_syntax_color)
                     .unwrap_or(default_rgb),
+                background: styles.background_color(token.kind, token.embedded),
                 bold: style.map(|st| st.is_bold()).unwrap_or(false),
                 italic: style.map(|st| st.is_italic()).unwrap_or(false),
                 underline: false,
@@ -5202,6 +5221,7 @@ fn build_line_runs(
             start: pos,
             end: n,
             color: default_rgb,
+            background: None,
             bold: false,
             italic: false,
             underline: false,
@@ -5240,11 +5260,12 @@ fn build_line_runs(
         }
     }
 
-    // Merge adjacent pieces that share colour and font attributes.
+    // Merge adjacent pieces that share colour, background and font attributes.
     let mut merged: Vec<RunSeg> = Vec::new();
     for seg in pieces {
         if let Some(last) = merged.last_mut()
             && last.color == seg.color
+            && last.background == seg.background
             && last.bold == seg.bold
             && last.italic == seg.italic
             && last.underline == seg.underline
@@ -5280,7 +5301,9 @@ fn build_line_runs(
             } else {
                 rgb(seg.color).into()
             },
-            background_color: None,
+            background_color: seg
+                .background
+                .map(|bg| rgb(theme::adapt_syntax_background_color(bg)).into()),
             underline: if seg.underline {
                 Some(UnderlineStyle {
                     color: Some(default_color),
@@ -5599,6 +5622,108 @@ mod tests {
             // byte length of the signature.
             let _ = call_tip_styled_text(&text, font.clone(), normal, highlight);
         }
+    }
+
+    fn lex_html_tokens(language: &str, text: &str) -> Vec<Token> {
+        let lexer = Lexer::for_language(Language::from_name(language)).expect("lexer");
+        let (tokens, _) = lexer.tokenize_line(text, LexState::default());
+        tokens
+    }
+
+    fn html_line_runs(text: &str, marked: Option<&Range<usize>>) -> Vec<TextRun> {
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let styles = SyntaxStyles::new(Some(html), None);
+        let tokens = lex_html_tokens("html", text);
+        let font = editor_font("monospace");
+        let default_color: Hsla = rgb(theme::editor_fg()).into();
+        build_line_runs(text, &tokens, &styles, marked, 0, &font, default_color)
+    }
+
+    #[test]
+    fn entity_tokens_receive_explicit_background() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let text = "<p>&amp; plain</p>";
+        let runs = html_line_runs(text, None);
+        let expected_bg: Hsla = rgb(0xFEFDE0).into();
+
+        let entity_start = text.find("&amp;").expect("entity");
+        let entity_end = entity_start + "&amp;".len();
+        let mut offset = 0usize;
+        let mut colored = Vec::new();
+        for run in &runs {
+            let end = offset + run.len;
+            if let Some(background) = run.background_color {
+                colored.push((offset, end, background));
+            }
+            offset = end;
+        }
+        assert_eq!(offset, text.len());
+        assert_eq!(colored, vec![(entity_start, entity_end, expected_bg)]);
+
+        let plain = html_line_runs("plain text", None);
+        assert!(
+            plain.iter().all(|run| run.background_color.is_none()),
+            "{plain:?}"
+        );
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn entity_background_survives_ime_mark_split() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let text = "&amp; x";
+        let runs = html_line_runs(text, Some(&(1..4)));
+        let expected_bg: Hsla = rgb(0xFEFDE0).into();
+        let mut offset = 0usize;
+        let mut ranges = Vec::new();
+        for run in &runs {
+            let end = offset + run.len;
+            ranges.push((offset, end, run.background_color, run.underline.is_some()));
+            offset = end;
+        }
+        assert_eq!(offset, text.len());
+        assert_eq!(
+            ranges,
+            vec![
+                (0, 1, Some(expected_bg), false),
+                (1, 4, Some(expected_bg), true),
+                (4, 5, Some(expected_bg), false),
+                (5, 7, None, false),
+            ]
+        );
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn entity_background_adapts_for_dark_theme() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let text = "&amp;";
+        let light_runs = html_line_runs(text, None);
+        let light_bg = light_runs
+            .iter()
+            .find_map(|run| run.background_color)
+            .expect("entity background");
+        let expected_light: Hsla = rgb(0xFEFDE0).into();
+        assert_eq!(light_bg, expected_light);
+
+        theme::apply(npp_core::config::ThemeMode::Dark, false);
+        let dark_runs = html_line_runs(text, None);
+        let dark_bg = dark_runs
+            .iter()
+            .find_map(|run| run.background_color)
+            .expect("entity background");
+        let adapted = theme::adapt_syntax_background_color(0xFEFDE0);
+        assert_ne!(adapted, 0xFEFDE0);
+        assert_eq!(dark_bg, rgb(adapted).into());
+
+        let channel_sum =
+            |color: u32| ((color >> 16) & 0xFF) + ((color >> 8) & 0xFF) + (color & 0xFF);
+        assert!(channel_sum(adapted) < channel_sum(0xFEFDE0));
+        assert!(channel_sum(adapted) > channel_sum(theme::editor_bg()));
+        theme::apply(npp_core::config::ThemeMode::Light, false);
     }
 
     #[test]
