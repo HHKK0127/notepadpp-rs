@@ -1363,6 +1363,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Error => 0xCC0000,
         TokenKind::Table => 0x804000,
         TokenKind::Key => 0x0000FF,
+        TokenKind::Section => 0x8000FF,
+        TokenKind::Assignment | TokenKind::DefVal => 0xFF0000,
         TokenKind::Datetime => 0xFF8040,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
