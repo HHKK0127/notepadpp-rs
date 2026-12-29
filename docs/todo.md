@@ -2,12 +2,18 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: a4c1bbf3355e425c62e2fb0b2d91d39404d4ca96 -->
+<!-- hash: a44f3b54cd6e8ee5d1019112aa50c4860d9fd587 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
+- [ ] `#115.1.006` Perl の変数 / シンボルテーブルスタイルを追加
+  > worktree task-115-1-perl-vars で実装中。Perl の $scalar / @array / %hash / *glob を専用スタイルに分ける。
+- [ ] `#115.1.007` bash の複数行 $(...) / ${...} の状態保持
+  > worktree task-115-1-bash-multiline で実装中。複数行コマンド置換・パラメータ展開の状態を持ち越して色分けする。
+- [ ] `#115.1.008` 印刷 PDF と Markdown プレビューへ明示的背景色を反映
+  > worktree task-115-1-bg-media で実装中。エディター限定だった明示的 bgColor 描画を印刷と Markdown プレビューへ広げる。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -34,6 +40,7 @@
   > キーワードクラスによるスタイル解決を実装: WordsStyle.keywordClass (instre1/instre2/type1〜type8/substyle1〜substyle8) で LexerStyle::style_for_kind が優先解決し、style_names() へフォールバック。type5〜type8 を Type5〜Type8 として独立保持（CSS レガシー疑似要素判定は types5 へ）。Rust KEYWORDS 1〜7・Lua FUNC1〜3/USER KEYWORDS・Go PREDECLARED IDENTIFIERS・SQL USER1/KEYWORD2・Ruby INSTRUCTION・MSSQL・JSON LD KEYWORD 等を正しいスタイルへ。第三者レビュー指摘で Go の実ランタイムが cpp 表だった問題を修正（Language::lexer の go→go 対応とテスト）、HTML/CSS の keywordClass 非キーワード用途をコメント・回帰テストで明示、UDL フォールバック・Type5〜8 Markdown フォールバック・Go 実経路のテスト追加、docs の過大表現を調整。commit 17fed1b、593 passed、fmt/clippy/deny/audit clean、CI run 52448805350 全ジョブ success。残差: Lexilla 完全移植ではない、言語固有の特殊トークン（Rust LIFETIME/MACRO、Perl 変数補間、Shell PARAM/HERE DELIM 等）、CSS 以外の専用レクサー状態、HTML/XML =/ENTITY 背景色。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.3 Rust の LIFETIME/MACRO スタイル（worktree task-115-1-rust-styles）、#115.1.4 Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイル（worktree task-115-1-shell-tokens）、#115.1.5 HTML/XML ENTITY の背景色描画（worktree task-115-1-entity-bg）。3 ブランチで並行実装し、第三者レビュー後に main へ cherry-pick 統合予定。
   > 並行 3 タスクを main へ統合完了: #115.1.3 Rust LIFETIME/MACRO (30ad490)、#115.1.4 bash PARAM/SCALAR/BACKTICKS/HERE DELIM/HERE Q (808027f)、#115.1.5 HTML/XML ENTITY 等の明示的背景色描画とダークテーマ補正 (7b20e58)。第三者レビュー2回の指摘を修正 (cb467be): bash の SCALAR/PARAM 分離、heredoc の同一行後続コードと算術 <<（複数行・コメント/文字列継続含む）、$() 内コメントと ${...:-$(...)}、バックスラッシュ偶数/奇数パリティ、ダークテーマ WCAG AA コントラスト、Rust raw identifier、style_and_background で単一解決、背景描画は明示的非デフォルト bgColor 全般（エディターのみ、印刷/Markdown は前景のみ）、docs 更新。607 passed、fmt/clippy/deny/audit clean、CI run 52463579173 全ジョブ success。残差: Perl 変数補間、CSS 以外の専用レクサー状態、bash 複数行 $(...)/${...} と複数 heredoc、印刷/Markdown の背景未対応、HTML/XML = 既定色。タスク #115.1 は継続中。
+  > 並行作業を開始: #115.1.6 Perl 変数/シンボルテーブル (worktree task-115-1-perl-vars)、#115.1.7 bash 複数行 $(...)/${...} の状態保持 (task-115-1-bash-multiline)、#115.1.8 印刷 PDF/Markdown プレビューへの明示的背景色反映 (task-115-1-bg-media)。実装後にレビューして main へ cherry-pick 予定。
 
 ## done
 
