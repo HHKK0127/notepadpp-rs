@@ -445,13 +445,20 @@
   しない）。複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
-  true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias（REFERENCE）、
-  --- / ...（DOCUMENT、直後が行末/空白/# のときのみ）、| / > ブロックリテラル
-  インジケータと本文（TEXT、LexState::yaml_block_indent で親インデントより深い行を
-  継続、空行または同深度以下で終了。`- key: |` はキー桁、`- |` はシーケンス桁を親
-  インデントにし、`&anchor |` の後もインジケータとして扱う）を色分けする。
-  フローマッピング内キー（{a: 1}）、!!str タグ、? 明示キー、数字インデント指定子の
-  厳密検証は未対応。YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
+  true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
+  （!!str / !!int / !custom / !<tag:...>、REFERENCE）、--- / ...（DOCUMENT、
+  直後が行末/空白/# のときのみ）、| / > ブロックリテラルインジケータと本文（TEXT、
+  LexState::yaml_block_indent で親インデントより深い行を継続、空行または同深度以下で
+  終了。`- key: |` はキー桁、`- |` はシーケンス桁を親インデントにし、`&anchor |` の
+  後もインジケータとして扱う）を色分けする。フローマッピング内キーは {a: 1, b: [x, y]}
+  のように : 直前のプレーンスカラー/クォートキーを IDENTIFIER とし、フローシーケンス値・
+  入れ子コレクション・同一行の複数エントリを扱い、LexState::yaml_flow_stack
+  （YamlFlowContext のスタックで Mapping の key/value 位置と Sequence を保持）で
+  複数行にまたがる {...} / [...] を継続する（reset_embedded_code_state でクリア）。
+  ? key 明示キーは ? を OPERATOR、後続キーを IDENTIFIER として扱い、? key: value や
+  フロー内 {? key: value} にも対応する。残差: 数字インデント指定子の厳密検証、複数行に
+  分かれた明示キーと値の対応付け、コレクション自体をキーにする複合キー（[a]: b）の
+  IDENTIFIER 化は未対応。YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
   プレーンスカラーは実表では既定色になる
 - JSON/JSON5: LexerKind::Json / tokenize_json を追加し、直後に : が続く文字列を
   PROPERTY NAME、文字列内エスケープを ESCAPE SEQUENCE、未閉文字列を STRING EOL、
