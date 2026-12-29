@@ -10,10 +10,10 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
+    AnyElement, App, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
     ImageFormat, InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels,
     SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText,
-    TextRun, UnderlineStyle, div, img, px, relative, rgb,
+    TextRun, UnderlineStyle, Window, div, img, px, relative, rgb,
 };
 use npp_core::{
     Embedded, Language, LanguageTable, LexState, Lexer, StyleTable, TokenKind, UserStyles,
@@ -23,18 +23,24 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use crate::syntax::SyntaxStyles;
 use crate::theme;
 
+/// Callback invoked when a clickable local preview image is activated.
+pub type PreviewImageClickHandler = Arc<dyn Fn(ZoomedImage, &mut Window, &mut App) + 'static>;
+
 /// Render a Markdown document into a GPUI element tree.
 ///
 /// `font_family` is the editor's configured font, reused so the preview has the
 /// same glyph coverage (including the CJK fallback chain). Relative images
 /// resolve against `base_dir` (the current document's directory), and code
 /// fences use the editor style table plus any user style overrides.
+/// `on_image_click` receives clicks on local images that are not wrapped in a
+/// safe link, so the caller can toggle the enlarged image overlay.
 pub fn render_markdown(
     text: &str,
     font_family: &str,
     base_dir: Option<&Path>,
     user_styles: Option<&UserStyles>,
     loc: &npp_core::Localization,
+    on_image_click: Option<PreviewImageClickHandler>,
 ) -> Div {
     let blocks = parse_markdown(text);
     let family = crate::fonts::resolve_family(font_family).to_string();
@@ -45,6 +51,7 @@ pub fn render_markdown(
         base_dir,
         user_styles,
         loc,
+        on_image_click,
     };
 
     let mut root = div().flex().flex_col().p(px(16.0));
@@ -60,6 +67,7 @@ struct RenderEnv<'a> {
     base_dir: Option<&'a Path>,
     user_styles: Option<&'a UserStyles>,
     loc: &'a npp_core::Localization,
+    on_image_click: Option<PreviewImageClickHandler>,
 }
 
 // ---------------------------------------------------------------------------
@@ -81,6 +89,100 @@ struct InlineStyle {
 struct ImageRef {
     src: String,
     alt: String,
+}
+
+/// A local preview image currently opened in the enlarged overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoomedImage {
+    /// Canonical path verified to live under the document directory.
+    pub path: PathBuf,
+    /// Markdown alt text, used when the enlarged image fails to load.
+    pub alt: String,
+}
+
+/// Identity of the rendered Markdown document owning an image overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DocumentKey {
+    path: Option<PathBuf>,
+    version: u64,
+}
+
+/// State for the Markdown preview's enlarged-image overlay.
+///
+/// The state is keyed to the current document path and buffer version so the
+/// overlay closes when the document changes, reloads, or the preview is
+/// re-rendered after an edit. It is held by the preview view rather than the
+/// renderer because GPUI re-renders on every notification.
+#[derive(Clone, Debug, Default)]
+pub struct ImageViewerState {
+    zoomed: Option<ZoomedImage>,
+    document: Option<DocumentKey>,
+}
+
+impl ImageViewerState {
+    /// Currently enlarged image, if the overlay is open.
+    pub fn zoomed(&self) -> Option<&ZoomedImage> {
+        self.zoomed.as_ref()
+    }
+
+    /// Whether the enlarged-image overlay is open.
+    pub fn is_open(&self) -> bool {
+        self.zoomed.is_some()
+    }
+
+    /// Synchronize with the rendered document.
+    ///
+    /// Returns `true` when the overlay was closed because the document path or
+    /// buffer version changed. Calling this on every render keeps ordinary
+    /// re-renders from closing an open overlay.
+    pub fn sync_document(&mut self, path: Option<&Path>, version: u64) -> bool {
+        let key = DocumentKey {
+            path: path.map(Path::to_path_buf),
+            version,
+        };
+        if self.document.as_ref() != Some(&key) {
+            self.document = Some(key);
+            return self.close();
+        }
+        false
+    }
+
+    /// Open the overlay for `image`, or close it when the same image is clicked
+    /// again.
+    pub fn toggle_image(&mut self, image: ZoomedImage) {
+        if self.zoomed.as_ref() == Some(&image) {
+            self.zoomed = None;
+        } else {
+            self.zoomed = Some(image);
+        }
+    }
+
+    /// Close the overlay (backdrop click, image re-click, or Escape).
+    pub fn close(&mut self) -> bool {
+        self.zoomed.take().is_some()
+    }
+
+    /// Clear both the overlay and the document key (hide, reload, reset).
+    pub fn reset(&mut self) {
+        self.zoomed = None;
+        self.document = None;
+    }
+}
+
+/// What a click on a rendered preview image should do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageClickAction {
+    OpenLink,
+    Zoom,
+}
+
+/// Linked images keep opening safe URLs; unlinked images (and images with
+/// unsafe link targets) toggle the enlarged overlay instead.
+fn image_click_action(url: Option<&str>) -> ImageClickAction {
+    match url {
+        Some(url) if is_safe_link_url(url) => ImageClickAction::OpenLink,
+        _ => ImageClickAction::Zoom,
+    }
 }
 
 /// A parsed math expression (`$...$` or `$$...$$`).
@@ -1024,7 +1126,7 @@ fn render_image(
     };
     let fallback_color = color;
     let fallback_label = label;
-    let img_el = img(path)
+    let img_el = img(path.clone())
         .max_w(relative(1.0))
         .max_h(px(520.0))
         .with_fallback(move || {
@@ -1035,19 +1137,67 @@ fn render_image(
                 .into_any_element()
         })
         .id(id_for(format!("{id}-img")));
-    let image_el: AnyElement = if let Some(url) = url.filter(|url| is_safe_link_url(url)) {
-        let url = url.to_string();
-        img_el
-            .on_click(move |_, _, cx| cx.open_url(&url))
-            .into_any_element()
-    } else {
-        img_el.into_any_element()
+    let image_el: AnyElement = match image_click_action(url) {
+        ImageClickAction::OpenLink => {
+            let url = url.unwrap_or_default().to_string();
+            img_el
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .into_any_element()
+        }
+        ImageClickAction::Zoom => {
+            if let Some(handler) = env.on_image_click.clone() {
+                let zoomed = ZoomedImage {
+                    path,
+                    alt: image.alt.clone(),
+                };
+                img_el
+                    .on_click(move |_, window, cx| handler(zoomed.clone(), window, cx))
+                    .into_any_element()
+            } else {
+                img_el.into_any_element()
+            }
+        }
     };
     div()
         .my(px(4.0))
         .min_w_0()
         .max_w(relative(1.0))
         .child(image_el)
+}
+
+/// Render the enlarged view of a local preview image inside its modal overlay.
+///
+/// The caller supplies the occluding backdrop and close handler; this only
+/// builds the centered image with a fallback label for undecodable files.
+pub fn render_zoomed_image(zoomed: &ZoomedImage, loc: &npp_core::Localization) -> Div {
+    let path_label = zoomed.path.to_string_lossy();
+    let alt = zoomed.alt.trim();
+    let label = if alt.is_empty() {
+        crate::app::loc_format(loc.get("markdown.image_placeholder"), &[&path_label])
+    } else {
+        crate::app::loc_format(
+            loc.get("markdown.image_placeholder_alt"),
+            &[alt, &path_label],
+        )
+    };
+    let fallback_color = color(theme::text());
+    let img_el = img(zoomed.path.clone())
+        .max_w(relative(0.92))
+        .max_h(relative(0.92))
+        .with_fallback(move || {
+            div()
+                .text_size(px(14.0))
+                .text_color(fallback_color)
+                .child(label.clone())
+                .into_any_element()
+        })
+        .id(id_for("markdown-image-zoom-img".to_string()));
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size_full()
+        .child(img_el)
 }
 
 // ---- math -----------------------------------------------------------------
@@ -2090,6 +2240,99 @@ mod tests {
         assert_eq!(runs[0].url.as_deref(), Some("https://outer"));
     }
 
+    fn zoomed_image(path: &str, alt: &str) -> ZoomedImage {
+        ZoomedImage {
+            path: PathBuf::from(path),
+            alt: alt.to_string(),
+        }
+    }
+
+    #[test]
+    fn image_viewer_toggles_on_click_and_reclick() {
+        let mut viewer = ImageViewerState::default();
+        viewer.sync_document(Some(Path::new("/doc/note.md")), 1);
+        let first = zoomed_image("/doc/a.png", "a");
+        let second = zoomed_image("/doc/b.png", "b");
+
+        viewer.toggle_image(first.clone());
+        assert!(viewer.is_open());
+        assert_eq!(viewer.zoomed(), Some(&first));
+
+        // Clicking a different image switches the enlarged target.
+        viewer.toggle_image(second.clone());
+        assert_eq!(viewer.zoomed(), Some(&second));
+
+        // Clicking the open image again closes it.
+        viewer.toggle_image(second);
+        assert!(!viewer.is_open());
+        assert_eq!(viewer.zoomed(), None);
+    }
+
+    #[test]
+    fn image_viewer_escape_and_backdrop_close_the_overlay() {
+        let mut viewer = ImageViewerState::default();
+        let image = zoomed_image("/doc/a.png", "a");
+        viewer.toggle_image(image.clone());
+        assert!(viewer.close(), "Escape/backdrop close reports the change");
+        assert!(!viewer.is_open());
+        assert!(!viewer.close(), "closing twice is a no-op");
+    }
+
+    #[test]
+    fn image_viewer_resets_on_document_change_and_rerender() {
+        let path_a = Path::new("/doc/a.md");
+        let path_b = Path::new("/doc/b.md");
+        let image = zoomed_image("/doc/a.png", "a");
+        let mut viewer = ImageViewerState::default();
+        assert!(!viewer.sync_document(Some(path_a), 1));
+
+        viewer.toggle_image(image.clone());
+        // Plain re-renders with the same document path and version keep it open.
+        assert!(!viewer.sync_document(Some(path_a), 1));
+        assert_eq!(viewer.zoomed(), Some(&image));
+
+        // Editing the source bumps the buffer version and resets the overlay.
+        assert!(viewer.sync_document(Some(path_a), 2));
+        assert!(!viewer.is_open());
+
+        // Switching documents (path change) resets the overlay as well.
+        viewer.toggle_image(image.clone());
+        assert!(viewer.sync_document(Some(path_b), 2));
+        assert!(!viewer.is_open());
+
+        // Explicit reset clears both the overlay and the tracked document key.
+        viewer.toggle_image(image);
+        viewer.reset();
+        assert!(!viewer.is_open());
+        assert!(!viewer.sync_document(Some(path_b), 2));
+    }
+
+    #[test]
+    fn linked_images_keep_opening_links_instead_of_zooming() {
+        assert_eq!(
+            image_click_action(Some("https://example.com")),
+            ImageClickAction::OpenLink
+        );
+        assert_eq!(
+            image_click_action(Some("http://example.com/a.png")),
+            ImageClickAction::OpenLink
+        );
+        assert_eq!(
+            image_click_action(Some("mailto:user@example.com")),
+            ImageClickAction::OpenLink
+        );
+        // Unsafe link schemes are rejected and fall back to local zoom.
+        assert_eq!(
+            image_click_action(Some("javascript:alert(1)")),
+            ImageClickAction::Zoom
+        );
+        assert_eq!(
+            image_click_action(Some("file:///etc/passwd")),
+            ImageClickAction::Zoom
+        );
+        assert_eq!(image_click_action(None), ImageClickAction::Zoom);
+    }
+
     #[test]
     fn display_math_stays_inside_containers() {
         let blocks = parse_markdown("> $$x$$\n\n- $$y$$\n\n| $$z$$ |\n|---|\n| a |\n");
@@ -2478,6 +2721,7 @@ mod tests {
             base_dir: None,
             user_styles: None,
             loc: &loc,
+            on_image_click: None,
         };
         let text = "<p>&amp;</p>";
         let (out, runs) = build_code_text_runs(&env, Some("html"), text);

@@ -5,6 +5,7 @@
 //! auto-scroll, line operations, tab/space indentation and auto-indent.
 
 use std::ops::Range;
+use std::path::Path;
 
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
@@ -283,6 +284,10 @@ pub struct EditorView {
     loc: npp_core::Localization,
     /// Whether the Markdown split-pane preview is shown.
     show_markdown_preview: bool,
+    /// Enlarged-image overlay state for the Markdown preview.
+    image_viewer: crate::markdown_preview::ImageViewerState,
+    /// Closes the enlarged-image overlay when the editor loses focus.
+    image_viewer_blur_subscription: Option<gpui::Subscription>,
     /// Clipboard storage for macro Cut/Copy/Paste playback.
     clipboard: Option<String>,
     /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
@@ -597,6 +602,8 @@ impl EditorView {
             large_file_policy: npp_core::config::LargeFilePolicy::unrestricted(),
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
+            image_viewer: crate::markdown_preview::ImageViewerState::default(),
+            image_viewer_blur_subscription: None,
             clipboard: None,
             wrap_cache: None,
             macro_recording: false,
@@ -644,6 +651,7 @@ impl EditorView {
         self.call_tip = None;
         self.signature_cache = None;
         self.document_signature_cache = None;
+        self.image_viewer.reset();
         self.collapsed.clear();
         self.fold_cache = None;
         self.fold_rev += 1;
@@ -1668,7 +1676,17 @@ impl EditorView {
     /// Show or hide the split-pane Markdown preview.
     pub fn set_markdown_preview(&mut self, on: bool, cx: &mut Context<Self>) {
         self.show_markdown_preview = on;
+        if !on {
+            self.image_viewer.reset();
+        }
         cx.notify();
+    }
+
+    /// Close any open Markdown image enlargement overlay.
+    pub fn close_markdown_image_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.image_viewer.close() {
+            cx.notify();
+        }
     }
 
     /// Replace the user style overrides (Style Configurator).
@@ -2588,6 +2606,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.image_viewer.close() {
+            cx.notify();
+            return;
+        }
         if self.context_menu.take().is_some() {
             self.context_suggestions.clear();
             cx.notify();
@@ -2752,8 +2774,8 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.show_markdown_preview = !self.show_markdown_preview;
-        cx.notify();
+        let on = !self.show_markdown_preview;
+        self.set_markdown_preview(on, cx);
     }
 
     fn on_function_call_tip(
@@ -3691,7 +3713,16 @@ impl EntityInputHandler for EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.image_viewer_blur_subscription.is_none() {
+            let focus_handle = self.focus_handle.clone();
+            self.image_viewer_blur_subscription =
+                Some(cx.on_blur(&focus_handle, window, |this, _window, cx| {
+                    if this.image_viewer.close() {
+                        cx.notify();
+                    }
+                }));
+        }
         let completion_popup = if let Some(c) = &self.completion {
             let anchor = self.completion_anchor();
             let items = c.items.clone();
@@ -3851,6 +3882,7 @@ impl Render for EditorView {
             .children(completion_popup)
             .children(call_tip_popup)
             .children(self.render_context_menu(cx))
+            .children(self.render_image_viewer_overlay(cx))
     }
 }
 
@@ -3892,15 +3924,55 @@ impl EditorView {
         build_print_syntax_lines(text, &lexer, &styles, print_option)
     }
 
-    fn render_preview(&mut self, _cx: &mut Context<Self>) -> Div {
+    fn render_preview(&mut self, cx: &mut Context<Self>) -> Div {
         let text = self.state.text();
-        let base_dir = self.state.path().and_then(|path| path.parent());
+        let path = self.state.path().map(Path::to_path_buf);
+        self.image_viewer
+            .sync_document(path.as_deref(), self.state.version());
+        let base_dir = path.as_deref().and_then(Path::parent);
+        let view = cx.entity();
+        let on_image_click: crate::markdown_preview::PreviewImageClickHandler =
+            std::sync::Arc::new(move |image, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.image_viewer.toggle_image(image);
+                    cx.notify();
+                });
+            });
         crate::markdown_preview::render_markdown(
             &text,
             &self.font_family,
             base_dir,
             Some(&self.style_overrides),
             &self.loc,
+            Some(on_image_click),
+        )
+    }
+
+    fn render_image_viewer_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let zoomed = self.image_viewer.zoomed()?.clone();
+        let content = crate::markdown_preview::render_zoomed_image(&zoomed, &self.loc);
+        Some(
+            div()
+                .key_context("MarkdownImageViewer")
+                .id("markdown-image-viewer-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                    if this.image_viewer.close() {
+                        cx.notify();
+                    }
+                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x000000CC))
+                .child(content)
+                .into_any_element(),
         )
     }
 }
