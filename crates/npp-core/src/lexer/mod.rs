@@ -7051,6 +7051,7 @@ fn scan_bash_interpolated(
                     depth: 1,
                     quote: None,
                     ansi_quote: false,
+                    backtick_quote: None,
                 }];
                 let scan = scan_bash_expansion(chars, i + 2, &mut frames);
                 push_bash_token(tokens, literal_start, i, literal_kind);
@@ -7091,7 +7092,7 @@ fn scan_bash_interpolated(
 /// a `#` immediately after the opening backtick begins the substituted command.
 fn bash_backtick_comment_starts_at(chars: &[char], i: usize) -> bool {
     bash_comment_starts_at(chars, i) || (i > 0 && chars[i - 1] == '`')
-}}
+}
 
 /// Result of scanning a bash expansion on one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
