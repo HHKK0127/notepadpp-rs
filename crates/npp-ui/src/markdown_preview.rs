@@ -1356,6 +1356,10 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::TemplateString
         | TokenKind::StringVariable
         | TokenKind::ComplexVariable => 0x808080,
+        TokenKind::PropertyName => 0x8000FF,
+        TokenKind::EscapeSequence | TokenKind::Uri | TokenKind::CompactIri => 0x0000FF,
+        TokenKind::StringEol => 0x808080,
+        TokenKind::Error => 0xCC0000,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
@@ -1392,7 +1396,6 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Document => 0x0000FF,
         TokenKind::Reference => 0x804000,
         TokenKind::Text => 0x808080,
-        TokenKind::Error => 0xFF0000,
         TokenKind::PerlVarInString => 0x808080,
         TokenKind::PerlVarInBackticks => 0xFFFF00,
         TokenKind::PerlVarInHeredocDoubleQuote => 0x7F007F,
@@ -2318,6 +2321,16 @@ mod tests {
             fallback_token_color(TokenKind::PerlVarInRegexSubstitution, 0),
             0x8080C0
         );
+        assert_eq!(fallback_token_color(TokenKind::PropertyName, 0), 0x8000FF);
+        for kind in [
+            TokenKind::EscapeSequence,
+            TokenKind::Uri,
+            TokenKind::CompactIri,
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), 0x0000FF, "{kind:?}");
+        }
+        assert_eq!(fallback_token_color(TokenKind::StringEol, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::Error, 0), 0xCC0000);
         for kind in [
             TokenKind::Type5,
             TokenKind::Type6,

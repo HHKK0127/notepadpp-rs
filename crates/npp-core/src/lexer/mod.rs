@@ -43,6 +43,18 @@ pub enum TokenKind {
     Number,
     /// A string literal.
     String,
+    /// A JSON/JSON5 property name string (`"key"` followed by `:`).
+    PropertyName,
+    /// An escape sequence inside a JSON string (`\"`, `\n`, `\uXXXX`).
+    EscapeSequence,
+    /// An unterminated JSON string literal (`STRING EOL`).
+    StringEol,
+    /// A URI inside a JSON/JSON-LD string (`https://…`, `mailto:…`).
+    Uri,
+    /// A JSON-LD compact IRI string (`"schema:name"`).
+    CompactIri,
+    /// An invalid JSON token or escape sequence.
+    Error,
     /// A character literal.
     Char,
     /// An operator or delimiter.
@@ -166,8 +178,6 @@ pub enum TokenKind {
     Reference,
     /// A YAML block scalar indicator or body line (`|`, `>`, indented text).
     Text,
-    /// A YAML lexer error (tab indentation, invalid block scalar indicator).
-    Error,
     /// A Perl interpolated variable inside a double-quoted string (`VAR IN STRING`).
     PerlVarInString,
     /// A Perl interpolated variable inside backticks (`VAR IN BACKTICKS`).
@@ -341,6 +351,12 @@ impl TokenKind {
                 "DOUBLE QUOTED STRING",
                 "DOUBLE STRING",
             ],
+            TokenKind::PropertyName => &["PROPERTY NAME"],
+            TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
+            TokenKind::StringEol => &["STRING EOL"],
+            TokenKind::Uri => &["URI"],
+            TokenKind::CompactIri => &["COMPACT IRI"],
+            TokenKind::Error => &["ERROR"],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
@@ -421,7 +437,6 @@ impl TokenKind {
             TokenKind::Document => &["DOCUMENT"],
             TokenKind::Reference => &["REFERENCE"],
             TokenKind::Text => &["TEXT"],
-            TokenKind::Error => &["ERROR"],
             TokenKind::PerlVarInString => &["VAR IN STRING"],
             TokenKind::PerlVarInBackticks => &["VAR IN BACKTICKS"],
             TokenKind::PerlVarInHeredocDoubleQuote => &["VAR IN HEREDOC DOUBLEQUOTE"],
@@ -750,7 +765,7 @@ impl LexState {
 /// Which tokenizer family a language uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LexerKind {
-    /// C / C++ / Java / JS / Rust / Go / JSON / CSS / …: `//`, `/* */`.
+    /// C / C++ / Java / JS / Rust / Go / CSS / …: `//`, `/* */`.
     CLike,
     /// Python: `#`, triple-quoted strings.
     Python,
@@ -764,6 +779,8 @@ pub enum LexerKind {
     Markdown,
     /// YAML: keys, block scalars, anchors/aliases, document markers.
     Yaml,
+    /// JSON / JSON5: property names, strings with escapes, JSON-LD keywords.
+    Json,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -865,6 +882,9 @@ pub struct Lexer {
     /// Whether Perl sigil variables (`$scalar`, `@array`, `%hash`, `*glob`)
     /// are recognised.
     perl_mode: bool,
+    /// Whether JSON5 extensions (single-quoted strings and unquoted keys) are
+    /// accepted by the JSON tokenizer.
+    json5_mode: bool,
 }
 
 impl Lexer {
@@ -1008,6 +1028,7 @@ impl Lexer {
             ruby_mode: language.name() == "ruby",
             bash_mode: language.lexer() == "bash" || language.name() == "bash",
             perl_mode: language.name() == "perl",
+            json5_mode: language.name() == "json5",
         })
     }
 
@@ -1091,6 +1112,7 @@ impl Lexer {
             ruby_mode: false,
             bash_mode: false,
             perl_mode: false,
+            json5_mode: false,
         }
     }
 
@@ -1102,6 +1124,7 @@ impl Lexer {
             LexerKind::Markup => self.tokenize_markup(line, state),
             LexerKind::Css => self.tokenize_css(line, state),
             LexerKind::Yaml => self.tokenize_yaml(line, state),
+            LexerKind::Json => self.tokenize_json(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -2842,6 +2865,208 @@ impl Lexer {
         (n, false)
     }
 
+    /// Tokenize one line of JSON / JSON5 following Lexilla's `LexJSON`.
+    ///
+    /// Strings do not continue across lines: an unterminated string becomes
+    /// `StringEol` and resets on the next line. Only block comments carry over
+    /// (and only for languages that enable them, such as JSON5).
+    fn tokenize_json(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+
+        // Continue a block comment from a previous line.
+        if state.in_block_comment {
+            let end_seq = self.comment_end.as_deref().unwrap_or("*/");
+            match find_seq(&chars, 0, end_seq) {
+                Some(pos) => {
+                    let end = pos + end_seq.chars().count();
+                    tokens.push(Token::new(0, end, TokenKind::Comment));
+                    state.in_block_comment = false;
+                    i = end;
+                }
+                None => {
+                    if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::Comment));
+                    }
+                    return (tokens, state);
+                }
+            }
+        }
+
+        while i < n {
+            let c = chars[i];
+            if c == '\r' || c == '\n' || c.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if let Some(cl) = self.comment_line.as_deref()
+                && !cl.is_empty()
+                && starts_with(&chars, i, cl)
+            {
+                tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                i = n;
+                continue;
+            }
+            if let Some(cs) = self.comment_start.as_deref()
+                && let Some(ce) = self.comment_end.as_deref()
+                && !cs.is_empty()
+                && starts_with(&chars, i, cs)
+            {
+                let start = i + cs.chars().count();
+                match find_seq(&chars, start, ce) {
+                    Some(pos) => {
+                        let end = pos + ce.chars().count();
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        state.in_block_comment = true;
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if c == '"' || (self.json5_mode && c == '\'') {
+                let quote = c;
+                if let Some(close) = json_string_close(&chars, i, quote) {
+                    let property = json_is_property_name(&chars, i, quote);
+                    if json_is_compact_iri(&chars, i + 1, close, quote, &self.keywords2) {
+                        tokens.push(Token::new(i, close + 1, TokenKind::CompactIri));
+                        i = close + 1;
+                        continue;
+                    }
+                    let base = if property {
+                        TokenKind::PropertyName
+                    } else if quote == '\'' {
+                        TokenKind::Char
+                    } else {
+                        TokenKind::String
+                    };
+                    i = self.tokenize_json_string(&chars, i, close, quote, base, &mut tokens);
+                    continue;
+                }
+                // Strings do not span lines; the rest of the line is STRING EOL.
+                tokens.push(Token::new(i, n, TokenKind::StringEol));
+                i = n;
+                continue;
+            }
+            if matches!(c, '{' | '}' | '[' | ']' | ':' | ',') {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if is_json_word_char(c) {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && is_json_word_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[start..j].iter().collect();
+                if self.keywords.contains(word.as_str()) {
+                    tokens.push(Token::new(start, j, TokenKind::Keyword));
+                    i = j;
+                    continue;
+                }
+                if self.json5_mode {
+                    // JSON5 permits unquoted keys and identifiers.
+                    i = j;
+                    continue;
+                }
+                // Like LexJSON, an unrecognised bare token is ERROR until EOL.
+                tokens.push(Token::new(start, n, TokenKind::Error));
+                i = n;
+                continue;
+            }
+            if let Some(end) = json_number_end(&chars, i) {
+                tokens.push(Token::new(i, end, TokenKind::Number));
+                i = end;
+                continue;
+            }
+            // Like LexJSON, other unexpected characters are ERROR until EOL.
+            tokens.push(Token::new(i, n, TokenKind::Error));
+            i = n;
+        }
+        (tokens, state)
+    }
+
+    /// Tokenize a closed JSON string spanning `open..=close`, splitting out
+    /// escape sequences, URIs and JSON-LD keywords. Returns the next character
+    /// index (`chars.len()` after an invalid escape consumes the line).
+    fn tokenize_json_string(
+        &self,
+        chars: &[char],
+        open: usize,
+        close: usize,
+        quote: char,
+        base: TokenKind,
+        tokens: &mut Vec<Token>,
+    ) -> usize {
+        let mut segment_start = open;
+        let mut j = open + 1;
+        while j < close {
+            let c = chars[j];
+            if c == '\\' {
+                match json_escape_len(chars, j, close, quote) {
+                    Some(len) => {
+                        if j > segment_start {
+                            tokens.push(Token::new(segment_start, j, base));
+                        }
+                        tokens.push(Token::new(j, j + len, TokenKind::EscapeSequence));
+                        j += len;
+                        segment_start = j;
+                    }
+                    None => {
+                        if j > segment_start {
+                            tokens.push(Token::new(segment_start, j, base));
+                        }
+                        tokens.push(Token::new(j, chars.len(), TokenKind::Error));
+                        return chars.len();
+                    }
+                }
+                continue;
+            }
+            if json_uri_starts_at(chars, j) {
+                let start = j;
+                let mut end = j;
+                while end < close && is_json_uri_char(chars[end]) {
+                    end += 1;
+                }
+                if start > segment_start {
+                    tokens.push(Token::new(segment_start, start, base));
+                }
+                tokens.push(Token::new(start, end, TokenKind::Uri));
+                j = end;
+                segment_start = end;
+                continue;
+            }
+            if c == '@' {
+                let mut end = j;
+                let mut word = String::new();
+                while end < close && end - j < 50 && is_json_ld_keyword_char(chars[end]) {
+                    word.push(chars[end]);
+                    end += 1;
+                }
+                if !word.is_empty() && self.keywords2.contains(word.as_str()) {
+                    if j > segment_start {
+                        tokens.push(Token::new(segment_start, j, base));
+                    }
+                    tokens.push(Token::new(j, end, TokenKind::Keyword2));
+                    j = end;
+                    segment_start = end;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        if close + 1 > segment_start {
+            tokens.push(Token::new(segment_start, close + 1, base));
+        }
+        close + 1
+    }
+
     fn tokenize_css(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
@@ -3968,8 +4193,7 @@ fn lexer_kind(language: Language) -> Option<LexerKind> {
     }
     // No comment syntax: still tokenize for known data formats and
     // registered comment-less languages.
-    if langs::is_no_comment_but_highlight(name) || matches!(name, "json" | "json5" | "xml" | "html")
-    {
+    if langs::is_no_comment_but_highlight(name) || matches!(name, "xml" | "html") {
         return Some(LexerKind::CLike);
     }
     None
@@ -5625,6 +5849,238 @@ fn find_raw_close(chars: &[char], start: usize, hashes: u8, triple: bool) -> Opt
         k += 1;
     }
     None
+}
+
+const JSON_URI_SCHEMES: &[&str] = &[
+    "https://", "http://", "ssh://", "git://", "svn://", "ftp://", "mailto:",
+];
+
+fn json_string_close(chars: &[char], open: usize, quote: char) -> Option<usize> {
+    let n = chars.len();
+    let mut j = open + 1;
+    while j < n {
+        if chars[j] == '\\' {
+            j += 2;
+        } else if chars[j] == quote {
+            return Some(j);
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// Whether the opening quote at `open` starts a property name: its closing
+/// quote is followed (after up to 50 spaces and no newline) by `:`.
+fn json_is_property_name(chars: &[char], open: usize, quote: char) -> bool {
+    let mut escaped = false;
+    for offset in 1..=100 {
+        let Some(&ch) = chars.get(open + offset) else {
+            return false;
+        };
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            let mut spaces = 0usize;
+            let mut k = open + offset + 1;
+            while spaces < 50 {
+                let Some(&next) = chars.get(k) else {
+                    return false;
+                };
+                if next == ':' {
+                    return true;
+                }
+                if next == '\r' || next == '\n' || !next.is_whitespace() {
+                    return false;
+                }
+                spaces += 1;
+                k += 1;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn is_json_word_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '$' | '_')
+}
+
+fn is_json_compact_iri_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, '$' | '_' | '-')
+}
+
+fn is_json_ld_keyword_char(c: char) -> bool {
+    c.is_ascii_alphabetic() || matches!(c, ':' | '@')
+}
+
+fn is_json_uri_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '-' | '.'
+                | '_'
+                | '~'
+                | ':'
+                | '/'
+                | '?'
+                | '#'
+                | '['
+                | ']'
+                | '@'
+                | '!'
+                | '$'
+                | '&'
+                | '\''
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | ','
+                | '='
+        )
+}
+
+fn json_uri_starts_at(chars: &[char], i: usize) -> bool {
+    JSON_URI_SCHEMES
+        .iter()
+        .any(|scheme| starts_with(chars, i, scheme))
+}
+
+/// Length of a valid RFC 8259 escape sequence starting at `slash` (including
+/// the backslash), or `None` when it is invalid or incomplete.
+fn json_escape_len(chars: &[char], slash: usize, close: usize, quote: char) -> Option<usize> {
+    let next = *chars.get(slash + 1)?;
+    if next == quote || matches!(next, '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't') {
+        return Some(2);
+    }
+    if next == 'u' {
+        if slash + 6 > close {
+            return None;
+        }
+        let digits = chars.get(slash + 2..slash + 6)?;
+        digits.iter().all(|c| c.is_ascii_hexdigit()).then_some(6)
+    } else {
+        None
+    }
+}
+
+/// Whether the content of a closed JSON string is a JSON-LD compact IRI
+/// (exactly one colon and only prefix/suffix characters from upstream's
+/// `setCompactIRI`).
+fn json_is_compact_iri(
+    chars: &[char],
+    start: usize,
+    close: usize,
+    quote: char,
+    keywords2: &HashSet<String>,
+) -> bool {
+    let mut colon_count = 0usize;
+    let mut invalid = false;
+    let mut j = start;
+    while j < close {
+        let c = chars[j];
+        if c == '\\' {
+            match json_escape_len(chars, j, close, quote) {
+                Some(len) => {
+                    j += len;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        if json_uri_starts_at(chars, j) {
+            return false;
+        }
+        if c == '@' {
+            let mut end = j;
+            let mut word = String::new();
+            while end < close && end - j < 50 && is_json_ld_keyword_char(chars[end]) {
+                word.push(chars[end]);
+                end += 1;
+            }
+            if keywords2.contains(word.as_str()) {
+                end = j;
+                while end < close && is_json_ld_keyword_char(chars[end]) {
+                    end += 1;
+                }
+                if end >= close {
+                    return false;
+                }
+                j = end + 1;
+                continue;
+            }
+            j += 1;
+            continue;
+        }
+        if c == ':' {
+            colon_count += 1;
+        } else if !is_json_compact_iri_char(c) {
+            invalid = true;
+        }
+        j += 1;
+    }
+    !invalid && colon_count == 1
+}
+
+fn json_number_end(chars: &[char], i: usize) -> Option<usize> {
+    if !json_number_start_allowed(chars, i) {
+        return None;
+    }
+    let c = *chars.get(i)?;
+    let first_digit = if c == '-' || c == '+' {
+        if !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        i + 1
+    } else if c.is_ascii_digit() {
+        i
+    } else {
+        return None;
+    };
+    let n = chars.len();
+    let mut j = first_digit;
+    while j < n && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    loop {
+        if j < n && chars[j] == '.' && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()) {
+            j += 1;
+            while j < n && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            continue;
+        }
+        if j < n && matches!(chars[j], 'e' | 'E') {
+            let mut k = j + 1;
+            if k < n && matches!(chars[k], '+' | '-') {
+                k += 1;
+            }
+            if k < n && chars[k].is_ascii_digit() {
+                j = k;
+                while j < n && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                continue;
+            }
+        }
+        break;
+    }
+    Some(j)
+}
+
+fn json_number_start_allowed(chars: &[char], i: usize) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = chars[i - 1];
+    prev.is_whitespace() || matches!(prev, '{' | '}' | '[' | ']' | ':' | ',')
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -9064,6 +9520,348 @@ mod tests {
     }
 
     #[test]
+    fn json_property_names_strings_and_escapes() {
+        let json = lexer("json");
+        let kinds = tokens_of(&json, r#"{"key": "value"}"#);
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::PropertyName, "\"key\"".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "\"value\"".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        let line = r#""a\"b\\c\nd\u0041e""#;
+        let kinds = tokens_of(&json, line);
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::String, "\"a".to_string()),
+                (TokenKind::EscapeSequence, "\\\"".to_string()),
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::EscapeSequence, "\\\\".to_string()),
+                (TokenKind::String, "c".to_string()),
+                (TokenKind::EscapeSequence, "\\n".to_string()),
+                (TokenKind::String, "d".to_string()),
+                (TokenKind::EscapeSequence, "\\u0041".to_string()),
+                (TokenKind::String, "e\"".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        // Escapes inside a property name stay separate from the name itself.
+        let kinds = tokens_of(&json, r#""a\"b": 1"#);
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::PropertyName, "\"a".to_string()),
+                (TokenKind::EscapeSequence, "\\\"".to_string()),
+                (TokenKind::PropertyName, "b\"".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        // An invalid escape is ERROR to end of line, as in LexJSON.
+        let kinds = tokens_of(&json, r#""a\q""#);
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::String, "\"a".to_string()),
+                (TokenKind::Error, "\\q\"".to_string()),
+            ],
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn json_keywords_numbers_and_operators() {
+        let json = lexer("json");
+        let kinds = tokens_of(&json, "[true, false, null, 0, -1, +2, 1.5, -2.5e+10, 3E-2]");
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Keyword, "true".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Keyword, "false".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Keyword, "null".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "0".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "-1".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "+2".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "1.5".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "-2.5e+10".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "3E-2".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        // LexJSON has no hex literals: `0` is a number and `x1F` is an error.
+        let kinds = tokens_of(&json, "0x1F");
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::Number, "0".to_string()),
+                (TokenKind::Error, "x1F".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        // JSON-LD keywords (`instre2`) inside strings map to Keyword2.
+        let kinds = tokens_of(&json, r#"{"@context": "@id"}"#);
+        assert!(
+            kinds.contains(&(TokenKind::Keyword2, "@context".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Keyword2, "@id".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn json_comments_follow_language_configuration() {
+        // Plain JSON has no comment syntax in langs.model.xml, matching
+        // LexJSON's default allow.comments=0.
+        let json = lexer("json");
+        let kinds = tokens_of(&json, r#"{"a": 1} // note"#);
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| matches!(kind, TokenKind::Comment | TokenKind::CommentLine)),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|(kind, _)| *kind == TokenKind::Error),
+            "{kinds:?}"
+        );
+
+        let json5 = lexer("json5");
+        let kinds = tokens_of(&json5, "// line note");
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::CommentLine, "// line note".to_string())]
+        );
+
+        // JSON5 extensions (unquoted keys and single-quoted strings) still
+        // tokenize alongside comments.
+        let kinds = tokens_of(&json5, "{a: 'b'} // c");
+        assert_eq!(
+            kinds,
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Char, "'b'".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::CommentLine, "// c".to_string()),
+            ],
+            "{kinds:?}"
+        );
+
+        let kinds = tokens_of(&json5, r#"{"a": 1} /* inline */"#);
+        assert!(
+            kinds.contains(&(TokenKind::Comment, "/* inline */".to_string())),
+            "{kinds:?}"
+        );
+
+        // Multi-line block comments carry state across lines.
+        let (tokens, state) = json5.tokenize_line("/* block start", LexState::default());
+        assert_eq!(
+            token_texts("/* block start", &tokens),
+            vec![(TokenKind::Comment, "/* block start".to_string())]
+        );
+        assert!(state.in_block_comment);
+        let (tokens, state) = json5.tokenize_line("still comment", state);
+        assert_eq!(
+            token_texts("still comment", &tokens),
+            vec![(TokenKind::Comment, "still comment".to_string())]
+        );
+        assert!(state.in_block_comment);
+        let (tokens, state) = json5.tokenize_line("end */", state);
+        assert_eq!(
+            token_texts("end */", &tokens),
+            vec![(TokenKind::Comment, "end */".to_string())]
+        );
+        assert!(!state.in_block_comment);
+    }
+
+    #[test]
+    fn json_unterminated_string_is_string_eol_and_resets() {
+        let json = lexer("json");
+        let (tokens, state) = json.tokenize_line(r#"{"a": "oops"#, LexState::default());
+        assert_eq!(
+            token_texts(r#"{"a": "oops"#, &tokens),
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::PropertyName, "\"a\"".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::StringEol, "\"oops".to_string()),
+            ],
+            "{tokens:?}"
+        );
+        assert_eq!(state, LexState::default());
+
+        // A trailing escaped quote does not close the string.
+        let line = r#""abc\""#;
+        let kinds = tokens_of(&json, line);
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::StringEol, line.to_string())],
+            "{kinds:?}"
+        );
+
+        // The next line is tokenized normally rather than continuing a string.
+        let (tokens, state) = json.tokenize_line(r#"{"b": 1}"#, state);
+        assert_eq!(
+            token_texts(r#"{"b": 1}"#, &tokens),
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::PropertyName, "\"b\"".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ],
+            "{tokens:?}"
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn json_uri_compact_iri_and_nested_crlf_input() {
+        let json = lexer("json");
+        let kinds = tokens_of(&json, r#"{"u": "https://example.com/a?b=c#d"}"#);
+        assert!(
+            kinds.contains(&(TokenKind::Uri, "https://example.com/a?b=c#d".to_string())),
+            "{kinds:?}"
+        );
+
+        let kinds = tokens_of(&json, "\"schema:name\"");
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::CompactIri, "\"schema:name\"".to_string())],
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&json, "\"a:1\"");
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::CompactIri),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&json, "\"http://x\"");
+        assert!(
+            kinds.contains(&(TokenKind::Uri, "http://x".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::CompactIri),
+            "{kinds:?}"
+        );
+
+        // Nested objects/arrays across lines, whitespace and CRLF.
+        let (tokens, state) = json.tokenize_line("{\r", LexState::default());
+        assert_eq!(
+            token_texts("{\r", &tokens),
+            vec![(TokenKind::Operator, "{".to_string())]
+        );
+        let line2 = "  \"a\": [1, {\"b\": \"c\"}],\r";
+        let (tokens, state) = json.tokenize_line(line2, state);
+        let kinds = token_texts(line2, &tokens);
+        for expected in [
+            (TokenKind::PropertyName, "\"a\"".to_string()),
+            (TokenKind::Number, "1".to_string()),
+            (TokenKind::PropertyName, "\"b\"".to_string()),
+            (TokenKind::String, "\"c\"".to_string()),
+        ] {
+            assert!(kinds.contains(&expected), "{kinds:?}");
+        }
+        let line3 = "}\r";
+        let (tokens, state) = json.tokenize_line(line3, state);
+        assert_eq!(
+            token_texts(line3, &tokens),
+            vec![(TokenKind::Operator, "}".to_string())]
+        );
+        assert_eq!(state, LexState::default());
+
+        let (tokens, _) = json.tokenize_line(" \t\r", LexState::default());
+        assert!(tokens.is_empty(), "{tokens:?}");
+    }
+
+    #[test]
+    fn json_token_kinds_resolve_to_lexjson_styles() {
+        use crate::style::StyleTable;
+        let table = StyleTable::embedded();
+        let json = table.lexer("json").expect("json styles");
+        for (kind, name) in [
+            (TokenKind::Keyword, "KEYWORD"),
+            (TokenKind::Keyword2, "LD KEYWORD"),
+            (TokenKind::Number, "NUMBER"),
+            (TokenKind::String, "STRING"),
+            (TokenKind::StringEol, "STRING EOL"),
+            (TokenKind::PropertyName, "PROPERTY NAME"),
+            (TokenKind::EscapeSequence, "ESCAPE SEQUENCE"),
+            (TokenKind::Comment, "BLOCK COMMENT"),
+            (TokenKind::CommentLine, "LINE COMMENT"),
+            (TokenKind::Operator, "OPERATOR"),
+            (TokenKind::Uri, "URI"),
+            (TokenKind::CompactIri, "COMPACT IRI"),
+            (TokenKind::Error, "ERROR"),
+        ] {
+            assert_eq!(
+                json.style_for_kind(kind).map(|style| style.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_language_strings_do_not_split_escapes() {
+        let cpp = lexer("cpp");
+        let kinds = tokens_of(&cpp, r#"const char* s = "a\"b\nc";"#);
+        assert!(
+            kinds.contains(&(TokenKind::String, r#""a\"b\nc""#.to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|(kind, _)| matches!(
+                kind,
+                TokenKind::EscapeSequence
+                    | TokenKind::PropertyName
+                    | TokenKind::CompactIri
+                    | TokenKind::Uri
+                    | TokenKind::StringEol
+                    | TokenKind::Error
+            )),
+            "{kinds:?}"
+        );
+
+        let js = lexer("javascript.js");
+        let kinds = tokens_of(&js, r#"let o = {"k": "v"};"#);
+        assert!(
+            !kinds.iter().any(|(kind, _)| matches!(
+                kind,
+                TokenKind::EscapeSequence
+                    | TokenKind::PropertyName
+                    | TokenKind::CompactIri
+                    | TokenKind::Uri
+            )),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn cpp_keywords_comments_and_strings() {
         let lexer = lexer("cpp");
         let kinds = tokens_of(&lexer, "int x = 42; // hi");
@@ -9716,6 +10514,7 @@ mod tests {
             ruby_mode: false,
             bash_mode: false,
             perl_mode: false,
+            json5_mode: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
