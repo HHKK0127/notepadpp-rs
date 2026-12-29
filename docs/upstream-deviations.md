@@ -380,7 +380,10 @@
   （substyle6）/ FUNCS AND METHODS 1（substyle7）/ FUNCS AND METHODS 2（substyle8）と
   R の BUILTIN OBJECTS（substyle1）を専用スタイルで色分けする。PHP はキーワード・
   substyle の照合を大文字小文字を無視する。R は . を含む識別子（.ArgsEnv / month.abb 等）を
-  1トークンとして扱う
+  1トークンとして扱い、raw 文字列（r"(...)" / R'--[...]--'、複数行継続）、... / ..1
+  キーワード、%in% などのインフィックス演算子（未閉は INFIXEOL）、バッククォート識別子（複数行継続）、
+  .5 の先頭ドット数値、instre2/type1 の BASE PKG FUNCTION / REC PKG FUNCTION スタイルにも
+  対応する
 - Python: @decorator を DECORATOR（ドット区切りを検証、PEP 614 の任意式
   @foo[0] / @(a + b) / @factory() / @lambda ... は先頭の識別子チェーンまたは @ を
   Decorator にし、括弧内・バックスラッシュ継続行の @ は演算子。末尾ドットが不正な

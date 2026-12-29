@@ -115,6 +115,16 @@ pub enum TokenKind {
     StringVariable,
     /// A PHP complex interpolation (`{$expr}` / `${name}`).
     ComplexVariable,
+    /// An R double-quoted raw string (`r"(...)"` / `R'--[...]--'`).
+    RawStringDouble,
+    /// An R single-quoted raw string.
+    RawStringSingle,
+    /// An R infix operator (`%in%`, `%>%`, ...).
+    Infix,
+    /// An R unterminated infix operator at end of line.
+    InfixEol,
+    /// An R backtick-quoted identifier.
+    Backtick,
 }
 
 impl TokenKind {
@@ -128,11 +138,12 @@ impl TokenKind {
                 "MATH INSTRUCTION",
                 "BUILTINS",
                 "INSTRUCTION WORD 2",
+                "BASE PKG FUNCTION",
                 "KEYWORD 2",
                 "KEYWORD",
                 "KEYWORDS",
             ],
-            TokenKind::Type => &["TYPE WORD", "TYPES", "TYPE", "KEYWORDS"],
+            TokenKind::Type => &["TYPE WORD", "TYPES", "TYPE", "KEYWORDS", "REC PKG FUNCTION"],
             TokenKind::Type2 => &[
                 "DIRECTIVE",
                 "KEYWORDS 3",
@@ -284,6 +295,11 @@ impl TokenKind {
             ],
             TokenKind::StringVariable => &["STRING VARIABLE", "VARIABLE", "STRING"],
             TokenKind::ComplexVariable => &["COMPLEX VARIABLE", "VARIABLE", "STRING"],
+            TokenKind::RawStringDouble => &["RAWSTRING", "RAWSTRING2", "STRING"],
+            TokenKind::RawStringSingle => &["RAWSTRING2", "RAWSTRING", "STRING"],
+            TokenKind::Infix => &["INFIX", "OPERATOR"],
+            TokenKind::InfixEol => &["INFIXEOL", "INFIX", "OPERATOR"],
+            TokenKind::Backtick => &["BACKTICKS", "STRING"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -456,6 +472,10 @@ pub struct LexState {
     pub php_complex_depth: u8,
     /// PHP: quote character inside a multi-line complex interpolation, if any.
     pub php_complex_quote: Option<char>,
+    /// R: active raw string delimiter `(quote, closing_delimiter, dashes)`.
+    pub r_raw: Option<(char, char, usize)>,
+    /// R: inside a multi-line backtick-quoted identifier.
+    pub r_backtick: bool,
 }
 
 impl LexState {
@@ -475,6 +495,8 @@ impl LexState {
         self.in_doc_comment = false;
         self.php_complex_depth = 0;
         self.php_complex_quote = None;
+        self.r_raw = None;
+        self.r_backtick = false;
         self.css_blocks.clear();
         self.css_in_value = false;
         self.css_group_at_rule = false;
@@ -581,8 +603,9 @@ pub struct Lexer {
     php_mode: bool,
     /// Keywords from `substyle1`..`substyle8`, indexed 0..8.
     substyles: [HashSet<String>; 8],
-    /// Whether identifiers may start with/contain `.` (R).
-    dot_identifiers: bool,
+    /// Whether R-specific syntax (dot identifiers, raw strings, `%...%`
+    /// infix operators, backtick identifiers) is recognised.
+    r_mode: bool,
 }
 
 impl Lexer {
@@ -712,7 +735,7 @@ impl Lexer {
             embedded_php,
             php_mode: language.name() == "php" && kind == LexerKind::CLike,
             substyles,
-            dot_identifiers: language.name() == "r",
+            r_mode: language.name() == "r",
         })
     }
 
@@ -783,7 +806,7 @@ impl Lexer {
             embedded_php: None,
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
-            dot_identifiers: false,
+            r_mode: false,
         }
     }
 
@@ -885,6 +908,57 @@ impl Lexer {
                     }
                 }
                 return (tokens, state);
+            }
+            // Continue an R backtick-quoted identifier.
+            if self.r_mode && state.r_backtick {
+                let mut j = 0;
+                let mut closed = false;
+                while j < n {
+                    if chars[j] == '\\' {
+                        j = (j + 2).min(n);
+                        continue;
+                    }
+                    if chars[j] == '`' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                if j > 0 {
+                    tokens.push(Token::new(0, j, TokenKind::Backtick));
+                }
+                if closed {
+                    state.r_backtick = false;
+                }
+                i = j;
+                prev_value = true;
+                continue;
+            }
+            // Continue an R raw string.
+            if let Some((quote, close, dashes)) = state.r_raw {
+                let kind = if quote == '"' {
+                    TokenKind::RawStringDouble
+                } else {
+                    TokenKind::RawStringSingle
+                };
+                match find_r_raw_close(&chars, 0, quote, close, dashes) {
+                    Some(end) => {
+                        if end > 0 {
+                            tokens.push(Token::new(0, end, kind));
+                        }
+                        state.r_raw = None;
+                        i = end;
+                        prev_value = true;
+                    }
+                    None => {
+                        if n > 0 {
+                            tokens.push(Token::new(0, n, kind));
+                        }
+                        i = n;
+                    }
+                }
+                continue;
             }
             // Continue a block comment from a previous line.
             if state.in_block_comment {
@@ -1240,6 +1314,39 @@ impl Lexer {
                 continue;
             }
 
+            // R numeric literal starting with `.5`.
+            if self.r_mode && c == '.' && chars.get(i + 1).is_some_and(|ch| ch.is_ascii_digit()) {
+                let j = scan_number(&chars, i);
+                tokens.push(Token::new(i, j, TokenKind::Number));
+                i = j;
+                prev_value = true;
+                continue;
+            }
+            // R backtick-quoted identifiers.
+            if self.r_mode && c == '`' {
+                let mut j = i + 1;
+                let mut closed = false;
+                while j < n {
+                    if chars[j] == '\\' {
+                        j = (j + 2).min(n);
+                        continue;
+                    }
+                    if chars[j] == '`' {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Backtick));
+                if !closed {
+                    state.r_backtick = true;
+                }
+                i = j;
+                prev_value = true;
+                continue;
+            }
+
             // Strings / chars / template literals.
             let is_template =
                 c == '`' && (self.slash_regex || self.backtick_raw || self.kind == LexerKind::Hash);
@@ -1325,19 +1432,45 @@ impl Lexer {
             }
 
             // Identifiers and keywords.
-            let dot_ident_start = self.dot_identifiers
+            let dot_ident_start = self.r_mode
                 && c == '.'
                 && chars
                     .get(i + 1)
                     .is_some_and(|ch| is_ident_start(*ch) || *ch == '.');
             if is_ident_start(c) || dot_ident_start {
                 let mut j = i + 1;
-                while j < n
-                    && (is_ident_continue(chars[j]) || (self.dot_identifiers && chars[j] == '.'))
-                {
+                while j < n && (is_ident_continue(chars[j]) || (self.r_mode && chars[j] == '.')) {
                     j += 1;
                 }
                 let word: String = chars[i..j].iter().collect();
+                // R raw string literal (`r"(...)"`, `R'--[...]--'`).
+                if self.r_mode
+                    && matches!(word.as_str(), "r" | "R")
+                    && j < n
+                    && matches!(chars[j], '"' | '\'')
+                    && let Some((close, dashes, content_start)) = scan_r_raw_opener(&chars, j)
+                {
+                    let quote = chars[j];
+                    let kind = if quote == '"' {
+                        TokenKind::RawStringDouble
+                    } else {
+                        TokenKind::RawStringSingle
+                    };
+                    match find_r_raw_close(&chars, content_start, quote, close, dashes) {
+                        Some(end) => {
+                            tokens.push(Token::new(i, end, kind));
+                            i = end;
+                            prev_value = true;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, kind));
+                            state.r_raw = Some((quote, close, dashes));
+                            i = n;
+                            prev_value = true;
+                        }
+                    }
+                    continue;
+                }
                 // C++ raw string literal `R"delim(… )delim"`.
                 if self.cpp_raw_string
                     && word == "R"
@@ -1461,6 +1594,8 @@ impl Lexer {
                         self.substyles.iter().position(|set| set.contains(&lookup))
                     {
                         TokenKind::Substyle(index as u8 + 1)
+                    } else if self.r_mode && is_r_dot_identifier(&word) {
+                        TokenKind::Keyword
                     } else if word.starts_with('#') || self.preprocessor.contains(&word) {
                         TokenKind::Preprocessor
                     } else {
@@ -1617,6 +1752,21 @@ impl Lexer {
                     i = j;
                     continue;
                 }
+            }
+
+            // R infix operators (`%in%`, `%>%`, ...).
+            if self.r_mode && c == '%' {
+                if let Some(rel) = chars[i + 1..n].iter().position(|ch| *ch == '%') {
+                    let end = i + 1 + rel + 1;
+                    tokens.push(Token::new(i, end, TokenKind::Infix));
+                    i = end;
+                    prev_value = true;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::InfixEol));
+                    i = n;
+                    prev_value = false;
+                }
+                continue;
             }
 
             // Operators / delimiters.
@@ -3324,6 +3474,59 @@ fn scan_php_brace_expr(
         j += 1;
     }
     (None, depth, quote)
+}
+
+/// Whether `word` is an R dot-dot-dot identifier (`...`, `..1`, ...).
+fn is_r_dot_identifier(word: &str) -> bool {
+    word == "..."
+        || (word.len() > 2
+            && word.starts_with("..")
+            && word[2..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parse an R raw string opener at `quote_index` (the quote after `r`/`R`).
+/// Returns `(closing_delimiter, dash_count, content_start)`.
+fn scan_r_raw_opener(chars: &[char], quote_index: usize) -> Option<(char, usize, usize)> {
+    let mut j = quote_index + 1;
+    let mut dashes = 0usize;
+    while chars.get(j) == Some(&'-') {
+        dashes += 1;
+        j += 1;
+    }
+    let close = match chars.get(j) {
+        Some('(') => ')',
+        Some('[') => ']',
+        Some('{') => '}',
+        _ => return None,
+    };
+    Some((close, dashes, j + 1))
+}
+
+/// Find the close of an R raw string from `start`.
+fn find_r_raw_close(
+    chars: &[char],
+    start: usize,
+    quote: char,
+    close: char,
+    dashes: usize,
+) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j < n {
+        if chars[j] == close {
+            let mut k = j + 1;
+            let mut seen = 0usize;
+            while k < n && seen < dashes && chars[k] == '-' {
+                seen += 1;
+                k += 1;
+            }
+            if seen == dashes && chars.get(k) == Some(&quote) {
+                return Some(k + 1);
+            }
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Scan a C++ raw string literal starting at the `"` after `R`. Returns the
@@ -5835,7 +6038,7 @@ mod tests {
             embedded_php: None,
             php_mode: false,
             substyles: std::array::from_fn(|_| HashSet::new()),
-            dot_identifiers: false,
+            r_mode: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -6244,6 +6447,141 @@ mod tests {
     }
 
     #[test]
+    fn r_raw_strings_infix_and_special_identifiers() {
+        let r = lexer("r");
+        let kinds = tokens_of(&r, r#"s <- r"(a ) b)""#);
+        assert!(
+            kinds.contains(&(TokenKind::RawStringDouble, r#"r"(a ) b)""#.into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, r#"t <- R'--[a ) -]--'"#);
+        assert!(
+            kinds.contains(&(TokenKind::RawStringSingle, r#"R'--[a ) -]--'"#.into())),
+            "{kinds:?}"
+        );
+        let first = r#"s <- r"{line1"#;
+        let (tokens, state) = r.tokenize_line(first, LexState::default());
+        let texts = token_texts(first, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::RawStringDouble, r#"r"{line1"#.into())),
+            "{texts:?}"
+        );
+        assert!(state.r_raw.is_some());
+        let second = "line2}\"";
+        let (tokens, state) = r.tokenize_line(second, state);
+        let texts = token_texts(second, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::RawStringDouble, "line2}\"".into())),
+            "{texts:?}"
+        );
+        assert!(state.r_raw.is_none());
+
+        let kinds = tokens_of(&r, "x %in% y %>% f()");
+        assert!(
+            kinds.contains(&(TokenKind::Infix, "%in%".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Infix, "%>%".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, "x %unclosed");
+        assert!(
+            kinds.contains(&(TokenKind::InfixEol, "%unclosed".into())),
+            "{kinds:?}"
+        );
+
+        let kinds = tokens_of(&r, "function( ... ) ..1 `my var`");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "...".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Keyword, "..1".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Backtick, "`my var`".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, ".5 + 0x1F");
+        assert!(
+            kinds.contains(&(TokenKind::Number, ".5".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Number, "0x1F".into())),
+            "{kinds:?}"
+        );
+
+        let kinds = tokens_of(&r, "abbreviate + aareg");
+        assert!(
+            kinds.contains(&(TokenKind::Keyword2, "abbreviate".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Type, "aareg".into())),
+            "{kinds:?}"
+        );
+
+        // Non-opener `r` forms stay normal strings/identifiers, and raw
+        // strings may be followed by code or contain `%`/`#`.
+        let kinds = tokens_of(&r, r#"r "normal" + r"no opener" + r'foo'"#);
+        assert!(
+            !kinds.iter().any(|(kind, _)| matches!(
+                kind,
+                TokenKind::RawStringDouble | TokenKind::RawStringSingle
+            )),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, r#"r"(x)" + 1"#);
+        assert!(
+            kinds.contains(&(TokenKind::RawStringDouble, r#"r"(x)""#.into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Number, "1".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, r#"r"(x)"%in%y"#);
+        assert!(
+            kinds.contains(&(TokenKind::RawStringDouble, r#"r"(x)""#.into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Infix, "%in%".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&r, r#"r"(100% # not comment)""#);
+        assert_eq!(
+            kinds,
+            vec![(
+                TokenKind::RawStringDouble,
+                r#"r"(100% # not comment)""#.to_string()
+            )],
+            "{kinds:?}"
+        );
+
+        // Multi-line backtick identifiers keep their style across lines.
+        let first = "`my";
+        let (tokens, state) = r.tokenize_line(first, LexState::default());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Backtick));
+        assert!(state.r_backtick);
+        let second = "name` + 1";
+        let (tokens, state) = r.tokenize_line(second, state);
+        let texts = token_texts(second, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::Backtick, "name`".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Number, "1".into())),
+            "{texts:?}"
+        );
+        assert!(!state.r_backtick);
+    }
+
+    #[test]
     fn style_names_resolve_css_and_markup_styles() {
         let table = crate::style::StyleTable::embedded();
         let css = table.lexer("css").expect("css styles");
@@ -6332,6 +6670,33 @@ mod tests {
                 .map(|style| style.name.as_str()),
             Some("BUILTIN OBJECTS")
         );
+        assert_eq!(
+            r_styles
+                .first_of(TokenKind::Keyword2.style_names())
+                .map(|style| style.name.as_str()),
+            Some("BASE PKG FUNCTION")
+        );
+        assert_eq!(
+            r_styles
+                .first_of(TokenKind::Type.style_names())
+                .map(|style| style.name.as_str()),
+            Some("REC PKG FUNCTION")
+        );
+        for (kind, name) in [
+            (TokenKind::RawStringDouble, "RAWSTRING"),
+            (TokenKind::RawStringSingle, "RAWSTRING2"),
+            (TokenKind::Infix, "INFIX"),
+            (TokenKind::InfixEol, "INFIXEOL"),
+            (TokenKind::Backtick, "BACKTICKS"),
+        ] {
+            assert_eq!(
+                r_styles
+                    .first_of(kind.style_names())
+                    .map(|style| style.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
         let js = table.lexer("javascript").expect("javascript styles");
         assert_eq!(
             js.first_of(TokenKind::String.style_names())

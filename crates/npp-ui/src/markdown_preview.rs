@@ -1362,6 +1362,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::UnknownIdentifier | TokenKind::UnknownPseudo | TokenKind::Entity => default_rgb,
         TokenKind::QuestionMark => 0xFF0000,
         TokenKind::Substyle(_) => 0x3333FF,
+        TokenKind::RawStringDouble | TokenKind::RawStringSingle | TokenKind::Backtick => 0x808080,
+        TokenKind::Infix | TokenKind::InfixEol => 0x804000,
         TokenKind::Default => default_rgb,
     }
 }
