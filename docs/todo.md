@@ -2,11 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 8ef63342cb6983effed1df1adf6ba98b3d7b98cb -->
+<!-- hash: a1df0651d3bef31a94767cd723a0b09046e357c2 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
+  > 並行 4 タスクを main へ統合: #114.15 Project Panel 未知子要素の相対順序保持 (f5750a9)、#114.16 パラメータヒントの ▲/▼ クリックによるオーバーロード切替 (6acbf4a)、#114.17 SFTP クイック接続のカスタムポート・remote_dir 入力 (4b90531)、#114.18 Markdown プレビューの画像クリック拡大（モーダル、再クリック/背景/Escで解除） (aca49ec)。第三者レビュー中1件・nit修正 (b8635da): 画像拡大表示中のキーボード編集遮断、既存プロファイルの不正 remote_dir 検証、日本語「不正」メッセージの Error 分類、README 同期。zbus/zvariant の RustSec 脆弱性対応として 418d582 で依存更新。717 passed、fmt/clippy/deny/audit clean、CI run 52638770197 全ジョブ success。残差: Project Panel の Workspace/Edit ボタンと dirty 確認 UI、SFTP 鍵認証/FTPS/TLS/TOFU/実サーバー試験、Markdown 画像パン/ホイールズームと data:/リモート画像、Boost.Regex 完全互換等。タスク #114 は継続中。
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -44,6 +45,7 @@
   > 並行 2 タスクを main へ統合: #115.1.13 TOML 専用レクサー (0ca2b42)、#115.1.14 Makefile 専用レクサー (ab30cef)。第三者レビュー指摘を修正: Makefile のネスト参照で生の ()/{} を数える scan_make_reference、混在ターゲット LHS の個別分割、TOML の不正/桁不足エスケープを ERROR、複数行基本文字列の行末 \ 後の先頭空白トリム、EscapeChar の Markdown fallback 色分離 (8128eeb, c78914f)。662 passed、fmt/clippy/deny/audit clean、CI run 52527873315 / 52530197896 全ジョブ success。残差: Perl 旧式パッケージ区切り・その他言語固有の細部、YAML/JSON/TOML/Makefile 以外の専用レクサー状態、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
   > 並行 4 タスクを main へ統合: #115.1.15 Properties/INI (96dfad2, d8c661c)、#115.1.16 Batch (ca00f2c)、#115.1.17 CMake (2379465)、#115.1.18 PowerShell (bffc88c)。第三者レビュー nit 修正 (cc5a97f): CMake の未閉じ変数/空 ${} を未分類化と継続コメント行末 \ を DEFAULT、Markdown フォールバック色テストの新規種別追加、Batch set == と README 概要/空語彙（CMake instre2・PowerShell type3）の記述整合。682 passed、fmt/clippy/deny/audit clean、CI run 52556010853 全ジョブ success。残差: Perl 旧式パッケージ区切り・その他言語固有の細部、YAML/JSON/TOML/Makefile/Props/Batch/CMake/PowerShell 以外の専用レクサー状態、bash 展開内コメント分割、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
   > 並行 4 タスクを main へ統合: #115.1.19 bash 展開内 # コメントの CommentLine 分割 (a85b282)、#115.1.20 Perl 旧式パッケージ区切り $Foo'Bar (32abf93)、#115.1.21 YAML フローマッピングキー・タグ・? 明示キー (9eeb40b)、#115.1.22 Diff 専用レクサー (cfa4b71)。第三者レビュー中 3 件・nit を修正 (9d4bfaf): YAML ブロックのプレーンスカラー内 [/{/, がフロー状態を開かない、タグ後の |/> ブロックスカラー認識、Perl 裸のパッケージ名・識別子 Foo'Bar の1識別子化（文字列状態残留防止）、bash 上流差分記述の修正、YAML 複合キー残差の明確化、Perl 補間の上流差分明記、回帰テスト追加。692 passed、fmt/clippy/deny/audit clean、CI run 52602004356 全ジョブ success。残差: Perl 複数行 quote-like の一部・同一行複数ヒアドキュメント、bash 展開内バッククォート内コメントと文字列/heredoc 内展開色、YAML 数字インデント指定子の厳密検証・複数行明示キーと値の対応・フロー複合キー内部解析、Diff styles 7〜11・fold、その他専用レクサー状態、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
+  > 並行 4 タスクを main へ統合: #115.1.23 Perl 複数行 quote-like (c72e689)、#115.1.24 bash ダブルクォート文字列・補間 heredoc 内展開 (b5e83a7)、#115.1.25 bash 展開内バッククォート内コメントの CommentLine 分割 (f37ab12)、#115.1.26 YAML 複合キー・複数行明示キー・数字インデント/chomping 検証 (50a14d9)。統合修正 2c07ab8。第三者レビュー中2件・nit修正 (d2e7fa0): Perl quote-like の ' デリミタと旧式パッケージ区切りの競合解消、YAML 単独明示キー ? [a, b] の KeySequence 化、ブロックスカーヘッダ不正後続テキストで状態に入らない、README/docs 同期。717 passed、fmt/clippy/deny/audit clean、CI run 52638770197 全ジョブ success。残差: Perl 2部構成リテラルのデリミタ間コメント・同一行複数ヒアドキュメント、bash の $()/${} 展開外バッククォート内コメント分割、YAML の複数行フロー複合キー内部昇格・複数行ブロックノード明示キー、Diff styles 7〜11/fold、その他専用レクサー状態、印刷 PDF 等幅グリッド近似。タスク #115.1 は継続中。
 
 ## done
 
@@ -448,6 +450,14 @@
   > 現状はフォントファイル全体を埋め込むため 1 ページでも数百 KB〜数 MB 程度になる。サブセット化では glyf/loca/hmtx/cmap 等を再構築しつつ GID を維持し /CIDToGIDMap /Identity と /W・ToUnicode を整合させる必要がある。TTC/CFF/可変フォント/OS/2 fsType 埋め込み制限は引き続き標準フォントへフォールバック。
   > 実装完了: commit 2d5f76f + 8b4b11d。TrueType サブセット（Glyph ID 維持、.notdef 必須、複合グリフの構成要素を再帰収集、未使用グリフを空化、短縮/長縮 loca、post 形式3、head.indexToLocFormat・checkSumAdjustment 更新、6 文字大文字サブセットタグ、失敗時/非縮小時は元フォント全体へフォールバック）。第三者レビューで重大・中バグなし、指摘に合わせて合成 SFNT テスト（複合グリフ、長縮 loca、非縮小 None、PDF フォールバック、checksum 検証）を追加し README/porting-plan/upstream-deviations を同期。検証: cargo fmt --all -- --check 成功、cargo clippy --all-targets -- -D warnings 問題なし、cargo test --workspace 560 passed / 0 failed。生成 PDF は 1,107,089 → 101,798 bytes、抽出サブセットの全体チェックサム 0xB1B0AFBA・テーブルチェックサム一致・pdfminer 抽出成功を確認。
   > TrueType フォントサブセット化を実装し第三者レビュー指摘を反映。commit 2d5f76f / 8b4b11d、CI run 52250503014 は build-and-test / x11-build / windows-build success（audit / deny は既知の zbus RUSTSEC-2026-0724 failure）。cargo fmt --all -- --check、clippy、cargo test --workspace 560 passed / 0 failed を確認。 commit: 2d5f76f commit: 8b4b11d
+- [x] `  #114.015` Project Panel の未知子要素を既知要素との相対順序で保持する
+  > Project Panel 未知子要素の相対順序保持を main へ統合 commit: f5750a9
+- [x] `  #114.016` パラメータヒントのクリックでオーバーロードを切り替える
+  > パラメータヒントのクリックによるオーバーロード切替を main へ統合 commit: 6acbf4a
+- [x] `  #114.017` SFTP クイック接続 UI でカスタムポートと remote_dir を入力できるようにする
+  > SFTP クイック接続のカスタムポート/remote_dir 入力を main へ統合 commit: 4b90531 commit: b8635da
+- [x] `  #114.018` Markdown プレビューの画像をクリックで拡大表示できるようにする
+  > Markdown プレビューの画像クリック拡大を main へ統合 commit: aca49ec commit: b8635da
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -506,6 +516,14 @@
   > YAML フローマッピングキー・タグ・? 明示キー対応を main へ統合 commit: 9eeb40b commit: 9d4bfaf
 - [x] `#115.1.022` Diff 専用レクサー（LexDiff 準拠）を実装する
   > Diff 専用レクサーを main へ統合 commit: cfa4b71 commit: 9d4bfaf
+- [x] `#115.1.023` Perl の複数行 quote-like リテラルを状態保持して色分けする
+  > Perl 複数行 quote-like 対応を main へ統合 commit: c72e689 commit: d2e7fa0
+- [x] `#115.1.024` bash のダブルクォート文字列内・heredoc 本文内の変数展開を色分けする
+  > bash 文字列/heredoc 内展開色分けを main へ統合 commit: b5e83a7 commit: 2c07ab8
+- [x] `#115.1.025` bash 展開内のバッククォート内コメントを CommentLine に分割する
+  > bash 展開内バッククォート内コメント分割を main へ統合 commit: f37ab12 commit: 2c07ab8
+- [x] `#115.1.026` YAML のフロー複合キー・複数行明示キー・数字インデント指定子を改善する
+  > YAML 複合キー/複数行明示キー/数字インデント検証を main へ統合 commit: 50a14d9 commit: d2e7fa0
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
