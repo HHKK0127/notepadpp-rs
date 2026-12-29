@@ -25,6 +25,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("json", LexerKind::Json),
     ("json5", LexerKind::Json),
     ("toml", LexerKind::Toml),
+    ("makefile", LexerKind::Make),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -86,6 +87,8 @@ mod tests {
         assert_eq!(explicit_kind("json"), Some(LexerKind::Json));
         assert_eq!(explicit_kind("json5"), Some(LexerKind::Json));
         assert_eq!(explicit_kind("toml"), Some(LexerKind::Toml));
+        assert_eq!(explicit_kind("makefile"), Some(LexerKind::Make));
+        assert_eq!(explicit_kind("cmake"), None);
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

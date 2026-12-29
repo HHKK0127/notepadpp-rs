@@ -1411,6 +1411,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::PerlVarInStringQr => 0x8080FF,
         TokenKind::PerlVarInRegex => 0x8080FF,
         TokenKind::PerlVarInRegexSubstitution => 0x8080C0,
+        TokenKind::Target => 0xFF0000,
+        TokenKind::Ideol => 0x000000,
         TokenKind::Default => default_rgb,
     }
 }

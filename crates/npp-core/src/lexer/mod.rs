@@ -204,6 +204,10 @@ pub enum TokenKind {
     PerlVarInRegex,
     /// A Perl interpolated variable inside a regex substitution.
     PerlVarInRegexSubstitution,
+    /// A makefile target name (`target:` left-hand side).
+    Target,
+    /// An unterminated makefile variable reference (`$(VAR` / `${VAR`).
+    Ideol,
 }
 
 impl TokenKind {
@@ -459,6 +463,8 @@ impl TokenKind {
             TokenKind::PerlVarInStringQr => &["VAR IN STRING QR"],
             TokenKind::PerlVarInRegex => &["VAR IN REGEX"],
             TokenKind::PerlVarInRegexSubstitution => &["VAR IN REGEX SUBSTITUTION"],
+            TokenKind::Target => &["TARGET"],
+            TokenKind::Ideol => &["IDEOL"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -744,6 +750,8 @@ pub struct LexState {
     /// TOML: open `[` / `{` bracket and brace depth for multi-line arrays and
     /// inline tables, 0 outside them.
     pub toml_brace_depth: u8,
+    /// Makefile: inside a multi-line `define ... endef` block.
+    pub in_make_define: bool,
 }
 
 impl LexState {
@@ -776,6 +784,7 @@ impl LexState {
         self.css_paren_depth = 0;
         self.yaml_block_indent = None;
         self.toml_brace_depth = 0;
+        self.in_make_define = false;
     }
 }
 
@@ -786,10 +795,12 @@ pub enum LexerKind {
     CLike,
     /// Python: `#`, triple-quoted strings.
     Python,
-    /// Shell / YAML / ini / makefile: `#` comments.
+    /// Shell / ini: `#` comments.
     Hash,
     /// TOML: tables, keys, date/time literals, triple-quoted strings.
     Toml,
+    /// Makefile: targets, variables, directives, recipe lines.
+    Make,
     /// HTML / XML: `<!-- -->` comments, tags.
     Markup,
     /// CSS: selectors, property/value declarations, at-rules.
@@ -1157,6 +1168,7 @@ impl Lexer {
             LexerKind::Yaml => self.tokenize_yaml(line, state),
             LexerKind::Json => self.tokenize_json(line, state),
             LexerKind::Toml => self.tokenize_toml(line, state),
+            LexerKind::Make => self.tokenize_make(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4239,6 +4251,337 @@ impl Lexer {
         }
         (tokens, LexState::default())
     }
+
+    /// Tokenize one makefile line following Lexilla's `LexMake` token classes.
+    /// Targets use `TARGET`, assignments and variable references use
+    /// `IDENTIFIER`, directives use `PREPROCESSOR`, delimiters use `OPERATOR`,
+    /// and unclosed variable references become `IDEOL`.
+    fn tokenize_make(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = line.chars().collect();
+        let end = chars
+            .iter()
+            .rposition(|ch| !matches!(ch, '\r' | '\n'))
+            .map_or(0, |pos| pos + 1);
+        let mut tokens = Vec::new();
+        if end == 0 {
+            return (tokens, state);
+        }
+
+        // Continue a `define ... endef` block; its body behaves like recipe
+        // text (only variable references are highlighted).
+        if state.in_make_define {
+            let mut i = 0;
+            while i < end && chars[i].is_whitespace() {
+                i += 1;
+            }
+            if let Some((word_end, "endef")) = make_directive_at(&chars, i, end) {
+                tokens.push(Token::new(i, word_end, TokenKind::Preprocessor));
+                state.in_make_define = false;
+                scan_make_rest(&chars, word_end, end, &mut tokens);
+            } else {
+                scan_make_references(&chars, 0, end, &mut tokens);
+            }
+            return (tokens, state);
+        }
+
+        // A leading tab marks a recipe line in make syntax; `LexMake` leaves
+        // it unclassified except for variable references (and `IDEOL` for an
+        // unclosed reference).
+        if chars.first() == Some(&'\t') {
+            scan_make_references(&chars, 0, end, &mut tokens);
+            return (tokens, state);
+        }
+
+        let mut i = 0;
+        while i < end && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= end {
+            return (tokens, state);
+        }
+        if chars[i] == '#' {
+            tokens.push(Token::new(i, end, TokenKind::Comment));
+            return (tokens, state);
+        }
+        if chars[i] == '!' {
+            tokens.push(Token::new(i, end, TokenKind::Preprocessor));
+            return (tokens, state);
+        }
+
+        let mut allow_lhs = true;
+        if let Some((word_end, word)) = make_directive_at(&chars, i, end) {
+            tokens.push(Token::new(i, word_end, TokenKind::Preprocessor));
+            i = word_end;
+            let mut control_word = word;
+            if matches!(word, "else" | "override" | "export") {
+                let mut next = i;
+                while next < end && chars[next].is_whitespace() {
+                    next += 1;
+                }
+                if let Some((next_end, next_word)) = make_directive_at(&chars, next, end)
+                    && match word {
+                        "else" => matches!(next_word, "ifeq" | "ifneq" | "ifdef" | "ifndef"),
+                        "override" | "export" => next_word == "define",
+                        _ => false,
+                    }
+                {
+                    tokens.push(Token::new(next, next_end, TokenKind::Preprocessor));
+                    i = next_end;
+                    control_word = next_word;
+                }
+            }
+            if control_word == "define" {
+                state.in_make_define = true;
+            } else if control_word == "endef" {
+                state.in_make_define = false;
+            }
+            allow_lhs = matches!(
+                control_word,
+                "export" | "override" | "unexport" | "private" | "define"
+            );
+        }
+
+        if allow_lhs && let Some(delimiter) = find_make_lhs_delimiter(&chars, i, end) {
+            if delimiter.lhs_end > delimiter.lhs_start {
+                let kind = if delimiter.target {
+                    TokenKind::Target
+                } else {
+                    TokenKind::Identifier
+                };
+                tokens.push(Token::new(delimiter.lhs_start, delimiter.lhs_end, kind));
+            }
+            tokens.push(Token::new(
+                delimiter.pos,
+                delimiter.op_end,
+                TokenKind::Operator,
+            ));
+            i = delimiter.op_end;
+        }
+
+        scan_make_rest(&chars, i, end, &mut tokens);
+        (tokens, state)
+    }
+}
+
+/// GNU make directives highlighted as `PREPROCESSOR`.
+const MAKE_DIRECTIVES: &[&str] = &[
+    "include", "sinclude", "ifeq", "ifneq", "ifdef", "ifndef", "else", "endif", "define", "endef",
+    "export", "unexport", "override", "vpath", "private", "undefine",
+];
+
+/// Assignment operators recognized in makefiles, longest match first.
+const MAKE_ASSIGN_OPS: &[&str] = &[":::=", "::=", ":=", "+=", "?=", "="];
+
+/// Left-hand side and operator found at the first top-level `:` or assignment.
+struct MakeLhsDelimiter {
+    lhs_start: usize,
+    lhs_end: usize,
+    pos: usize,
+    op_end: usize,
+    target: bool,
+}
+
+/// Recognize a make directive starting at `i` (including `-include`).
+fn make_directive_at(chars: &[char], i: usize, end: usize) -> Option<(usize, &'static str)> {
+    if i >= end {
+        return None;
+    }
+    if starts_with(chars, i, "-include") {
+        let word_end = i + "-include".chars().count();
+        let boundary = word_end >= end || !is_ident_continue(chars[word_end]);
+        if boundary && !make_followed_by_delimiter(chars, word_end, end) {
+            return Some((word_end, "-include"));
+        }
+    }
+    if !chars[i].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < end && chars[j].is_ascii_alphabetic() {
+        j += 1;
+    }
+    if j < end && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        return None;
+    }
+    let word: String = chars[i..j].iter().collect();
+    let directive = MAKE_DIRECTIVES.iter().copied().find(|d| *d == word)?;
+    if make_followed_by_delimiter(chars, j, end) {
+        return None;
+    }
+    Some((j, directive))
+}
+
+/// Whether the word ending at `after` is followed by an assignment operator
+/// or `:`, in which case it is a variable/target name rather than a directive.
+fn make_followed_by_delimiter(chars: &[char], after: usize, end: usize) -> bool {
+    let mut k = after;
+    while k < end && chars[k].is_whitespace() {
+        k += 1;
+    }
+    if k >= end {
+        return false;
+    }
+    chars[k] == ':' || MAKE_ASSIGN_OPS.iter().any(|op| starts_with(chars, k, op))
+}
+
+/// Find the first top-level `:` or assignment operator on a makefile line,
+/// skipping variable references and ignoring text after an unescaped `#`.
+fn find_make_lhs_delimiter(chars: &[char], start: usize, end: usize) -> Option<MakeLhsDelimiter> {
+    let mut j = start;
+    let mut lhs_start: Option<usize> = None;
+    let mut last_non_space_end = 0usize;
+    while j < end {
+        let c = chars[j];
+        if c == '$' && j + 1 < end && matches!(chars[j + 1], '(' | '{') {
+            if lhs_start.is_none() {
+                lhs_start = Some(j);
+            }
+            let (ref_end, closed) = scan_make_reference(chars, j, end);
+            if !closed {
+                return None;
+            }
+            last_non_space_end = ref_end;
+            j = ref_end;
+            continue;
+        }
+        if c == '#' && (j == 0 || chars[j - 1] != '\\') {
+            return None;
+        }
+        if let Some(op_len) = make_assignment_op_len(chars, j, end) {
+            return Some(MakeLhsDelimiter {
+                lhs_start: lhs_start.unwrap_or(j),
+                lhs_end: last_non_space_end,
+                pos: j,
+                op_end: j + op_len,
+                target: false,
+            });
+        }
+        if c == ':' {
+            let op_len = if j + 1 < end && chars[j + 1] == ':' {
+                2
+            } else {
+                1
+            };
+            return Some(MakeLhsDelimiter {
+                lhs_start: lhs_start.unwrap_or(j),
+                lhs_end: last_non_space_end,
+                pos: j,
+                op_end: j + op_len,
+                target: true,
+            });
+        }
+        if !c.is_whitespace() {
+            if lhs_start.is_none() {
+                lhs_start = Some(j);
+            }
+            last_non_space_end = j + 1;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Length of an assignment operator starting at `i`, if any.
+fn make_assignment_op_len(chars: &[char], i: usize, end: usize) -> Option<usize> {
+    for op in MAKE_ASSIGN_OPS {
+        let len = op.chars().count();
+        if i + len <= end && starts_with(chars, i, op) {
+            return Some(len);
+        }
+    }
+    None
+}
+
+/// Scan a `$(...)` / `${...}` reference starting at `start` (which points at
+/// `$`). Returns `(end, closed)` with `end` exclusive; unclosed references
+/// extend to `end`.
+fn scan_make_reference(chars: &[char], start: usize, end: usize) -> (usize, bool) {
+    let mut stack = Vec::new();
+    if start + 1 >= end {
+        return (end, false);
+    }
+    stack.push(if chars[start + 1] == '(' { ')' } else { '}' });
+    let mut j = start + 2;
+    while j < end {
+        if chars[j] == '$' && j + 1 < end {
+            let closer = match chars[j + 1] {
+                '(' => Some(')'),
+                '{' => Some('}'),
+                _ => None,
+            };
+            if let Some(closer) = closer {
+                stack.push(closer);
+                j += 2;
+                continue;
+            }
+        }
+        if stack.last() == Some(&chars[j]) {
+            stack.pop();
+            j += 1;
+            if stack.is_empty() {
+                return (j, true);
+            }
+            continue;
+        }
+        j += 1;
+    }
+    (end, false)
+}
+
+/// Scan token positions after a target/assignment or directive on a normal
+/// makefile line.
+fn scan_make_rest(chars: &[char], mut i: usize, end: usize, tokens: &mut Vec<Token>) {
+    while i < end {
+        if chars[i] == '#' && (i == 0 || chars[i - 1] != '\\') {
+            tokens.push(Token::new(i, end, TokenKind::Comment));
+            return;
+        }
+        if chars[i] == '$' && i + 1 < end && matches!(chars[i + 1], '(' | '{') {
+            let (ref_end, closed) = scan_make_reference(chars, i, end);
+            let kind = if closed {
+                TokenKind::Identifier
+            } else {
+                TokenKind::Ideol
+            };
+            tokens.push(Token::new(i, ref_end, kind));
+            i = ref_end;
+            if !closed {
+                return;
+            }
+            continue;
+        }
+        if is_make_delimiter(chars[i]) {
+            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+        }
+        i += 1;
+    }
+}
+
+/// Recipe and `define` block lines highlight variable references only.
+fn scan_make_references(chars: &[char], mut i: usize, end: usize, tokens: &mut Vec<Token>) {
+    while i < end {
+        if chars[i] == '$' && i + 1 < end && matches!(chars[i + 1], '(' | '{') {
+            let (ref_end, closed) = scan_make_reference(chars, i, end);
+            let kind = if closed {
+                TokenKind::Identifier
+            } else {
+                TokenKind::Ideol
+            };
+            tokens.push(Token::new(i, ref_end, kind));
+            i = ref_end;
+            if !closed {
+                return;
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Makefile delimiter characters styled as `OPERATOR` outside targets and
+/// variable references.
+fn is_make_delimiter(c: char) -> bool {
+    matches!(c, ':' | '=' | ';' | ',' | '(' | ')' | '$' | '{' | '}' | '|')
 }
 
 /// Find the next PHP closing tag `?>` at or after `start`, ignoring it inside
@@ -12881,6 +13224,410 @@ mod tests {
         assert_eq!(
             tokens_of(&sh, "# note"),
             vec![(TokenKind::CommentLine, "# note".to_string())]
+        );
+    }
+
+    #[test]
+    fn makefile_comments_and_escapes() {
+        let make = lexer("makefile");
+        assert_eq!(
+            tokens_of(&make, "# comment"),
+            vec![(TokenKind::Comment, "# comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&make, "  # indented"),
+            vec![(TokenKind::Comment, "# indented".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&make, "VAR = 1 # inline"),
+            vec![
+                (TokenKind::Identifier, "VAR".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Comment, "# inline".to_string()),
+            ]
+        );
+        // Escaped `\#` is not a comment, matching LexMake's previous-char check.
+        let escaped = tokens_of(&make, "HASH = \\#");
+        assert!(
+            escaped.iter().all(|(kind, _)| *kind != TokenKind::Comment),
+            "{escaped:?}"
+        );
+        assert_eq!(
+            escaped,
+            vec![
+                (TokenKind::Identifier, "HASH".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+        // `#` inside a variable reference is part of the identifier.
+        assert_eq!(
+            tokens_of(&make, "OUT = $(#SYM)"),
+            vec![
+                (TokenKind::Identifier, "OUT".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(#SYM)".to_string()),
+            ]
+        );
+        // Recipe lines never start comments.
+        assert!(tokens_of(&make, "\t# not comment").is_empty());
+    }
+
+    #[test]
+    fn makefile_targets_and_dependencies() {
+        let make = lexer("makefile");
+        assert_eq!(
+            tokens_of(&make, "all: build test"),
+            vec![
+                (TokenKind::Target, "all".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "  clean:"),
+            vec![
+                (TokenKind::Target, "clean".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, ".SUFFIXES:"),
+            vec![
+                (TokenKind::Target, ".SUFFIXES".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "target:: dep"),
+            vec![
+                (TokenKind::Target, "target".to_string()),
+                (TokenKind::Operator, "::".to_string()),
+            ]
+        );
+        // Inline recipe separator is an operator; recipe text stays default.
+        let inline = tokens_of(&make, "target: dep ; echo hi");
+        assert!(inline.contains(&(TokenKind::Target, "target".to_string())));
+        assert!(inline.contains(&(TokenKind::Operator, ";".to_string())));
+    }
+
+    #[test]
+    fn makefile_variable_assignments_and_references() {
+        let make = lexer("makefile");
+        for (line, lhs, op) in [
+            ("CC = gcc", "CC", "="),
+            ("CC := gcc", "CC", ":="),
+            ("CFLAGS += -O2", "CFLAGS", "+="),
+            ("PREFIX ?= /usr/local", "PREFIX", "?="),
+            ("LD=link", "LD", "="),
+            ("RULE ::= value", "RULE", "::="),
+        ] {
+            assert_eq!(
+                tokens_of(&make, line),
+                vec![
+                    (TokenKind::Identifier, lhs.to_string()),
+                    (TokenKind::Operator, op.to_string()),
+                ],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&make, "OUT = $(CC) ${CFLAGS}"),
+            vec![
+                (TokenKind::Identifier, "OUT".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(CC)".to_string()),
+                (TokenKind::Identifier, "${CFLAGS}".to_string()),
+            ]
+        );
+        // Nested references stay one IDENTIFIER token, as in LexMake.
+        assert_eq!(
+            tokens_of(&make, "X = $(info $(test))"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(info $(test))".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "X = $(foo ${BAR})"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "$(foo ${BAR})".to_string()),
+            ]
+        );
+        // Unclosed references become IDEOL through end of line.
+        assert_eq!(
+            tokens_of(&make, "X = $("),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Ideol, "$(".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "X = ${FOO"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Ideol, "${FOO".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn makefile_recipe_lines_and_prefixes() {
+        let make = lexer("makefile");
+        // Tab-indented recipes highlight variable references only; `@`, `-`,
+        // `+` prefixes and shell text stay default (LexMake bCommand).
+        assert_eq!(
+            tokens_of(&make, "\t$(CXX) -c $< -o $@"),
+            vec![(TokenKind::Identifier, "$(CXX)".to_string())]
+        );
+        assert!(tokens_of(&make, "\t@echo hi").is_empty());
+        assert!(tokens_of(&make, "\t-rm -f out").is_empty());
+        assert!(tokens_of(&make, "\t+make all").is_empty());
+        assert!(tokens_of(&make, "\tVAR = value").is_empty());
+        assert_eq!(
+            tokens_of(&make, "\t@echo $(VAR)"),
+            vec![(TokenKind::Identifier, "$(VAR)".to_string())]
+        );
+        // An unclosed reference on a recipe line is IDEOL.
+        assert_eq!(
+            tokens_of(&make, "\t$(CC"),
+            vec![(TokenKind::Ideol, "$(CC".to_string())]
+        );
+    }
+
+    #[test]
+    fn makefile_directives_and_operators() {
+        let make = lexer("makefile");
+        for line in [
+            "include foo.mk",
+            "-include gen.mk",
+            "ifdef DEBUG",
+            "ifndef DEBUG",
+            "else",
+            "endif",
+            "unexport FOO",
+            "vpath %.c src",
+            "define FOO",
+        ] {
+            let tokens = tokens_of(&make, line);
+            let word = line.split_whitespace().next().unwrap();
+            assert!(
+                tokens.contains(&(TokenKind::Preprocessor, word.to_string())),
+                "{line}: {tokens:?}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&make, "ifeq ($(A),x)"),
+            vec![
+                (TokenKind::Preprocessor, "ifeq".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "$(A)".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        let else_if = tokens_of(&make, "else ifeq ($(A),1)");
+        assert!(else_if.contains(&(TokenKind::Preprocessor, "else".to_string())));
+        assert!(else_if.contains(&(TokenKind::Preprocessor, "ifeq".to_string())));
+        assert!(else_if.contains(&(TokenKind::Operator, ",".to_string())));
+        assert!(else_if.contains(&(TokenKind::Operator, ")".to_string())));
+        assert_eq!(
+            tokens_of(&make, "override CFLAGS += -O2"),
+            vec![
+                (TokenKind::Preprocessor, "override".to_string()),
+                (TokenKind::Identifier, "CFLAGS".to_string()),
+                (TokenKind::Operator, "+=".to_string()),
+            ]
+        );
+        // NMAKE `!` directives colour the whole line.
+        assert_eq!(
+            tokens_of(&make, "!IFDEF DEBUG"),
+            vec![(TokenKind::Preprocessor, "!IFDEF DEBUG".to_string())]
+        );
+        // Directive names are contextual: assignment/target forms stay normal.
+        assert_eq!(
+            tokens_of(&make, "include = foo"),
+            vec![
+                (TokenKind::Identifier, "include".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&make, "include: foo"),
+            vec![
+                (TokenKind::Target, "include".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        // Standalone `$` and other delimiters are operators.
+        assert_eq!(
+            tokens_of(&make, "X = $"),
+            vec![
+                (TokenKind::Identifier, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "$".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn makefile_define_block_spans_lines() {
+        let make = lexer("makefile");
+        let (tokens, state) = make.tokenize_line("define run", LexState::default());
+        assert_eq!(tokens, vec![Token::new(0, 6, TokenKind::Preprocessor)]);
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("\t$(CC) -o $@", state);
+        assert_eq!(
+            token_texts("\t$(CC) -o $@", &tokens),
+            vec![(TokenKind::Identifier, "$(CC)".to_string())]
+        );
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("body # not a comment", state);
+        assert!(tokens.is_empty());
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("endef", state);
+        assert_eq!(tokens, vec![Token::new(0, 5, TokenKind::Preprocessor)]);
+        assert!(!state.in_make_define);
+
+        let (tokens, _) = make.tokenize_line("all: dep", state);
+        assert_eq!(
+            token_texts("all: dep", &tokens),
+            vec![
+                (TokenKind::Target, "all".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+
+        let (tokens, state) = make.tokenize_line("override define foo", LexState::default());
+        assert_eq!(
+            token_texts("override define foo", &tokens),
+            vec![
+                (TokenKind::Preprocessor, "override".to_string()),
+                (TokenKind::Preprocessor, "define".to_string()),
+            ]
+        );
+        assert!(state.in_make_define);
+    }
+
+    #[test]
+    fn makefile_crlf_lines_trim_carriage_return() {
+        let make = lexer("makefile");
+        let (tokens, _) = make.tokenize_line("target: dep\r", LexState::default());
+        assert_eq!(
+            token_texts("target: dep\r", &tokens),
+            vec![
+                (TokenKind::Target, "target".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+        let (tokens, _) = make.tokenize_line("# comment\r", LexState::default());
+        assert_eq!(
+            token_texts("# comment\r", &tokens),
+            vec![(TokenKind::Comment, "# comment".to_string())]
+        );
+        let (tokens, _) = make.tokenize_line("\t$(CC)\r", LexState::default());
+        assert_eq!(
+            token_texts("\t$(CC)\r", &tokens),
+            vec![(TokenKind::Identifier, "$(CC)".to_string())]
+        );
+        let (_, state) = make.tokenize_line("define block\r", LexState::default());
+        assert!(state.in_make_define);
+        let (tokens, state) = make.tokenize_line("endef\r", state);
+        assert_eq!(
+            token_texts("endef\r", &tokens),
+            vec![(TokenKind::Preprocessor, "endef".to_string())]
+        );
+        assert!(!state.in_make_define);
+    }
+
+    #[test]
+    fn makefile_styles_resolve() {
+        let styles = crate::style::StyleTable::embedded();
+        let make = styles.lexer("makefile").expect("makefile style table");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Preprocessor, "PREPROCESSOR", 0x000080),
+            (TokenKind::Identifier, "IDENTIFIER", 0x0000FF),
+            (TokenKind::Operator, "OPERATOR", 0x000000),
+            (TokenKind::Target, "TARGET", 0xFF0000),
+            (TokenKind::Ideol, "IDEOL", 0x000000),
+        ] {
+            let resolved = make
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn make_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            in_make_define: true,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert!(!state.in_make_define);
+    }
+
+    #[test]
+    fn makefile_lexer_does_not_regress_other_hash_languages() {
+        // CMake stays a Hash-family language, not the Make tokenizer.
+        let cmake = lexer("cmake");
+        let cmake_tokens = tokens_of(&cmake, "foo: bar");
+        assert!(
+            cmake_tokens
+                .iter()
+                .all(|(kind, _)| !matches!(kind, TokenKind::Target | TokenKind::Ideol)),
+            "{cmake_tokens:?}"
+        );
+        let cmake_comment = tokens_of(&cmake, "# cmake comment");
+        assert!(
+            cmake_comment
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::CommentLine),
+            "{cmake_comment:?}"
+        );
+
+        // Shell comments still use the generic Hash path.
+        let bash = lexer("bash");
+        let bash_tokens = tokens_of(&bash, "echo hi # shell");
+        assert!(
+            bash_tokens
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::CommentLine && text == "# shell"),
+            "{bash_tokens:?}"
+        );
+
+        // YAML and JSON dedicated lexers remain intact.
+        let yaml = lexer("yaml");
+        assert!(
+            tokens_of(&yaml, "key: value # note")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::Comment)
+        );
+        let json = lexer("json");
+        assert!(
+            tokens_of(&json, "{\"a\": 1}")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::PropertyName)
+        );
+        // Perl and Ruby token kinds are untouched.
+        assert!(
+            tokens_of(&lexer("perl"), "$name = 1")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::PerlScalar)
+        );
+        assert!(
+            tokens_of(&lexer("ruby"), "@name = 1")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::InstanceVar)
         );
     }
 
