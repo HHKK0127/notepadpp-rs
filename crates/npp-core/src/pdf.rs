@@ -25,22 +25,27 @@
 //! 2 = black on white, 3 = colour/foreground on white. Page backgrounds follow
 //! the mode, body text uses the screen foreground (or black/white), and the
 //! line-number gutter uses the theme gutter colour on a white strip (matching
-//! Scintilla). Header/footer text always prints black on the white page.
+//! Scintilla). Explicit syntax token backgrounds are painted only in mode 0
+//! (screen colours); the white-page modes keep a plain white background for
+//! tokens. Header/footer text always prints black on the white page.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// One foreground-colour run for the body text of a source line.
+/// One styled run for the body text of a source line.
 ///
 /// `chars` counts Unicode scalar values (the same units used by the editor
 /// lexer). `color` overrides the default body foreground for `printOption`
 /// 0 (screen colours) and 3 (colour on white); `None` keeps the body colour.
+/// `background` paints an explicit token background rectangle behind the run
+/// in `printOption` 0 only; `None` leaves the page background visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrintSpan {
     pub chars: usize,
     pub color: Option<u32>,
+    pub background: Option<u32>,
 }
 
 /// Header/footer expansion context and screen palette used by `printOption`.
@@ -56,7 +61,8 @@ pub struct PrintContext<'a> {
     pub screen_bg: u32,
     pub line_number_fg: u32,
     /// Optional per-source-line syntax highlight runs (aligned with
-    /// `text.split('\n')`). Only modes 0 and 3 apply these foreground colours.
+    /// `text.split('\n')`). Only modes 0 and 3 apply these foreground colours;
+    /// explicit token backgrounds are painted in mode 0 only.
     pub syntax_lines: Option<&'a [Vec<PrintSpan>]>,
     /// Editor font family used for the body text. `Some` enables TrueType
     /// font embedding when a usable system font is found; `None` keeps the
@@ -2337,6 +2343,8 @@ struct StyledLine {
     text: String,
     /// Foreground override per character in `text` (aligned with `text`).
     colors: Vec<Option<u32>>,
+    /// Explicit token background per character in `text`.
+    backgrounds: Vec<Option<u32>>,
 }
 
 impl StyledLine {
@@ -2345,26 +2353,35 @@ impl StyledLine {
         Self {
             text,
             colors: vec![None; count],
+            backgrounds: vec![None; count],
         }
     }
 }
 
-fn colors_for_source_line(line: &str, spans: Option<&Vec<PrintSpan>>) -> Vec<Option<u32>> {
+fn styles_for_source_line(
+    line: &str,
+    spans: Option<&Vec<PrintSpan>>,
+) -> (Vec<Option<u32>>, Vec<Option<u32>>) {
     let n = line.chars().count();
     let Some(spans) = spans else {
-        return vec![None; n];
+        return (vec![None; n], vec![None; n]);
     };
     let mut colors = Vec::with_capacity(n);
+    let mut backgrounds = Vec::with_capacity(n);
     for span in spans {
         for _ in 0..span.chars {
             colors.push(span.color);
+            backgrounds.push(span.background);
         }
     }
     colors.resize(n, None);
-    colors
+    backgrounds.resize(n, None);
+    (colors, backgrounds)
 }
 
-fn split_styled_on(chars: Vec<(char, Option<u32>)>, split: char) -> Vec<Vec<(char, Option<u32>)>> {
+type StyledChar = (char, Option<u32>, Option<u32>);
+
+fn split_styled_on(chars: Vec<StyledChar>, split: char) -> Vec<Vec<StyledChar>> {
     let mut parts = vec![Vec::new()];
     for item in chars {
         if item.0 == split {
@@ -2401,26 +2418,29 @@ fn layout_pages(
     for (source_index, raw) in text.split('\n').enumerate() {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         line_no += 1;
-        let source_colors =
-            colors_for_source_line(raw, syntax_lines.and_then(|lines| lines.get(source_index)));
-        let mut styled: Vec<(char, Option<u32>)> = Vec::with_capacity(raw.chars().count());
+        let (source_colors, source_backgrounds) =
+            styles_for_source_line(raw, syntax_lines.and_then(|lines| lines.get(source_index)));
+        let mut styled: Vec<StyledChar> = Vec::with_capacity(raw.chars().count());
         for (index, ch) in raw.chars().enumerate() {
             let color = source_colors.get(index).copied().flatten();
+            let background = source_backgrounds.get(index).copied().flatten();
             if ch == '\t' {
                 for _ in 0..4 {
-                    styled.push((' ', color));
+                    styled.push((' ', color, background));
                 }
             } else {
-                styled.push((ch, color));
+                styled.push((ch, color, background));
             }
         }
-        let normalized: Vec<Vec<(char, Option<u32>)>> = if settings.form_feed_page_break {
+        let normalized: Vec<Vec<StyledChar>> = if settings.form_feed_page_break {
             split_styled_on(styled, '\x0C')
         } else {
             vec![
                 styled
                     .into_iter()
-                    .map(|(ch, color)| (if ch == '\x0C' { ' ' } else { ch }, color))
+                    .map(|(ch, color, background)| {
+                        (if ch == '\x0C' { ' ' } else { ch }, color, background)
+                    })
                     .collect(),
             ]
         };
@@ -2440,9 +2460,11 @@ fn layout_pages(
             let chunks = wrap_styled_chunks(part, g.chars_per_line);
             for (chunk_index, chunk) in chunks.into_iter().enumerate() {
                 let first_of_source_line = part_index == 0 && chunk_index == 0;
-                let chunk_text: String = chunk.iter().map(|(ch, _)| *ch).collect();
+                let chunk_text: String = chunk.iter().map(|(ch, _, _)| *ch).collect();
                 let chunk_colors: Vec<Option<u32>> =
-                    chunk.iter().map(|(_, color)| *color).collect();
+                    chunk.iter().map(|(_, color, _)| *color).collect();
+                let chunk_backgrounds: Vec<Option<u32>> =
+                    chunk.iter().map(|(_, _, background)| *background).collect();
                 let line = if g.gutter_width > 0 {
                     let prefix = if first_of_source_line {
                         let digits = g.gutter_width.saturating_sub(1);
@@ -2454,11 +2476,18 @@ fn layout_pages(
                     text.push_str(&chunk_text);
                     let mut colors = vec![None; g.gutter_width];
                     colors.extend(chunk_colors);
-                    StyledLine { text, colors }
+                    let mut backgrounds = vec![None; g.gutter_width];
+                    backgrounds.extend(chunk_backgrounds);
+                    StyledLine {
+                        text,
+                        colors,
+                        backgrounds,
+                    }
                 } else {
                     StyledLine {
                         text: chunk_text,
                         colors: chunk_colors,
+                        backgrounds: chunk_backgrounds,
                     }
                 };
                 emit(line, &mut pages, &mut current);
@@ -2472,7 +2501,7 @@ fn layout_pages(
     pages
 }
 
-fn wrap_styled_chunks(chars: &[(char, Option<u32>)], cpl: usize) -> Vec<Vec<(char, Option<u32>)>> {
+fn wrap_styled_chunks(chars: &[StyledChar], cpl: usize) -> Vec<Vec<StyledChar>> {
     let cpl = cpl.max(1);
     if chars.is_empty() {
         return vec![Vec::new()];
@@ -2574,6 +2603,45 @@ fn content_stream(
         }
     }
     let body_slot = fonts.body;
+    let syntax_enabled = matches!(settings.print_option, 0 | 3) && context.syntax_lines.is_some();
+    if settings.print_option == 0 && syntax_enabled {
+        // Explicit syntax backgrounds sit behind the body text. Draw one
+        // rectangle per contiguous run using the same character grid as
+        // wrapping, tab expansion and the line-number gutter; the baseline of
+        // line `i` follows the `T*` leading steps used by the text block.
+        let char_w = (settings.font_size as f32 * 0.6).max(1.0);
+        let font_size = settings.font_size as f32;
+        for (i, line) in lines.iter().enumerate() {
+            let baseline = g.content_top - i as f32 * g.leading;
+            let top = baseline + font_size * 0.8;
+            let bottom = baseline - font_size * 0.2;
+            let mut start = 0usize;
+            while start < line.backgrounds.len() {
+                let Some(background) = line.backgrounds[start] else {
+                    start += 1;
+                    continue;
+                };
+                let mut end = start + 1;
+                while end < line.backgrounds.len() && line.backgrounds[end] == Some(background) {
+                    end += 1;
+                }
+                let x = settings.margin_left as f32 + start as f32 * char_w;
+                let width = (end - start) as f32 * char_w;
+                buf.extend_from_slice(
+                    format!(
+                        "{} {:.2} {:.2} {:.2} {:.2} re f\n",
+                        rgb_fill(background),
+                        x,
+                        bottom,
+                        width,
+                        top - bottom
+                    )
+                    .as_bytes(),
+                );
+                start = end;
+            }
+        }
+    }
     // Body text. The font is selected on the first emitted run so an unused
     // embedded font is neither emitted nor referenced.
     buf.extend_from_slice(
@@ -2586,7 +2654,6 @@ fn content_stream(
         )
         .as_bytes(),
     );
-    let syntax_enabled = matches!(settings.print_option, 0 | 3) && context.syntax_lines.is_some();
     {
         let mut render = TextRender {
             buf: &mut buf,
@@ -3213,18 +3280,22 @@ mod tests {
             PrintSpan {
                 chars: 2,
                 color: Some(0x0000FF),
+                background: None,
             },
             PrintSpan {
                 chars: 1,
                 color: None,
+                background: None,
             },
             PrintSpan {
                 chars: 4,
                 color: Some(0x008000),
+                background: None,
             },
             PrintSpan {
                 chars: 2,
                 color: None,
+                background: None,
             },
         ]];
         let context = PrintContext {
@@ -3261,10 +3332,82 @@ mod tests {
     }
 
     #[test]
+    fn syntax_backgrounds_are_painted_only_in_screen_colour_mode() {
+        let background = 0xFEFDE0;
+        let spans = vec![vec![
+            PrintSpan {
+                chars: 2,
+                color: Some(0x0000FF),
+                background: Some(background),
+            },
+            PrintSpan {
+                chars: 1,
+                color: None,
+                background: None,
+            },
+        ]];
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        for option in [0u8, 1, 2, 3] {
+            let settings = PrintSettings {
+                line_numbers: false,
+                print_option: option,
+                ..PrintSettings::default()
+            };
+            let pdf = text_to_pdf_with_context("ab c", "t", &context, Some(&settings));
+            let s = String::from_utf8_lossy(&pdf);
+            if option == 0 {
+                assert!(s.contains(&rgb_fill(background)), "option 0: {s}");
+                assert!(s.contains(" re f\n"), "option 0: {s}");
+            } else {
+                assert!(!s.contains(&rgb_fill(background)), "option {option}: {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn syntax_background_rectangles_align_with_gutter_and_tabs() {
+        let background = 0xCFE2F7;
+        let spans = vec![vec![PrintSpan {
+            chars: 2,
+            color: Some(0x000000),
+            background: Some(background),
+        }]];
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: true,
+            print_option: 0,
+            ..PrintSettings::default()
+        };
+        let g = PageGeometry::new(&settings, 1);
+        assert_eq!(g.gutter_width, 2);
+        let char_w = (settings.font_size as f32 * 0.6).max(1.0);
+        let x = settings.margin_left as f32 + g.gutter_width as f32 * char_w;
+        let bottom = g.content_top - settings.font_size as f32 * 0.2;
+        let expected = format!(
+            "{} {:.2} {:.2} {:.2} {:.2} re f\n",
+            rgb_fill(background),
+            x,
+            bottom,
+            5.0 * char_w,
+            settings.font_size as f32
+        );
+        let pdf = text_to_pdf_with_context("\tX", "t", &context, Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains(&expected), "expected {expected:?} in {s}");
+    }
+
+    #[test]
     fn syntax_span_colors_follow_tab_expansion() {
         let spans = vec![vec![PrintSpan {
             chars: 2,
             color: Some(0xFF0000),
+            background: None,
         }]];
         let context = PrintContext {
             syntax_lines: Some(&spans),
@@ -4023,18 +4166,22 @@ mod tests {
             PrintSpan {
                 chars: 2,
                 color: Some(0x0000FF),
+                background: None,
             },
             PrintSpan {
                 chars: 1,
                 color: None,
+                background: None,
             },
             PrintSpan {
                 chars: 4,
                 color: Some(0x008000),
+                background: None,
             },
             PrintSpan {
                 chars: 2,
                 color: None,
+                background: None,
             },
         ]];
         let context = PrintContext {

@@ -1276,7 +1276,12 @@ fn code_fence_style_lexer(language: Language) -> &'static str {
     if language.name() == "php" {
         "php"
     } else {
-        language.lexer()
+        match language.lexer() {
+            // Upstream's `_lexerID` for markup is `hypertext`, while the
+            // embedded style table names the lexer `html`.
+            "hypertext" => "html",
+            lexer => lexer,
+        }
     }
 }
 
@@ -1395,18 +1400,26 @@ fn fallback_token_weight(kind: TokenKind) -> (FontWeight, FontStyle) {
     }
 }
 
-fn code_token_format(
+fn code_token_style(
     kind: Option<TokenKind>,
     embedded: Embedded,
     styles: &SyntaxStyles<'_>,
     default_rgb: u32,
-) -> (u32, FontWeight, FontStyle) {
-    if let Some(style) = kind.and_then(|kind| styles.style(kind, embedded)) {
+) -> (u32, Option<u32>, FontWeight, FontStyle) {
+    if let Some((style, background)) =
+        kind.and_then(|kind| styles.style_and_background(kind, embedded))
+    {
+        let fg = style.fg_color.map(|fg| {
+            if background.is_some() {
+                theme::adapt_syntax_color_on_background(fg)
+            } else {
+                theme::adapt_syntax_color(fg)
+            }
+        });
+        let background = background.map(theme::adapt_syntax_background_color);
         return (
-            style
-                .fg_color
-                .map(theme::adapt_syntax_color)
-                .unwrap_or(default_rgb),
+            fg.unwrap_or(default_rgb),
+            background,
             if style.is_bold() {
                 FontWeight::BOLD
             } else {
@@ -1428,14 +1441,36 @@ fn code_token_format(
         let (weight, font_style) = fallback_token_weight(kind);
         return (
             theme::adapt_syntax_color(fallback_token_color(kind, default_rgb)),
+            None,
             weight,
             font_style,
         );
     }
-    (default_rgb, FontWeight::NORMAL, FontStyle::Normal)
+    (default_rgb, None, FontWeight::NORMAL, FontStyle::Normal)
+}
+
+#[cfg(test)]
+fn code_token_format(
+    kind: Option<TokenKind>,
+    embedded: Embedded,
+    styles: &SyntaxStyles<'_>,
+    default_rgb: u32,
+) -> (u32, FontWeight, FontStyle) {
+    let (color, _, weight, font_style) = code_token_style(kind, embedded, styles, default_rgb);
+    (color, weight, font_style)
 }
 
 fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -> StyledText {
+    let (out_text, runs) = build_code_text_runs(env, lang, text);
+    StyledText::new(out_text).with_runs(runs)
+}
+
+/// Build the text and styled runs for a Markdown code fence.
+fn build_code_text_runs(
+    env: &RenderEnv<'_>,
+    lang: Option<&str>,
+    text: &str,
+) -> (String, Vec<TextRun>) {
     let mono_family = crate::fonts::resolve_family("monospace");
     let default_rgb = theme::editor_fg();
     let language = lang.and_then(language_for_fence);
@@ -1471,7 +1506,7 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
             underline: None,
             strikethrough: None,
         };
-        return StyledText::new(" ").with_runs(vec![run]);
+        return (" ".to_string(), vec![run]);
     }
     let char_offsets: Vec<usize> = text
         .char_indices()
@@ -1491,8 +1526,8 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
             return;
         }
         let slice = &text[char_offsets[start]..char_offsets[end]];
-        let (rgb_color, weight, font_style) =
-            code_token_format(kind, embedded, &styles, default_rgb);
+        let (rgb_color, background, weight, font_style) =
+            code_token_style(kind, embedded, &styles, default_rgb);
         out_text.push_str(slice);
         runs.push(TextRun {
             len: slice.len(),
@@ -1504,7 +1539,7 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
                 style: font_style,
             },
             color: color(rgb_color),
-            background_color: None,
+            background_color: background.map(color),
             underline: None,
             strikethrough: None,
         });
@@ -1549,7 +1584,7 @@ fn build_code_styled_text(env: &RenderEnv<'_>, lang: Option<&str>, text: &str) -
             strikethrough: None,
         });
     }
-    StyledText::new(out_text).with_runs(runs)
+    (out_text, runs)
 }
 
 fn render_code_block(env: &RenderEnv<'_>, lang: Option<&str>, text: &str, index: usize) -> Div {
@@ -2311,6 +2346,49 @@ mod tests {
             .expect("string token");
         let string_text: String = chars[string.0..string.1].iter().collect();
         assert!(string_text.contains("値"), "{string_text:?}");
+    }
+
+    #[test]
+    fn html_code_fence_paints_explicit_entity_background() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let fallbacks = crate::editor_view::fallback_fonts();
+        let loc = npp_core::Localization::english();
+        let env = RenderEnv {
+            family: "monospace",
+            fallbacks: &fallbacks,
+            base_dir: None,
+            user_styles: None,
+            loc: &loc,
+        };
+        let text = "<p>&amp;</p>";
+        let (out, runs) = build_code_text_runs(&env, Some("html"), text);
+        assert_eq!(out, text);
+        let entity_start = text.find("&amp;").expect("entity");
+        let entity_end = entity_start + "&amp;".len();
+        let mut offset = 0usize;
+        let mut colored = Vec::new();
+        for run in &runs {
+            let end = offset + run.len;
+            if let Some(background) = run.background_color {
+                colored.push((offset, end, background, run.color));
+            }
+            offset = end;
+        }
+        assert_eq!(offset, text.len());
+        assert_eq!(colored.len(), 1, "{colored:?}");
+        let (start, end, background, foreground) = colored[0];
+        assert_eq!((start, end), (entity_start, entity_end));
+        assert_eq!(background, Hsla::from(rgb(0xFEFDE0)));
+        let html = StyleTable::embedded().lexer("html").expect("html style");
+        let entity_fg = html
+            .style_for_kind(TokenKind::Entity)
+            .and_then(|style| style.fg_color)
+            .expect("ENTITY foreground");
+        assert_eq!(
+            foreground,
+            Hsla::from(rgb(theme::adapt_syntax_color_on_background(entity_fg)))
+        );
     }
 
     #[test]

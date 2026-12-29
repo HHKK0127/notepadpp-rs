@@ -5106,7 +5106,8 @@ impl Element for EditorElement {
     }
 }
 
-/// Build per-line foreground runs for printing using the given lexer/style.
+/// Build per-line foreground/background runs for printing using the given
+/// lexer/style.
 fn build_print_syntax_lines(
     text: &str,
     lexer: &Lexer,
@@ -5120,31 +5121,45 @@ fn build_print_syntax_lines(
         let (tokens, next) = lexer.tokenize_line(line, state);
         state = next;
         let mut colors: Vec<Option<u32>> = vec![None; n];
+        let mut backgrounds: Vec<Option<u32>> = vec![None; n];
         for token in tokens {
             let start = token.start.min(n);
             let end = token.end.min(n);
             if end <= start {
                 continue;
             }
-            let Some(fg) = styles
-                .style(token.kind, token.embedded)
-                .and_then(|style| style.fg_color)
+            let Some((style, background)) = styles.style_and_background(token.kind, token.embedded)
             else {
                 continue;
             };
-            let color = theme::adapt_syntax_color(fg);
+            let color = style.fg_color.map(|fg| {
+                if background.is_some() {
+                    theme::adapt_syntax_color_on_background(fg)
+                } else {
+                    theme::adapt_syntax_color(fg)
+                }
+            });
+            let background = background.map(theme::adapt_syntax_background_color);
             for slot in &mut colors[start..end] {
-                *slot = Some(color);
+                *slot = color;
+            }
+            for slot in &mut backgrounds[start..end] {
+                *slot = background;
             }
         }
         let mut spans: Vec<npp_core::pdf::PrintSpan> = Vec::new();
-        for color in colors {
+        for (color, background) in colors.into_iter().zip(backgrounds) {
             if let Some(last) = spans.last_mut()
                 && last.color == color
+                && last.background == background
             {
                 last.chars += 1;
             } else {
-                spans.push(npp_core::pdf::PrintSpan { chars: 1, color });
+                spans.push(npp_core::pdf::PrintSpan {
+                    chars: 1,
+                    color,
+                    background,
+                });
             }
         }
         lines.push(spans);
@@ -5807,6 +5822,35 @@ mod tests {
             lines[0]
                 .iter()
                 .any(|span| span.color == Some(expected_question)),
+            "{:?}",
+            lines[0]
+        );
+    }
+
+    #[test]
+    fn print_syntax_lines_include_explicit_token_backgrounds() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let lexer = Lexer::for_language(Language::from_name("html")).expect("html lexer");
+        let html = StyleTable::embedded().lexer("html");
+        let styles = SyntaxStyles::new(html, None);
+        let lines = build_print_syntax_lines("<p>&amp;</p>", &lexer, &styles);
+        let entity = html
+            .and_then(|table| table.style_for_kind(npp_core::TokenKind::Entity))
+            .expect("html ENTITY style");
+        let expected_fg =
+            theme::adapt_syntax_color_on_background(entity.fg_color.expect("ENTITY fg"));
+        let span = lines[0]
+            .iter()
+            .find(|span| span.background == Some(0xFEFDE0))
+            .expect("ENTITY background span");
+        assert_eq!(span.chars, 5);
+        assert_eq!(span.color, Some(expected_fg));
+        assert!(
+            lines[0]
+                .iter()
+                .filter(|span| span.background.is_some())
+                .all(|span| span.background == Some(0xFEFDE0)),
             "{:?}",
             lines[0]
         );
