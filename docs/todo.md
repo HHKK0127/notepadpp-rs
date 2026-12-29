@@ -2,20 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 360b6677eb6a8b8bcb1e8ac7ca1cf5dc5aedb591 -->
+<!-- hash: d61bc3028616cbcb66bf6a632ac97571a802cb37 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.009` bash の複数 heredoc 同時進行をサポート
-  > worktree task-115-1-bash-heredoc-queue で実装中。<<A <<B のように複数 heredoc が並ぶ場合に本文を順番に処理する。
-- [ ] `#115.1.010` Perl の文字列・ヒアドキュメント内変数補間を追加
-  > worktree task-115-1-perl-interpolation で実装中。ダブルクォート文字列・バッククォート・ヒアドキュメント・qq/qx 等の変数補間を専用スタイルにする。
-- [ ] `#115.1.011` YAML 専用レクサー状態を追加
-  > worktree task-115-1-yaml-lexer で実装中。LexYAML.cxx に合わせてキー/アンカー/文献マーカー/ブロックスカラー等を色分けする。
-- [ ] `#115.1.012` JSON 専用レクサー状態を追加
-  > worktree task-115-1-json-lexer で実装中。LexJSON.cxx に合わせて PROPERTY NAME / ESCAPE SEQUENCE / KEYWORD 等を色分けする。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -46,6 +38,7 @@
   > 並行 3 タスクを main へ統合完了: #115.1.6 Perl 変数 (d30d188)、#115.1.7 bash 複数行展開 (02cd780)、#115.1.8 印刷 PDF/Markdown プレビュー背景 (dc97e7c)。第三者レビュー3回の指摘を修正 (9a6951a): bash 代入・演算子隣接 $var、複数行算術と展開閉鎖後算術、$'...'/バッククォートネスト、展開継続行の heredoc 判定、Perl `}` 後 %/*・@{$ref}、PDF printOption 3 前景補正、docs 同期。616 passed、fmt/clippy/deny/audit clean、CI run 52501743462 全ジョブ success。D ドライブを CARGO_TARGET_DIR=/mnt/d/Temp/notepadpp_rs/target で使用（8.4GB、TMPDIR は D にしない）。残差: Perl 文字列内補間、bash 複数 heredoc、CSS 以外の専用レクサー状態（YAML 等）、HTML/XML = 既定色。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.9 bash 複数 heredoc 同時進行 (worktree task-115-1-bash-heredoc-queue)、#115.1.10 Perl 文字列・ヒアドキュメント内変数補間 (task-115-1-perl-interpolation)、#115.1.11 YAML 専用レクサー状態 (task-115-1-yaml-lexer)。実装後にレビューして main へ cherry-pick 予定。
   > 並行作業を追加開始: #115.1.12 JSON 専用レクサー状態 (worktree task-115-1-json-lexer)。既存の #115.1.9〜#115.1.11 と並行で実装し、レビュー後に main へ cherry-pick 予定。
+  > 並行 4 タスクを main へ統合: #115.1.9 bash 複数 heredoc キュー (dddf03b)、#115.1.10 Perl 文字列内補間 (78cde69)、#115.1.11 YAML 専用レクサー (abd0108)、#115.1.12 JSON/JSON5 専用レクサー (ca2007e)。cherry-pick 時に YAML/JSON の TokenKind::Error 重複を共通 Error に統合（fallback 0xCC0000）。640 passed、fmt/clippy clean、docs 同期済み。レビュー/CI 確認中。残差: Perl 旧式パッケージ区切り・複数行 quote-like 一部、CSS 以外のその他の専用レクサー状態、印刷 PDF の等幅グリッド近似、HTML/XML = は上流準拠の既定色。タスク #115.1 は継続中。
 
 ## done
 
@@ -474,6 +467,18 @@
 - [x] `#115.1.008` 印刷 PDF と Markdown プレビューへ明示的背景色を反映
   > worktree task-115-1-bg-media で実装中。エディター限定だった明示的 bgColor 描画を印刷と Markdown プレビューへ広げる。
   > 印刷 PDF/Markdown プレビューの明示的背景色反映を main へ統合（レビュー修正含む） commit: dc97e7c commit: 9a6951a
+- [x] `#115.1.009` bash の複数 heredoc 同時進行をサポート
+  > worktree task-115-1-bash-heredoc-queue で実装中。<<A <<B のように複数 heredoc が並ぶ場合に本文を順番に処理する。
+  > bash 複数 heredoc 同時進行を main へ統合 commit: dddf03b
+- [x] `#115.1.010` Perl の文字列・ヒアドキュメント内変数補間を追加
+  > worktree task-115-1-perl-interpolation で実装中。ダブルクォート文字列・バッククォート・ヒアドキュメント・qq/qx 等の変数補間を専用スタイルにする。
+  > Perl 文字列・ヒアドキュメント内変数補間を main へ統合 commit: 78cde69
+- [x] `#115.1.011` YAML 専用レクサー状態を追加
+  > worktree task-115-1-yaml-lexer で実装中。LexYAML.cxx に合わせてキー/アンカー/文献マーカー/ブロックスカラー等を色分けする。
+  > YAML 専用レクサー状態を main へ統合 commit: abd0108
+- [x] `#115.1.012` JSON 専用レクサー状態を追加
+  > worktree task-115-1-json-lexer で実装中。LexJSON.cxx に合わせて PROPERTY NAME / ESCAPE SEQUENCE / KEYWORD 等を色分けする。
+  > JSON/JSON5 専用レクサー状態を main へ統合 commit: ca2007e
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
