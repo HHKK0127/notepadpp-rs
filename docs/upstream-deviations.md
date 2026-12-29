@@ -443,7 +443,13 @@
   非補間、%hash / *glob は文字列内で補間しない。補間内でも $Foo::Bar と
   $Foo'Bar'Baz を1変数トークンに分割し、現在の文字列デリミタと同じ ' は区切りに
   しない。上流 LexPerl の InterpolateSegment は変数部で ' を消費しないため、補間内の
-  旧式区切り対応は本移植の拡張）。複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
+  旧式区切り対応は本移植の拡張）。複数行 quote-like（q / qq / qw / qr / qx / m と
+  2部構成の s / tr / y）は LexState::perl_quote で状態を保持して次行以降も継続し、
+  括弧デリミタのネスト深度・バックスラッシュエスケープ・補間有無を引き継ぎ、1部目が
+  行末で閉じて2部目が次行に続くケース（s{...} の2部目デリミタが次行、s/.../ の
+  置換部が次行）や両部が複数行にまたがるケース、閉じデリミタ後の同じ行のコードも扱う
+  （reset_embedded_code_state でクリア）。括弧デリミタの1部目と2部目の間にコメントを
+  挟む構文と、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
@@ -571,7 +577,8 @@
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like の一部、
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like は対応済みだが、
+  2部構成リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントなど Perl 固有の細部、
   Shell/Perl のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。

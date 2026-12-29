@@ -760,6 +760,55 @@ pub enum YamlFlowContext {
     Mapping { expect_key: bool },
 }
 
+/// Operator form of an active multi-line Perl quote-like literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerlQuoteOperator {
+    /// Single-part operators (`q`, `qq`, `qw`, `qr`, `qx`, `m`).
+    Single,
+    /// Two-part substitution (`s`).
+    Substitution,
+    /// Two-part transliteration (`tr`, `y`).
+    Transliteration,
+}
+
+/// Which part of a two-part Perl quote-like literal is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerlQuotePart {
+    /// The pattern or first part (`s/pattern/…/`, `tr/…/…/`).
+    First,
+    /// The replacement or second part.
+    Second,
+}
+
+/// Phase of a Perl quote-like literal carried across lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PerlQuotePhase {
+    /// Inside the body of the current part.
+    Body,
+    /// The bracketed first part closed at end of line and the second
+    /// delimiter has not been seen yet.
+    AwaitingSecondDelimiter,
+}
+
+/// Active multi-line Perl quote-like literal (`q{…}`, `qq{…}`, `s/…/…/`).
+///
+/// The state keeps the part, delimiters, bracket nesting depth, and
+/// interpolation style so the literal continues on the next line and closes
+/// at the matching delimiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerlQuoteState {
+    operator: PerlQuoteOperator,
+    phase: PerlQuotePhase,
+    part: PerlQuotePart,
+    open: char,
+    open_nest: Option<char>,
+    close: char,
+    depth: usize,
+    literal_kind: TokenKind,
+    var_kind: Option<TokenKind>,
+    is_pattern: bool,
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -862,6 +911,8 @@ pub struct LexState {
     /// PowerShell: active here-string delimiter (`"` for `@"…"@`, `'` for
     /// `@'…'@`).
     pub powershell_here_quote: Option<char>,
+    /// Perl: active multi-line quote-like literal, if any.
+    pub perl_quote: Option<PerlQuoteState>,
 }
 
 impl LexState {
@@ -901,6 +952,7 @@ impl LexState {
         self.cmake_bracket_comment = None;
         self.cmake_comment_continue = false;
         self.powershell_here_quote = None;
+        self.perl_quote = None;
     }
 }
 
@@ -1438,6 +1490,23 @@ impl Lexer {
                     }
                 }
                 return (tokens, state);
+            }
+            // Continue a multi-line Perl quote-like literal (`q{...}`,
+            // `s/.../.../`) from a previous line.
+            if self.perl_quote
+                && let Some(mut quote) = state.perl_quote.take()
+            {
+                let base = tokens.len();
+                let (end, finished) = emit_perl_quote_like(&chars, 0, 0, &mut quote, &mut tokens);
+                if !matches!(quote.operator, PerlQuoteOperator::Single) {
+                    merge_adjacent_same_tokens(&mut tokens, base);
+                }
+                if !finished {
+                    state.perl_quote = Some(quote);
+                }
+                i = end;
+                prev_value = true;
+                continue;
             }
             // Continue a bash `$(...)` / `${...}` expansion from a previous
             // line. The continuation stays one token of the outer type until
@@ -2246,7 +2315,9 @@ impl Lexer {
                     continue;
                 }
                 // Perl quote-like literals (`q{…}`, `qq{…}`, `qw{…}`,
-                // `qr{…}`, `m{…}`, and two-part `s///`, `tr///`, `y///`).
+                // `qr{…}`, `qx{…}`, `m{…}`, and two-part `s///`, `tr///`,
+                // `y///`). Literals left open at end of line carry state to
+                // the next line.
                 if self.perl_quote
                     && matches!(
                         word.as_str(),
@@ -2255,100 +2326,51 @@ impl Lexer {
                     && j < n
                     && !chars[j].is_alphanumeric()
                     && !chars[j].is_whitespace()
-                    && let Some(mut end) = scan_delimited(&chars, j + 1, chars[j])
                 {
+                    let operator = match word.as_str() {
+                        "s" => PerlQuoteOperator::Substitution,
+                        "tr" | "y" => PerlQuoteOperator::Transliteration,
+                        _ => PerlQuoteOperator::Single,
+                    };
                     let open = chars[j];
-                    let mut first_end = end;
-                    let mut second = None;
-                    if matches!(word.as_str(), "s" | "tr" | "y") && end < n {
-                        let nested = matches!(open, '(' | '[' | '{' | '<');
-                        let (s2, d2) = if nested
-                            && !chars[end].is_alphanumeric()
-                            && !chars[end].is_whitespace()
-                        {
-                            (end + 1, chars[end])
-                        } else {
-                            (end, open)
-                        };
-                        if let Some(e2) = scan_delimited(&chars, s2, d2) {
-                            first_end = end;
-                            second = Some((s2, d2));
-                            end = e2;
-                        }
-                    }
                     let literal_kind = if matches!(word.as_str(), "qr" | "m") {
                         TokenKind::Regex
                     } else {
                         TokenKind::String
                     };
-                    if word == "s" {
-                        let base = tokens.len();
-                        let var_kind = TokenKind::PerlVarInRegexSubstitution;
-                        let (open1, close1) = perl_delimiter_pair(open);
-                        if open != '\'' {
-                            emit_perl_interpolated_region(
-                                &chars,
-                                i,
-                                j + 1,
-                                first_end,
-                                Some((open1, close1)),
-                                PerlInterpolation {
-                                    var_kind,
-                                    literal_kind,
-                                    is_pattern: true,
-                                },
-                                &mut tokens,
-                            );
-                        } else if first_end > i {
-                            tokens.push(Token::new(i, first_end, literal_kind));
-                        }
-                        if let Some((s2, d2)) = second {
-                            if d2 != '\'' {
-                                let (open2, close2) = perl_delimiter_pair(d2);
-                                emit_perl_interpolated_region(
-                                    &chars,
-                                    first_end,
-                                    s2,
-                                    end,
-                                    Some((open2, close2)),
-                                    PerlInterpolation {
-                                        var_kind,
-                                        literal_kind,
-                                        is_pattern: false,
-                                    },
-                                    &mut tokens,
-                                );
-                            } else if end > first_end {
-                                tokens.push(Token::new(first_end, end, literal_kind));
-                            }
-                        }
+                    let (var_kind, is_pattern) = match word.as_str() {
+                        "s" => (
+                            (open != '\'').then_some(TokenKind::PerlVarInRegexSubstitution),
+                            true,
+                        ),
+                        "tr" | "y" => (None, false),
+                        "qq" => (Some(TokenKind::PerlVarInStringQq), false),
+                        "qx" if open != '\'' => (Some(TokenKind::PerlVarInStringQx), false),
+                        "qr" if open != '\'' => (Some(TokenKind::PerlVarInStringQr), true),
+                        "m" if open != '\'' => (Some(TokenKind::PerlVarInRegex), true),
+                        _ => (None, false),
+                    };
+                    let (open_nest, close) = perl_delimiter_pair(open);
+                    let mut quote = PerlQuoteState {
+                        operator,
+                        phase: PerlQuotePhase::Body,
+                        part: PerlQuotePart::First,
+                        open,
+                        open_nest,
+                        close,
+                        depth: 1,
+                        literal_kind,
+                        var_kind,
+                        is_pattern,
+                    };
+                    let base = tokens.len();
+                    let (end, finished) =
+                        emit_perl_quote_like(&chars, i, j + 1, &mut quote, &mut tokens);
+                    if !matches!(operator, PerlQuoteOperator::Single) {
                         merge_adjacent_same_tokens(&mut tokens, base);
-                    } else {
-                        let interpolated = match word.as_str() {
-                            "qq" => Some((TokenKind::PerlVarInStringQq, false)),
-                            "qx" if open != '\'' => Some((TokenKind::PerlVarInStringQx, false)),
-                            "qr" if open != '\'' => Some((TokenKind::PerlVarInStringQr, true)),
-                            "m" if open != '\'' => Some((TokenKind::PerlVarInRegex, true)),
-                            _ => None,
-                        };
-                        if let Some((var_kind, is_pattern)) = interpolated {
-                            let (open_nest, close) = perl_delimiter_pair(open);
-                            emit_perl_interpolated_region(
-                                &chars,
-                                i,
-                                j + 1,
-                                end,
-                                Some((open_nest, close)),
-                                PerlInterpolation {
-                                    var_kind,
-                                    literal_kind,
-                                    is_pattern,
-                                },
-                                &mut tokens,
-                            );
-                        } else {
-                            tokens.push(Token::new(i, end, literal_kind));
-                        }
+                    }
+                    if !finished {
+                        state.perl_quote = Some(quote);
                     }
                     i = end;
                     prev_value = true;
@@ -7884,6 +7906,194 @@ fn scan_perl_interpolated_variable(
     None
 }
 
+/// Styling for one part of a Perl quote-like literal.
+#[derive(Clone, Copy)]
+struct PerlScanStyle {
+    literal_kind: TokenKind,
+    var_kind: Option<TokenKind>,
+    is_pattern: bool,
+}
+
+/// Delimiter scan parameters for a Perl quote-like literal part.
+#[derive(Clone, Copy)]
+struct PerlDelimitedScan {
+    open_nest: Option<char>,
+    close: char,
+    depth: usize,
+    style: PerlScanStyle,
+}
+
+/// Emit tokens for a delimited Perl quote-like region. Starts at
+/// `content_start` with the given nesting `depth`, splits out interpolated
+/// variables using `style` when enabled, and returns `(end, closed, depth)`.
+fn emit_perl_delimited_region(
+    chars: &[char],
+    literal_start: usize,
+    content_start: usize,
+    limit: usize,
+    scan: PerlDelimitedScan,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool, usize) {
+    let limit = limit.min(chars.len());
+    let mut literal_start = literal_start;
+    let mut j = content_start.min(limit);
+    let mut depth = scan.depth.max(1);
+    while j < limit {
+        let c = chars[j];
+        if c == '\\' {
+            j = (j + 2).min(limit);
+            continue;
+        }
+        if c == scan.close {
+            depth = depth.saturating_sub(1);
+            j += 1;
+            if depth == 0 {
+                if j > literal_start {
+                    tokens.push(Token::new(literal_start, j, scan.style.literal_kind));
+                }
+                return (j, true, 0);
+            }
+            continue;
+        }
+        if scan.open_nest == Some(c) {
+            depth = depth.saturating_add(1);
+            j += 1;
+            continue;
+        }
+        if let Some(var_kind) = scan.style.var_kind
+            && (c == '$' || c == '@')
+            && let Some(end) = scan_perl_interpolated_variable(
+                chars,
+                j,
+                limit,
+                scan.style.is_pattern,
+                if depth == 1 { Some(scan.close) } else { None },
+            )
+        {
+            if j > literal_start {
+                tokens.push(Token::new(literal_start, j, scan.style.literal_kind));
+            }
+            tokens.push(Token::new(j, end, var_kind));
+            j = end;
+            literal_start = j;
+            continue;
+        }
+        j += 1;
+    }
+    if limit > literal_start {
+        tokens.push(Token::new(literal_start, limit, scan.style.literal_kind));
+    }
+    (limit, false, depth)
+}
+
+/// Emit tokens for an active Perl quote-like literal, advancing through the
+/// first and (for `s`/`tr`/`y`) second part on `chars`. `literal_start` is the
+/// start of the token span on this line and `content_start` is where scanning
+/// of the current part begins. Returns `(end, finished)`; `finished` is true
+/// when the final closing delimiter was reached.
+fn emit_perl_quote_like(
+    chars: &[char],
+    mut literal_start: usize,
+    mut content_start: usize,
+    state: &mut PerlQuoteState,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let n = chars.len();
+    loop {
+        if state.phase == PerlQuotePhase::AwaitingSecondDelimiter {
+            let mut k = content_start.min(n);
+            while k < n && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= n {
+                return (n, false);
+            }
+            let second_open = chars[k];
+            let (open_nest, close) = perl_delimiter_pair(second_open);
+            state.open = second_open;
+            state.open_nest = open_nest;
+            state.close = close;
+            state.depth = 1;
+            state.part = PerlQuotePart::Second;
+            state.phase = PerlQuotePhase::Body;
+            let (var_kind, is_pattern) = perl_quote_second_part_style(state.operator, second_open);
+            state.var_kind = var_kind;
+            state.is_pattern = is_pattern;
+            literal_start = k;
+            content_start = k + 1;
+        }
+        let style = PerlScanStyle {
+            literal_kind: state.literal_kind,
+            var_kind: state.var_kind,
+            is_pattern: state.is_pattern,
+        };
+        let scan = PerlDelimitedScan {
+            open_nest: state.open_nest,
+            close: state.close,
+            depth: state.depth,
+            style,
+        };
+        let (end, closed, depth) =
+            emit_perl_delimited_region(chars, literal_start, content_start, n, scan, tokens);
+        if !closed {
+            state.depth = depth;
+            return (n, false);
+        }
+        let two_part = state.operator != PerlQuoteOperator::Single;
+        if !two_part || state.part == PerlQuotePart::Second {
+            return (end, true);
+        }
+
+        // The first part closed. For bracketed delimiters (`s{...}`) the
+        // second delimiter is the next non-whitespace character; for other
+        // delimiters it is the same delimiter with no intervening character.
+        if state.open_nest.is_some() {
+            let mut k = end;
+            while k < n && chars[k].is_whitespace() {
+                k += 1;
+            }
+            if k >= n {
+                state.phase = PerlQuotePhase::AwaitingSecondDelimiter;
+                return (n, false);
+            }
+            let second_open = chars[k];
+            let (open_nest, close) = perl_delimiter_pair(second_open);
+            state.open = second_open;
+            state.open_nest = open_nest;
+            state.close = close;
+            state.depth = 1;
+            state.part = PerlQuotePart::Second;
+            let (var_kind, is_pattern) = perl_quote_second_part_style(state.operator, second_open);
+            state.var_kind = var_kind;
+            state.is_pattern = is_pattern;
+            literal_start = end;
+            content_start = k + 1;
+            continue;
+        }
+        let second_open = state.open;
+        state.depth = 1;
+        state.part = PerlQuotePart::Second;
+        let (var_kind, is_pattern) = perl_quote_second_part_style(state.operator, second_open);
+        state.var_kind = var_kind;
+        state.is_pattern = is_pattern;
+        literal_start = end;
+        content_start = end;
+    }
+}
+
+/// Interpolation style for the second part of a two-part Perl literal.
+fn perl_quote_second_part_style(
+    operator: PerlQuoteOperator,
+    delimiter: char,
+) -> (Option<TokenKind>, bool) {
+    match operator {
+        PerlQuoteOperator::Substitution if delimiter != '\'' => {
+            (Some(TokenKind::PerlVarInRegexSubstitution), false)
+        }
+        _ => (None, false),
+    }
+}
+
 /// Delimiter pair for a Perl quote-like literal: `(open_for_nesting, close)`.
 fn perl_delimiter_pair(open: char) -> (Option<char>, char) {
     match open {
@@ -12117,6 +12327,245 @@ mod tests {
         assert_eq!(
             vars(r#"my $qq = qq{a \} $name};"#),
             vec![(TokenKind::PerlVarInStringQq, "$name".to_string())]
+        );
+    }
+
+    #[test]
+    fn perl_multiline_quote_like_literals_keep_state() {
+        let perl = lexer("perl");
+        for (word, kind) in [
+            ("q", TokenKind::String),
+            ("qq", TokenKind::String),
+            ("qw", TokenKind::String),
+            ("qr", TokenKind::Regex),
+            ("qx", TokenKind::String),
+            ("m", TokenKind::Regex),
+        ] {
+            let line1 = format!("my $x = {word}{{line1");
+            let (tokens, state) = perl.tokenize_line(&line1, LexState::default());
+            assert!(state.perl_quote.is_some(), "{word}: {state:?}");
+            assert!(
+                token_texts(&line1, &tokens).contains(&(kind, format!("{word}{{line1"))),
+                "{word}: {tokens:?}"
+            );
+            let line2 = "line2};";
+            let (tokens, state) = perl.tokenize_line(line2, state);
+            assert!(state.perl_quote.is_none(), "{word}: {state:?}");
+            let texts = token_texts(line2, &tokens);
+            assert!(
+                texts.contains(&(kind, "line2}".to_string())),
+                "{word}: {texts:?}"
+            );
+            assert!(
+                texts.contains(&(TokenKind::Operator, ";".to_string())),
+                "{word}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn perl_multiline_quote_like_nesting_escapes_and_interpolation() {
+        let perl = lexer("perl");
+        // Bracket nesting spans lines; interpolation splits continuation lines.
+        let (tokens, state) = perl.tokenize_line("my $s = qq{outer {", LexState::default());
+        assert!(state.perl_quote.is_some());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::String));
+        let line2 = "inner $name }";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(
+            state.perl_quote.is_some(),
+            "nested open brace keeps literal open"
+        );
+        assert_eq!(
+            token_texts(line2, &tokens),
+            vec![
+                (TokenKind::String, "inner ".to_string()),
+                (TokenKind::PerlVarInStringQq, "$name".to_string()),
+                (TokenKind::String, " }".to_string()),
+            ]
+        );
+        let line3 = "end} tail;";
+        let (tokens, state) = perl.tokenize_line(line3, state);
+        assert!(state.perl_quote.is_none());
+        let texts = token_texts(line3, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "end}".to_string())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Operator, ";".to_string())),
+            "{texts:?}"
+        );
+
+        // Escaped delimiters do not close or open nested delimiters.
+        let (_, state) = perl.tokenize_line(r"my $s = qq{hello \}", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let line = "world} tail;";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(state.perl_quote.is_none());
+        assert!(
+            token_texts(line, &tokens).contains(&(TokenKind::String, "world}".to_string())),
+            "{tokens:?}"
+        );
+        let (_, state) = perl.tokenize_line(r"my $s = q{a \{", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let line = "b} tail;";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(
+            state.perl_quote.is_none(),
+            "escaped open brace does not nest"
+        );
+        assert!(
+            token_texts(line, &tokens).contains(&(TokenKind::String, "b}".to_string())),
+            "{tokens:?}"
+        );
+
+        // Non-interpolating forms keep the text literal on continuation lines.
+        let (_, state) = perl.tokenize_line("my $q = q{literal $x", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let line = "still $y and @z};";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(state.perl_quote.is_none());
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "still $y and @z}".to_string())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().all(|(kind, _)| !matches!(
+                kind,
+                TokenKind::PerlVarInString | TokenKind::PerlScalar | TokenKind::PerlArray
+            )),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn perl_multiline_two_part_quote_like_literals() {
+        let perl = lexer("perl");
+        // Same delimiter: the first part closes at end of line and the
+        // replacement continues on the next line.
+        let line1 = "$x =~ s/foo/";
+        let (tokens, state) = perl.tokenize_line(line1, LexState::default());
+        assert!(state.perl_quote.is_some());
+        assert!(
+            token_texts(line1, &tokens).contains(&(TokenKind::String, "s/foo/".to_string())),
+            "{tokens:?}"
+        );
+        let line2 = "bar/g;";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_none());
+        let texts = token_texts(line2, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "bar/".to_string())),
+            "{texts:?}"
+        );
+
+        // Bracketed first part closed at end of line: the second delimiter
+        // is taken from the next line.
+        let line1 = "$x =~ s{foo}";
+        let (tokens, state) = perl.tokenize_line(line1, LexState::default());
+        assert!(state.perl_quote.is_some());
+        assert!(
+            token_texts(line1, &tokens).contains(&(TokenKind::String, "s{foo}".to_string())),
+            "{tokens:?}"
+        );
+        let line2 = "{bar}g;";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_none());
+        assert!(
+            token_texts(line2, &tokens).contains(&(TokenKind::String, "{bar}".to_string())),
+            "{tokens:?}"
+        );
+
+        // Both parts span multiple lines.
+        let (_, state) = perl.tokenize_line("my $x = s{first", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let line2 = "part}";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_some(), "awaiting second delimiter");
+        assert!(
+            token_texts(line2, &tokens).contains(&(TokenKind::String, "part}".to_string())),
+            "{tokens:?}"
+        );
+        let line3 = "{second";
+        let (tokens, state) = perl.tokenize_line(line3, state);
+        assert!(state.perl_quote.is_some());
+        assert!(
+            token_texts(line3, &tokens).contains(&(TokenKind::String, "{second".to_string())),
+            "{tokens:?}"
+        );
+        let line4 = "part};";
+        let (tokens, state) = perl.tokenize_line(line4, state);
+        assert!(state.perl_quote.is_none());
+        let texts = token_texts(line4, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "part}".to_string())),
+            "{texts:?}"
+        );
+
+        // Substitution patterns and replacements interpolate across lines.
+        let sub_vars = |line: &str, tokens: &[Token]| -> Vec<(TokenKind, String)> {
+            token_texts(line, tokens)
+                .into_iter()
+                .filter(|(kind, _)| *kind == TokenKind::PerlVarInRegexSubstitution)
+                .collect()
+        };
+        let line1 = "$x =~ s/$pat/";
+        let (tokens, state) = perl.tokenize_line(line1, LexState::default());
+        assert!(state.perl_quote.is_some());
+        assert_eq!(
+            sub_vars(line1, &tokens),
+            vec![(TokenKind::PerlVarInRegexSubstitution, "$pat".to_string())]
+        );
+        let line2 = "$rep/g;";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_none());
+        assert_eq!(
+            sub_vars(line2, &tokens),
+            vec![(TokenKind::PerlVarInRegexSubstitution, "$rep".to_string())]
+        );
+
+        // tr / y do not interpolate and also continue across lines.
+        for op in ["tr", "y"] {
+            let line1 = format!("{op}/a-z/");
+            let (tokens, state) = perl.tokenize_line(&line1, LexState::default());
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            assert!(
+                token_texts(&line1, &tokens).contains(&(TokenKind::String, format!("{op}/a-z/"))),
+                "{op}: {tokens:?}"
+            );
+            let line2 = "A-Z/;";
+            let (tokens, state) = perl.tokenize_line(line2, state);
+            assert!(state.perl_quote.is_none(), "{op}: {state:?}");
+            let texts = token_texts(line2, &tokens);
+            assert!(
+                texts.contains(&(TokenKind::String, "A-Z/".to_string())),
+                "{op}: {texts:?}"
+            );
+            assert!(
+                texts
+                    .iter()
+                    .all(|(kind, _)| *kind != TokenKind::PerlVarInRegexSubstitution),
+                "{op}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn perl_multiline_quote_like_state_resets_for_embedded_markup() {
+        let perl = lexer("perl");
+        let (_, mut state) = perl.tokenize_line("my $x = q{open", LexState::default());
+        assert!(state.perl_quote.is_some());
+        state.reset_embedded_code_state();
+        assert!(state.perl_quote.is_none());
+        let line = "my $y = 1;";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(state.perl_quote.is_none());
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.iter().any(|(kind, _)| *kind == TokenKind::PerlScalar),
+            "{texts:?}"
         );
     }
 
