@@ -7335,8 +7335,9 @@ fn scan_d_token_string(chars: &[char], delim_at: usize) -> Option<usize> {
 }
 
 /// Scan a Perl package-qualified identifier at `start` (`name`, `Foo::Bar`,
-/// or `::Foo`). Returns the end index, or `None` when no identifier starts
-/// there.
+/// `Foo'Bar` legacy separator, or `::Foo`). Returns the end index, or `None`
+/// when no identifier starts there. A separator is only consumed when an
+/// identifier segment follows, so a trailing `'` stays a quote delimiter.
 fn scan_perl_qualified_identifier(chars: &[char], start: usize) -> Option<usize> {
     let n = chars.len();
     let mut j = start;
@@ -7353,16 +7354,22 @@ fn scan_perl_qualified_identifier(chars: &[char], start: usize) -> Option<usize>
         j += 1;
     }
     loop {
-        if chars.get(j) == Some(&':')
-            && chars.get(j + 1) == Some(&':')
-            && chars.get(j + 2).is_some_and(|ch| is_ident_start(*ch))
-        {
-            j += 3;
-            while j < n && is_ident_continue(chars[j]) {
-                j += 1;
-            }
+        let separator_len = if chars.get(j) == Some(&':') && chars.get(j + 1) == Some(&':') {
+            2
+        } else if chars.get(j) == Some(&'\'') {
+            1
         } else {
             break;
+        };
+        if !chars
+            .get(j + separator_len)
+            .is_some_and(|ch| is_ident_start(*ch))
+        {
+            break;
+        }
+        j += separator_len + 1;
+        while j < n && is_ident_continue(chars[j]) {
+            j += 1;
         }
     }
     Some(j)
@@ -7600,6 +7607,24 @@ fn scan_perl_interpolated_variable(
             s += 1;
             while s < limit && is_ident_continue(chars[s]) {
                 s += 1;
+            }
+            // Package-qualified segments (`$Foo::Bar`, legacy `$Foo'Bar`).
+            // Do not consume a `'` that is the active string delimiter.
+            loop {
+                let separator_len = if s + 1 < limit && chars[s] == ':' && chars[s + 1] == ':' {
+                    2
+                } else if s < limit && chars[s] == '\'' && closing != Some('\'') {
+                    1
+                } else {
+                    break;
+                };
+                if !(s + separator_len < limit && is_ident_start(chars[s + separator_len])) {
+                    break;
+                }
+                s += separator_len + 1;
+                while s < limit && is_ident_continue(chars[s]) {
+                    s += 1;
+                }
             }
             word = true;
         } else if braces && s == i + 2 && chars[s].is_ascii_digit() {
@@ -11257,6 +11282,75 @@ mod tests {
     }
 
     #[test]
+    fn perl_legacy_package_separator_variables() {
+        let perl = lexer("perl");
+        let kinds = tokens_of(
+            &perl,
+            "my ($Foo'Bar, @Foo'Bar, %Foo'Bar, *Foo'Bar, $Foo'Bar'Baz, $Foo::Bar'Baz) = @_;",
+        );
+        for (kind, text) in [
+            (TokenKind::PerlScalar, "$Foo'Bar"),
+            (TokenKind::PerlArray, "@Foo'Bar"),
+            (TokenKind::PerlHash, "%Foo'Bar"),
+            (TokenKind::PerlSymbolTable, "*Foo'Bar"),
+            (TokenKind::PerlScalar, "$Foo'Bar'Baz"),
+            (TokenKind::PerlScalar, "$Foo::Bar'Baz"),
+        ] {
+            assert!(
+                kinds.contains(&(kind, text.to_string())),
+                "{text}: {kinds:?}"
+            );
+        }
+
+        // Combined with array last-index, dereference, and leading package
+        // separator forms.
+        let kinds = tokens_of(
+            &perl,
+            "my @x = ($#Foo'Bar, @$Foo'Bar, %$Foo::Bar'Baz, *$Main'Glob);",
+        );
+        for (kind, text) in [
+            (TokenKind::PerlScalar, "$#Foo'Bar"),
+            (TokenKind::PerlArray, "@$Foo'Bar"),
+            (TokenKind::PerlHash, "%$Foo::Bar'Baz"),
+            (TokenKind::PerlSymbolTable, "*$Main'Glob"),
+        ] {
+            assert!(
+                kinds.contains(&(kind, text.to_string())),
+                "{text}: {kinds:?}"
+            );
+        }
+
+        // A standalone trailing quote is not part of the variable name.
+        let kinds = tokens_of(&perl, "my $x' = 1;");
+        assert!(
+            kinds.contains(&(TokenKind::PerlScalar, "$x".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::PerlScalar && text == "$x'"),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&perl, "$x = 'str';");
+        assert!(
+            kinds.contains(&(TokenKind::PerlScalar, "$x".to_string())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::String, "'str'".to_string())),
+            "{kinds:?}"
+        );
+
+        // The special `$'` scalar remains a single two-character variable.
+        let kinds = tokens_of(&perl, "my @s = ($', $x);");
+        assert!(
+            kinds.contains(&(TokenKind::PerlScalar, "$'".to_string())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
     fn perl_variables_not_highlighted_in_literals() {
         let perl = lexer("perl");
         let is_perl_var = |kind: TokenKind| {
@@ -11589,6 +11683,118 @@ mod tests {
         assert_eq!(
             vars(r#"my $qq = qq{a \} $name};"#),
             vec![(TokenKind::PerlVarInStringQq, "$name".to_string())]
+        );
+    }
+
+    #[test]
+    fn perl_legacy_package_separator_interpolated_variables() {
+        let perl = lexer("perl");
+        let is_interpolated = |kind: TokenKind| {
+            matches!(
+                kind,
+                TokenKind::PerlVarInString
+                    | TokenKind::PerlVarInBackticks
+                    | TokenKind::PerlVarInHeredocDoubleQuote
+                    | TokenKind::PerlVarInHeredocBacktick
+                    | TokenKind::PerlVarInStringQq
+                    | TokenKind::PerlVarInStringQx
+                    | TokenKind::PerlVarInStringQr
+                    | TokenKind::PerlVarInRegex
+                    | TokenKind::PerlVarInRegexSubstitution
+            )
+        };
+        let vars = |line: &str| -> Vec<(TokenKind, String)> {
+            tokens_of(&perl, line)
+                .into_iter()
+                .filter(|(kind, _)| is_interpolated(*kind))
+                .collect()
+        };
+
+        assert_eq!(
+            vars(r#"my $s = "hi $Foo'Bar and @Baz'Qux'Zed and $Foo::Bar";"#),
+            vec![
+                (TokenKind::PerlVarInString, "$Foo'Bar".to_string()),
+                (TokenKind::PerlVarInString, "@Baz'Qux'Zed".to_string()),
+                (TokenKind::PerlVarInString, "$Foo::Bar".to_string()),
+            ]
+        );
+        // A trailing quote inside a double-quoted string stays literal.
+        assert_eq!(
+            vars(r#"my $s = "$x' tail";"#),
+            vec![(TokenKind::PerlVarInString, "$x".to_string())]
+        );
+        assert_eq!(
+            vars("my $qq = qq{$Foo'Bar'Baz};"),
+            vec![(TokenKind::PerlVarInStringQq, "$Foo'Bar'Baz".to_string())]
+        );
+        assert_eq!(
+            vars("my $qx = qx{ls $Foo'Bar};"),
+            vec![(TokenKind::PerlVarInStringQx, "$Foo'Bar".to_string())]
+        );
+        assert_eq!(
+            vars(r"my $qr = qr/^$Foo'Bar\d+$/;"),
+            vec![(TokenKind::PerlVarInStringQr, "$Foo'Bar".to_string())]
+        );
+        assert_eq!(
+            vars("my $m = m{^$Foo'Bar$};"),
+            vec![(TokenKind::PerlVarInRegex, "$Foo'Bar".to_string())]
+        );
+        assert_eq!(
+            vars("my $re = /^$Foo'Bar$/;"),
+            vec![(TokenKind::PerlVarInRegex, "$Foo'Bar".to_string())]
+        );
+        assert_eq!(
+            vars("$x =~ s/$Foo'Bar/$Baz'Qux/g;"),
+            vec![
+                (
+                    TokenKind::PerlVarInRegexSubstitution,
+                    "$Foo'Bar".to_string()
+                ),
+                (
+                    TokenKind::PerlVarInRegexSubstitution,
+                    "$Baz'Qux".to_string()
+                ),
+            ]
+        );
+
+        // Heredoc bodies interpolate the legacy package separator.
+        let (_, state) = perl.tokenize_line(r#"my $x = <<EOF;"#, LexState::default());
+        assert!(state.heredoc.is_active());
+        let body = r#"hello $Foo'Bar and @Baz'Qux"#;
+        let (tokens, state) = perl.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![
+                (TokenKind::String, "hello ".to_string()),
+                (
+                    TokenKind::PerlVarInHeredocDoubleQuote,
+                    "$Foo'Bar".to_string()
+                ),
+                (TokenKind::String, " and ".to_string()),
+                (
+                    TokenKind::PerlVarInHeredocDoubleQuote,
+                    "@Baz'Qux".to_string()
+                ),
+            ]
+        );
+        let (_, state) = perl.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+
+        // Non-interpolating forms keep the text literal.
+        assert_eq!(vars("my $q = q{$Foo'Bar};"), Vec::new());
+        assert_eq!(vars("my $qw = qw($Foo'Bar);"), Vec::new());
+        let (_, state) = perl.tokenize_line(r#"my $x = <<'EOF';"#, LexState::default());
+        let (tokens, _) = perl.tokenize_line("body $Foo'Bar", state);
+        assert!(
+            tokens.iter().all(|token| !is_interpolated(token.kind)),
+            "{tokens:?}"
+        );
+
+        // When `'` is the active string delimiter it closes the literal rather
+        // than extending the interpolated variable.
+        assert_eq!(
+            vars("my $s = qq'$Foo';"),
+            vec![(TokenKind::PerlVarInStringQq, "$Foo".to_string())]
         );
     }
 

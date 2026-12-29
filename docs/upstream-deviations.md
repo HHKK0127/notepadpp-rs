@@ -430,15 +430,19 @@
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
-  @$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
+  旧式パッケージ区切り $Foo'Bar / @Foo'Bar / %Foo'Bar / *Foo'Bar（複数セグメント
+  $Foo'Bar'Baz や $Foo::Bar'Baz、$#Foo'Bar、@$Foo'Bar 等のデリファレンスを含む。
+  ' の後ろに識別子セグメントが続く場合のみ区切りとして扱い、単独の ' は文字列開始
+  として残す）、@$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
   @{$ref} はシジルのみ ARRAY、${name} はシジルのみ SCALAR（波括弧は演算子）。
   ダブルクォート文字列・バッククォート・補間ヒアドキュメント・qq / qx / qr・
   正規表現 / s/// 内の変数補間を VAR IN STRING / VAR IN BACKTICKS /
   VAR IN HEREDOC DOUBLEQUOTE / VAR IN HEREDOC BACKTICK / VAR IN STRING QQ /
   VAR IN STRING QX / VAR IN STRING QR / VAR IN REGEX / VAR IN REGEX SUBSTITUTION の
   専用スタイルへ分割する（単一引用符・q{} / qw()・単一引用符ヒアドキュメントは
-  非補間、%hash / *glob は文字列内で補間しない）。旧式パッケージ区切り $Foo'Bar、
-  複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
+  非補間、%hash / *glob は文字列内で補間しない。補間内でも $Foo::Bar と
+  $Foo'Bar'Baz を1変数トークンに分割し、現在の文字列デリミタと同じ ' は区切りに
+  しない）。複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias（REFERENCE）、
@@ -547,8 +551,8 @@
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
-  複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like の一部・
+  Shell/Perl のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell は対応済み）は未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
 - bash は展開内の # コメントを CommentLine に分割するが、展開内のバッククォート内コメントとダブルクォート文字列/heredoc 内の展開色分けは未対応。
