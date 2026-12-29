@@ -1417,7 +1417,6 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::AfterLabel => 0x008000,
         TokenKind::Target => 0xFF0000,
         TokenKind::Ideol => 0x000000,
-        TokenKind::Command => 0x0000FF,
         TokenKind::Parameter => 0x8000FF,
         TokenKind::UserDefined => 0x000080,
         TokenKind::WhileDef => 0x0080FF,
@@ -1425,6 +1424,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::IfDef => 0x8000FF,
         TokenKind::MacroDef => 0xFF0000,
         TokenKind::StringD | TokenKind::StringL | TokenKind::StringR => 0x808080,
+        TokenKind::CommentStream | TokenKind::CommentDocKeyword => 0x008000,
+        TokenKind::HereString | TokenKind::HereCharacter => 0x808080,
         TokenKind::Default => default_rgb,
     }
 }
@@ -2362,7 +2363,6 @@ mod tests {
             (TokenKind::AfterLabel, 0x008000),
             (TokenKind::Target, 0xFF0000),
             (TokenKind::Ideol, 0x000000),
-            (TokenKind::Command, 0x0000FF),
             (TokenKind::Parameter, 0x8000FF),
             (TokenKind::UserDefined, 0x000080),
             (TokenKind::WhileDef, 0x0080FF),

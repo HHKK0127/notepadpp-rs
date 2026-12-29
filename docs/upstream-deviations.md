@@ -500,6 +500,17 @@
   文字列は \ エスケープと行末 \ による複数行継続に対応（上流は通常の \ エスケープを
   扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue。
   折りたたみ（fold）と型付き数値（3.14 等）は上流同様に対象外
+- PowerShell: LexerKind::PowerShell / tokenize_powershell を追加し、# 行コメントと
+  <# ... #> コメントストリーム（COMMENT / COMMENT STREAM、<#> は上流同様に開始側の #
+  で閉じる）、コメントストリーム継続行の先頭 .SYNOPSIS 等（type4 の語 → COMMENT DOC
+  KEYWORD）、'...'（CHARACTER）、"..."（STRING、バッククォートエスケープ）、@"..."@ /
+  @'...'@ の here-string（HERE STRING / HERE CHARACTER、LexState::powershell_here_quote
+  で複数行を持ち越し、行頭列 0 の閉じ記号のみ認識）、$var（VARIABLE）、数値（NUMBER、
+  上流 IsNumericLiteral 相当）、演算子（OPERATOR）、大小文字無視のキーワードクラス
+  （instre1 → INSTRUCTION WORD、instre2 → CMDLET、type1 → ALIAS、type2 → FUNCTION、
+  type3 → USER KEYWORDS）を色分けする。単一引用符・二重引用符文字列も上流同様に行を
+  またいで状態を保持する。スコープ付き変数 $env:PATH は上流が : で分断するのに対し
+  1 つの VARIABLE にまとめる独自拡張。上流の折りたたみや region コメントは対象外
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -528,7 +539,7 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell は対応済み）は未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
 - bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と

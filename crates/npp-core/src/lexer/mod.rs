@@ -75,7 +75,7 @@ pub enum TokenKind {
     CommentDoc,
     /// A regular-expression literal (JavaScript / TypeScript).
     Regex,
-    /// A function name (currently unused by the tokenizer).
+    /// A function name (PowerShell `FUNCTION` word list).
     Function,
     /// A markup tag name (`<div`, `<div>`).
     Tag,
@@ -208,7 +208,7 @@ pub enum TokenKind {
     Label,
     /// A batch hide symbol (`@` at the start of a command).
     HideSymbol,
-    /// A batch external command or program name.
+    /// A batch external command or CMake command name (`COMMAND`).
     Command,
     /// Batch text following a label (`:label rest`).
     AfterLabel,
@@ -222,8 +222,6 @@ pub enum TokenKind {
     Assignment,
     /// A Properties/INI `@` default-value marker at the start of a line.
     DefVal,
-    /// A CMake command name (`COMMAND`).
-    Command,
     /// A CMake keyword parameter (`PARAMETER`, from `instre2`).
     Parameter,
     /// A CMake user-defined word (`USER DEFINED`, from `type1`).
@@ -242,6 +240,14 @@ pub enum TokenKind {
     StringL,
     /// A CMake single-quoted string (`STRING R`).
     StringR,
+    /// A PowerShell comment stream block (`<# ... #>`).
+    CommentStream,
+    /// A PowerShell comment-based help keyword (`.SYNOPSIS`).
+    CommentDocKeyword,
+    /// A PowerShell double-quoted here-string (`@"..."@`).
+    HereString,
+    /// A PowerShell single-quoted here-string (`@'...'@`).
+    HereCharacter,
 }
 
 impl TokenKind {
@@ -291,8 +297,16 @@ impl TokenKind {
                 "KEYWORD 2",
                 "KEYWORD",
                 "KEYWORDS",
+                "CMDLET",
             ],
-            TokenKind::Type => &["TYPE WORD", "TYPES", "TYPE", "KEYWORDS", "REC PKG FUNCTION"],
+            TokenKind::Type => &[
+                "TYPE WORD",
+                "TYPES",
+                "TYPE",
+                "KEYWORDS",
+                "REC PKG FUNCTION",
+                "ALIAS",
+            ],
             TokenKind::Type2 => &[
                 "DIRECTIVE",
                 "KEYWORDS 3",
@@ -308,6 +322,7 @@ impl TokenKind {
                 "KEYWORD 4",
                 "TYPE WORD",
                 "KEYWORDS",
+                "USER KEYWORDS",
             ],
             TokenKind::Type4 => &[
                 "EXT INSTRUCTION",
@@ -506,7 +521,6 @@ impl TokenKind {
             TokenKind::Section => &["SECTION"],
             TokenKind::Assignment => &["ASSIGNMENT"],
             TokenKind::DefVal => &["DEFVAL"],
-            TokenKind::Command => &["COMMAND"],
             TokenKind::Parameter => &["PARAMETER"],
             TokenKind::UserDefined => &["USER DEFINED"],
             TokenKind::WhileDef => &["WHILEDEF"],
@@ -516,6 +530,10 @@ impl TokenKind {
             TokenKind::StringD => &["STRING D"],
             TokenKind::StringL => &["STRING L"],
             TokenKind::StringR => &["STRING R"],
+            TokenKind::CommentStream => &["COMMENT STREAM"],
+            TokenKind::CommentDocKeyword => &["COMMENT DOC KEYWORD"],
+            TokenKind::HereString => &["HERE STRING"],
+            TokenKind::HereCharacter => &["HERE CHARACTER"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -817,6 +835,9 @@ pub struct LexState {
     /// CMake: a `#` line comment continues on the next line because this one
     /// ended with a backslash.
     pub cmake_comment_continue: bool,
+    /// PowerShell: active here-string delimiter (`"` for `@"…"@`, `'` for
+    /// `@'…'@`).
+    pub powershell_here_quote: Option<char>,
 }
 
 impl LexState {
@@ -854,6 +875,7 @@ impl LexState {
         self.batch_continued_line = false;
         self.cmake_bracket_comment = None;
         self.cmake_comment_continue = false;
+        self.powershell_here_quote = None;
     }
 }
 
@@ -886,6 +908,8 @@ pub enum LexerKind {
     Yaml,
     /// JSON / JSON5: property names, strings with escapes, JSON-LD keywords.
     Json,
+    /// PowerShell: comments, here-strings, variables, cmdlets/keywords.
+    PowerShell,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1247,6 +1271,7 @@ impl Lexer {
             LexerKind::Make => self.tokenize_make(line, state),
             LexerKind::Batch => self.tokenize_batch(line, state),
             LexerKind::Cmake => self.tokenize_cmake(line, state),
+            LexerKind::PowerShell => self.tokenize_powershell(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4992,6 +5017,270 @@ impl Lexer {
         }
         None
     }
+
+    /// Tokenize one PowerShell line following Lexilla's `LexPowerShell`.
+    ///
+    /// `#` line comments, `<# ... #>` comment stream blocks, comment-based
+    /// help keywords (`.SYNOPSIS`), single/double-quoted strings (both may
+    /// span lines), here-strings (`HERE STRING` / `HERE CHARACTER`, closed by
+    /// a delimiter at column 0), `$variables`, numbers, operators and
+    /// case-insensitive keyword classes (`INSTRUCTION WORD`, `CMDLET`,
+    /// `ALIAS`, `FUNCTION`, `USER KEYWORDS`) are distinguished.
+    fn tokenize_powershell(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        let end = chars
+            .iter()
+            .rposition(|ch| !matches!(ch, '\r' | '\n'))
+            .map_or(0, |pos| pos + 1);
+        chars.truncate(end);
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+
+        // Continue a here-string from the previous line; its closing delimiter
+        // must start at column 0.
+        if let Some(quote) = state.powershell_here_quote {
+            let kind = powershell_here_kind(quote);
+            if n >= 2 && chars[0] == quote && chars[1] == '@' {
+                tokens.push(Token::new(0, 2, kind));
+                state.powershell_here_quote = None;
+                i = 2;
+            } else {
+                if n > 0 {
+                    tokens.push(Token::new(0, n, kind));
+                }
+                return (tokens, state);
+            }
+        }
+
+        // Continue a single/double-quoted string from the previous line.
+        if let Some(quote) = state.in_string {
+            match quote {
+                '"' => {
+                    let (end, closed) = scan_powershell_double_string(&chars, 0);
+                    if end > 0 {
+                        tokens.push(Token::new(0, end, TokenKind::String));
+                    }
+                    if !closed {
+                        return (tokens, state);
+                    }
+                    state.in_string = None;
+                    i = end;
+                }
+                '\'' => {
+                    let (end, closed) = scan_powershell_single_string(&chars, 0);
+                    if end > 0 {
+                        tokens.push(Token::new(0, end, TokenKind::Char));
+                    }
+                    if !closed {
+                        return (tokens, state);
+                    }
+                    state.in_string = None;
+                    i = end;
+                }
+                _ => state.in_string = None,
+            }
+        }
+
+        // Continue a `<# ... #>` comment stream from the previous line.
+        if state.in_block_comment {
+            let mut ws = 0usize;
+            while ws < n && matches!(chars[ws], ' ' | '\t') {
+                ws += 1;
+            }
+            if chars.get(ws) == Some(&'.')
+                && chars
+                    .get(ws + 1)
+                    .is_some_and(|ch| powershell_is_word_char(*ch))
+            {
+                let mut key_end = ws + 2;
+                while key_end < n && powershell_is_word_char(chars[key_end]) {
+                    key_end += 1;
+                }
+                let word: String = chars[ws + 1..key_end].iter().collect();
+                let kind = if self.types4.contains(&word.to_ascii_lowercase()) {
+                    TokenKind::CommentDocKeyword
+                } else {
+                    TokenKind::CommentStream
+                };
+                if ws > 0 {
+                    tokens.push(Token::new(0, ws, TokenKind::CommentStream));
+                }
+                tokens.push(Token::new(ws, key_end, kind));
+                i = key_end;
+            } else {
+                i = 0;
+            }
+            if let Some(pos) = find_seq(&chars, i, "#>") {
+                let close_end = pos + 2;
+                if close_end > i {
+                    tokens.push(Token::new(i, close_end, TokenKind::CommentStream));
+                }
+                state.in_block_comment = false;
+                i = close_end;
+            } else {
+                if n > i {
+                    tokens.push(Token::new(i, n, TokenKind::CommentStream));
+                }
+                return (tokens, state);
+            }
+        }
+
+        while i < n {
+            let c = chars[i];
+            if matches!(c, ' ' | '\t') {
+                i += 1;
+                continue;
+            }
+            if c == '#' {
+                tokens.push(Token::new(i, n, TokenKind::Comment));
+                break;
+            }
+            if c == '<' && chars.get(i + 1) == Some(&'#') {
+                if let Some(pos) = find_seq(&chars, i + 1, "#>") {
+                    let close_end = pos + 2;
+                    tokens.push(Token::new(i, close_end, TokenKind::CommentStream));
+                    i = close_end;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::CommentStream));
+                    state.in_block_comment = true;
+                    return (tokens, state);
+                }
+                continue;
+            }
+            if c == '"' {
+                let (end, closed) = scan_powershell_double_string(&chars, i + 1);
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                if !closed {
+                    state.in_string = Some('"');
+                    return (tokens, state);
+                }
+                continue;
+            }
+            if c == '\'' {
+                let (end, closed) = scan_powershell_single_string(&chars, i + 1);
+                tokens.push(Token::new(i, end, TokenKind::Char));
+                i = end;
+                if !closed {
+                    state.in_string = Some('\'');
+                    return (tokens, state);
+                }
+                continue;
+            }
+            if c == '@' && matches!(chars.get(i + 1).copied(), Some('"') | Some('\'')) {
+                let quote = chars[i + 1];
+                tokens.push(Token::new(i, n, powershell_here_kind(quote)));
+                state.powershell_here_quote = Some(quote);
+                return (tokens, state);
+            }
+            if c == '$' {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && powershell_is_word_char(chars[j]) {
+                    j += 1;
+                }
+                // Scope-qualified variables (`$env:PATH`, `$global:x`).
+                while j + 1 < n && chars[j] == ':' && powershell_is_word_char(chars[j + 1]) {
+                    j += 1;
+                    while j < n && powershell_is_word_char(chars[j]) {
+                        j += 1;
+                    }
+                }
+                tokens.push(Token::new(start, j, TokenKind::Variable));
+                i = j;
+                continue;
+            }
+            let prev = i.checked_sub(1).map(|idx| chars[idx]);
+            if c.is_ascii_digit()
+                || (prev != Some('.')
+                    && c == '.'
+                    && chars.get(i + 1).is_some_and(|ch| ch.is_ascii_digit()))
+            {
+                let start = i;
+                let mut j = i + 1;
+                while j < n
+                    && powershell_is_numeric_char(
+                        Some(chars[j - 1]),
+                        chars[j],
+                        chars.get(j + 1).copied(),
+                    )
+                {
+                    j += 1;
+                }
+                if j < n {
+                    let next = chars[j];
+                    let boundary = matches!(next, ' ' | '\t') || powershell_is_operator(next);
+                    if !boundary {
+                        if powershell_is_word_char(next) {
+                            let mut word_end = j + 1;
+                            while word_end < n && powershell_is_word_char(chars[word_end]) {
+                                word_end += 1;
+                            }
+                            let word: String = chars[start..word_end].iter().collect();
+                            let kind = self.powershell_word_kind(&word);
+                            tokens.push(Token::new(start, word_end, kind));
+                            i = word_end;
+                        } else {
+                            tokens.push(Token::new(start, j, TokenKind::Identifier));
+                            i = j;
+                        }
+                        continue;
+                    }
+                }
+                tokens.push(Token::new(start, j, TokenKind::Number));
+                i = j;
+                continue;
+            }
+            if powershell_is_operator(c) {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && powershell_is_operator(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(start, j, TokenKind::Operator));
+                i = j;
+                continue;
+            }
+            if powershell_is_word_char(c) {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && powershell_is_word_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[start..j].iter().collect();
+                let kind = self.powershell_word_kind(&word);
+                tokens.push(Token::new(start, j, kind));
+                i = j;
+                continue;
+            }
+            if c == '`' {
+                i = (i + 2).min(n);
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
+    /// Resolve a PowerShell identifier to its keyword class token, ignoring
+    /// ASCII case like LexPowerShell's lowered word-list lookup.
+    fn powershell_word_kind(&self, word: &str) -> TokenKind {
+        let lower = word.to_ascii_lowercase();
+        if self.keywords.contains(&lower) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(&lower) {
+            TokenKind::Keyword2
+        } else if self.types.contains(&lower) {
+            TokenKind::Type
+        } else if self.types2.contains(&lower) {
+            TokenKind::Function
+        } else if self.types3.contains(&lower) {
+            TokenKind::Type3
+        } else {
+            TokenKind::Identifier
+        }
+    }
 }
 
 /// Batch operator characters (LexBatch `IsBOperator`).
@@ -5293,6 +5582,100 @@ fn cmake_line_continues(chars: &[char]) -> bool {
         .take_while(|&&ch| ch == '\\')
         .count();
     trailing % 2 == 1
+}
+
+/// Token kind for a PowerShell here-string opened with `quote` (`"` or `'`).
+fn powershell_here_kind(quote: char) -> TokenKind {
+    if quote == '"' {
+        TokenKind::HereString
+    } else {
+        TokenKind::HereCharacter
+    }
+}
+
+/// LexPowerShell's `IsAWordChar`: ASCII alphanumerics, `-`, `_` and non-ASCII.
+fn powershell_is_word_char(c: char) -> bool {
+    (c as u32) >= 0x80 || c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+}
+
+/// Lexilla's `isoperator` character set used by LexPowerShell.
+fn powershell_is_operator(c: char) -> bool {
+    matches!(
+        c,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// LexPowerShell's `IsNumericLiteral` on lowercased neighbouring characters.
+fn powershell_is_numeric_char(prev: Option<char>, ch: char, next: Option<char>) -> bool {
+    let lower = |c: char| c.to_ascii_lowercase();
+    let ch = lower(ch);
+    let prev = prev.map(lower);
+    let next = next.map(lower);
+    ch.is_ascii_digit()
+        || (ch == 'x' && prev == Some('0'))
+        || ('a'..='f').contains(&ch)
+        || (ch == '.' && next != Some('.'))
+        || (matches!(ch, '+' | '-') && prev == Some('e'))
+        || matches!(
+            ch,
+            'g' | 'k' | 'l' | 'm' | 'n' | 'p' | 's' | 't' | 'u' | 'y'
+        )
+}
+
+/// Scan a PowerShell double-quoted string body from `start`; a backtick
+/// escapes the next character. Returns `(end, closed)`.
+fn scan_powershell_double_string(chars: &[char], start: usize) -> (usize, bool) {
+    let n = chars.len();
+    let mut j = start;
+    while j < n {
+        match chars[j] {
+            '`' => {
+                if j + 1 >= n {
+                    return (n, false);
+                }
+                j += 2;
+            }
+            '"' => return (j + 1, true),
+            _ => j += 1,
+        }
+    }
+    (n, false)
+}
+
+/// Scan a PowerShell single-quoted string body from `start`. Returns
+/// `(end, closed)`.
+fn scan_powershell_single_string(chars: &[char], start: usize) -> (usize, bool) {
+    let n = chars.len();
+    if start >= n {
+        return (n, false);
+    }
+    match chars[start..].iter().position(|&ch| ch == '\'') {
+        Some(offset) => (start + offset + 1, true),
+        None => (n, false),
+    }
 }
 
 /// GNU make directives highlighted as `PREPROCESSOR`.
@@ -15389,6 +15772,375 @@ mod tests {
         assert_eq!(state.in_string, None);
         assert_eq!(state.cmake_bracket_comment, None);
         assert!(!state.cmake_comment_continue);
+    }
+
+    #[test]
+    fn powershell_comments_and_doc_keywords() {
+        let ps = lexer("powershell");
+        assert_eq!(
+            tokens_of(&ps, "# note"),
+            vec![(TokenKind::Comment, "# note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "  # indented"),
+            vec![(TokenKind::Comment, "# indented".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "x = 1 # tail"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "# tail".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "<# stream #>"),
+            vec![(TokenKind::CommentStream, "<# stream #>".to_string())]
+        );
+        // `<#>` closes on the opener's `#`, matching LexPowerShell.
+        assert_eq!(
+            tokens_of(&ps, "<#>"),
+            vec![(TokenKind::CommentStream, "<#>".to_string())]
+        );
+        // Doc keywords are only recognised at the start of a continued line.
+        assert_eq!(
+            tokens_of(&ps, "<# .SYNOPSIS #>"),
+            vec![(TokenKind::CommentStream, "<# .SYNOPSIS #>".to_string())]
+        );
+
+        let (tokens, state) = ps.tokenize_line("<#", LexState::default());
+        assert_eq!(
+            token_texts("<#", &tokens),
+            vec![(TokenKind::CommentStream, "<#".to_string())]
+        );
+        assert!(state.in_block_comment);
+
+        let (tokens, state) = ps.tokenize_line("  .SYNOPSIS", state);
+        assert_eq!(
+            token_texts("  .SYNOPSIS", &tokens),
+            vec![
+                (TokenKind::CommentStream, "  ".to_string()),
+                (TokenKind::CommentDocKeyword, ".SYNOPSIS".to_string()),
+            ]
+        );
+        assert!(state.in_block_comment);
+
+        let (tokens, state) = ps.tokenize_line(".NOPE", state);
+        assert_eq!(
+            token_texts(".NOPE", &tokens),
+            vec![(TokenKind::CommentStream, ".NOPE".to_string())]
+        );
+        assert!(state.in_block_comment);
+
+        let (tokens, state) = ps.tokenize_line("#> Get-Item", state);
+        assert_eq!(
+            token_texts("#> Get-Item", &tokens),
+            vec![
+                (TokenKind::CommentStream, "#>".to_string()),
+                (TokenKind::Keyword2, "Get-Item".to_string()),
+            ]
+        );
+        assert!(!state.in_block_comment);
+
+        // A known doc keyword followed by the closing delimiter.
+        let (_, state) = ps.tokenize_line("<#", LexState::default());
+        let (tokens, state) = ps.tokenize_line(".LINK #>", state);
+        assert_eq!(
+            token_texts(".LINK #>", &tokens),
+            vec![
+                (TokenKind::CommentDocKeyword, ".LINK".to_string()),
+                (TokenKind::CommentStream, " #>".to_string()),
+            ]
+        );
+        assert!(!state.in_block_comment);
+
+        // CRLF input ignores the trailing carriage return.
+        let (tokens, _) = ps.tokenize_line("# note\r", LexState::default());
+        assert_eq!(
+            token_texts("# note\r", &tokens),
+            vec![(TokenKind::Comment, "# note".to_string())]
+        );
+    }
+
+    #[test]
+    fn powershell_strings_escapes_and_here_strings() {
+        let ps = lexer("powershell");
+        assert_eq!(
+            tokens_of(&ps, "'single'"),
+            vec![(TokenKind::Char, "'single'".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "\"double\""),
+            vec![(TokenKind::String, "\"double\"".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, r#""a `"b`" c # not comment""#),
+            vec![(
+                TokenKind::String,
+                r#""a `"b`" c # not comment""#.to_string()
+            )]
+        );
+        // Backtick escape in the default state skips the next character.
+        assert_eq!(
+            tokens_of(&ps, "`# not comment"),
+            vec![
+                (TokenKind::Identifier, "not".to_string()),
+                (TokenKind::Identifier, "comment".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "`\"not string"),
+            vec![
+                (TokenKind::Identifier, "not".to_string()),
+                (TokenKind::Identifier, "string".to_string()),
+            ]
+        );
+
+        // Both quote styles carry across lines in LexPowerShell.
+        let (tokens, state) = ps.tokenize_line("\"first", LexState::default());
+        assert_eq!(
+            token_texts("\"first", &tokens),
+            vec![(TokenKind::String, "\"first".to_string())]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = ps.tokenize_line("second\" after", state);
+        assert_eq!(
+            token_texts("second\" after", &tokens),
+            vec![
+                (TokenKind::String, "second\"".to_string()),
+                (TokenKind::Identifier, "after".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+
+        let (tokens, state) = ps.tokenize_line("'first", LexState::default());
+        assert_eq!(
+            token_texts("'first", &tokens),
+            vec![(TokenKind::Char, "'first".to_string())]
+        );
+        assert_eq!(state.in_string, Some('\''));
+        let (tokens, state) = ps.tokenize_line("second' after", state);
+        assert_eq!(
+            token_texts("second' after", &tokens),
+            vec![
+                (TokenKind::Char, "second'".to_string()),
+                (TokenKind::Identifier, "after".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+
+        // Double-quoted here-string spans lines and closes only at column 0.
+        let opener = "$x = @\"";
+        let (tokens, state) = ps.tokenize_line(opener, LexState::default());
+        assert_eq!(
+            token_texts(opener, &tokens),
+            vec![
+                (TokenKind::Variable, "$x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::HereString, "@\"".to_string()),
+            ]
+        );
+        assert_eq!(state.powershell_here_quote, Some('"'));
+        let body = "Get-Item # not code";
+        let (tokens, state) = ps.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![(TokenKind::HereString, body.to_string())]
+        );
+        assert_eq!(state.powershell_here_quote, Some('"'));
+        let (tokens, state) = ps.tokenize_line("  \"@", state);
+        assert_eq!(
+            token_texts("  \"@", &tokens),
+            vec![(TokenKind::HereString, "  \"@".to_string())]
+        );
+        assert_eq!(state.powershell_here_quote, Some('"'));
+        let closer = "\"@ | Out-File";
+        let (tokens, state) = ps.tokenize_line(closer, state);
+        assert_eq!(
+            token_texts(closer, &tokens),
+            vec![
+                (TokenKind::HereString, "\"@".to_string()),
+                (TokenKind::Operator, "|".to_string()),
+                (TokenKind::Keyword2, "Out-File".to_string()),
+            ]
+        );
+        assert_eq!(state.powershell_here_quote, None);
+
+        // Single-quoted here-string keeps `$var` literal.
+        let opener = "$t = @'";
+        let (tokens, state) = ps.tokenize_line(opener, LexState::default());
+        assert_eq!(
+            token_texts(opener, &tokens),
+            vec![
+                (TokenKind::Variable, "$t".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::HereCharacter, "@'".to_string()),
+            ]
+        );
+        assert_eq!(state.powershell_here_quote, Some('\''));
+        let body = "literal $x 'quoted'";
+        let (tokens, state) = ps.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![(TokenKind::HereCharacter, body.to_string())]
+        );
+        let (tokens, state) = ps.tokenize_line("'@", state);
+        assert_eq!(
+            token_texts("'@", &tokens),
+            vec![(TokenKind::HereCharacter, "'@".to_string())]
+        );
+        assert_eq!(state.powershell_here_quote, None);
+    }
+
+    #[test]
+    fn powershell_variables_keywords_and_numbers() {
+        let ps = lexer("powershell");
+        assert_eq!(
+            tokens_of(&ps, "$name = 1"),
+            vec![
+                (TokenKind::Variable, "$name".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "$env:PATH"),
+            vec![(TokenKind::Variable, "$env:PATH".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "$global:count += 2"),
+            vec![
+                (TokenKind::Variable, "$global:count".to_string()),
+                (TokenKind::Operator, "+=".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "Get-Item"),
+            vec![(TokenKind::Keyword2, "Get-Item".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "GET-ITEM"),
+            vec![(TokenKind::Keyword2, "GET-ITEM".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "gci"),
+            vec![(TokenKind::Type, "gci".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "ADD-MPPREFERENCE"),
+            vec![(TokenKind::Function, "ADD-MPPREFERENCE".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "foreach"),
+            vec![(TokenKind::Keyword, "foreach".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "function Get-Thing { return 1 }"),
+            vec![
+                (TokenKind::Keyword, "function".to_string()),
+                (TokenKind::Identifier, "Get-Thing".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Keyword, "return".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "if ($x -eq 1) { $y += 2 }"),
+            vec![
+                (TokenKind::Keyword, "if".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "$x".to_string()),
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Identifier, "eq".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Variable, "$y".to_string()),
+                (TokenKind::Operator, "+=".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+
+        for line in ["42", "0xFF", "3.14", ".5", "1e+5", "10L", "1abc"] {
+            assert_eq!(
+                tokens_of(&ps, line),
+                vec![(TokenKind::Number, line.to_string())],
+                "{line}"
+            );
+        }
+        // A numeric prefix followed by non-numeric word chars becomes an
+        // identifier, as in LexPowerShell's NUMBER -> IDENTIFIER fallback.
+        assert_eq!(
+            tokens_of(&ps, "1xyz"),
+            vec![(TokenKind::Identifier, "1xyz".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&ps, "1..2"),
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "..".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&ps, "foo.5"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Number, ".5".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn powershell_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let ps = table.lexer("powershell").expect("powershell styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::CommentStream, "COMMENT STREAM", 0x008080),
+            (
+                TokenKind::CommentDocKeyword,
+                "COMMENT DOC KEYWORD",
+                0x008080,
+            ),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::Char, "CHARACTER", 0x808080),
+            (TokenKind::HereString, "HERE STRING", 0x808080),
+            (TokenKind::HereCharacter, "HERE CHARACTER", 0x808080),
+            (TokenKind::Variable, "VARIABLE", 0x000000),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::Keyword2, "CMDLET", 0x8000FF),
+            (TokenKind::Type, "ALIAS", 0x0080FF),
+            (TokenKind::Function, "FUNCTION", 0xC40062),
+            (TokenKind::Type3, "USER KEYWORDS", 0x800000),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+        ] {
+            let resolved = ps
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn powershell_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            in_block_comment: true,
+            in_string: Some('"'),
+            powershell_here_quote: Some('"'),
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert!(!state.in_block_comment);
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.powershell_here_quote, None);
     }
 
     #[test]

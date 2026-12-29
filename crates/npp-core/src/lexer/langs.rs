@@ -30,6 +30,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("makefile", LexerKind::Make),
     ("batch", LexerKind::Batch),
     ("cmake", LexerKind::Cmake),
+    ("powershell", LexerKind::PowerShell),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -96,6 +97,7 @@ mod tests {
         assert_eq!(explicit_kind("makefile"), Some(LexerKind::Make));
         assert_eq!(explicit_kind("batch"), Some(LexerKind::Batch));
         assert_eq!(explicit_kind("cmake"), Some(LexerKind::Cmake));
+        assert_eq!(explicit_kind("powershell"), Some(LexerKind::PowerShell));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }
