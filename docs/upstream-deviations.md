@@ -417,9 +417,8 @@
   行頭または空白/メタ文字（| & ; ( ) < >）後に現れる # は CommentLine として独立トークンに
   分割し、コメントは行末まで後続の ) などを隠しつつ展開フレームを維持する。${#var} /
   ${var#pattern} / ${var:-a # b} のように ${...} 内の # は bash 上コメントではないため
-  Param のまま残す。上流 LexBash は既定（lexer.bash.command.substitution=0,
-  lexer.bash.styling.inside.* = false）では展開内を単一スタイルにし、# コメントは
-  styling.inside.backticks=1 のときだけ認識するため、この分割は意図的な差分。
+  Param のまま残す。上流 LexBash は既定（lexer.bash.command.substitution=0）では
+  展開内を BACKTICKS の単一状態で処理しコメント分割しないため、この分割は意図的な差分。
   代入 x=$(...) / x=${...} でも展開が開始され、展開内の (( が算術深度へ漏れない。
   heredoc の開始デリミタと終端行を HereDelim（HERE DELIM）、本文行を HereQ（HERE Q）
   として色分けする。<<< here-string、$((...)) / ((...)) 内の << シフト（複数行の
@@ -433,7 +432,8 @@
   旧式パッケージ区切り $Foo'Bar / @Foo'Bar / %Foo'Bar / *Foo'Bar（複数セグメント
   $Foo'Bar'Baz や $Foo::Bar'Baz、$#Foo'Bar、@$Foo'Bar 等のデリファレンスを含む。
   ' の後ろに識別子セグメントが続く場合のみ区切りとして扱い、単独の ' は文字列開始
-  として残す）、@$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
+  として残す。裸のパッケージ名・識別子 Foo'Bar も1識別子として消費し、未閉じ文字列
+  状態を残さない）、@$ref 等のデリファレンスに対応し、} の直後の % / * は演算子として扱う。
   @{$ref} はシジルのみ ARRAY、${name} はシジルのみ SCALAR（波括弧は演算子）。
   ダブルクォート文字列・バッククォート・補間ヒアドキュメント・qq / qx / qr・
   正規表現 / s/// 内の変数補間を VAR IN STRING / VAR IN BACKTICKS /
@@ -442,23 +442,26 @@
   専用スタイルへ分割する（単一引用符・q{} / qw()・単一引用符ヒアドキュメントは
   非補間、%hash / *glob は文字列内で補間しない。補間内でも $Foo::Bar と
   $Foo'Bar'Baz を1変数トークンに分割し、現在の文字列デリミタと同じ ' は区切りに
-  しない）。複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
+  しない。上流 LexPerl の InterpolateSegment は変数部で ' を消費しないため、補間内の
+  旧式区切り対応は本移植の拡張）。複数行 quote-like の一部、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
   （!!str / !!int / !custom / !<tag:...>、REFERENCE）、--- / ...（DOCUMENT、
   直後が行末/空白/# のときのみ）、| / > ブロックリテラルインジケータと本文（TEXT、
   LexState::yaml_block_indent で親インデントより深い行を継続、空行または同深度以下で
-  終了。`- key: |` はキー桁、`- |` はシーケンス桁を親インデントにし、`&anchor |` の
-  後もインジケータとして扱う）を色分けする。フローマッピング内キーは {a: 1, b: [x, y]}
+  終了。`- key: |` はキー桁、`- |` はシーケンス桁を親インデントにし、`&anchor |` /
+  タグ `!!str |` の後もインジケータとして扱う。ブロックのプレーンスカラー内の
+  [ / { / , はフロー状態を開かない）を色分けする。フローマッピング内キーは {a: 1, b: [x, y]}
   のように : 直前のプレーンスカラー/クォートキーを IDENTIFIER とし、フローシーケンス値・
   入れ子コレクション・同一行の複数エントリを扱い、LexState::yaml_flow_stack
   （YamlFlowContext のスタックで Mapping の key/value 位置と Sequence を保持）で
   複数行にまたがる {...} / [...] を継続する（reset_embedded_code_state でクリア）。
   ? key 明示キーは ? を OPERATOR、後続キーを IDENTIFIER として扱い、? key: value や
   フロー内 {? key: value} にも対応する。残差: 数字インデント指定子の厳密検証、複数行に
-  分かれた明示キーと値の対応付け、コレクション自体をキーにする複合キー（[a]: b）の
-  IDENTIFIER 化は未対応。YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
+  分かれた明示キーと値の対応付け、フローコレクション自体をキーにする複合キー（[a]: b）の
+  フローとしての内部解析は未対応（ブロックでは [a]: b 全体を1つの IDENTIFIER にする）。
+  YAML スタイル表に OPERATOR / STRING が無いため、コレクション記号と
   プレーンスカラーは実表では既定色になる
 - JSON/JSON5: LexerKind::Json / tokenize_json を追加し、直後に : が続く文字列を
   PROPERTY NAME、文字列内エスケープを ESCAPE SEQUENCE、未閉文字列を STRING EOL、
