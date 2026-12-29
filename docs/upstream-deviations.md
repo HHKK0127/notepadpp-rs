@@ -468,6 +468,15 @@
   要素は TARGET ではなく IDENTIFIER として分割する（$(TARGET) extra: の混在も個別に
   IDENTIFIER / TARGET）。CMake は Hash 系のまま。上流は $(...) のみだが ${...} も対応し、
   演算子も拡張。レシピ継続行・.RECIPEPREFIX・define ネスト・\# の偶奇判定は未対応
+- Properties/INI: LexerKind::Props / tokenize_props を追加し、props と ini を同じ
+  トークナイザへ振り分ける（TokenKind::Section / Assignment / DefVal を追加）。
+  先頭空白を除いた行頭の # / ! / ; を COMMENT、[ で始まる行を SECTION、行頭の @ を
+  DEFVAL、最初の = / : の左を KEY（末尾空白は除く）、区切りを ASSIGNMENT とし、
+  残りの値部分は DEFAULT のまま扱う。上流 LexProps と同じく行をまたぐ状態を持たず、
+  \ 行継続・行中コメント・空キーへの KEY 付与は行わない。@ の後ろは上流の
+  isAssignChar(lineBuffer[i++]) が @ 自身を検査して偽になる挙動に合わせ、@ のみ
+  DEFVAL とする。lexer.props.allow.initial.spaces（既定 true）は常に有効で設定不能。
+  上流の折りたたみ（fold）は対象外
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -496,7 +505,7 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Properties・INI は対応済み）は未対応。
 - bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
