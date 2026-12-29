@@ -1287,8 +1287,8 @@ impl Lexer {
             0
         } else {
             let mut frames = initial_expansion_frames.clone();
-            let (end, closed) = scan_bash_expansion(&chars, 0, &mut frames);
-            if closed { end } else { n }
+            let scan = scan_bash_expansion(&chars, 0, &mut frames);
+            if scan.closed { scan.end } else { n }
         };
         let mut tokens = Vec::new();
         let mut i = 0;
@@ -1412,16 +1412,21 @@ impl Lexer {
                 return (tokens, state);
             }
             // Continue a bash `$(...)` / `${...}` expansion from a previous
-            // line. The whole continuation stays one token of the outer type
-            // until the matching delimiter closes, then normal tokenization
-            // resumes on the rest of the line.
+            // line. The continuation stays one token of the outer type until
+            // the matching delimiter closes or a `#` comment starts; then
+            // normal tokenization resumes on the rest of the line.
             if self.bash_mode
                 && !state.bash_expansion.is_empty()
                 && let Some(kind) = state.bash_expansion.token_kind()
             {
-                let (end, closed) =
-                    scan_bash_expansion(&chars, i, &mut state.bash_expansion.frames);
-                tokens.push(Token::new(i, end, kind));
+                let (end, closed) = push_bash_expansion_tokens(
+                    &chars,
+                    i,
+                    i,
+                    kind,
+                    &mut state.bash_expansion.frames,
+                    &mut tokens,
+                );
                 if closed {
                     state.bash_expansion.frames.clear();
                 }
@@ -2650,8 +2655,14 @@ impl Lexer {
                         quote: None,
                         ansi_quote: false,
                     }];
-                    let (end, closed) = scan_bash_expansion(&chars, i + 2, &mut frames);
-                    tokens.push(Token::new(i, end, TokenKind::Param));
+                    let (end, closed) = push_bash_expansion_tokens(
+                        &chars,
+                        i,
+                        i + 2,
+                        TokenKind::Param,
+                        &mut frames,
+                        &mut tokens,
+                    );
                     if closed {
                         state.bash_expansion.frames.clear();
                     } else {
@@ -2670,8 +2681,14 @@ impl Lexer {
                         quote: None,
                         ansi_quote: false,
                     }];
-                    let (end, closed) = scan_bash_expansion(&chars, i + 2, &mut frames);
-                    tokens.push(Token::new(i, end, TokenKind::Backtick));
+                    let (end, closed) = push_bash_expansion_tokens(
+                        &chars,
+                        i,
+                        i + 2,
+                        TokenKind::Backtick,
+                        &mut frames,
+                        &mut tokens,
+                    );
                     if closed {
                         state.bash_expansion.frames.clear();
                     } else {
@@ -6387,7 +6404,7 @@ fn bash_arithmetic_depth_after(
             && ch == '#'
             && (i == 0
                 || chars[i - 1].is_whitespace()
-                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')'))
+                || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')' | '<' | '>'))
         {
             // A shell comment hides anything later on the line.
             break;
@@ -6408,9 +6425,9 @@ fn bash_arithmetic_depth_after(
                 quote: None,
                 ansi_quote: false,
             }];
-            let (next, closed) = scan_bash_expansion(chars, i + 2, &mut frames);
-            if closed {
-                i = next;
+            let scan = scan_bash_expansion(chars, i + 2, &mut frames);
+            if scan.closed {
+                i = scan.end;
                 continue;
             }
             break;
@@ -6470,26 +6487,76 @@ fn bash_arithmetic_depth_after_offset(
     bash_arithmetic_depth_after(depth, None, &tail, tail.len())
 }
 
-/// Whether a bash `#` at `i` starts a word-boundary comment.
+/// Whether a bash `#` at `i` starts a word-boundary comment. Upstream
+/// LexBash treats `#` at column 0 or after a shell metacharacter / whitespace
+/// as a comment, matching `setMetaCharacter` (`|&;()<>` plus whitespace).
 fn bash_comment_starts_at(chars: &[char], i: usize) -> bool {
-    i == 0 || chars[i - 1].is_whitespace() || matches!(chars[i - 1], ';' | '&' | '|' | '(')
+    i == 0
+        || chars[i - 1].is_whitespace()
+        || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')' | '<' | '>')
+}
+
+/// Result of scanning a bash expansion on one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BashExpansionScan {
+    /// Index just past the closing delimiter, or the line end when open.
+    end: usize,
+    /// Whether the outermost expansion closed on this line.
+    closed: bool,
+    /// Start of a `#` comment that hides the rest of the line, if any. The
+    /// expansion stays open when this is set.
+    comment_start: Option<usize>,
+}
+
+/// Tokenize a bash expansion segment from `scan_start` (the first character
+/// after its opening delimiter) into `tokens`. The token from `token_start`
+/// uses `kind` until a `#` comment starts inside a command substitution, at
+/// which point the comment tail becomes a separate `CommentLine` token and
+/// `frames` stays open. Returns `(end, closed)`.
+fn push_bash_expansion_tokens(
+    chars: &[char],
+    token_start: usize,
+    scan_start: usize,
+    kind: TokenKind,
+    frames: &mut Vec<BashExpansionFrame>,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let n = chars.len();
+    let scan = scan_bash_expansion(chars, scan_start, frames);
+    if let Some(comment_start) = scan.comment_start {
+        if comment_start > token_start {
+            tokens.push(Token::new(token_start, comment_start, kind));
+        }
+        tokens.push(Token::new(comment_start, n, TokenKind::CommentLine));
+        return (n, false);
+    }
+    if scan.end > token_start {
+        tokens.push(Token::new(token_start, scan.end, kind));
+    }
+    if scan.closed {
+        frames.clear();
+    }
+    (scan.end, scan.closed)
 }
 
 /// Scan an open bash `$(...)` / `${...}` expansion from `start`, updating the
-/// frame stack until the outermost expansion closes or the line ends (for
-/// example at a `#` comment inside `$(...)`). Returns `(end, closed)`, where
-/// `end` is just past the closing delimiter when `closed` is true, or
-/// `chars.len()` when the expansion continues on the next line.
+/// frame stack until the outermost expansion closes, a `#` comment starts
+/// inside a command substitution, or the line ends. A `#` inside a `${...}`
+/// parameter expansion is a bash operator or literal character, not a comment.
 fn scan_bash_expansion(
     chars: &[char],
     start: usize,
     frames: &mut Vec<BashExpansionFrame>,
-) -> (usize, bool) {
+) -> BashExpansionScan {
     let n = chars.len();
     let mut j = start;
     while j < n {
         let Some(index) = frames.len().checked_sub(1) else {
-            return (j, true);
+            return BashExpansionScan {
+                end: j,
+                closed: true,
+                comment_start: None,
+            };
         };
         let ch = chars[j];
         if let Some(q) = frames[index].quote {
@@ -6525,7 +6592,11 @@ fn scan_bash_expansion(
                 if ch == '#' && bash_comment_starts_at(chars, j) {
                     // A shell comment hides the rest of the line, including
                     // any closing delimiter, but the expansion stays open.
-                    return (n, false);
+                    return BashExpansionScan {
+                        end: n,
+                        closed: false,
+                        comment_start: Some(j),
+                    };
                 }
                 match ch {
                     '$' if chars.get(j + 1) == Some(&'{') => {
@@ -6547,7 +6618,11 @@ fn scan_bash_expansion(
                         if frames[index].depth == 0 {
                             frames.pop();
                             if frames.is_empty() {
-                                return (j, true);
+                                return BashExpansionScan {
+                                    end: j,
+                                    closed: true,
+                                    comment_start: None,
+                                };
                             }
                         }
                     }
@@ -6574,7 +6649,11 @@ fn scan_bash_expansion(
                     if frames[index].depth == 0 {
                         frames.pop();
                         if frames.is_empty() {
-                            return (j, true);
+                            return BashExpansionScan {
+                                end: j,
+                                closed: true,
+                                comment_start: None,
+                            };
                         }
                     }
                 }
@@ -6582,7 +6661,11 @@ fn scan_bash_expansion(
             },
         }
     }
-    (n, false)
+    BashExpansionScan {
+        end: n,
+        closed: false,
+        comment_start: None,
+    }
 }
 
 /// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`,
@@ -12494,13 +12577,18 @@ mod tests {
         assert_eq!(tokens[0].kind, TokenKind::HereQ);
         assert!(state.heredoc.is_active());
 
-        // `#` comments inside `$(...)` hide `)` on the line, so the
-        // substitution stays open to the next line. `${...}` skips `$()`.
+        // `#` comments inside `$(...)` split into CommentLine and hide `)` on
+        // the line, so the substitution stays open to the next line. `${...}`
+        // skips `$()`.
         let line = "echo $(echo a # ) b)";
         let (tokens, state) = bash.tokenize_line(line, LexState::default());
         let texts = token_texts(line, &tokens);
         assert!(
-            texts.contains(&(TokenKind::Backtick, "$(echo a # ) b)".into())),
+            texts.contains(&(TokenKind::Backtick, "$(echo a ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::CommentLine, "# ) b)".into())),
             "{texts:?}"
         );
         assert!(!state.bash_expansion.is_empty(), "{state:?}");
@@ -12551,7 +12639,7 @@ mod tests {
         let (tokens, state) = bash.tokenize_line("# ) comment", state);
         assert_eq!(
             token_texts("# ) comment", &tokens),
-            vec![(TokenKind::Backtick, "# ) comment".into())]
+            vec![(TokenKind::CommentLine, "# ) comment".into())]
         );
         assert!(!state.bash_expansion.is_empty());
         let line = ")) echo done";
@@ -12770,6 +12858,157 @@ mod tests {
         // Embedded-language resets clear pending bash expansion state.
         let (_, mut state) = bash.tokenize_line("echo $(foo", LexState::default());
         state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn bash_expansion_comments_split_into_comment_line() {
+        let bash = lexer("bash");
+
+        // A `#` at the start of or after whitespace in `$()` is a CommentLine
+        // token, and the comment hides the closing `)` on the same line.
+        let line = "$(echo a # comment)";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, "$(echo a ".into()),
+                (TokenKind::CommentLine, "# comment)".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line(")", state);
+        assert_eq!(
+            token_texts(")", &tokens),
+            vec![(TokenKind::Backtick, ")".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // `#` after `;`, `&`, `|`, and `(` starts a comment too.
+        for (line, prefix, comment) in [
+            ("$(echo a;# c)", "$(echo a;", "# c)"),
+            ("$(echo a & # c)", "$(echo a & ", "# c)"),
+            ("$(echo a | # c)", "$(echo a | ", "# c)"),
+            ("$(echo (# c)", "$(echo (", "# c)"),
+            ("$(echo a <# c)", "$(echo a <", "# c)"),
+            ("$(echo a ># c)", "$(echo a >", "# c)"),
+        ] {
+            let (tokens, _) = bash.tokenize_line(line, LexState::default());
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![
+                    (TokenKind::Backtick, prefix.into()),
+                    (TokenKind::CommentLine, comment.into())
+                ],
+                "{line}"
+            );
+        }
+
+        // `#` inside quotes is literal text, not a comment.
+        let kinds = tokens_of(&bash, r##"$(echo "# not # comment")"##);
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::Backtick, r##"$(echo "# not # comment")"##.into())]
+        );
+
+        // `${#var}` / `${var#pattern}` / `${var:-a # b}` keep `#` as part of
+        // the Param token; `#` is not a shell comment inside `${...}`.
+        for (line, expected) in [
+            ("${#var}", TokenKind::Param),
+            ("${var#pattern}", TokenKind::Param),
+            ("${var##*/}", TokenKind::Param),
+            ("${var:-a # b}", TokenKind::Param),
+            ("$(echo ${#var} ${var#pattern})", TokenKind::Backtick),
+        ] {
+            let kinds = tokens_of(&bash, line);
+            assert_eq!(kinds, vec![(expected, line.to_string())], "{line}");
+        }
+
+        // A nested command substitution inside `${...}` still splits its own
+        // comment, and the last line carries the outermost Param token.
+        let line = "${var:-$(echo a # comment";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Param, "${var:-$(echo a ".into()),
+                (TokenKind::CommentLine, "# comment".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line(")}", state);
+        assert_eq!(
+            token_texts(")}", &tokens),
+            vec![(TokenKind::Param, ")}".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Comments in a multi-line nested `$()` preserve every open frame.
+        let line = "$(echo $(echo a # inner";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, "$(echo $(echo a ".into()),
+                (TokenKind::CommentLine, "# inner".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line = ")) echo done";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        let texts = token_texts(line, &tokens);
+        assert_eq!(texts[0], (TokenKind::Backtick, "))".into()));
+        assert!(texts.iter().any(|(_, text)| text == "done"), "{texts:?}");
+        assert_eq!(state, LexState::default());
+
+        // A comment line inside a continued `$()` stays CommentLine and the
+        // expansion remains open; tokens after the closing `)` resume normal
+        // tokenization, including an outer comment.
+        let (_, state) = bash.tokenize_line("$(echo a", LexState::default());
+        let line = "# comment";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::CommentLine, "# comment".into())]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line = ") # outer";
+        let (tokens, state) = bash.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, ")".into()),
+                (TokenKind::CommentLine, "# outer".into())
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A `#` glued to a word is not a comment even inside `$()`.
+        let line = "$(echo a#b)";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Backtick, "$(echo a#b)".into())]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A comment that begins on the same line as an opener leaves the
+        // prefix token and keeps the state open.
+        let line = "$(# comment";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Backtick, "$(".into()),
+                (TokenKind::CommentLine, "# comment".into())
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let (tokens, state) = bash.tokenize_line(")", state);
+        assert_eq!(
+            token_texts(")", &tokens),
+            vec![(TokenKind::Backtick, ")".into())]
+        );
         assert_eq!(state, LexState::default());
     }
 

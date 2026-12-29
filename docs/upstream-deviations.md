@@ -410,17 +410,23 @@
   しない）、後続の ! はマクロにせず演算子のままとする
 - bash: ${...} を Param（PARAM）、$var / $1 / $? / $@ / $* / $# / $$ / $! / $- / $_ を
   Scalar（SCALAR）として色分けする。\$ は展開しない。バッククォートと $(...)
-  （ネスト括弧・引用符・# コメント・$'...' を含む）を Backtick（BACKTICKS）にする。
+  （ネスト括弧・引用符・$'...' を含む）を Backtick（BACKTICKS）にする。
   複数行にまたがる $(...) / ${...} は LexState::bash_expansion のフレームスタックで
   状態を持ち越し、ネスト・クォート・バックスラッシュ・# コメント・$'...' / $"..."・
-  ネストしたバッククォートを扱う。代入 x=$(...) / x=${...} でも展開が開始され、
-  展開内の (( が算術深度へ漏れない。heredoc の開始デリミタと終端行を HereDelim
-  （HERE DELIM）、本文行を HereQ（HERE Q）として色分けする。<<< here-string、
-  $((...)) / ((...)) 内の << シフト（複数行の算術深度を含む）、開始行の後続コード
-  （cat <<EOF > out）は heredoc と誤認しない。同一行の複数 heredoc（cat <<A <<B）は
-  BashHeredocQueue で指定順に処理する。展開内のコメント部分の CommentLine 分割、
-  ダブルクォート文字列内・heredoc 本文内の変数展開色分けは未対応（後者は上流既定
-  styling.inside.* = false 相当）
+  ネストしたバッククォートを扱う。$(...) 内（および ${...} 内のネストした $(...)）で
+  行頭または空白/メタ文字（| & ; ( ) < >）後に現れる # は CommentLine として独立トークンに
+  分割し、コメントは行末まで後続の ) などを隠しつつ展開フレームを維持する。${#var} /
+  ${var#pattern} / ${var:-a # b} のように ${...} 内の # は bash 上コメントではないため
+  Param のまま残す。上流 LexBash は既定（lexer.bash.command.substitution=0,
+  lexer.bash.styling.inside.* = false）では展開内を単一スタイルにし、# コメントは
+  styling.inside.backticks=1 のときだけ認識するため、この分割は意図的な差分。
+  代入 x=$(...) / x=${...} でも展開が開始され、展開内の (( が算術深度へ漏れない。
+  heredoc の開始デリミタと終端行を HereDelim（HERE DELIM）、本文行を HereQ（HERE Q）
+  として色分けする。<<< here-string、$((...)) / ((...)) 内の << シフト（複数行の
+  算術深度を含む）、開始行の後続コード（cat <<EOF > out）は heredoc と誤認しない。
+  同一行の複数 heredoc（cat <<A <<B）は BashHeredocQueue で指定順に処理する。
+  展開内のバッククォート内コメント、ダブルクォート文字列内・heredoc 本文内の変数
+  展開色分けは未対応（後者は上流既定 styling.inside.* = false 相当）
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
@@ -545,7 +551,7 @@
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell は対応済み）は未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
-- bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
+- bash は展開内の # コメントを CommentLine に分割するが、展開内のバッククォート内コメントとダブルクォート文字列/heredoc 内の展開色分けは未対応。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
   トークン背景色を描画しない
