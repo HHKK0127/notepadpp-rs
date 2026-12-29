@@ -695,6 +695,31 @@ struct BashExpansionFrame {
     ansi_quote: bool,
 }
 
+/// Literal context in which a continued bash expansion started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BashExpansionOuter {
+    /// Top-level shell code.
+    #[default]
+    TopLevel,
+    /// Inside a double-quoted string (`"..."`).
+    DoubleQuotedString,
+    /// Inside an interpolating heredoc body.
+    Heredoc,
+}
+
+/// Literal context of an open backtick substitution that started inside a
+/// bash interpolated literal and continues onto the next line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BashBacktickOuter {
+    /// No backtick substitution spans a line inside an interpolated literal.
+    #[default]
+    None,
+    /// Inside a double-quoted string.
+    DoubleQuotedString,
+    /// Inside an interpolating heredoc body.
+    Heredoc,
+}
+
 /// Open bash `$(...)` / `${...}` expansions carried across lines.
 ///
 /// Frames are ordered outermost to innermost so nested command substitutions
@@ -703,6 +728,8 @@ struct BashExpansionFrame {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BashExpansionState {
     frames: Vec<BashExpansionFrame>,
+    /// Literal context of the outermost open expansion.
+    outer: BashExpansionOuter,
 }
 
 impl BashExpansionState {
@@ -717,6 +744,12 @@ impl BashExpansionState {
             BashExpansionKind::CommandSubstitution => TokenKind::Backtick,
             BashExpansionKind::BraceParameter => TokenKind::Param,
         })
+    }
+
+    /// Clear all open expansion state, including the surrounding literal.
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.outer = BashExpansionOuter::TopLevel;
     }
 }
 
@@ -828,6 +861,8 @@ pub struct LexState {
     pub bash_arith_depth: usize,
     /// bash: open `$(...)` / `${...}` expansions carried across lines.
     pub bash_expansion: BashExpansionState,
+    /// bash: open backtick substitution nested in an interpolated literal.
+    bash_backtick_outer: BashBacktickOuter,
     /// Embedded language active in markup.
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
@@ -927,6 +962,7 @@ impl LexState {
         self.bash_heredoc_queue = BashHeredocQueue::default();
         self.bash_arith_depth = 0;
         self.bash_expansion = BashExpansionState::default();
+        self.bash_backtick_outer = BashBacktickOuter::None;
         self.in_long_bracket = 0;
         self.in_verbatim = false;
         self.raw_hashes = None;
@@ -1451,6 +1487,14 @@ impl Lexer {
                         };
                         tokens.push(Token::new(0, end, kind));
                     }
+                    if self.bash_mode {
+                        if state.bash_expansion.outer == BashExpansionOuter::Heredoc {
+                            state.bash_expansion.clear();
+                        }
+                        if state.bash_backtick_outer == BashBacktickOuter::Heredoc {
+                            state.bash_backtick_outer = BashBacktickOuter::None;
+                        }
+                    }
                     state.heredoc = if self.bash_mode {
                         state.bash_heredoc_queue.pop_next().unwrap_or_default()
                     } else {
@@ -1462,11 +1506,27 @@ impl Lexer {
                     i = end;
                     continue;
                 }
+                if self.bash_mode {
+                    if state.heredoc.interpolates() {
+                        scan_bash_interpolated(
+                            &chars,
+                            0,
+                            0,
+                            n,
+                            TokenKind::HereQ,
+                            None,
+                            BashInterpolatedContext::Heredoc,
+                            &mut state,
+                            &mut tokens,
+                        );
+                    } else if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::HereQ));
+                    }
+                    return (tokens, state);
+                }
                 if n > 0 {
                     if self.php_mode && state.heredoc.interpolates() {
                         scan_php_interpolated(&chars, 0, n, None, false, &mut state, &mut tokens);
-                    } else if self.bash_mode {
-                        tokens.push(Token::new(0, n, TokenKind::HereQ));
                     } else if self.perl_mode && state.heredoc.interpolates() {
                         let var_kind = state
                             .heredoc
@@ -1525,7 +1585,7 @@ impl Lexer {
                     &mut tokens,
                 );
                 if closed {
-                    state.bash_expansion.frames.clear();
+                    state.bash_expansion.clear();
                 }
                 i = end;
                 prev_value = true;
@@ -1693,6 +1753,27 @@ impl Lexer {
                             literal_kind: TokenKind::String,
                             is_pattern: false,
                         },
+                        &mut tokens,
+                    );
+                    i = end;
+                    prev_value = true;
+                    if closed {
+                        state.in_string = None;
+                        state.in_triple = false;
+                        state.in_f_string = false;
+                    }
+                    continue;
+                }
+                if self.bash_mode && quote == '"' && !state.in_triple {
+                    let (end, closed) = scan_bash_interpolated(
+                        &chars,
+                        i,
+                        i,
+                        n,
+                        TokenKind::String,
+                        Some('"'),
+                        BashInterpolatedContext::DoubleQuotedString,
+                        &mut state,
                         &mut tokens,
                     );
                     i = end;
@@ -2178,6 +2259,27 @@ impl Lexer {
                     }
                     continue;
                 }
+                if self.bash_mode && c == '"' {
+                    let (end, closed) = scan_bash_interpolated(
+                        &chars,
+                        i,
+                        i + 1,
+                        n,
+                        TokenKind::String,
+                        Some('"'),
+                        BashInterpolatedContext::DoubleQuotedString,
+                        &mut state,
+                        &mut tokens,
+                    );
+                    i = end;
+                    prev_value = true;
+                    if !closed {
+                        state.in_string = Some('"');
+                        state.in_triple = false;
+                        state.in_f_string = false;
+                    }
+                    continue;
+                }
                 if self.triple_quote && starts_with(&chars, i, &c.to_string().repeat(3)) {
                     let e = i + 3;
                     let (end, closed) = self.scan_triple(&chars, e, c);
@@ -2645,12 +2747,15 @@ impl Lexer {
                 || (self.php_heredoc && starts_with(&chars, i, "<<<"));
             if heredoc_ok
                 && c == '<'
-                && let Some((term, dash, end, quote)) = scan_heredoc(&chars, i, self.bash_mode)
+                && let Some((term, dash, end, quote, quoted)) =
+                    scan_heredoc(&chars, i, self.bash_mode)
                 && let Some(heredoc) = HeredocState::new(
                     &term,
                     dash,
                     self.php_heredoc,
-                    if self.perl_mode {
+                    if self.bash_mode {
+                        !quoted
+                    } else if self.perl_mode {
                         quote != Some('\'')
                     } else {
                         self.php_heredoc && quote != Some('\'')
@@ -2720,9 +2825,10 @@ impl Lexer {
                         &mut tokens,
                     );
                     if closed {
-                        state.bash_expansion.frames.clear();
+                        state.bash_expansion.clear();
                     } else {
                         state.bash_expansion.frames = frames;
+                        state.bash_expansion.outer = BashExpansionOuter::TopLevel;
                     }
                     i = end;
                     prev_value = true;
@@ -2746,9 +2852,10 @@ impl Lexer {
                         &mut tokens,
                     );
                     if closed {
-                        state.bash_expansion.frames.clear();
+                        state.bash_expansion.clear();
                     } else {
                         state.bash_expansion.frames = frames;
+                        state.bash_expansion.outer = BashExpansionOuter::TopLevel;
                     }
                     i = end;
                     prev_value = true;
@@ -2767,19 +2874,9 @@ impl Lexer {
                     }
                     continue;
                 }
-                if next.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-                    let mut j = i + 2;
-                    while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                        j += 1;
-                    }
+                if let Some(j) = bash_scalar_end(&chars, i) {
                     tokens.push(Token::new(i, j, TokenKind::Scalar));
                     i = j;
-                    prev_value = true;
-                    continue;
-                }
-                if next.is_some_and(|ch| matches!(ch, '*' | '@' | '#' | '?' | '-' | '$' | '!')) {
-                    tokens.push(Token::new(i, i + 2, TokenKind::Scalar));
-                    i += 2;
                     prev_value = true;
                     continue;
                 }
@@ -6710,6 +6807,201 @@ fn bash_comment_starts_at(chars: &[char], i: usize) -> bool {
         || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')' | '<' | '>')
 }
 
+/// End index of a bash scalar parameter (`$var`, `$1`, `$?`, `$@`, ...) at
+/// `i`, or `None` when `chars[i]` is not a scalar expansion.
+fn bash_scalar_end(chars: &[char], i: usize) -> Option<usize> {
+    let next = *chars.get(i + 1)?;
+    if next.is_ascii_alphanumeric() || next == '_' {
+        let mut j = i + 2;
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        Some(j)
+    } else if matches!(next, '*' | '@' | '#' | '?' | '-' | '$' | '!') {
+        Some(i + 2)
+    } else {
+        None
+    }
+}
+
+/// Literal context in which a bash interpolated region is scanned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BashInterpolatedContext {
+    DoubleQuotedString,
+    Heredoc,
+}
+
+impl BashInterpolatedContext {
+    fn expansion_outer(self) -> BashExpansionOuter {
+        match self {
+            Self::DoubleQuotedString => BashExpansionOuter::DoubleQuotedString,
+            Self::Heredoc => BashExpansionOuter::Heredoc,
+        }
+    }
+
+    fn backtick_outer(self) -> BashBacktickOuter {
+        match self {
+            Self::DoubleQuotedString => BashBacktickOuter::DoubleQuotedString,
+            Self::Heredoc => BashBacktickOuter::Heredoc,
+        }
+    }
+}
+
+/// Push a bash token range when it is non-empty.
+fn push_bash_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: TokenKind) {
+    if end > start {
+        tokens.push(Token::new(start, end, kind));
+    }
+}
+
+/// Find the closing backtick starting from `start` (the character after the
+/// opening backtick or the current continuation position). Returns the index
+/// just past the closing backtick and whether it was found on this line.
+fn scan_bash_backtick(chars: &[char], start: usize, limit: usize) -> (usize, bool) {
+    let mut j = start.min(limit);
+    while j < limit {
+        if chars[j] == '\\' {
+            j = (j + 2).min(limit);
+            continue;
+        }
+        if chars[j] == '`' {
+            return (j + 1, true);
+        }
+        j += 1;
+    }
+    (limit, false)
+}
+
+/// Scan a bash interpolated literal region (a double-quoted string or an
+/// interpolating heredoc body), splitting shell expansions into `Scalar`,
+/// `Param`, and `Backtick` tokens and keeping literal text as `literal_kind`.
+/// `closing_quote` is `Some('"')` for double-quoted strings and `None` for
+/// heredoc body lines (which stop at `limit`). Returns `(end, closed)`.
+#[allow(clippy::too_many_arguments)]
+fn scan_bash_interpolated(
+    chars: &[char],
+    token_start: usize,
+    start: usize,
+    limit: usize,
+    literal_kind: TokenKind,
+    closing_quote: Option<char>,
+    context: BashInterpolatedContext,
+    state: &mut LexState,
+    tokens: &mut Vec<Token>,
+) -> (usize, bool) {
+    let limit = limit.min(chars.len());
+    let mut i = start.min(limit);
+    let mut literal_start = token_start.min(limit);
+    let outer = context.expansion_outer();
+    let backtick_outer = context.backtick_outer();
+
+    // Continue a `$(...)` / `${...}` expansion from the previous line.
+    if !state.bash_expansion.is_empty() && state.bash_expansion.outer == outer {
+        let kind = state.bash_expansion.token_kind().unwrap_or(literal_kind);
+        let scan = scan_bash_expansion(chars, i, &mut state.bash_expansion.frames);
+        if let Some(comment_start) = scan.comment_start {
+            push_bash_token(tokens, token_start, comment_start, kind);
+            push_bash_token(tokens, comment_start, limit, TokenKind::CommentLine);
+            return (limit, false);
+        }
+        push_bash_token(tokens, token_start, scan.end, kind);
+        if !scan.closed {
+            return (limit, false);
+        }
+        state.bash_expansion.clear();
+        i = scan.end.min(limit);
+        literal_start = i;
+    }
+
+    // Continue a backtick substitution that started inside the literal on a
+    // previous line.
+    if state.bash_backtick_outer == backtick_outer {
+        let (end, closed) = scan_bash_backtick(chars, i, limit);
+        push_bash_token(tokens, token_start, end, TokenKind::Backtick);
+        if !closed {
+            return (limit, false);
+        }
+        state.bash_backtick_outer = BashBacktickOuter::None;
+        i = end;
+        literal_start = end;
+    }
+
+    let mut closed_string = false;
+    while i < limit {
+        let ch = chars[i];
+        if let Some(q) = closing_quote
+            && ch == q
+        {
+            i += 1;
+            closed_string = true;
+            break;
+        }
+        if ch == '\\' {
+            i = (i + 2).min(limit);
+            continue;
+        }
+        if ch == '`' {
+            let (end, closed) = scan_bash_backtick(chars, i + 1, limit);
+            push_bash_token(tokens, literal_start, i, literal_kind);
+            if closed {
+                tokens.push(Token::new(i, end, TokenKind::Backtick));
+                i = end;
+                literal_start = i;
+            } else {
+                tokens.push(Token::new(i, limit, TokenKind::Backtick));
+                state.bash_backtick_outer = backtick_outer;
+                return (limit, false);
+            }
+            continue;
+        }
+        if ch == '$' {
+            let next = chars.get(i + 1).copied();
+            if next == Some('{') || (next == Some('(') && chars.get(i + 2) != Some(&'(')) {
+                let (kind, expansion_kind) = if next == Some('{') {
+                    (TokenKind::Param, BashExpansionKind::BraceParameter)
+                } else {
+                    (TokenKind::Backtick, BashExpansionKind::CommandSubstitution)
+                };
+                let mut frames = vec![BashExpansionFrame {
+                    kind: expansion_kind,
+                    depth: 1,
+                    quote: None,
+                    ansi_quote: false,
+                }];
+                let scan = scan_bash_expansion(chars, i + 2, &mut frames);
+                push_bash_token(tokens, literal_start, i, literal_kind);
+                if let Some(comment_start) = scan.comment_start {
+                    push_bash_token(tokens, i, comment_start, kind);
+                    push_bash_token(tokens, comment_start, limit, TokenKind::CommentLine);
+                    state.bash_expansion.frames = frames;
+                    state.bash_expansion.outer = outer;
+                    return (limit, false);
+                }
+                if !scan.closed {
+                    push_bash_token(tokens, i, scan.end, kind);
+                    state.bash_expansion.frames = frames;
+                    state.bash_expansion.outer = outer;
+                    return (limit, false);
+                }
+                tokens.push(Token::new(i, scan.end, kind));
+                i = scan.end;
+                literal_start = i;
+                continue;
+            }
+            if let Some(j) = bash_scalar_end(chars, i) {
+                push_bash_token(tokens, literal_start, i, literal_kind);
+                tokens.push(Token::new(i, j, TokenKind::Scalar));
+                i = j;
+                literal_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    push_bash_token(tokens, literal_start, i, literal_kind);
+    (i, closed_string)
+}
+
 /// Result of scanning a bash expansion on one line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BashExpansionScan {
@@ -6885,12 +7177,13 @@ fn scan_bash_expansion(
 /// Parse a heredoc opener at `i` (`<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`,
 /// PHP `<<<EOT`). Bash additionally accepts whitespace after `<<[-]` and
 /// escaped/quoted delimiters such as `<<\EOF` / `<<"A\"B"`. Returns
-/// `(terminator, dash, end, quote)`.
+/// `(terminator, dash, end, quote, quoted)` where `quoted` is true when the
+/// delimiter was quoted or backslash-escaped (so bash does not interpolate).
 fn scan_heredoc(
     chars: &[char],
     i: usize,
     bash: bool,
-) -> Option<(String, bool, usize, Option<char>)> {
+) -> Option<(String, bool, usize, Option<char>, bool)> {
     let n = chars.len();
     let mut j = i + 2;
     if chars.get(j) == Some(&'<') {
@@ -6922,7 +7215,7 @@ fn scan_heredoc(
         {
             j += 1;
         }
-        return Some((term, dash, j, quote));
+        return Some((term, dash, j, quote, quote.is_some()));
     }
     while chars.get(j).is_some_and(|ch| matches!(*ch, ' ' | '\t')) {
         j += 1;
@@ -6961,7 +7254,9 @@ fn scan_heredoc(
         if !closed || term.is_empty() {
             return None;
         }
+        Some((term, dash, j, quote, true))
     } else {
+        let mut escaped = false;
         while j < n {
             let ch = chars[j];
             if matches!(
@@ -6971,9 +7266,10 @@ fn scan_heredoc(
                 break;
             }
             if ch == '\\' {
-                if let Some(&escaped) = chars.get(j + 1) {
-                    term.push(escaped);
+                if let Some(&escaped_ch) = chars.get(j + 1) {
+                    term.push(escaped_ch);
                     j += 2;
+                    escaped = true;
                     continue;
                 }
                 break;
@@ -6984,8 +7280,8 @@ fn scan_heredoc(
         if term.is_empty() {
             return None;
         }
+        Some((term, dash, j, quote, escaped))
     }
-    Some((term, dash, j, quote))
 }
 
 /// Scan a PHP interpolated string segment (double-quoted string or heredoc
@@ -10709,9 +11005,15 @@ mod tests {
             "{texts:?}"
         );
         assert!(state.heredoc.is_active(), "heredoc should be active");
-        let (tokens, state) = lexer.tokenize_line("hello $world", state);
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].kind, TokenKind::HereQ);
+        let body = "hello $world";
+        let (tokens, state) = lexer.tokenize_line(body, state);
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![
+                (TokenKind::HereQ, "hello ".into()),
+                (TokenKind::Scalar, "$world".into())
+            ]
+        );
         assert!(state.heredoc.is_active());
         let (tokens, state) = lexer.tokenize_line("EOF", state);
         assert_eq!(tokens[0].kind, TokenKind::HereDelim);
@@ -10721,13 +11023,13 @@ mod tests {
     #[test]
     fn shell_heredoc_delimiters_use_here_delim() {
         let lexer = lexer("bash");
-        for (line, expected) in [
-            ("cat <<EOF", "<<EOF"),
-            ("cat <<-EOF", "<<-EOF"),
-            ("cat <<'EOF'", "<<'EOF'"),
-            ("cat <<\"EOF\"", "<<\"EOF\""),
-            ("cat <<\\EOF", "<<\\EOF"),
-            ("cat << EOF", "<< EOF"),
+        for (line, expected, interpolates) in [
+            ("cat <<EOF", "<<EOF", true),
+            ("cat <<-EOF", "<<-EOF", true),
+            ("cat <<'EOF'", "<<'EOF'", false),
+            ("cat <<\"EOF\"", "<<\"EOF\"", false),
+            ("cat <<\\EOF", "<<\\EOF", false),
+            ("cat << EOF", "<< EOF", true),
         ] {
             let (tokens, state) = lexer.tokenize_line(line, LexState::default());
             let texts = token_texts(line, &tokens);
@@ -10736,15 +11038,254 @@ mod tests {
                 "{line}: {texts:?}"
             );
             assert!(state.heredoc.is_active(), "{line}");
-            // The body is HERE Q regardless of whether the delimiter was
-            // quoted (upstream LexBash uses HERE Q for the heredoc body).
-            let (tokens, state) = lexer.tokenize_line("hello $world", state);
-            assert_eq!(tokens.len(), 1, "{line}");
-            assert_eq!(tokens[0].kind, TokenKind::HereQ, "{line}");
+            // Bash heredoc bodies stay HERE Q; unquoted delimiters also split
+            // shell expansions, quoted/escaped delimiters do not.
+            let body = "hello $world";
+            let (tokens, state) = lexer.tokenize_line(body, state);
+            let expected_body = if interpolates {
+                vec![
+                    (TokenKind::HereQ, "hello ".into()),
+                    (TokenKind::Scalar, "$world".into()),
+                ]
+            } else {
+                vec![(TokenKind::HereQ, "hello $world".into())]
+            };
+            assert_eq!(token_texts(body, &tokens), expected_body, "{line}");
             let (tokens, state) = lexer.tokenize_line("EOF", state);
             assert_eq!(tokens[0].kind, TokenKind::HereDelim, "{line}");
             assert!(!state.heredoc.is_active(), "{line}");
         }
+    }
+
+    #[test]
+    fn bash_double_quoted_string_interpolation() {
+        let bash = lexer("bash");
+
+        // All shell expansion forms inside a double-quoted string are split
+        // out of the surrounding String tokens.
+        let line = r#""hello $name ${foo:-bar} $1 $? $@ $* $# $$ $! $- $_ $(date) `date`""#;
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(state, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::String, "\"hello ".into()),
+                (TokenKind::Scalar, "$name".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Param, "${foo:-bar}".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$1".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$?".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$@".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$*".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$#".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$$".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$!".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$-".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Scalar, "$_".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Backtick, "$(date)".into()),
+                (TokenKind::String, " ".into()),
+                (TokenKind::Backtick, "`date`".into()),
+                (TokenKind::String, "\"".into()),
+            ]
+        );
+
+        // Escaped quotes, dollar signs, command substitutions, and escaped
+        // backticks stay literal; `\\` before `$var` leaves it expandable.
+        let line = r#""a \"b\" \$var \${x} \$(date) \`date\` \\$var""#;
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert_eq!(state, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (
+                    TokenKind::String,
+                    r#""a \"b\" \$var \${x} \$(date) \`date\` \\"#.into()
+                ),
+                (TokenKind::Scalar, "$var".into()),
+                (TokenKind::String, "\"".into()),
+            ]
+        );
+
+        // Single-quoted and ANSI-C `$'...'` strings never interpolate.
+        for line in [
+            r#"'$var ${x} $(date) `date`'"#,
+            r#"$'$var ${x} $(date) `date`'"#,
+        ] {
+            let kinds = tokens_of(&bash, line);
+            assert!(
+                !kinds.iter().any(|(kind, _)| matches!(
+                    kind,
+                    TokenKind::Scalar | TokenKind::Param | TokenKind::Backtick
+                )),
+                "{line}: {kinds:?}"
+            );
+            assert!(
+                kinds.iter().any(|(kind, _)| *kind == TokenKind::String),
+                "{line}: {kinds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bash_multiline_string_and_heredoc_interpolation() {
+        let bash = lexer("bash");
+
+        // A double-quoted string that continues onto the next line keeps its
+        // interpolations on both lines.
+        let line1 = r#"echo "hello $name"#;
+        let (tokens, state) = bash.tokenize_line(line1, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.bash_expansion.is_empty());
+        let texts = token_texts(line1, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "\"hello ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Scalar, "$name".into())),
+            "{texts:?}"
+        );
+        let line2 = r#"and ${x} $(date)" tail"#;
+        let (tokens, state) = bash.tokenize_line(line2, state);
+        assert_eq!(state, LexState::default());
+        let texts = token_texts(line2, &tokens);
+        assert_eq!(texts[0], (TokenKind::String, "and ".into()));
+        assert!(
+            texts.contains(&(TokenKind::Param, "${x}".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Backtick, "$(date)".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::String, "\"".into())),
+            "{texts:?}"
+        );
+
+        // An expansion opened inside a string can span lines and return to
+        // string tokenization on the closing line.
+        let line1 = r#"echo "a $(echo"#;
+        let (_, state) = bash.tokenize_line(line1, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        assert!(!state.bash_expansion.is_empty());
+        let line2 = r#"b) c $x" end"#;
+        let (tokens, state) = bash.tokenize_line(line2, state);
+        assert_eq!(state, LexState::default());
+        let texts = token_texts(line2, &tokens);
+        assert_eq!(texts[0], (TokenKind::Backtick, "b)".into()));
+        assert!(
+            texts.contains(&(TokenKind::String, " c ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Scalar, "$x".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::String, "\"".into())),
+            "{texts:?}"
+        );
+
+        // A backtick substitution opened inside a string also spans lines.
+        let line1 = r#"echo "a `date"#;
+        let (tokens, state) = bash.tokenize_line(line1, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let texts = token_texts(line1, &tokens);
+        assert!(
+            texts.contains(&(TokenKind::String, "\"a ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Backtick, "`date".into())),
+            "{texts:?}"
+        );
+        let line2 = r#"+%H` b $x" tail"#;
+        let (tokens, state) = bash.tokenize_line(line2, state);
+        assert_eq!(state.in_string, None);
+        let texts = token_texts(line2, &tokens);
+        assert_eq!(texts[0], (TokenKind::Backtick, "+%H`".into()));
+        assert!(
+            texts.contains(&(TokenKind::String, " b ".into())),
+            "{texts:?}"
+        );
+        assert!(
+            texts.contains(&(TokenKind::Scalar, "$x".into())),
+            "{texts:?}"
+        );
+
+        // Interpolating heredoc bodies split expansions, keep escapes, and
+        // carry unclosed expansions across lines.
+        let (_, state) = bash.tokenize_line("cat <<EOF", LexState::default());
+        assert!(state.heredoc.is_active());
+        let body = r#"hello $name ${foo:-bar} $1 $(date) `date`"#;
+        let (tokens, state) = bash.tokenize_line(body, state);
+        assert!(state.heredoc.is_active());
+        assert_eq!(
+            token_texts(body, &tokens),
+            vec![
+                (TokenKind::HereQ, "hello ".into()),
+                (TokenKind::Scalar, "$name".into()),
+                (TokenKind::HereQ, " ".into()),
+                (TokenKind::Param, "${foo:-bar}".into()),
+                (TokenKind::HereQ, " ".into()),
+                (TokenKind::Scalar, "$1".into()),
+                (TokenKind::HereQ, " ".into()),
+                (TokenKind::Backtick, "$(date)".into()),
+                (TokenKind::HereQ, " ".into()),
+                (TokenKind::Backtick, "`date`".into()),
+            ]
+        );
+        let (_, state) = bash.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+        assert_eq!(state, LexState::default());
+
+        let (_, state) = bash.tokenize_line("cat <<-EOF", LexState::default());
+        let escaped = "val \\$x \\\\$y $z";
+        let (tokens, state) = bash.tokenize_line(escaped, state);
+        assert_eq!(
+            token_texts(escaped, &tokens),
+            vec![
+                (TokenKind::HereQ, "val \\$x \\\\".into()),
+                (TokenKind::Scalar, "$y".into()),
+                (TokenKind::HereQ, " ".into()),
+                (TokenKind::Scalar, "$z".into()),
+            ]
+        );
+        let line1 = r#"start ${foo"#;
+        let (tokens, state) = bash.tokenize_line(line1, state);
+        assert_eq!(
+            token_texts(line1, &tokens),
+            vec![
+                (TokenKind::HereQ, "start ".into()),
+                (TokenKind::Param, "${foo".into()),
+            ]
+        );
+        assert!(!state.bash_expansion.is_empty());
+        let line2 = r#"bar} end $x"#;
+        let (tokens, state) = bash.tokenize_line(line2, state);
+        assert_eq!(
+            token_texts(line2, &tokens),
+            vec![
+                (TokenKind::Param, "bar}".into()),
+                (TokenKind::HereQ, " end ".into()),
+                (TokenKind::Scalar, "$x".into()),
+            ]
+        );
+        assert!(state.bash_expansion.is_empty());
+        let (_, state) = bash.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
@@ -13798,8 +14339,8 @@ mod tests {
         );
         assert_eq!(state, LexState::default());
 
-        // Plain `$var`, arithmetic, heredoc bodies, strings, and comments do
-        // not enter the multi-line expansion state.
+        // Plain `$var`, arithmetic, plain heredoc bodies, single-quoted
+        // strings, and comments do not enter the multi-line expansion state.
         let kinds = tokens_of(&bash, "echo $var");
         assert!(kinds.contains(&(TokenKind::Scalar, "$var".into())));
         let kinds = tokens_of(&bash, "echo $((1 << 2))");
@@ -13809,15 +14350,24 @@ mod tests {
             token_texts("cat <<EOF", &tokens).contains(&(TokenKind::HereDelim, "<<EOF".into()))
         );
         assert!(state.heredoc.is_active());
-        let (tokens, state) = bash.tokenize_line("echo $(inside", state);
+        let (tokens, state) = bash.tokenize_line("plain body", state);
         assert_eq!(tokens[0].kind, TokenKind::HereQ);
         assert!(!tokens.iter().any(|t| t.kind == TokenKind::Backtick));
         assert!(state.bash_expansion.is_empty());
         assert!(state.heredoc.is_active());
+        // Double-quoted strings do expand `$(...)` across lines.
         let (tokens, state) = bash.tokenize_line("echo \"$(foo", LexState::default());
-        assert!(state.bash_expansion.is_empty());
-        assert!(!tokens.iter().any(|t| t.kind == TokenKind::Backtick));
+        assert!(!state.bash_expansion.is_empty());
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::Backtick));
         assert_eq!(state.in_string, Some('"'));
+        let kinds = tokens_of(&bash, "echo '$(foo'");
+        assert!(
+            !kinds.iter().any(|(kind, _)| matches!(
+                kind,
+                TokenKind::Backtick | TokenKind::Param | TokenKind::Scalar
+            )),
+            "{kinds:?}"
+        );
         let kinds = tokens_of(&bash, "# $(foo");
         assert!(
             kinds.contains(&(TokenKind::CommentLine, "# $(foo".into())),

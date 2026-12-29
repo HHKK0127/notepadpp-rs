@@ -424,8 +424,15 @@
   として色分けする。<<< here-string、$((...)) / ((...)) 内の << シフト（複数行の
   算術深度を含む）、開始行の後続コード（cat <<EOF > out）は heredoc と誤認しない。
   同一行の複数 heredoc（cat <<A <<B）は BashHeredocQueue で指定順に処理する。
-  展開内のバッククォート内コメント、ダブルクォート文字列内・heredoc 本文内の変数
-  展開色分けは未対応（後者は上流既定 styling.inside.* = false 相当）
+  ダブルクォート文字列内・補間 heredoc 本文内の変数展開色分けは意図的な拡張で、上流既定の
+  styling.inside.string = false / styling.inside.heredoc = false 相当は採用しない。
+  ダブルクォート文字列 "..." 内の $var / $1 / $? 等を Scalar、${...} を Param、
+  $(...) とバッククォートを Backtick に分割し、残りを String として保持する。
+  補間 heredoc 本文（<<EOF / <<-EOF）内でも同様に Scalar / Param / Backtick に分割し、
+  残りを HereQ として保持する。エスケープ（\" / \$ / \\）とバッククォート、複数行の
+  文字列・heredoc・バッククォート継続を壊さない。単一引用符 '...' と $'...'、
+  クォート/エスケープ済みデリミタ（<<'EOF' / <<"EOF" / <<\EOF）は補間しない。
+  展開内のバッククォート内コメントは未対応
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
@@ -583,7 +590,7 @@
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
-- bash は展開内の # コメントを CommentLine に分割するが、展開内のバッククォート内コメントとダブルクォート文字列/heredoc 内の展開色分けは未対応。
+- bash は展開内の # コメントを CommentLine に分割するが、展開内のバッククォート内コメントは未対応。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
   トークン背景色を描画しない
