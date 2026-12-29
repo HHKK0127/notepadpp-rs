@@ -2,18 +2,12 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: f33ebd6264a535dc10c8f115a257168dcfa706e5 -->
+<!-- hash: a4c1bbf3355e425c62e2fb0b2d91d39404d4ca96 -->
 
 ## todo
 
 - [ ] `      #114` 残差: 上流差分の未実装・部分一致を解消する
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.003` Rust の LIFETIME/MACRO スタイルを追加
-  > worktree task-115-1-rust-styles で実装中。Rust の lifetime を LIFETIME、macro を MACRO スタイルへ分離する。
-- [ ] `#115.1.004` Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイルを追加
-  > worktree task-115-1-shell-tokens で実装中。bash の $param / バッククォート / ヒアドキュメント delimiter を専用スタイルへ分離する。
-- [ ] `#115.1.005` HTML/XML ENTITY の背景色を描画
-  > worktree task-115-1-entity-bg で実装中。ENTITY の bgColor (FEFDE0) をエディターで描画する。
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -39,6 +33,7 @@
   > Ruby 専用構文を拡張: class/module/def 直後の名前を CLASS NAME / MODULE NAME / DEF NAME（def self.foo の receiver は除外、`.` 直後のメソッド呼び出しはキーワード/pending にしない）、特殊グローバルを含む $global / @ivar / @@cvar、:symbol（:@ivar / :$global・末尾 ?/!）、バッククォート文字列を BACKTICKS、単一引用符文字列（複数行継続も CHARACTER）、:: 演算子維持を実装。TokenKind に ModuleName/Global/InstanceVar/ClassVar/Symbol を追加し style_names と Markdown fallback を対応。第三者レビュー指摘（obj.class 後の誤 pending、複数行単一引用符、docs の古いバッククォート記述、特殊グローバル）を修正。commit cfd5262、589 passed、fmt/clippy/deny/audit clean、CI run 52440397180 全ジョブ success。残差: Lexilla 完全移植ではない、言語別演算子/型の細部、CSS(SCSS/Less 等)の専用状態、HTML/XML =/ENTITY 色。タスク #115.1 は継続中。
   > キーワードクラスによるスタイル解決を実装: WordsStyle.keywordClass (instre1/instre2/type1〜type8/substyle1〜substyle8) で LexerStyle::style_for_kind が優先解決し、style_names() へフォールバック。type5〜type8 を Type5〜Type8 として独立保持（CSS レガシー疑似要素判定は types5 へ）。Rust KEYWORDS 1〜7・Lua FUNC1〜3/USER KEYWORDS・Go PREDECLARED IDENTIFIERS・SQL USER1/KEYWORD2・Ruby INSTRUCTION・MSSQL・JSON LD KEYWORD 等を正しいスタイルへ。第三者レビュー指摘で Go の実ランタイムが cpp 表だった問題を修正（Language::lexer の go→go 対応とテスト）、HTML/CSS の keywordClass 非キーワード用途をコメント・回帰テストで明示、UDL フォールバック・Type5〜8 Markdown フォールバック・Go 実経路のテスト追加、docs の過大表現を調整。commit 17fed1b、593 passed、fmt/clippy/deny/audit clean、CI run 52448805350 全ジョブ success。残差: Lexilla 完全移植ではない、言語固有の特殊トークン（Rust LIFETIME/MACRO、Perl 変数補間、Shell PARAM/HERE DELIM 等）、CSS 以外の専用レクサー状態、HTML/XML =/ENTITY 背景色。タスク #115.1 は継続中。
   > 並行作業を開始: #115.1.3 Rust の LIFETIME/MACRO スタイル（worktree task-115-1-rust-styles）、#115.1.4 Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイル（worktree task-115-1-shell-tokens）、#115.1.5 HTML/XML ENTITY の背景色描画（worktree task-115-1-entity-bg）。3 ブランチで並行実装し、第三者レビュー後に main へ cherry-pick 統合予定。
+  > 並行 3 タスクを main へ統合完了: #115.1.3 Rust LIFETIME/MACRO (30ad490)、#115.1.4 bash PARAM/SCALAR/BACKTICKS/HERE DELIM/HERE Q (808027f)、#115.1.5 HTML/XML ENTITY 等の明示的背景色描画とダークテーマ補正 (7b20e58)。第三者レビュー2回の指摘を修正 (cb467be): bash の SCALAR/PARAM 分離、heredoc の同一行後続コードと算術 <<（複数行・コメント/文字列継続含む）、$() 内コメントと ${...:-$(...)}、バックスラッシュ偶数/奇数パリティ、ダークテーマ WCAG AA コントラスト、Rust raw identifier、style_and_background で単一解決、背景描画は明示的非デフォルト bgColor 全般（エディターのみ、印刷/Markdown は前景のみ）、docs 更新。607 passed、fmt/clippy/deny/audit clean、CI run 52463579173 全ジョブ success。残差: Perl 変数補間、CSS 以外の専用レクサー状態、bash 複数行 $(...)/${...} と複数 heredoc、印刷/Markdown の背景未対応、HTML/XML = 既定色。タスク #115.1 は継続中。
 
 ## done
 
@@ -449,6 +444,15 @@
 - [x] `#115.1.002` PHP 文書のスタイル設定ダイアログで html/php 表を切り替えられるようにする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-style-dialog（ブランチ task-115-1-php-style-dialog）。完了後レビューして main へ cherry-pick。
   > php 文書のスタイル設定ダイアログで html/php 表を切り替えて編集でき、php 上書きが埋め込み PHP トークンへ反映されるよう実装。状態リセットとヘルパーテスト追加。commit 23b507e。 commit: 23b507e
+- [x] `#115.1.003` Rust の LIFETIME/MACRO スタイルを追加
+  > worktree task-115-1-rust-styles で実装中。Rust の lifetime を LIFETIME、macro を MACRO スタイルへ分離する。
+  > Rust LIFETIME/MACRO スタイルを main へ統合（レビュー修正含む） commit: 30ad490 commit: cb467be
+- [x] `#115.1.004` Shell の PARAM/BACKTICKS/HERE DELIM/HERE Q スタイルを追加
+  > worktree task-115-1-shell-tokens で実装中。bash の $param / バッククォート / ヒアドキュメント delimiter を専用スタイルへ分離する。
+  > bash PARAM/SCALAR/BACKTICKS/HERE DELIM/HERE Q スタイルを main へ統合（レビュー修正含む） commit: 808027f commit: cb467be
+- [x] `#115.1.005` HTML/XML ENTITY の背景色を描画
+  > worktree task-115-1-entity-bg で実装中。ENTITY の bgColor (FEFDE0) をエディターで描画する。
+  > HTML/XML ENTITY 等の明示的背景色描画を main へ統合（レビュー修正含む） commit: 7b20e58 commit: cb467be
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
