@@ -477,6 +477,15 @@
   isAssignChar(lineBuffer[i++]) が @ 自身を検査して偽になる挙動に合わせ、@ のみ
   DEFVAL とする。lexer.props.allow.initial.spaces（既定 true）は常に有効で設定不能。
   上流の折りたたみ（fold）は対象外
+- Batch: LexerKind::Batch / tokenize_batch を追加し、大文字小文字無視の REM / :: コメント
+  （COMMENT）、:label（LABEL）とラベル後の残り（AFTER LABEL）、行頭 @（HIDE SYMBOL）、
+  内部コマンド（KEYWORDS）、外部コマンド（COMMAND、instre2 未定義のため上流同様すべて
+  COMMAND）、%VAR% / %1 / %* / %~dp0 / %%~nxF / %%a / !var!（VARIABLE）、演算子
+  （OPERATOR、^ エスケープとクォート内は抑止）、ドライブ変更、echo / goto / prompt /
+  set / choice の既定テキスト扱いを色分けする。行末 ^ の継続は
+  LexState::batch_continued_line で次行へ持ち越す。バッチのスタイル表に STRING / NUMBER
+  が無いため文字列・数値は上流同様 DEFAULT のまま。set の代入状態（直後の = 判定）は
+  行内のみで保持し、複数行継続をまたぐ状態は未対応
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -505,7 +514,7 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の旧式パッケージ区切り $Foo'Bar・
   複数行 quote-like の一部、Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Properties・INI は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/Properties・INI は対応済み）は未対応。
 - bash は展開内の # コメントが CommentLine に分割されず展開トークンの一部になる。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは

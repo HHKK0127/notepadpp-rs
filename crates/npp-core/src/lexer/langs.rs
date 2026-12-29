@@ -28,6 +28,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("props", LexerKind::Props),
     ("ini", LexerKind::Props),
     ("makefile", LexerKind::Make),
+    ("batch", LexerKind::Batch),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -92,6 +93,7 @@ mod tests {
         assert_eq!(explicit_kind("props"), Some(LexerKind::Props));
         assert_eq!(explicit_kind("ini"), Some(LexerKind::Props));
         assert_eq!(explicit_kind("makefile"), Some(LexerKind::Make));
+        assert_eq!(explicit_kind("batch"), Some(LexerKind::Batch));
         assert_eq!(explicit_kind("cmake"), None);
         assert_eq!(explicit_kind("cpp"), None);
     }
