@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 4dc1738309ca9f3cf21cdbca936dfbe1ec272974 -->
+<!-- hash: 8ef63342cb6983effed1df1adf6ba98b3d7b98cb -->
 
 ## todo
 
@@ -43,6 +43,7 @@
   > 並行4タスク統合の第三者レビュー指摘を修正 (1b47c45): YAML の `- key: |` 親インデント、`&anchor |` のブロックインジケータ、`---foo` の文書マーカー誤認、JSON5 の json キーワード継承と数字/Unicode 識別子、docs 同期。642 passed、fmt/clippy/deny/audit clean、CI run 52521657761 全ジョブ success。#115.1.13 TOML / #115.1.14 Makefile は並行実装中。タスク #115.1 は継続中。
   > 並行 2 タスクを main へ統合: #115.1.13 TOML 専用レクサー (0ca2b42)、#115.1.14 Makefile 専用レクサー (ab30cef)。第三者レビュー指摘を修正: Makefile のネスト参照で生の ()/{} を数える scan_make_reference、混在ターゲット LHS の個別分割、TOML の不正/桁不足エスケープを ERROR、複数行基本文字列の行末 \ 後の先頭空白トリム、EscapeChar の Markdown fallback 色分離 (8128eeb, c78914f)。662 passed、fmt/clippy/deny/audit clean、CI run 52527873315 / 52530197896 全ジョブ success。残差: Perl 旧式パッケージ区切り・その他言語固有の細部、YAML/JSON/TOML/Makefile 以外の専用レクサー状態、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
   > 並行 4 タスクを main へ統合: #115.1.15 Properties/INI (96dfad2, d8c661c)、#115.1.16 Batch (ca00f2c)、#115.1.17 CMake (2379465)、#115.1.18 PowerShell (bffc88c)。第三者レビュー nit 修正 (cc5a97f): CMake の未閉じ変数/空 ${} を未分類化と継続コメント行末 \ を DEFAULT、Markdown フォールバック色テストの新規種別追加、Batch set == と README 概要/空語彙（CMake instre2・PowerShell type3）の記述整合。682 passed、fmt/clippy/deny/audit clean、CI run 52556010853 全ジョブ success。残差: Perl 旧式パッケージ区切り・その他言語固有の細部、YAML/JSON/TOML/Makefile/Props/Batch/CMake/PowerShell 以外の専用レクサー状態、bash 展開内コメント分割、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
+  > 並行 4 タスクを main へ統合: #115.1.19 bash 展開内 # コメントの CommentLine 分割 (a85b282)、#115.1.20 Perl 旧式パッケージ区切り $Foo'Bar (32abf93)、#115.1.21 YAML フローマッピングキー・タグ・? 明示キー (9eeb40b)、#115.1.22 Diff 専用レクサー (cfa4b71)。第三者レビュー中 3 件・nit を修正 (9d4bfaf): YAML ブロックのプレーンスカラー内 [/{/, がフロー状態を開かない、タグ後の |/> ブロックスカラー認識、Perl 裸のパッケージ名・識別子 Foo'Bar の1識別子化（文字列状態残留防止）、bash 上流差分記述の修正、YAML 複合キー残差の明確化、Perl 補間の上流差分明記、回帰テスト追加。692 passed、fmt/clippy/deny/audit clean、CI run 52602004356 全ジョブ success。残差: Perl 複数行 quote-like の一部・同一行複数ヒアドキュメント、bash 展開内バッククォート内コメントと文字列/heredoc 内展開色、YAML 数字インデント指定子の厳密検証・複数行明示キーと値の対応・フロー複合キー内部解析、Diff styles 7〜11・fold、その他専用レクサー状態、印刷 PDF の等幅グリッド近似。タスク #115.1 は継続中。
 
 ## done
 
@@ -497,6 +498,14 @@
   > CMake 専用レクサーを main へ統合（レビュー修正含む） commit: 2379465 commit: cc5a97f
 - [x] `#115.1.018` PowerShell 専用レクサー（powershell）を実装する
   > PowerShell 専用レクサーを main へ統合（レビュー修正含む） commit: bffc88c commit: cc5a97f
+- [x] `#115.1.019` bash 展開内の # コメントを CommentLine として分割する
+  > bash 展開内 # コメントの CommentLine 分割を main へ統合 commit: a85b282 commit: 9d4bfaf
+- [x] `#115.1.020` Perl 旧式パッケージ区切り $Foo'Bar を変数として扱う
+  > Perl 旧式パッケージ区切り対応を main へ統合（裸識別子含む） commit: 32abf93 commit: 9d4bfaf
+- [x] `#115.1.021` YAML のフローマッピングキー・!!str タグ・? 明示キーを扱う
+  > YAML フローマッピングキー・タグ・? 明示キー対応を main へ統合 commit: 9eeb40b commit: 9d4bfaf
+- [x] `#115.1.022` Diff 専用レクサー（LexDiff 準拠）を実装する
+  > Diff 専用レクサーを main へ統合 commit: cfa4b71 commit: 9d4bfaf
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
