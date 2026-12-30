@@ -69,23 +69,37 @@ impl GlyphStyle {
         italic: false,
     };
 
-    pub(crate) fn is_normal(self) -> bool {
-        !self.bold && !self.italic
-    }
-
     fn cache_index(self) -> usize {
         usize::from(self.bold) | (usize::from(self.italic) << 1)
     }
 }
 
-/// A character range carrying a uniform [`GlyphStyle`]. Offsets are character
-/// (not byte) indices relative to the measured text; ranges are sorted and
-/// non-overlapping and gaps use [`GlyphStyle::NORMAL`].
+/// Paint-run attributes that split shaped runs even when the font emphasis
+/// matches.
+///
+/// The paint path splits runs on colour, explicit background and underline as
+/// well as bold/italic, so shaping kerning and ligatures stop at those
+/// boundaries too. `color` is the final foreground RGB passed to the shaper
+/// (`theme::editor_fg()` for default runs), `background` is the explicit
+/// syntax background before theme adaptation (the value used when merging
+/// runs), and `underline` marks IME-underlined runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct RunKey {
+    pub(crate) color: u32,
+    pub(crate) background: Option<u32>,
+    pub(crate) underline: bool,
+}
+
+/// A character range carrying a uniform [`GlyphStyle`] and [`RunKey`].
+/// Offsets are character (not byte) indices relative to the measured text;
+/// ranges are sorted and non-overlapping. Gaps use the default glyph style and
+/// run key (a plain default-coloured run).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StyleSpan {
     pub(crate) start: usize,
     pub(crate) end: usize,
     pub(crate) style: GlyphStyle,
+    pub(crate) run: RunKey,
 }
 
 /// Clip `spans` to the character range `start..end` and rebase offsets to
@@ -106,6 +120,7 @@ pub(crate) fn slice_style_spans(spans: &[StyleSpan], start: usize, end: usize) -
                 start: s - start,
                 end: e - start,
                 style: span.style,
+                run: span.run,
             })
         })
         .collect()
@@ -271,6 +286,10 @@ impl TextMetrics {
         width
     }
 
+    /// Shaped advances for one maximal paint run. The cache key is the run's
+    /// text and font style: paint-run boundaries already split the text into
+    /// segments, and glyph shaping depends only on the font style, so runs
+    /// with different colours but the same segment text can reuse the result.
     fn shaped_run_advances_cached(
         &mut self,
         segment: &str,
@@ -299,9 +318,10 @@ impl TextMetrics {
         Some(advances)
     }
 
-    /// Resolve the per-grapheme advances of `text`, honoring bold/italic
-    /// style spans. Consecutive non-tab graphemes of one style are shaped as
-    /// one run when the source supports it, so kerning and ligatures are
+    /// Resolve the per-grapheme advances of `text`, honoring the styled runs
+    /// described by `spans`. Consecutive non-tab graphemes with the same glyph
+    /// style and run key are shaped as one run when the source supports it,
+    /// matching the paint path's run boundaries so kerning and ligatures are
     /// preserved; tabs remain relative advances resolved by the caller.
     fn styled_advances(
         &mut self,
@@ -312,33 +332,38 @@ impl TextMetrics {
         if text.is_empty() {
             return Vec::new();
         }
-        let mut graphemes: Vec<(usize, &str, GlyphStyle, bool)> = Vec::new();
+        let mut graphemes: Vec<(usize, &str, GlyphStyle, RunKey, bool)> = Vec::new();
         let mut span_cursor = 0usize;
         let mut char_pos = 0usize;
         for (byte_start, grapheme) in text.grapheme_indices(true) {
             while span_cursor < spans.len() && spans[span_cursor].end <= char_pos {
                 span_cursor += 1;
             }
-            let style = spans
+            let (style, run) = spans
                 .get(span_cursor)
                 .filter(|span| span.start <= char_pos && char_pos < span.end)
-                .map(|span| span.style)
-                .unwrap_or(GlyphStyle::NORMAL);
-            graphemes.push((byte_start, grapheme, style, grapheme == "\t"));
+                .map(|span| (span.style, span.run))
+                .unwrap_or((GlyphStyle::NORMAL, RunKey::default()));
+            graphemes.push((byte_start, grapheme, style, run, grapheme == "\t"));
             char_pos += grapheme.chars().count();
         }
         let mut result = Vec::with_capacity(graphemes.len());
         let mut i = 0;
         while i < graphemes.len() {
-            if graphemes[i].3 {
+            if graphemes[i].4 {
                 result.push(GraphemeAdvance::Tab);
                 i += 1;
                 continue;
             }
             let style = graphemes[i].2;
+            let run = graphemes[i].3;
             let run_start = graphemes[i].0;
             let mut j = i + 1;
-            while j < graphemes.len() && !graphemes[j].3 && graphemes[j].2 == style {
+            while j < graphemes.len()
+                && !graphemes[j].4
+                && graphemes[j].2 == style
+                && graphemes[j].3 == run
+            {
                 j += 1;
             }
             let count = j - i;
@@ -1674,6 +1699,7 @@ mod tests {
                 bold: true,
                 italic: false,
             },
+            run: RunKey::default(),
         }];
         let italic_a = [StyleSpan {
             start: 0,
@@ -1682,6 +1708,7 @@ mod tests {
                 bold: false,
                 italic: true,
             },
+            run: RunKey::default(),
         }];
 
         // "abb": 8 + 12 + 12 = 32 with bold "bb", 24 unstyle.
@@ -1749,6 +1776,7 @@ mod tests {
                 bold: true,
                 italic: false,
             },
+            run: RunKey::default(),
         }];
         // Text "a\tb c": tab width 4 advances 8 -> 32; bold b/c are 12 each.
         // At width 4 total = 32 + 12 + 12 = 56; at width 2 total = 32 + 12 + 12 = 56 too.
@@ -1805,6 +1833,7 @@ mod tests {
                 bold: true,
                 italic: false,
             },
+            run: RunKey::default(),
         }];
         approx(
             metrics.measure_line_styled("fi", 4, &bold, &mut source),
@@ -1828,6 +1857,163 @@ mod tests {
     }
 
     #[test]
+    fn paint_run_boundaries_split_shaping_for_colour_background_and_underline() {
+        let mut metrics = TextMetrics::new(5.0, 6.0);
+        let mut source = StyledSource::new()
+            .normal(&[("A", 10.0), ("V", 10.0)])
+            .bold(&[("A", 10.0), ("V", 10.0)])
+            .shaped(
+                "AV",
+                GlyphStyle {
+                    bold: true,
+                    italic: false,
+                },
+                &[8.0, 4.0],
+            );
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let base = RunKey {
+            color: 0x0000FF,
+            background: None,
+            underline: false,
+        };
+        let merged = [
+            StyleSpan {
+                start: 0,
+                end: 1,
+                style: bold,
+                run: base,
+            },
+            StyleSpan {
+                start: 1,
+                end: 2,
+                style: bold,
+                run: base,
+            },
+        ];
+        approx(
+            metrics.measure_line_styled("AV", 4, &merged, &mut source),
+            12.0,
+        );
+
+        // A colour-only change (same bold font) splits the shaped run, so the
+        // per-grapheme advances are summed exactly like the paint path.
+        metrics.configure(5.0, 6.0);
+        let colour_split = [
+            StyleSpan {
+                start: 0,
+                end: 1,
+                style: bold,
+                run: base,
+            },
+            StyleSpan {
+                start: 1,
+                end: 2,
+                style: bold,
+                run: RunKey {
+                    color: 0xFF0000,
+                    ..base
+                },
+            },
+        ];
+        approx(
+            metrics.measure_line_styled("AV", 4, &colour_split, &mut source),
+            20.0,
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("AV", 15.0, 4, &colour_split, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("AV", 15.0, 4, &merged, &mut source),
+            vec![(0, 2)]
+        );
+        let (x, advance) = metrics.caret_geometry_styled("AV", 1, 4, &colour_split, &mut source);
+        approx(x, 10.0);
+        approx(advance, 10.0);
+        assert_eq!(
+            metrics.char_col_at_x_styled("AV", 14.0, 4, &colour_split, &mut source),
+            1
+        );
+        assert_eq!(
+            metrics.char_col_at_x_styled("AV", 14.0, 4, &merged, &mut source),
+            2
+        );
+
+        // Background and underline changes also break the run even when the
+        // colour and emphasis match.
+        for changed in [
+            RunKey {
+                background: Some(0xEEEEEE),
+                ..base
+            },
+            RunKey {
+                underline: true,
+                ..base
+            },
+        ] {
+            let spans = [
+                StyleSpan {
+                    start: 0,
+                    end: 1,
+                    style: bold,
+                    run: base,
+                },
+                StyleSpan {
+                    start: 1,
+                    end: 2,
+                    style: bold,
+                    run: changed,
+                },
+            ];
+            approx(
+                metrics.measure_line_styled("AV", 4, &spans, &mut source),
+                20.0,
+            );
+            assert_eq!(
+                metrics.wrap_line_styled("AV", 15.0, 4, &spans, &mut source),
+                vec![(0, 1), (1, 2)]
+            );
+            let (x, _) = metrics.caret_geometry_styled("AV", 1, 4, &spans, &mut source);
+            approx(x, 10.0);
+            assert_eq!(
+                metrics.char_col_at_x_styled("AV", 14.0, 4, &spans, &mut source),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn slice_style_spans_preserves_run_keys() {
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let run = RunKey {
+            color: 0x123456,
+            background: Some(0xF0F0F0),
+            underline: true,
+        };
+        let spans = [StyleSpan {
+            start: 1,
+            end: 4,
+            style: bold,
+            run,
+        }];
+        assert_eq!(
+            slice_style_spans(&spans, 2, 4),
+            vec![StyleSpan {
+                start: 0,
+                end: 2,
+                style: bold,
+                run,
+            }]
+        );
+    }
+
+    #[test]
     fn slice_style_spans_clips_and_rebases_char_offsets() {
         let bold = GlyphStyle {
             bold: true,
@@ -1842,11 +2028,13 @@ mod tests {
                 start: 1,
                 end: 4,
                 style: bold,
+                run: RunKey::default(),
             },
             StyleSpan {
                 start: 5,
                 end: 8,
                 style: italic,
+                run: RunKey::default(),
             },
         ];
         assert_eq!(
@@ -1856,11 +2044,13 @@ mod tests {
                     start: 0,
                     end: 2,
                     style: bold,
+                    run: RunKey::default(),
                 },
                 StyleSpan {
                     start: 3,
                     end: 4,
                     style: italic,
+                    run: RunKey::default(),
                 },
             ]
         );

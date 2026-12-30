@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod text_metrics;
 use self::text_metrics::{
     GlyphStyle, GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache,
-    LineWidthKey, MIN_LINE_NUMBER_WIDTH, StyleSpan, TextMetrics, WrapKey,
+    LineWidthKey, MIN_LINE_NUMBER_WIDTH, RunKey, StyleSpan, TextMetrics, WrapKey,
     can_incrementally_update_line_widths, edge_line_x, fallback_grapheme_width,
     follow_caret_scroll_x, horizontal_scroll_extent, line_number_gutter_width,
     max_scroll_x as measured_max_scroll_x, slice_style_spans, tab_advance_px, virtual_caret_x,
@@ -168,12 +168,17 @@ pub struct EditorView {
     width_source: EditorTextWidthSource,
     /// Resolved font family + size the width source was measured for.
     text_source_key: Option<(String, u32)>,
-    /// Revision of language / UDL / style overrides for styled measurements.
+    /// Revision of language / UDL / style overrides / theme / IME mark for
+    /// styled measurements and paint-run boundaries.
     style_rev: u64,
     /// Language the style revision was synchronised for.
     style_language: Option<npp_core::Language>,
     /// UDL revision the style revision was synchronised for.
     style_udl_rev: u64,
+    /// Active dark/light theme the style revision was synchronised for.
+    style_dark: Option<bool>,
+    /// IME marked range the style revision was synchronised for.
+    style_marked: Option<Range<usize>>,
     /// Per-line measured widths cached for the current document version.
     line_width_cache: Option<LineWidthCache>,
     /// IME marked text range, in character indices.
@@ -791,39 +796,52 @@ impl LineStyleTables {
     }
 }
 
-/// Bold/italic character spans for `text` from its lexer tokens, matching the
-/// font runs `build_line_runs` paints.
+/// Whether inputs that affect measured paint-run boundaries differ from the
+/// values the current style revision was synchronised for.
+#[allow(clippy::too_many_arguments)]
+fn style_revision_changed(
+    prev_language: Option<npp_core::Language>,
+    prev_udl_rev: u64,
+    prev_dark: Option<bool>,
+    prev_marked: Option<&Range<usize>>,
+    language: npp_core::Language,
+    udl_rev: u64,
+    dark: bool,
+    marked: Option<&Range<usize>>,
+) -> bool {
+    prev_language != Some(language)
+        || prev_udl_rev != udl_rev
+        || prev_dark != Some(dark)
+        || prev_marked != marked
+}
+
+/// Measured style spans for `text`, built from the same paint-run segments
+/// (`resolve_run_segments`) as `build_line_runs` so shaping boundaries match
+/// colour, background, underline and bold/italic changes exactly.
 fn style_spans_from_tokens(
     text: &str,
     tokens: &[Token],
     styles: &SyntaxStyles<'_>,
+    marked: Option<&Range<usize>>,
+    line_start_char: usize,
 ) -> Vec<StyleSpan> {
-    if text.is_empty() || tokens.is_empty() {
-        return Vec::new();
-    }
-    let n = text.chars().count();
-    let mut spans: Vec<StyleSpan> = Vec::new();
-    for token in tokens {
-        let start = token.start.min(n);
-        let end = token.end.min(n);
-        if end <= start {
-            continue;
-        }
-        let (bold, italic) = styles.emphasis(token.kind, token.embedded);
-        let style = GlyphStyle { bold, italic };
-        if style.is_normal() {
-            continue;
-        }
-        if let Some(last) = spans.last_mut()
-            && last.style == style
-            && last.end == start
-        {
-            last.end = end;
-        } else {
-            spans.push(StyleSpan { start, end, style });
-        }
-    }
-    spans
+    let default_rgb = theme::editor_fg();
+    resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb)
+        .into_iter()
+        .map(|seg| StyleSpan {
+            start: seg.start,
+            end: seg.end,
+            style: GlyphStyle {
+                bold: seg.bold,
+                italic: seg.italic,
+            },
+            run: RunKey {
+                color: seg.color,
+                background: seg.background,
+                underline: seg.underline,
+            },
+        })
+        .collect()
 }
 
 /// Candidate words for autocomplete, cached per document version and language.
@@ -999,6 +1017,8 @@ impl EditorView {
             style_rev: 0,
             style_language: None,
             style_udl_rev: u64::MAX,
+            style_dark: None,
+            style_marked: None,
             line_width_cache: None,
             marked_range: None,
             is_selecting: false,
@@ -1143,6 +1163,8 @@ impl EditorView {
         self.lex_cache = LexCache::default();
         self.style_language = None;
         self.style_udl_rev = u64::MAX;
+        self.style_dark = None;
+        self.style_marked = None;
         self.bump_style_revision();
         self.word_cache = None;
         self.tag_match_cache = None;
@@ -1162,23 +1184,46 @@ impl EditorView {
         self.style_rev = self.style_rev.wrapping_add(1);
     }
 
-    /// Current style revision, bumping it when the language or UDL changed.
+    /// Current style revision, bumping it when inputs that affect paint-run
+    /// boundaries changed: language, UDL, style overrides (bumped by their
+    /// setters), active theme (colour adaptation can merge/split runs) or the
+    /// IME marked underline range.
     fn current_style_revision(&mut self) -> u64 {
         let language = self.state.language();
         let udl_rev = self.udl_rev;
-        if self.style_language != Some(language) || self.style_udl_rev != udl_rev {
+        let dark = theme::is_dark();
+        let marked = self.marked_range.clone();
+        if style_revision_changed(
+            self.style_language,
+            self.style_udl_rev,
+            self.style_dark,
+            self.style_marked.as_ref(),
+            language,
+            udl_rev,
+            dark,
+            marked.as_ref(),
+        ) {
             self.style_language = Some(language);
             self.style_udl_rev = udl_rev;
+            self.style_dark = Some(dark);
+            self.style_marked = marked;
             self.style_rev = self.style_rev.wrapping_add(1);
         }
         self.style_rev
     }
 
-    /// Bold/italic spans for one document line.
+    /// Styled-run spans for one document line, matching the paint path's
+    /// colour/background/underline/bold/italic run boundaries.
     fn line_style_spans(&mut self, line: usize) -> Vec<StyleSpan> {
         let language = self.state.language();
         let udl_rev = self.udl_rev;
         let styling_allowed = self.large_file_policy.styling_allowed;
+        let line_start = self
+            .state
+            .line_char_range(line)
+            .map(|(s, _)| s)
+            .unwrap_or(0);
+        let marked = self.marked_range.clone();
         let text = self.state.line(line).unwrap_or_default();
         let tokens = lex_tokens_for_line(
             &self.state,
@@ -1191,7 +1236,7 @@ impl EditorView {
         );
         let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
         let styles = tables.syntax_styles(&self.style_overrides);
-        style_spans_from_tokens(&text, &tokens, &styles)
+        style_spans_from_tokens(&text, &tokens, &styles, marked.as_ref(), line_start)
     }
 
     /// Ensure the autocomplete word list is current (per version/language).
@@ -2219,6 +2264,7 @@ impl EditorView {
         let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
         let udl = self.udl.as_ref();
+        let marked = self.marked_range.clone();
         let lex_cache = &mut self.lex_cache;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
@@ -2233,7 +2279,9 @@ impl EditorView {
                 styling_allowed,
                 line,
             );
-            let spans = style_spans_from_tokens(&text, &tokens, &styles);
+            let line_start = state.line_char_range(line).map(|(s, _)| s).unwrap_or(0);
+            let spans =
+                style_spans_from_tokens(&text, &tokens, &styles, marked.as_ref(), line_start);
             metrics.measure_line_styled(&text, tab_width, &spans, source)
         };
         if reuse {
@@ -2709,6 +2757,7 @@ impl EditorView {
         let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
         let udl = self.udl.as_ref();
+        let marked = self.marked_range.clone();
         let lex_cache = &mut self.lex_cache;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
@@ -2729,7 +2778,9 @@ impl EditorView {
                 styling_allowed,
                 ln,
             );
-            let spans = style_spans_from_tokens(&text, &tokens, &styles);
+            let line_start = state.line_char_range(ln).map(|(s, _)| s).unwrap_or(0);
+            let spans =
+                style_spans_from_tokens(&text, &tokens, &styles, marked.as_ref(), line_start);
             metrics.wrap_line_styled(&text, available_width, tab_width, &spans, source)
         };
         if let Some(changed) = incremental
@@ -4356,6 +4407,7 @@ impl EditorView {
         let color: gpui::Hsla = rgb(theme::editor_fg()).into();
         let space_width = self.text_metrics.space_width();
         let tab_width = self.state.tab_width();
+        let marked = self.marked_range.clone();
         let shaped = if row_text.is_empty() {
             None
         } else {
@@ -4390,7 +4442,7 @@ impl EditorView {
                 &row_text,
                 &row_tokens,
                 &styles,
-                None,
+                marked.as_ref(),
                 line_start + start,
                 &font,
                 color,
@@ -6791,22 +6843,24 @@ struct RunSeg {
     underline: bool,
 }
 
-/// Build the `TextRun`s for one line: syntax colours from `styles` plus
-/// the IME underline for the marked range.
-fn build_line_runs(
+/// Resolve one line's paint runs (character ranges) before turning them into
+/// `TextRun`s or measured `StyleSpan`s.
+///
+/// Both painting and measurement use this shared builder, so runs split on
+/// foreground colour, explicit background, bold/italic and the IME underline
+/// in exactly the same places.
+fn resolve_run_segments(
     text: &str,
     tokens: &[Token],
     styles: &SyntaxStyles<'_>,
     marked: Option<&Range<usize>>,
     line_start_char: usize,
-    font: &Font,
-    default_color: Hsla,
-) -> Vec<TextRun> {
+    default_rgb: u32,
+) -> Vec<RunSeg> {
     if text.is_empty() {
         return Vec::new();
     }
     let n = text.chars().count();
-    let default_rgb = theme::editor_fg();
 
     // Turn tokens into coloured segments, filling gaps with the default colour.
     let mut segs: Vec<RunSeg> = Vec::new();
@@ -6911,6 +6965,25 @@ fn build_line_runs(
         }
         merged.push(seg);
     }
+    merged
+}
+
+/// Build the `TextRun`s for one line: syntax colours from `styles` plus
+/// the IME underline for the marked range.
+fn build_line_runs(
+    text: &str,
+    tokens: &[Token],
+    styles: &SyntaxStyles<'_>,
+    marked: Option<&Range<usize>>,
+    line_start_char: usize,
+    font: &Font,
+    default_color: Hsla,
+) -> Vec<TextRun> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let default_rgb = theme::editor_fg();
+    let merged = resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb);
 
     // Convert character ranges to byte lengths and build the runs.
     let mut byte_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
@@ -7711,6 +7784,8 @@ mod tests {
 
     #[test]
     fn style_spans_follow_token_emphasis_and_merge_adjacent_runs() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
         use npp_core::{Embedded, TokenKind};
         let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
             <Styles>
@@ -7750,7 +7825,7 @@ mod tests {
                 embedded: Embedded::None,
             },
         ];
-        let spans = style_spans_from_tokens(text, &tokens, &styles);
+        let spans = style_spans_from_tokens(text, &tokens, &styles, None, 0);
         assert_eq!(
             spans,
             vec![
@@ -7761,6 +7836,21 @@ mod tests {
                         bold: true,
                         italic: true,
                     },
+                    run: RunKey {
+                        color: 0x0000FF,
+                        background: None,
+                        underline: false,
+                    },
+                },
+                StyleSpan {
+                    start: 2,
+                    end: 3,
+                    style: GlyphStyle::NORMAL,
+                    run: RunKey {
+                        color: theme::editor_fg(),
+                        background: None,
+                        underline: false,
+                    },
                 },
                 StyleSpan {
                     start: 3,
@@ -7768,6 +7858,11 @@ mod tests {
                     style: GlyphStyle {
                         bold: false,
                         italic: true,
+                    },
+                    run: RunKey {
+                        color: 0x008000,
+                        background: None,
+                        underline: false,
                     },
                 },
             ]
@@ -7789,7 +7884,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            style_spans_from_tokens("abcdef", &tokens, &styles),
+            style_spans_from_tokens("abcdef", &tokens, &styles, None, 0),
             vec![StyleSpan {
                 start: 0,
                 end: 6,
@@ -7797,8 +7892,215 @@ mod tests {
                     bold: true,
                     italic: true,
                 },
+                run: RunKey {
+                    color: 0x0000FF,
+                    background: None,
+                    underline: false,
+                },
             }]
         );
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    fn run_end_bytes(runs: &[TextRun]) -> Vec<usize> {
+        let mut end = 0usize;
+        runs.iter()
+            .map(|run| {
+                end += run.len;
+                end
+            })
+            .collect()
+    }
+
+    #[test]
+    fn paint_run_boundaries_match_measured_spans_for_colour_background_and_underline() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        use npp_core::{Embedded, TokenKind};
+        let font = editor_font("monospace");
+        let default_color: Hsla = rgb(theme::editor_fg()).into();
+
+        // Same bold emphasis, different foreground colours: both paint runs
+        // and measured spans split at the colour boundary.
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <Styles>
+                <WordsStyle name="DEFAULT" fgColor="000000" fontStyle="0" />
+                <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="1" />
+                <WordsStyle name="LINE COMMENTS" fgColor="FF0000" fontStyle="1" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let defs = npp_core::udl::UdlDef::parse(xml);
+        let lexer = LexerStyle::from_udl(&defs[0]);
+        let styles = SyntaxStyles::new(Some(&lexer), None);
+        let text = "abcd";
+        let tokens = vec![
+            Token {
+                start: 0,
+                end: 2,
+                kind: TokenKind::Keyword,
+                embedded: Embedded::None,
+            },
+            Token {
+                start: 2,
+                end: 4,
+                kind: TokenKind::CommentLine,
+                embedded: Embedded::None,
+            },
+        ];
+        let spans = style_spans_from_tokens(text, &tokens, &styles, None, 0);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].style, spans[1].style);
+        assert!(spans[0].style.bold);
+        assert_ne!(spans[0].run.color, spans[1].run.color);
+        let span_ends: Vec<usize> = spans
+            .iter()
+            .map(|span| byte_index_of_char(text, span.end))
+            .collect();
+        let runs = build_line_runs(text, &tokens, &styles, None, 0, &font, default_color);
+        assert_eq!(run_end_bytes(&runs), span_ends);
+        assert_ne!(runs[0].color, runs[1].color);
+
+        // Same foreground and emphasis, different explicit background.
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <Styles>
+                <WordsStyle name="DEFAULT" fgColor="000000" bgColor="111111" fontStyle="0" />
+                <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="1" />
+                <WordsStyle name="LINE COMMENTS" fgColor="0000FF" bgColor="EEEEEE" fontStyle="1" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let defs = npp_core::udl::UdlDef::parse(xml);
+        let lexer = LexerStyle::from_udl(&defs[0]);
+        let styles = SyntaxStyles::new(Some(&lexer), None);
+        let spans = style_spans_from_tokens(text, &tokens, &styles, None, 0);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].run.color, spans[1].run.color);
+        assert_eq!(spans[0].run.background, None);
+        assert_eq!(spans[1].run.background, Some(0xEEEEEE));
+        let span_ends: Vec<usize> = spans
+            .iter()
+            .map(|span| byte_index_of_char(text, span.end))
+            .collect();
+        let runs = build_line_runs(text, &tokens, &styles, None, 0, &font, default_color);
+        assert_eq!(run_end_bytes(&runs), span_ends);
+        assert_eq!(runs[0].background_color, None);
+        assert!(runs[1].background_color.is_some());
+
+        // The IME marked range turns into underlined runs and splits spans.
+        let tokens = vec![Token {
+            start: 0,
+            end: 4,
+            kind: TokenKind::Keyword,
+            embedded: Embedded::None,
+        }];
+        let marked = 1..3;
+        let spans = style_spans_from_tokens(text, &tokens, &styles, Some(&marked), 0);
+        assert_eq!(spans.len(), 3);
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| (span.start, span.end, span.run.underline))
+                .collect::<Vec<_>>(),
+            vec![(0, 1, false), (1, 3, true), (3, 4, false)]
+        );
+        // A line-start offset shifts the marked range into line-relative coords.
+        let shifted = style_spans_from_tokens(text, &tokens, &styles, Some(&(101..103)), 100);
+        assert_eq!(shifted, spans);
+        let span_ends: Vec<usize> = spans
+            .iter()
+            .map(|span| byte_index_of_char(text, span.end))
+            .collect();
+        let runs = build_line_runs(
+            text,
+            &tokens,
+            &styles,
+            Some(&marked),
+            0,
+            &font,
+            default_color,
+        );
+        assert_eq!(run_end_bytes(&runs), span_ends);
+        assert_eq!(runs.len(), 3);
+        assert!(runs[1].underline.is_some());
+        assert!(runs[0].underline.is_none());
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn style_revision_tracks_theme_and_ime_mark_for_cache_invalidation() {
+        use npp_core::Language;
+        let lang = Language::plain();
+        assert!(!style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            None,
+            lang,
+            0,
+            false,
+            None,
+        ));
+        // Language, UDL revision, theme palette and IME marked range all
+        // invalidate cached measured paint runs.
+        assert!(style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            None,
+            Language::from_name("rust"),
+            0,
+            false,
+            None,
+        ));
+        assert!(style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            None,
+            lang,
+            1,
+            false,
+            None,
+        ));
+        assert!(style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            None,
+            lang,
+            0,
+            true,
+            None,
+        ));
+        assert!(style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            None,
+            lang,
+            0,
+            false,
+            Some(&(1..3)),
+        ));
+        assert!(style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            Some(&(1..3)),
+            lang,
+            0,
+            false,
+            Some(&(1..4)),
+        ));
+        assert!(!style_revision_changed(
+            Some(lang),
+            0,
+            Some(false),
+            Some(&(1..3)),
+            lang,
+            0,
+            false,
+            Some(&(1..3)),
+        ));
     }
 
     #[test]
