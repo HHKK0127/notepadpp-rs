@@ -472,6 +472,10 @@ impl Localization {
                 "settings.matlab_octave_mode",
                 "Parse MATLAB files with Octave rules",
             ),
+            (
+                "settings.vb_multiline_strings",
+                "Allow VB strings to continue over line ends",
+            ),
             ("section.date_time", "Multi-Instance & Date"),
             (
                 "settings.date_time_reverse",

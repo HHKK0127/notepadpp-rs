@@ -110,6 +110,7 @@ impl NotepadApp {
         let language_menu_compact = self.settings_draft.language_menu_compact;
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
         let matlab_octave_mode = self.settings_draft.matlab_octave_mode;
+        let vb_multiline_strings = self.settings_draft.vb_multiline_strings;
         let date_time_reverse = self.settings_draft.date_time_reverse_order;
         let date_time_format = self.settings_draft.date_time_format.clone();
         let delimiter_word_chars_default = self.settings_draft.delimiter_word_chars_default;
@@ -1150,6 +1151,18 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.matlab_octave_mode =
                                             !this.settings_draft.matlab_octave_mode;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.vb_multiline_strings"),
+                                toggle_switch(
+                                    "set-vb-multiline",
+                                    vb_multiline_strings,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.vb_multiline_strings =
+                                            !this.settings_draft.vb_multiline_strings;
                                         cx.notify();
                                     }),
                                 ),

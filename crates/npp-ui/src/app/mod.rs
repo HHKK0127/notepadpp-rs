@@ -411,6 +411,7 @@ impl NotepadApp {
         let project_panel_workspaces = config.project_panel_workspaces.clone();
         npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         npp_core::lexer::set_matlab_octave_mode(config.matlab_octave_mode);
+        npp_core::lexer::set_vb_multiline_strings(config.vb_multiline_strings);
         theme::apply(config.theme, system_is_dark(cx));
         settings_actions::apply_text_rendering_mode(config.editing_smooth_font, cx);
         let loc = load_localization(&config);

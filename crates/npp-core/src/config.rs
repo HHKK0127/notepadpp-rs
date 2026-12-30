@@ -627,6 +627,11 @@ pub struct Config {
     /// Parse MATLAB files with Lexilla's Octave rules (off = MATLAB).
     #[serde(default)]
     pub matlab_octave_mode: bool,
+
+    /// Allow Visual Basic strings to continue over line ends
+    /// (`lexer.vb.strings.multiline`, upstream default off).
+    #[serde(default)]
+    pub vb_multiline_strings: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
     /// Keep a `<file>.bak` copy of the previous file contents on save.
@@ -913,6 +918,7 @@ impl Default for Config {
             excluded_languages: Vec::new(),
             backslash_escape_sql: true,
             matlab_octave_mode: false,
+            vb_multiline_strings: false,
             auto_save: true,
             backup_on_save: false,
             backup_verbose: false,
@@ -1717,9 +1723,10 @@ impl Config {
             xml_escape(&self.uri_customized_schemes)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" />\n",
+            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" vbMultilineStrings=\"{}\" />\n",
             yesno(self.backslash_escape_sql),
-            yesno(self.matlab_octave_mode)
+            yesno(self.matlab_octave_mode),
+            yesno(self.vb_multiline_strings)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
@@ -2128,6 +2135,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
             if let Some(v) = xml_bool(e, b"matlabOctaveMode") {
                 config.matlab_octave_mode = v;
+            }
+            if let Some(v) = xml_bool(e, b"vbMultilineStrings") {
+                config.vb_multiline_strings = v;
             }
         }
         "FinderConfig" => {
@@ -3002,6 +3012,7 @@ mod tests {
             uri_customized_schemes: "git:// ssh://".to_string(),
             backslash_escape_sql: true,
             matlab_octave_mode: true,
+            vb_multiline_strings: true,
             ..Config::default()
         };
         let xml = c.to_xml();
@@ -3036,6 +3047,7 @@ mod tests {
         assert!(p.backslash_escape_sql);
         assert!(xml.contains("matlabOctaveMode=\"yes\""));
         assert!(p.matlab_octave_mode);
+        assert!(p.vb_multiline_strings);
     }
 
     #[test]
@@ -3159,6 +3171,8 @@ mod tests {
         );
         assert_eq!(parsed.check_history_files, default.check_history_files);
         assert_eq!(parsed.backslash_escape_sql, default.backslash_escape_sql);
+        assert_eq!(parsed.vb_multiline_strings, default.vb_multiline_strings);
+        assert!(!default.vb_multiline_strings);
     }
 
     #[test]

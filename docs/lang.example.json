@@ -284,6 +284,7 @@
     "settings.language_menu_compact": "言語メニューをコンパクトにする",
     "settings.backslash_sql": "SQL でバックスラッシュをエスケープ文字として扱う",
     "settings.matlab_octave_mode": "MATLAB を Octave の規則で解析する",
+    "settings.vb_multiline_strings": "VB の文字列を複数行にわたって継続できるようにする",
     "section.date_time": "マルチインスタンスと日時",
     "settings.date_time_reverse": "既定の日時順序を反転する",
     "settings.date_time_format": "日時フォーマット",

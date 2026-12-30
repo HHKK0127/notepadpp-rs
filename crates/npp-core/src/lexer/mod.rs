@@ -1361,6 +1361,9 @@ pub struct LexState {
     /// SQL: multi-line comment/string/quoted-identifier state carried across
     /// lines (`LexSQL`).
     pub sql_line_state: SqlLineState,
+    /// VB: inside a multi-line string carried across lines
+    /// (`lexer.vb.strings.multiline`).
+    pub vb_multiline_string: bool,
 }
 
 impl LexState {
@@ -1442,6 +1445,7 @@ impl LexState {
         self.verilog_pp_state = VerilogPreprocessorState::default();
         self.verilog_pp_continuation = false;
         self.sql_line_state = SqlLineState::Default;
+        self.vb_multiline_string = false;
     }
 }
 
@@ -1533,6 +1537,19 @@ fn matlab_octave_mode_enabled() -> bool {
     MATLAB_OCTAVE_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static VB_MULTILINE_STRINGS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configure whether VB strings may continue across line ends
+/// (`lexer.vb.strings.multiline`, upstream default off).
+pub fn set_vb_multiline_strings(enabled: bool) {
+    VB_MULTILINE_STRINGS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn vb_multiline_strings_enabled() -> bool {
+    VB_MULTILINE_STRINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A configured lexer for one language.
 pub struct Lexer {
     kind: LexerKind,
@@ -1569,6 +1586,8 @@ pub struct Lexer {
     sql_dollar: bool,
     /// Whether backslash escapes quotes in SQL strings.
     sql_backslash_escape: bool,
+    /// Whether VB strings continue across line ends (`lexer.vb.strings.multiline`).
+    vb_multiline_strings: bool,
     /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
@@ -1759,6 +1778,7 @@ impl Lexer {
             lua_long: language.name().starts_with("lua"),
             sql_dollar: language.name().starts_with("sql") || language.name() == "mssql",
             sql_backslash_escape: sql_backslash_escape_enabled(),
+            vb_multiline_strings: vb_multiline_strings_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             rust_macro: language.name() == "rust",
@@ -1849,6 +1869,7 @@ impl Lexer {
             lua_long: false,
             sql_dollar: false,
             sql_backslash_escape: true,
+            vb_multiline_strings: false,
             rust_lifetime: false,
             rust_raw_string: false,
             rust_macro: false,
@@ -8685,12 +8706,16 @@ impl Lexer {
     ///
     /// `'` and the keyword `Rem` start a comment to end of line. Strings use
     /// `""` for an embedded quote and may carry a trailing `c` after the
-    /// closing quote; an unterminated string is `STRING EOL`. A leading `#`
-    /// starts a preprocessor line, while `#...#` elsewhere is a date literal
-    /// (or a `#1`..`#511` file number / comma-terminated form). Keywords match
-    /// case-insensitively against `instre1`. All states end at the line end
-    /// (upstream `lexer.vb.strings.multiline` is off), so no state is carried
-    /// across lines.
+    /// closing quote; an unterminated string is `STRING EOL` by default. A
+    /// leading `#` starts a preprocessor line, while `#...#` elsewhere is a
+    /// date literal (or a `#1`..`#511` file number / comma-terminated form).
+    /// Keywords match case-insensitively against `instre1`.
+    ///
+    /// With `vb_multiline_strings` (`lexer.vb.strings.multiline`, default
+    /// off), an unclosed string stays `STRING` and carries over through
+    /// [`LexState::vb_multiline_string`] until a closing quote; it is never
+    /// converted to `STRING EOL`. With the option off everything ends at the
+    /// line end and no state is carried across lines.
     fn tokenize_vb(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
         let mut chars: Vec<char> = line.chars().collect();
         while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
@@ -8699,7 +8724,18 @@ impl Lexer {
         let end = chars.len();
         let mut tokens = Vec::new();
         let mut visible_chars = 0usize;
+        let multiline = self.vb_multiline_strings;
+        let mut in_string = multiline && state.vb_multiline_string;
+        let mut state = state;
+        state.vb_multiline_string = false;
         let mut i = 0usize;
+        if in_string && end > 0 {
+            let (str_end, closed) = scan_vb_string_body(&chars, 0);
+            tokens.push(Token::new(0, str_end, TokenKind::String));
+            visible_chars += count_vb_visible(&chars[..str_end]);
+            i = str_end;
+            in_string = !closed;
+        }
         while i < end {
             let ch = chars[i];
             match ch {
@@ -8709,7 +8745,7 @@ impl Lexer {
                 }
                 '"' => {
                     let (str_end, closed) = scan_vb_string(&chars, i);
-                    let kind = if closed {
+                    let kind = if closed || multiline {
                         TokenKind::String
                     } else {
                         TokenKind::StringEol
@@ -8717,6 +8753,9 @@ impl Lexer {
                     tokens.push(Token::new(i, str_end, kind));
                     visible_chars += count_vb_visible(&chars[i..str_end]);
                     i = str_end;
+                    if !closed {
+                        in_string = multiline;
+                    }
                     continue;
                 }
                 '#' if visible_chars == 0 => {
@@ -8803,6 +8842,7 @@ impl Lexer {
             }
             i += 1;
         }
+        state.vb_multiline_string = multiline && in_string;
         (tokens, state)
     }
     /// Tokenize one batch line following Lexilla's `LexBatch` token classes.
@@ -9754,8 +9794,15 @@ fn is_vb_operator(ch: char) -> bool {
 /// and whether the closing quote was found (`""` is an embedded quote and a
 /// trailing `c` after the closing quote belongs to the string).
 fn scan_vb_string(chars: &[char], start: usize) -> (usize, bool) {
+    scan_vb_string_body(chars, start + 1)
+}
+
+/// Scan the body of a VB double-quoted string from `start` (just after the
+/// opening quote, or the first character of a continuation line), returning
+/// the end index and whether the closing quote was found.
+fn scan_vb_string_body(chars: &[char], start: usize) -> (usize, bool) {
     let n = chars.len();
-    let mut i = start + 1;
+    let mut i = start;
     while i < n {
         if chars[i] == '"' {
             if chars.get(i + 1) == Some(&'"') {
@@ -16356,6 +16403,13 @@ mod tests {
         Lexer::for_language(Language::from_name(name)).unwrap()
     }
 
+    /// Serialize VB tests that read the process-wide `vb_multiline_strings`
+    /// option so they cannot observe another test's setting.
+    fn vb_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static VB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        VB_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn tokens_of(lexer: &Lexer, line: &str) -> Vec<(TokenKind, String)> {
         let (tokens, _) = lexer.tokenize_line(line, LexState::default());
         token_texts(line, &tokens)
@@ -22263,6 +22317,7 @@ mod tests {
             lua_long: false,
             sql_dollar: false,
             sql_backslash_escape: true,
+            vb_multiline_strings: false,
             rust_lifetime: false,
             rust_raw_string: false,
             rust_macro: false,
@@ -27687,6 +27742,7 @@ mod tests {
 
     #[test]
     fn vb_comments_rem_strings_and_dates() {
+        let _lock = vb_test_lock();
         let vb = lexer("vb");
         assert_eq!(
             tokens_of(&vb, "x = 1 ' note"),
@@ -27807,6 +27863,7 @@ mod tests {
 
     #[test]
     fn vb_keywords_numbers_operators_and_preprocessor() {
+        let _lock = vb_test_lock();
         let vb = lexer("vb");
         assert_eq!(
             tokens_of(&vb, "Dim x As Integer"),
@@ -27906,6 +27963,7 @@ mod tests {
 
     #[test]
     fn vb_styles_resolve() {
+        let _lock = vb_test_lock();
         let table = crate::style::StyleTable::embedded();
         let vb = table.lexer("vb").expect("vb styles");
         for (kind, name, color) in [
@@ -27941,6 +27999,149 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn vb_multiline_strings_option_controls_continuation() {
+        let _lock = vb_test_lock();
+        // Default is off, matching Lexilla's lexer.vb.strings.multiline=false.
+        set_vb_multiline_strings(false);
+        let off = lexer("vb");
+        assert!(!off.vb_multiline_strings);
+        let line = r#"x = "open"#;
+        let (tokens, state) = off.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::StringEol, "\"open".into()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // The global setter is picked up when a lexer is built.
+        set_vb_multiline_strings(true);
+        let on = lexer("vb");
+        set_vb_multiline_strings(false);
+        assert!(on.vb_multiline_strings);
+
+        // An unclosed string stays STRING and carries over the line end.
+        let line = r#"x = "line1"#;
+        let (tokens, state) = on.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::String, "\"line1".into()),
+            ]
+        );
+        assert!(state.vb_multiline_string);
+
+        // Continuation lines stay STRING; quotes and comment markers inside
+        // them do not open strings or comments until the closing quote.
+        let line = "mid \"\"still' string";
+        let (tokens, state) = on.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, "mid \"\"still' string".into())]
+        );
+        assert!(state.vb_multiline_string);
+
+        // Empty lines keep the string open.
+        let (tokens, state) = on.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.vb_multiline_string);
+
+        // A closing quote with a `c` suffix ends the string and normal
+        // tokenization resumes on the same line.
+        let line = r#"end"c ' tail"#;
+        let (tokens, state) = on.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::String, r#"end"c"#.into()),
+                (TokenKind::Comment, "' tail".into()),
+            ]
+        );
+        assert!(!state.vb_multiline_string);
+
+        // Doubled quotes on a continuation line remain embedded quotes.
+        let (_, state) = on.tokenize_line("\"start", LexState::default());
+        let line = r#"a""b" rest"#;
+        let (tokens, state) = on.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::String, r#"a""b""#.into()),
+                (TokenKind::Identifier, "rest".into()),
+            ]
+        );
+        assert!(!state.vb_multiline_string);
+
+        // Closing one string and opening another on the same line leaves the
+        // state open for the next line.
+        let line = r#"x = "one" & "two"#;
+        let (tokens, state) = on.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::String, "\"one\"".into()),
+                (TokenKind::Operator, "&".into()),
+                (TokenKind::String, "\"two".into()),
+            ]
+        );
+        assert!(state.vb_multiline_string);
+
+        // Unterminated strings never become STRING EOL in multiline mode.
+        let line = r#""never closes"#;
+        let (tokens, state) = on.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, "\"never closes".into())]
+        );
+        assert!(state.vb_multiline_string);
+        let line = "still";
+        let (tokens, state) = on.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, "still".into())]
+        );
+        assert!(state.vb_multiline_string);
+
+        // Turning the option off ignores carried state and keeps the legacy
+        // StringEol behavior.
+        let stale = LexState {
+            vb_multiline_string: true,
+            ..LexState::default()
+        };
+        let line = r#""tail"#;
+        let (tokens, state) = off.tokenize_line(line, stale);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::StringEol, "\"tail".into())]
+        );
+        assert!(!state.vb_multiline_string);
+
+        // Resetting the embedded-code state closes an open multiline string.
+        let (_, mut state) = on.tokenize_line(r#""open"#, LexState::default());
+        assert!(state.vb_multiline_string);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+        let line = "x = 1";
+        let (tokens, state) = on.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::Number, "1".into()),
+            ]
+        );
+        assert!(!state.vb_multiline_string);
     }
 
     #[test]
