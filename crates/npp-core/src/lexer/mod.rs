@@ -7384,7 +7384,7 @@ impl Lexer {
                 continue;
             }
             if in_attribute {
-                match find_verilog_pair_close(&chars, i, '*', ')') {
+                match find_verilog_attribute_close(&chars, i) {
                     Some(end) => {
                         tokens.push(Token::new(i, end, TokenKind::Attribute));
                         in_attribute = false;
@@ -7508,8 +7508,8 @@ impl Lexer {
                 i = j;
                 continue;
             }
-            if ch == '(' && chars.get(i + 1) == Some(&'*') {
-                match find_verilog_pair_close(&chars, i + 2, '*', ')') {
+            if verilog_attribute_starts(&chars, i) {
+                match find_verilog_attribute_close(&chars, i + 2) {
                     Some(end) => {
                         tokens.push(Token::new(i, end, TokenKind::Attribute));
                         i = end;
@@ -10435,6 +10435,57 @@ fn scan_verilog_number(chars: &[char], start: usize) -> usize {
         j += 1;
     }
     j
+}
+
+/// Whether `(` at `i` starts a Verilog attribute `(* ... *)` rather than a
+/// sensitivity list such as `always @(*)` or `always @ (*)`.
+fn verilog_attribute_starts(chars: &[char], i: usize) -> bool {
+    if chars.get(i) != Some(&'(') || chars.get(i + 1) != Some(&'*') {
+        return false;
+    }
+    let mut before = i;
+    while before > 0 && chars[before - 1].is_whitespace() {
+        before -= 1;
+    }
+    if before > 0 && chars[before - 1] == '@' {
+        return false;
+    }
+    let mut after = i + 2;
+    while after < chars.len() && chars[after].is_whitespace() {
+        after += 1;
+    }
+    // `(*)` (with no attribute body before `)`) is a sensitivity list.
+    chars.get(after) != Some(&')')
+}
+
+/// Find the closing `*)` of a Verilog attribute, skipping string literals.
+fn find_verilog_attribute_close(chars: &[char], from: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = from;
+    let mut in_string = false;
+    while j < n {
+        if in_string {
+            if chars[j] == '\\' && j + 1 < n {
+                j += 2;
+                continue;
+            }
+            if chars[j] == '"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+        if chars[j] == '"' {
+            in_string = true;
+            j += 1;
+            continue;
+        }
+        if chars[j] == '*' && chars.get(j + 1) == Some(&')') {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Find the first `first` + `second` pair at or after `from`, returning the
@@ -27897,6 +27948,39 @@ mod tests {
         assert_eq!(
             tokens_of(&verilog, "(* keep = \"true\" *)"),
             vec![(TokenKind::Attribute, "(* keep = \"true\" *)".to_string())]
+        );
+        // A `*)` inside an attribute string does not end the attribute.
+        assert_eq!(
+            tokens_of(&verilog, "(* note = \"a*)b\" *)"),
+            vec![(TokenKind::Attribute, "(* note = \"a*)b\" *)".to_string())]
+        );
+        // `always @(*)` is a sensitivity list, not an empty attribute.
+        let line = "always @(*) begin";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "always".to_string()),
+                (TokenKind::Operator, "@".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Operator, "*".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Keyword, "begin".to_string()),
+            ]
+        );
+        assert!(!state.verilog_attribute);
+        assert_eq!(
+            tokens_of(&verilog, "always @ (*) wire x;"),
+            vec![
+                (TokenKind::Keyword, "always".to_string()),
+                (TokenKind::Operator, "@".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Operator, "*".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
         );
         assert_eq!(
             tokens_of(&verilog, "a <= b && c @ d # f;"),

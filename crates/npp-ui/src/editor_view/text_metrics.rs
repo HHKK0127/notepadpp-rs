@@ -234,6 +234,23 @@ pub(crate) struct LineWidthCache {
     pub(crate) max_width: f32,
 }
 
+/// Whether `cache` can be updated incrementally for `key` / `line_count`.
+///
+/// Incremental updates are only valid when the cache is exactly one version
+/// behind (a single edit); version jumps from macro playback or multiple
+/// edits require a full re-measure so changed lines are never missed.
+pub(crate) fn can_incrementally_update_line_widths(
+    cache: &LineWidthCache,
+    key: &LineWidthKey,
+    line_count: usize,
+) -> bool {
+    cache.line_count == line_count
+        && cache.widths.len() == line_count
+        && cache.key.font_family == key.font_family
+        && cache.key.font_size_bits == key.font_size_bits
+        && cache.key.version.wrapping_add(1) == key.version
+}
+
 impl LineWidthCache {
     pub(crate) fn new(
         key: LineWidthKey,
@@ -263,10 +280,23 @@ impl LineWidthCache {
         if start >= end {
             return;
         }
+        let old_max = self.max_width;
+        let mut max_may_be_stale = false;
+        let mut new_max = 0.0f32;
         for (line, slot) in self.widths[start..end].iter_mut().enumerate() {
-            *slot = sanitize_width(measure(start + line));
+            let old = *slot;
+            let new = sanitize_width(measure(start + line));
+            if old >= old_max {
+                max_may_be_stale = true;
+            }
+            new_max = new_max.max(new);
+            *slot = new;
         }
-        self.recompute_max();
+        if max_may_be_stale {
+            self.recompute_max();
+        } else {
+            self.max_width = old_max.max(new_max);
+        }
     }
 
     pub(crate) fn recompute_max(&mut self) {
@@ -449,5 +479,55 @@ mod tests {
         approx(fallback_grapheme_width("😀", 8.0, 8.0), 16.0);
         approx(fallback_grapheme_width("e\u{0301}", 8.0, 8.0), 8.0);
         approx(fallback_grapheme_width("\t", 8.0, 8.0), 0.0);
+    }
+    #[test]
+    fn incremental_line_width_reuse_requires_single_version_step() {
+        let key = LineWidthKey::new(10, "TestFont", 14.0);
+        let cache = LineWidthCache::new(key.clone(), 2, |line| (line + 1) as f32 * 10.0);
+        assert!(can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 14.0),
+            2
+        ));
+        // A version jump (macro playback / multiple edits) must re-measure all.
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(12, "TestFont", 14.0),
+            2
+        ));
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "OtherFont", 14.0),
+            2
+        ));
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 16.0),
+            2
+        ));
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 14.0),
+            3
+        ));
+    }
+
+    #[test]
+    fn update_range_keeps_max_correct_when_max_line_changes() {
+        let key = LineWidthKey::new(1, "TestFont", 14.0);
+        let widths = [10.0f32, 50.0, 20.0];
+        let mut cache = LineWidthCache::new(key, 3, |line| widths[line]);
+        let mut replacements = [10.0f32, 5.0, 20.0];
+        cache.update_range(1..2, |line| replacements[line]);
+        approx(cache.max_width, 20.0);
+        // Shrinking a non-maximum line keeps the old maximum.
+        replacements[2] = 15.0;
+        cache.update_range(2..3, |line| replacements[line]);
+        approx(cache.max_width, 15.0);
+        // Growing a line above the old maximum updates it without a shrink.
+        replacements[0] = 40.0;
+        cache.update_range(0..1, |line| replacements[line]);
+        approx(cache.max_width, 40.0);
+        assert_eq!(cache.widths, vec![40.0, 5.0, 15.0]);
     }
 }

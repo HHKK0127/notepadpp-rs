@@ -610,7 +610,7 @@ pub fn validate_remote_path(path: &str) -> Result<(), String> {
 }
 
 /// Port, initial remote directory and key file resolved from the quick-connect form.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct QuickConnectSettings {
     /// TCP port used for the connection.
     pub port: u16,
@@ -623,6 +623,25 @@ pub struct QuickConnectSettings {
     pub key_passphrase: String,
     /// Use the local SSH agent when `key_path` is empty.
     pub use_ssh_agent: bool,
+}
+
+impl std::fmt::Debug for QuickConnectSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QuickConnectSettings")
+            .field("port", &self.port)
+            .field("remote_dir", &self.remote_dir)
+            .field("key_path", &self.key_path)
+            .field(
+                "key_passphrase",
+                &if self.key_passphrase.is_empty() {
+                    ""
+                } else {
+                    "***"
+                },
+            )
+            .field("use_ssh_agent", &self.use_ssh_agent)
+            .finish()
+    }
 }
 
 /// Parse quick-connect port text. Empty text means the protocol's default
@@ -1281,6 +1300,9 @@ mod tests {
         assert_eq!(custom.key_path, "/home/u/.ssh/id_ed25519");
         assert_eq!(custom.key_passphrase, " pass phrase ");
         assert!(!custom.use_ssh_agent);
+        let debug = format!("{custom:?}");
+        assert!(debug.contains("key_passphrase: \"***\""), "{debug}");
+        assert!(!debug.contains("pass phrase"), "{debug}");
 
         let agent =
             resolve_quick_connect_settings(Sftp, "2222", "/srv", "", "", true, None).unwrap();

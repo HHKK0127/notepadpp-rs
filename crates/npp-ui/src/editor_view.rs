@@ -10,9 +10,9 @@ use std::rc::Rc;
 
 mod text_metrics;
 use self::text_metrics::{
-    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics, fallback_grapheme_width,
-    follow_caret_scroll_x, horizontal_scroll_extent, max_scroll_x as measured_max_scroll_x,
-    virtual_caret_x,
+    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics,
+    can_incrementally_update_line_widths, fallback_grapheme_width, follow_caret_scroll_x,
+    horizontal_scroll_extent, max_scroll_x as measured_max_scroll_x, virtual_caret_x,
 };
 
 use gpui::{
@@ -973,6 +973,7 @@ impl EditorView {
             self.word_wrap = wrap;
             self.scroll_x = px(0.0);
             self.wrap_cache = None;
+            self.line_width_cache = None;
         }
         let auto_completion = self.auto_completion_requested && policy.auto_completion_allowed;
         if self.auto_completion != auto_completion {
@@ -1607,12 +1608,10 @@ impl EditorView {
         {
             return cache.max_width;
         }
-        let reuse = self.line_width_cache.as_ref().is_some_and(|cache| {
-            cache.line_count == line_count
-                && cache.widths.len() == line_count
-                && cache.key.font_family == key.font_family
-                && cache.key.font_size_bits == key.font_size_bits
-        });
+        let reuse = self
+            .line_width_cache
+            .as_ref()
+            .is_some_and(|cache| can_incrementally_update_line_widths(cache, &key, line_count));
         let state = &self.state;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
@@ -1993,6 +1992,7 @@ impl EditorView {
             self.word_wrap = effective;
             self.scroll_x = px(0.0);
             self.wrap_cache = None;
+            self.line_width_cache = None;
         }
         cx.notify();
     }

@@ -2139,9 +2139,22 @@ struct MathFontSize {
 
 impl MathFontSize {
     fn new(numerator: i64, denominator: i64) -> Self {
+        let (mut n, mut d) = (numerator, denominator);
+        if d < 0 {
+            n = -n;
+            d = -d;
+        }
+        let mut a = n.unsigned_abs();
+        let mut b = d.unsigned_abs();
+        while b != 0 {
+            let remainder = a % b;
+            a = b;
+            b = remainder;
+        }
+        let divisor = a.max(1) as i64;
         Self {
-            numerator,
-            denominator,
+            numerator: n / divisor,
+            denominator: d / divisor,
         }
     }
 
@@ -3854,12 +3867,12 @@ mod tests {
         assert_eq!(math_font_size(true, None), MathFontSize::new(15, 1));
         assert_eq!(math_font_size(true, Some(1)), MathFontSize::new(15, 1));
         let expected = [
-            (1, MathFontSize::new(240, 14)),
-            (2, MathFontSize::new(200, 14)),
-            (3, MathFontSize::new(170, 14)),
-            (4, MathFontSize::new(150, 14)),
-            (5, MathFontSize::new(140, 14)),
-            (6, MathFontSize::new(140, 14)),
+            (1, MathFontSize::new(120, 7)),
+            (2, MathFontSize::new(100, 7)),
+            (3, MathFontSize::new(85, 7)),
+            (4, MathFontSize::new(75, 7)),
+            (5, MathFontSize::new(10, 1)),
+            (6, MathFontSize::new(10, 1)),
         ];
         for (level, size) in expected {
             assert_eq!(math_font_size(false, Some(level)), size, "h{level}");
