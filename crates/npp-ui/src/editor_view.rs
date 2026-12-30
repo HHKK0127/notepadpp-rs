@@ -13,8 +13,8 @@ use self::text_metrics::{
     GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache, LineWidthKey,
     MIN_LINE_NUMBER_WIDTH, TextMetrics, WrapKey, can_incrementally_update_line_widths, edge_line_x,
     fallback_grapheme_width, follow_caret_scroll_x, horizontal_scroll_extent,
-    line_number_gutter_width, max_scroll_x as measured_max_scroll_x, virtual_caret_x,
-    wrap_cache_is_current,
+    line_number_gutter_width, max_scroll_x as measured_max_scroll_x, tab_advance_px,
+    virtual_caret_x, wrap_cache_is_current,
 };
 
 use gpui::{
@@ -1743,10 +1743,11 @@ impl EditorView {
     /// Measured caret x offset (including virtual columns) and the caret
     /// grapheme's advance width.
     fn caret_geometry_at(&mut self, line: usize, col: usize, virtual_columns: usize) -> (f32, f32) {
+        let tab_width = self.state.tab_width();
         let text = self.state.line(line).unwrap_or_default();
-        let (x, advance) = self
-            .text_metrics
-            .caret_geometry(&text, col, &mut self.width_source);
+        let (x, advance) =
+            self.text_metrics
+                .caret_geometry(&text, col, tab_width, &mut self.width_source);
         (
             virtual_caret_x(x, self.text_metrics.space_width(), virtual_columns),
             advance,
@@ -1805,9 +1806,10 @@ impl EditorView {
                 .collect()
         };
         let rel_col = col.saturating_sub(start).min(end.saturating_sub(start));
+        let tab_width = self.state.tab_width();
         let (mut x, _) =
             self.text_metrics
-                .caret_geometry(&row_text, rel_col, &mut self.width_source);
+                .caret_geometry(&row_text, rel_col, tab_width, &mut self.width_source);
         if col >= end && virtual_columns > 0 {
             x += self.text_metrics.space_width() * virtual_columns as f32;
         }
@@ -1853,12 +1855,16 @@ impl EditorView {
                 .take(row_end.saturating_sub(row_start))
                 .collect()
         };
-        let mut col_in_row =
+        let tab_width = self.state.tab_width();
+        let mut col_in_row = self.text_metrics.char_col_at_x(
+            &row_text,
+            preferred_x,
+            tab_width,
+            &mut self.width_source,
+        );
+        let row_width =
             self.text_metrics
-                .char_col_at_x(&row_text, preferred_x, &mut self.width_source);
-        let row_width = self
-            .text_metrics
-            .measure_line(&row_text, &mut self.width_source);
+                .measure_line(&row_text, tab_width, &mut self.width_source);
         let at_line_end = row_end >= line_len;
         let mut virtual_cols = 0usize;
         if at_line_end && preferred_x > row_width {
@@ -1881,11 +1887,13 @@ impl EditorView {
     /// document version and font, and updated only for the changed line range.
     fn measured_max_line_width(&mut self) -> f32 {
         let version = self.state.version();
+        let tab_width = self.state.tab_width();
         let line_count = self.state.line_count().max(1);
         let key = LineWidthKey::new(
             version,
             self.font_family.clone(),
             self.font_size * self.zoom,
+            tab_width,
         );
         if let Some(cache) = &self.line_width_cache
             && cache.line_count == line_count
@@ -1893,6 +1901,7 @@ impl EditorView {
             && cache.key.version == version
             && cache.key.font_family == key.font_family
             && cache.key.font_size_bits == key.font_size_bits
+            && cache.key.tab_width == tab_width
         {
             return cache.max_width;
         }
@@ -1905,7 +1914,7 @@ impl EditorView {
         let source = &mut self.width_source;
         let mut measure = |line: usize| -> f32 {
             let text = state.line(line).unwrap_or_default();
-            metrics.measure_line(&text, source)
+            metrics.measure_line(&text, tab_width, source)
         };
         if reuse {
             let mut cache = self
@@ -2357,6 +2366,7 @@ impl EditorView {
         self.ensure_folds();
         let hidden = self.hidden_lines(line_count);
         let available_width = self.wrap_available_width();
+        let tab_width = self.state.tab_width();
         let word_wrap = self.word_wrap;
         let incremental = self.wrap_cache.as_ref().and_then(|cache| {
             incremental_wrap_change_range(
@@ -2378,7 +2388,7 @@ impl EditorView {
                 return vec![(0, usize::MAX)];
             }
             let text = state.line(ln).unwrap_or_default();
-            metrics.wrap_line(&text, available_width, source)
+            metrics.wrap_line(&text, available_width, tab_width, source)
         };
         if let Some(changed) = incremental
             && let Some(mut cache) = self.wrap_cache.take()
@@ -3998,8 +4008,20 @@ impl EditorView {
         let font = editor_font(&self.font_family);
         let font_size = px(self.font_size * self.zoom);
         let color: gpui::Hsla = rgb(theme::editor_fg()).into();
-        let shaped = (!row_text.is_empty())
-            .then(|| shape_line(&row_text, &[], window, font.clone(), color, font_size));
+        let space_width = self.text_metrics.space_width();
+        let tab_width = self.state.tab_width();
+        let shaped = (!row_text.is_empty()).then(|| {
+            shape_row_segments(
+                &row_text,
+                &[],
+                window,
+                font.clone(),
+                color,
+                font_size,
+                space_width,
+                tab_width,
+            )
+        });
         let text_end_x = shaped
             .as_ref()
             .map(|s| s.x_for_index(row_text.len()))
@@ -4081,6 +4103,228 @@ fn shape_line(
     window
         .text_system()
         .shape_line(SharedString::from(text.to_owned()), font_size, runs, None)
+}
+
+/// One horizontal segment of a visual row.
+///
+/// Tabs are kept as advance-only segments so they use the document's tab
+/// width instead of GPUI's fixed four-space tab shaping. Non-tab text is
+/// shaped in contiguous runs with the original syntax/IME `TextRun`s.
+struct RowSegment {
+    start_byte: usize,
+    end_byte: usize,
+    x: f32,
+    width: f32,
+    shaped: Option<ShapedLine>,
+    /// Background colour covering a tab (there is no glyph to paint it).
+    tab_background: Option<Hsla>,
+}
+
+/// A visual row split at tab boundaries and measured with the active tab width.
+struct ShapedRow {
+    segments: Vec<RowSegment>,
+    width: f32,
+}
+
+impl ShapedRow {
+    /// X offset of a byte boundary within the row.
+    fn x_for_index(&self, byte_index: usize) -> Pixels {
+        for segment in &self.segments {
+            if byte_index < segment.end_byte {
+                if byte_index <= segment.start_byte {
+                    return px(segment.x);
+                }
+                if let Some(shaped) = &segment.shaped {
+                    let local = byte_index - segment.start_byte;
+                    return px(segment.x) + shaped.x_for_index(local);
+                }
+                return px(segment.x);
+            }
+        }
+        px(self.width)
+    }
+
+    /// Byte boundary nearest to `x` within the row.
+    fn closest_index_for_x(&self, x: Pixels) -> usize {
+        let target = x.as_f32();
+        for segment in &self.segments {
+            if target < segment.x {
+                return segment.start_byte;
+            }
+            if target < segment.x + segment.width {
+                if let Some(shaped) = &segment.shaped {
+                    let local = shaped.closest_index_for_x(px((target - segment.x).max(0.0)));
+                    return segment.start_byte + local.min(segment.end_byte - segment.start_byte);
+                }
+                let half = segment.x + segment.width * 0.5;
+                return if target < half {
+                    segment.start_byte
+                } else {
+                    segment.end_byte
+                };
+            }
+        }
+        self.segments.last().map(|s| s.end_byte).unwrap_or(0)
+    }
+
+    fn paint_background(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for segment in &self.segments {
+            let segment_origin = point(origin.x + px(segment.x), origin.y);
+            if let Some(shaped) = &segment.shaped {
+                let _ = shaped.paint_background(
+                    segment_origin,
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else if let Some(color) = segment.tab_background {
+                window.paint_quad(fill(
+                    Bounds::new(segment_origin, size(px(segment.width), line_height)),
+                    color,
+                ));
+            }
+        }
+    }
+
+    fn paint(&self, origin: Point<Pixels>, line_height: Pixels, window: &mut Window, cx: &mut App) {
+        for segment in &self.segments {
+            if let Some(shaped) = &segment.shaped {
+                let _ = shaped.paint(
+                    point(origin.x + px(segment.x), origin.y),
+                    line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+/// Slice runs to the byte range `start..end`, preserving their styling.
+fn slice_text_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
+    let mut result = Vec::new();
+    let mut pos = 0usize;
+    for run in runs {
+        let run_end = pos + run.len;
+        if run_end > start && pos < end {
+            let overlap_start = pos.max(start);
+            let overlap_end = run_end.min(end);
+            if overlap_end > overlap_start {
+                let mut run = run.clone();
+                run.len = overlap_end - overlap_start;
+                result.push(run);
+            }
+        }
+        pos = run_end;
+        if pos >= end {
+            break;
+        }
+    }
+    result
+}
+
+/// Background colour of the run covering `byte_index`, if any.
+fn run_background_at(runs: &[TextRun], byte_index: usize) -> Option<Hsla> {
+    let mut pos = 0usize;
+    for run in runs {
+        let end = pos + run.len;
+        if byte_index >= pos && byte_index < end {
+            return run.background_color;
+        }
+        pos = end;
+    }
+    None
+}
+
+/// Shape one visible row, expanding tabs to the document tab width.
+#[allow(clippy::too_many_arguments)]
+fn shape_row_segments(
+    text: &str,
+    runs: &[TextRun],
+    window: &mut Window,
+    font: Font,
+    color: Hsla,
+    font_size: Pixels,
+    space_width: f32,
+    tab_width: usize,
+) -> ShapedRow {
+    let mut segments = Vec::new();
+    let mut x = 0.0f32;
+    let mut segment_start = 0usize;
+    for (byte, ch) in text.char_indices() {
+        if ch != '\t' {
+            continue;
+        }
+        if segment_start < byte {
+            let segment_text = &text[segment_start..byte];
+            let segment_runs = slice_text_runs(runs, segment_start, byte);
+            let shaped = shape_line(
+                segment_text,
+                &segment_runs,
+                window,
+                font.clone(),
+                color,
+                font_size,
+            );
+            let measured = shaped.width().as_f32();
+            let width = if measured.is_finite() {
+                measured.max(0.0)
+            } else {
+                0.0
+            };
+            segments.push(RowSegment {
+                start_byte: segment_start,
+                end_byte: byte,
+                x,
+                width,
+                shaped: Some(shaped),
+                tab_background: None,
+            });
+            x += width;
+        }
+        let advance = tab_advance_px(x, space_width, tab_width);
+        segments.push(RowSegment {
+            start_byte: byte,
+            end_byte: byte + 1,
+            x,
+            width: advance,
+            shaped: None,
+            tab_background: run_background_at(runs, byte),
+        });
+        x += advance;
+        segment_start = byte + 1;
+    }
+    if segment_start < text.len() {
+        let segment_text = &text[segment_start..];
+        let segment_runs = slice_text_runs(runs, segment_start, text.len());
+        let shaped = shape_line(segment_text, &segment_runs, window, font, color, font_size);
+        let measured = shaped.width().as_f32();
+        let width = if measured.is_finite() {
+            measured.max(0.0)
+        } else {
+            0.0
+        };
+        segments.push(RowSegment {
+            start_byte: segment_start,
+            end_byte: text.len(),
+            x,
+            width,
+            shaped: Some(shaped),
+            tab_background: None,
+        });
+        x += width;
+    }
+    ShapedRow { segments, width: x }
 }
 
 /// Editor font family/fallbacks for the given configured family name.
@@ -5130,7 +5374,7 @@ struct EditorElement {
 }
 
 struct PrepaintState {
-    lines: Vec<ShapedLine>,
+    lines: Vec<ShapedRow>,
     numbers: Vec<Option<ShapedLine>>,
     /// Fold markers as `(row_index, shaped "▾"/"▸")`.
     fold_markers: Vec<(usize, ShapedLine)>,
@@ -5314,6 +5558,8 @@ impl Element for EditorElement {
 
         let char_width = view.last_char_width;
         let space_width = px(view.text_metrics.space_width());
+        let space_width_f32 = view.text_metrics.space_width();
+        let tab_width = state.tab_width();
         let gutter = view.gutter_width();
         let bookmark_width = view.bookmark_margin_width();
         let text_left = bounds.left() + gutter;
@@ -5416,13 +5662,15 @@ impl Element for EditorElement {
                 &editor_font,
                 text_color,
             );
-            let shaped = shape_line(
+            let shaped = shape_row_segments(
                 &row_text,
                 &runs,
                 window,
                 editor_font.clone(),
                 text_color,
                 font_size,
+                space_width_f32,
+                tab_width,
             );
 
             let number_shaped = if start == 0 {
@@ -5951,14 +6199,7 @@ impl Element for EditorElement {
         for (i, line) in prepaint.lines.iter().enumerate() {
             let row_index = prepaint.first_row + i;
             let top = bounds.top() + line_height * row_index as f32 - scroll_y;
-            let _ = line.paint_background(
-                point(text_left, top),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            line.paint_background(point(text_left, top), line_height, window, cx);
         }
         let edge = {
             let view = self.view.read(cx);
@@ -6000,14 +6241,7 @@ impl Element for EditorElement {
         for (i, line) in prepaint.lines.iter().enumerate() {
             let row_index = prepaint.first_row + i;
             let top = bounds.top() + line_height * row_index as f32 - scroll_y;
-            let _ = line.paint(
-                point(text_left, top),
-                line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            line.paint(point(text_left, top), line_height, window, cx);
         }
         for quad in prepaint.spell_underlines.drain(..) {
             window.paint_quad(quad);
@@ -6999,6 +7233,93 @@ mod tests {
         assert_eq!(remove_marks_in_range(&marks, 3, 14), vec![(0, 3), (14, 18)]);
         assert_eq!(remove_marks_in_range(&marks, 4, 12), vec![(0, 4), (12, 18)]);
         assert_eq!(remove_marks_in_range(&marks, 6, 6), marks.to_vec());
+    }
+
+    #[test]
+    fn effective_tab_width_prefers_language_indent_and_invalidates_keys() {
+        use npp_core::config::{Config, LanguageIndent};
+
+        let mut config = Config {
+            tab_width: 8,
+            ..Config::default()
+        };
+        config.language_indents.insert(
+            "cpp".to_string(),
+            LanguageIndent {
+                tab_width: 2,
+                use_spaces: false,
+                inherit_global: false,
+            },
+        );
+        let mut state = EditorState::from_document(npp_core::Document::from_text("a\tb\ncd\tef"));
+        state.set_language_by_name("cpp");
+        let (tab_width, _) = config.indentation_for(state.language().name());
+        state.set_tab_width(tab_width);
+        assert_eq!(state.tab_width(), 2);
+
+        let cpp_key = WrapKey::new(
+            state.version(),
+            80.0,
+            "TestFont",
+            14.0,
+            state.tab_width(),
+            true,
+            0,
+        );
+        // A document with the same version/font/layout but a global tab width
+        // must not reuse the language-specific layout.
+        let global_key = WrapKey::new(
+            state.version(),
+            80.0,
+            "TestFont",
+            14.0,
+            config.tab_width,
+            true,
+            0,
+        );
+        assert_ne!(cpp_key, global_key);
+        assert!(!cpp_key.same_layout(&global_key));
+
+        // Languages without an override/model default inherit the global width.
+        state.set_language_by_name("rust");
+        let (tab_width, _) = config.indentation_for(state.language().name());
+        state.set_tab_width(tab_width);
+        assert_eq!(state.tab_width(), 8);
+        let rust_key = WrapKey::new(
+            state.version(),
+            80.0,
+            "TestFont",
+            14.0,
+            state.tab_width(),
+            true,
+            0,
+        );
+        assert_ne!(rust_key, cpp_key);
+        assert!(!rust_key.same_layout(&cpp_key));
+
+        // The same wrap/caret measurements follow the document tab width.
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = FixedWidthSource(10.0);
+        let cpp_x = metrics.caret_geometry("a\tb", 2, 2, &mut source).0;
+        let global_x = metrics.caret_geometry("a\tb", 2, 8, &mut source).0;
+        approx(cpp_x, 20.0);
+        approx(global_x, 80.0);
+        assert_ne!(cpp_x, global_x);
+    }
+
+    struct FixedWidthSource(f32);
+
+    impl GraphemeWidthSource for FixedWidthSource {
+        fn grapheme_width(&mut self, _grapheme: &str) -> f32 {
+            self.0
+        }
+    }
+
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "expected {expected}, got {actual}"
+        );
     }
 
     #[test]

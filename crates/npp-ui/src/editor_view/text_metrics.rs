@@ -13,11 +13,38 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Number of space advances between tab stops.
+/// Largest accepted tab width for display and measurement.
 ///
-/// GPUI's text layout (cosmic-text and DirectWrite backends) shapes `\t` as a
-/// space and expands it to the next tab stop at this interval.
-pub(crate) const TAB_STOP_SPACES: usize = 4;
+/// Configuration clamps tab widths to 1..=16 and file variables to 1..=256;
+/// metrics clamp again so a programmatically supplied extreme value cannot
+/// overflow pixel arithmetic or produce an unbounded tab stop.
+pub(crate) const MAX_TAB_WIDTH: usize = 256;
+
+/// Guard against zero and extreme tab widths.
+pub(crate) fn normalized_tab_width(tab_width: usize) -> usize {
+    tab_width.clamp(1, MAX_TAB_WIDTH)
+}
+
+/// Advance of a tab at pixel offset `x`, measured in visible space columns.
+///
+/// The tab jumps to the next multiple of `space_width * tab_width`, matching
+/// Scintilla's `NextTabstopPos` (`EditView.cxx`): a tab at an exact stop
+/// advances one full tab width. Non-finite offsets and widths are sanitized.
+pub(crate) fn tab_advance_px(x: f32, space_width: f32, tab_width: usize) -> f32 {
+    let space = sanitize_width(space_width);
+    let tab = space * normalized_tab_width(tab_width) as f32;
+    if !tab.is_finite() || tab <= 0.0 {
+        return 0.0;
+    }
+    let x = sanitize_width(x);
+    let stop = ((x / tab).floor() + 1.0) * tab;
+    let advance = stop - x;
+    if advance.is_finite() && advance > 0.0 {
+        advance
+    } else {
+        tab
+    }
+}
 
 /// Number of digits reserved by a fixed-width line-number margin.
 pub(crate) const FIXED_LINE_NUMBER_DIGITS: usize = 5;
@@ -64,7 +91,6 @@ pub(crate) fn fallback_grapheme_width(
 pub(crate) struct TextMetrics {
     space_width: f32,
     reference_width: f32,
-    tab_stop_width: f32,
     ascii: [Option<f32>; 128],
     clusters: HashMap<String, f32>,
 }
@@ -74,7 +100,6 @@ impl TextMetrics {
         let mut metrics = Self {
             space_width: 0.0,
             reference_width: 0.0,
-            tab_stop_width: 0.0,
             ascii: [None; 128],
             clusters: HashMap::new(),
         };
@@ -93,7 +118,6 @@ impl TextMetrics {
         } else {
             self.space_width
         };
-        self.tab_stop_width = self.space_width * TAB_STOP_SPACES as f32;
         self.ascii = [None; 128];
         self.clusters.clear();
     }
@@ -127,14 +151,15 @@ impl TextMetrics {
         sanitize_width(width)
     }
 
-    fn advance_at(&mut self, x: f32, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
+    fn advance_at(
+        &mut self,
+        x: f32,
+        grapheme: &str,
+        tab_width: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
         if grapheme == "\t" {
-            let tab = self.tab_stop_width;
-            if tab <= 0.0 {
-                return 0.0;
-            }
-            let stop = ((x / tab).floor() + 1.0) * tab;
-            return (stop - x).max(0.0);
+            return tab_advance_px(x, self.space_width, tab_width);
         }
         self.grapheme_width(grapheme, source)
     }
@@ -162,11 +187,12 @@ impl TextMetrics {
     pub(crate) fn measure_line(
         &mut self,
         text: &str,
+        tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> f32 {
         let mut x = 0.0;
         for grapheme in text.graphemes(true) {
-            x += self.advance_at(x, grapheme, source);
+            x += self.advance_at(x, grapheme, tab_width, source);
         }
         x
     }
@@ -185,6 +211,7 @@ impl TextMetrics {
         &mut self,
         text: &str,
         available_width: f32,
+        tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> Vec<(usize, usize)> {
         if text.is_empty() {
@@ -206,7 +233,7 @@ impl TextMetrics {
             let mut fit = start;
             while fit < clusters.len() {
                 let (grapheme, _, _) = clusters[fit];
-                let advance = self.advance_at(x, grapheme, source);
+                let advance = self.advance_at(x, grapheme, tab_width, source);
                 if fit > start && x + advance > available + EPSILON {
                     break;
                 }
@@ -238,13 +265,14 @@ impl TextMetrics {
         &mut self,
         text: &str,
         target_x: f32,
+        tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> usize {
         let target = sanitize_width(target_x);
         let mut x = 0.0f32;
         let mut chars_seen = 0usize;
         for grapheme in text.graphemes(true) {
-            let advance = self.advance_at(x, grapheme, source);
+            let advance = self.advance_at(x, grapheme, tab_width, source);
             let next = x + advance;
             if target < (x + next) * 0.5 {
                 return chars_seen;
@@ -262,13 +290,14 @@ impl TextMetrics {
         &mut self,
         text: &str,
         char_col: usize,
+        tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> (f32, f32) {
         let mut x = 0.0;
         let mut chars_seen = 0usize;
         for grapheme in text.graphemes(true) {
             let char_len = grapheme.chars().count();
-            let advance = self.advance_at(x, grapheme, source);
+            let advance = self.advance_at(x, grapheme, tab_width, source);
             if char_col <= chars_seen || char_col < chars_seen + char_len {
                 return (x, advance);
             }
@@ -404,14 +433,21 @@ pub(crate) struct LineWidthKey {
     pub(crate) version: u64,
     pub(crate) font_family: String,
     pub(crate) font_size_bits: u32,
+    pub(crate) tab_width: usize,
 }
 
 impl LineWidthKey {
-    pub(crate) fn new(version: u64, font_family: impl Into<String>, font_size: f32) -> Self {
+    pub(crate) fn new(
+        version: u64,
+        font_family: impl Into<String>,
+        font_size: f32,
+        tab_width: usize,
+    ) -> Self {
         Self {
             version,
             font_family: font_family.into(),
             font_size_bits: font_size.to_bits(),
+            tab_width,
         }
     }
 }
@@ -504,6 +540,7 @@ pub(crate) fn can_incrementally_update_line_widths(
         && cache.widths.len() == line_count
         && cache.key.font_family == key.font_family
         && cache.key.font_size_bits == key.font_size_bits
+        && cache.key.tab_width == key.tab_width
         && cache.key.version.wrapping_add(1) == key.version
 }
 
@@ -601,10 +638,10 @@ mod tests {
     fn measures_non_monospace_glyph_advances() {
         let mut metrics = TextMetrics::new(6.0, 8.0);
         let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0)]);
-        approx(metrics.measure_line("iWa", &mut source), 23.0);
+        approx(metrics.measure_line("iWa", 4, &mut source), 23.0);
         // Same character count with average-width approximation would be 18.
-        assert_ne!(metrics.measure_line("WWW", &mut source), 18.0);
-        approx(metrics.measure_line("WWW", &mut source), 36.0);
+        assert_ne!(metrics.measure_line("WWW", 4, &mut source), 18.0);
+        approx(metrics.measure_line("WWW", 4, &mut source), 36.0);
     }
 
     #[test]
@@ -612,14 +649,136 @@ mod tests {
         let mut metrics = TextMetrics::new(10.0, 10.0);
         let mut source = MapSource::new(&[("a", 7.0), ("b", 8.0), ("x", 10.0)]);
         // 'a' is 7 px, the tab advances to the next 4-space stop (40 px).
-        approx(metrics.measure_line("a\tb", &mut source), 48.0);
+        approx(metrics.measure_line("a\tb", 4, &mut source), 48.0);
         // A tab at an exact stop moves to the following stop.
-        approx(metrics.measure_line("xxxx\t", &mut source), 80.0);
-        approx(metrics.measure_line("xxxx\tx", &mut source), 90.0);
-        approx(metrics.measure_line("\t\t", &mut source), 80.0);
+        approx(metrics.measure_line("xxxx\t", 4, &mut source), 80.0);
+        approx(metrics.measure_line("xxxx\tx", 4, &mut source), 90.0);
+        approx(metrics.measure_line("\t\t", 4, &mut source), 80.0);
         // Tabs still advance relative to measured CJK widths.
         let mut cjk = MapSource::new(&[("あ", 16.0)]);
-        approx(metrics.measure_line("あ\t", &mut cjk), 40.0);
+        approx(metrics.measure_line("あ\t", 4, &mut cjk), 40.0);
+    }
+
+    #[test]
+    fn tab_stops_follow_tab_width_2_4_and_8() {
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = MapSource::new(&[
+            ("a", 10.0),
+            ("b", 10.0),
+            ("c", 10.0),
+            ("d", 10.0),
+            ("e", 10.0),
+            ("f", 10.0),
+            ("g", 10.0),
+            ("h", 10.0),
+        ]);
+        // Tab width 2 columns (20 px between stops).
+        approx(metrics.measure_line("\t", 2, &mut source), 20.0);
+        approx(metrics.measure_line("a\t", 2, &mut source), 20.0);
+        approx(metrics.measure_line("ab\t", 2, &mut source), 40.0);
+        approx(metrics.measure_line("abc\t", 2, &mut source), 40.0);
+        approx(metrics.measure_line("\t\t", 2, &mut source), 40.0);
+        // Tab width 4 columns.
+        approx(metrics.measure_line("\t", 4, &mut source), 40.0);
+        approx(metrics.measure_line("a\t", 4, &mut source), 40.0);
+        approx(metrics.measure_line("abcd\t", 4, &mut source), 80.0);
+        // Tab width 8 columns.
+        approx(metrics.measure_line("\t", 8, &mut source), 80.0);
+        approx(metrics.measure_line("abcd\t", 8, &mut source), 80.0);
+        approx(metrics.measure_line("abcdefg\t", 8, &mut source), 80.0);
+        approx(metrics.measure_line("abcdefgh\t", 8, &mut source), 160.0);
+    }
+
+    #[test]
+    fn tabs_affect_caret_and_click_positions_by_tab_width() {
+        let mut source = MapSource::new(&[("a", 10.0), ("b", 10.0)]);
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        // Width 4: a=10, tab advances to 40 (30 px), b=10.
+        let (x, advance) = metrics.caret_geometry("a\tb", 0, 4, &mut source);
+        approx(x, 0.0);
+        approx(advance, 10.0);
+        let (x, advance) = metrics.caret_geometry("a\tb", 1, 4, &mut source);
+        approx(x, 10.0);
+        approx(advance, 30.0);
+        let (x, advance) = metrics.caret_geometry("a\tb", 2, 4, &mut source);
+        approx(x, 40.0);
+        approx(advance, 10.0);
+        let (x, advance) = metrics.caret_geometry("a\tb", 3, 4, &mut source);
+        approx(x, 50.0);
+        approx(advance, 10.0);
+        // Click targets: tab midpoint is 25, so 20 stays before and 30 after.
+        assert_eq!(metrics.char_col_at_x("a\tb", 20.0, 4, &mut source), 1);
+        assert_eq!(metrics.char_col_at_x("a\tb", 30.0, 4, &mut source), 2);
+        // Width 8: tab spans 10..80, so target 40 is still before the tab.
+        let (x, advance) = metrics.caret_geometry("a\tb", 2, 8, &mut source);
+        approx(x, 80.0);
+        approx(advance, 10.0);
+        assert_eq!(metrics.char_col_at_x("a\tb", 40.0, 8, &mut source), 1);
+        assert_eq!(metrics.char_col_at_x("a\tb", 50.0, 8, &mut source), 2);
+        // Width 2: after "a" (10) the tab stops at 20.
+        let (x, advance) = metrics.caret_geometry("a\tb", 1, 2, &mut source);
+        approx(x, 10.0);
+        approx(advance, 10.0);
+        assert_eq!(metrics.char_col_at_x("a\tb", 12.0, 2, &mut source), 1);
+        assert_eq!(metrics.char_col_at_x("a\tb", 18.0, 2, &mut source), 2);
+    }
+
+    #[test]
+    fn wrap_boundaries_change_with_tab_width() {
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = MapSource::new(&[
+            ("a", 10.0),
+            ("b", 10.0),
+            ("c", 10.0),
+            ("d", 10.0),
+            (" ", 10.0),
+        ]);
+        // "a" + tab + "cd": total 40 on width 2, 60 on width 4, 100 on width 8.
+        assert_eq!(
+            metrics.wrap_line("a\tcd", 50.0, 2, &mut source),
+            vec![(0, 4)]
+        );
+        assert_eq!(
+            metrics.wrap_line("a\tcd", 50.0, 4, &mut source),
+            vec![(0, 2), (2, 4)]
+        );
+        assert_eq!(
+            metrics.wrap_line("a\tcd", 50.0, 8, &mut source),
+            vec![(0, 1), (1, 2), (2, 4)]
+        );
+        // Exact boundary at the next tab stop fits on the row.
+        assert_eq!(metrics.wrap_line("a\t", 40.0, 4, &mut source), vec![(0, 2)]);
+        assert_eq!(
+            metrics.wrap_line("a\t", 39.0, 4, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+    }
+
+    #[test]
+    fn tab_width_zero_and_extreme_values_are_defended() {
+        assert_eq!(normalized_tab_width(0), 1);
+        assert_eq!(normalized_tab_width(usize::MAX), MAX_TAB_WIDTH);
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = MapSource::new(&[("a", 10.0), ("b", 10.0)]);
+        // Zero falls back to one column instead of dividing by zero.
+        approx(metrics.measure_line("\t", 0, &mut source), 10.0);
+        approx(metrics.measure_line("a\tb", 0, &mut source), 30.0);
+        // Extreme widths clamp to the maximum and stay finite.
+        let extreme = metrics.measure_line("\t", usize::MAX, &mut source);
+        assert!(extreme.is_finite());
+        approx(extreme, 10.0 * MAX_TAB_WIDTH as f32);
+        approx(
+            metrics.measure_line("a\tb", usize::MAX, &mut source),
+            10.0 * MAX_TAB_WIDTH as f32 + 10.0,
+        );
+        assert!(tab_advance_px(f32::NAN, 10.0, 4).is_finite());
+        approx(tab_advance_px(f32::NAN, 10.0, 4), 40.0);
+        approx(tab_advance_px(0.0, f32::NAN, 4), 0.0);
+        // Wrapping with zero/extreme tab widths remains finite and terminating.
+        let wrapped_zero = metrics.wrap_line("a\tb", 10.0, 0, &mut source);
+        assert_eq!(wrapped_zero, vec![(0, 1), (1, 2), (2, 3)]);
+        let wrapped_extreme = metrics.wrap_line("a\tb", 10.0, usize::MAX, &mut source);
+        assert_eq!(wrapped_extreme, vec![(0, 1), (1, 2), (2, 3)]);
     }
 
     #[test]
@@ -627,17 +786,17 @@ mod tests {
         let mut metrics = TextMetrics::new(8.0, 8.0);
         let mut source =
             MapSource::new(&[("あ", 16.0), ("😀", 18.0), ("e\u{0301}", 9.0), ("x", 7.0)]);
-        approx(metrics.measure_line("あ😀", &mut source), 34.0);
-        approx(metrics.measure_line("e\u{0301}x", &mut source), 16.0);
+        approx(metrics.measure_line("あ😀", 4, &mut source), 34.0);
+        approx(metrics.measure_line("e\u{0301}x", 4, &mut source), 16.0);
         // Two code points in one grapheme cluster still shape as one advance.
-        let (x, advance) = metrics.caret_geometry("e\u{0301}x", 2, &mut source);
+        let (x, advance) = metrics.caret_geometry("e\u{0301}x", 2, 4, &mut source);
         approx(x, 9.0);
         approx(advance, 7.0);
-        let (x, advance) = metrics.caret_geometry("あx", 1, &mut source);
+        let (x, advance) = metrics.caret_geometry("あx", 1, 4, &mut source);
         approx(x, 16.0);
         approx(advance, 7.0);
         // At the line end use one space advance.
-        let (x, advance) = metrics.caret_geometry("あ", 1, &mut source);
+        let (x, advance) = metrics.caret_geometry("あ", 1, 4, &mut source);
         approx(x, 16.0);
         approx(advance, 8.0);
     }
@@ -646,20 +805,20 @@ mod tests {
     fn caches_measured_advances_per_grapheme() {
         let mut metrics = TextMetrics::new(6.0, 8.0);
         let mut source = MapSource::new(&[("a", 5.0), ("b", 6.0), ("あ", 12.0)]);
-        let first = metrics.measure_line("a\tb a\tb", &mut source);
-        let second = metrics.measure_line("a\tb a\tb", &mut source);
+        let first = metrics.measure_line("a\tb a\tb", 4, &mut source);
+        let second = metrics.measure_line("a\tb a\tb", 4, &mut source);
         approx(first, second);
         assert_eq!(source.calls("a"), 1);
         assert_eq!(source.calls("b"), 1);
         assert_eq!(source.calls("\t"), 0);
 
-        metrics.measure_line("ああ", &mut source);
-        metrics.measure_line("ああ", &mut source);
+        metrics.measure_line("ああ", 4, &mut source);
+        metrics.measure_line("ああ", 4, &mut source);
         assert_eq!(source.calls("あ"), 1);
 
         // Configuring a new font drops the cached advances.
         metrics.configure(7.0, 9.0);
-        metrics.measure_line("a", &mut source);
+        metrics.measure_line("a", 4, &mut source);
         assert_eq!(source.calls("a"), 2);
     }
 
@@ -701,10 +860,11 @@ mod tests {
     fn line_width_cache_tracks_max_and_updates_ranges() {
         let mut measured = Vec::new();
         let widths = [10.0, 50.0, 20.0];
-        let mut cache = LineWidthCache::new(LineWidthKey::new(1, "monospace", 14.0), 3, |line| {
-            measured.push(line);
-            widths[line]
-        });
+        let mut cache =
+            LineWidthCache::new(LineWidthKey::new(1, "monospace", 14.0, 4), 3, |line| {
+                measured.push(line);
+                widths[line]
+            });
         assert_eq!(measured, vec![0, 1, 2]);
         approx(cache.max_width, 50.0);
 
@@ -738,39 +898,45 @@ mod tests {
     }
     #[test]
     fn incremental_line_width_reuse_requires_single_version_step() {
-        let key = LineWidthKey::new(10, "TestFont", 14.0);
+        let key = LineWidthKey::new(10, "TestFont", 14.0, 4);
         let cache = LineWidthCache::new(key.clone(), 2, |line| (line + 1) as f32 * 10.0);
         assert!(can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 14.0),
+            &LineWidthKey::new(11, "TestFont", 14.0, 4),
             2
         ));
         // A version jump (macro playback / multiple edits) must re-measure all.
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(12, "TestFont", 14.0),
+            &LineWidthKey::new(12, "TestFont", 14.0, 4),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "OtherFont", 14.0),
+            &LineWidthKey::new(11, "OtherFont", 14.0, 4),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 16.0),
+            &LineWidthKey::new(11, "TestFont", 16.0, 4),
+            2
+        ));
+        // Tab width changes must invalidate cached line widths.
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 14.0, 8),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 14.0),
+            &LineWidthKey::new(11, "TestFont", 14.0, 4),
             3
         ));
     }
 
     #[test]
     fn update_range_keeps_max_correct_when_max_line_changes() {
-        let key = LineWidthKey::new(1, "TestFont", 14.0);
+        let key = LineWidthKey::new(1, "TestFont", 14.0, 4);
         let widths = [10.0f32, 50.0, 20.0];
         let mut cache = LineWidthCache::new(key, 3, |line| widths[line]);
         let mut replacements = [10.0f32, 5.0, 20.0];
@@ -791,7 +957,7 @@ mod tests {
     fn wrap_prefers_measured_width_over_character_count() {
         let mut metrics = TextMetrics::new(8.0, 8.0);
         let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0), (" ", 8.0)]);
-        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, 4, &mut source);
         // i+i+W = 4+4+12 = 20 fits exactly; a char-count split by average width
         // would cut in a different place.
         assert_eq!(wrapped("iiWW", 20.0), vec![(0, 3), (3, 4)]);
@@ -810,7 +976,7 @@ mod tests {
             ("d", 10.0),
             (" ", 10.0),
         ]);
-        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, 4, &mut source);
         // "ab" (20) + tab to the next 40px stop + "c" (10) = 50.
         assert_eq!(wrapped("ab\tcd", 60.0), vec![(0, 5)]);
         // At 50px the tab boundary moves the whole "cd" word to the next row.
@@ -834,26 +1000,26 @@ mod tests {
         ]);
         // 32px fits two CJK glyphs exactly and wraps at grapheme boundaries.
         assert_eq!(
-            metrics.wrap_line("あああ", 32.0, &mut source),
+            metrics.wrap_line("あああ", 32.0, 4, &mut source),
             vec![(0, 2), (2, 3)]
         );
         assert_eq!(
-            metrics.wrap_line("あああ", 33.0, &mut source),
+            metrics.wrap_line("あああ", 33.0, 4, &mut source),
             vec![(0, 2), (2, 3)]
         );
         // A combining sequence stays in one cluster and is never split.
         assert_eq!(
-            metrics.wrap_line("e\u{301}x", 10.0, &mut source),
+            metrics.wrap_line("e\u{301}x", 10.0, 4, &mut source),
             vec![(0, 2), (2, 3)]
         );
         // Emoji cluster (18px) plus CJK (16px) does not fit in 35px.
         assert_eq!(
-            metrics.wrap_line("e\u{301}あ😀", 35.0, &mut source),
+            metrics.wrap_line("e\u{301}あ😀", 35.0, 4, &mut source),
             vec![(0, 3), (3, 4)]
         );
         // Mixed widths fit exactly at 25px (9 + 16).
         assert_eq!(
-            metrics.wrap_line("e\u{301}あ😀x", 25.0, &mut source),
+            metrics.wrap_line("e\u{301}あ😀x", 25.0, 4, &mut source),
             vec![(0, 3), (3, 5)]
         );
     }
@@ -870,7 +1036,7 @@ mod tests {
             ("f", 8.0),
             (" ", 8.0),
         ]);
-        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, 4, &mut source);
         // Break after the space so the whole word moves together.
         assert_eq!(wrapped("ab cd", 24.0), vec![(0, 3), (3, 5)]);
         // A word wider than the row is split at grapheme boundaries.
@@ -888,20 +1054,20 @@ mod tests {
         let mut source = MapSource::new(&[("a", 8.0), ("b", 8.0), ("あ", 16.0), ("😀", 30.0)]);
         // A grapheme wider than the row still occupies its own row.
         assert_eq!(
-            metrics.wrap_line("あb", 2.0, &mut source),
+            metrics.wrap_line("あb", 2.0, 4, &mut source),
             vec![(0, 1), (1, 2)]
         );
         assert_eq!(
-            metrics.wrap_line("😀a", 20.0, &mut source),
+            metrics.wrap_line("😀a", 20.0, 4, &mut source),
             vec![(0, 1), (1, 2)]
         );
         // Zero width falls back to one grapheme per row without looping.
         assert_eq!(
-            metrics.wrap_line("ab", 0.0, &mut source),
+            metrics.wrap_line("ab", 0.0, 4, &mut source),
             vec![(0, 1), (1, 2)]
         );
         assert_eq!(
-            metrics.wrap_line("ab", f32::NAN, &mut source),
+            metrics.wrap_line("ab", f32::NAN, 4, &mut source),
             vec![(0, 1), (1, 2)]
         );
     }
@@ -911,12 +1077,12 @@ mod tests {
         let mut metrics = TextMetrics::new(8.0, 8.0);
         let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0)]);
         // Boundaries at x = 0, 4, 16, 23.
-        assert_eq!(metrics.char_col_at_x("iWa", 1.0, &mut source), 0);
-        assert_eq!(metrics.char_col_at_x("iWa", 3.0, &mut source), 1);
-        assert_eq!(metrics.char_col_at_x("iWa", 15.0, &mut source), 2);
-        assert_eq!(metrics.char_col_at_x("iWa", 22.0, &mut source), 3);
-        assert_eq!(metrics.char_col_at_x("iWa", 100.0, &mut source), 3);
-        assert_eq!(metrics.char_col_at_x("", 5.0, &mut source), 0);
+        assert_eq!(metrics.char_col_at_x("iWa", 1.0, 4, &mut source), 0);
+        assert_eq!(metrics.char_col_at_x("iWa", 3.0, 4, &mut source), 1);
+        assert_eq!(metrics.char_col_at_x("iWa", 15.0, 4, &mut source), 2);
+        assert_eq!(metrics.char_col_at_x("iWa", 22.0, 4, &mut source), 3);
+        assert_eq!(metrics.char_col_at_x("iWa", 100.0, 4, &mut source), 3);
+        assert_eq!(metrics.char_col_at_x("", 5.0, 4, &mut source), 0);
     }
 
     #[test]
