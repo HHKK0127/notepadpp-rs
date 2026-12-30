@@ -1147,6 +1147,13 @@ pub struct LexState {
     pub toml_trim_indent: bool,
     /// Makefile: inside a multi-line `define ... endef` block.
     pub in_make_define: bool,
+    /// Makefile: nesting depth of open `define` blocks (0 outside).
+    pub make_define_depth: u32,
+    /// Makefile: recipe prefix set by `.RECIPEPREFIX` (`None` = tab).
+    pub make_recipe_prefix: Option<char>,
+    /// Makefile: the previous recipe line ended with an odd number of
+    /// backslashes, so this line continues the recipe.
+    pub make_recipe_continue: bool,
     /// Batch: the previous line ended with a `^` continuation while regular
     /// keyword/command checking was disabled (`echo`, `set`, ...), so this
     /// line continues in default-text mode.
@@ -1269,6 +1276,9 @@ impl LexState {
         self.toml_brace_depth = 0;
         self.toml_trim_indent = false;
         self.in_make_define = false;
+        self.make_define_depth = 0;
+        self.make_recipe_prefix = None;
+        self.make_recipe_continue = false;
         self.batch_continued_line = false;
         self.batch_set_assignment = false;
         self.cmake_bracket_comment = None;
@@ -5243,33 +5253,59 @@ impl Lexer {
             .map_or(0, |pos| pos + 1);
         let mut tokens = Vec::new();
         if end == 0 {
+            state.make_recipe_continue = false;
             return (tokens, state);
         }
 
+        // Keep the legacy boolean and the nesting counter in sync.
+        if state.in_make_define && state.make_define_depth == 0 {
+            state.make_define_depth = 1;
+        }
+        if state.make_define_depth > 0 {
+            state.in_make_define = true;
+        }
+
         // Continue a `define ... endef` block; its body behaves like recipe
-        // text (only variable references are highlighted).
+        // text (only variable references are highlighted). Nested `define`
+        // directives increase the depth; `endef` closes one level.
         if state.in_make_define {
+            state.make_recipe_continue = false;
             let mut i = 0;
             while i < end && chars[i].is_whitespace() {
                 i += 1;
             }
-            if let Some((word_end, "endef")) = make_directive_at(&chars, i, end) {
-                tokens.push(Token::new(i, word_end, TokenKind::Preprocessor));
-                state.in_make_define = false;
-                scan_make_rest(&chars, word_end, end, &mut tokens);
-            } else {
-                scan_make_references(&chars, 0, end, &mut tokens);
+            if let Some((word_end, word)) = scan_make_define_keyword(&chars, i, end, &mut tokens) {
+                if word == "define" {
+                    state.make_define_depth = state.make_define_depth.saturating_add(1);
+                    state.in_make_define = true;
+                    scan_make_rest(&chars, word_end, end, &mut tokens);
+                } else {
+                    state.make_define_depth = state.make_define_depth.saturating_sub(1);
+                    state.in_make_define = state.make_define_depth > 0;
+                    if state.in_make_define {
+                        scan_make_references(&chars, word_end, end, &mut tokens);
+                    } else {
+                        scan_make_rest(&chars, word_end, end, &mut tokens);
+                    }
+                }
+                return (tokens, state);
             }
-            return (tokens, state);
-        }
-
-        // A leading tab marks a recipe line in make syntax; `LexMake` leaves
-        // it unclassified except for variable references (and `IDEOL` for an
-        // unclosed reference).
-        if chars.first() == Some(&'\t') {
             scan_make_references(&chars, 0, end, &mut tokens);
             return (tokens, state);
         }
+
+        // A line starting with the active recipe prefix is a recipe line in
+        // make syntax; a line continuing a backslash-terminated recipe line
+        // is treated the same way even without the prefix. `LexMake` leaves
+        // recipe text unclassified except for variable references (and
+        // `IDEOL` for an unclosed reference); `#` never starts a comment.
+        let recipe_prefix = state.make_recipe_prefix.unwrap_or('\t');
+        if state.make_recipe_continue || chars.first() == Some(&recipe_prefix) {
+            scan_make_references(&chars, 0, end, &mut tokens);
+            state.make_recipe_continue = make_line_continues(&chars, end);
+            return (tokens, state);
+        }
+        state.make_recipe_continue = false;
 
         let mut i = 0;
         while i < end && chars[i].is_whitespace() {
@@ -5310,9 +5346,11 @@ impl Lexer {
                 }
             }
             if control_word == "define" {
+                state.make_define_depth = 1;
                 state.in_make_define = true;
             } else if control_word == "endef" {
-                state.in_make_define = false;
+                state.make_define_depth = state.make_define_depth.saturating_sub(1);
+                state.in_make_define = state.make_define_depth > 0;
             }
             allow_lhs = matches!(
                 control_word,
@@ -5321,6 +5359,17 @@ impl Lexer {
         }
 
         if allow_lhs && let Some(delimiter) = find_make_lhs_delimiter(&chars, i, end) {
+            if !delimiter.target
+                && let Some(new_prefix) = make_recipe_prefix_assignment(
+                    &chars,
+                    delimiter.lhs_start,
+                    delimiter.lhs_end,
+                    delimiter.op_end,
+                    end,
+                )
+            {
+                state.make_recipe_prefix = new_prefix;
+            }
             if delimiter.lhs_end > delimiter.lhs_start {
                 if delimiter.target {
                     scan_make_target_lhs(
@@ -9593,6 +9642,80 @@ struct MakeLhsDelimiter {
     target: bool,
 }
 
+/// Number of consecutive backslashes immediately before `i`.
+fn make_preceding_backslashes(chars: &[char], i: usize) -> usize {
+    let mut count = 0;
+    let mut j = i;
+    while j > 0 && chars[j - 1] == '\\' {
+        count += 1;
+        j -= 1;
+    }
+    count
+}
+
+/// Whether the `#` at `i` is escaped by an odd number of backslashes.
+fn make_hash_is_escaped(chars: &[char], i: usize) -> bool {
+    make_preceding_backslashes(chars, i) % 2 == 1
+}
+
+/// Whether a line ending at `end` has an odd number of trailing backslashes
+/// (a make line continuation).
+fn make_line_continues(chars: &[char], end: usize) -> bool {
+    make_preceding_backslashes(chars, end) % 2 == 1
+}
+
+/// Recognize a `define` / `endef` directive in a `define` body, allowing an
+/// `override` / `export` prefix on `define`. Pushes `PREPROCESSOR` tokens for
+/// each directive word and returns `(after, word)`.
+fn scan_make_define_keyword(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    tokens: &mut Vec<Token>,
+) -> Option<(usize, &'static str)> {
+    let (first_end, first) = make_directive_at(chars, start, end)?;
+    if matches!(first, "override" | "export") {
+        let mut next = first_end;
+        while next < end && chars[next].is_whitespace() {
+            next += 1;
+        }
+        let (next_end, next_word) = make_directive_at(chars, next, end)?;
+        if next_word != "define" {
+            return None;
+        }
+        tokens.push(Token::new(start, first_end, TokenKind::Preprocessor));
+        tokens.push(Token::new(next, next_end, TokenKind::Preprocessor));
+        return Some((next_end, "define"));
+    }
+    if matches!(first, "define" | "endef") {
+        tokens.push(Token::new(start, first_end, TokenKind::Preprocessor));
+        return Some((first_end, first));
+    }
+    None
+}
+
+/// If the assignment at `chars[lhs_start..lhs_end]` sets `.RECIPEPREFIX`,
+/// return the new recipe prefix (`None` resets to the default tab).
+fn make_recipe_prefix_assignment(
+    chars: &[char],
+    lhs_start: usize,
+    lhs_end: usize,
+    op_end: usize,
+    end: usize,
+) -> Option<Option<char>> {
+    if chars[lhs_start..lhs_end].iter().collect::<String>() != ".RECIPEPREFIX" {
+        return None;
+    }
+    let mut i = op_end;
+    while i < end && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= end || (chars[i] == '#' && !make_hash_is_escaped(chars, i)) {
+        return Some(None);
+    }
+    Some(Some(chars[i]))
+}
+
 /// Recognize a make directive starting at `i` (including `-include`).
 fn make_directive_at(chars: &[char], i: usize, end: usize) -> Option<(usize, &'static str)> {
     if i >= end {
@@ -9656,7 +9779,7 @@ fn find_make_lhs_delimiter(chars: &[char], start: usize, end: usize) -> Option<M
             j = ref_end;
             continue;
         }
-        if c == '#' && (j == 0 || chars[j - 1] != '\\') {
+        if c == '#' && !make_hash_is_escaped(chars, j) {
             return None;
         }
         if let Some(op_len) = make_assignment_op_len(chars, j, end) {
@@ -9793,7 +9916,7 @@ fn scan_make_reference(chars: &[char], start: usize, end: usize) -> (usize, bool
 /// makefile line.
 fn scan_make_rest(chars: &[char], mut i: usize, end: usize, tokens: &mut Vec<Token>) {
     while i < end {
-        if chars[i] == '#' && (i == 0 || chars[i - 1] != '\\') {
+        if chars[i] == '#' && !make_hash_is_escaped(chars, i) {
             tokens.push(Token::new(i, end, TokenKind::Comment));
             return;
         }
@@ -24213,7 +24336,7 @@ mod tests {
                 (TokenKind::Comment, "# inline".to_string()),
             ]
         );
-        // Escaped `\#` is not a comment, matching LexMake's previous-char check.
+        // Escaped `\#` (odd backslash count) is not a comment.
         let escaped = tokens_of(&make, "HASH = \\#");
         assert!(
             escaped.iter().all(|(kind, _)| *kind != TokenKind::Comment),
@@ -24523,6 +24646,211 @@ mod tests {
     }
 
     #[test]
+    fn makefile_recipe_prefix_changes_and_resets() {
+        let make = lexer("makefile");
+        let (tokens, state) = make.tokenize_line(".RECIPEPREFIX = >", LexState::default());
+        assert_eq!(
+            token_texts(".RECIPEPREFIX = >", &tokens),
+            vec![
+                (TokenKind::Identifier, ".RECIPEPREFIX".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+        assert_eq!(state.make_recipe_prefix, Some('>'));
+
+        // The new prefix marks recipe lines; `#` stays recipe text and
+        // variable references remain highlighted.
+        let (tokens, state) = make.tokenize_line(">echo $(VAR) # not comment", state);
+        assert_eq!(
+            token_texts(">echo $(VAR) # not comment", &tokens),
+            vec![(TokenKind::Identifier, "$(VAR)".to_string())]
+        );
+        assert_eq!(state.make_recipe_prefix, Some('>'));
+
+        // A tab-prefixed line is no longer a recipe.
+        let (tokens, state) = make.tokenize_line("\tVAR = value", state);
+        assert_eq!(
+            token_texts("\tVAR = value", &tokens),
+            vec![
+                (TokenKind::Identifier, "VAR".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+
+        // `override` and `:=` forms work as well.
+        let (_, state) = make.tokenize_line("override .RECIPEPREFIX := ;", state);
+        assert_eq!(state.make_recipe_prefix, Some(';'));
+        let (tokens, state) = make.tokenize_line(";$(CC)", state);
+        assert_eq!(
+            token_texts(";$(CC)", &tokens),
+            vec![(TokenKind::Identifier, "$(CC)".to_string())]
+        );
+
+        // Empty value resets to the default tab prefix; a comment after the
+        // operator is not part of the value.
+        let (_, state) = make.tokenize_line(".RECIPEPREFIX = > # comment", state);
+        assert_eq!(state.make_recipe_prefix, Some('>'));
+        let (_, state) = make.tokenize_line(".RECIPEPREFIX = # comment", state);
+        assert_eq!(state.make_recipe_prefix, None);
+        let (tokens, state) = make.tokenize_line("\t$(CC) # not comment", state);
+        assert_eq!(
+            token_texts("\t$(CC) # not comment", &tokens),
+            vec![(TokenKind::Identifier, "$(CC)".to_string())]
+        );
+        assert_eq!(state.make_recipe_prefix, None);
+        // A `;`-prefixed line is parsed as a normal line after the reset.
+        let (tokens, _) = make.tokenize_line(";VAR = value", state);
+        assert_eq!(
+            token_texts(";VAR = value", &tokens),
+            vec![
+                (TokenKind::Identifier, ";VAR".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn makefile_define_nesting_depth() {
+        let make = lexer("makefile");
+        let (tokens, state) = make.tokenize_line("define outer", LexState::default());
+        assert_eq!(tokens, vec![Token::new(0, 6, TokenKind::Preprocessor)]);
+        assert_eq!(state.make_define_depth, 1);
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("override define inner", state);
+        assert_eq!(
+            token_texts("override define inner", &tokens),
+            vec![
+                (TokenKind::Preprocessor, "override".to_string()),
+                (TokenKind::Preprocessor, "define".to_string()),
+            ]
+        );
+        assert_eq!(state.make_define_depth, 2);
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("$(NAME) body # not a comment", state);
+        assert_eq!(
+            token_texts("$(NAME) body # not a comment", &tokens),
+            vec![(TokenKind::Identifier, "$(NAME)".to_string())]
+        );
+        assert_eq!(state.make_define_depth, 2);
+
+        let (tokens, state) = make.tokenize_line("endef", state);
+        assert_eq!(tokens, vec![Token::new(0, 5, TokenKind::Preprocessor)]);
+        assert_eq!(state.make_define_depth, 1);
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("$(INNER)", state);
+        assert_eq!(
+            token_texts("$(INNER)", &tokens),
+            vec![(TokenKind::Identifier, "$(INNER)".to_string())]
+        );
+        assert!(state.in_make_define);
+
+        let (tokens, state) = make.tokenize_line("endef", state);
+        assert_eq!(tokens, vec![Token::new(0, 5, TokenKind::Preprocessor)]);
+        assert_eq!(state.make_define_depth, 0);
+        assert!(!state.in_make_define);
+
+        let (tokens, _) = make.tokenize_line("all: dep", state);
+        assert_eq!(
+            token_texts("all: dep", &tokens),
+            vec![
+                (TokenKind::Target, "all".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn makefile_escaped_hash_parity() {
+        let make = lexer("makefile");
+        // Odd backslash counts escape `#`, so no comment starts.
+        for line in ["HASH = \\#", "HASH = \\\\\\#"] {
+            let tokens = tokens_of(&make, line);
+            assert_eq!(
+                tokens,
+                vec![
+                    (TokenKind::Identifier, "HASH".to_string()),
+                    (TokenKind::Operator, "=".to_string()),
+                ],
+                "{line}"
+            );
+        }
+        // Even backslash counts leave `#` unescaped, starting a comment.
+        for line in ["HASH = \\\\#", "HASH = \\\\\\\\#"] {
+            let tokens = tokens_of(&make, line);
+            assert_eq!(
+                tokens,
+                vec![
+                    (TokenKind::Identifier, "HASH".to_string()),
+                    (TokenKind::Operator, "=".to_string()),
+                    (TokenKind::Comment, "#".to_string()),
+                ],
+                "{line}"
+            );
+        }
+        // Leading `#` still consumes the whole line.
+        assert_eq!(
+            tokens_of(&make, "# comment"),
+            vec![(TokenKind::Comment, "# comment".to_string())]
+        );
+    }
+
+    #[test]
+    fn makefile_recipe_continuation_lines() {
+        let make = lexer("makefile");
+        let (tokens, state) = make.tokenize_line("\t$(CC) -o out \\", LexState::default());
+        assert_eq!(
+            token_texts("\t$(CC) -o out \\", &tokens),
+            vec![(TokenKind::Identifier, "$(CC)".to_string())]
+        );
+        assert!(state.make_recipe_continue);
+
+        // The next physical line stays recipe text even without a tab:
+        // no target, no comment, variable references still highlighted.
+        let (tokens, state) = make.tokenize_line("$(CFLAGS) # shell text", state);
+        assert_eq!(
+            token_texts("$(CFLAGS) # shell text", &tokens),
+            vec![(TokenKind::Identifier, "$(CFLAGS)".to_string())]
+        );
+        assert!(!state.make_recipe_continue);
+
+        // Continuation chains across multiple lines.
+        let (_, state) = make.tokenize_line("\t@echo one \\", state);
+        assert!(state.make_recipe_continue);
+        let (_, state) = make.tokenize_line("two \\", state);
+        assert!(state.make_recipe_continue);
+        let (tokens, state) = make.tokenize_line("all: dep", state);
+        assert!(tokens.is_empty());
+        assert!(!state.make_recipe_continue);
+
+        // An even number of trailing backslashes does not continue.
+        let (_, state) = make.tokenize_line("\techo two \\\\", LexState::default());
+        assert!(!state.make_recipe_continue);
+        let (tokens, state) = make.tokenize_line("target: dep", state);
+        assert_eq!(
+            token_texts("target: dep", &tokens),
+            vec![
+                (TokenKind::Target, "target".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+            ]
+        );
+
+        // Recipe continuation follows a changed `.RECIPEPREFIX`.
+        let (_, state) = make.tokenize_line(".RECIPEPREFIX = >", state);
+        let (_, state) = make.tokenize_line(">cmd \\", state);
+        assert!(state.make_recipe_continue);
+        assert_eq!(state.make_recipe_prefix, Some('>'));
+        let (tokens, state) = make.tokenize_line("next $(V) # text", state);
+        assert_eq!(
+            token_texts("next $(V) # text", &tokens),
+            vec![(TokenKind::Identifier, "$(V)".to_string())]
+        );
+        assert!(!state.make_recipe_continue);
+    }
+
+    #[test]
     fn makefile_crlf_lines_trim_carriage_return() {
         let make = lexer("makefile");
         let (tokens, _) = make.tokenize_line("target: dep\r", LexState::default());
@@ -24577,10 +24905,16 @@ mod tests {
     fn make_state_resets_for_embedded_markup() {
         let mut state = LexState {
             in_make_define: true,
+            make_define_depth: 2,
+            make_recipe_prefix: Some('>'),
+            make_recipe_continue: true,
             ..LexState::default()
         };
         state.reset_embedded_code_state();
         assert!(!state.in_make_define);
+        assert_eq!(state.make_define_depth, 0);
+        assert_eq!(state.make_recipe_prefix, None);
+        assert!(!state.make_recipe_continue);
     }
 
     #[test]

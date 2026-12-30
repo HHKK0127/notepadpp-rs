@@ -593,11 +593,24 @@
   （IDEOL、変数参照のみ）、変数代入/参照（= := += ?=、$(VAR) / ${VAR}。内部の生の
   ( / { もネストとして数え、$(if ...) や $(shell (cmd)) を1参照として扱う）、GNU make
   主要ディレクティブ（include / ifeq / define / override define 等 → PREPROCESSOR）、
-  define〜endef（LexState::in_make_define）、# コメント、演算子を色分けする。
-  ターゲット LHS は空白区切りの要素ごとに走査し、$(TARGET): ... のような変数参照
-  要素は TARGET ではなく IDENTIFIER として分割する（$(TARGET) extra: の混在も個別に
-  IDENTIFIER / TARGET）。上流は $(...) のみだが ${...} も対応し、
-  演算子も拡張。レシピ継続行・.RECIPEPREFIX・define ネスト・\# の偶奇判定は未対応
+  define〜endef（LexState::in_make_define / LexState::make_define_depth で入れ子を
+  追跡）、# コメント、演算子を色分けする。ターゲット LHS は空白区切りの要素ごとに
+  走査し、$(TARGET): ... のような変数参照要素は TARGET ではなく IDENTIFIER として
+  分割する（$(TARGET) extra: の混在も個別に IDENTIFIER / TARGET）。上流は $(...) のみ
+  だが ${...} も対応し、演算子も拡張。GNU make 準拠の拡張として、レシピ行（タブまたは
+  .RECIPEPREFIX の接頭辞）が行末に奇数個のバックスラッシュを持つ場合は
+  LexState::make_recipe_continue を次行へ持ち越し、継続行もレシピ扱い（# でコメントを
+  開始せず変数参照のみ色分け）にする。.RECIPEPREFIX の代入（override / export 等の
+  前置きを含む）は値の先頭リテラル文字を LexState::make_recipe_prefix に保持し、空値で
+  タブへ戻す。define〜endef は LexState::make_define_depth で入れ子を数え（本文中の
+  内側 define / override define / export define と endef を認識）、終了で減算する。
+  # コメントは直前の連続バックスラッシュ数が奇数ならエスケープ（コメントにしない）、
+  偶数ならコメント開始と判定する。これら 3 状態は reset_embedded_code_state で
+  クリアする。残差: 上流 LexMake は行独立でこれら複数行状態を持たない。
+  .RECIPEPREFIX は代入値の先頭リテラル文字のみ評価し、変数展開値や undefine / define
+  経由の設定は追わない。レシピ継続は物理行ごとに状態を持ち越すのみで、未閉じ変数参照の
+  論理行結合や define 本文の \ 継続は行わない。define 入れ子は行頭の define / endef
+  （override / export 接頭辞付き）のみ認識し、行中・関数内の define は対象外
 - Properties/INI: LexerKind::Props / tokenize_props を追加し、props と ini を同じ
   トークナイザへ振り分ける（TokenKind::Section / Assignment / DefVal を追加）。
   先頭空白を除いた行頭の # / ! / ; を COMMENT、[ で始まる行を SECTION、行頭の @ を
