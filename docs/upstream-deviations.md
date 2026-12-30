@@ -57,8 +57,12 @@
   設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` で探索、
   内蔵 SFNT パーサーで解析）として埋め込む（`/Type0` + `/CIDFontType2` +
   `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、テキストは
-  グリフ ID）。TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted /
-  bitmap-only）/未検出や未収録グリフは安全にフォールバックし、本文は標準 CJK
+  グリフ ID）。TTC（`ttcf`）は選択フェイス（`fontdb` のフェイス番号、PostScript
+  名一致、先頭の埋め込み可能フェイス）のテーブルを絶対オフセットから standalone
+  SFNT へ抽出して同じ方式で埋め込み、TrueType 可変フォントは `fvar`/`gvar` 等の
+  変動テーブルを除いた既定インスタンスとして埋め込む。CFF/CFF2 フォント・埋め込み
+  制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や未収録
+  グリフは安全にフォールバックし、本文は標準 CJK
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
   ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
@@ -189,7 +193,10 @@
   `/FontFile2` は使用グリフ（`.notdef`・複合グリフの構成要素を再帰的に含む）だけを
   残した TrueType サブセット（グリフ ID 維持、`post` 形式3、可能なら短縮 `loca`、
   6 文字サブセットタグ+`+`）を生成し、失敗時はフォント全体へフォールバックする。
-  TTC/CFF/可変フォント/埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）/
+  TTC は選択フェイス（`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み
+  可能フェイス）を絶対オフセットから standalone SFNT へ抽出して埋め込み、TrueType
+  可変フォントは変動テーブルを除いた既定インスタンスとして埋め込む。CFF/CFF2
+  フォント・埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・
   未検出や未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
   `/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、ヘッダー/フッターは埋め込み
   フォントに無い Latin-1 を標準 PDF Type1 フォント（Helvetica / Times / Courier 系
@@ -212,13 +219,15 @@
   CJK Type0 の幅（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
   全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
   非 ASCII は 1em、0..=1000 クランプ）で計測し、埋め込み本文フォント自体が
-  使えない場合（TTC/CFF/可変フォント/埋め込み制限/未検出 → CJK Type0）も同じ
+  使えない場合（CFF/CFF2/埋め込み制限/壊れた TTC/未検出 → CJK Type0）も同じ
   幅モデルを使う。フォールバック本文の行送りは、読み取り可能な設定フォントの
-  SFNT メトリクス（ascent/descent/lineGap、負値 0・1em 上限）を優先し、読めない
-  場合は Type0 標準メトリクス（ascent 0.88em / descent 0.12em / line gap 0.2em）
-  を使う。残差は、実際の Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅では
-  なく決定的な近似幅であること、TTC/未検出などメトリクスを読めないフォントでは
-  行送りが Type0 標準メトリクスになること
+  SFNT メトリクス（TTC フェイスや CFF の SFNT メトリクスを含む。ascent/descent/
+  lineGap、負値 0・1em 上限）を優先し、読めない場合は Type0 標準メトリクス
+  （ascent 0.88em / descent 0.12em / line gap 0.2em）を使う。残差は、実際の
+  Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
+  こと、CFF/CFF2・壊れた TTC・未検出などメトリクスを読めないフォントでは行送りが
+  Type0 標準メトリクスになること、CFF/CFF2 の CFF 埋め込みは未対応でフォールバック
+  すること
 ```
 
 ## 検索 / Find in Files

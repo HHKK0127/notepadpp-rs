@@ -11,8 +11,14 @@
 //! component glyphs), `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
 //! and a `/ToUnicode` CMap; text is written as 2-byte glyph IDs.
 //!
-//! Fonts that cannot be embedded (missing, TTC collections, CFF/OpenType
-//! outlines, variable fonts, or embedding-restricted fonts) fall back safely:
+//! TrueType Collection (`ttcf`) files select the face reported by `fontdb`, or
+//! the face whose PostScript name matches the configured font, extract that
+//! face's tables into a standalone SFNT, and embed it like any other TrueType
+//! face. TrueType variable fonts are embedded as their default instance with
+//! variation tables removed; CFF/CFF2 outlines remain unembeddable.
+//!
+//! Fonts that cannot be embedded (missing, CFF/CFF2 outlines,
+//! embedding-restricted fonts, or broken TTC data) fall back safely:
 //! body text uses the standard CJK `/Type0` font (`/HeiseiMin-W3`) with
 //! UTF-16BE hex strings, and header/footer text maps the configured
 //! font name/style to PDF standard Type1 fonts (Helvetica/Times/Courier
@@ -642,10 +648,55 @@ struct EmbeddedFont {
 }
 
 impl EmbeddedFont {
-    /// Parse and validate raw TrueType font data. Returns `None` for formats
-    /// that cannot be embedded directly as `/FontFile2` (TTC, CFF, variable
-    /// fonts, or fonts whose license flags forbid outline embedding).
+    /// Parse and validate font data. TTC collections select the face matching
+    /// `postscript_name` when present, otherwise the first embeddable TrueType
+    /// face. TrueType variable fonts are embedded as their default instance
+    /// with variation tables removed. Returns `None` for formats that cannot be
+    /// embedded as `/FontFile2` (CFF/CFF2, missing `glyf`, or fonts whose
+    /// license flags forbid outline embedding).
     fn from_bytes(data: Vec<u8>, postscript_name: &str) -> Option<Self> {
+        if data.starts_with(b"ttcf") {
+            let count = ttc_face_count(&data)?;
+            let wanted = postscript_name.trim();
+            if !wanted.is_empty() {
+                for index in 0..count {
+                    let Some(face_data) = extract_ttc_face(&data, index) else {
+                        continue;
+                    };
+                    if sfnt_postscript_name(&face_data)
+                        .is_some_and(|name| name.eq_ignore_ascii_case(wanted))
+                    {
+                        return Self::from_sfnt_bytes(face_data, postscript_name);
+                    }
+                }
+            }
+            for index in 0..count {
+                let Some(face_data) = extract_ttc_face(&data, index) else {
+                    continue;
+                };
+                if let Some(font) = Self::from_sfnt_bytes(face_data, postscript_name) {
+                    return Some(font);
+                }
+            }
+            return None;
+        }
+        Self::from_sfnt_bytes(data, postscript_name)
+    }
+
+    fn from_sfnt_bytes(mut data: Vec<u8>, postscript_name: &str) -> Option<Self> {
+        {
+            let face = SfntFace::parse(&data)?;
+            if !face.has_table(b"glyf") || face.has_table(b"cff ") || face.has_table(b"CFF2") {
+                return None;
+            }
+        }
+        let has_variation = {
+            let face = SfntFace::parse(&data)?;
+            face.has_table(b"fvar") || face.has_table(b"gvar")
+        };
+        if has_variation {
+            data = strip_variation_tables(&data)?;
+        }
         let face = SfntFace::parse(&data)?;
         if !face.has_table(b"glyf")
             || face.has_table(b"cff ")
@@ -734,18 +785,21 @@ struct SfntTable<'a> {
     data: &'a [u8],
 }
 
-fn parse_sfnt_tables(data: &[u8]) -> Option<(u32, Vec<SfntTable<'_>>)> {
-    if data.len() < 12 {
+fn parse_sfnt_tables_at(data: &[u8], base: usize) -> Option<(u32, Vec<SfntTable<'_>>)> {
+    if base.checked_add(12)? > data.len() {
         return None;
     }
-    let version = be_u32(data, 0)?;
-    if version != 0x0001_0000 && version != u32::from_be_bytes(*b"true") {
+    let version = be_u32(data, base)?;
+    if version != 0x0001_0000
+        && version != u32::from_be_bytes(*b"true")
+        && version != u32::from_be_bytes(*b"OTTO")
+    {
         return None;
     }
-    let count = be_u16(data, 4)? as usize;
+    let count = be_u16(data, base + 4)? as usize;
     let mut tables = Vec::with_capacity(count);
     for index in 0..count {
-        let record = 12 + index * 16;
+        let record = base.checked_add(12)?.checked_add(index.checked_mul(16)?)?;
         if record + 16 > data.len() {
             return None;
         }
@@ -759,6 +813,167 @@ fn parse_sfnt_tables(data: &[u8]) -> Option<(u32, Vec<SfntTable<'_>>)> {
         });
     }
     Some((version, tables))
+}
+
+fn parse_sfnt_tables(data: &[u8]) -> Option<(u32, Vec<SfntTable<'_>>)> {
+    parse_sfnt_tables_at(data, 0)
+}
+
+/// Number of faces in a TrueType Collection (`ttcf`) header.
+fn ttc_face_count(data: &[u8]) -> Option<usize> {
+    if !data.starts_with(b"ttcf") {
+        return None;
+    }
+    let major = be_u16(data, 4)?;
+    let _minor = be_u16(data, 6)?;
+    if !matches!(major, 1 | 2) {
+        return None;
+    }
+    let count = be_u32(data, 8)? as usize;
+    if count == 0 {
+        return None;
+    }
+    let offset_table_len = count.checked_mul(4)?;
+    if data.len() < 12usize.checked_add(offset_table_len)? {
+        return None;
+    }
+    Some(count)
+}
+
+fn ttc_face_offset(data: &[u8], face_index: usize) -> Option<usize> {
+    let count = ttc_face_count(data)?;
+    if face_index >= count {
+        return None;
+    }
+    let offset = be_u32(data, 12 + face_index * 4)? as usize;
+    if offset < 12 || offset >= data.len() {
+        return None;
+    }
+    Some(offset)
+}
+
+/// Rebuild a standalone SFNT from extracted tables, normalizing `head` so its
+/// checksum adjustment and table checksum match the new file.
+fn build_standalone_sfnt(version: u32, mut tables: Vec<([u8; 4], Vec<u8>)>) -> Option<Vec<u8>> {
+    for (tag, data) in &mut tables {
+        if tag == b"head" {
+            if data.len() < 54 {
+                return None;
+            }
+            data[8..12].fill(0);
+        }
+    }
+    tables.sort_by_key(|(tag, _)| *tag);
+    build_sfnt(version, tables)
+}
+
+/// Extract one face of a TrueType Collection as a standalone SFNT program.
+/// Table offsets inside a TTC are measured from the start of the collection,
+/// so the face tables must be copied into a fresh file.
+fn extract_ttc_face(data: &[u8], face_index: usize) -> Option<Vec<u8>> {
+    let offset = ttc_face_offset(data, face_index)?;
+    let (version, tables) = parse_sfnt_tables_at(data, offset)?;
+    let owned = tables
+        .iter()
+        .map(|table| (table.tag, table.data.to_vec()))
+        .collect();
+    build_standalone_sfnt(version, owned)
+}
+
+/// Return standalone SFNT data for the selected face of a font file.
+fn extract_font_face(data: &[u8], face_index: usize) -> Option<Vec<u8>> {
+    if data.starts_with(b"ttcf") {
+        extract_ttc_face(data, face_index)
+    } else if face_index == 0 {
+        Some(data.to_vec())
+    } else {
+        None
+    }
+}
+
+/// Read the PostScript name (name ID 6) from an SFNT `name` table.
+fn sfnt_postscript_name(data: &[u8]) -> Option<String> {
+    let (_version, tables) = parse_sfnt_tables(data)?;
+    let name = sfnt_table(&tables, b"name")?;
+    if name.len() < 6 {
+        return None;
+    }
+    let count = be_u16(name, 2)? as usize;
+    let string_offset = be_u16(name, 4)? as usize;
+    let mut best: Option<(u8, String)> = None;
+    for index in 0..count {
+        let record = 6 + index * 12;
+        if record + 12 > name.len() {
+            break;
+        }
+        let platform = be_u16(name, record)?;
+        let encoding = be_u16(name, record + 2)?;
+        let language = be_u16(name, record + 4)?;
+        if be_u16(name, record + 6)? != 6 {
+            continue;
+        }
+        let length = be_u16(name, record + 8)? as usize;
+        let offset = be_u16(name, record + 10)? as usize;
+        let Some(start) = string_offset.checked_add(offset) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(length) else {
+            continue;
+        };
+        let Some(bytes) = name.get(start..end) else {
+            continue;
+        };
+        let decoded = match platform {
+            0 | 3 => {
+                let (chunks, _) = bytes.as_chunks::<2>();
+                let units: Vec<u16> = chunks
+                    .iter()
+                    .map(|chunk| u16::from_be_bytes(*chunk))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            1 => bytes.iter().map(|&byte| byte as char).collect(),
+            _ => continue,
+        };
+        let decoded = decoded.trim_matches('\0').to_string();
+        if decoded.is_empty() {
+            continue;
+        }
+        let score = match (platform, encoding, language) {
+            (3, 1, 0x0409) => 0,
+            (3, 1, _) => 1,
+            (3, 10, _) => 2,
+            (1, 0, _) => 3,
+            (0, _, _) => 4,
+            _ => 5,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _)| score < *best_score)
+        {
+            best = Some((score, decoded));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Variation tables that are not meaningful in a static `/FontFile2` program.
+/// Removing them keeps the default-instance outlines and metrics of a
+/// TrueType variable font intact.
+const VARIATION_TABLES: [&[u8; 4]; 8] = [
+    b"fvar", b"gvar", b"avar", b"cvar", b"HVAR", b"VVAR", b"MVAR", b"STAT",
+];
+
+fn strip_variation_tables(data: &[u8]) -> Option<Vec<u8>> {
+    let (version, tables) = parse_sfnt_tables(data)?;
+    let mut kept = Vec::with_capacity(tables.len());
+    for table in &tables {
+        if VARIATION_TABLES.contains(&&table.tag) || &table.tag == b"DSIG" {
+            continue;
+        }
+        kept.push((table.tag, table.data.to_vec()));
+    }
+    build_standalone_sfnt(version, kept)
 }
 
 struct Os2Info {
@@ -1510,17 +1725,17 @@ impl PrintFonts {
                         continue;
                     }
                     let postscript = info.post_script_name.clone();
-                    let Some(Some(data)) = db.with_face_data(id, |data, face_index| {
-                        if face_index != 0 || data.starts_with(b"ttcf") {
-                            return None;
-                        }
-                        Some(data.to_vec())
-                    }) else {
+                    let Some((data, face_index)) =
+                        db.with_face_data(id, |data, face_index| (data.to_vec(), face_index))
+                    else {
+                        continue;
+                    };
+                    let Some(face_data) = extract_font_face(&data, face_index as usize) else {
                         continue;
                     };
                     let fallback_metrics =
                         if is_body && slot.is_none() && fonts.body_fallback_metrics.is_none() {
-                            SfntFace::parse(&data).and_then(|face| {
+                            SfntFace::parse(&face_data).and_then(|face| {
                                 let (ascent, descent, line_gap) =
                                     scaled_font_vertical_metrics(&face)?;
                                 let ascent = ascent.max(0) as f32 / 1000.0;
@@ -1533,7 +1748,7 @@ impl PrintFonts {
                         } else {
                             None
                         };
-                    let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
+                    let Some(font) = EmbeddedFont::from_bytes(face_data, &postscript) else {
                         if let Some(metrics) = fallback_metrics {
                             fonts.body_fallback_metrics = Some(metrics);
                         }
@@ -4721,6 +4936,121 @@ mod tests {
         build_sfnt(0x0001_0000, tables).expect("test sfnt")
     }
 
+    fn test_cmap_table(mappings: &[(char, u16)]) -> Vec<u8> {
+        let mut groups: Vec<(u32, u32, u16)> = mappings
+            .iter()
+            .map(|&(ch, gid)| (ch as u32, ch as u32, gid))
+            .collect();
+        groups.sort_unstable();
+        let length = 16 + groups.len() * 12;
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&3u16.to_be_bytes());
+        cmap.extend_from_slice(&10u16.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(&12u16.to_be_bytes());
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&(length as u32).to_be_bytes());
+        cmap.extend_from_slice(&0u32.to_be_bytes());
+        cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for (start, end, gid) in groups {
+            cmap.extend_from_slice(&start.to_be_bytes());
+            cmap.extend_from_slice(&end.to_be_bytes());
+            cmap.extend_from_slice(&u32::from(gid).to_be_bytes());
+        }
+        cmap
+    }
+
+    fn test_name_table(postscript: &str) -> Vec<u8> {
+        let units: Vec<u16> = postscript.encode_utf16().collect();
+        let mut name = Vec::new();
+        name.extend_from_slice(&0u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&18u16.to_be_bytes());
+        name.extend_from_slice(&3u16.to_be_bytes());
+        name.extend_from_slice(&1u16.to_be_bytes());
+        name.extend_from_slice(&0x0409u16.to_be_bytes());
+        name.extend_from_slice(&6u16.to_be_bytes());
+        name.extend_from_slice(&((units.len() * 2) as u16).to_be_bytes());
+        name.extend_from_slice(&0u16.to_be_bytes());
+        for unit in units {
+            name.extend_from_slice(&unit.to_be_bytes());
+        }
+        name
+    }
+
+    fn test_sfnt_with_extra_tables(glyphs: &[Vec<u8>], extra: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        let base = build_test_sfnt(glyphs, true);
+        let (version, tables) = parse_sfnt_tables(&base).expect("base tables");
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        owned.extend(extra);
+        build_standalone_sfnt(version, owned).expect("sfnt with extra tables")
+    }
+
+    fn test_sfnt_with_fs_type(fs_type: u16) -> Vec<u8> {
+        let base = test_sfnt_with_os2_typo_metrics(0, 4, false, 800, -200, 0);
+        let (version, tables) = parse_sfnt_tables(&base).expect("base tables");
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        for (tag, data) in &mut owned {
+            if tag == b"OS/2" {
+                data[8..10].copy_from_slice(&fs_type.to_be_bytes());
+            }
+        }
+        build_standalone_sfnt(version, owned).expect("sfnt with fsType")
+    }
+
+    /// Build a TrueType Collection v1.0 containing the given standalone SFNT
+    /// faces, rewriting table offsets to absolute collection offsets.
+    fn build_test_ttc(faces: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ttcf");
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        let offsets_start = out.len();
+        out.resize(offsets_start + faces.len() * 4, 0);
+        for (face_index, face) in faces.iter().enumerate() {
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            let face_offset = out.len() as u32;
+            out[offsets_start + face_index * 4..offsets_start + face_index * 4 + 4]
+                .copy_from_slice(&face_offset.to_be_bytes());
+            out.extend_from_slice(&face[..12]);
+            let count = be_u16(face, 4).expect("table count") as usize;
+            let records_start = out.len();
+            out.resize(records_start + count * 16, 0);
+            for index in 0..count {
+                let record = 12 + index * 16;
+                let tag = &face[record..record + 4];
+                let checksum = &face[record + 4..record + 8];
+                let table_offset = be_u32(face, record + 8).expect("table offset") as usize;
+                let length = be_u32(face, record + 12).expect("table length") as usize;
+                while out.len() % 4 != 0 {
+                    out.push(0);
+                }
+                let absolute_offset = out.len() as u32;
+                out.extend_from_slice(&face[table_offset..table_offset + length]);
+                let dest = records_start + index * 16;
+                out[dest..dest + 4].copy_from_slice(tag);
+                out[dest + 4..dest + 8].copy_from_slice(checksum);
+                out[dest + 8..dest + 12].copy_from_slice(&absolute_offset.to_be_bytes());
+                out[dest + 12..dest + 16].copy_from_slice(&(length as u32).to_be_bytes());
+            }
+        }
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
     fn assert_valid_sfnt_structure(data: &[u8]) {
         assert_eq!(data.len() % 4, 0);
         assert_eq!(sfnt_checksum(data), 0xB1B0_AFBA);
@@ -5270,12 +5600,12 @@ mod tests {
                 let Some(info) = db.face(id) else {
                     return false;
                 };
-                let Some((data, face_index)) =
+                let Some((data, _face_index)) =
                     db.with_face_data(id, |data, index| (data.to_vec(), index))
                 else {
                     return false;
                 };
-                face_index == 0 && EmbeddedFont::from_bytes(data, &info.post_script_name).is_some()
+                EmbeddedFont::from_bytes(data, &info.post_script_name).is_some()
             });
         if !embeddable {
             return;
@@ -5300,6 +5630,215 @@ mod tests {
     fn rejects_ttc_and_invalid_font_data() {
         assert!(EmbeddedFont::from_bytes(b"ttcf\x00\x01\x00\x00".to_vec(), "x").is_none());
         assert!(EmbeddedFont::from_bytes(vec![0; 16], "x").is_none());
+    }
+
+    #[test]
+    fn ttc_extracts_selects_subsets_and_embeds_truetype_face() {
+        let face_a_glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(10, 10, 110, 110),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let face_b_glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(10, 10, 110, 110),
+            test_simple_glyph(20, 20, 120, 120),
+            test_simple_glyph(30, 30, 130, 130),
+        ];
+        let face_a = test_sfnt_with_extra_tables(
+            &face_a_glyphs,
+            vec![
+                (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2)])),
+                (*b"name", test_name_table("TtcFaceA")),
+            ],
+        );
+        let face_b = test_sfnt_with_extra_tables(
+            &face_b_glyphs,
+            vec![
+                (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2), ('C', 3)])),
+                (*b"name", test_name_table("TtcFaceB")),
+            ],
+        );
+        let ttc = build_test_ttc(&[face_a, face_b]);
+        assert!(ttc.starts_with(b"ttcf"));
+
+        let extracted_a = extract_ttc_face(&ttc, 0).expect("face A");
+        let extracted_b = extract_ttc_face(&ttc, 1).expect("face B");
+        assert!(!extracted_a.starts_with(b"ttcf"));
+        assert_valid_sfnt_structure(&extracted_a);
+        assert_valid_sfnt_structure(&extracted_b);
+        assert_eq!(SfntFace::parse(&extracted_a).unwrap().number_of_glyphs(), 3);
+        assert_eq!(SfntFace::parse(&extracted_b).unwrap().number_of_glyphs(), 4);
+
+        // Without a matching name the first embeddable face is selected.
+        let first = EmbeddedFont::from_bytes(ttc.clone(), "").expect("first face");
+        assert!(!first.data.starts_with(b"ttcf"));
+        assert_eq!(SfntFace::parse(&first.data).unwrap().number_of_glyphs(), 3);
+
+        // A matching PostScript name selects that face from the collection.
+        let mut second = EmbeddedFont::from_bytes(ttc, "TtcFaceB").expect("named TTC face");
+        assert_eq!(second.base_name, "TtcFaceB");
+        let second_face = SfntFace::parse(&second.data).expect("standalone second face");
+        assert_eq!(second_face.number_of_glyphs(), 4);
+        assert_eq!(second_face.glyph_index('A'), Some(1));
+        assert_eq!(second_face.glyph_index('C'), Some(3));
+        assert_eq!(second_face.glyph_hor_advance(3), Some(503));
+
+        let requested = BTreeSet::from([1u16]);
+        let subset = subset_truetype_font(&second.data, &requested).expect("TTC face subset");
+        assert!(subset.len() < second.data.len());
+        assert_valid_sfnt_structure(&subset);
+        let subset_face = SfntFace::parse(&subset).expect("subset face");
+        assert_eq!(subset_face.number_of_glyphs(), 4);
+        assert_eq!(subset_face.glyph_index('A'), Some(1));
+        assert_eq!(
+            subset_face.glyph_bounding_box(1),
+            second_face.glyph_bounding_box(1)
+        );
+        assert!(subset_face.glyph_bounding_box(3).is_none());
+
+        second.usage.widths.insert(1, 501);
+        second.usage.unicode.insert(1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &second);
+        let pdf = doc.finish("ttc-embed");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/Subtype /CIDFontType2"), "{s}");
+        assert!(s.contains("/CIDToGIDMap /Identity"), "{s}");
+        assert!(s.contains("/FontFile2"), "{s}");
+        assert!(s.contains("/W [1 [501]]"), "{s}");
+        assert!(s.contains("<0001> <0041>"), "{s}");
+        assert!(s.contains("+TtcFaceB"), "{s}");
+        assert!(s.contains(&format!("/Length1 {}", subset.len())), "{s}");
+    }
+
+    #[test]
+    fn ttc_cff_faces_fall_back_and_skip_to_embeddable_truetype_face() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let cff_face = test_sfnt_with_extra_tables(
+            &glyphs,
+            vec![
+                (*b"cff ", vec![0u8; 4]),
+                (*b"name", test_name_table("TtcCff")),
+            ],
+        );
+        let (_version, tables) = parse_sfnt_tables(&cff_face).expect("cff tables");
+        let otto_tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        let cff_otto =
+            build_standalone_sfnt(u32::from_be_bytes(*b"OTTO"), otto_tables).expect("OTTO sfnt");
+        assert!(SfntFace::parse(&cff_otto).is_some());
+        assert!(EmbeddedFont::from_bytes(cff_otto, "OttoCff").is_none());
+
+        let cff_only = build_test_ttc(std::slice::from_ref(&cff_face));
+        assert!(extract_ttc_face(&cff_only, 0).is_some());
+        assert!(EmbeddedFont::from_bytes(cff_only.clone(), "").is_none());
+        assert!(EmbeddedFont::from_bytes(cff_only, "TtcCff").is_none());
+
+        let ttf_face = test_sfnt_with_extra_tables(
+            &glyphs,
+            vec![
+                (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2)])),
+                (*b"name", test_name_table("TtcTrue")),
+            ],
+        );
+        let mixed = build_test_ttc(&[cff_face, ttf_face]);
+        // A name that matches the CFF face must not silently pick another face.
+        assert!(EmbeddedFont::from_bytes(mixed.clone(), "TtcCff").is_none());
+        let font = EmbeddedFont::from_bytes(mixed, "").expect("first embeddable TrueType face");
+        assert_eq!(SfntFace::parse(&font.data).unwrap().number_of_glyphs(), 2);
+        assert_eq!(font.base_name, "EmbeddedFont");
+    }
+
+    #[test]
+    fn variable_truetype_embeds_default_instance_without_variation_tables() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(10, 10, 110, 110),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let mut fvar = vec![0u8; 16];
+        fvar[0..2].copy_from_slice(&1u16.to_be_bytes());
+        fvar[4..6].copy_from_slice(&16u16.to_be_bytes());
+        let variable_font = test_sfnt_with_extra_tables(
+            &glyphs,
+            vec![
+                (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2)])),
+                (*b"name", test_name_table("VarFace")),
+                (*b"fvar", fvar),
+                (*b"gvar", vec![0u8; 8]),
+            ],
+        );
+        assert!(SfntFace::parse(&variable_font).unwrap().has_table(b"fvar"));
+        let font =
+            EmbeddedFont::from_bytes(variable_font.clone(), "VarFace").expect("default instance");
+        assert!(!font.data.starts_with(b"ttcf"));
+        assert_valid_sfnt_structure(&font.data);
+        let face = SfntFace::parse(&font.data).expect("static face");
+        assert!(!face.has_table(b"fvar"));
+        assert!(!face.has_table(b"gvar"));
+        assert!(face.has_table(b"glyf"));
+        assert_eq!(face.glyph_index('A'), Some(1));
+        let subset = subset_truetype_font(&font.data, &BTreeSet::from([1u16])).expect("subset");
+        assert_valid_sfnt_structure(&subset);
+
+        let ttc = build_test_ttc(&[variable_font]);
+        let from_ttc = EmbeddedFont::from_bytes(ttc, "VarFace").expect("variable TTC face");
+        assert!(!SfntFace::parse(&from_ttc.data).unwrap().has_table(b"fvar"));
+
+        let cff2_variable = test_sfnt_with_extra_tables(
+            &glyphs,
+            vec![(*b"CFF2", vec![0u8; 4]), (*b"fvar", vec![0u8; 16])],
+        );
+        assert!(EmbeddedFont::from_bytes(cff2_variable, "Cff2Var").is_none());
+    }
+
+    #[test]
+    fn ttc_respects_fs_type_and_rejects_malformed_collections() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let restricted = test_sfnt_with_fs_type(0x0002);
+        let allowed =
+            test_sfnt_with_extra_tables(&glyphs, vec![(*b"name", test_name_table("AllowedTtc"))]);
+        let ttc = build_test_ttc(&[restricted, allowed]);
+        assert!(EmbeddedFont::from_bytes(ttc.clone(), "").is_some());
+        let extracted = extract_ttc_face(&ttc, 0).expect("restricted face extract");
+        assert!(EmbeddedFont::from_bytes(extracted, "Restricted").is_none());
+        assert!(extract_ttc_face(&ttc, 2).is_none());
+        assert!(EmbeddedFont::from_bytes(test_sfnt_with_fs_type(0x0200), "Bitmap").is_none());
+
+        // Malformed headers, offsets and truncated table data fall back safely.
+        let mut zero_faces = b"ttcf\x00\x01\x00\x00".to_vec();
+        zero_faces.extend_from_slice(&0u32.to_be_bytes());
+        assert!(ttc_face_count(&zero_faces).is_none());
+        assert!(EmbeddedFont::from_bytes(zero_faces, "x").is_none());
+
+        let mut bad_version = b"ttcf\x00\x03\x00\x00".to_vec();
+        bad_version.extend_from_slice(&1u32.to_be_bytes());
+        bad_version.extend_from_slice(&12u32.to_be_bytes());
+        assert!(ttc_face_count(&bad_version).is_none());
+
+        let mut missing_offsets = b"ttcf\x00\x01\x00\x00".to_vec();
+        missing_offsets.extend_from_slice(&1u32.to_be_bytes());
+        assert!(ttc_face_count(&missing_offsets).is_none());
+        assert!(EmbeddedFont::from_bytes(missing_offsets.clone(), "x").is_none());
+
+        let mut bad_offset = missing_offsets;
+        bad_offset.extend_from_slice(&0xFFFFu32.to_be_bytes());
+        assert!(extract_ttc_face(&bad_offset, 0).is_none());
+        assert!(EmbeddedFont::from_bytes(bad_offset, "x").is_none());
+
+        let mut truncated = ttc.clone();
+        truncated.truncate(truncated.len() - 8);
+        assert!(extract_ttc_face(&truncated, 1).is_none());
+        assert!(EmbeddedFont::from_bytes(truncated, "AllowedTtc").is_none());
     }
 
     #[test]
