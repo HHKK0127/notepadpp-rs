@@ -6,6 +6,14 @@
 
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
+
+mod text_metrics;
+use self::text_metrics::{
+    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics, fallback_grapheme_width,
+    follow_caret_scroll_x, horizontal_scroll_extent, max_scroll_x as measured_max_scroll_x,
+    virtual_caret_x,
+};
 
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
@@ -149,6 +157,14 @@ pub struct EditorView {
     focus_handle: FocusHandle,
     last_bounds: Option<Bounds<Pixels>>,
     last_char_width: Pixels,
+    /// Measured grapheme advances and tab stops for the active font.
+    text_metrics: TextMetrics,
+    /// Source of measured advances (GPUI text system once painted).
+    width_source: EditorTextWidthSource,
+    /// Resolved font family + size the width source was measured for.
+    text_source_key: Option<(String, u32)>,
+    /// Per-line measured widths cached for the current document version.
+    line_width_cache: Option<LineWidthCache>,
     /// IME marked text range, in character indices.
     marked_range: Option<Range<usize>>,
     is_selecting: bool,
@@ -333,6 +349,60 @@ pub struct EditorView {
     udl: Option<npp_core::udl::UdlDef>,
     /// Bumped when the UDL changes (invalidates lexer/word caches).
     udl_rev: u64,
+}
+
+/// Measured grapheme advances from GPUI's text system, or a conservative
+/// column-based fallback before the first frame has attached a window.
+struct EditorTextWidthSource {
+    text_system: Option<Rc<gpui::WindowTextSystem>>,
+    font: Font,
+    font_size: f32,
+    fallback_space_width: f32,
+    fallback_reference_width: f32,
+}
+
+impl EditorTextWidthSource {
+    fn fallback(width: f32) -> Self {
+        Self {
+            text_system: None,
+            font: editor_font("monospace"),
+            font_size: DEFAULT_FONT_SIZE,
+            fallback_space_width: width,
+            fallback_reference_width: width,
+        }
+    }
+}
+
+impl GraphemeWidthSource for EditorTextWidthSource {
+    fn grapheme_width(&mut self, grapheme: &str) -> f32 {
+        if let Some(text_system) = &self.text_system {
+            let run = TextRun {
+                len: grapheme.len(),
+                font: self.font.clone(),
+                color: rgb(0).into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let layout = text_system.layout_line(
+                grapheme,
+                px(self.font_size),
+                std::slice::from_ref(&run),
+                None,
+            );
+            let width = layout.width.as_f32();
+            return if width.is_finite() {
+                width.max(0.0)
+            } else {
+                0.0
+            };
+        }
+        fallback_grapheme_width(
+            grapheme,
+            self.fallback_space_width,
+            self.fallback_reference_width,
+        )
+    }
 }
 
 /// Visual rows for the current document version and wrap width.
@@ -527,6 +597,10 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             last_bounds: None,
             last_char_width: px(8.0),
+            text_metrics: TextMetrics::new(8.0, 8.0),
+            width_source: EditorTextWidthSource::fallback(8.0),
+            text_source_key: None,
+            line_width_cache: None,
             marked_range: None,
             is_selecting: false,
             drag_start: None,
@@ -646,6 +720,7 @@ impl EditorView {
         self.rect_selecting = false;
         self.scroll_y = px(0.0);
         self.scroll_x = px(0.0);
+        self.line_width_cache = None;
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
@@ -1114,10 +1189,11 @@ impl EditorView {
 
     /// View-relative position (top-left) for the autocomplete popup, below the
     /// caret.
-    fn completion_anchor(&self) -> Point<Pixels> {
+    fn completion_anchor(&mut self) -> Point<Pixels> {
         let head = self.state.head();
         let (line, col) = self.state.line_col_for_char(head);
-        let x = self.gutter_width() - self.scroll_x + self.last_char_width * col as f32;
+        let (caret_x, _) = self.caret_geometry_at(line, col, self.state.head_virtual());
+        let x = self.gutter_width() - self.scroll_x + px(caret_x);
         let y = self.line_height() * (line as f32 + 1.0) - self.scroll_y;
         point(x, y)
     }
@@ -1469,6 +1545,101 @@ impl EditorView {
         }
     }
 
+    /// Attach/refresh the GPUI text system used to measure glyph advances.
+    /// Returns true when the font configuration changed and cached metrics
+    /// were rebuilt.
+    fn sync_text_source(&mut self, window: &mut Window, font: Font, font_size: Pixels) -> bool {
+        let size_px = font_size.as_f32();
+        let key = (font.family.to_string(), size_px.to_bits());
+        if self.width_source.text_system.is_some() && self.text_source_key.as_ref() == Some(&key) {
+            return false;
+        }
+        let text_system = window.text_system().clone();
+        let fallback = self.last_char_width.as_f32().max(1.0);
+        let mut source = EditorTextWidthSource {
+            text_system: Some(text_system),
+            font,
+            font_size: size_px,
+            fallback_space_width: fallback,
+            fallback_reference_width: fallback,
+        };
+        let space = source.grapheme_width(" ").max(1.0);
+        let reference = source.grapheme_width("M").max(1.0);
+        source.fallback_space_width = space;
+        source.fallback_reference_width = reference;
+        self.width_source = source;
+        self.text_metrics.configure(space, reference);
+        self.last_char_width = px(reference);
+        self.text_source_key = Some(key);
+        self.line_width_cache = None;
+        true
+    }
+
+    /// Measured caret x offset (including virtual columns) and the caret
+    /// grapheme's advance width.
+    fn caret_geometry_at(&mut self, line: usize, col: usize, virtual_columns: usize) -> (f32, f32) {
+        let text = self.state.line(line).unwrap_or_default();
+        let (x, advance) = self
+            .text_metrics
+            .caret_geometry(&text, col, &mut self.width_source);
+        (
+            virtual_caret_x(x, self.text_metrics.space_width(), virtual_columns),
+            advance,
+        )
+    }
+
+    /// Widest line in the document using measured advances. Cached per
+    /// document version and font, and updated only for the changed line range.
+    fn measured_max_line_width(&mut self) -> f32 {
+        let version = self.state.version();
+        let line_count = self.state.line_count().max(1);
+        let key = LineWidthKey::new(
+            version,
+            self.font_family.clone(),
+            self.font_size * self.zoom,
+        );
+        if let Some(cache) = &self.line_width_cache
+            && cache.line_count == line_count
+            && cache.widths.len() == line_count
+            && cache.key.version == version
+            && cache.key.font_family == key.font_family
+            && cache.key.font_size_bits == key.font_size_bits
+        {
+            return cache.max_width;
+        }
+        let reuse = self.line_width_cache.as_ref().is_some_and(|cache| {
+            cache.line_count == line_count
+                && cache.widths.len() == line_count
+                && cache.key.font_family == key.font_family
+                && cache.key.font_size_bits == key.font_size_bits
+        });
+        let state = &self.state;
+        let metrics = &mut self.text_metrics;
+        let source = &mut self.width_source;
+        let mut measure = |line: usize| -> f32 {
+            let text = state.line(line).unwrap_or_default();
+            metrics.measure_line(&text, source)
+        };
+        if reuse {
+            let mut cache = self
+                .line_width_cache
+                .take()
+                .expect("reuse requires cached widths");
+            let lo = state.change_line().min(line_count - 1);
+            let hi = state.change_end_line().min(line_count - 1);
+            cache.update_range(lo.min(hi)..hi.max(lo) + 1, &mut measure);
+            cache.key = key;
+            let max_width = cache.max_width;
+            self.line_width_cache = Some(cache);
+            max_width
+        } else {
+            let cache = LineWidthCache::new(key, line_count, &mut measure);
+            let max_width = cache.max_width;
+            self.line_width_cache = Some(cache);
+            max_width
+        }
+    }
+
     /// Width of the line-number gutter (0 when hidden).
     fn gutter_width(&self) -> Pixels {
         self.gutter_width_with(self.last_char_width)
@@ -1530,6 +1701,8 @@ impl EditorView {
     /// Set the zoom multiplier (clamped to 0.4–4.0) and repaint.
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.zoom = zoom.clamp(0.4, 4.0);
+        self.text_source_key = None;
+        self.line_width_cache = None;
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -1641,6 +1814,8 @@ impl EditorView {
         self.font_size = if size > 0.0 { size } else { DEFAULT_FONT_SIZE };
         // Keep stylers from overriding the explicit choice for this language.
         self.font_language = Some(self.state.language());
+        self.text_source_key = None;
+        self.line_width_cache = None;
         cx.notify();
     }
 
@@ -2271,25 +2446,21 @@ impl EditorView {
         if self.word_wrap {
             self.scroll_x = px(0.0);
         } else {
-            let max_line = (0..self.state.line_count())
-                .filter_map(|line| self.state.line_char_range(line))
-                .map(|(s, e)| e.saturating_sub(s))
-                .max()
-                .unwrap_or(0);
-            let caret_col = self.state.line_col().1 + self.state.head_virtual();
-            let extra_max_col = self
-                .state
-                .extra_carets_with_virtual()
-                .into_iter()
-                .map(|(index, virtual_space)| self.state.line_col_for_char(index).1 + virtual_space)
-                .max()
-                .unwrap_or(0);
-            let max_chars = max_line.max(caret_col.max(extra_max_col) + 1);
-            let text_w = self.last_char_width * max_chars as f32;
+            let max_line_width = self.measured_max_line_width();
+            let space_width = self.text_metrics.space_width();
+            let (line, col) = self.state.line_col();
+            let (caret_x, _) = self.caret_geometry_at(line, col, self.state.head_virtual());
+            let mut max_caret_x = caret_x;
+            for (index, virtual_space) in self.state.extra_carets_with_virtual() {
+                let (line, col) = self.state.line_col_for_char(index);
+                let (x, _) = self.caret_geometry_at(line, col, virtual_space);
+                max_caret_x = max_caret_x.max(x);
+            }
+            let extent = horizontal_scroll_extent(max_line_width, &[max_caret_x], space_width);
             let visible_w =
                 (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
-            let max_x = (text_w - visible_w).max(px(0.0));
-            self.scroll_x = self.scroll_x.clamp(px(0.0), max_x);
+            let max_x = measured_max_scroll_x(extent, visible_w.as_f32());
+            self.scroll_x = self.scroll_x.clamp(px(0.0), px(max_x));
         }
     }
 
@@ -2309,16 +2480,18 @@ impl EditorView {
                 self.scroll_y = row_bottom - vh;
             }
             if !self.word_wrap {
-                let char_w = self.last_char_width;
-                let (_, col) = self.state.line_col();
-                let caret_x = char_w * (col + self.state.head_virtual()) as f32;
+                let (line, col) = self.state.line_col();
+                let (caret_x, caret_advance) =
+                    self.caret_geometry_at(line, col, self.state.head_virtual());
                 let visible_w =
                     (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
-                if caret_x < self.scroll_x {
-                    self.scroll_x = caret_x;
-                } else if caret_x + char_w > self.scroll_x + visible_w && visible_w > px(0.0) {
-                    self.scroll_x = caret_x + char_w - visible_w;
-                }
+                let scroll_x = follow_caret_scroll_x(
+                    caret_x,
+                    caret_advance,
+                    self.scroll_x.as_f32(),
+                    visible_w.as_f32(),
+                );
+                self.scroll_x = px(scroll_x);
             }
         }
         self.clamp_scroll();
@@ -3782,15 +3955,27 @@ impl EntityInputHandler for EditorView {
         let end = self.state.utf16_to_char(range_utf16.end);
         let last_bounds = self.last_bounds?;
         let (line, col) = self.state.line_col_for_char(start);
-        let x = last_bounds.left() + self.gutter_width() - self.scroll_x
-            + self.last_char_width * col as f32;
+        let (start_x, _) = self.caret_geometry_at(line, col, 0);
+        let width = if end > start {
+            let (end_line, end_col) = self.state.line_col_for_char(end);
+            if end_line == line {
+                let (end_x, _) = self.caret_geometry_at(line, end_col, 0);
+                (end_x - start_x).max(0.0)
+            } else {
+                let line_text = self.state.line(line).unwrap_or_default();
+                let line_end_x = self
+                    .text_metrics
+                    .measure_line(&line_text, &mut self.width_source);
+                (line_end_x - start_x).max(0.0)
+            }
+        } else {
+            0.0
+        };
+        let x = last_bounds.left() + self.gutter_width() - self.scroll_x + px(start_x);
         let y = last_bounds.top() + self.line_height() * line as f32 - self.scroll_y;
         Some(Bounds::new(
             point(x, y),
-            size(
-                self.last_char_width * end.saturating_sub(start) as f32,
-                self.line_height(),
-            ),
+            size(px(width), self.line_height()),
         ))
     }
 
@@ -3828,8 +4013,13 @@ impl Render for EditorView {
                     }
                 }));
         }
+        let completion_anchor = if self.completion.is_some() {
+            self.completion_anchor()
+        } else {
+            point(px(0.0), px(0.0))
+        };
         let completion_popup = if let Some(c) = &self.completion {
-            let anchor = self.completion_anchor();
+            let anchor = completion_anchor;
             let items = c.items.clone();
             let selected = c.selected;
             Some(render_completion_popup(
@@ -4646,12 +4836,24 @@ impl Element for EditorElement {
         let viewport_width = bounds.size.width;
 
         // Geometry and visible row range.
-        let (view_scroll_y, view_scroll_x, cpr) = {
-            let view = self.view.read(cx);
-            (view.scroll_y, view.scroll_x, view.chars_per_row())
-        };
-        let (total_rows, first_row, scroll_y, rows) = self.view.update(cx, |view, _cx| {
+        let (
+            total_rows,
+            first_row,
+            scroll_y,
+            rows,
+            view_scroll_x,
+            cpr,
+            editor_font,
+            font_size,
+            line_height,
+        ) = self.view.update(cx, |view, _cx| {
             view.refresh_font_if_needed();
+            let editor_font = editor_font(&view.font_family);
+            let font_size = px(view.font_size * view.zoom);
+            if view.sync_text_source(window, editor_font.clone(), font_size) {
+                view.clamp_scroll();
+            }
+            let cpr = view.chars_per_row();
             let line_height = view.line_height();
             view.ensure_wrap(cpr);
             let total = view.total_rows().max(1);
@@ -4660,7 +4862,7 @@ impl Element for EditorElement {
                 content_h += line_height * 3.0;
             }
             let max_scroll_y = (content_h - viewport_height).max(px(0.0));
-            let sy = view_scroll_y.clamp(px(0.0), max_scroll_y);
+            let sy = view.scroll_y.clamp(px(0.0), max_scroll_y);
             let first_visible = ((sy / line_height).floor() as usize).min(total - 1);
             let last_visible =
                 (((sy + viewport_height) / line_height).ceil() as usize).min(total - 1);
@@ -4671,12 +4873,19 @@ impl Element for EditorElement {
                 .as_ref()
                 .map(|c| c.rows[first..=last].to_vec())
                 .unwrap_or_default();
-            (total, first, sy, slice)
+            let view_scroll_x = view.scroll_x;
+            (
+                total,
+                first,
+                sy,
+                slice,
+                view_scroll_x,
+                cpr,
+                editor_font,
+                font_size,
+                line_height,
+            )
         });
-        let view = self.view.read(cx);
-        let line_height = view.line_height();
-        let editor_font = editor_font(&view.font_family);
-        let font_size = px(view.font_size * view.zoom);
         let content_height = line_height * total_rows as f32;
         let word_wrap = cpr != usize::MAX;
         let scroll_x = if word_wrap {
@@ -4723,24 +4932,8 @@ impl Element for EditorElement {
         let lexer_style = overridden.as_ref().or(base_style);
         let syntax_styles = SyntaxStyles::new(lexer_style, Some(&view.style_overrides));
 
-        let measure = shape_line(
-            "MMMMMMMMMM",
-            &[],
-            window,
-            editor_font.clone(),
-            text_color,
-            font_size,
-        );
-        let char_width = measure.width() / 10.0;
-        let space_width = {
-            let measured =
-                shape_line(" ", &[], window, editor_font.clone(), text_color, font_size).width();
-            if measured > px(0.0) {
-                measured
-            } else {
-                char_width
-            }
-        };
+        let char_width = view.last_char_width;
+        let space_width = px(view.text_metrics.space_width());
         let gutter = view.gutter_width_with(char_width);
         let bookmark_width = view.bookmark_margin_width();
         let text_left = bounds.left() + gutter;

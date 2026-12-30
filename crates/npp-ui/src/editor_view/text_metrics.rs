@@ -1,0 +1,453 @@
+//! Measured width helpers for the editor view.
+//!
+//! The editor shapes each visible row with GPUI, so the paint and hit-test
+//! paths already use real glyph advances. Horizontal scroll limits, caret
+//! auto-scroll and overlay anchors previously approximated every character as
+//! one average-width cell. This module turns per-grapheme shaped advances into
+//! line widths, caret positions and tab stops, and caches them per document
+//! version / font configuration.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Number of space advances between tab stops.
+///
+/// GPUI's text layout (cosmic-text and DirectWrite backends) shapes `\t` as a
+/// space and expands it to the next tab stop at this interval.
+pub(crate) const TAB_STOP_SPACES: usize = 4;
+
+/// Source of a shaped grapheme's advance width in pixels.
+pub(crate) trait GraphemeWidthSource {
+    /// Advance width of one non-tab grapheme cluster.
+    fn grapheme_width(&mut self, grapheme: &str) -> f32;
+}
+
+/// Fallback advance used before the GPUI text system has been attached (and
+/// in headless unit tests). Uses East Asian width columns scaled by the
+/// reference character width.
+pub(crate) fn fallback_grapheme_width(
+    grapheme: &str,
+    space_width: f32,
+    reference_width: f32,
+) -> f32 {
+    if grapheme.is_empty() || grapheme == "\t" {
+        return 0.0;
+    }
+    let columns = UnicodeWidthStr::width(grapheme);
+    if columns == 0 {
+        return 0.0;
+    }
+    let base = if reference_width.is_finite() && reference_width > 0.0 {
+        reference_width
+    } else if space_width.is_finite() && space_width > 0.0 {
+        space_width
+    } else {
+        1.0
+    };
+    base * columns as f32
+}
+
+/// Measured per-grapheme advances, tab stops and a cache for one font
+/// configuration.
+pub(crate) struct TextMetrics {
+    space_width: f32,
+    tab_stop_width: f32,
+    ascii: [Option<f32>; 128],
+    clusters: HashMap<String, f32>,
+}
+
+impl TextMetrics {
+    pub(crate) fn new(space_width: f32, reference_width: f32) -> Self {
+        let mut metrics = Self {
+            space_width: 0.0,
+            tab_stop_width: 0.0,
+            ascii: [None; 128],
+            clusters: HashMap::new(),
+        };
+        metrics.configure(space_width, reference_width);
+        metrics
+    }
+
+    /// Replace the font measurements and drop cached advances.
+    pub(crate) fn configure(&mut self, space_width: f32, reference_width: f32) {
+        let space = sanitize_width(space_width);
+        let reference = sanitize_width(reference_width);
+        let fallback = if reference > 0.0 { reference } else { 1.0 };
+        self.space_width = if space > 0.0 { space } else { fallback };
+        self.tab_stop_width = self.space_width * TAB_STOP_SPACES as f32;
+        self.ascii = [None; 128];
+        self.clusters.clear();
+    }
+
+    pub(crate) fn space_width(&self) -> f32 {
+        self.space_width
+    }
+
+    fn advance_at(&mut self, x: f32, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
+        if grapheme == "\t" {
+            let tab = self.tab_stop_width;
+            if tab <= 0.0 {
+                return 0.0;
+            }
+            let stop = ((x / tab).floor() + 1.0) * tab;
+            return (stop - x).max(0.0);
+        }
+        self.grapheme_width(grapheme, source)
+    }
+
+    fn grapheme_width(&mut self, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
+        let bytes = grapheme.as_bytes();
+        if bytes.len() == 1 {
+            let index = bytes[0] as usize;
+            if let Some(width) = self.ascii[index] {
+                return width;
+            }
+            let width = sanitize_width(source.grapheme_width(grapheme));
+            self.ascii[index] = Some(width);
+            return width;
+        }
+        if let Some(&width) = self.clusters.get(grapheme) {
+            return width;
+        }
+        let width = sanitize_width(source.grapheme_width(grapheme));
+        self.clusters.insert(grapheme.to_owned(), width);
+        width
+    }
+
+    /// Measured width of one unwrapped line in pixels.
+    pub(crate) fn measure_line(
+        &mut self,
+        text: &str,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        let mut x = 0.0;
+        for grapheme in text.graphemes(true) {
+            x += self.advance_at(x, grapheme, source);
+        }
+        x
+    }
+
+    /// Caret x offset and the advance of the caret's grapheme for `char_col`
+    /// (0-based character column). `char_col` at the line end returns the line
+    /// width and one space advance.
+    pub(crate) fn caret_geometry(
+        &mut self,
+        text: &str,
+        char_col: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> (f32, f32) {
+        let mut x = 0.0;
+        let mut chars_seen = 0usize;
+        for grapheme in text.graphemes(true) {
+            let char_len = grapheme.chars().count();
+            let advance = self.advance_at(x, grapheme, source);
+            if char_col <= chars_seen || char_col < chars_seen + char_len {
+                return (x, advance);
+            }
+            x += advance;
+            chars_seen += char_len;
+        }
+        (x, self.space_width)
+    }
+}
+
+fn sanitize_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Horizontal offset added by virtual columns beyond a line end.
+pub(crate) fn virtual_caret_x(x: f32, space_width: f32, virtual_columns: usize) -> f32 {
+    x + sanitize_width(space_width) * virtual_columns as f32
+}
+
+/// Total text width used for the horizontal scrollbar:
+/// `max(line widths, caret extents + one advance)`.
+pub(crate) fn horizontal_scroll_extent(
+    max_line_width: f32,
+    caret_extents: &[f32],
+    space_width: f32,
+) -> f32 {
+    let max_line_width = sanitize_width(max_line_width);
+    let caret_extent = caret_extents.iter().copied().fold(0.0f32, f32::max);
+    let caret_extent = if caret_extents.is_empty() {
+        0.0
+    } else {
+        sanitize_width(caret_extent) + sanitize_width(space_width)
+    };
+    max_line_width.max(caret_extent)
+}
+
+/// Maximum horizontal scroll offset for the given content and viewport width.
+pub(crate) fn max_scroll_x(text_width: f32, visible_width: f32) -> f32 {
+    (sanitize_width(text_width) - sanitize_width(visible_width)).max(0.0)
+}
+
+/// Scroll adjustment that keeps the caret (and its grapheme) visible.
+pub(crate) fn follow_caret_scroll_x(
+    caret_x: f32,
+    caret_width: f32,
+    scroll_x: f32,
+    visible_width: f32,
+) -> f32 {
+    let caret_x = sanitize_width(caret_x);
+    let caret_width = sanitize_width(caret_width);
+    let visible_width = sanitize_width(visible_width);
+    let mut scroll = sanitize_width(scroll_x);
+    if caret_x < scroll {
+        scroll = caret_x;
+    } else if visible_width > 0.0 && caret_x + caret_width > scroll + visible_width {
+        scroll = caret_x + caret_width - visible_width;
+    }
+    sanitize_width(scroll)
+}
+
+/// Identity of the measured line-width cache.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LineWidthKey {
+    pub(crate) version: u64,
+    pub(crate) font_family: String,
+    pub(crate) font_size_bits: u32,
+}
+
+impl LineWidthKey {
+    pub(crate) fn new(version: u64, font_family: impl Into<String>, font_size: f32) -> Self {
+        Self {
+            version,
+            font_family: font_family.into(),
+            font_size_bits: font_size.to_bits(),
+        }
+    }
+}
+
+/// Measured widths of every document line for one document version.
+pub(crate) struct LineWidthCache {
+    pub(crate) key: LineWidthKey,
+    pub(crate) line_count: usize,
+    pub(crate) widths: Vec<f32>,
+    pub(crate) max_width: f32,
+}
+
+impl LineWidthCache {
+    pub(crate) fn new(
+        key: LineWidthKey,
+        line_count: usize,
+        mut measure: impl FnMut(usize) -> f32,
+    ) -> Self {
+        let widths: Vec<f32> = (0..line_count)
+            .map(|line| sanitize_width(measure(line)))
+            .collect();
+        let max_width = widths.iter().copied().fold(0.0f32, f32::max);
+        Self {
+            key,
+            line_count,
+            widths,
+            max_width,
+        }
+    }
+
+    /// Re-measure `start..end` (exclusive) and refresh the cached maximum.
+    pub(crate) fn update_range(
+        &mut self,
+        range: Range<usize>,
+        mut measure: impl FnMut(usize) -> f32,
+    ) {
+        let start = range.start.min(self.widths.len());
+        let end = range.end.min(self.widths.len());
+        if start >= end {
+            return;
+        }
+        for (line, slot) in self.widths[start..end].iter_mut().enumerate() {
+            *slot = sanitize_width(measure(start + line));
+        }
+        self.recompute_max();
+    }
+
+    pub(crate) fn recompute_max(&mut self) {
+        self.max_width = self.widths.iter().copied().fold(0.0f32, f32::max);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MapSource {
+        widths: HashMap<&'static str, f32>,
+        calls: HashMap<String, usize>,
+    }
+
+    impl MapSource {
+        fn new(entries: &[(&'static str, f32)]) -> Self {
+            Self {
+                widths: entries.iter().copied().collect(),
+                calls: HashMap::new(),
+            }
+        }
+
+        fn calls(&self, grapheme: &str) -> usize {
+            self.calls.get(grapheme).copied().unwrap_or(0)
+        }
+    }
+
+    impl GraphemeWidthSource for MapSource {
+        fn grapheme_width(&mut self, grapheme: &str) -> f32 {
+            *self.calls.entry(grapheme.to_owned()).or_default() += 1;
+            self.widths.get(grapheme).copied().unwrap_or(0.0)
+        }
+    }
+
+    fn approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 0.001,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn measures_non_monospace_glyph_advances() {
+        let mut metrics = TextMetrics::new(6.0, 8.0);
+        let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0)]);
+        approx(metrics.measure_line("iWa", &mut source), 23.0);
+        // Same character count with average-width approximation would be 18.
+        assert_ne!(metrics.measure_line("WWW", &mut source), 18.0);
+        approx(metrics.measure_line("WWW", &mut source), 36.0);
+    }
+
+    #[test]
+    fn measures_tabs_to_next_tab_stop() {
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = MapSource::new(&[("a", 7.0), ("b", 8.0), ("x", 10.0)]);
+        // 'a' is 7 px, the tab advances to the next 4-space stop (40 px).
+        approx(metrics.measure_line("a\tb", &mut source), 48.0);
+        // A tab at an exact stop moves to the following stop.
+        approx(metrics.measure_line("xxxx\t", &mut source), 80.0);
+        approx(metrics.measure_line("xxxx\tx", &mut source), 90.0);
+        approx(metrics.measure_line("\t\t", &mut source), 80.0);
+        // Tabs still advance relative to measured CJK widths.
+        let mut cjk = MapSource::new(&[("あ", 16.0)]);
+        approx(metrics.measure_line("あ\t", &mut cjk), 40.0);
+    }
+
+    #[test]
+    fn measures_wide_and_combining_clusters() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source =
+            MapSource::new(&[("あ", 16.0), ("😀", 18.0), ("e\u{0301}", 9.0), ("x", 7.0)]);
+        approx(metrics.measure_line("あ😀", &mut source), 34.0);
+        approx(metrics.measure_line("e\u{0301}x", &mut source), 16.0);
+        // Two code points in one grapheme cluster still shape as one advance.
+        let (x, advance) = metrics.caret_geometry("e\u{0301}x", 2, &mut source);
+        approx(x, 9.0);
+        approx(advance, 7.0);
+        let (x, advance) = metrics.caret_geometry("あx", 1, &mut source);
+        approx(x, 16.0);
+        approx(advance, 7.0);
+        // At the line end use one space advance.
+        let (x, advance) = metrics.caret_geometry("あ", 1, &mut source);
+        approx(x, 16.0);
+        approx(advance, 8.0);
+    }
+
+    #[test]
+    fn caches_measured_advances_per_grapheme() {
+        let mut metrics = TextMetrics::new(6.0, 8.0);
+        let mut source = MapSource::new(&[("a", 5.0), ("b", 6.0), ("あ", 12.0)]);
+        let first = metrics.measure_line("a\tb a\tb", &mut source);
+        let second = metrics.measure_line("a\tb a\tb", &mut source);
+        approx(first, second);
+        assert_eq!(source.calls("a"), 1);
+        assert_eq!(source.calls("b"), 1);
+        assert_eq!(source.calls("\t"), 0);
+
+        metrics.measure_line("ああ", &mut source);
+        metrics.measure_line("ああ", &mut source);
+        assert_eq!(source.calls("あ"), 1);
+
+        // Configuring a new font drops the cached advances.
+        metrics.configure(7.0, 9.0);
+        metrics.measure_line("a", &mut source);
+        assert_eq!(source.calls("a"), 2);
+    }
+
+    #[test]
+    fn computes_horizontal_extent_with_carets_and_virtual_space() {
+        approx(horizontal_scroll_extent(100.0, &[], 8.0), 100.0);
+        approx(horizontal_scroll_extent(100.0, &[20.0], 8.0), 100.0);
+        approx(horizontal_scroll_extent(98.0, &[98.0], 8.0), 106.0);
+        // The widest of primary and secondary carets matters.
+        approx(horizontal_scroll_extent(100.0, &[20.0, 120.0], 8.0), 128.0);
+
+        let virtual_x = virtual_caret_x(30.0, 6.0, 3);
+        approx(virtual_x, 48.0);
+        approx(horizontal_scroll_extent(40.0, &[virtual_x], 6.0), 54.0);
+
+        approx(max_scroll_x(128.0, 200.0), 0.0);
+        approx(max_scroll_x(128.0, 100.0), 28.0);
+        approx(max_scroll_x(0.0, 100.0), 0.0);
+        approx(max_scroll_x(f32::NAN, 100.0), 0.0);
+    }
+
+    #[test]
+    fn follows_caret_with_measured_advance() {
+        // Visible without scrolling.
+        approx(follow_caret_scroll_x(20.0, 8.0, 0.0, 100.0), 0.0);
+        // Scroll right just enough to show the wide grapheme.
+        approx(follow_caret_scroll_x(95.0, 8.0, 0.0, 100.0), 3.0);
+        approx(follow_caret_scroll_x(95.0, 16.0, 0.0, 100.0), 11.0);
+        // Scroll left when the caret moves before the viewport.
+        approx(follow_caret_scroll_x(40.0, 8.0, 50.0, 100.0), 40.0);
+        // Already visible inside the scrolled viewport.
+        approx(follow_caret_scroll_x(120.0, 8.0, 50.0, 100.0), 50.0);
+        approx(follow_caret_scroll_x(145.0, 8.0, 50.0, 100.0), 53.0);
+        // No right adjustment when the viewport has zero width.
+        approx(follow_caret_scroll_x(145.0, 8.0, 50.0, 0.0), 50.0);
+    }
+
+    #[test]
+    fn line_width_cache_tracks_max_and_updates_ranges() {
+        let mut measured = Vec::new();
+        let widths = [10.0, 50.0, 20.0];
+        let mut cache = LineWidthCache::new(LineWidthKey::new(1, "monospace", 14.0), 3, |line| {
+            measured.push(line);
+            widths[line]
+        });
+        assert_eq!(measured, vec![0, 1, 2]);
+        approx(cache.max_width, 50.0);
+
+        measured.clear();
+        cache.update_range(1..2, |line| {
+            measured.push(line);
+            15.0
+        });
+        assert_eq!(measured, vec![1]);
+        approx(cache.widths[1], 15.0);
+        approx(cache.max_width, 20.0);
+
+        // Empty and out-of-bounds ranges are no-ops.
+        cache.update_range(2..2, |_| panic!("should not measure"));
+        cache.update_range(10..20, |_| panic!("should not measure"));
+        approx(cache.max_width, 20.0);
+
+        // NaN values never poison the cached maximum.
+        cache.update_range(0..1, |_| f32::NAN);
+        approx(cache.widths[0], 0.0);
+        approx(cache.max_width, 20.0);
+    }
+
+    #[test]
+    fn fallback_widths_use_unicode_columns() {
+        approx(fallback_grapheme_width("a", 8.0, 8.0), 8.0);
+        approx(fallback_grapheme_width("あ", 8.0, 8.0), 16.0);
+        approx(fallback_grapheme_width("😀", 8.0, 8.0), 16.0);
+        approx(fallback_grapheme_width("e\u{0301}", 8.0, 8.0), 8.0);
+        approx(fallback_grapheme_width("\t", 8.0, 8.0), 0.0);
+    }
+}

@@ -3703,6 +3703,7 @@ dependencies = [
  "serde_json",
  "smol",
  "unicode-segmentation",
+ "unicode-width",
 ]
 
 [[package]]

@@ -130,6 +130,11 @@ pub struct EditorState {
     version: u64,
     /// Lowest line affected by the most recent change.
     change_line: usize,
+    /// Highest line affected by the most recent change.
+    change_end_line: usize,
+    /// Accumulates the changed line range across a batch (multi-caret edit,
+    /// undo/redo batch) before publishing it to `change_line`/`change_end_line`.
+    batch_change_range: Option<(usize, usize)>,
     /// Whether the current selection is rectangular (column mode).
     rectangular: bool,
     /// Secondary caret positions (character indices), sorted ascending.
@@ -175,6 +180,8 @@ impl EditorState {
             backspace_unindent: false,
             version: 0,
             change_line: 0,
+            change_end_line: 0,
+            batch_change_range: None,
             rectangular: false,
             extra_carets: Vec::new(),
             extra_caret_virtuals: Vec::new(),
@@ -466,6 +473,11 @@ impl EditorState {
     /// Lowest line affected by the most recent change.
     pub fn change_line(&self) -> usize {
         self.change_line
+    }
+
+    /// Highest line affected by the most recent change.
+    pub fn change_end_line(&self) -> usize {
+        self.change_end_line
     }
 
     pub fn text(&self) -> String {
@@ -988,7 +1000,7 @@ impl EditorState {
                     // autocomplete, smart-match, outline) re-compute.
                     self.version = self.version.wrapping_add(1);
                     let line = self.rope.char_to_line(self.head);
-                    self.change_line = line;
+                    self.record_changed_line_range(line, line);
                     self.changed_lines.insert(line);
                     return;
                 }
@@ -1129,6 +1141,7 @@ impl EditorState {
         let outer = self.edit_batch.is_none();
         if outer {
             self.edit_batch = Some(Vec::new());
+            self.batch_change_range = None;
         }
         let result = f(self);
         if outer {
@@ -1137,8 +1150,31 @@ impl EditorState {
                 self.undo_stack.push(HistoryEntry::Batch(edits));
                 self.redo_stack.clear();
             }
+            self.flush_batch_change_range();
         }
         result
+    }
+
+    /// Record the inclusive line range changed by the current edit.
+    fn record_changed_line_range(&mut self, start_line: usize, end_line: usize) {
+        let lo = start_line.min(end_line);
+        let hi = start_line.max(end_line);
+        if self.edit_batch.is_some() || self.batch_change_range.is_some() {
+            let (cur_lo, cur_hi) = self.batch_change_range.unwrap_or((usize::MAX, 0));
+            self.batch_change_range = Some((cur_lo.min(lo), cur_hi.max(hi)));
+        } else {
+            self.change_line = lo;
+            self.change_end_line = hi;
+        }
+    }
+
+    fn flush_batch_change_range(&mut self) {
+        if let Some((lo, hi)) = self.batch_change_range.take()
+            && lo != usize::MAX
+        {
+            self.change_line = lo;
+            self.change_end_line = hi;
+        }
     }
 
     fn replace_range_internal(&mut self, start: usize, end: usize, inserted: &str) -> usize {
@@ -1277,12 +1313,12 @@ impl EditorState {
         }
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
-        self.change_line = line;
         // Change-history marks: the lines touched by this edit.
         let end_line = self
             .rope
             .char_to_line((start + inserted_chars).min(self.rope.len_chars()));
         let last = end_line.max(line);
+        self.record_changed_line_range(line, last);
         for l in line..=last {
             self.changed_lines.insert(l);
         }
@@ -2667,9 +2703,11 @@ impl EditorState {
                 );
             }
             HistoryEntry::Batch(edits) => {
+                self.batch_change_range = Some((usize::MAX, 0));
                 for edit in edits.iter().rev() {
                     self.apply_undo_edit(edit);
                 }
+                self.flush_batch_change_range();
                 if let Some(first) = edits.first() {
                     self.restore_caret_snapshot(
                         first.caret_before,
@@ -2710,7 +2748,10 @@ impl EditorState {
         self.bookmarks = edit.bookmarks_before.clone();
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
-        self.change_line = line;
+        let end_line = self
+            .rope
+            .char_to_line((start + removed_chars).min(self.rope.len_chars()));
+        self.record_changed_line_range(line, end_line.max(line));
         self.changed_lines = edit.changed_lines.clone();
         self.extra_carets = edit.extra_carets_before.clone();
         self.extra_caret_virtuals = edit.extra_caret_virtuals_before.clone();
@@ -2734,9 +2775,11 @@ impl EditorState {
                 );
             }
             HistoryEntry::Batch(edits) => {
+                self.batch_change_range = Some((usize::MAX, 0));
                 for edit in edits {
                     self.apply_redo_edit(edit);
                 }
+                self.flush_batch_change_range();
                 if let Some(last) = edits.last() {
                     self.restore_caret_snapshot(
                         last.caret_after,
@@ -2776,12 +2819,12 @@ impl EditorState {
         self.bookmarks = edit.bookmarks_after.clone();
         self.dirty = true;
         self.version = self.version.wrapping_add(1);
-        self.change_line = line;
         // Mark the lines touched by the re-applied edit.
         let end_line = self
             .rope
             .char_to_line((start + edit.inserted.chars().count()).min(self.rope.len_chars()));
         let last = end_line.max(line);
+        self.record_changed_line_range(line, last);
         for l in line..=last {
             self.changed_lines.insert(l);
         }
@@ -3425,9 +3468,18 @@ mod tests {
         assert_eq!(ed.text(), "aaX\nbbX\ncc");
         assert_eq!(ed.head(), 7);
         assert_eq!(ed.extra_carets(), &[3]);
+        // The change range covers every line touched by the batch.
+        assert_eq!(ed.change_line(), 0);
+        assert_eq!(ed.change_end_line(), 1);
         ed.backspace_multi();
         assert_eq!(ed.text(), "aa\nbb\ncc");
         assert!(!ed.has_extra_carets() || ed.extra_carets().len() == 1);
+        assert_eq!(ed.change_line(), 0);
+        assert_eq!(ed.change_end_line(), 1);
+        ed.undo();
+        assert_eq!(ed.text(), "aaX\nbbX\ncc");
+        assert_eq!(ed.change_line(), 0);
+        assert_eq!(ed.change_end_line(), 1);
     }
 
     #[test]
