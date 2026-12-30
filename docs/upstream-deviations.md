@@ -644,6 +644,23 @@
   （# $ % & _ { } や %）が見つかればその行から通常解析へ戻すが、開始行で出力済みの
   COMMAND OPTIONAL ARGUMENT トークンは取り消せない。
   \verb* は上流同様に verbatim として扱わない
+- MATLAB: LexerKind::Matlab / tokenize_matlab を追加し、上流 LexMatlab に従い % 行コメント
+  （COMMENT）、行頭（先頭非空白）で末尾が空白のみの %{ / %} によるネスト可能なブロック
+  コメント（COMMENT、LexState::matlab_comment_depth）、'...' 単一引用符文字列（'' エスケープ、
+  STRING）、"..." 二重引用符文字列（DOUBLE QUOTE STRING、TokenKind::DoubleQuoteString を追加）、
+  識別子・数値・閉じ括弧直後の ' と .' の転置演算子（OPERATOR）、.* / ./ / .\ / .^ と
+  !（!= は除く）から行末までのコマンド（COMMAND）、... 行継続（上流同様に先頭 . を
+  OPERATOR、残りを COMMENT）、数値（NUMBER、上流の広い継続文字集合）、@ と \ を含む
+  演算子、instre1 の大文字小文字区別キーワード（INSTRUCTION WORD）、識別子（IDENTIFIER）、
+  括弧内の end（allow_end_op により NUMBER）、arguments ブロックと classdef の
+  properties / methods / events を折り返しレベル・スコープ状態で判定する。複数行状態は
+  LexState の matlab_comment_depth / matlab_allow_end_op / matlab_fold_level /
+  matlab_expecting_arguments_block / matlab_in_arguments_scope /
+  matlab_in_class_scope に保持し、reset_embedded_code_state でクリアする。
+  未終端文字列は上流にエラー / STRING EOL スタイルが無いため行末まで文字列スタイルのまま
+  行末で終了する。npp-ui::markdown_preview のフォールバック色にも DoubleQuoteString を追加。
+  残差: 上流の折りたたみ（fold）と Octave モードは対象外。上流 line state の 8 ビット
+  折り返しレベルは再現せず i32 で保持する
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -674,11 +691,12 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
   LaTeX は折りたたみとコマンド行末越しの任意引数先読み・継続行で不成立になった場合の開始行トークンのロールバックを未対応。
+  MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
 - 印刷 PDF の背景矩形と折り返しは埋め込み TrueType 本文フォントがある場合は実測
   グリフ幅・フォントメトリクス基準だが、未収録グリフの幅計測と CJK Type0 等の
   フォールバック本文は従来の近似幅（ASCII 0.6em・非 ASCII 1em）のまま（後者は

@@ -1867,6 +1867,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
         TokenKind::String
+        | TokenKind::DoubleQuoteString
         | TokenKind::Char
         | TokenKind::Regex
         | TokenKind::TripleSingle
@@ -3142,6 +3143,10 @@ mod tests {
             assert_eq!(fallback_token_color(kind, 0), 0x0000FF, "{kind:?}");
         }
         assert_eq!(fallback_token_color(TokenKind::StringEol, 0), 0x808080);
+        assert_eq!(
+            fallback_token_color(TokenKind::DoubleQuoteString, 0),
+            0x808080
+        );
         assert_eq!(fallback_token_color(TokenKind::Error, 0), 0xCC0000);
         for (kind, color) in [
             (TokenKind::Table, 0x804000),

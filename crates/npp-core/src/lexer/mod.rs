@@ -49,6 +49,8 @@ pub enum TokenKind {
     EscapeSequence,
     /// An unterminated JSON string literal (`STRING EOL`).
     StringEol,
+    /// A MATLAB double-quoted string (`"..."`).
+    DoubleQuoteString,
     /// A URI inside a JSON/JSON-LD string (`https://…`, `mailto:…`).
     Uri,
     /// A JSON-LD compact IRI string (`"schema:name"`).
@@ -444,6 +446,7 @@ impl TokenKind {
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
             TokenKind::StringEol => &["STRING EOL"],
+            TokenKind::DoubleQuoteString => &["DOUBLE QUOTE STRING", "STRING"],
             TokenKind::Uri => &["URI"],
             TokenKind::CompactIri => &["COMPACT IRI"],
             TokenKind::Error => &["ERROR", "SYNTAX ERROR"],
@@ -1020,6 +1023,20 @@ pub struct LexState {
     pub latex_verbatim_env: bool,
     /// LaTeX: inside a multi-line command optional argument (`[...]`).
     pub latex_cmdopt: bool,
+    /// MATLAB: nesting depth of `%{ ... %}` block comments (0 outside).
+    pub matlab_comment_depth: u32,
+    /// MATLAB: open bracket/brace/parenthesis depth for classifying `end`
+    /// inside indexing expressions as `NUMBER`.
+    pub matlab_allow_end_op: usize,
+    /// MATLAB: keyword nesting level used to recognise class member keywords
+    /// (`properties` / `methods` / `events`).
+    pub matlab_fold_level: i32,
+    /// MATLAB: awaiting an `arguments` block after a `function` declaration.
+    pub matlab_expecting_arguments_block: bool,
+    /// MATLAB: inside an `arguments ... end` block.
+    pub matlab_in_arguments_scope: bool,
+    /// MATLAB: inside a `classdef ... end` class scope.
+    pub matlab_in_class_scope: bool,
 }
 
 impl LexState {
@@ -1069,6 +1086,12 @@ impl LexState {
         self.latex_block_comment = false;
         self.latex_verbatim_env = false;
         self.latex_cmdopt = false;
+        self.matlab_comment_depth = 0;
+        self.matlab_allow_end_op = 0;
+        self.matlab_fold_level = 0;
+        self.matlab_expecting_arguments_block = false;
+        self.matlab_in_arguments_scope = false;
+        self.matlab_in_class_scope = false;
     }
 }
 
@@ -1109,6 +1132,8 @@ pub enum LexerKind {
     Vb,
     /// LaTeX: commands, environments, math, verbatim, comments.
     Latex,
+    /// MATLAB: `%` / `%{ ... %}` comments, transpose-aware strings, commands.
+    Matlab,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1474,6 +1499,7 @@ impl Lexer {
             LexerKind::Diff => self.tokenize_diff(line, state),
             LexerKind::Vb => self.tokenize_vb(line, state),
             LexerKind::Latex => self.tokenize_latex(line, state),
+            LexerKind::Matlab => self.tokenize_matlab(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -5276,6 +5302,295 @@ impl Lexer {
         (tokens, state)
     }
 
+    /// Tokenize one line of MATLAB following Lexilla's `LexMatlab`.
+    ///
+    /// `%` starts line comments and `%{ ... %}` starts a nested block comment
+    /// (the marker must be the first non-space text with only trailing
+    /// whitespace). Single-quoted strings use `''` escaping, `'` after a
+    /// value is a transpose operator, and double-quoted strings use the
+    /// separate `DOUBLE QUOTE STRING` style without avoiding `""` (upstream
+    /// treats each `"..."` pair as its own string). `!` (except `!=`) starts a
+    /// command line, `...` is a continuation comment (upstream styles the
+    /// first `.` as an operator and the remainder as a comment), numbers use
+    /// LexMatlab's permissive continuation characters, `end` inside brackets
+    /// is coloured as `NUMBER`, and `arguments` / class `properties` /
+    /// `methods` / `events` keywords are recognised using the keyword fold
+    /// and scope state carried across lines. Block-comment depth and the
+    /// related scope flags live in [`LexState`]; unterminated strings stay in
+    /// their string style until the line end and do not carry over (upstream
+    /// has no error or string-EOL style).
+    fn tokenize_matlab(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut comment_depth = state.matlab_comment_depth;
+        let mut folding_level = state.matlab_fold_level;
+        let mut allow_end_op = state.matlab_allow_end_op;
+        let mut expecting_arguments_block = state.matlab_expecting_arguments_block;
+        let mut in_arguments_scope = state.matlab_in_arguments_scope;
+        let mut in_class_scope = state.matlab_in_class_scope;
+        let mut i = 0usize;
+        let mut transpose = false;
+        let mut func_declaration_line = false;
+
+        // Continue a nested block comment (`%{ ... %}`) from a previous line.
+        if comment_depth > 0 {
+            match matlab_comment_marker(&chars) {
+                Some((_, '{')) => {
+                    comment_depth += 1;
+                    if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::Comment));
+                    }
+                }
+                Some((pos, '}')) => {
+                    comment_depth -= 1;
+                    let end = if comment_depth == 0 { pos + 2 } else { n };
+                    if end > 0 {
+                        tokens.push(Token::new(0, end, TokenKind::Comment));
+                    }
+                }
+                _ => {
+                    if n > 0 {
+                        tokens.push(Token::new(0, n, TokenKind::Comment));
+                    }
+                }
+            }
+            return (
+                tokens,
+                save_matlab_state(
+                    state,
+                    comment_depth,
+                    folding_level,
+                    allow_end_op,
+                    expecting_arguments_block,
+                    in_arguments_scope,
+                    in_class_scope,
+                ),
+            );
+        }
+
+        while i < n {
+            if folding_level == 0 && in_class_scope {
+                in_class_scope = false;
+            }
+            let ch = chars[i];
+            if i > 0 && chars[i - 1] == ';' {
+                func_declaration_line = false;
+            }
+            if ch == '%' {
+                let first_nonspace = chars[..i].iter().all(|c| is_matlab_space(*c));
+                if first_nonspace && matlab_comment_marker(&chars) == Some((i, '{')) {
+                    comment_depth = 1;
+                }
+                tokens.push(Token::new(i, n, TokenKind::Comment));
+                break;
+            }
+            if is_matlab_space(ch) {
+                transpose = false;
+                i += 1;
+                continue;
+            }
+            if ch == '!' && chars.get(i + 1) != Some(&'=') {
+                tokens.push(Token::new(i, n, TokenKind::Command));
+                if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
+                    expecting_arguments_block = false;
+                }
+                break;
+            }
+            if ch == '\'' {
+                if transpose {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
+                        expecting_arguments_block = false;
+                    }
+                    i += 1;
+                    continue;
+                }
+                let start = i;
+                let mut j = i + 1;
+                while j < n {
+                    if chars[j] == '\'' {
+                        if chars.get(j + 1) == Some(&'\'') {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                tokens.push(Token::new(start, j, TokenKind::String));
+                transpose = false;
+                if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
+                    expecting_arguments_block = false;
+                }
+                i = j;
+                continue;
+            }
+            if ch == '"' {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && chars[j] != '"' {
+                    j += 1;
+                }
+                if j < n {
+                    j += 1;
+                }
+                tokens.push(Token::new(start, j, TokenKind::DoubleQuoteString));
+                if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
+                    expecting_arguments_block = false;
+                }
+                i = j;
+                continue;
+            }
+            if ch.is_ascii_digit()
+                || (ch == '.' && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit()))
+            {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && matlab_number_continues(chars[j], chars[j - 1]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(start, j, TokenKind::Number));
+                transpose = true;
+                if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
+                    expecting_arguments_block = false;
+                }
+                i = j;
+                continue;
+            }
+            if ch.is_ascii_alphabetic() {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let word: String = chars[start..j].iter().collect();
+                transpose = false;
+                let kind;
+                let not_keyword;
+                if self.keywords.contains(&word) {
+                    if !(func_declaration_line || in_arguments_scope) {
+                        expecting_arguments_block = false;
+                    }
+                    if word == "end" && allow_end_op > 0 {
+                        kind = TokenKind::Number;
+                        not_keyword = true;
+                    } else {
+                        if word == "end" {
+                            in_arguments_scope = false;
+                        }
+                        if word == "function" {
+                            func_declaration_line = true;
+                            expecting_arguments_block = true;
+                        }
+                        if word == "classdef" {
+                            in_class_scope = true;
+                        }
+                        kind = TokenKind::Keyword;
+                        not_keyword = false;
+                    }
+                } else if expecting_arguments_block
+                    && !(func_declaration_line || in_arguments_scope)
+                    && word == "arguments"
+                {
+                    in_arguments_scope = true;
+                    kind = TokenKind::Keyword;
+                    not_keyword = false;
+                } else {
+                    if !(func_declaration_line || in_arguments_scope) {
+                        expecting_arguments_block = false;
+                    }
+                    if !(in_class_scope
+                        && folding_level <= 2
+                        && matches!(word.as_str(), "properties" | "methods" | "events"))
+                    {
+                        kind = TokenKind::Identifier;
+                        transpose = true;
+                        not_keyword = true;
+                    } else {
+                        kind = TokenKind::Keyword;
+                        not_keyword = false;
+                    }
+                }
+                tokens.push(Token::new(start, j, kind));
+                if !not_keyword {
+                    folding_level += matlab_keyword_fold_point(&word);
+                }
+                i = j;
+                continue;
+            }
+            if is_matlab_operator(ch) || ch == '@' || ch == '\\' {
+                if ch == '.' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        tokens.push(Token::new(i, i + 2, TokenKind::Operator));
+                        transpose = true;
+                        if expecting_arguments_block
+                            && !(func_declaration_line || in_arguments_scope)
+                        {
+                            expecting_arguments_block = false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if matches!(chars.get(i + 1).copied(), Some('*' | '/' | '\\' | '^')) {
+                        tokens.push(Token::new(i, i + 2, TokenKind::Operator));
+                        transpose = false;
+                        if expecting_arguments_block
+                            && !(func_declaration_line || in_arguments_scope)
+                        {
+                            expecting_arguments_block = false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if chars.get(i + 1) == Some(&'.') && chars.get(i + 2) == Some(&'.') {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                        tokens.push(Token::new(i + 1, n, TokenKind::Comment));
+                        if expecting_arguments_block
+                            && !(func_declaration_line || in_arguments_scope)
+                        {
+                            expecting_arguments_block = false;
+                        }
+                        break;
+                    }
+                }
+                match ch {
+                    '(' | '[' | '{' => allow_end_op += 1,
+                    ')' | ']' | '}' => allow_end_op = allow_end_op.saturating_sub(1),
+                    _ => {}
+                }
+                transpose = matches!(ch, ')' | ']' | '}');
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                if ch != ';'
+                    && expecting_arguments_block
+                    && !(func_declaration_line || in_arguments_scope)
+                {
+                    expecting_arguments_block = false;
+                }
+                i += 1;
+                continue;
+            }
+            transpose = false;
+            i += 1;
+        }
+        (
+            tokens,
+            save_matlab_state(
+                state,
+                comment_depth,
+                folding_level,
+                allow_end_op,
+                expecting_arguments_block,
+                in_arguments_scope,
+                in_class_scope,
+            ),
+        )
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -7416,6 +7731,118 @@ fn latex_scan_cmdopt(chars: &[char], start: usize) -> LatexCmdOpt {
     } else {
         LatexCmdOpt::Open
     }
+}
+
+/// Whether `ch` is whitespace for LexMatlab's `IsASpace` check
+/// (space or `\t`..`\r`).
+fn is_matlab_space(ch: char) -> bool {
+    ch == ' ' || ('\t'..='\r').contains(&ch)
+}
+
+/// Whether `ch` is a Lexilla operator character usable by LexMatlab.
+fn is_matlab_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Whether `ch` continues a MATLAB numeric literal in LexMatlab's `NUMBER`
+/// state (upstream accepts a broad, permissive set of suffix characters).
+fn matlab_number_continues(ch: char, prev: char) -> bool {
+    ch.is_ascii_digit()
+        || ch == '.'
+        || matches!(
+            ch,
+            'a'..='f' | 'A'..='F' | 's' | 'S' | 'u' | 'U' | 'i' | 'I' | 'j' | 'J' | '_'
+        )
+        || ((ch == '+' || ch == '-') && matches!(prev, 'e' | 'E'))
+        || (matches!(ch, 'x' | 'X') && prev == '0')
+}
+
+/// LexMatlab `CheckKeywordFoldPoint`: fold delta for a MATLAB keyword.
+fn matlab_keyword_fold_point(word: &str) -> i32 {
+    if matches!(
+        word,
+        "if" | "for"
+            | "switch"
+            | "while"
+            | "try"
+            | "do"
+            | "parfor"
+            | "classdef"
+            | "spmd"
+            | "arguments"
+            | "methods"
+            | "properties"
+            | "events"
+            | "function"
+    ) {
+        return 1;
+    }
+    if word.starts_with("end") || word == "until" {
+        return -1;
+    }
+    0
+}
+
+/// Return the first non-space `%{` / `%}` block-comment marker on `chars`,
+/// when it is the first non-space text and only whitespace follows it.
+fn matlab_comment_marker(chars: &[char]) -> Option<(usize, char)> {
+    let pos = chars.iter().position(|ch| !is_matlab_space(*ch))?;
+    if chars.get(pos) != Some(&'%') {
+        return None;
+    }
+    let mark = *chars.get(pos + 1)?;
+    if !matches!(mark, '{' | '}') {
+        return None;
+    }
+    if !chars[pos + 2..].iter().all(|ch| is_matlab_space(*ch)) {
+        return None;
+    }
+    Some((pos, mark))
+}
+
+/// Save the MATLAB sub-lexer state, clearing the class scope when the fold
+/// level returned to zero (matching `ColouriseMatlabOctaveDoc`).
+fn save_matlab_state(
+    mut state: LexState,
+    comment_depth: u32,
+    folding_level: i32,
+    allow_end_op: usize,
+    expecting_arguments_block: bool,
+    in_arguments_scope: bool,
+    in_class_scope: bool,
+) -> LexState {
+    state.matlab_comment_depth = comment_depth;
+    state.matlab_fold_level = folding_level;
+    state.matlab_allow_end_op = allow_end_op;
+    state.matlab_expecting_arguments_block = expecting_arguments_block;
+    state.matlab_in_arguments_scope = in_arguments_scope;
+    state.matlab_in_class_scope = in_class_scope && folding_level != 0;
+    state
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -21896,6 +22323,503 @@ mod tests {
         assert!(!state.latex_verbatim_env);
         assert!(!state.latex_cmdopt);
         assert_eq!(LexState::default().latex_math_mode, 0);
+    }
+
+    #[test]
+    fn matlab_comments_strings_and_commands() {
+        let matlab = lexer("matlab");
+        assert_eq!(
+            lexer_kind(Language::from_name("matlab")),
+            Some(LexerKind::Matlab)
+        );
+        assert_eq!(
+            tokens_of(&matlab, "% comment"),
+            vec![(TokenKind::Comment, "% comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "x = 1 % note"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "% note".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "!ls -la % still command"),
+            vec![(TokenKind::Command, "!ls -la % still command".to_string())]
+        );
+
+        // Single-quoted strings use '' escapes; an unterminated string is
+        // styled to the end of the line and does not carry over.
+        assert_eq!(
+            tokens_of(&matlab, "s = 'hello'"),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'hello'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "s = 'it''s'"),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'it''s'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "s = '%{';"),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'%{'".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        let (tokens, state) = matlab.tokenize_line("x = 'oops", LexState::default());
+        assert_eq!(
+            token_texts("x = 'oops", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'oops".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Double-quoted strings use their own style and do not join across
+        // adjacent quote pairs, matching LexMatlab.
+        assert_eq!(
+            tokens_of(&matlab, "s = \"hello\""),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, "\"hello\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "s = \"a\"\"b\""),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, "\"a\"".to_string()),
+                (TokenKind::DoubleQuoteString, "\"b\"".to_string()),
+            ]
+        );
+        let (tokens, state) = matlab.tokenize_line("x = \"oops", LexState::default());
+        assert_eq!(
+            token_texts("x = \"oops", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, "\"oops".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn matlab_transpose_numbers_and_operators() {
+        let matlab = lexer("matlab");
+        // `'` is transpose after identifiers, numbers and closing brackets.
+        assert_eq!(
+            tokens_of(&matlab, "a'"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "a.'"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ".'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "y = [1 2]';"),
+            vec![
+                (TokenKind::Identifier, "y".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, "'".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "a = (b + c)'"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Identifier, "c".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, "'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "x = 2'"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, "'".to_string()),
+            ]
+        );
+        // Keywords reset transpose, so `'` after `if` starts a string.
+        assert_eq!(
+            tokens_of(&matlab, "if 'x'"),
+            vec![
+                (TokenKind::Keyword, "if".to_string()),
+                (TokenKind::String, "'x'".to_string()),
+            ]
+        );
+
+        for number in [
+            "42", "3.14", ".5", "1e+5", "1E-2", "0xFF", "0x1F", "1i", "2j", "1_000", "3s", "4u",
+        ] {
+            assert_eq!(
+                tokens_of(&matlab, number),
+                vec![(TokenKind::Number, number.to_string())],
+                "{number}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&matlab, "for i = 1:10"),
+            vec![
+                (TokenKind::Keyword, "for".to_string()),
+                (TokenKind::Identifier, "i".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "10".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "a != b"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "!".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        for line in ["x .* y", "x ./ y", "x .\\ y", "x .^ y"] {
+            assert_eq!(
+                tokens_of(&matlab, line),
+                vec![
+                    (TokenKind::Identifier, "x".to_string()),
+                    (TokenKind::Operator, line[2..4].to_string()),
+                    (TokenKind::Identifier, "y".to_string()),
+                ],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&matlab, "@(x) x + 1"),
+            vec![
+                (TokenKind::Operator, "@".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "a = b \\ 2"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "\\".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+        // `...` continuation: LexMatlab styles the first dot as OPERATOR
+        // and the remainder of the line as COMMENT.
+        let (tokens, state) = matlab.tokenize_line("x = 1 + ... comment", LexState::default());
+        assert_eq!(
+            token_texts("x = 1 + ... comment", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Comment, ".. comment".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+        assert_eq!(
+            tokens_of(&matlab, "2"),
+            vec![(TokenKind::Number, "2".to_string())]
+        );
+    }
+
+    #[test]
+    fn matlab_block_comments_and_scope_keywords() {
+        let matlab = lexer("matlab");
+        // Block comments require the marker to be the first non-space text
+        // with only trailing whitespace, and nest.
+        let (tokens, state) = matlab.tokenize_line("%{", LexState::default());
+        assert_eq!(
+            token_texts("%{", &tokens),
+            vec![(TokenKind::Comment, "%{".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 1);
+        let (tokens, state) = matlab.tokenize_line("inside % not marker", state);
+        assert_eq!(
+            token_texts("inside % not marker", &tokens),
+            vec![(TokenKind::Comment, "inside % not marker".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 1);
+        let (tokens, state) = matlab.tokenize_line("%{", state);
+        assert_eq!(
+            token_texts("%{", &tokens),
+            vec![(TokenKind::Comment, "%{".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 2);
+        let (tokens, state) = matlab.tokenize_line("%}", state);
+        assert_eq!(
+            token_texts("%}", &tokens),
+            vec![(TokenKind::Comment, "%}".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 1);
+        let (tokens, state) = matlab.tokenize_line("  %}   ", state);
+        assert_eq!(
+            token_texts("  %}   ", &tokens),
+            vec![(TokenKind::Comment, "  %}".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 0);
+        assert_eq!(
+            tokens_of(&matlab, "x = 1"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+
+        // A `%{` with trailing text is an ordinary line comment.
+        let (tokens, state) = matlab.tokenize_line("%{ not a block", LexState::default());
+        assert_eq!(
+            token_texts("%{ not a block", &tokens),
+            vec![(TokenKind::Comment, "%{ not a block".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 0);
+        let (tokens, state) = matlab.tokenize_line("%}", LexState::default());
+        assert_eq!(
+            token_texts("%}", &tokens),
+            vec![(TokenKind::Comment, "%}".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 0);
+
+        // Indented block marker: leading spaces stay DEFAULT (not emitted).
+        let (tokens, state) = matlab.tokenize_line("  %{  ", LexState::default());
+        assert_eq!(
+            token_texts("  %{  ", &tokens),
+            vec![(TokenKind::Comment, "%{  ".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 1);
+
+        // `end` inside brackets is NUMBER; bracket depth carries across lines.
+        let (tokens, state) = matlab.tokenize_line("a = [", LexState::default());
+        assert_eq!(
+            token_texts("a = [", &tokens),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+            ]
+        );
+        assert_eq!(state.matlab_allow_end_op, 1);
+        let (tokens, state) = matlab.tokenize_line("1 2 end", state);
+        assert_eq!(
+            token_texts("1 2 end", &tokens),
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Number, "end".to_string()),
+            ]
+        );
+        let (tokens, state) = matlab.tokenize_line("]", state);
+        assert_eq!(
+            token_texts("]", &tokens),
+            vec![(TokenKind::Operator, "]".to_string())]
+        );
+        assert_eq!(state, LexState::default());
+        assert_eq!(
+            tokens_of(&matlab, "a(end)"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Number, "end".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "end"),
+            vec![(TokenKind::Keyword, "end".to_string())]
+        );
+
+        // classdef member keywords and the `arguments` block are recognised
+        // through keyword fold/scope state.
+        let (tokens, state) = matlab.tokenize_line("classdef MyClass", LexState::default());
+        assert_eq!(
+            token_texts("classdef MyClass", &tokens),
+            vec![
+                (TokenKind::Keyword, "classdef".to_string()),
+                (TokenKind::Identifier, "MyClass".to_string()),
+            ]
+        );
+        assert!(state.matlab_in_class_scope);
+        assert_eq!(state.matlab_fold_level, 1);
+        let (tokens, state) = matlab.tokenize_line("    properties", state);
+        assert_eq!(
+            token_texts("    properties", &tokens),
+            vec![(TokenKind::Keyword, "properties".to_string())]
+        );
+        assert_eq!(state.matlab_fold_level, 2);
+        let (tokens, state) = matlab.tokenize_line("        x", state);
+        assert_eq!(
+            token_texts("        x", &tokens),
+            vec![(TokenKind::Identifier, "x".to_string())]
+        );
+        let (tokens, state) = matlab.tokenize_line("    end", state);
+        assert_eq!(
+            token_texts("    end", &tokens),
+            vec![(TokenKind::Keyword, "end".to_string())]
+        );
+        assert_eq!(state.matlab_fold_level, 1);
+        let (tokens, state) = matlab.tokenize_line("    methods", state);
+        assert_eq!(
+            token_texts("    methods", &tokens),
+            vec![(TokenKind::Keyword, "methods".to_string())]
+        );
+        assert_eq!(state.matlab_fold_level, 2);
+        let (tokens, state) = matlab.tokenize_line("        function f", state);
+        assert_eq!(
+            token_texts("        function f", &tokens),
+            vec![
+                (TokenKind::Keyword, "function".to_string()),
+                (TokenKind::Identifier, "f".to_string()),
+            ]
+        );
+        assert_eq!(state.matlab_fold_level, 3);
+        // Nested inside a method at fold level > 2, `properties` is an
+        // ordinary identifier.
+        let (tokens, _) = matlab.tokenize_line("        properties", state);
+        assert_eq!(
+            token_texts("        properties", &tokens),
+            vec![(TokenKind::Identifier, "properties".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "properties"),
+            vec![(TokenKind::Identifier, "properties".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "arguments = 1"),
+            vec![
+                (TokenKind::Identifier, "arguments".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+
+        let (tokens, state) = matlab.tokenize_line("function f(x)", LexState::default());
+        assert_eq!(
+            token_texts("function f(x)", &tokens),
+            vec![
+                (TokenKind::Keyword, "function".to_string()),
+                (TokenKind::Identifier, "f".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert!(state.matlab_expecting_arguments_block);
+        assert_eq!(state.matlab_fold_level, 1);
+        let (tokens, state) = matlab.tokenize_line("    arguments", state);
+        assert_eq!(
+            token_texts("    arguments", &tokens),
+            vec![(TokenKind::Keyword, "arguments".to_string())]
+        );
+        assert!(state.matlab_in_arguments_scope);
+        assert_eq!(state.matlab_fold_level, 2);
+        let (tokens, state) = matlab.tokenize_line("        x double", state);
+        assert_eq!(
+            token_texts("        x double", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Identifier, "double".to_string()),
+            ]
+        );
+        let (tokens, state) = matlab.tokenize_line("    end", state);
+        assert_eq!(
+            token_texts("    end", &tokens),
+            vec![(TokenKind::Keyword, "end".to_string())]
+        );
+        assert!(!state.matlab_in_arguments_scope);
+        assert_eq!(state.matlab_fold_level, 1);
+        let (tokens, state) = matlab.tokenize_line("end", state);
+        assert_eq!(
+            token_texts("end", &tokens),
+            vec![(TokenKind::Keyword, "end".to_string())]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn matlab_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let matlab = table.lexer("matlab").expect("matlab styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Command, "COMMAND", 0x8000FF),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (
+                TokenKind::DoubleQuoteString,
+                "DOUBLE QUOTE STRING",
+                0x808080,
+            ),
+        ] {
+            let resolved = matlab
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        assert_eq!(
+            lexer_kind(Language::from_name("matlab")),
+            Some(LexerKind::Matlab)
+        );
+    }
+
+    #[test]
+    fn matlab_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            matlab_comment_depth: 3,
+            matlab_allow_end_op: 2,
+            matlab_fold_level: 4,
+            matlab_expecting_arguments_block: true,
+            matlab_in_arguments_scope: true,
+            matlab_in_class_scope: true,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
     }
 
     #[test]

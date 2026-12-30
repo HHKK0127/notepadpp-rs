@@ -34,6 +34,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("diff", LexerKind::Diff),
     ("vb", LexerKind::Vb),
     ("latex", LexerKind::Latex),
+    ("matlab", LexerKind::Matlab),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -105,6 +106,7 @@ mod tests {
         assert_eq!(explicit_kind("diff"), Some(LexerKind::Diff));
         assert_eq!(explicit_kind("vb"), Some(LexerKind::Vb));
         assert_eq!(explicit_kind("latex"), Some(LexerKind::Latex));
+        assert_eq!(explicit_kind("matlab"), Some(LexerKind::Matlab));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }
