@@ -1268,7 +1268,7 @@
   bcrypt-pbkdf・blowfish・pkcs5・scrypt・salsa20 を追加。RSA/ECDSA/Ed25519 の
   鍵材料変換のため rsa・ed25519-dalek・p256/p384/p521、従来 PEM/PBES1 復号のため
   aes・cbc・des・rc2・md-5・md2・sha1・rc4、PEM 解析のため base64・zeroize、ハッシュ化
-  ホスト名の @cert-authority 照合のため hmac を直接依存に追加）。
+  ホスト名の @cert-authority/@revoked 照合のため hmac を直接依存に追加）。
   専用シングルスレッドランタイムを
   セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
   初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
@@ -1322,17 +1322,21 @@
   拒否し、パスワードはエラー/ログに含めない。Pageant は未対応
 - ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応、russh の hash-sha1
   フィーチャー有効）と照合し、一致した鍵のみ許可する。変更された鍵・読み取り不能/
-  破損した known_hosts は常に接続を拒否し、エラーに鍵種別・SHA256 フィンガー
-  プリント・known_hosts パスを表示する。サーバーがホスト証明書を提示した場合は
-  平文ホスト鍵の known_hosts 照合や TOFU へフォールバックせず、ホストに一致する
-  @cert-authority エントリの CA 鍵（ハッシュ化ホスト名対応、HMAC-SHA1 は hmac
-  クレート）による署名検証、有効期間 [valid_after, valid_before) の現在時刻照合、
-  ホスト証明書種別（CertType::Host）、ホスト principal（空 principals は全ホスト
-  有効、指定時は完全一致）、未知の critical options の拒否をすべて満たす場合のみ
-  接続を許可する（ssh-key の Certificate::verify_signature と known_hosts パーサ
-  を使用）。CA 不一致・署名不正・期限切れ/未到来・principal 不一致・critical
-  options 付き・非ホスト証明書・@cert-authority なしは鍵種別とフィンガープリントを
-  含む明確なエラーで拒否し、known_hosts は変更しない。@revoked マーカーは未解釈。
+  破損した known_hosts・不明なマーカーや壊れた行は常に接続を拒否し、エラーに
+  鍵種別・SHA256 フィンガープリント・known_hosts パスを表示する。@revoked エントリ
+  （ハッシュ化ホスト名・ワイルドカード・否定・ブラケット付きポート指定に対応）に
+  一致するホスト鍵は、既知ホスト一致や @cert-authority 検証より優先して拒否し、
+  TOFU チャレンジを返さず known_hosts も変更しない。ホスト証明書では証明書の
+  公開鍵と署名 CA 鍵の双方を @revoked と照合する。サーバーがホスト証明書を提示
+  した場合は平文ホスト鍵の known_hosts 照合や TOFU へフォールバックせず、ホストに
+  一致する @cert-authority エントリの CA 鍵（ハッシュ化ホスト名対応、HMAC-SHA1 は
+  hmac クレート）による署名検証、有効期間 [valid_after, valid_before) の現在時刻
+  照合、ホスト証明書種別（CertType::Host）、ホスト principal（空 principals は
+  全ホスト有効、指定時は完全一致）、未知の critical options の拒否をすべて満たす
+  場合のみ接続を許可する（ssh-key の Certificate::verify_signature と known_hosts
+  パーサを使用）。CA 不一致・署名不正・期限切れ/未到来・principal 不一致・
+  critical options 付き・非ホスト証明書・@cert-authority なしは鍵種別と
+  フィンガープリントを含む明確なエラーで拒否し、known_hosts は変更しない。
   未知のホスト鍵は自動学習せず、UI の確認
   ダイアログで鍵種別・SHA256 フィンガープリント・known_hosts パスを提示し、
   ユーザーが明示的に承認した場合のみ known_hosts に追記して接続する（TOFU）。
@@ -1351,7 +1355,8 @@
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
   暗号化鍵の復号を含む）・OpenSSH ユーザー証明書（-cert.pub 形式）・ssh-agent 認証
   （証明書 identity を含む）に対応。ホスト証明書は known_hosts の @cert-authority で
-  検証し、@revoked は未対応。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
+  検証し、@revoked の鍵（ホスト証明書の署名 CA 鍵を含む）は拒否する。不明なマーカー
+  や壊れた known_hosts も拒否する。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
   未対応。Pageant は未対応。ダウンロードは 64 MiB まで
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
@@ -1386,7 +1391,9 @@
   SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
   フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
   変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険
-  ホスト名拒否、Unix パーミッション）・ユーザー証明書ファイルの読み込み/明示
+  ホスト名拒否、Unix パーミッション）・known_hosts の @revoked 拒否（平文鍵・
+  ハッシュ化ホスト名・ワイルドカード/否定/ポート指定・証明書鍵/CA 鍵の revoked・
+  TOFU 不発と known_hosts 不変・不明マーカー拒否）・ユーザー証明書ファイルの読み込み/明示
   指定/暗号化鍵との併用/不一致・非ユーザー証明書・壊れた証明書の拒否・
   ホスト証明書の @cert-authority 検証（一致・ハッシュ化ホスト名・ワイルドカード/
   否定・ポート指定・未信頼 CA・平文鍵エントリ非流用・期限切れ・principal 不一致・

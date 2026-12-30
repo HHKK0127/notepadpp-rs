@@ -62,7 +62,7 @@ rc4 = "0.2"
 md-5 = "0.11"
 md2 = "0.11"
 sha1 = "0.11"
-# HMAC-SHA1 for hashed hostnames in known_hosts @cert-authority entries.
+# HMAC-SHA1 for hashed hostnames in known_hosts (@cert-authority/@revoked).
 hmac = "0.13"
 zeroize = "1"
 # TLS for FTPS (explicit TLS on control and data connections). Uses the same

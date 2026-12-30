@@ -24,14 +24,17 @@
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
 //! hashed hostnames because the `hash-sha1` feature is enabled). Changed host
-//! keys and unreadable `known_hosts` files are always rejected. A server host
-//! certificate is accepted only when signed by a CA key listed in a matching
-//! `@cert-authority` entry, within its validity window, for a matching host
-//! principal, without unknown critical options; host certificates are never
-//! learned through TOFU. `connect` keeps strict verification (unknown host
-//! keys are rejected and must be added manually), while `connect_interactive`
-//! returns an unknown host key as a [`HostKeyChallenge`] so the UI can show its
-//! SHA256 fingerprint and key type and only append it to `known_hosts` after
+//! keys and unreadable or malformed `known_hosts` files are always rejected.
+//! Keys matching a `@revoked` entry (including the signing CA key of a host
+//! certificate) are rejected before any known-key or `@cert-authority`
+//! match, without offering TOFU. A server host certificate is accepted only
+//! when signed by a CA key listed in a matching `@cert-authority` entry,
+//! within its validity window, for a matching host principal, without unknown
+//! critical options; host certificates are never learned through TOFU.
+//! `connect` keeps strict verification (unknown host keys are rejected and
+//! must be added manually), while `connect_interactive` returns an unknown
+//! host key as a [`HostKeyChallenge`] so the UI can show its SHA256
+//! fingerprint and key type and only append it to `known_hosts` after
 //! explicit user approval.
 
 use std::borrow::Cow;
@@ -48,7 +51,7 @@ use russh::client::{Config as SshConfig, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::certificate::CertType;
-use russh::keys::ssh_key::known_hosts::{HostPatterns, KnownHosts, Marker};
+use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
 use russh::keys::{
     Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
     PublicKeyOrCertificate, check_known_hosts_path, load_secret_key,
@@ -1232,6 +1235,26 @@ fn changed_host_key_message(info: &HostKeyInfo, line: usize) -> String {
     )
 }
 
+fn revoked_host_key_message(info: &HostKeyInfo) -> String {
+    format!(
+        "Host key verification failed: server key {} for {}:{} is marked @revoked in {}",
+        host_key_label(info),
+        info.host,
+        info.port,
+        info.known_hosts_path.display()
+    )
+}
+
+fn revoked_ca_key_message(info: &HostKeyInfo) -> String {
+    format!(
+        "Host key verification failed: CA key {} for host certificate {}:{} is marked @revoked in {}",
+        host_key_label(info),
+        info.host,
+        info.port,
+        info.known_hosts_path.display()
+    )
+}
+
 /// Client handler that verifies the server host key against `known_hosts`.
 struct KnownHostsHandler {
     host: String,
@@ -1349,26 +1372,18 @@ fn validate_host_certificate_at(
             "Host key verification failed: host certificate for {host}:{port} has unsupported critical options"
         )));
     }
-    ensure_known_hosts_path_accessible(known_hosts_path)?;
-    let contents = match std::fs::read_to_string(known_hosts_path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(SftpClientError(format!(
-                "Cannot read known_hosts file {}: {error}",
-                known_hosts_path.display()
-            )));
-        }
-    };
+    let entries = read_known_hosts_entries(host, port, &public_key, known_hosts_path)?;
+    if is_revoked_key(&entries, host, port, &public_key) {
+        return Err(SftpClientError(revoked_host_key_message(&info)));
+    }
+    let ca_public_key = PublicKey::new(certificate.signature_key().clone(), "");
+    let ca_info = host_key_info(host, port, &ca_public_key, known_hosts_path);
+    if is_revoked_key(&entries, host, port, &ca_public_key) {
+        return Err(SftpClientError(revoked_ca_key_message(&ca_info)));
+    }
 
     let mut ca_keys = Vec::new();
-    for entry in KnownHosts::new(&contents) {
-        let entry = entry.map_err(|error| {
-            SftpClientError(format!(
-                "Host key verification failed for {host}:{port} ({}): {error}",
-                host_key_label(&info)
-            ))
-        })?;
+    for entry in &entries {
         if entry.marker() == Some(&Marker::CertAuthority)
             && known_hosts_patterns_match(entry.host_patterns(), host, port)
         {
@@ -1386,12 +1401,6 @@ fn validate_host_certificate_at(
         .iter()
         .any(|ca_key| ca_key.key_data() == certificate.signature_key())
     {
-        let ca_info = host_key_info(
-            host,
-            port,
-            &PublicKey::new(certificate.signature_key().clone(), ""),
-            known_hosts_path,
-        );
         return Err(SftpClientError(format!(
             "Host key verification failed: host certificate for {host}:{port} was signed by an untrusted CA key {}",
             host_key_label(&ca_info)
@@ -1510,17 +1519,69 @@ fn ensure_known_hosts_path_accessible(known_hosts_path: &Path) -> Result<(), Sft
     Ok(())
 }
 
+/// Read and parse every entry of `known_hosts_path`, treating a missing file
+/// as empty. Unreadable files, unknown markers and malformed lines are errors
+/// that include the presented key details.
+fn read_known_hosts_entries(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    known_hosts_path: &Path,
+) -> Result<Vec<Entry>, SftpClientError> {
+    ensure_known_hosts_path_accessible(known_hosts_path)?;
+    let contents = match std::fs::read_to_string(known_hosts_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(SftpClientError(format!(
+                "Cannot read known_hosts file {}: {error}",
+                known_hosts_path.display()
+            )));
+        }
+    };
+    let info = host_key_info(host, port, key, known_hosts_path);
+    let mut entries = Vec::new();
+    for entry in KnownHosts::new(&contents) {
+        let entry = entry.map_err(|error| {
+            SftpClientError(format!(
+                "Host key verification failed for {host}:{port} ({}): {}: {error}",
+                host_key_label(&info),
+                known_hosts_path.display()
+            ))
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Whether `key` matches a `@revoked` entry for `host:port`.
+///
+/// Host patterns use the same matching rules as `@cert-authority` entries
+/// (plain, wildcard, negation, bracketed port and hashed hostnames).
+fn is_revoked_key(entries: &[Entry], host: &str, port: u16, key: &PublicKey) -> bool {
+    entries.iter().any(|entry| {
+        entry.marker() == Some(&Marker::Revoked)
+            && known_hosts_patterns_match(entry.host_patterns(), host, port)
+            && entry.public_key().key_data() == key.key_data()
+    })
+}
+
 /// Classify `key` against the entries for `host:port` in `known_hosts_path`.
 ///
-/// Unreadable files, non-file paths and malformed known_hosts entries remain
-/// errors with the same wording as the original strict verifier.
+/// Unreadable files, non-file paths, unknown markers and malformed known_hosts
+/// entries remain errors with the same wording as the original strict verifier.
+/// A `@revoked` match always rejects before any known-key match is considered.
 fn classify_known_host_key(
     host: &str,
     port: u16,
     key: &PublicKey,
     known_hosts_path: &Path,
 ) -> Result<KnownHostKeyStatus, SftpClientError> {
-    ensure_known_hosts_path_accessible(known_hosts_path)?;
+    let entries = read_known_hosts_entries(host, port, key, known_hosts_path)?;
+    if is_revoked_key(&entries, host, port, key) {
+        let info = host_key_info(host, port, key, known_hosts_path);
+        return Err(SftpClientError(revoked_host_key_message(&info)));
+    }
     match check_known_hosts_path(host, port, key, known_hosts_path) {
         Ok(true) => Ok(KnownHostKeyStatus::Match),
         Ok(false) => Ok(KnownHostKeyStatus::Unknown),
@@ -2024,6 +2085,200 @@ mod tests {
         let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
         assert!(challenge.trust().is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn revoked_host_key_takes_precedence_and_never_offers_tofu() {
+        let original = format!(
+            "@revoked example.test ssh-ed25519 {ED25519_KEY_A}\n\
+             example.test ssh-ed25519 {ED25519_KEY_A}\n"
+        );
+        let path = temp_known_hosts("revoked-plain", &original);
+        let key = parse_key(ED25519_KEY_A);
+        let info = host_key_info("example.test", 22, &key, &path);
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        assert!(error.contains("ssh-ed25519"), "{error}");
+        assert!(error.contains(&info.fingerprint_sha256), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(!error.contains("unknown server key"), "{error}");
+
+        // Even the interactive handler must reject without storing a challenge.
+        let slot = Arc::new(Mutex::new(None));
+        let mut handler = KnownHostsHandler {
+            host: "example.test".to_string(),
+            port: 22,
+            known_hosts_path: path.clone(),
+            allow_unknown_challenge: true,
+            challenge: Arc::clone(&slot),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(handler.check_server_key(
+            &PublicKeyOrCertificate::PublicKey {
+                key: key.clone(),
+                hash_alg: None,
+            },
+        ));
+        assert!(result.is_err());
+        assert!(slot.lock().unwrap().is_none());
+
+        // Trusting a revoked key is also rejected without modifying the file.
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        assert!(challenge.trust().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn matches_revoked_entries_with_hashed_hostnames_wildcards_negation_and_ports() {
+        const HASHED_PATTERNS: &str =
+            "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak=";
+        const HASHED_KEY: &str =
+            "AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+
+        let hashed_key = parse_key(HASHED_KEY);
+        let path = temp_known_hosts(
+            "revoked-hashed",
+            &format!("@revoked {HASHED_PATTERNS} ssh-ed25519 {HASHED_KEY}\n"),
+        );
+        let error = verify_known_host_key("example.com", 22, &hashed_key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        assert!(
+            error.contains(&hashed_key.fingerprint(HashAlg::Sha256).to_string()),
+            "{error}"
+        );
+        let other_error = verify_known_host_key("other.com", 22, &hashed_key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(other_error.contains("unknown server key"), "{other_error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let key = parse_key(ED25519_KEY_A);
+        let path = temp_known_hosts(
+            "revoked-wildcard",
+            &format!("@revoked *.example.test,!good.example.test ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        let error = verify_known_host_key("bad.example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        let error = verify_known_host_key("good.example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        assert!(!error.contains("is marked @revoked"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "revoked-port",
+            &format!("@revoked [example.test]:2222 ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        let error = verify_known_host_key("example.test", 2222, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        assert!(!error.contains("is marked @revoked"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A plain host entry matches port 22 only, matching existing lookup.
+        let path = temp_known_hosts(
+            "revoked-plain-port",
+            &format!("@revoked example.test ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        let error = verify_known_host_key("example.test", 2222, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_unknown_known_hosts_markers_without_writing() {
+        let original = format!("@unsupported example.test ssh-ed25519 {ED25519_KEY_A}\n");
+        let path = temp_known_hosts("unknown-marker", &original);
+        let key = parse_key(ED25519_KEY_A);
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Host key verification failed"), "{error}");
+        assert!(error.contains("SHA256:"), "{error}");
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        assert!(challenge.trust().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_host_certificates_when_certificate_or_ca_key_is_revoked() {
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let host_key = test_private_key(TEST_ECDSA_KEY);
+        let certificate = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["example.test"],
+            100,
+            200,
+            None,
+        );
+
+        let mut contents = certificate_authority_line("example.test", &ca_key);
+        contents.push_str("@revoked example.test ");
+        contents.push_str(&ca_key.public_key().to_openssh().unwrap());
+        contents.push('\n');
+        let path = temp_known_hosts("cert-revoked-ca", &contents);
+        let error = validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        assert!(error.contains("CA key"), "{error}");
+        assert!(error.contains("ssh-ed25519"), "{error}");
+        assert!(
+            error.contains(&ca_key.public_key().fingerprint(HashAlg::Sha256).to_string()),
+            "{error}"
+        );
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let mut contents = certificate_authority_line("example.test", &ca_key);
+        contents.push_str("@revoked example.test ");
+        contents.push_str(&host_key.public_key().to_openssh().unwrap());
+        contents.push('\n');
+        let path = temp_known_hosts("cert-revoked-key", &contents);
+        let error = validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        assert!(error.contains("ecdsa-sha2-nistp256"), "{error}");
+        assert!(
+            error.contains(
+                &host_key
+                    .public_key()
+                    .fingerprint(HashAlg::Sha256)
+                    .to_string()
+            ),
+            "{error}"
+        );
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

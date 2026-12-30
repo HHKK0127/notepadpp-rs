@@ -7,8 +7,10 @@
 //! passphrase-protected), OpenSSH user certificate (sibling `-cert.pub` or
 //! explicit certificate path), or ssh-agent authentication (including
 //! certificate identities) and verifies the server host key against
-//! `~/.ssh/known_hosts` before authenticating. Host certificates are trusted
-//! only through matching `@cert-authority` entries. Strict connect rejects
+//! `~/.ssh/known_hosts` before authenticating. Keys matching a `@revoked`
+//! entry (including a host certificate's signing CA key) are always rejected,
+//! and host certificates are trusted only through matching `@cert-authority`
+//! entries. Strict connect rejects
 //! unknown host keys; interactive connect returns a challenge so the caller
 //! can show the fingerprint and trust it (TOFU) only on explicit user
 //! confirmation. FTPS verifies the server certificate and host name by default
