@@ -1078,9 +1078,10 @@
 
 ```text
 実装内容
-- View メニュー「Remote Files」の内蔵ブラウザで FTP（平文）、FTPS（明示的 TLS）と
-  SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 / ssh-agent 認証）を選択可能。
-  クイック接続はプロトコル切替で既定ポート（FTP 21 / FTPS 21 / SFTP 22）を設定しつつ、
+- View メニュー「Remote Files」の内蔵ブラウザで FTP（平文）、FTPS（明示的 TLS /
+  暗黙的 TLS）と SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 / ssh-agent 認証）を
+  選択可能。クイック接続はプロトコル切替で既定ポート（FTP 21 / FTPS 明示 21 /
+  FTPS 暗黙 990 / SFTP 22）を設定しつつ、
   カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
   （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
   証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）を
@@ -1094,22 +1095,25 @@
   use_ssh_agent=false・空の CA パス・accept_invalid_certs=false として読む。
   壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
   ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
-  維持し、それ以外は既定値（ポート 21/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
+  維持し、それ以外は既定値（ポート 21/990/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
   と ssh-agent トグルは認証情報として扱い、空欄・オフなら常にパスワード認証
   （既存プロファイルの鍵パス・パスフレーズ・agent 指定は引き継がない）。
   パスフレーズは入力値を trim せずそのまま保持する。認証方法は鍵ファイルパス >
   ssh-agent トグル > パスワードの優先順位（両方指定時は鍵ファイルを優先）。
   不正なポート（1..=65535 外・数値以外）、不正な remote_dir、制御文字・
-  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス/CA 証明書パス、FTP/FTPS での
-  鍵ファイル指定・鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
+  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス/CA 証明書パス、FTP/FTPS（明示・
+  暗黙）での鍵ファイル指定・鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
   ca_cert_path/accept_invalid_certs 指定は保存・接続前に拒否する。鍵ファイルと
   CA 証明書の存在・読み込み可否は接続時に確認する（プロファイル一覧からの
   直接接続でも FTP/FTPS の鍵パス/パスフレーズ/agent 指定や TLS オプションの
-  不正な組み合わせは接続 API が拒否する）
+  不正な組み合わせは接続 API が拒否する。暗黙的 TLS も TLS オプション検証の対象）
 - FTPS は明示的 TLS（RFC 4217: 平文バナー → AUTH TLS → 制御接続 TLS ハンドシェイク →
-  PBSZ 0 → PROT P → USER/PASS を TLS 上で送信）に対応し、データ接続
-  （LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
-  フォールバックなし）。暗黙的 TLS（ポート 990）とクライアント証明書認証は未対応。
+  PBSZ 0 → PROT P → USER/PASS を TLS 上で送信）と暗黙的 TLS（既定ポート 990:
+  接続直後に TLS ハンドシェイク → TLS 上のバナー → USER/PASS。暗黙的 TLS では
+  AUTH TLS/PBSZ/PROT を送信せず、サーバー側の PBSZ 0/PROT P 前提に従う）に対応し、
+  データ接続（LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
+  フォールバックなし）。プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
+  （ftps_implicit/ftps-implicit も読込可）。クライアント証明書認証は未対応。
   平文 FTP と FTPS は同じ FtpSession 実装・同じ一覧/転送/削除/mkdir/rmdir・
   パス検証・タイムアウト（接続 15 秒・操作 30 秒）・応答行長 8 KiB/継続行 100 行・
   一覧 10 万行・ダウンロード 64 MiB の上限を共有する。TLS は rustls 0.23
@@ -1203,14 +1207,15 @@
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
   未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant は未対応。
   ダウンロードは 64 MiB まで
-- FTPS は明示的 TLS の制御/データ接続に対応し、既定で証明書とホスト名を検証する
-  （カスタム CA は ca_cert_path、検証無効は accept_invalid_certs のみ）。
-  暗黙的 TLS（990）、クライアント証明書認証、PROT C（平文データ）、
+- FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
+  ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
+  のみ）。クライアント証明書認証、PROT C（平文データ）、
   証明書失効確認（CRL/OCSP）の対話的取得は未対応。FTP は平文も引き続き選択できる。
   クラウドは設定の Cloud settings path のみで、Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
-  モック FTP/FTPS サーバー（自己署名テスト証明書、AUTH TLS・PBSZ・PROT P・
-  TLS データ接続、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
+  モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
+  PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・TLS データ接続と AUTH TLS/PBSZ/
+  PROT/FEAT 不送出、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
   AUTH TLS 拒否、平文 FTP 回帰）で
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
@@ -1222,7 +1227,8 @@
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP/FTPS での鍵パス/パスフレーズ/agent 拒否・
-  パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・
+  パスワード/パスフレーズ非漏洩・Debug マスク・暗黙的 TLS の CA 検証/検証失敗/
+  SFTP 資格情報拒否・パス処理・FTP 一覧パース・
   SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
   フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
   変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険

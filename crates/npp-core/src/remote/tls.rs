@@ -1,4 +1,5 @@
-//! TLS support for explicit FTPS (AUTH TLS / PROT P).
+//! TLS support for explicit FTPS (AUTH TLS / PROT P) and implicit FTPS
+//! (TLS from connect on port 990).
 //!
 //! Certificate verification is enabled by default. The trust store combines
 //! the platform root store with the bundled Mozilla root set; a profile may add

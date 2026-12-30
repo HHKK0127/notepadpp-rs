@@ -351,7 +351,8 @@ impl NotepadApp {
     }
 
     /// Switch the quick-connect protocol, following the protocol default port
-    /// (FTP 21 / SFTP 22) while keeping a user-entered custom port.
+    /// (FTP 21 / explicit FTPS 21 / implicit FTPS 990 / SFTP 22) while keeping
+    /// a user-entered custom port.
     pub(super) fn remote_switch_protocol(
         &mut self,
         protocol: npp_core::remote::RemoteProtocol,
@@ -611,6 +612,21 @@ impl NotepadApp {
                                 cx.listener(|this, _: &ClickEvent, _w, cx| {
                                     this.remote_switch_protocol(
                                         npp_core::remote::RemoteProtocol::Ftps,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                format!(
+                                    "{} ({})",
+                                    npp_core::remote::RemoteProtocol::Ftpsi.label(),
+                                    npp_core::remote::RemoteProtocol::Ftpsi.default_port()
+                                ),
+                                "remote-proto-ftpsi",
+                                self.remote_protocol == npp_core::remote::RemoteProtocol::Ftpsi,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_switch_protocol(
+                                        npp_core::remote::RemoteProtocol::Ftpsi,
                                         cx,
                                     );
                                 }),
@@ -1150,6 +1166,48 @@ mod tests {
             ..sftp_form("", "/", "")
         };
         let conn = safe.to_connection(None).expect("safe FTPS defaults");
+        assert_eq!(conn.ca_cert_path, "");
+        assert!(!conn.accept_invalid_certs);
+    }
+
+    #[test]
+    fn quick_connect_form_builds_implicit_ftps_connection_with_port_990() {
+        let form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftpsi,
+            ca_cert_path_text: " /etc/ssl/ca.pem ".to_string(),
+            accept_invalid_certs: true,
+            ..sftp_form("", "/", "")
+        };
+        let conn = form.to_connection(None).expect("valid implicit FTPS form");
+        assert_eq!(conn.protocol, "ftpsi");
+        assert_eq!(
+            conn.protocol_kind().unwrap(),
+            npp_core::remote::RemoteProtocol::Ftpsi
+        );
+        assert_eq!(conn.port, 990);
+        assert_eq!(conn.ca_cert_path, "/etc/ssl/ca.pem");
+        assert!(conn.accept_invalid_certs);
+
+        let key_form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftpsi,
+            key_path_text: "/home/alice/.ssh/id_ed25519".to_string(),
+            ..sftp_form("", "/", "")
+        };
+        assert!(key_form.to_connection(None).is_err());
+        let agent_form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftpsi,
+            use_ssh_agent: true,
+            ..sftp_form("", "/", "")
+        };
+        assert!(agent_form.to_connection(None).is_err());
+        let safe = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftpsi,
+            ..sftp_form("", "/", "")
+        };
+        let conn = safe
+            .to_connection(None)
+            .expect("safe implicit FTPS defaults");
+        assert_eq!(conn.port, 990);
         assert_eq!(conn.ca_cert_path, "");
         assert!(!conn.accept_invalid_certs);
     }

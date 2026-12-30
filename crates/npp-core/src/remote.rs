@@ -1,15 +1,16 @@
 //! Remote file access: FTP/FTPS/SFTP connection management.
 //!
-//! Supports connecting to FTP servers (plain and explicit FTPS with TLS on the
-//! control and data connections) and SFTP (SSH) servers, listing directories,
-//! and uploading/downloading/deleting files. SFTP uses password, private key
-//! (OpenSSH, PEM, or PKCS#8, optionally passphrase-protected), or ssh-agent
-//! authentication and verifies the server host key against
-//! `~/.ssh/known_hosts` before authenticating. Strict connect rejects unknown
-//! host keys; interactive connect returns a challenge so the caller can show
-//! the fingerprint and trust it (TOFU) only on explicit user confirmation.
-//! FTPS verifies the server certificate and host name by default (optional
-//! custom CA file or explicit verification override in the connection profile).
+//! Supports connecting to FTP servers (plain, explicit FTPS, and implicit FTPS
+//! with TLS on the control and data connections) and SFTP (SSH) servers,
+//! listing directories, and uploading/downloading/deleting files. SFTP uses
+//! password, private key (OpenSSH, PEM, or PKCS#8, optionally
+//! passphrase-protected), or ssh-agent authentication and verifies the server
+//! host key against `~/.ssh/known_hosts` before authenticating. Strict connect
+//! rejects unknown host keys; interactive connect returns a challenge so the
+//! caller can show the fingerprint and trust it (TOFU) only on explicit user
+//! confirmation. FTPS verifies the server certificate and host name by default
+//! (optional custom CA file or explicit verification override in the
+//! connection profile).
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -45,6 +46,9 @@ pub enum RemoteProtocol {
     Ftp,
     /// Explicit FTPS (AUTH TLS on the control connection, PROT P for data).
     Ftps,
+    /// Implicit FTPS (TLS handshake immediately after TCP connect, default
+    /// port 990, TLS data connections; AUTH TLS is not used).
+    Ftpsi,
     /// SFTP over SSH (password, private key or ssh-agent authentication).
     Sftp,
 }
@@ -56,6 +60,7 @@ impl RemoteProtocol {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "ftp" => Ok(Self::Ftp),
             "ftps" | "ftpes" => Ok(Self::Ftps),
+            "ftpsi" | "ftps_implicit" | "ftps-implicit" => Ok(Self::Ftpsi),
             "sftp" => Ok(Self::Sftp),
             other => Err(format!("Unsupported protocol: {other}")),
         }
@@ -66,6 +71,7 @@ impl RemoteProtocol {
         match self {
             Self::Ftp => "ftp",
             Self::Ftps => "ftps",
+            Self::Ftpsi => "ftpsi",
             Self::Sftp => "sftp",
         }
     }
@@ -75,6 +81,7 @@ impl RemoteProtocol {
         match self {
             Self::Ftp => "FTP",
             Self::Ftps => "FTPS",
+            Self::Ftpsi => "FTPS (implicit)",
             Self::Sftp => "SFTP",
         }
     }
@@ -83,8 +90,20 @@ impl RemoteProtocol {
     pub fn default_port(self) -> u16 {
         match self {
             Self::Ftp | Self::Ftps => 21,
+            Self::Ftpsi => 990,
             Self::Sftp => 22,
         }
+    }
+
+    /// Whether the protocol uses TLS on the control and data connections.
+    pub fn uses_tls(self) -> bool {
+        matches!(self, Self::Ftps | Self::Ftpsi)
+    }
+
+    /// Whether the protocol performs the TLS handshake immediately on connect
+    /// (implicit FTPS) instead of an explicit AUTH TLS upgrade.
+    pub fn is_implicit_tls(self) -> bool {
+        matches!(self, Self::Ftpsi)
     }
 }
 
@@ -99,7 +118,7 @@ pub struct RemoteConnection {
     /// Password (stored in plain text — for local-only use; consider keyring).
     pub password: String,
     pub remote_dir: String,
-    /// Protocol: "ftp", "ftps" or "sftp".
+    /// Protocol: "ftp", "ftps", "ftpsi" or "sftp".
     pub protocol: String,
     /// Optional local private key file path (OpenSSH, PEM, or PKCS#8) for
     /// SFTP public key authentication. Takes precedence over `use_ssh_agent`;
@@ -251,19 +270,21 @@ pub struct FtpSession {
     pub pwd: String,
     /// The address we connected to (for PASV 0.0.0.0 fallback).
     control_addr: Option<SocketAddr>,
-    /// Negotiated protocol (`Ftp` or `Ftps`).
+    /// Negotiated protocol (`Ftp`, `Ftps` or `Ftpsi`).
     protocol: RemoteProtocol,
     /// TLS context for the control and data connections (FTPS only).
     tls: Option<FtpTlsContext>,
 }
 
 impl FtpSession {
-    /// Connect and log in to the server. For FTPS, upgrades the control
-    /// connection with AUTH TLS, negotiates PBSZ 0 / PROT P and applies TLS to
-    /// every data connection.
+    /// Connect and log in to the server. For explicit FTPS, upgrades the
+    /// control connection with AUTH TLS and negotiates PBSZ 0 / PROT P. For
+    /// implicit FTPS, performs the TLS handshake immediately after TCP connect
+    /// (the server assumes PBSZ 0 / PROT P) and does not send AUTH TLS. Both
+    /// FTPS modes apply TLS to every data connection.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let protocol = conn.protocol_kind()?;
-        let tls_context = if protocol == RemoteProtocol::Ftps {
+        let tls_context = if protocol.uses_tls() {
             Some(tls::build_context(
                 &conn.host,
                 &conn.ca_cert_path,
@@ -286,20 +307,28 @@ impl FtpSession {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let control_addr = target; // save for PASV 0.0.0.0 fallback
+        let control_stream = match (protocol, tls_context.as_ref()) {
+            (RemoteProtocol::Ftpsi, Some(context)) => {
+                tls::wrap_tls(stream, context, "FTPS control TLS handshake")?
+            }
+            _ => FtpStream::plain(stream),
+        };
         let mut session = FtpSession {
-            reader: BufReader::new(FtpStream::plain(stream)),
+            reader: BufReader::new(control_stream),
             authenticated: false,
             pwd: "/".to_string(),
             control_addr: Some(control_addr),
             protocol,
             tls: tls_context.clone(),
         };
-        // Read the plaintext banner (explicit FTPS starts in plaintext).
+        // Read the banner (for implicit FTPS it arrives inside TLS).
         let banner = session.read_response()?;
         if !banner.starts_with("220") {
             return Err(format!("Unexpected banner: {banner}"));
         }
-        if let Some(context) = tls_context.as_ref() {
+        if protocol == RemoteProtocol::Ftps
+            && let Some(context) = tls_context.as_ref()
+        {
             session.upgrade_control_to_tls(context)?;
         }
         // Login.
@@ -725,7 +754,8 @@ impl std::fmt::Debug for QuickConnectSettings {
 }
 
 /// Parse quick-connect port text. Empty text means the protocol's default
-/// port (FTP 21 / FTPS 21 / SFTP 22); non-empty text must be `1..=65535`.
+/// port (FTP 21 / explicit FTPS 21 / implicit FTPS 990 / SFTP 22); non-empty
+/// text must be `1..=65535`.
 pub fn parse_remote_port(protocol: RemoteProtocol, value: &str) -> Result<u16, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -832,7 +862,7 @@ pub fn validate_tls_options(
     ca_cert_path_text: &str,
 ) -> Result<(bool, String), String> {
     let ca_cert_path = normalize_ca_cert_path(ca_cert_path_text)?;
-    if protocol != RemoteProtocol::Ftps {
+    if !protocol.uses_tls() {
         if accept_invalid_certs {
             return Err(
                 "Disabling TLS certificate verification is only supported for FTPS".to_string(),
@@ -848,7 +878,8 @@ pub fn validate_tls_options(
 /// Port field text after switching the quick-connect protocol.
 ///
 /// Empty fields and the previous protocol's default port follow the new
-/// protocol default (FTP 21 / FTPS 21 / SFTP 22); a custom port is kept.
+/// protocol default (FTP 21 / explicit FTPS 21 / implicit FTPS 990 / SFTP 22);
+/// a custom port is kept.
 pub fn port_text_after_protocol_switch(
     current_text: &str,
     previous: RemoteProtocol,
@@ -866,7 +897,7 @@ pub fn port_text_after_protocol_switch(
 ///
 /// Empty port/remote_dir fields keep the matching existing profile's values
 /// (same name and protocol) and otherwise fall back to protocol defaults
-/// (port 21/22, remote directory `/`). Non-empty fields are validated and
+/// (port 21/990/22, remote directory `/`). Non-empty fields are validated and
 /// override any existing profile value.
 ///
 /// The key file field is a credential like the password: empty text always
@@ -969,7 +1000,8 @@ fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, St
 }
 
 impl RemoteSession {
-    /// Connect using the profile's protocol ("ftp", "ftps" or "sftp").
+    /// Connect using the profile's protocol ("ftp", "ftps", "ftpsi" or
+    /// "sftp").
     ///
     /// Key file paths are validated on every connection path; FTP/FTPS profiles
     /// with a key path, key passphrase or ssh-agent authentication are rejected
@@ -977,7 +1009,9 @@ impl RemoteSession {
     /// keys are rejected and never learned automatically.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         match validate_remote_profile(conn)? {
-            RemoteProtocol::Ftp | RemoteProtocol::Ftps => FtpSession::connect(conn).map(Self::Ftp),
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps | RemoteProtocol::Ftpsi => {
+                FtpSession::connect(conn).map(Self::Ftp)
+            }
             RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
         }
     }
@@ -991,8 +1025,10 @@ impl RemoteSession {
     /// like [`Self::connect`].
     pub fn connect_interactive(conn: &RemoteConnection) -> Result<RemoteConnectOutcome, String> {
         match validate_remote_profile(conn)? {
-            RemoteProtocol::Ftp | RemoteProtocol::Ftps => FtpSession::connect(conn)
-                .map(|session| RemoteConnectOutcome::Connected(Self::Ftp(session))),
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps | RemoteProtocol::Ftpsi => {
+                FtpSession::connect(conn)
+                    .map(|session| RemoteConnectOutcome::Connected(Self::Ftp(session)))
+            }
             RemoteProtocol::Sftp => match SftpSession::connect_interactive(conn)? {
                 SftpConnectOutcome::Connected(session) => {
                     Ok(RemoteConnectOutcome::Connected(Self::Sftp(session)))
@@ -1825,42 +1861,80 @@ mod tests {
 
     #[test]
     fn ftps_protocol_selection_ports_and_tls_options() {
-        use RemoteProtocol::{Ftp, Ftps, Sftp};
+        use RemoteProtocol::{Ftp, Ftps, Ftpsi, Sftp};
         assert_eq!(RemoteProtocol::parse("ftps").unwrap(), Ftps);
         assert_eq!(RemoteProtocol::parse(" FTPS ").unwrap(), Ftps);
         assert_eq!(RemoteProtocol::parse("ftpes").unwrap(), Ftps);
         assert_eq!(Ftps.as_str(), "ftps");
         assert_eq!(Ftps.label(), "FTPS");
         assert_eq!(Ftps.default_port(), 21);
+        assert!(Ftps.uses_tls());
+        assert!(!Ftps.is_implicit_tls());
+        assert_eq!(RemoteProtocol::parse("ftpsi").unwrap(), Ftpsi);
+        assert_eq!(RemoteProtocol::parse(" FTPS_IMPLICIT ").unwrap(), Ftpsi);
+        assert_eq!(RemoteProtocol::parse("ftps-implicit").unwrap(), Ftpsi);
+        assert_eq!(Ftpsi.as_str(), "ftpsi");
+        assert_eq!(Ftpsi.label(), "FTPS (implicit)");
+        assert_eq!(Ftpsi.default_port(), 990);
+        assert!(Ftpsi.uses_tls());
+        assert!(Ftpsi.is_implicit_tls());
         assert_eq!(Ftp.default_port(), 21);
         assert_eq!(Sftp.default_port(), 22);
+        assert!(!Ftp.uses_tls());
+        assert!(!Sftp.uses_tls());
 
-        // Protocol switch follows default ports (FTP/FTPS both 21) and keeps
-        // custom ports.
+        // Protocol switch follows default ports (FTP/explicit FTPS 21,
+        // implicit FTPS 990, SFTP 22) and keeps custom ports.
         assert_eq!(port_text_after_protocol_switch("21", Ftp, Ftps), "21");
         assert_eq!(port_text_after_protocol_switch("", Ftp, Ftps), "21");
         assert_eq!(port_text_after_protocol_switch("21", Ftps, Sftp), "22");
         assert_eq!(port_text_after_protocol_switch("22", Sftp, Ftps), "21");
         assert_eq!(port_text_after_protocol_switch("", Ftps, Ftp), "21");
-        assert_eq!(port_text_after_protocol_switch("2121", Ftps, Ftp), "2121");
+        assert_eq!(port_text_after_protocol_switch("21", Ftps, Ftpsi), "990");
+        assert_eq!(port_text_after_protocol_switch("", Ftp, Ftpsi), "990");
+        assert_eq!(port_text_after_protocol_switch("990", Ftpsi, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch("22", Sftp, Ftpsi), "990");
+        assert_eq!(port_text_after_protocol_switch("990", Ftpsi, Ftp), "21");
+        assert_eq!(port_text_after_protocol_switch("", Ftpsi, Ftpsi), "990");
+        assert_eq!(port_text_after_protocol_switch("2121", Ftpsi, Ftp), "2121");
+        assert_eq!(port_text_after_protocol_switch("2121", Ftp, Ftpsi), "2121");
 
-        // Quick-connect defaults for FTPS use port 21 and reject SSH key auth.
+        // Quick-connect defaults for FTPS use port 21/990 and reject SSH key auth.
         let settings = resolve_quick_connect_settings(Ftps, "", "", "", "", false, None).unwrap();
         assert_eq!(settings.port, 21);
         assert_eq!(settings.remote_dir, "/");
         assert_eq!(parse_remote_port(Ftps, "").unwrap(), 21);
+        let implicit_settings =
+            resolve_quick_connect_settings(Ftpsi, "", "", "", "", false, None).unwrap();
+        assert_eq!(implicit_settings.port, 990);
+        assert_eq!(implicit_settings.remote_dir, "/");
+        assert_eq!(parse_remote_port(Ftpsi, "").unwrap(), 990);
         assert!(
             resolve_quick_connect_settings(Ftps, "21", "/", "/home/u/id", "", false, None).is_err()
         );
         assert!(resolve_quick_connect_settings(Ftps, "21", "/", "", "", true, None).is_err());
+        assert!(
+            resolve_quick_connect_settings(Ftpsi, "990", "/", "/home/u/id", "", false, None)
+                .is_err()
+        );
+        assert!(resolve_quick_connect_settings(Ftpsi, "990", "/", "", "", true, None).is_err());
 
-        // TLS certificate options are FTPS-only.
+        // TLS certificate options are accepted for both FTPS modes and
+        // rejected for plain FTP/SFTP.
         assert_eq!(
             validate_tls_options(Ftps, false, "  ").unwrap(),
             (false, String::new())
         );
         assert_eq!(
             validate_tls_options(Ftps, true, " /etc/ssl/ca.pem ").unwrap(),
+            (true, "/etc/ssl/ca.pem".to_string())
+        );
+        assert_eq!(
+            validate_tls_options(Ftpsi, false, "  ").unwrap(),
+            (false, String::new())
+        );
+        assert_eq!(
+            validate_tls_options(Ftpsi, true, " /etc/ssl/ca.pem ").unwrap(),
             (true, "/etc/ssl/ca.pem".to_string())
         );
         assert!(validate_tls_options(Ftp, true, "").is_err());
@@ -1894,6 +1968,17 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
             malicious
+        );
+        let implicit = RemoteConnection {
+            protocol: "ftpsi".to_string(),
+            port: 990,
+            ..malicious.clone()
+        };
+        assert_eq!(implicit.protocol_kind().unwrap(), RemoteProtocol::Ftpsi);
+        let roundtrip = serde_json::to_string(&implicit).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            implicit
         );
         let debug = format!(
             "{:?}",
@@ -2075,6 +2160,19 @@ mod tests {
         key_b64: &'static str,
         reject_auth_tls: bool,
     ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
+        spawn_mock_ftp_server_with_mode(cert_b64, key_b64, reject_auth_tls, false)
+    }
+
+    /// Like [`spawn_mock_ftp_server`], but when `implicit_tls` is true the
+    /// server performs the TLS handshake immediately on accept, sends the
+    /// banner over TLS, protects data connections without AUTH/TLS/PBSZ/PROT
+    /// and rejects those explicit handshake commands.
+    fn spawn_mock_ftp_server_with_mode(
+        cert_b64: &'static str,
+        key_b64: &'static str,
+        reject_auth_tls: bool,
+        implicit_tls: bool,
+    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2083,14 +2181,25 @@ mod tests {
             tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
             let data_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-            let mut ctl = Some(MockControl::Plain(tcp));
+            let config = std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64));
             let mut tls_config: Option<std::sync::Arc<rustls::ServerConfig>> = None;
             let mut protected = false;
             let mut stored = Vec::new();
+            let mut ctl = if implicit_tls {
+                let tls = accept_mock_tls(tcp, config.clone())?;
+                tls_config = Some(config.clone());
+                protected = true;
+                Some(MockControl::Tls(Box::new(tls)))
+            } else {
+                Some(MockControl::Plain(tcp))
+            };
             ctl.as_mut().unwrap().write_line("220 mock ready");
             while let Some(line) = ctl.as_mut().unwrap().read_line() {
                 let upper = line.to_ascii_uppercase();
                 let verb = upper.split_whitespace().next().unwrap_or("");
+                if implicit_tls && matches!(verb, "AUTH" | "PBSZ" | "PROT" | "FEAT") {
+                    return Err(format!("unexpected explicit TLS command: {line}"));
+                }
                 match verb {
                     "AUTH" if upper == "AUTH TLS" => {
                         if reject_auth_tls {
@@ -2104,9 +2213,8 @@ mod tests {
                         let MockControl::Plain(stream) = old else {
                             return Err("control not plain".to_string());
                         };
-                        let config = std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64));
                         let tls = accept_mock_tls(stream, config.clone())?;
-                        tls_config = Some(config);
+                        tls_config = Some(config.clone());
                         ctl = Some(MockControl::Tls(Box::new(tls)));
                     }
                     "PBSZ" => ctl.as_mut().unwrap().write_line("200 PBSZ ok"),
@@ -2340,6 +2448,116 @@ mod tests {
         let error = connect_error(&conn);
         assert!(error.contains("no certificates found"), "{error}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ftpsi_profile(
+        port: u16,
+        ca_cert_path: String,
+        accept_invalid_certs: bool,
+    ) -> RemoteConnection {
+        RemoteConnection {
+            protocol: "ftpsi".to_string(),
+            port,
+            ..ftps_profile(port, ca_cert_path, accept_invalid_certs)
+        }
+    }
+
+    #[test]
+    fn implicit_ftps_connect_with_custom_ca_runs_all_operations_over_tls() {
+        let dir = ftps_temp_dir("implicit-ok");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true);
+        let quick = resolve_quick_connect_settings(
+            RemoteProtocol::Ftpsi,
+            &addr.port().to_string(),
+            "",
+            "",
+            "",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(quick.port, addr.port());
+        let conn = ftpsi_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let mut session = RemoteSession::connect(&conn).expect("implicit FTPS connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftpsi);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(files[0].size, 5);
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/stored.txt", b"uploaded").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let stored = handle.join().unwrap().unwrap();
+        assert_eq!(stored, b"uploaded");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn implicit_ftps_accept_invalid_certs_override_allows_self_signed_server() {
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true);
+        let conn = ftpsi_profile(addr.port(), String::new(), true);
+        let mut session = RemoteSession::connect(&conn).expect("insecure implicit FTPS connect");
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        session.quit();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn implicit_ftps_rejects_self_signed_hostname_mismatch_and_invalid_ca() {
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true);
+        let conn = ftpsi_profile(addr.port(), String::new(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("certificate verification failed"), "{error}");
+        assert!(error.contains("self-signed or unknown CA"), "{error}");
+        assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(error.contains("ca_cert_path"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+
+        let dir = ftps_temp_dir("implicit-wrong");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_WRONG_CERT_B64, FTPS_WRONG_KEY_B64, false, true);
+        let conn = ftpsi_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("does not match the host name"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+
+        let missing = dir.join("missing.pem");
+        let conn = ftpsi_profile(1, missing.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(
+            error.contains("Failed to read CA certificate file"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn implicit_ftps_profile_rejects_sftp_credentials() {
+        let conn = RemoteConnection {
+            key_path: "/home/u/.ssh/id_ed25519".to_string(),
+            ..ftpsi_profile(1, String::new(), false)
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("only supported for SFTP"), "{error}");
+        let conn = RemoteConnection {
+            use_ssh_agent: true,
+            ..ftpsi_profile(1, String::new(), false)
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("SSH agent"), "{error}");
     }
 
     #[test]
