@@ -718,6 +718,36 @@
   STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。
   #! は行単位トークナイザのため文書先頭以外の行頭でも行コメントとして扱う
   （上流は文書先頭のみ）
+- Erlang: LexerKind::Erlang / tokenize_erlang を追加し、erlang を langs.rs の
+  KIND_OVERRIDES で割り当てる。上流 LexErlang に従い、% コメント（DEFAULT COMMENT）、
+  %% 関数コメント（FUNCTION COMMENT）・%%% モジュールコメント（MODULE COMMENT）、
+  type3 / type4 のドキュメントヘルパー/マクロ語（DOCUMENTATION HELPER IN COMMENT /
+  DOCUMENTATION MACRO IN COMMENT）、"..." 文字列（STRING、バックスラッシュ直前に
+  よるエスケープ判定）、$c / $\n / $\\ 等の文字（CHARACTER）、'...' 引用アトム
+  （ATOM QUOTED）と @ を含む引用ノード名（NODE NAME QUOTED）、abc アトム（ATOM）、
+  node@host ノード名（NODE NAME）、Var / _ 変数（VARIABLE）、?MACRO マクロ
+  （MACRO）と ?'...' 引用マクロ（MACRO QUOTED）、#rec レコード（RECORD）と #'...'
+  引用レコード（RECORD QUOTED）、数値（NUMBER、16#FF / 2#1010 / 36#Z の基数付き、
+  小数、指数、符号付き数値）、instre1 の予約語（RESERVED WORDS）と instre2 の BIF
+  （BUILT-IN FUNCTIONS）、type1 のプリプロセッサ（PREPROCESSOR）と type2 の
+  モジュール属性（MODULE ATTRIBUTES）、foo( / foo/1 の関数名（FUNCTION NAME）、
+  mod: のモジュール名（MODULE NAME）、演算子（OPERATORS、.* / ./ / .\ / .^ / .'
+  のドット結合を含む）を色分けする。不正な基数・基数直後の不正桁・不完全な指数・
+  後にマクロ/レコードが続かない ? / # は Error（UNKNOWN: ERROR）にする。
+  複数行の文字列・引用アトム・引用マクロ・引用レコードは LexState::erlang_quote
+  （ErlangQuoteState）で次行へ持ち越し、reset_embedded_code_state でクリアする。
+  TokenKind に CommentFunction / CommentModule / Atom / AtomQuoted / Record /
+  RecordQuoted / NodeName / NodeNameQuoted / FunctionName / MacroQuoted を追加し、
+  style_names() を erlang の実スタイル名へ解決させる。Comment の style_names() 末尾に
+  DEFAULT COMMENT、Error の末尾に UNKNOWN: ERROR を追加する。npp-ui::markdown_preview
+  のフォールバック色にも新規トークンを追加する。
+  残差: 上流の折りたたみ（fold）は対象外。単独の + / - は上流が演算子スタイルにしない
+  箇所も本移植では Operator とし、1.0e-3 のような符号付き 1 桁指数は上流の指数符号
+  スキップの癖を再現せず数値として扱う。%%/%%% コメントの @... 検出と {@macro}
+  の } までの範囲は上流の文字走査の癖を単純化し、@ 含む引用アトムの複数 @ や先行
+  @ の切り詰め、foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする。
+  未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
+  字句スタイルで出力し erlang_quote を持ち越す
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -748,7 +778,7 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
@@ -756,6 +786,8 @@
   MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
+  Erlang は折りたたみを未対応とし、単独の + / -、符号付き指数、@... 検出の一部の
+  上流の癖を単純化している。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界

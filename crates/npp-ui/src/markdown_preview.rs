@@ -2506,6 +2506,15 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::ShortCommand => 0xAA6600,
         TokenKind::SpecialChar => 0xAAAA00,
         TokenKind::CommandOptionalArgument => 0xFF9900,
+        TokenKind::CommentFunction | TokenKind::CommentModule => 0x3F5FBF,
+        TokenKind::Atom => 0x7F7F00,
+        TokenKind::AtomQuoted => 0x7F7F00,
+        TokenKind::Record => 0x7F7F00,
+        TokenKind::RecordQuoted => 0x7F7F00,
+        TokenKind::NodeName => 0x007F7F,
+        TokenKind::NodeNameQuoted => 0x007F7F,
+        TokenKind::FunctionName => 0x00007F,
+        TokenKind::MacroQuoted => 0x7F007F,
         TokenKind::Default => default_rgb,
     }
 }
@@ -3909,6 +3918,19 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::LiteralString, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Operator2, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Continuation, 0), 0x008000);
+        assert_eq!(
+            fallback_token_color(TokenKind::CommentFunction, 0),
+            0x3F5FBF
+        );
+        assert_eq!(fallback_token_color(TokenKind::CommentModule, 0), 0x3F5FBF);
+        assert_eq!(fallback_token_color(TokenKind::Atom, 0), 0x7F7F00);
+        assert_eq!(fallback_token_color(TokenKind::AtomQuoted, 0), 0x7F7F00);
+        assert_eq!(fallback_token_color(TokenKind::Record, 0), 0x7F7F00);
+        assert_eq!(fallback_token_color(TokenKind::RecordQuoted, 0), 0x7F7F00);
+        assert_eq!(fallback_token_color(TokenKind::NodeName, 0), 0x007F7F);
+        assert_eq!(fallback_token_color(TokenKind::NodeNameQuoted, 0), 0x007F7F);
+        assert_eq!(fallback_token_color(TokenKind::FunctionName, 0), 0x00007F);
+        assert_eq!(fallback_token_color(TokenKind::MacroQuoted, 0), 0x7F007F);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
         assert_eq!(fallback_token_color(TokenKind::Param, 0), 0x008080);
         assert_eq!(fallback_token_color(TokenKind::Scalar, 0), 0xFF8040);

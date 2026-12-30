@@ -286,6 +286,26 @@ pub enum TokenKind {
     SpecialChar,
     /// A LaTeX optional command argument (`[12pt]`).
     CommandOptionalArgument,
+    /// An Erlang function comment header (`%% ...`).
+    CommentFunction,
+    /// An Erlang module comment header (`%%% ...`).
+    CommentModule,
+    /// An Erlang unquoted atom (`abc`).
+    Atom,
+    /// An Erlang quoted atom (`'abc def'`).
+    AtomQuoted,
+    /// An Erlang record name (`#rec`).
+    Record,
+    /// An Erlang quoted record name (`#'rec name'`).
+    RecordQuoted,
+    /// An Erlang node name (`node@host`).
+    NodeName,
+    /// An Erlang quoted node name (`'node@host'`).
+    NodeNameQuoted,
+    /// An Erlang function name (`foo(` / `foo/1`).
+    FunctionName,
+    /// An Erlang quoted macro name (`?'MACRO'`).
+    MacroQuoted,
 }
 
 impl TokenKind {
@@ -459,7 +479,7 @@ impl TokenKind {
             TokenKind::DoubleQuoteString => &["DOUBLE QUOTE STRING", "STRING"],
             TokenKind::Uri => &["URI"],
             TokenKind::CompactIri => &["COMPACT IRI"],
-            TokenKind::Error => &["ERROR", "SYNTAX ERROR"],
+            TokenKind::Error => &["ERROR", "SYNTAX ERROR", "UNKNOWN: ERROR"],
             TokenKind::Table => &["TABLE"],
             TokenKind::Key => &["KEY"],
             TokenKind::Datetime => &["DATETIME"],
@@ -469,7 +489,12 @@ impl TokenKind {
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::Operator2 => &["OPERATOR2", "OPERATOR"],
             TokenKind::Continuation => &["CONTINUATION"],
-            TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
+            TokenKind::Comment => &[
+                "COMMENT",
+                "COMMENT BLOCK",
+                "BLOCK COMMENT",
+                "DEFAULT COMMENT",
+            ],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
@@ -594,6 +619,16 @@ impl TokenKind {
             TokenKind::ShortCommand => &["SHORT COMMAND"],
             TokenKind::SpecialChar => &["SPECIAL CHAR"],
             TokenKind::CommandOptionalArgument => &["COMMAND OPTIONAL ARGUMENT"],
+            TokenKind::CommentFunction => &["FUNCTION COMMENT"],
+            TokenKind::CommentModule => &["MODULE COMMENT"],
+            TokenKind::Atom => &["ATOM"],
+            TokenKind::AtomQuoted => &["ATOM QUOTED"],
+            TokenKind::Record => &["RECORD"],
+            TokenKind::RecordQuoted => &["RECORD QUOTED"],
+            TokenKind::NodeName => &["NODE NAME"],
+            TokenKind::NodeNameQuoted => &["NODE NAME QUOTED"],
+            TokenKind::FunctionName => &["FUNCTION NAME"],
+            TokenKind::MacroQuoted => &["MACRO QUOTED"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -910,6 +945,21 @@ pub struct YamlExplicitKey {
     pub has_key: bool,
 }
 
+/// Erlang quoted literal carried across lines (`"…"`, `'…'`, `?'…'`, `#'…'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErlangQuoteState {
+    /// Double-quoted string literal (`STRING`).
+    String,
+    /// Single-quoted atom literal (`ATOM QUOTED`, or node name when it has `@`).
+    Atom,
+    /// Quoted node name literal (`NODE NAME QUOTED`).
+    NodeName,
+    /// Quoted macro name (`?'…'`, `MACRO QUOTED`).
+    Macro,
+    /// Quoted record name (`#'…'`, `RECORD QUOTED`).
+    Record,
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1062,6 +1112,8 @@ pub struct LexState {
     /// Fortran: quote delimiter of a string carried across a continuation
     /// line (`&` continuation in free form or column 6 marker in fixed form).
     pub fortran_string: Option<char>,
+    /// Erlang: active multi-line quoted literal, if any.
+    pub erlang_quote: Option<ErlangQuoteState>,
 }
 
 impl LexState {
@@ -1121,6 +1173,7 @@ impl LexState {
         self.matlab_in_class_scope = false;
         self.fortran_continued_line = false;
         self.fortran_string = None;
+        self.erlang_quote = None;
     }
 }
 
@@ -1169,6 +1222,9 @@ pub enum LexerKind {
     /// Lua: `--` / `--[[…]]` comments, long-bracket and quoted strings,
     /// numbers, dotted keyword chains, operators, labels and `goto` labels.
     Lua,
+    /// Erlang: comments, atoms, variables, macros, records, numbers, strings,
+    /// characters, directives and function/module/node names.
+    Erlang,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1545,6 +1601,7 @@ impl Lexer {
             LexerKind::Matlab => self.tokenize_matlab(line, state),
             LexerKind::Fortran => self.tokenize_fortran(line, state),
             LexerKind::Lua => self.tokenize_lua(line, state),
+            LexerKind::Erlang => self.tokenize_erlang(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -6421,6 +6478,319 @@ impl Lexer {
         (tokens, state)
     }
 
+    /// Tokenize one line of Erlang following Lexilla's `LexErlang`.
+    ///
+    /// Handles `%` comments with `%%` function and `%%%` module comment
+    /// levels plus `type3`/`type4` documentation keywords, double-quoted
+    /// strings, `$` character literals, quoted and unquoted atoms, variables,
+    /// macros (`?MACRO`, `?'…'`), records (`#rec`, `#'…'`), node names
+    /// (`node@host`), base-prefixed and floating numbers, keywords
+    /// (`instre1`/`instre2`), directives/attributes (`-module`, `-define`),
+    /// function/module names, and operators. Strings and quoted
+    /// atoms/macros/records carry across lines in [`LexState::erlang_quote`].
+    /// The upstream folding pass is not ported.
+    fn tokenize_erlang(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+
+        // Continue a quoted literal carried over from the previous line.
+        if let Some(quote) = state.erlang_quote.take() {
+            let (end, closed, effective) = scan_erlang_quoted(&chars, 0, quote);
+            if end > 0 {
+                tokens.push(Token::new(0, end, erlang_quote_token_kind(effective)));
+            }
+            if !closed {
+                state.erlang_quote = Some(effective);
+                return (tokens, state);
+            }
+            i = end;
+        }
+
+        while i < n {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if ch == '%' {
+                self.emit_erlang_comment(&chars, i, &mut tokens);
+                break;
+            }
+            if ch == '"' {
+                let (end, closed, effective) =
+                    scan_erlang_quoted(&chars, i + 1, ErlangQuoteState::String);
+                tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                if !closed {
+                    state.erlang_quote = Some(effective);
+                }
+                i = end;
+                continue;
+            }
+            if ch == '$' {
+                let end = if i + 1 < n {
+                    if chars[i + 1] == '\\' && i + 2 < n {
+                        i + 3
+                    } else {
+                        i + 2
+                    }
+                } else {
+                    i + 1
+                };
+                tokens.push(Token::new(i, end, TokenKind::Char));
+                i = end;
+                continue;
+            }
+            if ch == '\'' {
+                let (end, closed, effective) =
+                    scan_erlang_quoted(&chars, i + 1, ErlangQuoteState::Atom);
+                tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                if !closed {
+                    state.erlang_quote = Some(effective);
+                }
+                i = end;
+                continue;
+            }
+            if ch == '?' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    let (end, closed, effective) =
+                        scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Macro);
+                    tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                    if !closed {
+                        state.erlang_quote = Some(effective);
+                    }
+                    i = end;
+                    continue;
+                }
+                if chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
+                    let mut j = i + 2;
+                    while j < n && is_erlang_word_char(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Macro));
+                    i = j;
+                    continue;
+                }
+                tokens.push(Token::new(i, i + 1, TokenKind::Error));
+                i += 1;
+                continue;
+            }
+            if ch == '#' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    let (end, closed, effective) =
+                        scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Record);
+                    tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                    if !closed {
+                        state.erlang_quote = Some(effective);
+                    }
+                    i = end;
+                    continue;
+                }
+                if chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()) {
+                    let mut j = i + 2;
+                    while j < n && is_erlang_word_char(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Record));
+                    i = j;
+                    continue;
+                }
+                tokens.push(Token::new(i, i + 1, TokenKind::Error));
+                i += 1;
+                continue;
+            }
+            if ch == '+' || ch == '-' {
+                if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                    let (end, kind) = scan_erlang_number(&chars, i);
+                    tokens.push(Token::new(i, end, kind));
+                    i = end;
+                    continue;
+                }
+                if ch == '-' {
+                    let mut j = i + 1;
+                    while j < n && is_erlang_word_char(chars[j]) {
+                        j += 1;
+                    }
+                    let word: String = chars[i..j].iter().collect();
+                    if self.types.contains(&word) {
+                        tokens.push(Token::new(i, j, TokenKind::Type));
+                        i = j;
+                        continue;
+                    }
+                    if self.types2.contains(&word) {
+                        tokens.push(Token::new(i, j, TokenKind::Type2));
+                        i = j;
+                        continue;
+                    }
+                }
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            if ch.is_ascii_digit() {
+                let (end, kind) = scan_erlang_number(&chars, i);
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                continue;
+            }
+            if ch.is_ascii_uppercase() || ch == '_' {
+                let mut j = i + 1;
+                while j < n && is_erlang_word_char(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Variable));
+                i = j;
+                continue;
+            }
+            if ch.is_ascii_lowercase() {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && is_erlang_word_char(chars[j]) {
+                    j += 1;
+                }
+                let mut node = false;
+                if j < n && chars[j] == '@' {
+                    node = true;
+                    j += 1;
+                    while j < n && (is_erlang_word_char(chars[j]) || chars[j] == '@') {
+                        j += 1;
+                    }
+                }
+                if !node
+                    && j < n
+                    && chars[j] == ':'
+                    && chars
+                        .get(j + 1)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '\'')
+                {
+                    tokens.push(Token::new(start, j + 1, TokenKind::ModuleName));
+                    i = j + 1;
+                    if chars.get(i) == Some(&'\'') {
+                        continue;
+                    }
+                    let word_start = i;
+                    while i < n && is_erlang_word_char(chars[i]) {
+                        i += 1;
+                    }
+                    if i > word_start {
+                        let word: String = chars[word_start..i].iter().collect();
+                        let kind = self.classify_erlang_atom(&word, chars.get(i).copied());
+                        tokens.push(Token::new(word_start, i, kind));
+                    }
+                    continue;
+                }
+                if node {
+                    tokens.push(Token::new(start, j, TokenKind::NodeName));
+                    i = j;
+                    continue;
+                }
+                let word: String = chars[start..j].iter().collect();
+                let kind = self.classify_erlang_atom(&word, chars.get(j).copied());
+                tokens.push(Token::new(start, j, kind));
+                i = j;
+                continue;
+            }
+            if is_erlang_operator(ch) {
+                let end = if ch == '.'
+                    && chars
+                        .get(i + 1)
+                        .is_some_and(|c| matches!(*c, '*' | '/' | '\\' | '^' | '\''))
+                {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                tokens.push(Token::new(i, end, TokenKind::Operator));
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
+    /// Classify an unquoted Erlang atom as a reserved word, BIF, function name,
+    /// or plain atom. Upstream checks reserved and BIF lists before treating
+    /// `(` / `/` as a function-name terminator.
+    fn classify_erlang_atom(&self, word: &str, next: Option<char>) -> TokenKind {
+        if self.keywords.contains(word) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(word) {
+            TokenKind::Keyword2
+        } else if matches!(next, Some('(' | '/')) {
+            TokenKind::FunctionName
+        } else {
+            TokenKind::Atom
+        }
+    }
+
+    /// Emit an Erlang `%` comment token (with `%%` / `%%%` header levels) and
+    /// split `type3` (documentation helper) and `type4` (documentation macro)
+    /// words inside function/module comments.
+    fn emit_erlang_comment(&self, chars: &[char], start: usize, tokens: &mut Vec<Token>) {
+        let n = chars.len();
+        let mut prefix_len = 0usize;
+        while start + prefix_len < n && chars[start + prefix_len] == '%' {
+            prefix_len += 1;
+        }
+        let kind = match prefix_len {
+            1 => TokenKind::Comment,
+            2 => TokenKind::CommentFunction,
+            _ => TokenKind::CommentModule,
+        };
+        if prefix_len < 2 {
+            tokens.push(Token::new(start, n, kind));
+            return;
+        }
+        let mut spans: Vec<(usize, usize, TokenKind)> = Vec::new();
+        let mut pos = start + prefix_len;
+        while pos < n {
+            if chars[pos] == '@' {
+                let mut end = pos + 1;
+                while end < n && chars[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                let word: String = chars[pos..end].iter().collect();
+                let macro_context = pos > start && chars[pos - 1] == '{';
+                if macro_context && self.types4.contains(&word) {
+                    let mut span_end = end;
+                    while span_end < n && chars[span_end] != '}' {
+                        span_end += 1;
+                    }
+                    spans.push((pos, span_end, TokenKind::Type4));
+                    pos = span_end;
+                    if pos < n && chars[pos] == '}' {
+                        pos += 1;
+                    }
+                    continue;
+                }
+                if self.types3.contains(&word) {
+                    spans.push((pos, end, TokenKind::Type3));
+                    pos = end;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        let mut cursor = start;
+        for (span_start, span_end, span_kind) in spans {
+            if span_start > cursor {
+                tokens.push(Token::new(cursor, span_start, kind));
+            }
+            if span_end > span_start {
+                tokens.push(Token::new(span_start, span_end, span_kind));
+            }
+            cursor = span_end.max(cursor);
+        }
+        if cursor < n {
+            tokens.push(Token::new(cursor, n, kind));
+        }
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -8800,6 +9170,160 @@ fn scan_fortran_string(
     } else {
         (limit, FortranStringOutcome::Unterminated)
     }
+}
+
+/// Whether `ch` continues an Erlang word (upstream `IsAWordChar`).
+fn is_erlang_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether `ch` is an operator in Lexilla's `isoperator` set or `\`.
+fn is_erlang_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '^' | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '!'
+            | '.'
+            | '~'
+            | '\\'
+    )
+}
+
+/// Whether `ch` is a valid digit for an Erlang `base#digits` numeral.
+fn is_erlang_radix_digit(ch: char, radix: usize) -> bool {
+    if !(2..=36).contains(&radix) {
+        return false;
+    }
+    let digit = if ch.is_ascii_digit() {
+        ch as usize - '0' as usize
+    } else if ch.is_ascii_alphabetic() {
+        ch.to_ascii_uppercase() as usize - 'A' as usize + 10
+    } else {
+        return false;
+    };
+    digit < radix
+}
+
+/// Token kind for a quoted literal in `quote_state`.
+fn erlang_quote_token_kind(quote_state: ErlangQuoteState) -> TokenKind {
+    match quote_state {
+        ErlangQuoteState::String => TokenKind::String,
+        ErlangQuoteState::Atom => TokenKind::AtomQuoted,
+        ErlangQuoteState::NodeName => TokenKind::NodeNameQuoted,
+        ErlangQuoteState::Macro => TokenKind::MacroQuoted,
+        ErlangQuoteState::Record => TokenKind::RecordQuoted,
+    }
+}
+
+/// Scan an Erlang quoted literal starting at `content_start` (just after the
+/// opening quote for a fresh literal, or `0` when resuming on a later line).
+///
+/// Closing quotes use the upstream immediate-previous-character check
+/// (`chPrev != '\\'`). A quoted atom switches to a quoted node name when it
+/// contains `@`. Returns the token end index, whether it closed on this line,
+/// and the effective literal state.
+fn scan_erlang_quoted(
+    chars: &[char],
+    content_start: usize,
+    mut quote_state: ErlangQuoteState,
+) -> (usize, bool, ErlangQuoteState) {
+    let n = chars.len();
+    let quote = if quote_state == ErlangQuoteState::String {
+        '"'
+    } else {
+        '\''
+    };
+    let mut prev = if content_start > 0 {
+        chars[content_start - 1]
+    } else {
+        '\n'
+    };
+    let mut j = content_start;
+    while j < n {
+        let ch = chars[j];
+        if ch == quote && prev != '\\' {
+            return (j + 1, true, quote_state);
+        }
+        if quote_state == ErlangQuoteState::Atom && ch == '@' {
+            quote_state = ErlangQuoteState::NodeName;
+        }
+        prev = ch;
+        j += 1;
+    }
+    (n, false, quote_state)
+}
+
+/// Scan an Erlang numeral starting at `start` (a digit or a sign followed by
+/// a digit). Supports decimals, floats, exponents and `base#digits` forms.
+/// Invalid digits or an incomplete exponent produce a `TokenKind::Error` span
+/// ending where normal tokenization resumes.
+fn scan_erlang_number(chars: &[char], start: usize) -> (usize, TokenKind) {
+    let n = chars.len();
+    let mut j = start;
+    if matches!(chars[j], '+' | '-') {
+        j += 1;
+    }
+    let mut radix = 0usize;
+    while j < n && chars[j].is_ascii_digit() {
+        radix = radix
+            .saturating_mul(10)
+            .saturating_add(chars[j] as usize - '0' as usize);
+        j += 1;
+    }
+    if j < n && chars[j] == '#' {
+        if !(2..=36).contains(&radix) {
+            return (j, TokenKind::Error);
+        }
+        let base = radix;
+        j += 1;
+        while j < n && is_erlang_radix_digit(chars[j], base) {
+            j += 1;
+        }
+        if j < n && chars[j].is_ascii_alphanumeric() {
+            return (j, TokenKind::Error);
+        }
+        return (j, TokenKind::Number);
+    }
+    if j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+        j += 2;
+        while j < n && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    if j < n && matches!(chars[j], 'e' | 'E') {
+        let exp_end = j + 1;
+        let mut k = exp_end;
+        if k < n && matches!(chars[k], '+' | '-') {
+            k += 1;
+        }
+        if k < n && chars[k].is_ascii_digit() {
+            k += 1;
+            while k < n && chars[k].is_ascii_digit() {
+                k += 1;
+            }
+            j = k;
+        } else {
+            return (exp_end, TokenKind::Error);
+        }
+    }
+    (j, TokenKind::Number)
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -24744,6 +25268,482 @@ mod tests {
         let (_, mut state) = lua.tokenize_line(line, LexState::default());
         assert!(state.lua_string_ws);
         state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn erlang_comments_and_documentation() {
+        let erlang = lexer("erlang");
+        assert_eq!(
+            lexer_kind(Language::from_name("erlang")),
+            Some(LexerKind::Erlang)
+        );
+        assert_eq!(
+            tokens_of(&erlang, "% note"),
+            vec![(TokenKind::Comment, "% note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%% function"),
+            vec![(TokenKind::CommentFunction, "%% function".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%%% module"),
+            vec![(TokenKind::CommentModule, "%%% module".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%%%% module"),
+            vec![(TokenKind::CommentModule, "%%%% module".to_string())]
+        );
+        // `type3` documentation helpers appear in `%%` / `%%%` comments.
+        assert_eq!(
+            tokens_of(&erlang, "%% @author name"),
+            vec![
+                (TokenKind::CommentFunction, "%% ".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+                (TokenKind::CommentFunction, " name".to_string()),
+            ]
+        );
+        // `{@macro ...}` spans the argument up to `}`, using `type4`.
+        assert_eq!(
+            tokens_of(&erlang, "%%% {@link foo}"),
+            vec![
+                (TokenKind::CommentModule, "%%% {".to_string()),
+                (TokenKind::Type4, "@link foo".to_string()),
+                (TokenKind::CommentModule, "}".to_string()),
+            ]
+        );
+        // Single-% comments and unknown words stay in the plain comment style.
+        assert_eq!(
+            tokens_of(&erlang, "% @author"),
+            vec![(TokenKind::Comment, "% @author".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%% @bogus"),
+            vec![(TokenKind::CommentFunction, "%% @bogus".to_string())]
+        );
+    }
+
+    #[test]
+    fn erlang_strings_characters_and_quoted_names() {
+        let erlang = lexer("erlang");
+        assert_eq!(
+            tokens_of(&erlang, r#""hello""#),
+            vec![(TokenKind::String, r#""hello""#.to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, r#""a\"b""#),
+            vec![(TokenKind::String, r#""a\"b""#.to_string())]
+        );
+        // `$c`, `$\n` and `$\\` include the escaped character.
+        assert_eq!(
+            tokens_of(&erlang, "$a"),
+            vec![(TokenKind::Char, "$a".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, r"$\n"),
+            vec![(TokenKind::Char, r"$\n".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, r"$\\"),
+            vec![(TokenKind::Char, r"$\\".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "$"),
+            vec![(TokenKind::Char, "$".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "'quoted atom'"),
+            vec![(TokenKind::AtomQuoted, "'quoted atom'".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, r"'it\'s'"),
+            vec![(TokenKind::AtomQuoted, r"'it\'s'".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "node@host"),
+            vec![(TokenKind::NodeName, "node@host".to_string())]
+        );
+        // A quoted atom containing `@` switches to NODE NAME QUOTED upstream.
+        assert_eq!(
+            tokens_of(&erlang, "'node@host'"),
+            vec![(TokenKind::NodeNameQuoted, "'node@host'".to_string())]
+        );
+    }
+
+    #[test]
+    fn erlang_numbers_with_radix_float_and_exponent() {
+        let erlang = lexer("erlang");
+        for (line, text) in [
+            ("42", "42"),
+            ("3.14", "3.14"),
+            ("16#FF", "16#FF"),
+            ("16#ff", "16#ff"),
+            ("2#1010", "2#1010"),
+            ("36#Z", "36#Z"),
+            ("-42", "-42"),
+            ("+7", "+7"),
+            ("-16#FF", "-16#FF"),
+            ("1.0e-3", "1.0e-3"),
+            ("1E3", "1E3"),
+        ] {
+            assert_eq!(
+                tokens_of(&erlang, line),
+                vec![(TokenKind::Number, text.to_string())],
+                "{line}"
+            );
+        }
+        // An invalid digit ends the number and restarts normal lexing.
+        assert_eq!(
+            tokens_of(&erlang, "16#FG"),
+            vec![
+                (TokenKind::Error, "16#F".to_string()),
+                (TokenKind::Variable, "G".to_string()),
+            ]
+        );
+        // Invalid bases and incomplete exponents produce error spans.
+        assert_eq!(
+            tokens_of(&erlang, "1#"),
+            vec![
+                (TokenKind::Error, "1".to_string()),
+                (TokenKind::Error, "#".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "1e"),
+            vec![(TokenKind::Error, "1e".to_string())]
+        );
+        // A numeric prefix stops before an atom.
+        assert_eq!(
+            tokens_of(&erlang, "123abc"),
+            vec![
+                (TokenKind::Number, "123".to_string()),
+                (TokenKind::Atom, "abc".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn erlang_atoms_variables_keywords_and_function_names() {
+        let erlang = lexer("erlang");
+        assert_eq!(
+            tokens_of(&erlang, "foo"),
+            vec![(TokenKind::Atom, "foo".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "fooBar"),
+            vec![(TokenKind::Atom, "fooBar".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "Foo"),
+            vec![(TokenKind::Variable, "Foo".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "_"),
+            vec![(TokenKind::Variable, "_".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "_foo"),
+            vec![(TokenKind::Variable, "_foo".to_string())]
+        );
+        // Reserved words are lowercase; uppercase starts a variable.
+        assert_eq!(
+            tokens_of(&erlang, "case"),
+            vec![(TokenKind::Keyword, "case".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "fun end"),
+            vec![
+                (TokenKind::Keyword, "fun".to_string()),
+                (TokenKind::Keyword, "end".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "CASE"),
+            vec![(TokenKind::Variable, "CASE".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "length(X)"),
+            vec![
+                (TokenKind::Keyword2, "length".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "X".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "lists:map(X, Y)"),
+            vec![
+                (TokenKind::ModuleName, "lists:".to_string()),
+                (TokenKind::FunctionName, "map".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "X".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Variable, "Y".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "erlang:abs(X)"),
+            vec![
+                (TokenKind::ModuleName, "erlang:".to_string()),
+                (TokenKind::Keyword2, "abs".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "X".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "foo/1"),
+            vec![
+                (TokenKind::FunctionName, "foo".to_string()),
+                (TokenKind::Operator, "/".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "foo()"),
+            vec![
+                (TokenKind::FunctionName, "foo".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn erlang_macros_records_and_errors() {
+        let erlang = lexer("erlang");
+        assert_eq!(
+            tokens_of(&erlang, "?MACRO"),
+            vec![(TokenKind::Macro, "?MACRO".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "?macro_1"),
+            vec![(TokenKind::Macro, "?macro_1".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "?'quoted macro'"),
+            vec![(TokenKind::MacroQuoted, "?'quoted macro'".to_string())]
+        );
+        // The first `?` is UNKNOWN/ERROR, the second starts the macro.
+        assert_eq!(
+            tokens_of(&erlang, "??ARG"),
+            vec![
+                (TokenKind::Error, "?".to_string()),
+                (TokenKind::Macro, "?ARG".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "?1"),
+            vec![
+                (TokenKind::Error, "?".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "#rec"),
+            vec![(TokenKind::Record, "#rec".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "#'rec name'"),
+            vec![(TokenKind::RecordQuoted, "#'rec name'".to_string())]
+        );
+        // `#` only starts a record before a lowercase letter or quote.
+        assert_eq!(
+            tokens_of(&erlang, "#1"),
+            vec![
+                (TokenKind::Error, "#".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "#Name"),
+            vec![
+                (TokenKind::Error, "#".to_string()),
+                (TokenKind::Variable, "Name".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn erlang_directives_and_operators() {
+        let erlang = lexer("erlang");
+        assert_eq!(
+            tokens_of(&erlang, "-module(foo)."),
+            vec![
+                (TokenKind::Type2, "-module".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Atom, "foo".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "-define(X, 1)."),
+            vec![
+                (TokenKind::Type, "-define".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "X".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "-export([foo/1])."),
+            vec![
+                (TokenKind::Type2, "-export".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::FunctionName, "foo".to_string()),
+                (TokenKind::Operator, "/".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "-ifdef(DEBUG)."),
+            vec![
+                (TokenKind::Type, "-ifdef".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Variable, "DEBUG".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "X = Y + 1."),
+            vec![
+                (TokenKind::Variable, "X".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Variable, "Y".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        // A leading `.` joins `*`, `/`, `\`, `^` and `'` into one operator.
+        assert_eq!(
+            tokens_of(&erlang, "a .* b"),
+            vec![
+                (TokenKind::Atom, "a".to_string()),
+                (TokenKind::Operator, ".*".to_string()),
+                (TokenKind::Atom, "b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn erlang_multiline_state_and_unterminated_literals() {
+        let erlang = lexer("erlang");
+        let (tokens, state) = erlang.tokenize_line("\"line1", LexState::default());
+        assert_eq!(
+            token_texts("\"line1", &tokens),
+            vec![(TokenKind::String, "\"line1".to_string())]
+        );
+        assert_eq!(state.erlang_quote, Some(ErlangQuoteState::String));
+
+        // Blank lines keep the open string state.
+        let (tokens, state) = erlang.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert_eq!(state.erlang_quote, Some(ErlangQuoteState::String));
+
+        let (tokens, state) = erlang.tokenize_line("line2\" x", state);
+        assert_eq!(
+            token_texts("line2\" x", &tokens),
+            vec![
+                (TokenKind::String, "line2\"".to_string()),
+                (TokenKind::Atom, "x".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Quoted atoms, macros and records carry across lines too.
+        let (tokens, state) = erlang.tokenize_line("'open", LexState::default());
+        assert_eq!(
+            token_texts("'open", &tokens),
+            vec![(TokenKind::AtomQuoted, "'open".to_string())]
+        );
+        assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Atom));
+        let (tokens, state) = erlang.tokenize_line("close' ok", state);
+        assert_eq!(
+            token_texts("close' ok", &tokens),
+            vec![
+                (TokenKind::AtomQuoted, "close'".to_string()),
+                (TokenKind::Atom, "ok".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        let (tokens, state) = erlang.tokenize_line("?'open", LexState::default());
+        assert_eq!(
+            token_texts("?'open", &tokens),
+            vec![(TokenKind::MacroQuoted, "?'open".to_string())]
+        );
+        assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Macro));
+
+        let (tokens, state) = erlang.tokenize_line("#'open", LexState::default());
+        assert_eq!(
+            token_texts("#'open", &tokens),
+            vec![(TokenKind::RecordQuoted, "#'open".to_string())]
+        );
+        assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Record));
+    }
+
+    #[test]
+    fn erlang_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let erlang = table.lexer("erlang").expect("erlang styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "DEFAULT COMMENT", 0xD00000),
+            (TokenKind::CommentFunction, "FUNCTION COMMENT", 0x3F5FBF),
+            (TokenKind::CommentModule, "MODULE COMMENT", 0x3F5FBF),
+            (
+                TokenKind::Type3,
+                "DOCUMENTATION HELPER IN COMMENT",
+                0x3F5FBF,
+            ),
+            (TokenKind::Type4, "DOCUMENTATION MACRO IN COMMENT", 0x3F5FBF),
+            (TokenKind::Variable, "VARIABLE", 0x7F0000),
+            (TokenKind::Number, "NUMBER", 0x007F00),
+            (TokenKind::String, "STRING", 0xFF901E),
+            (TokenKind::Char, "CHARACTER", 0x007F00),
+            (TokenKind::Macro, "MACRO", 0x7F007F),
+            (TokenKind::MacroQuoted, "MACRO QUOTED", 0x7F007F),
+            (TokenKind::Record, "RECORD", 0x7F7F00),
+            (TokenKind::RecordQuoted, "RECORD QUOTED", 0x7F7F00),
+            (TokenKind::Atom, "ATOM", 0x7F7F00),
+            (TokenKind::AtomQuoted, "ATOM QUOTED", 0x7F7F00),
+            (TokenKind::NodeName, "NODE NAME", 0x007F7F),
+            (TokenKind::NodeNameQuoted, "NODE NAME QUOTED", 0x007F7F),
+            (TokenKind::Keyword, "RESERVED WORDS", 0x00007F),
+            (TokenKind::Keyword2, "BUILT-IN FUNCTIONS", 0x0000FF),
+            (TokenKind::FunctionName, "FUNCTION NAME", 0x00007F),
+            (TokenKind::ModuleName, "MODULE NAME", 0x00CCCC),
+            (TokenKind::Type, "PREPROCESSOR", 0x007F7F),
+            (TokenKind::Type2, "MODULE ATTRIBUTES", 0x007F7F),
+            (TokenKind::Operator, "OPERATORS", 0x000000),
+            (TokenKind::Error, "UNKNOWN: ERROR", 0x000000),
+        ] {
+            let resolved = erlang
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn erlang_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            erlang_quote: Some(ErlangQuoteState::Record),
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state.erlang_quote, None);
         assert_eq!(state, LexState::default());
     }
 
