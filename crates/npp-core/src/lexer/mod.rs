@@ -3412,6 +3412,16 @@ impl Lexer {
                 continue;
             }
 
+            // Perl: `^D` (0x04) and `^Z` (0x1A) in normal code start the data
+            // section (upstream `LexPerl`: `sc.ch == 4 || sc.ch == 26` ->
+            // `SCE_PL_DATASECTION`). The control character itself and the rest
+            // of the line are data, and the state persists on following lines.
+            if self.perl_mode && matches!(c, '\u{04}' | '\u{1a}') {
+                tokens.push(Token::new(i, n, TokenKind::PerlDataSection));
+                state.perl_data_section = true;
+                return (tokens, state);
+            }
+
             // Operators / delimiters.
             if is_operator(c) {
                 let mut j = i + 1;
@@ -17762,6 +17772,146 @@ mod tests {
         assert!(!state.perl_data_section);
         assert!(state.perl_quote.is_some());
         assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn perl_data_section_control_chars_start_data() {
+        let perl = lexer("perl");
+
+        // `^D` / `^Z` anywhere in normal code switches the rest of the line
+        // and all following lines to the data section (upstream LexPerl).
+        for marker in ['\u{04}', '\u{1a}'] {
+            let line = format!("{marker}raw data");
+            let (tokens, state) = perl.tokenize_line(&line, LexState::default());
+            assert_eq!(tokens.len(), 1, "{marker:?}: {tokens:?}");
+            assert_eq!(tokens[0].kind, TokenKind::PerlDataSection);
+            assert_eq!(tokens[0].start, 0);
+            assert_eq!(tokens[0].end, line.chars().count());
+            assert!(state.perl_data_section, "{marker:?}");
+
+            let (tokens, state) = perl.tokenize_line("my $y = 2;", state);
+            assert_eq!(
+                token_texts("my $y = 2;", &tokens),
+                vec![(TokenKind::PerlDataSection, "my $y = 2;".to_string())]
+            );
+            assert!(state.perl_data_section, "{marker:?}");
+        }
+
+        // Code before the control character is tokenized normally; the
+        // control character and trailing text become one data token.
+        for marker in ['\u{04}', '\u{1a}'] {
+            let line = format!("my $x = 1; {marker} tail =cut");
+            let (tokens, state) = perl.tokenize_line(&line, LexState::default());
+            assert!(state.perl_data_section, "{marker:?}");
+            let data = tokens.last().expect("data token");
+            assert_eq!(data.kind, TokenKind::PerlDataSection);
+            assert_eq!(data.start, line.find(marker).unwrap());
+            assert_eq!(data.end, line.chars().count());
+            assert!(
+                tokens
+                    .iter()
+                    .any(|t| t.kind == TokenKind::PerlScalar && &line[t.start..t.end] == "$x"),
+                "{marker:?}: {tokens:?}"
+            );
+        }
+
+        // Reset clears the data section and code is highlighted again.
+        let (_, mut state) = perl.tokenize_line("\u{04}", LexState::default());
+        assert!(state.perl_data_section);
+        state.reset_embedded_code_state();
+        assert!(!state.perl_data_section);
+        assert_eq!(state, LexState::default());
+        let line = "my $x = 1;";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(!state.perl_data_section);
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::PerlScalar && &line[t.start..t.end] == "$x"),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn perl_data_section_control_chars_ignored_in_strings_comments_heredocs_pod_and_quotes() {
+        let perl = lexer("perl");
+
+        // Single- and double-quoted strings, regex, comment, and quote-like
+        // literals on one line keep the control bytes out of data-section
+        // handling.
+        for line in [
+            "my $s = \"a\u{04}b\";",
+            "my $s = 'a\u{1a}b';",
+            "my $r = m/a\u{04}b/;",
+            "my $q = q{a\u{1a}b};",
+            "# comment \u{04} \u{1a}",
+        ] {
+            let (tokens, state) = perl.tokenize_line(line, LexState::default());
+            assert!(!state.perl_data_section, "{line:?}: {tokens:?}");
+            assert!(
+                !tokens.iter().any(|t| t.kind == TokenKind::PerlDataSection),
+                "{line:?}: {tokens:?}"
+            );
+        }
+
+        // Multi-line double-quoted string.
+        let (_, state) = perl.tokenize_line("my $s = \"open", LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = perl.tokenize_line("\u{04} still string", state);
+        assert!(!state.perl_data_section);
+        assert_eq!(state.in_string, Some('"'));
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+
+        // Heredoc body.
+        let (_, state) = perl.tokenize_line("my $x = <<'EOF';", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = perl.tokenize_line("\u{1a} body", state);
+        assert!(!state.perl_data_section);
+        assert!(state.heredoc.is_active());
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+
+        // POD block.
+        let (_, state) = perl.tokenize_line("=pod", LexState::default());
+        assert!(state.in_doc_comment);
+        let (tokens, state) = perl.tokenize_line("\u{04} pod text", state);
+        assert!(!state.perl_data_section);
+        assert!(state.in_doc_comment);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+
+        // Multi-line quote-like literal.
+        let (_, state) = perl.tokenize_line("my $q = q{open", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let (tokens, state) = perl.tokenize_line("\u{1a} still quote", state);
+        assert!(!state.perl_data_section);
+        assert!(state.perl_quote.is_some());
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn bash_control_chars_are_not_data_section() {
+        // Upstream LexBash has no data-section state and does not special-case
+        // `^D` / `^Z`; they stay ordinary default bytes in shell.
+        let bash = lexer("bash");
+        let line = "echo hi\u{04}\u{1a}";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        assert!(!state.perl_data_section);
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::PerlDataSection),
+            "{tokens:?}"
+        );
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| line[t.start..t.end].contains(['\u{04}', '\u{1a}'])),
+            "{tokens:?}"
+        );
+        let (tokens, state) = bash.tokenize_line("echo after", state);
+        assert!(!state.perl_data_section);
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::PerlDataSection),
+            "{tokens:?}"
+        );
+        assert_eq!(state, LexState::default());
     }
 
     #[test]

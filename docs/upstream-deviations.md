@@ -493,7 +493,9 @@
   閉じバッククォート（および文字列/heredoc の終端）を隠してもトップレベルは
   in_string、文字列/heredoc は bash_backtick_outer でバッククォート継続状態を維持し、
   次行で再開・閉じる。バッククォート内の引用符内の # やエスケープ済み # はコメントに
-  しない。
+  しない。上流 LexBash にはデータセクション状態（SCE_SH_*）が無く ^D / ^Z の特別扱いも
+  存在しないため、Shell にデータセクション残差は無い（本移植でも ^D / ^Z は通常の
+  既定文字のまま扱う）。
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
@@ -531,7 +533,14 @@
   文字列・heredoc・POD・複数行 quote-like・コメント内では開始しない。上流 LexPerl は
   SCE_PL_WORD の `__DATA__` / `__END__` 終了時に SCE_PL_DATASECTION へ切り替える
   （コード上は行頭を検査せず語境界のみ。スタイル説明は "at beginning of line"）ため、
-  行頭条件を明示する点は本移植の差分。^D / ^Z によるデータセクション開始は未対応。
+  行頭条件を明示する点は本移植の差分。さらに通常コード中（文字列・heredoc・POD・
+  複数行 quote-like・コメント内を除く）で ^D (0x04) / ^Z (0x1A) を検出すると、その
+  制御文字自体を含む行の残りと次行以降をすべて PerlDataSection とし、同じく
+  LexState::perl_data_section に保持して reset_embedded_code_state でクリアする。
+  上流 LexPerl は既定状態で `sc.ch == 4 || sc.ch == 26` のとき SCE_PL_DATASECTION へ
+  遷移し、行頭や語境界は要求せず終端も無いため、本移植も位置を問わず通常コード中で
+  開始し（制御文字より前の同行コードは通常どおりトークン化）、制御文字自体もデータと
+  する点で上流と一致する。
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
@@ -955,8 +964,8 @@
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメント・`__DATA__` / `__END__`
-  データセクションは対応済み（^D / ^Z 開始は未対応）だが、
-  Shell のデータセクション等の言語固有トークン、
+  データセクション・^D / ^Z によるデータセクション開始は対応済み（Shell には上流
+  LexBash にもデータセクションが無い）だが、その他言語固有のトークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみを未対応（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
