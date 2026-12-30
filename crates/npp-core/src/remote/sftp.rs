@@ -1,4 +1,4 @@
-//! SFTP session over SSH (password or private key authentication).
+//! SFTP session over SSH (password, private key or ssh-agent authentication).
 //!
 //! The UI calls these methods synchronously, so the session owns a
 //! single-threaded Tokio runtime and drives each asynchronous request with
@@ -9,7 +9,11 @@
 //! private key is loaded with `russh::keys::load_secret_key` and public key
 //! authentication is attempted instead of password authentication. Keys that
 //! need a passphrase are rejected because the `key-encryption` feature is not
-//! enabled.
+//! enabled. A non-empty `key_path` takes precedence over
+//! `RemoteConnection::use_ssh_agent`; with an empty `key_path`,
+//! `use_ssh_agent` selects agent authentication (`SSH_AUTH_SOCK` on Unix,
+//! the OpenSSH agent named pipe on Windows) and otherwise password
+//! authentication is used.
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
 //! hashed hostnames when the `hash-sha1` feature is enabled). Unknown host
@@ -24,6 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use russh::client::{Config as SshConfig, Handle, Handler};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::AgentClient;
 use russh::keys::{
     Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
     check_known_hosts_path, load_secret_key,
@@ -55,10 +61,64 @@ const IO_CHUNK: u32 = 32 * 1024;
 
 static NEXT_UPLOAD_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Platform ssh-agent client used for one SFTP connection.
+#[cfg(unix)]
+type SftpAgentClient = AgentClient<tokio::net::UnixStream>;
+#[cfg(windows)]
+type SftpAgentClient = AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>;
+
 /// Authentication method selected for one SFTP connection.
 enum SftpAuth {
     Password(String),
     PrivateKey(Arc<PrivateKey>),
+    Agent,
+}
+
+/// Authentication method chosen before connecting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SftpAuthMethod {
+    Password,
+    PrivateKey,
+    Agent,
+}
+
+/// Select an SFTP authentication method from the profile fields.
+///
+/// A non-empty key file path wins over `use_ssh_agent` for backward
+/// compatibility. With no key file, `use_ssh_agent` selects agent
+/// authentication; otherwise password authentication is used.
+fn select_sftp_auth_method(key_path: &str, use_ssh_agent: bool) -> SftpAuthMethod {
+    if !key_path.is_empty() {
+        SftpAuthMethod::PrivateKey
+    } else if use_ssh_agent {
+        SftpAuthMethod::Agent
+    } else {
+        SftpAuthMethod::Password
+    }
+}
+
+/// RSA hash policy for agent identities.
+///
+/// Legacy `ssh-rsa` (SHA-1) signatures are never used. When the server only
+/// advertises legacy `ssh-rsa`, RSA identities are skipped; non-RSA agent
+/// identities may still be tried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentRsaHash {
+    /// The server advertises a rsa-sha2 hash (or the extension is unsupported,
+    /// in which case rsa-sha2-256 is assumed).
+    Sha2(HashAlg),
+    /// The server only supports legacy ssh-rsa (SHA-1) signatures.
+    LegacyOnly,
+}
+
+/// Map `Handle::best_supported_rsa_hash` to an agent RSA policy without ever
+/// choosing legacy SHA-1.
+fn choose_agent_rsa_hash(server_rsa_hash: Option<Option<HashAlg>>) -> AgentRsaHash {
+    match server_rsa_hash {
+        Some(Some(hash)) => AgentRsaHash::Sha2(hash),
+        Some(None) => AgentRsaHash::LegacyOnly,
+        None => AgentRsaHash::Sha2(HashAlg::Sha256),
+    }
 }
 
 /// An active SFTP session over SSH.
@@ -74,14 +134,17 @@ pub struct SftpSession {
 
 impl SftpSession {
     /// Connect, verify the server host key, authenticate with the configured
-    /// private key (preferred when `key_path` is non-empty) or password, and
-    /// start the SFTP subsystem.
+    /// private key (preferred when `key_path` is non-empty), ssh-agent (when
+    /// `use_ssh_agent` is set and `key_path` is empty), or password, and start
+    /// the SFTP subsystem.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let key_path = normalize_key_path(&conn.key_path)?;
-        let auth = if key_path.is_empty() {
-            SftpAuth::Password(conn.password.clone())
-        } else {
-            SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path)?))
+        let auth = match select_sftp_auth_method(&key_path, conn.use_ssh_agent) {
+            SftpAuthMethod::Password => SftpAuth::Password(conn.password.clone()),
+            SftpAuthMethod::PrivateKey => {
+                SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path)?))
+            }
+            SftpAuthMethod::Agent => SftpAuth::Agent,
         };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -112,6 +175,16 @@ impl SftpSession {
 
         let (ssh, sftp, pwd) = runtime.block_on(async move {
             tokio::time::timeout(CONNECT_TOTAL_TIMEOUT, async move {
+                // Connect to the local agent before any network I/O so a
+                // missing SSH_AUTH_SOCK or agent fails fast.
+                let mut agent = match &auth {
+                    SftpAuth::Agent => Some(
+                        tokio::time::timeout(CONNECT_TIMEOUT, connect_agent_client())
+                            .await
+                            .map_err(|_| "SSH agent connection timed out".to_string())??,
+                    ),
+                    _ => None,
+                };
                 let connect = russh::client::connect(config, (host.as_str(), port), handler);
                 let mut ssh = tokio::time::timeout(CONNECT_TIMEOUT, connect)
                     .await
@@ -130,6 +203,13 @@ impl SftpSession {
                                     "Login failed: password authentication rejected".to_string()
                                 );
                             }
+                        }
+                        SftpAuth::Agent => {
+                            let agent = agent.as_mut().ok_or_else(|| {
+                                "SSH agent authentication failed: agent connection is unavailable"
+                                    .to_string()
+                            })?;
+                            authenticate_agent_publickey(&mut ssh, &username, agent).await?;
                         }
                         SftpAuth::PrivateKey(key) => {
                             // Legacy ssh-rsa (SHA-1) signatures are rejected;
@@ -525,6 +605,174 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { year + 1 } else { year };
     (year, month as u32, day as u32)
+}
+
+/// Connect to the platform SSH agent.
+#[cfg(unix)]
+async fn connect_agent_client() -> Result<SftpAgentClient, String> {
+    let path = agent_socket_path_from_env()?;
+    connect_agent_socket(&path).await
+}
+
+#[cfg(unix)]
+fn agent_socket_path_from_env() -> Result<PathBuf, String> {
+    let value = std::env::var_os("SSH_AUTH_SOCK");
+    ssh_agent_socket_path(value.as_deref())
+}
+
+/// Resolve the Unix ssh-agent socket from an `SSH_AUTH_SOCK` value.
+#[cfg(unix)]
+fn ssh_agent_socket_path(value: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    match value {
+        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+        Some(_) => Err(
+            "SSH agent authentication failed: SSH_AUTH_SOCK is empty (start ssh-agent and export SSH_AUTH_SOCK)"
+                .to_string(),
+        ),
+        None => Err(
+            "SSH agent authentication failed: SSH_AUTH_SOCK is not set (start ssh-agent and export SSH_AUTH_SOCK)"
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(unix)]
+async fn connect_agent_socket(path: &Path) -> Result<SftpAgentClient, String> {
+    AgentClient::connect_uds(path)
+        .await
+        .map_err(|error| match error {
+            russh::keys::Error::IO(io) if io.kind() == std::io::ErrorKind::NotFound => format!(
+                "SSH agent authentication failed: socket not found at {} (is ssh-agent running?)",
+                path.display()
+            ),
+            other => format!(
+                "SSH agent authentication failed: cannot connect to {}: {other}",
+                path.display()
+            ),
+        })
+}
+
+/// The Windows OpenSSH agent listens on a well-known named pipe.
+#[cfg(windows)]
+const WINDOWS_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
+
+#[cfg(windows)]
+async fn connect_agent_client() -> Result<SftpAgentClient, String> {
+    AgentClient::connect_named_pipe(WINDOWS_SSH_AGENT_PIPE)
+        .await
+        .map_err(|error| {
+            format!(
+                "SSH agent authentication failed: cannot connect to the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}: {error} (start the ssh-agent service and add a key with ssh-add)"
+            )
+        })
+}
+
+/// Request identities from the agent and reject an empty agent clearly.
+async fn request_agent_identities(
+    agent: &mut SftpAgentClient,
+) -> Result<Vec<AgentIdentity>, String> {
+    let identities = agent.request_identities().await.map_err(|error| {
+        format!("SSH agent authentication failed: cannot list identities: {error}")
+    })?;
+    if identities.is_empty() {
+        return Err(
+            "SSH agent authentication failed: agent has no identities (add a key with ssh-add)"
+                .to_string(),
+        );
+    }
+    Ok(identities)
+}
+
+/// Try every plain (non-certificate) agent identity until the server accepts
+/// one. RSA identities always use rsa-sha2; legacy ssh-rsa (SHA-1) is skipped
+/// and never selected.
+async fn authenticate_agent_publickey(
+    ssh: &mut Handle<KnownHostsHandler>,
+    username: &str,
+    agent: &mut SftpAgentClient,
+) -> Result<(), String> {
+    let identities = request_agent_identities(agent).await?;
+    let public_keys: Vec<PublicKey> = identities
+        .iter()
+        .filter_map(|identity| match identity {
+            AgentIdentity::PublicKey { key, .. } => Some(key.clone()),
+            AgentIdentity::Certificate { .. } => None,
+        })
+        .collect();
+    if public_keys.is_empty() {
+        return Err(
+            "SSH agent authentication failed: agent only holds SSH certificate identities (SSH certificates are not supported)"
+                .to_string(),
+        );
+    }
+
+    let has_rsa = public_keys.iter().any(|key| key.algorithm().is_rsa());
+    let rsa_hash = if has_rsa {
+        let server_rsa_hash = ssh
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|error| format!("Authentication failed: {error}"))?;
+        Some(choose_agent_rsa_hash(server_rsa_hash))
+    } else {
+        None
+    };
+
+    let mut any_tried = false;
+    let mut legacy_rsa_skipped = false;
+    let mut signing_error: Option<String> = None;
+    for public_key in public_keys {
+        let hash_alg = if public_key.algorithm().is_rsa() {
+            match rsa_hash {
+                Some(AgentRsaHash::Sha2(hash)) => {
+                    any_tried = true;
+                    Some(hash)
+                }
+                Some(AgentRsaHash::LegacyOnly) => {
+                    legacy_rsa_skipped = true;
+                    continue;
+                }
+                None => {
+                    return Err(
+                        "Authentication failed: RSA hash policy is unavailable for ssh-agent"
+                            .to_string(),
+                    );
+                }
+            }
+        } else {
+            any_tried = true;
+            None
+        };
+        let result = ssh
+            .authenticate_publickey_with(username.to_string(), public_key, hash_alg, &mut *agent)
+            .await;
+        match result {
+            Ok(result) if result.success() => return Ok(()),
+            Ok(_) => {}
+            Err(russh::AgentAuthError::Key(error)) => {
+                signing_error = Some(format!("SSH agent signing failed: {error}"));
+            }
+            Err(russh::AgentAuthError::Send(error)) => {
+                signing_error = Some(format!("SSH agent authentication failed: {error}"));
+            }
+        }
+    }
+
+    if let Some(error) = signing_error {
+        return Err(error);
+    }
+    if legacy_rsa_skipped && !any_tried {
+        return Err(
+            "Login failed: the server only supports legacy ssh-rsa (SHA-1) signatures; rsa-sha2 is required for ssh-agent RSA keys"
+                .to_string(),
+        );
+    }
+    if legacy_rsa_skipped {
+        return Err(
+            "Login failed: ssh-agent public key authentication rejected (RSA identities skipped because the server only supports legacy ssh-rsa SHA-1 signatures)"
+                .to_string(),
+        );
+    }
+    Err("Login failed: ssh-agent public key authentication rejected".to_string())
 }
 
 /// Load and validate a local private key file for SFTP public key
@@ -966,6 +1214,7 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
             remote_dir: "/".to_string(),
             protocol: "sftp".to_string(),
             key_path: missing.to_str().unwrap().to_string(),
+            use_ssh_agent: true,
         };
         let error = match SftpSession::connect(&conn) {
             Ok(_) => panic!("connect must fail before opening a network connection"),
@@ -973,6 +1222,147 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
         };
         assert!(error.contains("Key file not found"), "{error}");
         assert!(!error.contains("super-secret-password"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selects_sftp_authentication_method_with_key_file_precedence() {
+        assert_eq!(select_sftp_auth_method("", false), SftpAuthMethod::Password);
+        assert_eq!(select_sftp_auth_method("", true), SftpAuthMethod::Agent);
+        assert_eq!(
+            select_sftp_auth_method("/home/u/.ssh/id_ed25519", true),
+            SftpAuthMethod::PrivateKey
+        );
+        assert_eq!(
+            select_sftp_auth_method("/home/u/.ssh/id_ed25519", false),
+            SftpAuthMethod::PrivateKey
+        );
+    }
+
+    #[test]
+    fn agent_rsa_hash_policy_never_selects_legacy_sha1() {
+        assert_eq!(
+            choose_agent_rsa_hash(Some(Some(HashAlg::Sha512))),
+            AgentRsaHash::Sha2(HashAlg::Sha512)
+        );
+        assert_eq!(
+            choose_agent_rsa_hash(Some(Some(HashAlg::Sha256))),
+            AgentRsaHash::Sha2(HashAlg::Sha256)
+        );
+        assert_eq!(choose_agent_rsa_hash(Some(None)), AgentRsaHash::LegacyOnly);
+        assert_eq!(
+            choose_agent_rsa_hash(None),
+            AgentRsaHash::Sha2(HashAlg::Sha256)
+        );
+    }
+
+    #[cfg(unix)]
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_socket_path_requires_ssh_auth_sock() {
+        let missing = ssh_agent_socket_path(None).unwrap_err();
+        assert!(missing.contains("SSH_AUTH_SOCK is not set"), "{missing}");
+        let empty = ssh_agent_socket_path(Some(std::ffi::OsStr::new(""))).unwrap_err();
+        assert!(empty.contains("SSH_AUTH_SOCK is empty"), "{empty}");
+        assert_eq!(
+            ssh_agent_socket_path(Some(std::ffi::OsStr::new("/tmp/agent.sock"))).unwrap(),
+            PathBuf::from("/tmp/agent.sock")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_with_missing_agent_fails_before_network_without_leaking_password() {
+        let dir = temp_key_dir("agent-connect");
+        let missing = dir.join("missing.sock");
+        let _guard = EnvGuard {
+            key: "SSH_AUTH_SOCK",
+            previous: std::env::var_os("SSH_AUTH_SOCK"),
+        };
+        let conn = RemoteConnection {
+            name: "agent".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "sftp".to_string(),
+            key_path: String::new(),
+            use_ssh_agent: true,
+        };
+
+        unsafe {
+            std::env::remove_var("SSH_AUTH_SOCK");
+        }
+        let error = match SftpSession::connect(&conn) {
+            Ok(_) => panic!("connect without SSH_AUTH_SOCK must fail before networking"),
+            Err(error) => error,
+        };
+        assert!(error.contains("SSH_AUTH_SOCK is not set"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+
+        unsafe {
+            std::env::set_var("SSH_AUTH_SOCK", &missing);
+        }
+        let error = match SftpSession::connect(&conn) {
+            Ok(_) => panic!("connect with a missing agent socket must fail before networking"),
+            Err(error) => error,
+        };
+        assert!(error.contains("socket not found"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_with_no_identities_is_rejected_clearly() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        let dir = temp_key_dir("agent-empty");
+        let socket = dir.join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).unwrap();
+            let len = u32::from_be_bytes(len) as usize;
+            let mut request = vec![0u8; len];
+            stream.read_exact(&mut request).unwrap();
+            // SSH_AGENT_IDENTITIES_ANSWER (12) with zero identities.
+            stream.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let error = runtime.block_on(async {
+            let mut agent = connect_agent_socket(&socket).await.unwrap();
+            match request_agent_identities(&mut agent).await {
+                Ok(identities) => panic!("expected no-identities error, got {identities:?}"),
+                Err(error) => error,
+            }
+        });
+        server.join().unwrap();
+        assert!(error.contains("no identities"), "{error}");
+        assert!(error.contains("ssh-add"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

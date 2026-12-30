@@ -309,6 +309,7 @@ pub struct NotepadApp {
     /// Active FTP/SFTP session and its directory listing.
     remote_session: Option<npp_core::remote::RemoteSession>,
     remote_protocol: npp_core::remote::RemoteProtocol,
+    remote_use_ssh_agent: bool,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
     /// Quick-connect form inputs.
@@ -539,6 +540,7 @@ impl NotepadApp {
             remote_open: false,
             remote_session: None,
             remote_protocol: npp_core::remote::RemoteProtocol::Ftp,
+            remote_use_ssh_agent: false,
             remote_files: Vec::new(),
             remote_status: String::new(),
             remote_host_input: cx

@@ -44,11 +44,13 @@ struct QuickConnectForm {
     port_text: String,
     remote_dir_text: String,
     key_path_text: String,
+    use_ssh_agent: bool,
 }
 
 impl QuickConnectForm {
     /// Build a connection profile, keeping `existing` profile values for
-    /// empty port/remote_dir fields. An empty key path always selects password
+    /// empty port/remote_dir fields. An empty key path selects ssh-agent
+    /// authentication when `use_ssh_agent` is set, otherwise password
     /// authentication. The caller validates `name` and `host`.
     fn to_connection(
         &self,
@@ -59,6 +61,7 @@ impl QuickConnectForm {
             &self.port_text,
             &self.remote_dir_text,
             &self.key_path_text,
+            self.use_ssh_agent,
             existing,
         )?;
         Ok(npp_core::remote::RemoteConnection {
@@ -70,6 +73,7 @@ impl QuickConnectForm {
             remote_dir: settings.remote_dir,
             protocol: self.protocol.as_str().to_string(),
             key_path: settings.key_path,
+            use_ssh_agent: settings.use_ssh_agent,
         })
     }
 }
@@ -303,6 +307,7 @@ impl NotepadApp {
             port_text: self.remote_port_input.read(cx).value().to_string(),
             remote_dir_text: self.remote_dir_input.read(cx).value().to_string(),
             key_path_text: self.remote_key_input.read(cx).value().to_string(),
+            use_ssh_agent: self.remote_use_ssh_agent,
         };
         let mut conns = npp_core::remote::load_connections();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -326,6 +331,7 @@ impl NotepadApp {
                 let key_path = conn.key_path.clone();
                 self.remote_key_input
                     .update(cx, |input, cx| input.set_value(key_path, cx));
+                self.remote_use_ssh_agent = conn.use_ssh_agent;
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -568,7 +574,16 @@ impl NotepadApp {
                                     .w(px(60.0))
                                     .child(self.loc.get("remote.key").to_string()),
                             )
-                            .child(input_box(self.remote_key_input.clone(), "rkey")),
+                            .child(input_box(self.remote_key_input.clone(), "rkey"))
+                            .child(toggle_chip(
+                                self.loc.get("remote.ssh_agent").to_string(),
+                                "remote-ssh-agent",
+                                self.remote_use_ssh_agent,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_use_ssh_agent = !this.remote_use_ssh_agent;
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -700,6 +715,7 @@ mod tests {
             port_text: port_text.to_string(),
             remote_dir_text: remote_dir_text.to_string(),
             key_path_text: key_path_text.to_string(),
+            use_ssh_agent: false,
         }
     }
 
@@ -720,6 +736,33 @@ mod tests {
         assert_eq!(conn.port, 2222);
         assert_eq!(conn.remote_dir, "/srv/app");
         assert_eq!(conn.key_path, "");
+        assert!(!conn.use_ssh_agent);
+    }
+
+    #[test]
+    fn quick_connect_form_selects_ssh_agent_and_rejects_it_for_ftp() {
+        let mut form = sftp_form(" 2222 ", " /srv/app ", "   ");
+        form.use_ssh_agent = true;
+        let conn = form.to_connection(None).expect("agent auth");
+        assert!(conn.use_ssh_agent);
+        assert_eq!(conn.key_path, "");
+        assert_eq!(conn.port, 2222);
+        assert_eq!(conn.remote_dir, "/srv/app");
+        assert_eq!(conn.password, "secret");
+
+        // A key file and the agent toggle are both kept; the key file wins.
+        form.key_path_text = "/home/alice/.ssh/id_ed25519".to_string();
+        let conn = form.to_connection(None).expect("key + agent");
+        assert!(conn.use_ssh_agent);
+        assert_eq!(conn.key_path, "/home/alice/.ssh/id_ed25519");
+
+        form.protocol = npp_core::remote::RemoteProtocol::Ftp;
+        form.key_path_text.clear();
+        let error = match form.to_connection(None) {
+            Ok(_) => panic!("FTP with ssh-agent must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("SSH agent"), "{error}");
     }
 
     #[test]
@@ -752,6 +795,7 @@ mod tests {
             remote_dir: "/srv/data".to_string(),
             protocol: "sftp".to_string(),
             key_path: "/home/old/.ssh/id_rsa".to_string(),
+            use_ssh_agent: true,
         };
         let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
@@ -759,8 +803,11 @@ mod tests {
         assert_eq!(kept.port, 2200);
         assert_eq!(kept.remote_dir, "/srv/data");
         assert_eq!(kept.host, "example.com");
-        // An empty key field always selects password authentication.
+        // Credential fields are explicit: empty key text and an off toggle
+        // select password authentication instead of inheriting from the
+        // existing profile.
         assert_eq!(kept.key_path, "");
+        assert!(!kept.use_ssh_agent);
 
         let overridden = sftp_form("2022", "/opt/app", "/home/dev/.ssh/id_ed25519")
             .to_connection(Some(&existing))
@@ -792,5 +839,12 @@ mod tests {
         let mut ftp_form = sftp_form("21", "/", "/home/alice/.ssh/id_ed25519");
         ftp_form.protocol = npp_core::remote::RemoteProtocol::Ftp;
         assert!(ftp_form.to_connection(None).is_err());
+
+        let agent_ftp = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftp,
+            use_ssh_agent: true,
+            ..sftp_form("21", "/", "")
+        };
+        assert!(agent_ftp.to_connection(None).is_err());
     }
 }

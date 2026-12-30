@@ -2,8 +2,9 @@
 //!
 //! Supports connecting to FTP servers and SFTP (SSH) servers, listing
 //! directories, and uploading/downloading/deleting files. SFTP uses
-//! password or unencrypted OpenSSH private key authentication and verifies
-//! the server host key against `~/.ssh/known_hosts` before authenticating.
+//! password, unencrypted OpenSSH private key, or ssh-agent authentication and
+//! verifies the server host key against `~/.ssh/known_hosts` before
+//! authenticating.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -33,7 +34,7 @@ pub enum RemoteProtocol {
     /// Plain FTP (not FTPS).
     #[default]
     Ftp,
-    /// SFTP over SSH (password or private key authentication).
+    /// SFTP over SSH (password, private key or ssh-agent authentication).
     Sftp,
 }
 
@@ -87,8 +88,13 @@ pub struct RemoteConnection {
     /// Protocol: "ftp" or "sftp".
     pub protocol: String,
     /// Optional local OpenSSH private key file path for SFTP public key
-    /// authentication. Empty selects password authentication.
+    /// authentication. Takes precedence over `use_ssh_agent`; when both are
+    /// empty/false, password authentication is selected.
     pub key_path: String,
+    /// Use the local SSH agent for SFTP public key authentication when
+    /// `key_path` is empty. Ignored for FTP (rejected on connect/save).
+    #[serde(default)]
+    pub use_ssh_agent: bool,
 }
 
 impl RemoteConnection {
@@ -112,6 +118,7 @@ impl std::fmt::Debug for RemoteConnection {
             .field("remote_dir", &self.remote_dir)
             .field("protocol", &self.protocol)
             .field("key_path", &self.key_path)
+            .field("use_ssh_agent", &self.use_ssh_agent)
             .finish()
     }
 }
@@ -144,6 +151,7 @@ impl Default for RemoteConnection {
             remote_dir: "/".to_string(),
             protocol: "ftp".to_string(),
             key_path: String::new(),
+            use_ssh_agent: false,
         }
     }
 }
@@ -594,8 +602,11 @@ pub struct QuickConnectSettings {
     pub port: u16,
     /// Initial remote directory; empty input resolves to `/`.
     pub remote_dir: String,
-    /// Normalized key file path; empty selects password authentication.
+    /// Normalized key file path; empty selects password authentication unless
+    /// `use_ssh_agent` is true.
     pub key_path: String,
+    /// Use the local SSH agent when `key_path` is empty.
+    pub use_ssh_agent: bool,
 }
 
 /// Parse quick-connect port text. Empty text means the protocol's default
@@ -671,13 +682,16 @@ pub fn port_text_after_protocol_switch(
 /// override any existing profile value.
 ///
 /// The key file field is a credential like the password: empty text always
-/// selects password authentication (it does not fall back to an existing
-/// profile's key path). A non-empty key path is only accepted for SFTP.
+/// selects password authentication unless `use_ssh_agent` is enabled (it does
+/// not fall back to an existing profile's key path). Both a non-empty key path
+/// and `use_ssh_agent` are only accepted for SFTP; when both are given, the
+/// key file takes precedence at connect time.
 pub fn resolve_quick_connect_settings(
     protocol: RemoteProtocol,
     port_text: &str,
     remote_dir_text: &str,
     key_path_text: &str,
+    use_ssh_agent: bool,
     existing: Option<&RemoteConnection>,
 ) -> Result<QuickConnectSettings, String> {
     let matching = existing.filter(|old| {
@@ -704,10 +718,14 @@ pub fn resolve_quick_connect_settings(
     if !key_path.is_empty() && protocol != RemoteProtocol::Sftp {
         return Err("Key file authentication is only supported for SFTP".to_string());
     }
+    if use_ssh_agent && protocol != RemoteProtocol::Sftp {
+        return Err("SSH agent authentication is only supported for SFTP".to_string());
+    }
     Ok(QuickConnectSettings {
         port,
         remote_dir,
         key_path,
+        use_ssh_agent,
     })
 }
 
@@ -728,13 +746,17 @@ impl RemoteSession {
     /// Connect using the profile's protocol ("ftp" or "sftp").
     ///
     /// Key file paths are validated on every connection path; FTP profiles
-    /// with a key path are rejected before any network I/O.
+    /// with a key path or ssh-agent authentication are rejected before any
+    /// network I/O.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let key_path = normalize_key_path(&conn.key_path)?;
         match conn.protocol_kind()? {
             RemoteProtocol::Ftp => {
                 if !key_path.is_empty() {
                     return Err("Key file authentication is only supported for SFTP".to_string());
+                }
+                if conn.use_ssh_agent {
+                    return Err("SSH agent authentication is only supported for SFTP".to_string());
                 }
                 FtpSession::connect(conn).map(Self::Ftp)
             }
@@ -1101,6 +1123,7 @@ mod tests {
         assert_eq!(legacy.port, 21);
         assert_eq!(legacy.remote_dir, "/");
         assert_eq!(legacy.key_path, "");
+        assert!(!legacy.use_ssh_agent);
 
         let sftp: RemoteConnection = serde_json::from_str(
             r#"{"name":"ssh","host":"example.com","port":2222,"username":"u","password":"p","remote_dir":"/srv","protocol":"sftp","key_path":"/home/u/.ssh/id_ed25519"}"#,
@@ -1109,10 +1132,22 @@ mod tests {
         assert_eq!(sftp.protocol_kind().unwrap(), RemoteProtocol::Sftp);
         assert_eq!(sftp.port, 2222);
         assert_eq!(sftp.key_path, "/home/u/.ssh/id_ed25519");
+        assert!(!sftp.use_ssh_agent);
         let roundtrip = serde_json::to_string(&sftp).unwrap();
         assert_eq!(
             serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
             sftp
+        );
+
+        let agent: RemoteConnection = serde_json::from_str(
+            r#"{"name":"agent","host":"example.com","protocol":"sftp","use_ssh_agent":true}"#,
+        )
+        .unwrap();
+        assert!(agent.use_ssh_agent);
+        let roundtrip = serde_json::to_string(&agent).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            agent
         );
     }
 
@@ -1135,12 +1170,14 @@ mod tests {
                 username: "u".to_string(),
                 password: "secret".to_string(),
                 key_path: "/home/u/.ssh/id_ed25519".to_string(),
+                use_ssh_agent: true,
                 ..RemoteConnection::default()
             }
         );
         assert!(!debug.contains("secret"), "{debug}");
         assert!(debug.contains("***"), "{debug}");
         assert!(debug.contains("/home/u/.ssh/id_ed25519"), "{debug}");
+        assert!(debug.contains("use_ssh_agent: true"), "{debug}");
     }
 
     #[test]
@@ -1178,19 +1215,21 @@ mod tests {
     fn quick_connect_resolves_custom_and_default_settings() {
         use RemoteProtocol::{Ftp, Sftp};
         assert_eq!(
-            resolve_quick_connect_settings(Sftp, "", "", "", None).unwrap(),
+            resolve_quick_connect_settings(Sftp, "", "", "", false, None).unwrap(),
             QuickConnectSettings {
                 port: 22,
                 remote_dir: "/".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             }
         );
         assert_eq!(
-            resolve_quick_connect_settings(Ftp, "  ", " ", "  ", None).unwrap(),
+            resolve_quick_connect_settings(Ftp, "  ", " ", "  ", false, None).unwrap(),
             QuickConnectSettings {
                 port: 21,
                 remote_dir: "/".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             }
         );
 
@@ -1199,12 +1238,20 @@ mod tests {
             " 2222 ",
             " /srv/app ",
             " /home/u/.ssh/id_ed25519 ",
+            false,
             None,
         )
         .unwrap();
         assert_eq!(custom.port, 2222);
         assert_eq!(custom.remote_dir, "/srv/app");
         assert_eq!(custom.key_path, "/home/u/.ssh/id_ed25519");
+        assert!(!custom.use_ssh_agent);
+
+        let agent = resolve_quick_connect_settings(Sftp, "2222", "/srv", "", true, None).unwrap();
+        assert_eq!(agent.port, 2222);
+        assert_eq!(agent.remote_dir, "/srv");
+        assert_eq!(agent.key_path, "");
+        assert!(agent.use_ssh_agent);
         assert_eq!(parse_remote_port(Sftp, "").unwrap(), 22);
         assert_eq!(parse_remote_port(Ftp, "2121").unwrap(), 2121);
         assert_eq!(normalize_remote_dir("").unwrap(), "/");
@@ -1218,13 +1265,13 @@ mod tests {
 
         for bad in ["0", "65536", "abc", "-1", "22x", "22 22"] {
             assert!(
-                resolve_quick_connect_settings(Sftp, bad, "", "", None).is_err(),
+                resolve_quick_connect_settings(Sftp, bad, "", "", false, None).is_err(),
                 "port {bad:?}"
             );
         }
         for bad in ["../secret", "/a/../b", "/a\\b", "/a\0b", "/a\nb"] {
             assert!(
-                resolve_quick_connect_settings(Sftp, "22", bad, "", None).is_err(),
+                resolve_quick_connect_settings(Sftp, "22", bad, "", false, None).is_err(),
                 "dir {bad:?}"
             );
         }
@@ -1236,14 +1283,23 @@ mod tests {
             "/home/u\\",
         ] {
             assert!(
-                resolve_quick_connect_settings(Sftp, "22", "/", bad, None).is_err(),
+                resolve_quick_connect_settings(Sftp, "22", "/", bad, false, None).is_err(),
                 "key {bad:?}"
             );
         }
         let long_key = format!("/home/u/{}", "a".repeat(4096));
-        assert!(resolve_quick_connect_settings(Sftp, "22", "/", &long_key, None).is_err());
+        assert!(resolve_quick_connect_settings(Sftp, "22", "/", &long_key, false, None).is_err());
         // Key file authentication is SFTP-only.
-        assert!(resolve_quick_connect_settings(Ftp, "21", "/", "/home/u/id", None).is_err());
+        assert!(resolve_quick_connect_settings(Ftp, "21", "/", "/home/u/id", false, None).is_err());
+        // ssh-agent authentication is SFTP-only.
+        let error = resolve_quick_connect_settings(Ftp, "21", "/", "", true, None).unwrap_err();
+        assert!(error.contains("SSH agent"), "{error}");
+        // Both methods are kept; the key file takes precedence at connect time.
+        let both =
+            resolve_quick_connect_settings(Sftp, "22", "/", "/home/u/.ssh/id_ed25519", true, None)
+                .unwrap();
+        assert!(both.use_ssh_agent);
+        assert_eq!(both.key_path, "/home/u/.ssh/id_ed25519");
     }
 
     #[test]
@@ -1258,16 +1314,24 @@ mod tests {
             remote_dir: "/srv/data".to_string(),
             protocol: "sftp".to_string(),
             key_path: "/home/u/.ssh/id_ed25519".to_string(),
+            use_ssh_agent: true,
         };
-        let kept = resolve_quick_connect_settings(Sftp, "", "", "", Some(&existing)).unwrap();
+        let kept =
+            resolve_quick_connect_settings(Sftp, "", "", "", false, Some(&existing)).unwrap();
         assert_eq!(
             kept,
             QuickConnectSettings {
                 port: 2222,
                 remote_dir: "/srv/data".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             }
         );
+
+        let kept_agent =
+            resolve_quick_connect_settings(Sftp, "", "", "", true, Some(&existing)).unwrap();
+        assert!(kept_agent.use_ssh_agent);
+        assert_eq!(kept_agent.key_path, "");
 
         // Explicit form values override the existing profile.
         let overridden = resolve_quick_connect_settings(
@@ -1275,21 +1339,25 @@ mod tests {
             "2200",
             "/home/u",
             "/home/u/.ssh/id_rsa",
+            false,
             Some(&existing),
         )
         .unwrap();
         assert_eq!(overridden.port, 2200);
         assert_eq!(overridden.remote_dir, "/home/u");
         assert_eq!(overridden.key_path, "/home/u/.ssh/id_rsa");
+        assert!(!overridden.use_ssh_agent);
 
         // A profile for another protocol is not reused.
-        let other = resolve_quick_connect_settings(Ftp, "", "", "", Some(&existing)).unwrap();
+        let other =
+            resolve_quick_connect_settings(Ftp, "", "", "", false, Some(&existing)).unwrap();
         assert_eq!(
             other,
             QuickConnectSettings {
                 port: 21,
                 remote_dir: "/".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             }
         );
 
@@ -1301,10 +1369,12 @@ mod tests {
             remote_dir: String::new(),
             ..RemoteConnection::default()
         };
-        let fallback = resolve_quick_connect_settings(Ftp, "", "", "", Some(&legacy)).unwrap();
+        let fallback =
+            resolve_quick_connect_settings(Ftp, "", "", "", false, Some(&legacy)).unwrap();
         assert_eq!(fallback.port, 21);
         assert_eq!(fallback.remote_dir, "/");
         assert_eq!(fallback.key_path, "");
+        assert!(!fallback.use_ssh_agent);
 
         // Invalid values carried by an existing profile are rejected rather
         // than passed through when the form fields are left empty.
@@ -1316,12 +1386,12 @@ mod tests {
             protocol: "sftp".to_string(),
             ..RemoteConnection::default()
         };
-        assert!(resolve_quick_connect_settings(Sftp, "", "", "", Some(&corrupted)).is_err());
+        assert!(resolve_quick_connect_settings(Sftp, "", "", "", false, Some(&corrupted)).is_err());
         let bad_dir = RemoteConnection {
             remote_dir: "/a\\b".to_string(),
             ..corrupted
         };
-        assert!(resolve_quick_connect_settings(Sftp, "", "", "", Some(&bad_dir)).is_err());
+        assert!(resolve_quick_connect_settings(Sftp, "", "", "", false, Some(&bad_dir)).is_err());
     }
 
     #[test]
@@ -1341,6 +1411,7 @@ mod tests {
                 remote_dir: "/pub".to_string(),
                 protocol: "ftp".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             },
             RemoteConnection {
                 name: "ssh-server".to_string(),
@@ -1351,6 +1422,7 @@ mod tests {
                 remote_dir: "/srv".to_string(),
                 protocol: "sftp".to_string(),
                 key_path: String::new(),
+                use_ssh_agent: false,
             },
             RemoteConnection {
                 name: "custom-sftp".to_string(),
@@ -1361,6 +1433,18 @@ mod tests {
                 remote_dir: "/srv/app".to_string(),
                 protocol: "sftp".to_string(),
                 key_path: "/home/user/.ssh/id_ed25519".to_string(),
+                use_ssh_agent: false,
+            },
+            RemoteConnection {
+                name: "agent-sftp".to_string(),
+                host: "sftp.example.com".to_string(),
+                port: 22,
+                username: "user".to_string(),
+                password: String::new(),
+                remote_dir: "/srv".to_string(),
+                protocol: "sftp".to_string(),
+                key_path: String::new(),
+                use_ssh_agent: true,
             },
         ];
         save_connections(&conns).unwrap();
@@ -1386,6 +1470,7 @@ mod tests {
             remote_dir: "/".to_string(),
             protocol: "ftp".to_string(),
             key_path: "/home/u/.ssh/id_ed25519".to_string(),
+            use_ssh_agent: false,
         };
         let error = match RemoteSession::connect(&conn) {
             Ok(_) => panic!("FTP profile with key_path must be rejected"),
@@ -1399,12 +1484,27 @@ mod tests {
 
         let invalid = RemoteConnection {
             key_path: "/home/u/id\nkey".to_string(),
-            ..conn
+            ..conn.clone()
         };
         let error = match RemoteSession::connect(&invalid) {
             Ok(_) => panic!("invalid key path must be rejected"),
             Err(error) => error,
         };
         assert!(error.contains("Invalid key file path"), "{error}");
+
+        // FTP profiles enabling ssh-agent are rejected before any network I/O.
+        let agent_ftp = RemoteConnection {
+            name: "ftp-agent".to_string(),
+            key_path: String::new(),
+            use_ssh_agent: true,
+            ..conn
+        };
+        let error = match RemoteSession::connect(&agent_ftp) {
+            Ok(_) => panic!("FTP profile with use_ssh_agent must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("SSH agent"), "unexpected error: {error}");
+        assert!(error.contains("only supported for SFTP"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
     }
 }
