@@ -391,6 +391,7 @@ impl TokenKind {
             TokenKind::Keyword => &["INSTRUCTION WORD", "KEYWORDS", "KEYWORD", "RESERVED WORD"],
             TokenKind::Keyword2 => &[
                 "KEYWORD2",
+                "KEYWORDS2",
                 "KEYWORDS 2",
                 "MATH INSTRUCTION",
                 "BUILTINS",
@@ -400,24 +401,35 @@ impl TokenKind {
                 "KEYWORD",
                 "KEYWORDS",
                 "CMDLET",
+                // LexVB `keywords2` (`SCE_B_KEYWORD2`) has no dedicated
+                // WordsStyle in the bundled vb table; use its WORD style.
+                "WORD",
             ],
             TokenKind::Type => &[
                 "TYPE WORD",
                 "TYPES",
                 "TYPE",
+                "KEYWORDS3",
+                "KEYWORD3",
                 "KEYWORDS",
                 "REC PKG FUNCTION",
                 "ALIAS",
+                // LexVB `keywords3` (`SCE_B_KEYWORD3`) fallback style.
+                "WORD",
             ],
             TokenKind::Type2 => &[
                 "DIRECTIVE",
                 "KEYWORDS 3",
                 "TYPE WORD 2",
                 "KEYWORD 3",
+                "KEYWORDS4",
+                "KEYWORD4",
                 "TYPE WORD",
                 "KEYWORDS",
                 // Verilog `keywords4` / `allupperkeywords` (`SCE_V_USER`).
                 "USER",
+                // LexVB `keywords4` (`SCE_B_KEYWORD4`) fallback style.
+                "WORD",
             ],
             TokenKind::Type3 => &[
                 "DIRECTIVE OPERAND",
@@ -9069,7 +9081,10 @@ impl Lexer {
     /// closing quote; an unterminated string is `STRING EOL` by default. A
     /// leading `#` starts a preprocessor line, while `#...#` elsewhere is a
     /// date literal (or a `#1`..`#511` file number / comma-terminated form).
-    /// Keywords match case-insensitively against `instre1`.
+    /// Keywords match case-insensitively against `instre1` (`keywords`),
+    /// `instre2` (`keywords2`), `type1` (`keywords3`) and `type2`
+    /// (`keywords4`) in that order; the bundled vb model only populates
+    /// `instre1`.
     ///
     /// With `vb_multiline_strings` (`lexer.vb.strings.multiline`, default
     /// off), an unclosed string stays `STRING` and carries over through
@@ -9179,11 +9194,7 @@ impl Lexer {
                         tokens.push(Token::new(start, end, TokenKind::Comment));
                         break;
                     }
-                    let kind = if self.keywords.contains(&word) {
-                        TokenKind::Keyword
-                    } else {
-                        TokenKind::Identifier
-                    };
+                    let kind = self.classify_vb_word(&word);
                     tokens.push(Token::new(start, token_end, kind));
                     visible_chars += count_vb_visible(&chars[start..token_end]);
                     i = token_end;
@@ -9205,6 +9216,29 @@ impl Lexer {
         state.vb_multiline_string = multiline && in_string;
         (tokens, state)
     }
+
+    /// Classify a lowercased VB word using upstream `LexVB` word-list order.
+    ///
+    /// LexVB word lists map to Notepad++ keyword classes as `keywords`
+    /// (wordlist 0) -> `instre1` -> [`TokenKind::Keyword`], `keywords2`
+    /// (wordlist 1) -> `instre2` -> [`TokenKind::Keyword2`], `keywords3`
+    /// (wordlist 2) -> `type1` -> [`TokenKind::Type`], and `keywords4`
+    /// (wordlist 3) -> `type2` -> [`TokenKind::Type2`]. The first matching
+    /// list wins, matching `LexerVB::CheckIdentifier`.
+    fn classify_vb_word(&self, word: &str) -> TokenKind {
+        if self.keywords.contains(word) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(word) {
+            TokenKind::Keyword2
+        } else if self.types.contains(word) {
+            TokenKind::Type
+        } else if self.types2.contains(word) {
+            TokenKind::Type2
+        } else {
+            TokenKind::Identifier
+        }
+    }
+
     /// Tokenize one batch line following Lexilla's `LexBatch` token classes.
     /// Internal commands use `KEYWORDS`, external commands `COMMAND`, labels
     /// `LABEL`, text after labels `AFTER LABEL`, a leading `@` `HIDE SYMBOL`,
@@ -28432,6 +28466,164 @@ mod tests {
                 (TokenKind::Number, "1".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn vb_keyword_classes_keywords2_to_4() {
+        let _lock = vb_test_lock();
+        let vb = lexer("vb");
+        // The bundled vb langs model only defines instre1; words in the
+        // other classes remain identifiers by default.
+        assert_eq!(
+            tokens_of(&vb, "UserOne UserTwo UserThree"),
+            vec![
+                (TokenKind::Identifier, "UserOne".to_string()),
+                (TokenKind::Identifier, "UserTwo".to_string()),
+                (TokenKind::Identifier, "UserThree".to_string()),
+            ]
+        );
+
+        // Injected vocabulary (as Language::keywords would supply from
+        // instre2 / type1 / type2) classifies each LexVB keyword list.
+        let mut custom = lexer("vb");
+        custom.keywords2.insert("userone".to_string());
+        custom.types.insert("usertwo".to_string());
+        custom.types2.insert("userthree".to_string());
+        assert_eq!(
+            tokens_of(&custom, "UserOne USERtwo uSeRtHrEe"),
+            vec![
+                (TokenKind::Keyword2, "UserOne".to_string()),
+                (TokenKind::Type, "USERtwo".to_string()),
+                (TokenKind::Type2, "uSeRtHrEe".to_string()),
+            ]
+        );
+        // instre1 still classifies as Keyword, and the token boundary keeps
+        // VB type-declaration suffixes while excluding them from matching.
+        assert_eq!(
+            tokens_of(&custom, "Dim x As UserOne$"),
+            vec![
+                (TokenKind::Keyword, "Dim".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Keyword, "As".to_string()),
+                (TokenKind::Keyword2, "UserOne$".to_string()),
+            ]
+        );
+        // Type words resolve only in the injected class; the remaining words
+        // stay identifiers and `rem` still starts a comment.
+        assert_eq!(
+            tokens_of(&custom, "CustomWord UserTwo ' note"),
+            vec![
+                (TokenKind::Identifier, "CustomWord".to_string()),
+                (TokenKind::Type, "UserTwo".to_string()),
+                (TokenKind::Comment, "' note".to_string()),
+            ]
+        );
+        let mut rem = lexer("vb");
+        rem.keywords2.insert("rem".to_string());
+        assert_eq!(
+            tokens_of(&rem, "Rem comment"),
+            vec![(TokenKind::Comment, "Rem comment".to_string())]
+        );
+
+        // Upstream CheckIdentifier checks keywords, keywords2, keywords3,
+        // keywords4 in order.
+        let mut overlap_later = lexer("vb");
+        overlap_later.keywords2.insert("zzword".to_string());
+        overlap_later.types.insert("zzword".to_string());
+        overlap_later.types2.insert("zzword".to_string());
+        assert_eq!(
+            tokens_of(&overlap_later, "zzword"),
+            vec![(TokenKind::Keyword2, "zzword".to_string())]
+        );
+        let mut overlap_types = lexer("vb");
+        overlap_types.types.insert("zzword".to_string());
+        overlap_types.types2.insert("zzword".to_string());
+        assert_eq!(
+            tokens_of(&overlap_types, "zzword"),
+            vec![(TokenKind::Type, "zzword".to_string())]
+        );
+        let mut overlap_keywords = lexer("vb");
+        overlap_keywords.keywords.insert("zzword".to_string());
+        overlap_keywords.keywords2.insert("zzword".to_string());
+        assert_eq!(
+            tokens_of(&overlap_keywords, "zzword"),
+            vec![(TokenKind::Keyword, "zzword".to_string())]
+        );
+
+        // Keyword classification does not leave multi-line state behind,
+        // and resetting embedded-code state clears a carried VB string.
+        let (_, state) = custom.tokenize_line("UserOne", LexState::default());
+        assert_eq!(state, LexState::default());
+        let mut carried = LexState {
+            vb_multiline_string: true,
+            ..LexState::default()
+        };
+        carried.reset_embedded_code_state();
+        assert_eq!(carried, LexState::default());
+    }
+
+    #[test]
+    fn vb_keyword_class_styles_resolve() {
+        let _lock = vb_test_lock();
+        let table = crate::style::StyleTable::embedded();
+        let vb = table.lexer("vb").expect("vb styles");
+        // The bundled vb table has no KEYWORDS2/3/4 WordsStyle; all three
+        // keyword classes fall back to its WORD style.
+        for kind in [TokenKind::Keyword2, TokenKind::Type, TokenKind::Type2] {
+            let resolved = vb
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, "WORD", "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(0x0000FF), "{kind:?}");
+        }
+        assert!(TokenKind::Keyword2.style_names().contains(&"KEYWORDS2"));
+        assert!(TokenKind::Type.style_names().contains(&"KEYWORDS3"));
+        assert!(TokenKind::Type2.style_names().contains(&"KEYWORDS4"));
+
+        // A table defining the LexVB keyword styles resolves them through
+        // keywordClass (instre2 / type1 / type2).
+        let custom = crate::style::StyleTable::parse(
+            r#"<NotepadPlus><LexerStyles><LexerType name="vb" desc="VB" ext="">
+                <WordsStyle name="WORD" styleID="3" fgColor="0000FF" keywordClass="instre1" />
+                <WordsStyle name="KEYWORDS2" styleID="10" fgColor="112233" keywordClass="instre2" />
+                <WordsStyle name="KEYWORDS3" styleID="11" fgColor="445566" keywordClass="type1" />
+                <WordsStyle name="KEYWORDS4" styleID="12" fgColor="778899" keywordClass="type2" />
+            </LexerType></LexerStyles></NotepadPlus>"#,
+        );
+        let vb = custom.lexer("vb").expect("custom vb styles");
+        for (kind, name, color) in [
+            (TokenKind::Keyword2, "KEYWORDS2", 0x112233),
+            (TokenKind::Type, "KEYWORDS3", 0x445566),
+            (TokenKind::Type2, "KEYWORDS4", 0x778899),
+        ] {
+            let resolved = vb
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("custom style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+
+        // Without keywordClass, the style_names fallback candidates still
+        // find KEYWORDS2/3/4 (and WORD for older tables).
+        let names_only = crate::style::StyleTable::parse(
+            r#"<NotepadPlus><LexerStyles><LexerType name="vb" desc="VB" ext="">
+                <WordsStyle name="KEYWORDS2" styleID="10" fgColor="112233" />
+                <WordsStyle name="KEYWORDS3" styleID="11" fgColor="445566" />
+                <WordsStyle name="KEYWORDS4" styleID="12" fgColor="778899" />
+            </LexerType></LexerStyles></NotepadPlus>"#,
+        );
+        let vb = names_only.lexer("vb").expect("names-only vb styles");
+        for (kind, name, color) in [
+            (TokenKind::Keyword2, "KEYWORDS2", 0x112233),
+            (TokenKind::Type, "KEYWORDS3", 0x445566),
+            (TokenKind::Type2, "KEYWORDS4", 0x778899),
+        ] {
+            let resolved = vb
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("fallback style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
     }
 
     #[test]

@@ -742,11 +742,21 @@
   （STRING）、未閉文字列（STRING EOL）、#...# 日付リテラル（DATE。1〜3 桁の #1 等は
   行末/`,` までのファイル番号として NUMBER、4 桁目以降やその他の文字で DATE へ移行）、
   &H / &O / &B 進数と小数・指数・_ 区切りの数値（NUMBER）、大文字小文字無視の
-  instre1 キーワード（WORD。keywordClass="instre1" 経由で解決）、行頭 # の
+  キーワードクラス（大文字小文字無視。上流 LexVB のワードリスト順に keywords =
+  wordlist 0 / instre1 → TokenKind::Keyword（SCE_B_KEYWORD、WORD）、keywords2 =
+  wordlist 1 / instre2 → TokenKind::Keyword2（SCE_B_KEYWORD2）、keywords3 = wordlist 2 /
+  type1 → TokenKind::Type（SCE_B_KEYWORD3）、keywords4 = wordlist 3 / type2 →
+  TokenKind::Type2（SCE_B_KEYWORD4）を照合し、同梱 vb モデルは instre1 のみ定義するため
+  既定では従来と同一の結果になる）、行頭 # の
   プリプロセッサ（PREPROCESSOR）、\ を含む演算子（OPERATOR）、. と型宣言サフィックス
   （% & @ ! # $）と角括弧 [...] を含む識別子（IDENTIFIER。同梱 vb 表の DEFAULT に解決）
   を色分けする。TokenKind に Date を追加し style_names() を DATE へ解決させ、
-  Identifier の style_names() 候補末尾に DEFAULT を追加する。
+  Identifier の style_names() 候補末尾に DEFAULT を追加する。Keyword2 / Type / Type2 の
+  style_names() には上流 WordsStyle 名候補 KEYWORDS2 / KEYWORDS3 / KEYWORDS4 と
+  既存スタイルへのフォールバック WORD を追加する（keywordClass="instre2" / "type1" /
+  "type2" の WordsStyle があれば keywordClass 解決が優先）。同梱 vb 表には
+  keywords2〜4 用の WordsStyle が無いため、語彙を追加した場合は WORD スタイルへ
+  フォールバックする。
   複数行文字列オプション lexer.vb.strings.multiline（upstream 既定
   allowMultilineStr=false を維持。set_vb_multiline_strings / config.json の
   vb_multiline_strings / config.xml MISC vbMultilineStrings / 設定 UI から切替）:
@@ -756,8 +766,9 @@
   持ち越し、継続行は閉じ引用符（"" エスケープ・末尾 c サフィックス対応）までを
   STRING として、閉じ後は同行の残りを通常トークン化する。空行でも状態を維持し、
   文末まで未閉でも STRING EOL にはせず STRING のまま継続状態を残す点を上流
-  LexVB の sc.atLineEnd 判定・initStyle に合わせる。fold、keywords2〜4
-  （同梱モデルでは空）は未対応で、同梱 vb 表に無い STRING EOL は既定色へフォールバック
+  LexVB の sc.atLineEnd 判定・initStyle に合わせる。fold は未対応で、同梱 vb 表に
+  無い STRING EOL は既定色へフォールバックする（keywords2〜4 は対応済みで、同梱モデルの
+  語彙は空、専用 WordsStyle が無い場合は WORD へフォールバック）
 - LaTeX: LexerKind::Latex / tokenize_latex を追加し、上流 LexLaTeX に従い % 行コメント
   （COMMENT）、begin{comment}〜end{comment} ブロックコメント（COMMENT BLOCK）、\command
   （COMMAND）、\begin{env} / \end{env} のタグ（TAG OPENING / TAG CLOSING、
@@ -1089,7 +1100,8 @@
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみを未対応（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
-  VB は fold、STRING EOL の専用 WordsStyle を未対応とする。
+  VB は fold、STRING EOL および keywords2〜4 の専用 WordsStyle を未対応とする
+  （同梱 vb モデルの instre2 / type1 / type2 は空で、語彙追加時は WORD へフォールバック）。
   LaTeX は折りたたみのみ未対応（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
   MATLAB は折りたたみを未対応とし、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
