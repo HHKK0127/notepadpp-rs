@@ -1053,21 +1053,24 @@
   コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
 ```
 
-## リモートファイル（FTP / SFTP）（照合済み: 2026-12-31）
+## リモートファイル（FTP / FTPS / SFTP）（照合済み: 2026-12-31）
 
 ```text
 実装内容
-- View メニュー「Remote Files」の内蔵ブラウザで FTP（平文、FTPS/TLS なし）と
+- View メニュー「Remote Files」の内蔵ブラウザで FTP（平文）、FTPS（明示的 TLS）と
   SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 / ssh-agent 認証）を選択可能。
-  クイック接続はプロトコル切替で既定ポート（FTP 21 / SFTP 22）を設定しつつ、
+  クイック接続はプロトコル切替で既定ポート（FTP 21 / FTPS 21 / SFTP 22）を設定しつつ、
   カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
-  （マスク表示）、ssh-agent トグルを入力できる。プロトコル切替時にカスタムポートは
-  保持し、プロファイル一覧に プロトコル://ホスト:ポート を表示する
+  （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
+  証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）を
+  入力できる。プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
+  プロトコル://ホスト:ポート を表示する
 - 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
   ディレクトリの ACL に従う。パスワードと鍵パスフレーズは平文で保存し、
   マスターパスワードによる暗号化はしない）に保存し、
-  protocol/port/key_path/key_passphrase/use_ssh_agent が欠落した旧プロファイルは
-  FTP/21・空の鍵パス・空のパスフレーズ・use_ssh_agent=false として読む。
+  protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs
+  が欠落した旧プロファイルは FTP/21・空の鍵パス・空のパスフレーズ・
+  use_ssh_agent=false・空の CA パス・accept_invalid_certs=false として読む。
   壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
   ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
   維持し、それ以外は既定値（ポート 21/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
@@ -1076,10 +1079,32 @@
   パスフレーズは入力値を trim せずそのまま保持する。認証方法は鍵ファイルパス >
   ssh-agent トグル > パスワードの優先順位（両方指定時は鍵ファイルを優先）。
   不正なポート（1..=65535 外・数値以外）、不正な remote_dir、制御文字・
-  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス、FTP での鍵ファイル指定・
-  鍵パスフレーズ指定・ssh-agent 有効は保存・接続前に拒否する。鍵ファイルの
-  存在・通常ファイルであることの確認は接続時に行う（プロファイル一覧からの
-  直接接続でも FTP の鍵パス/パスフレーズ/agent 指定は接続 API が拒否する）
+  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス/CA 証明書パス、FTP/FTPS での
+  鍵ファイル指定・鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
+  ca_cert_path/accept_invalid_certs 指定は保存・接続前に拒否する。鍵ファイルと
+  CA 証明書の存在・読み込み可否は接続時に確認する（プロファイル一覧からの
+  直接接続でも FTP/FTPS の鍵パス/パスフレーズ/agent 指定や TLS オプションの
+  不正な組み合わせは接続 API が拒否する）
+- FTPS は明示的 TLS（RFC 4217: 平文バナー → AUTH TLS → 制御接続 TLS ハンドシェイク →
+  PBSZ 0 → PROT P → USER/PASS を TLS 上で送信）に対応し、データ接続
+  （LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
+  フォールバックなし）。暗黙的 TLS（ポート 990）とクライアント証明書認証は未対応。
+  平文 FTP と FTPS は同じ FtpSession 実装・同じ一覧/転送/削除/mkdir/rmdir・
+  パス検証・タイムアウト（接続 15 秒・操作 30 秒）・応答行長 8 KiB/継続行 100 行・
+  一覧 10 万行・ダウンロード 64 MiB の上限を共有する。TLS は rustls 0.23
+  （暗号バックエンド ring、TLS 1.2/1.3、std）を使用し、OpenSSL 等のシステム TLS
+  ライブラリには依存しない
+- FTPS の証明書検証は既定で有効。信頼ストアは OS のネイティブルート
+  （rustls-native-certs）と同梱の Mozilla ルート（webpki-roots）を併用し、
+  プロファイルの ca_cert_path に PEM ファイル（複数証明書可・~ 展開可）を指定すると
+  追加の信頼済み CA として読み込む。検証対象のホスト名と SNI はプロファイルの
+  host を使い、DNS 名では SNI を送り、IP アドレスでは SNI を送らず IP SAN で
+  照合する。自己署名/未知 CA（UnknownIssuer）・ホスト名不一致（NotValidForName）・
+  期限切れ/未到来は区別した分かりやすいエラーにし、自己署名エラーには
+  ca_cert_path 追加または accept_invalid_certs の注意を表示する。accept_invalid_certs=true
+  は明示的な設定時のみ証明書チェーンとホスト名検証を無効化し（ハンドシェイク署名は
+  引き続き検証）、UI 入力欄で警告を表示する。パスワード等の秘密情報はエラーに
+  含めない（RemoteConnection/QuickConnectSettings の Debug でもマスク）
 - 一覧・ディレクトリ移動（enter / up）・ダウンロードしてタブで開く・アップロード・
   削除・mkdir/rmdir を FTP と SFTP の共通インターフェース（RemoteSession）で提供。
   リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う。パスは
@@ -1157,24 +1182,31 @@
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
   未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant は未対応。
   ダウンロードは 64 MiB まで
-- FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
-  Cloud Link 相当の同期は未実装
-- テストはネットワーク不要の単体テストとローカルソケットのモック agent のみ
+- FTPS は明示的 TLS の制御/データ接続に対応し、既定で証明書とホスト名を検証する
+  （カスタム CA は ca_cert_path、検証無効は accept_invalid_certs のみ）。
+  暗黙的 TLS（990）、クライアント証明書認証、PROT C（平文データ）、
+  証明書失効確認（CRL/OCSP）の対話的取得は未対応。FTP は平文も引き続き選択できる。
+  クラウドは設定の Cloud settings path のみで、Cloud Link 相当の同期は未実装
+- テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
+  モック FTP/FTPS サーバー（自己署名テスト証明書、AUTH TLS・PBSZ・PROT P・
+  TLS データ接続、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
+  AUTH TLS 拒否、平文 FTP 回帰）で
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
+  TLS オプション検証・
   鍵パス検証・鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容、
   暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵（PBES2/PBES1/PKCS#12、DES-CBC・RC2(-40/-64)-CBC・
   PBES1 MD2/MD5/SHA-1 + DES/RC2・PKCS#12 3DES/2DES/RC2/RC4 含む）の復号成功・
   パスフレーズ未指定・誤パスフレーズ・不正/非対応 PEM/非対応 PKCS#8 アルゴリズム）・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
-  RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での鍵パス/パスフレーズ/agent 拒否・
+  RSA ポリシー（レガシー SHA-1 を選ばない）・FTP/FTPS での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・
   SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
   フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
   変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険
   ホスト名拒否、Unix パーミッション））。`cargo test -p npp-core remote::`
-  で実行。実 SFTP サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
+  で実行。実 SFTP/FTPS サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
 ```
 
 ## 意図的な独自差分

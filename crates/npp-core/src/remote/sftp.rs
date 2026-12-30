@@ -2466,6 +2466,7 @@ AAAA
             key_path: encrypted.to_str().unwrap().to_string(),
             key_passphrase: "wrong-secret-phrase".to_string(),
             use_ssh_agent: false,
+            ..RemoteConnection::default()
         };
         let error = match SftpSession::connect(&conn) {
             Ok(_) => panic!("connect must fail before opening a network connection"),
@@ -2546,6 +2547,7 @@ AAAA
             key_path: missing.to_str().unwrap().to_string(),
             key_passphrase: String::new(),
             use_ssh_agent: true,
+            ..RemoteConnection::default()
         };
         let error = match SftpSession::connect(&conn) {
             Ok(_) => panic!("connect must fail before opening a network connection"),
@@ -2571,6 +2573,7 @@ AAAA
             key_path: encrypted.to_str().unwrap().to_string(),
             key_passphrase: "wrong-secret-phrase".to_string(),
             use_ssh_agent: false,
+            ..RemoteConnection::default()
         };
         let error = match SftpSession::connect(&conn) {
             Ok(_) => panic!("connect must fail before opening a network connection"),
@@ -2677,6 +2680,7 @@ AAAA
             key_path: String::new(),
             key_passphrase: String::new(),
             use_ssh_agent: true,
+            ..RemoteConnection::default()
         };
 
         unsafe {

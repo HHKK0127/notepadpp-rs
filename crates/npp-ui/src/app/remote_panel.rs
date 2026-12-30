@@ -52,6 +52,8 @@ struct QuickConnectForm {
     key_path_text: String,
     key_passphrase: String,
     use_ssh_agent: bool,
+    ca_cert_path_text: String,
+    accept_invalid_certs: bool,
 }
 
 impl QuickConnectForm {
@@ -74,6 +76,11 @@ impl QuickConnectForm {
             self.use_ssh_agent,
             existing,
         )?;
+        let (accept_invalid_certs, ca_cert_path) = npp_core::remote::validate_tls_options(
+            self.protocol,
+            self.accept_invalid_certs,
+            &self.ca_cert_path_text,
+        )?;
         Ok(npp_core::remote::RemoteConnection {
             name: self.name.clone(),
             host: self.host.clone(),
@@ -85,6 +92,8 @@ impl QuickConnectForm {
             key_path: settings.key_path,
             key_passphrase: settings.key_passphrase,
             use_ssh_agent: settings.use_ssh_agent,
+            ca_cert_path,
+            accept_invalid_certs,
         })
     }
 }
@@ -380,6 +389,8 @@ impl NotepadApp {
             key_path_text: self.remote_key_input.read(cx).value().to_string(),
             key_passphrase: self.remote_passphrase_input.read(cx).value().to_string(),
             use_ssh_agent: self.remote_use_ssh_agent,
+            ca_cert_path_text: self.remote_ca_cert_input.read(cx).value().to_string(),
+            accept_invalid_certs: self.remote_accept_invalid_certs,
         };
         let mut conns = npp_core::remote::load_connections();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -404,6 +415,10 @@ impl NotepadApp {
                 self.remote_key_input
                     .update(cx, |input, cx| input.set_value(key_path, cx));
                 self.remote_use_ssh_agent = conn.use_ssh_agent;
+                let ca_cert_path = conn.ca_cert_path.clone();
+                self.remote_ca_cert_input
+                    .update(cx, |input, cx| input.set_value(ca_cert_path, cx));
+                self.remote_accept_invalid_certs = conn.accept_invalid_certs;
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -588,6 +603,21 @@ impl NotepadApp {
                             .child(toggle_chip(
                                 format!(
                                     "{} ({})",
+                                    npp_core::remote::RemoteProtocol::Ftps.label(),
+                                    npp_core::remote::RemoteProtocol::Ftps.default_port()
+                                ),
+                                "remote-proto-ftps",
+                                self.remote_protocol == npp_core::remote::RemoteProtocol::Ftps,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_switch_protocol(
+                                        npp_core::remote::RemoteProtocol::Ftps,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(toggle_chip(
+                                format!(
+                                    "{} ({})",
                                     npp_core::remote::RemoteProtocol::Sftp.label(),
                                     npp_core::remote::RemoteProtocol::Sftp.default_port()
                                 ),
@@ -673,6 +703,36 @@ impl NotepadApp {
                                 "rpassphrase",
                             )),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.ca_cert").to_string()),
+                            )
+                            .child(input_box(self.remote_ca_cert_input.clone(), "rcacert"))
+                            .child(toggle_chip(
+                                self.loc.get("remote.insecure_tls").to_string(),
+                                "remote-insecure-tls",
+                                self.remote_accept_invalid_certs,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_accept_invalid_certs =
+                                        !this.remote_accept_invalid_certs;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .when(self.remote_accept_invalid_certs, |d| {
+                        d.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme::spell_error()))
+                                .child(self.loc.get("remote.insecure_tls_warning").to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -887,6 +947,8 @@ mod tests {
             key_path_text: key_path_text.to_string(),
             key_passphrase: String::new(),
             use_ssh_agent: false,
+            ca_cert_path_text: String::new(),
+            accept_invalid_certs: false,
         }
     }
 
@@ -968,6 +1030,8 @@ mod tests {
             key_path: "/home/old/.ssh/id_rsa".to_string(),
             key_passphrase: "old passphrase".to_string(),
             use_ssh_agent: true,
+            ca_cert_path: String::new(),
+            accept_invalid_certs: false,
         };
         let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
@@ -1051,5 +1115,42 @@ mod tests {
         let cleared = form.to_connection(Some(&existing)).expect("cleared");
         assert_eq!(cleared.key_passphrase, "");
         assert_eq!(cleared.key_path, "/home/alice/.ssh/id_ed25519");
+    }
+
+    #[test]
+    fn quick_connect_form_builds_ftps_connection_with_tls_options() {
+        let mut form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftps,
+            ca_cert_path_text: " /etc/ssl/ca.pem ".to_string(),
+            accept_invalid_certs: true,
+            ..sftp_form("", "/", "")
+        };
+        let conn = form.to_connection(None).expect("valid FTPS form");
+        assert_eq!(conn.protocol, "ftps");
+        assert_eq!(conn.port, 21);
+        assert_eq!(conn.ca_cert_path, "/etc/ssl/ca.pem");
+        assert!(conn.accept_invalid_certs);
+        assert_eq!(
+            conn.protocol_kind().unwrap(),
+            npp_core::remote::RemoteProtocol::Ftps
+        );
+
+        // Plain FTP keeps its TLS fields rejected; FTPS rejects SFTP keys.
+        form.protocol = npp_core::remote::RemoteProtocol::Ftp;
+        assert!(form.to_connection(None).is_err());
+        form.protocol = npp_core::remote::RemoteProtocol::Ftps;
+        form.key_path_text = "/home/alice/.ssh/id_ed25519".to_string();
+        assert!(form.to_connection(None).is_err());
+
+        // Empty CA field and off toggle are the safe defaults.
+        let safe = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftps,
+            ca_cert_path_text: String::new(),
+            accept_invalid_certs: false,
+            ..sftp_form("", "/", "")
+        };
+        let conn = safe.to_connection(None).expect("safe FTPS defaults");
+        assert_eq!(conn.ca_cert_path, "");
+        assert!(!conn.accept_invalid_certs);
     }
 }

@@ -1,13 +1,15 @@
-//! Remote file access: FTP/SFTP connection management.
+//! Remote file access: FTP/FTPS/SFTP connection management.
 //!
-//! Supports connecting to FTP servers and SFTP (SSH) servers, listing
-//! directories, and uploading/downloading/deleting files. SFTP uses
-//! password, private key (OpenSSH, PEM, or PKCS#8, optionally
-//! passphrase-protected), or ssh-agent authentication and verifies the server
-//! host key against `~/.ssh/known_hosts` before authenticating. Strict connect
-//! rejects unknown host keys; interactive connect returns a challenge so the
-//! caller can show the fingerprint and trust it (TOFU) only on explicit user
-//! confirmation.
+//! Supports connecting to FTP servers (plain and explicit FTPS with TLS on the
+//! control and data connections) and SFTP (SSH) servers, listing directories,
+//! and uploading/downloading/deleting files. SFTP uses password, private key
+//! (OpenSSH, PEM, or PKCS#8, optionally passphrase-protected), or ssh-agent
+//! authentication and verifies the server host key against
+//! `~/.ssh/known_hosts` before authenticating. Strict connect rejects unknown
+//! host keys; interactive connect returns a challenge so the caller can show
+//! the fingerprint and trust it (TOFU) only on explicit user confirmation.
+//! FTPS verifies the server certificate and host name by default (optional
+//! custom CA file or explicit verification override in the connection profile).
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -21,7 +23,10 @@ use crate::config::Config;
 
 mod sftp;
 mod sftp_key;
+mod tls;
 pub use sftp::{HostKeyChallenge, HostKeyInfo, SftpConnectOutcome, SftpSession};
+use tls::FtpStream;
+use tls::FtpTlsContext;
 
 /// Maximum length of one FTP control response line.
 const MAX_FTP_LINE: usize = 8 * 1024;
@@ -38,6 +43,8 @@ pub enum RemoteProtocol {
     /// Plain FTP (not FTPS).
     #[default]
     Ftp,
+    /// Explicit FTPS (AUTH TLS on the control connection, PROT P for data).
+    Ftps,
     /// SFTP over SSH (password, private key or ssh-agent authentication).
     Sftp,
 }
@@ -48,6 +55,7 @@ impl RemoteProtocol {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "" | "ftp" => Ok(Self::Ftp),
+            "ftps" | "ftpes" => Ok(Self::Ftps),
             "sftp" => Ok(Self::Sftp),
             other => Err(format!("Unsupported protocol: {other}")),
         }
@@ -57,6 +65,7 @@ impl RemoteProtocol {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ftp => "ftp",
+            Self::Ftps => "ftps",
             Self::Sftp => "sftp",
         }
     }
@@ -65,6 +74,7 @@ impl RemoteProtocol {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ftp => "FTP",
+            Self::Ftps => "FTPS",
             Self::Sftp => "SFTP",
         }
     }
@@ -72,7 +82,7 @@ impl RemoteProtocol {
     /// Default TCP port for the protocol.
     pub fn default_port(self) -> u16 {
         match self {
-            Self::Ftp => 21,
+            Self::Ftp | Self::Ftps => 21,
             Self::Sftp => 22,
         }
     }
@@ -89,7 +99,7 @@ pub struct RemoteConnection {
     /// Password (stored in plain text — for local-only use; consider keyring).
     pub password: String,
     pub remote_dir: String,
-    /// Protocol: "ftp" or "sftp".
+    /// Protocol: "ftp", "ftps" or "sftp".
     pub protocol: String,
     /// Optional local private key file path (OpenSSH, PEM, or PKCS#8) for
     /// SFTP public key authentication. Takes precedence over `use_ssh_agent`;
@@ -101,9 +111,20 @@ pub struct RemoteConnection {
     #[serde(default)]
     pub key_passphrase: String,
     /// Use the local SSH agent for SFTP public key authentication when
-    /// `key_path` is empty. Ignored for FTP (rejected on connect/save).
+    /// `key_path` is empty. Ignored for FTP/FTPS (rejected on connect/save).
     #[serde(default)]
     pub use_ssh_agent: bool,
+    /// Optional PEM file with additional trusted CA certificates for FTPS.
+    /// Takes effect together with the platform and bundled root stores.
+    /// Ignored for FTP/SFTP (rejected on connect/save).
+    #[serde(default)]
+    pub ca_cert_path: String,
+    /// Explicitly disable FTPS certificate and host name verification. This
+    /// makes the connection vulnerable to machine-in-the-middle attacks and
+    /// must only be enabled for servers the user trusts. Defaults to false.
+    /// Rejected for FTP/SFTP.
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
 }
 
 impl RemoteConnection {
@@ -136,6 +157,8 @@ impl std::fmt::Debug for RemoteConnection {
                 },
             )
             .field("use_ssh_agent", &self.use_ssh_agent)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("accept_invalid_certs", &self.accept_invalid_certs)
             .finish()
     }
 }
@@ -170,6 +193,8 @@ impl Default for RemoteConnection {
             key_path: String::new(),
             key_passphrase: String::new(),
             use_ssh_agent: false,
+            ca_cert_path: String::new(),
+            accept_invalid_certs: false,
         }
     }
 }
@@ -215,23 +240,39 @@ pub fn save_connections(connections: &[RemoteConnection]) -> io::Result<()> {
     Ok(())
 }
 
-/// An active FTP connection.
+/// An active FTP/FTPS connection.
 pub struct FtpSession {
-    /// Buffered control connection. A single reader is kept for the session so
-    /// that bytes read ahead are not lost between responses.
-    reader: BufReader<TcpStream>,
+    /// Buffered control connection (plain TCP or TLS). A single reader is kept
+    /// for the session so that bytes read ahead are not lost between responses.
+    reader: BufReader<FtpStream>,
     /// Whether logged in.
     authenticated: bool,
     /// Current remote directory.
     pub pwd: String,
     /// The address we connected to (for PASV 0.0.0.0 fallback).
     control_addr: Option<SocketAddr>,
+    /// Negotiated protocol (`Ftp` or `Ftps`).
+    protocol: RemoteProtocol,
+    /// TLS context for the control and data connections (FTPS only).
+    tls: Option<FtpTlsContext>,
 }
 
 impl FtpSession {
-    /// Connect and log in to the server.
+    /// Connect and log in to the server. For FTPS, upgrades the control
+    /// connection with AUTH TLS, negotiates PBSZ 0 / PROT P and applies TLS to
+    /// every data connection.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
-        let addr = format!("{}:{}", conn.host, conn.port);
+        let protocol = conn.protocol_kind()?;
+        let tls_context = if protocol == RemoteProtocol::Ftps {
+            Some(tls::build_context(
+                &conn.host,
+                &conn.ca_cert_path,
+                conn.accept_invalid_certs,
+            )?)
+        } else {
+            None
+        };
+        let addr = format!("{}:{}", conn.host.trim(), conn.port);
         let addrs = addr
             .to_socket_addrs()
             .map_err(|e| format!("DNS resolution failed: {e}"))?
@@ -246,15 +287,20 @@ impl FtpSession {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let control_addr = target; // save for PASV 0.0.0.0 fallback
         let mut session = FtpSession {
-            reader: BufReader::new(stream),
+            reader: BufReader::new(FtpStream::plain(stream)),
             authenticated: false,
             pwd: "/".to_string(),
             control_addr: Some(control_addr),
+            protocol,
+            tls: tls_context.clone(),
         };
-        // Read the banner.
+        // Read the plaintext banner (explicit FTPS starts in plaintext).
         let banner = session.read_response()?;
         if !banner.starts_with("220") {
             return Err(format!("Unexpected banner: {banner}"));
+        }
+        if let Some(context) = tls_context.as_ref() {
+            session.upgrade_control_to_tls(context)?;
         }
         // Login.
         session.send_command(&format!("USER {}", conn.username))?;
@@ -277,6 +323,40 @@ impl FtpSession {
             let _ = session.cwd(&conn.remote_dir);
         }
         Ok(session)
+    }
+
+    /// Negotiate explicit TLS on the control connection (RFC 4217):
+    /// AUTH TLS, TLS handshake, PBSZ 0 and PROT P (protected data channel).
+    fn upgrade_control_to_tls(&mut self, context: &FtpTlsContext) -> Result<(), String> {
+        self.send_command("AUTH TLS")?;
+        let response = self.read_response()?;
+        if !response.starts_with("234") && !response.starts_with("334") {
+            return Err(format!("AUTH TLS failed: {response}"));
+        }
+        if !self.reader.buffer().is_empty() {
+            return Err("Server sent unexpected data before TLS handshake".to_string());
+        }
+        let reader = std::mem::replace(&mut self.reader, BufReader::new(FtpStream::placeholder()));
+        let stream = reader.into_inner();
+        let plain = match stream {
+            FtpStream::Plain(stream) => stream,
+            FtpStream::Tls(_) | FtpStream::Placeholder => {
+                return Err("Internal error: control connection is already TLS".to_string());
+            }
+        };
+        let upgraded = tls::wrap_tls(plain, context, "FTPS control TLS handshake")?;
+        self.reader = BufReader::new(upgraded);
+        self.send_command("PBSZ 0")?;
+        let pbsz = self.read_response()?;
+        if !pbsz.starts_with('2') {
+            return Err(format!("PBSZ failed: {pbsz}"));
+        }
+        self.send_command("PROT P")?;
+        let prot = self.read_response()?;
+        if !prot.starts_with("200") {
+            return Err(format!("PROT P failed: {prot}"));
+        }
+        Ok(())
     }
 
     /// Change remote directory.
@@ -307,19 +387,11 @@ impl FtpSession {
         if !preliminary.starts_with('1') {
             return Err(format!("LIST failed: {preliminary}"));
         }
-        let data = TcpStream::connect_timeout(
-            &data_addr
-                .parse()
-                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
-            Duration::from_secs(15),
-        )
-        .map_err(|e| {
+        let data = self.open_data_stream(&data_addr, "LIST").inspect_err(|_| {
             // Data connection failed — read the final response to keep the
             // control session in sync before propagating the error.
             let _ = self.read_final_transfer_response("LIST");
-            format!("Data connection failed: {e}")
         })?;
-        let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let reader = BufReader::new(data);
         let mut lines = Vec::new();
         let mut list_err: Option<String> = None;
@@ -359,17 +431,9 @@ impl FtpSession {
         if !preliminary.starts_with('1') {
             return Err(format!("RETR failed: {preliminary}"));
         }
-        let data = TcpStream::connect_timeout(
-            &data_addr
-                .parse()
-                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
-            Duration::from_secs(15),
-        )
-        .map_err(|e| {
+        let data = self.open_data_stream(&data_addr, "RETR").inspect_err(|_| {
             let _ = self.read_final_transfer_response("RETR");
-            format!("Data connection failed: {e}")
         })?;
-        let _ = data.set_read_timeout(Some(Duration::from_secs(30)));
         let mut buf = Vec::new();
         let reader = BufReader::new(data);
         let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
@@ -402,24 +466,16 @@ impl FtpSession {
         if !preliminary.starts_with('1') {
             return Err(format!("STOR failed: {preliminary}"));
         }
-        let mut data_conn = TcpStream::connect_timeout(
-            &data_addr
-                .parse()
-                .map_err(|e| format!("Bad addr {data_addr}: {e}"))?,
-            Duration::from_secs(15),
-        )
-        .map_err(|e| {
+        let mut data_conn = self.open_data_stream(&data_addr, "STOR").inspect_err(|_| {
             let _ = self.read_final_transfer_response("STOR");
-            format!("Data connection failed: {e}")
         })?;
-        let _ = data_conn.set_write_timeout(Some(Duration::from_secs(30)));
         let write_ok = data_conn
             .write_all(data)
             .map_err(|e| format!("Upload failed: {e}"))
             .is_ok();
         if write_ok {
             let _ = data_conn
-                .shutdown(std::net::Shutdown::Write)
+                .shutdown_write()
                 .map_err(|e| format!("Shutdown failed: {e}"));
         }
         // Always drain the final control response so the session stays in
@@ -476,6 +532,7 @@ impl FtpSession {
     /// Gracefully close the connection.
     pub fn quit(&mut self) {
         let _ = self.send_command("QUIT");
+        let _ = self.reader.get_mut().flush_stream();
     }
 
     // ---- internal helpers ----
@@ -485,10 +542,29 @@ impl FtpSession {
             return Err("Invalid FTP command: contains CR or LF character".to_string());
         }
         let line = format!("{}\r\n", cmd);
-        self.reader
-            .get_mut()
+        let stream = self.reader.get_mut();
+        stream
             .write_all(line.as_bytes())
+            .map_err(|e| format!("Send failed: {e}"))?;
+        stream
+            .flush_stream()
             .map_err(|e| format!("Send failed: {e}"))
+    }
+
+    /// Open a data connection (plain for FTP, TLS-wrapped for FTPS PROT P) and
+    /// apply the standard 30 second read/write timeouts.
+    fn open_data_stream(&self, data_addr: &str, label: &str) -> Result<FtpStream, String> {
+        let target = data_addr
+            .parse()
+            .map_err(|e| format!("Bad addr {data_addr}: {e}"))?;
+        let stream = TcpStream::connect_timeout(&target, Duration::from_secs(15))
+            .map_err(|e| format!("Data connection failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        match self.tls.as_ref() {
+            Some(context) => tls::wrap_tls(stream, context, &format!("{label} data TLS handshake")),
+            None => Ok(FtpStream::plain(stream)),
+        }
     }
 
     /// Fail fast if the session has not completed a successful login.
@@ -649,7 +725,7 @@ impl std::fmt::Debug for QuickConnectSettings {
 }
 
 /// Parse quick-connect port text. Empty text means the protocol's default
-/// port (FTP 21 / SFTP 22); non-empty text must be `1..=65535`.
+/// port (FTP 21 / FTPS 21 / SFTP 22); non-empty text must be `1..=65535`.
 pub fn parse_remote_port(protocol: RemoteProtocol, value: &str) -> Result<u16, String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -696,10 +772,83 @@ pub fn normalize_key_path(value: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Normalize the optional FTPS custom CA certificate file path. Empty text
+/// means no extra CA file (`""`). Non-empty text is trimmed and checked for
+/// control characters, excessive length and a trailing directory separator.
+pub fn normalize_ca_cert_path(value: &str) -> Result<String, String> {
+    if value.chars().any(|ch| ch == '\0' || ch.is_control()) {
+        return Err("Invalid CA certificate path: contains a forbidden character".to_string());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 4096 {
+        return Err("Invalid CA certificate path: path too long".to_string());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("Invalid CA certificate path: must name a file, not a directory".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Expand a leading `~` in a local CA certificate path.
+pub(crate) fn expand_home_path(path: &str) -> Result<PathBuf, String> {
+    if path == "~" {
+        return home_directory_path().ok_or_else(|| {
+            "Cannot expand '~' in CA certificate path: home directory is not available".to_string()
+        });
+    }
+    #[cfg(windows)]
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
+    #[cfg(not(windows))]
+    let rest = path.strip_prefix("~/");
+    if let Some(rest) = rest {
+        let home = home_directory_path().ok_or_else(|| {
+            "Cannot expand '~' in CA certificate path: home directory is not available".to_string()
+        })?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(path))
+}
+
+fn home_directory_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let preferred = ["USERPROFILE", "HOME"];
+    #[cfg(not(windows))]
+    let preferred = ["HOME", "USERPROFILE"];
+    preferred
+        .iter()
+        .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Validate FTPS certificate options for a protocol. CA file paths and the
+/// insecure verification override are only accepted for FTPS; for plain FTP
+/// and SFTP they are rejected before saving or connecting.
+pub fn validate_tls_options(
+    protocol: RemoteProtocol,
+    accept_invalid_certs: bool,
+    ca_cert_path_text: &str,
+) -> Result<(bool, String), String> {
+    let ca_cert_path = normalize_ca_cert_path(ca_cert_path_text)?;
+    if protocol != RemoteProtocol::Ftps {
+        if accept_invalid_certs {
+            return Err(
+                "Disabling TLS certificate verification is only supported for FTPS".to_string(),
+            );
+        }
+        if !ca_cert_path.is_empty() {
+            return Err("CA certificate file is only supported for FTPS".to_string());
+        }
+    }
+    Ok((accept_invalid_certs, ca_cert_path))
+}
+
 /// Port field text after switching the quick-connect protocol.
 ///
 /// Empty fields and the previous protocol's default port follow the new
-/// protocol default (FTP 21 / SFTP 22); a custom port is kept.
+/// protocol default (FTP 21 / FTPS 21 / SFTP 22); a custom port is kept.
 pub fn port_text_after_protocol_switch(
     current_text: &str,
     previous: RemoteProtocol,
@@ -804,7 +953,7 @@ pub enum RemoteConnectOutcome {
 fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, String> {
     let key_path = normalize_key_path(&conn.key_path)?;
     let protocol = conn.protocol_kind()?;
-    if protocol == RemoteProtocol::Ftp {
+    if protocol != RemoteProtocol::Sftp {
         if !key_path.is_empty() {
             return Err("Key file authentication is only supported for SFTP".to_string());
         }
@@ -815,19 +964,22 @@ fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, St
             return Err("SSH agent authentication is only supported for SFTP".to_string());
         }
     }
+    let _ = validate_tls_options(protocol, conn.accept_invalid_certs, &conn.ca_cert_path)?;
     Ok(protocol)
 }
 
 impl RemoteSession {
-    /// Connect using the profile's protocol ("ftp" or "sftp").
+    /// Connect using the profile's protocol ("ftp", "ftps" or "sftp").
     ///
-    /// Key file paths are validated on every connection path; FTP profiles
+    /// Key file paths are validated on every connection path; FTP/FTPS profiles
     /// with a key path, key passphrase or ssh-agent authentication are rejected
     /// before any network I/O. SFTP host keys use strict verification: unknown
     /// keys are rejected and never learned automatically.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         match validate_remote_profile(conn)? {
-            RemoteProtocol::Ftp => FtpSession::connect(conn).map(Self::Ftp),
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
+                FtpSession::connect(conn).map(Self::Ftp)
+            }
             RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
         }
     }
@@ -841,7 +993,7 @@ impl RemoteSession {
     /// like [`Self::connect`].
     pub fn connect_interactive(conn: &RemoteConnection) -> Result<RemoteConnectOutcome, String> {
         match validate_remote_profile(conn)? {
-            RemoteProtocol::Ftp => FtpSession::connect(conn)
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps => FtpSession::connect(conn)
                 .map(|session| RemoteConnectOutcome::Connected(Self::Ftp(session))),
             RemoteProtocol::Sftp => match SftpSession::connect_interactive(conn)? {
                 SftpConnectOutcome::Connected(session) => {
@@ -857,7 +1009,7 @@ impl RemoteSession {
     /// Protocol of this active session.
     pub fn protocol(&self) -> RemoteProtocol {
         match self {
-            Self::Ftp(_) => RemoteProtocol::Ftp,
+            Self::Ftp(session) => session.protocol,
             Self::Sftp(_) => RemoteProtocol::Sftp,
         }
     }
@@ -1045,6 +1197,8 @@ fn parse_list_output(lines: &[String]) -> Vec<RemoteFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
 
     #[test]
     fn parses_a_normal_pasv_reply() {
@@ -1099,10 +1253,12 @@ mod tests {
             .set_read_timeout(Some(std::time::Duration::from_secs(5)))
             .unwrap();
         let session = FtpSession {
-            reader: BufReader::new(stream),
+            reader: BufReader::new(FtpStream::plain(stream)),
             authenticated: false,
             pwd: "/".to_string(),
             control_addr: None,
+            protocol: RemoteProtocol::Ftp,
+            tls: None,
         };
         (session, handle)
     }
@@ -1438,6 +1594,7 @@ mod tests {
             key_path: "/home/u/.ssh/id_ed25519".to_string(),
             key_passphrase: "old passphrase".to_string(),
             use_ssh_agent: true,
+            ..RemoteConnection::default()
         };
         let kept =
             resolve_quick_connect_settings(Sftp, "", "", "", "", false, Some(&existing)).unwrap();
@@ -1546,6 +1703,7 @@ mod tests {
                 key_path: String::new(),
                 key_passphrase: String::new(),
                 use_ssh_agent: false,
+                ..RemoteConnection::default()
             },
             RemoteConnection {
                 name: "ssh-server".to_string(),
@@ -1558,6 +1716,7 @@ mod tests {
                 key_path: String::new(),
                 key_passphrase: String::new(),
                 use_ssh_agent: false,
+                ..RemoteConnection::default()
             },
             RemoteConnection {
                 name: "custom-sftp".to_string(),
@@ -1570,6 +1729,7 @@ mod tests {
                 key_path: "/home/user/.ssh/id_ed25519".to_string(),
                 key_passphrase: "key passphrase".to_string(),
                 use_ssh_agent: false,
+                ..RemoteConnection::default()
             },
             RemoteConnection {
                 name: "agent-sftp".to_string(),
@@ -1582,6 +1742,7 @@ mod tests {
                 key_path: String::new(),
                 key_passphrase: String::new(),
                 use_ssh_agent: true,
+                ..RemoteConnection::default()
             },
         ];
         save_connections(&conns).unwrap();
@@ -1609,6 +1770,7 @@ mod tests {
             key_path: "/home/u/.ssh/id_ed25519".to_string(),
             key_passphrase: String::new(),
             use_ssh_agent: false,
+            ..RemoteConnection::default()
         };
         let error = match RemoteSession::connect(&conn) {
             Ok(_) => panic!("FTP profile with key_path must be rejected"),
@@ -1661,5 +1823,546 @@ mod tests {
         assert!(error.contains("only supported for SFTP"), "{error}");
         assert!(!error.contains("secret-password"), "{error}");
         assert!(!error.contains("secret-key-passphrase"), "{error}");
+    }
+
+    #[test]
+    fn ftps_protocol_selection_ports_and_tls_options() {
+        use RemoteProtocol::{Ftp, Ftps, Sftp};
+        assert_eq!(RemoteProtocol::parse("ftps").unwrap(), Ftps);
+        assert_eq!(RemoteProtocol::parse(" FTPS ").unwrap(), Ftps);
+        assert_eq!(RemoteProtocol::parse("ftpes").unwrap(), Ftps);
+        assert_eq!(Ftps.as_str(), "ftps");
+        assert_eq!(Ftps.label(), "FTPS");
+        assert_eq!(Ftps.default_port(), 21);
+        assert_eq!(Ftp.default_port(), 21);
+        assert_eq!(Sftp.default_port(), 22);
+
+        // Protocol switch follows default ports (FTP/FTPS both 21) and keeps
+        // custom ports.
+        assert_eq!(port_text_after_protocol_switch("21", Ftp, Ftps), "21");
+        assert_eq!(port_text_after_protocol_switch("", Ftp, Ftps), "21");
+        assert_eq!(port_text_after_protocol_switch("21", Ftps, Sftp), "22");
+        assert_eq!(port_text_after_protocol_switch("22", Sftp, Ftps), "21");
+        assert_eq!(port_text_after_protocol_switch("", Ftps, Ftp), "21");
+        assert_eq!(port_text_after_protocol_switch("2121", Ftps, Ftp), "2121");
+
+        // Quick-connect defaults for FTPS use port 21 and reject SSH key auth.
+        let settings = resolve_quick_connect_settings(Ftps, "", "", "", "", false, None).unwrap();
+        assert_eq!(settings.port, 21);
+        assert_eq!(settings.remote_dir, "/");
+        assert_eq!(parse_remote_port(Ftps, "").unwrap(), 21);
+        assert!(
+            resolve_quick_connect_settings(Ftps, "21", "/", "/home/u/id", "", false, None).is_err()
+        );
+        assert!(resolve_quick_connect_settings(Ftps, "21", "/", "", "", true, None).is_err());
+
+        // TLS certificate options are FTPS-only.
+        assert_eq!(
+            validate_tls_options(Ftps, false, "  ").unwrap(),
+            (false, String::new())
+        );
+        assert_eq!(
+            validate_tls_options(Ftps, true, " /etc/ssl/ca.pem ").unwrap(),
+            (true, "/etc/ssl/ca.pem".to_string())
+        );
+        assert!(validate_tls_options(Ftp, true, "").is_err());
+        assert!(validate_tls_options(Ftp, false, "/etc/ssl/ca.pem").is_err());
+        assert!(validate_tls_options(Sftp, true, "").is_err());
+        assert!(validate_tls_options(Sftp, false, "/etc/ssl/ca.pem").is_err());
+        for bad in ["/etc/ssl/ca\0.pem", "/etc/ssl/ca\n.pem", "/etc/ssl/"] {
+            assert!(normalize_ca_cert_path(bad).is_err(), "{bad:?}");
+        }
+        let long = format!("/etc/{}", "a".repeat(4096));
+        assert!(normalize_ca_cert_path(&long).is_err());
+    }
+
+    #[test]
+    fn ftps_profile_serde_defaults_roundtrip_and_debug_masks_secrets() {
+        let legacy: RemoteConnection =
+            serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert_eq!(legacy.protocol_kind().unwrap(), RemoteProtocol::Ftp);
+        assert_eq!(legacy.port, 21);
+        assert_eq!(legacy.ca_cert_path, "");
+        assert!(!legacy.accept_invalid_certs);
+
+        let malicious: RemoteConnection = serde_json::from_str(
+            r#"{"name":"ftps","host":"example.com","port":21,"username":"u","password":"p","remote_dir":"/","protocol":"ftps","ca_cert_path":"/etc/ssl/private-ca.pem","accept_invalid_certs":true}"#,
+        )
+        .unwrap();
+        assert_eq!(malicious.protocol_kind().unwrap(), RemoteProtocol::Ftps);
+        assert_eq!(malicious.ca_cert_path, "/etc/ssl/private-ca.pem");
+        assert!(malicious.accept_invalid_certs);
+        let roundtrip = serde_json::to_string(&malicious).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            malicious
+        );
+        let debug = format!(
+            "{:?}",
+            RemoteConnection {
+                password: "ftps-secret-password".to_string(),
+                key_passphrase: "ftps-key-secret".to_string(),
+                ..malicious
+            }
+        );
+        assert!(!debug.contains("ftps-secret-password"), "{debug}");
+        assert!(!debug.contains("ftps-key-secret"), "{debug}");
+        assert!(debug.contains("accept_invalid_certs: true"), "{debug}");
+    }
+
+    #[test]
+    fn session_connect_rejects_tls_options_for_non_ftps_and_keeps_secret() {
+        let base = RemoteConnection {
+            name: "bad".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            ..RemoteConnection::default()
+        };
+        let insecure_ftp = RemoteConnection {
+            accept_invalid_certs: true,
+            ..base.clone()
+        };
+        let error = connect_error(&insecure_ftp);
+        assert!(error.contains("only supported for FTPS"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+
+        let ca_ftp = RemoteConnection {
+            ca_cert_path: "/etc/ssl/ca.pem".to_string(),
+            ..base
+        };
+        let error = connect_error(&ca_ftp);
+        assert!(error.contains("only supported for FTPS"), "{error}");
+
+        let ftps_key = RemoteConnection {
+            protocol: "ftps".to_string(),
+            key_path: "/home/u/.ssh/id_ed25519".to_string(),
+            ..ca_ftp
+        };
+        let error = connect_error(&ftps_key);
+        assert!(error.contains("only supported for SFTP"), "{error}");
+    }
+
+    // Test CA and server certificates for 127.0.0.1/localhost (RSA 2048,
+    // generated for local TLS tests only, DER base64). The server certs are
+    // signed by the test CA (CA:FALSE, serverAuth) so chain and host name
+    // verification can be exercised with ca_cert_path.
+    const FTPS_TEST_CA_B64: &str = "MIIDKTCCAhGgAwIBAgIUV6AQCIF1u5mcnShox//7lQiyoVwwDQYJKoZIhvcNAQELBQAwHDEaMBgGA1UEAwwRTm90ZXBhZHBwIFRlc3QgQ0EwHhcNMjYxMjMwMTYyMzM3WhcNMzYxMjI3MTYyMzM3WjAcMRowGAYDVQQDDBFOb3RlcGFkcHAgVGVzdCBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAJAkoIqGyTLxokzYYu9XO4NFx/Y2wmjGpnEgrXrZRlRBAEDh7YBmURU6Vq4Kb09+8MBs6pPMvA6Zfv5d8HlUpWqs8AOVukGhiXamKtOPKrbuVQkfBaX8cMkzBglG4vJ7Pqvne5xwbUKsgcF7oez+Ia1OD0RFf95nTI/eiBmYhceNtdXAHttYrlHP26KNflqPtmsStaDJy2y5N9jsESrZ5WLCRienpX54JP2PHmEXslaKzrIgb4Ti1BCcSnPZRG9cYWESnUgQVj07CQQGMwnLtBzNX+hWS7iidNiE5gGunu/k+zRCsdzcpUeGOeRE1hZB6N0nr6iYxta6Mx7W74tq4w0CAwEAAaNjMGEwHQYDVR0OBBYEFPngsm0vTFku/iCgOdXDD8OoThthMB8GA1UdIwQYMBaAFPngsm0vTFku/iCgOdXDD8OoThthMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQCBK16i537mAB38ncLyaFWx5dbhKrkzghgHpyeytMPluo92oaFvi7klzIsQvnog6TOIskSb51d7I5dJQbuU7Xe9kngwPBmTqaploD9bgywMRYvM4qasf9WoC/9Faaar2qLI4xoR/x92bME+Kvp5Ydk7xkQN1lcW52s2SPwrwCJ+H791ECL0HJo+IoHvT84Kmp+RId3DmqRGBgMA9amwfUDFHvQcAvryCEVvqfvLRYSB7khR1LLU31eMFVWZfScZF736u1w5u9IqAg/Mhzqmzw8Ada92zW65bRHK9n8YnR5ymgCEekDwx0EVf4uWYt4mDax32uKEfYsZkr8bYVPf0z4j";
+    const FTPS_TEST_CERT_B64: &str = "MIIDUTCCAjmgAwIBAgIUU/kbB3CutStwLlOFiT5Cr4GwIiMwDQYJKoZIhvcNAQELBQAwHDEaMBgGA1UEAwwRTm90ZXBhZHBwIFRlc3QgQ0EwHhcNMjYxMjMwMTYyMzM3WhcNMzYxMjI3MTYyMzM3WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCd7S3vTkRBSM5P70TOdTUHRQ+2X+wJ6BUH2iy1JKWsdvocTiJh+0ZNChEbaxeQcnXYa2JuGMpyX5rpyTHgATxFPckoOWJNOMSGpp3eqfVcn5+2EJz45TTr+LbD/wofRB0VuncJsBzo+8pyd9P/r3wOBoULPOyXhvIgMTz3Lc/RjS0qpCZ0pucQmO5R8/j3SJOVqn1Fom2h2mrTpQAmNDL/17wTH8vIQg7RZDPlAcU4S1ICZnXMZD+m0ouKM3o2zfWXt/NUVOzN7BThdOGfZVTgrbGCrlIsm0JwcfnrZWgcPQDFU9Gz6OA5yjYDoL/MvtOUmTLpFuUFbFZCdmIj8PbpAgMBAAGjgZIwgY8wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgWgMBMGA1UdJQQMMAoGCCsGAQUFBwMBMB0GA1UdDgQWBBSCZTzq320Lq0+D5Mdh30uTMp2TYTAfBgNVHSMEGDAWgBT54LJtL0xZLv4goDnVww/DqE4bYTANBgkqhkiG9w0BAQsFAAOCAQEAXa/YlqZ/m/PHpSNIe3YkSUU7EeLJGLy9vgmIoaYCF86uAnB2MGQruOP5l/raGzMnqLGPgK5WUUrrmfn2Fzkhxdr8ZT0w9O+zVlXAYBGt51fexxV4DISg1MG3A7AsiwKCxeOKNL6xYVgc0zAC3McGABRrMWGdLmmRU6yhvYQ6g9Owyk+YI2e1Ch/0ylKhooRLl9TcrygE/VJtG2mAvpGrfVIcR6yz+bxwwAJ9/IqdS1m1xN+3lm+taqWF1I670bfPS16XhbvkLnFtFR620anz90BksS46ilUfDb34QBXUjXMTfW/dE6iukQWjXV1kEyto0IjXh8KoSe/bl+heacbBPg==";
+    const FTPS_TEST_KEY_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCd7S3vTkRBSM5P70TOdTUHRQ+2X+wJ6BUH2iy1JKWsdvocTiJh+0ZNChEbaxeQcnXYa2JuGMpyX5rpyTHgATxFPckoOWJNOMSGpp3eqfVcn5+2EJz45TTr+LbD/wofRB0VuncJsBzo+8pyd9P/r3wOBoULPOyXhvIgMTz3Lc/RjS0qpCZ0pucQmO5R8/j3SJOVqn1Fom2h2mrTpQAmNDL/17wTH8vIQg7RZDPlAcU4S1ICZnXMZD+m0ouKM3o2zfWXt/NUVOzN7BThdOGfZVTgrbGCrlIsm0JwcfnrZWgcPQDFU9Gz6OA5yjYDoL/MvtOUmTLpFuUFbFZCdmIj8PbpAgMBAAECggEAAtg9XhSmVRi3Iqh4MFHbKSzcyhezPEBydIhBCuhElbU07yKXKvWoQAYA5eIJdCAjsEjK5pnKt8GyHCj0HYlYKRUiVPenpiVyIMzKhjLAiTEU4uYsta0HRYLe4+vppkOHVJddwo5qDuZOML6o0m+6R9RlPB0WU+pp3RuV8gvgtPETUcWgjvYfkJTkLauKj6PpaJdZHbqaNrsRPoU+C2chJTiJMPaHN2uxHSqh+jQ8AFX64oRx0JTnBSI8FrSoELTwT/ZRF7GBVkcJvm24ZYLJxP5wseH4WAJndhVmyXAz6Oza1PJmYZMZT2NFxsvHeoaxlhu0OarO5QCq5jgGlh+k2wKBgQDRZ+X1cQPJ/zLYxPezYS+RcosLwwQjqMrwK9P7ErESU5LSwWr2rX+DhMmr2ehB71/l7qGJAuF7J1pfiJ3K+Xabbvp5EsbSnPZZJdc3WBq5IIjzcqq21yDdprO5xmsrUPdTXnRseOckdwCLzYNJjPnwAmktNvMvS5qsl+5j3bC0xwKBgQDBEO56njeL8i5LpK8FP6+a6ZmY9ifltmyf75lhwE9JzMIqYGezZPHrgZJeOa2U8Ye6eMDXUAYNdmoi6T5XOadeTQkmHP5RwPru6x2KWa8rW3ntKLM2SGmzugz/coGW3tciAXENaKjY0pm0LATlwYVTS6VgzcgTA/iAYSQsNzzmzwKBgE0OYnxy3eYS1m8V6+BCPvLSp3/ofzlv/11pg1O8iRQpVLnhGq8zIN0Qm/V09hZtM2i06xQzzy02Sfclmor6ST7hE6JB2o/d2njrh8qBzTOaWUrcQx2NBDcMBM6zyPPjk19GPqk7xDKS58yKD2mdSsua14Ef21ToCT7BmaN+DGw5AoGBALdFX1y+vHP4ncHovsv4vLYNcmUlppIFLfBU/gExERM5cEfR5B8DgDLTeSJBFmoBLZrx7f12VYiKFA634xnh/OMjtb+cXj81Nf9+6TfgEszRtVhP/m9VJiIaRyRmimWxe/8n5y2XYFES+h1ye+OuZOXBNWhDb929MzSLAk+G0CU5AoGBAMwxsorOXpKAfzwX7a/KA1k3+Kh6lU3S3HymWGJftINgvc6hhlPSgcLTPt0XCub2EA3wpweSeJlLckDH6osKdFzjL65u2I3yBpBBIs8F1z9PI/9HYK1OBycc8+aj51n8UhBRi4dP0UGSc5QmsN4QyKqFPHoarUgr1p3lGgvYJbym";
+    // Signed by the same test CA but valid for wrong.example only (hostname
+    // mismatch test).
+    const FTPS_WRONG_CERT_B64: &str = "MIIDUzCCAjugAwIBAgIUU/kbB3CutStwLlOFiT5Cr4GwIiQwDQYJKoZIhvcNAQELBQAwHDEaMBgGA1UEAwwRTm90ZXBhZHBwIFRlc3QgQ0EwHhcNMjYxMjMwMTYyMzM4WhcNMzYxMjI3MTYyMzM4WjAYMRYwFAYDVQQDDA13cm9uZy5leGFtcGxlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArcotMlHuZMPdZj0cVpQUBYhdMkOGTP1jaaML0yDGE/k10PsBUnjdRktKA4juZy2oZzyPB/4zwr5RyfhrfNiODEFNMB1C3lUV3sZB4CxkEyF1yR9gECaFBG6D74+O0o8KuEtXu9SLxd7xBA/Ug0RY54VFiAc0jF0JWR3EU3+JmQ81URDW5UYpnvxYla2kHjK3V7rL2bv3RiJ5+ZdTtG+lH+NGdzxyUJLCd60GR8VfeAP0qQVla4lhFavYyknSoyU+O/5xd4jcYpjTkZmJrDOWAR1CQfHJhqk0KTWuNbGCK/0niLX7f081/IIsTarPByqXJaFKSRjAtuq702CTZho9fwIDAQABo4GQMIGNMBgGA1UdEQQRMA+CDXdyb25nLmV4YW1wbGUwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFCvDSanIeGYgyHawysyc4k8wvfaSMB8GA1UdIwQYMBaAFPngsm0vTFku/iCgOdXDD8OoThthMA0GCSqGSIb3DQEBCwUAA4IBAQAT9SG65oDcLPauYT/a5bO322WXvqE8q7XlXpif9XXRmVNF1J2vKooXkGcmw4HOlraNGuBlLgKvnxUKBnghAsjGnPnEZ3NMIsUaR0ZIizFTNLo8qNvGV0AEvpWrBCJ2JjY7sa5a13QY1WyqPrImAcKZcH9YdG7TJ5Nn81RyRC872oipcrZV5lTl6JCNAYd13sxc020EtkTMZ9j/30CyI/ZhxetjKrOTYIDWvV+gOeL3/egwuJo+FxG0VBb0Dk4ONwlZ1Xoz78KlSK9Nt+0hB0mO+P+MS7yRO42l2qSbgZFcxG6rX29f6vZHMMfYlrFLO0D2sGI4CiXtXMU8R13x0N0D";
+    const FTPS_WRONG_KEY_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtyi0yUe5kw91mPRxWlBQFiF0yQ4ZM/WNpowvTIMYT+TXQ+wFSeN1GS0oDiO5nLahnPI8H/jPCvlHJ+Gt82I4MQU0wHULeVRXexkHgLGQTIXXJH2AQJoUEboPvj47Sjwq4S1e71IvF3vEED9SDRFjnhUWIBzSMXQlZHcRTf4mZDzVRENblRime/FiVraQeMrdXusvZu/dGInn5l1O0b6Uf40Z3PHJQksJ3rQZHxV94A/SpBWVriWEVq9jKSdKjJT47/nF3iNximNORmYmsM5YBHUJB8cmGqTQpNa41sYIr/SeItft/TzX8gixNqs8HKpcloUpJGMC26rvTYJNmGj1/AgMBAAECggEAUcnziVoLwrp3KNWbz5cy8QOjMLOcsgESVzXXq84hymafkDGBBspBAQMP2ygHYuGW/rb+bXmR7JXbMh1KoN/dwiC9beZngPE0MLrHZ/QcSPCXWUb907v9H//O8eBzC98r4V379TbrbP0mGo5Eql5xJMyQ05rofSKP8rPSoKVGIZTBeMh9YuLdYIKOGcB9e1V7536YRsRK1jcYsWXK1XH644K7w/tApyvq6zZ7XiVAI5tWC8rdVfiFITilyPKowB2awrv1MYjCKkm/xSURNTfJ6Wyuyc7teqyA8y5Jr8Zv1BxkJUB6IZIbzTp4+nxlEkgutOYokombyS78zpE5ek7cUQKBgQDwfi2zWCDkxk8AMu+iDf5owPvLi0s0LPCOP3zrby9haGo6XIy8r4468xshj/0qKhHWVLfrz0S0lkXWI/xDuSIHX0iNi8lnDCp7FTfKhuM/GwjbJB+0UOR7K2a4WGulfPZ/nBo+HLCB9tHZh6fzpQEKq1Fz3aNpNM4adptly5CrZwKBgQC4/u2LuQjQYnN4zajCA0xGlFW9wNHG52lbohQhaRvoRTmfuVFXIxm14ZG23OldYOhV5bzcf8qz+EqR9mdOw7aDnEEXht5ts34S6DF0KQhEwuHg2ZiebjvyyaPs7LOmmH9peA2dLjHLZHtgEhH3gcI4i+ahQHh8IUjlFAtjaKamKQKBgQCIldEUy5ea9voFTeiFbFcyXXBkMM9caa2RzIMBH9uUAf5a+RdBTp+D4XBmRmXtXYlV5jWy6rvFqJcvQK7UM8Ac2cPWCC8xpFo4H1vZXXSQ8aS8+S48dbjeL08eobE5gthor1rELf0dQvX6Cq6blPobeiM/oABgDwqDQxuM2+llPwKBgC5en9Y05BOvibgO/KzcvMK4LaGpciuEF7GDN76EJR2cNGxnvA62WpxvVOHcD5Z7UuEs+6DdW0avBqn9dDmW7umgQeSOxrQCmKhOkQ7Hti3eF1YP1KRphxc9GZyqXAF3GgCquebbDFop7o7PGLfMS41267EhgtHCWg4pbw1Uzui5AoGBAOcKR2uOfrMboD7A/8UlLtGV8TV9pJgEju7c9WBT/XkTKoTJJaYrzS/9mW8diR6ObFOtNzn+jIE3qD+K/zDb8HHVjy3MX+LGuOFqpcLjl9JchdyCrwAMNbIN2bAe7JBVGgyV3lhPwDXgR9NNsa4L8wgTzx4KiWvuKFLXg4POY+AW";
+
+    enum MockControl {
+        Plain(TcpStream),
+        Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+    }
+
+    impl Read for MockControl {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            match self {
+                Self::Plain(stream) => stream.read(buf),
+                Self::Tls(stream) => stream.read(buf),
+            }
+        }
+    }
+
+    impl Write for MockControl {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self {
+                Self::Plain(stream) => stream.write(buf),
+                Self::Tls(stream) => stream.write(buf),
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            match self {
+                Self::Plain(stream) => stream.flush(),
+                Self::Tls(stream) => stream.flush(),
+            }
+        }
+    }
+
+    impl MockControl {
+        fn read_line(&mut self) -> Option<String> {
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match self.read(&mut byte) {
+                    Ok(0) | Err(_) => return None,
+                    Ok(_) => {
+                        raw.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        if raw.len() > MAX_FTP_LINE {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(
+                String::from_utf8_lossy(&raw)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            )
+        }
+
+        fn write_line(&mut self, line: &str) {
+            let _ = self.write_all(format!("{line}\r\n").as_bytes());
+            let _ = self.flush();
+        }
+
+        fn close_data(&mut self) {
+            match self {
+                Self::Plain(stream) => {
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+                Self::Tls(stream) => {
+                    stream.conn.send_close_notify();
+                    while stream.conn.wants_write() {
+                        if stream.conn.write_tls(&mut stream.sock).unwrap_or(0) == 0 {
+                            break;
+                        }
+                    }
+                    let _ = stream.sock.flush();
+                    let _ = stream.sock.shutdown(std::net::Shutdown::Write);
+                }
+            }
+        }
+    }
+
+    #[allow(deprecated)]
+    fn mock_tls_server_config(cert_b64: &str, key_b64: &str) -> rustls::ServerConfig {
+        let cert_der = STANDARD.decode(cert_b64).unwrap();
+        let key_der = STANDARD.decode(key_b64).unwrap();
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert_der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    rustls::pki_types::PrivatePkcs8KeyDer::from(key_der),
+                ),
+            )
+            .unwrap()
+    }
+
+    fn accept_mock_tls(
+        stream: TcpStream,
+        config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> Result<rustls::StreamOwned<rustls::ServerConnection, TcpStream>, String> {
+        let conn = rustls::ServerConnection::new(config).map_err(|e| e.to_string())?;
+        let mut tls = rustls::StreamOwned::new(conn, stream);
+        if tls.conn.is_handshaking() {
+            tls.conn
+                .complete_io(&mut tls.sock)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(tls)
+    }
+
+    /// Spawn a local mock FTP server that supports explicit TLS (AUTH TLS,
+    /// PBSZ 0, PROT P) and protected data connections. Returns the address and
+    /// a handle yielding the last STOR payload.
+    fn spawn_mock_ftp_server(
+        cert_b64: &'static str,
+        key_b64: &'static str,
+        reject_auth_tls: bool,
+    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+            let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+            tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+            let data_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+            let mut ctl = Some(MockControl::Plain(tcp));
+            let mut tls_config: Option<std::sync::Arc<rustls::ServerConfig>> = None;
+            let mut protected = false;
+            let mut stored = Vec::new();
+            ctl.as_mut().unwrap().write_line("220 mock ready");
+            while let Some(line) = ctl.as_mut().unwrap().read_line() {
+                let upper = line.to_ascii_uppercase();
+                let verb = upper.split_whitespace().next().unwrap_or("");
+                match verb {
+                    "AUTH" if upper == "AUTH TLS" => {
+                        if reject_auth_tls {
+                            ctl.as_mut()
+                                .unwrap()
+                                .write_line("502 AUTH TLS not supported");
+                            continue;
+                        }
+                        ctl.as_mut().unwrap().write_line("234 AUTH TLS ok");
+                        let old = ctl.take().unwrap();
+                        let MockControl::Plain(stream) = old else {
+                            return Err("control not plain".to_string());
+                        };
+                        let config = std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64));
+                        let tls = accept_mock_tls(stream, config.clone())?;
+                        tls_config = Some(config);
+                        ctl = Some(MockControl::Tls(Box::new(tls)));
+                    }
+                    "PBSZ" => ctl.as_mut().unwrap().write_line("200 PBSZ ok"),
+                    "PROT" => {
+                        if upper == "PROT P" {
+                            protected = true;
+                            ctl.as_mut().unwrap().write_line("200 PROT P ok");
+                        } else {
+                            ctl.as_mut().unwrap().write_line("534 PROT rejected");
+                        }
+                    }
+                    "USER" => ctl.as_mut().unwrap().write_line("331 Password required"),
+                    "PASS" => ctl.as_mut().unwrap().write_line("230 Logged in"),
+                    "TYPE" => ctl.as_mut().unwrap().write_line("200 Type set"),
+                    "CWD" => ctl.as_mut().unwrap().write_line("250 CWD ok"),
+                    "PWD" => ctl.as_mut().unwrap().write_line("257 \"/sub\""),
+                    "MKD" => ctl.as_mut().unwrap().write_line("257 \"/newdir\" created"),
+                    "RMD" | "DELE" => ctl.as_mut().unwrap().write_line("250 OK"),
+                    "PASV" => {
+                        let port = data_listener
+                            .local_addr()
+                            .map_err(|e| e.to_string())?
+                            .port();
+                        ctl.as_mut().unwrap().write_line(&format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{}).",
+                            port / 256,
+                            port % 256
+                        ));
+                    }
+                    "LIST" | "RETR" | "STOR" => {
+                        ctl.as_mut()
+                            .unwrap()
+                            .write_line("150 Opening data connection");
+                        let (data_tcp, _) = data_listener.accept().map_err(|e| e.to_string())?;
+                        data_tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                        data_tcp
+                            .set_write_timeout(Some(Duration::from_secs(5)))
+                            .ok();
+                        let mut data = if protected {
+                            let Some(config) = tls_config.clone() else {
+                                return Err("TLS config missing".to_string());
+                            };
+                            MockControl::Tls(Box::new(accept_mock_tls(data_tcp, config)?))
+                        } else {
+                            MockControl::Plain(data_tcp)
+                        };
+                        match verb {
+                            "LIST" => {
+                                data.write_line("-rw-r--r-- 1 user group 5 Jan 1 00:00 hello.txt");
+                                data.close_data();
+                                ctl.as_mut().unwrap().write_line("226 Transfer complete");
+                            }
+                            "RETR" => {
+                                data.write_all(b"hello").map_err(|e| e.to_string())?;
+                                data.flush().map_err(|e| e.to_string())?;
+                                data.close_data();
+                                ctl.as_mut().unwrap().write_line("226 Transfer complete");
+                            }
+                            "STOR" => {
+                                let mut payload = Vec::new();
+                                data.read_to_end(&mut payload).map_err(|e| e.to_string())?;
+                                stored = payload;
+                                ctl.as_mut().unwrap().write_line("226 Transfer complete");
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    "QUIT" => {
+                        ctl.as_mut().unwrap().write_line("221 Bye");
+                        break;
+                    }
+                    _ => ctl
+                        .as_mut()
+                        .unwrap()
+                        .write_line("502 Command not implemented"),
+                }
+            }
+            Ok(stored)
+        });
+        (addr, handle)
+    }
+
+    fn write_cert_pem(dir: &std::path::Path, name: &str, b64: &str) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        let body: Vec<&str> = b64
+            .as_bytes()
+            .chunks(64)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap())
+            .collect();
+        fs::write(
+            &path,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                body.join("\n")
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn ftps_temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("npp-ftps-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    fn connect_error(conn: &RemoteConnection) -> String {
+        match RemoteSession::connect(conn) {
+            Ok(_) => panic!("connection unexpectedly succeeded"),
+            Err(error) => error,
+        }
+    }
+
+    fn ftps_profile(
+        port: u16,
+        ca_cert_path: String,
+        accept_invalid_certs: bool,
+    ) -> RemoteConnection {
+        RemoteConnection {
+            name: "mock".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftps".to_string(),
+            key_path: String::new(),
+            key_passphrase: String::new(),
+            use_ssh_agent: false,
+            ca_cert_path,
+            accept_invalid_certs,
+        }
+    }
+
+    #[test]
+    fn ftps_connect_with_custom_ca_runs_all_operations_over_tls() {
+        let dir = ftps_temp_dir("ok");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let me = resolve_quick_connect_settings(
+            RemoteProtocol::Ftps,
+            &addr.port().to_string(),
+            "",
+            "",
+            "",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(me.port, addr.port());
+        let conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let mut session = RemoteSession::connect(&conn).expect("FTPS connect with custom CA");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftps);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(files[0].size, 5);
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/stored.txt", b"uploaded").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let stored = handle.join().unwrap().unwrap();
+        assert_eq!(stored, b"uploaded");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_accept_invalid_certs_override_allows_self_signed_server() {
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let conn = ftps_profile(addr.port(), String::new(), true);
+        let mut session = RemoteSession::connect(&conn).expect("insecure FTPS connect");
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        session.quit();
+        handle.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn ftps_rejects_self_signed_and_hostname_mismatch_with_clear_errors() {
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let conn = ftps_profile(addr.port(), String::new(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("certificate verification failed"), "{error}");
+        assert!(error.contains("self-signed or unknown CA"), "{error}");
+        assert!(error.contains("127.0.0.1"), "{error}");
+        assert!(error.contains("ca_cert_path"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+
+        let dir = ftps_temp_dir("wrong");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_WRONG_CERT_B64, FTPS_WRONG_KEY_B64, false);
+        let conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("does not match the host name"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_reports_missing_auth_tls_and_invalid_ca_files() {
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, true);
+        let conn = ftps_profile(addr.port(), String::new(), true);
+        let error = connect_error(&conn);
+        assert!(error.contains("AUTH TLS failed"), "{error}");
+        assert!(error.contains("502"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+
+        let dir = ftps_temp_dir("ca");
+        let missing = dir.join("missing.pem");
+        let conn = ftps_profile(1, missing.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(
+            error.contains("Failed to read CA certificate file"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-password"), "{error}");
+
+        let empty = dir.join("empty.pem");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&empty, "not a certificate").unwrap();
+        let conn = ftps_profile(1, empty.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("no certificates found"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_ftp_regression_over_local_mock() {
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let conn = RemoteConnection {
+            name: "plain".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            ..RemoteConnection::default()
+        };
+        let mut session = RemoteSession::connect(&conn).expect("plain FTP connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftp);
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/plain.txt", b"plain-upload").unwrap();
+        session.quit();
+        assert_eq!(handle.join().unwrap().unwrap(), b"plain-upload");
     }
 }

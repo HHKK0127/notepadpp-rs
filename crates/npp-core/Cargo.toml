@@ -63,6 +63,15 @@ md-5 = "0.11"
 md2 = "0.11"
 sha1 = "0.11"
 zeroize = "1"
+# TLS for FTPS (explicit TLS on control and data connections). Uses the same
+# ring crypto backend as SFTP and builds without a system OpenSSL dependency.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

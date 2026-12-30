@@ -92,6 +92,13 @@ impl Localization {
             ("remote.key", "Key"),
             ("remote.passphrase", "Passphrase"),
             ("remote.ssh_agent", "ssh-agent"),
+            ("remote.ca_cert", "CA cert"),
+            ("remote.insecure_tls", "Allow invalid certs"),
+            (
+                "remote.insecure_tls_warning",
+                "Warning: certificate and host name verification are disabled. \
+                 Only use this for FTPS servers you trust; the connection is vulnerable to interception.",
+            ),
             ("remote.connect", "Connect"),
             ("remote.up", "Up"),
             ("remote.upload", "Upload"),
@@ -925,6 +932,10 @@ impl Localization {
             (
                 "placeholder.remote_passphrase",
                 "key passphrase (empty = unencrypted key)",
+            ),
+            (
+                "placeholder.remote_ca_cert",
+                "CA cert PEM file for FTPS (empty=system roots)",
             ),
             ("placeholder.remote_name", "name"),
             ("placeholder.folder", "Folder"),

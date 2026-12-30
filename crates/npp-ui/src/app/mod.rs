@@ -306,10 +306,11 @@ pub struct NotepadApp {
     clipboard_history: Vec<String>,
     char_panel_open: bool,
     remote_open: bool,
-    /// Active FTP/SFTP session and its directory listing.
+    /// Active FTP/FTPS/SFTP session and its directory listing.
     remote_session: Option<npp_core::remote::RemoteSession>,
     remote_protocol: npp_core::remote::RemoteProtocol,
     remote_use_ssh_agent: bool,
+    remote_accept_invalid_certs: bool,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
     /// Pending unknown SFTP host key awaiting explicit TOFU confirmation.
@@ -320,6 +321,7 @@ pub struct NotepadApp {
     remote_pass_input: gpui::Entity<TextInput>,
     remote_key_input: gpui::Entity<TextInput>,
     remote_passphrase_input: gpui::Entity<TextInput>,
+    remote_ca_cert_input: gpui::Entity<TextInput>,
     remote_name_input: gpui::Entity<TextInput>,
     remote_port_input: gpui::Entity<TextInput>,
     remote_dir_input: gpui::Entity<TextInput>,
@@ -545,6 +547,7 @@ impl NotepadApp {
             remote_session: None,
             remote_protocol: npp_core::remote::RemoteProtocol::Ftp,
             remote_use_ssh_agent: false,
+            remote_accept_invalid_certs: false,
             remote_files: Vec::new(),
             remote_status: String::new(),
             remote_host_key_prompt: None,
@@ -565,6 +568,8 @@ impl NotepadApp {
                 input.set_masked(true, cx);
                 input
             }),
+            remote_ca_cert_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_ca_cert").to_string(), cx)),
             remote_name_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_name").to_string(), cx)),
             remote_port_input: cx.new(|cx| {
@@ -882,6 +887,7 @@ impl NotepadApp {
                 &self.remote_passphrase_input,
                 "placeholder.remote_passphrase",
             ),
+            (&self.remote_ca_cert_input, "placeholder.remote_ca_cert"),
             (&self.remote_name_input, "placeholder.remote_name"),
             (&self.fif_pattern_input, "placeholder.find_what"),
             (&self.fif_replace_input, "placeholder.replace_with"),
