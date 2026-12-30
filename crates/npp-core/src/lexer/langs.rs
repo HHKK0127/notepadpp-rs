@@ -8,7 +8,7 @@ use crate::lexer::LexerKind;
 /// Languages that use `#`-style line comments but should be treated as CLike
 /// for numeric/string tokenization (they share the CLike tokenizer
 /// behaviour).
-const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "lua", "mssql", "sql"];
+const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "mssql", "sql"];
 
 /// Languages that have no comment syntax but should still get basic
 /// highlighting (strings, numbers, identifiers).
@@ -37,6 +37,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("matlab", LexerKind::Matlab),
     ("fortran", LexerKind::Fortran),
     ("fortran77", LexerKind::Fortran),
+    ("lua", LexerKind::Lua),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -79,9 +80,10 @@ mod tests {
 
     #[test]
     fn cl_like_overrides_include_major_languages() {
-        for name in ["ada", "haskell", "lua", "sql"] {
+        for name in ["ada", "haskell", "sql"] {
             assert!(is_cl_like_override(name), "{name} should be CLike override");
         }
+        assert!(!is_cl_like_override("lua"));
     }
 
     #[test]
@@ -111,6 +113,7 @@ mod tests {
         assert_eq!(explicit_kind("matlab"), Some(LexerKind::Matlab));
         assert_eq!(explicit_kind("fortran"), Some(LexerKind::Fortran));
         assert_eq!(explicit_kind("fortran77"), Some(LexerKind::Fortran));
+        assert_eq!(explicit_kind("lua"), Some(LexerKind::Lua));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

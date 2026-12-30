@@ -2143,6 +2143,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
         TokenKind::String
+        | TokenKind::LiteralString
         | TokenKind::String2
         | TokenKind::DoubleQuoteString
         | TokenKind::Char
@@ -3596,6 +3597,12 @@ mod tests {
         );
         assert!(highlight_code_segments(None, text).is_empty());
         assert!(highlight_code_segments(Some("text"), text).is_empty());
+        let lua_segments = highlight_code_segments(Some("lua"), "local s = [[x]]");
+        assert!(
+            lua_segments
+                .iter()
+                .any(|(_, _, kind, _)| *kind == TokenKind::LiteralString)
+        );
 
         // Markdown fences tokenize headings, inline code and emphasis
         // markers, and use the built-in fallback colors when no style table
@@ -3625,6 +3632,7 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
         assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::String2, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::LiteralString, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Operator2, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Continuation, 0), 0x008000);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);

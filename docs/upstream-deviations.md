@@ -694,6 +694,30 @@
   固定形式の列 6 が空白のときの上流の空白 CONTINUATION スタイルは見えないため
   トークンを出さない。prevState の行をまたぐ古い文字列状態は引き継がず、直前行が
   未閉かつ現行が列 6 継続マーカーのときだけ文字列を継続する
+- Lua: LexerKind::Lua / tokenize_lua を追加し、langs.rs の KIND_OVERRIDES で
+  lua を専用レクサーへ割り当てる（CL_LIKE_OVERRIDES からは除外）。上流 LexLua に
+  従い、-- 行コメント（COMMENT LINE）、--[[...]] / --[=[...]=] のレベル対応
+  長括弧ブロックコメント（COMMENT。LongDelimCheck 相当で = は最大 254）、
+  --- で始まり空白行を挟んで続くドキュメントコメント（COMMENT DOC、
+  LexState::lua_doc_comment）、[[...]] / [=[...]=] の長括弧文字列
+  （LITERAL STRING、TokenKind::LiteralString を追加して style_names() を
+  LITERAL STRING へ解決。LexState::in_long_bracket にレベル、in_block_comment で
+  コメント/文字列を区別して複数行継続）、'...' / "..." の引用符文字列
+  （CHARACTER / STRING、\" / \' / \\ エスケープスキップ、行末バックスラッシュの
+  複数行継続、\z の空白・改行スキップ、LexState::in_string / lua_string_ws）、
+  未閉文字列（STRING EOL）、16 進・小数・指数・16 進浮動小数の数値（NUMBER、
+  上流の広い継続文字集合）、instre1 / instre2 / type1〜type6 と substyle1〜4 の
+  キーワードクラス（INSTRUCTION WORD / FUNC1〜3 / USER KEYWORDS 1〜8）、
+  上流同様のドット/コロン区切り識別子チェーン最長一致（string.byte は FUNC2、
+  math.ab は FUNC1 + 識別子 .ab、後続セグメントが instre1 キーワードなら区切りの
+  前で分割）、演算子（OPERATOR）、goto 直後のラベルと ::label::（LABEL。ラベルが
+  instre1 キーワードなら KEYWORD、空白を含む :: label :: は空白を既定色にして
+  各 LABEL を分離）、行頭 $ のプリプロセッサ（PREPROCESSOR）、行頭 #! の行コメントを
+  色分けする。npp-ui::markdown_preview のフォールバック色にも LiteralString を追加。
+  残差: 上流の折りたたみ（fold）は対象外。同梱 stylers.model.xml の lua 表に
+  STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。
+  #! は行単位トークナイザのため文書先頭以外の行頭でも行コメントとして扱う
+  （上流は文書先頭のみ）
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -724,13 +748,14 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
   LaTeX は折りたたみとコマンド行末越しの任意引数先読み・継続行で不成立になった場合の開始行トークンのロールバックを未対応。
   MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
+  Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界

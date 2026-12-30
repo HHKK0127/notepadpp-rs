@@ -43,6 +43,8 @@ pub enum TokenKind {
     Number,
     /// A string literal.
     String,
+    /// A long-bracket string literal (Lua `[[…]]` / `[=[…]=]`, `LITERAL STRING`).
+    LiteralString,
     /// A secondary string style (Fortran double-quoted `STRING2`).
     String2,
     /// A JSON/JSON5 property name string (`"key"` followed by `:`).
@@ -449,6 +451,7 @@ impl TokenKind {
                 "DOUBLE STRING",
                 "STRING DQ",
             ],
+            TokenKind::LiteralString => &["LITERAL STRING", "STRING", "DOUBLE STRING"],
             TokenKind::String2 => &["STRING2", "STRING"],
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
@@ -938,7 +941,14 @@ pub struct LexState {
     /// Embedded language active in markup.
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
+    /// Inside a long bracket, [`Self::in_block_comment`] distinguishes a
+    /// block comment (`--[[…]]`) from a literal string (`[[…]]`).
     pub in_long_bracket: u8,
+    /// Lua: whether a quoted string is in `\z` whitespace-skipping mode.
+    pub lua_string_ws: bool,
+    /// Lua: whether the previous line was a doc comment (`---`), so a
+    /// following `--` line stays `COMMENT DOC`.
+    pub lua_doc_comment: bool,
     /// Inside a multi-line C# verbatim string (`@"…"`), where `""` is an
     /// escaped quote and backslashes are literal.
     pub in_verbatim: bool,
@@ -1071,6 +1081,8 @@ impl LexState {
         self.bash_backtick_quote = None;
         self.bash_backtick_ansi_quote = false;
         self.in_long_bracket = 0;
+        self.lua_string_ws = false;
+        self.lua_doc_comment = false;
         self.in_verbatim = false;
         self.raw_hashes = None;
         self.raw_triple = false;
@@ -1154,6 +1166,9 @@ pub enum LexerKind {
     /// Fortran: free-form and fixed-form comments, strings, keywords, labels,
     /// operators, directives and continuation markers.
     Fortran,
+    /// Lua: `--` / `--[[…]]` comments, long-bracket and quoted strings,
+    /// numbers, dotted keyword chains, operators, labels and `goto` labels.
+    Lua,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1529,6 +1544,7 @@ impl Lexer {
             LexerKind::Latex => self.tokenize_latex(line, state),
             LexerKind::Matlab => self.tokenize_matlab(line, state),
             LexerKind::Fortran => self.tokenize_fortran(line, state),
+            LexerKind::Lua => self.tokenize_lua(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -5988,6 +6004,423 @@ impl Lexer {
         (tokens, state)
     }
 
+    /// Scan a Lua identifier / keyword chain at `start`.
+    ///
+    /// Mirrors LexLua's dotted and colon-separated longest-match lookup:
+    /// segments joined by `.` or `:` are accumulated into one identifier chain,
+    /// the longest prefix matching a keyword list wins, and a later segment
+    /// that is itself an `instre1` keyword stops the chain before the
+    /// separator. Returns `(chain_len, matched_style, matched_len)` in
+    /// character offsets from `start`.
+    fn scan_lua_identifier(
+        &self,
+        chars: &[char],
+        start: usize,
+    ) -> (usize, Option<TokenKind>, usize) {
+        let mut ident = String::new();
+        let mut pos = 0usize;
+        let mut style: Option<TokenKind> = None;
+        let mut word_end = 0usize;
+        loop {
+            let old = pos;
+            let Some(&first) = chars.get(start + pos) else {
+                break;
+            };
+            let mut seg = String::new();
+            seg.push(first);
+            pos += 1;
+            let c_ident;
+            loop {
+                match chars.get(start + pos) {
+                    Some(&c) if is_lua_word_char(c) => {
+                        seg.push(c);
+                        pos += 1;
+                    }
+                    Some(&c) => {
+                        c_ident = c;
+                        break;
+                    }
+                    None => {
+                        c_ident = '\0';
+                        break;
+                    }
+                }
+            }
+            if self.keywords.contains(&seg) && old > 0 {
+                pos = old - 1;
+                ident.pop();
+                break;
+            }
+            ident.push_str(&seg);
+            let new_style = if self.keywords.contains(&ident) {
+                Some(TokenKind::Keyword)
+            } else if self.keywords2.contains(&ident) {
+                Some(TokenKind::Keyword2)
+            } else if self.types.contains(&ident) {
+                Some(TokenKind::Type)
+            } else if self.types2.contains(&ident) {
+                Some(TokenKind::Type2)
+            } else if self.types3.contains(&ident) {
+                Some(TokenKind::Type3)
+            } else if self.types4.contains(&ident) {
+                Some(TokenKind::Type4)
+            } else if self.types5.contains(&ident) {
+                Some(TokenKind::Type5)
+            } else if self.types6.contains(&ident) {
+                Some(TokenKind::Type6)
+            } else if self.types7.contains(&ident) {
+                Some(TokenKind::Type7)
+            } else if self.types8.contains(&ident) {
+                Some(TokenKind::Type8)
+            } else {
+                self.substyles
+                    .iter()
+                    .position(|set| set.contains(&ident))
+                    .map(|index| TokenKind::Substyle(index as u8 + 1))
+            };
+            if let Some(kind) = new_style {
+                style = Some(kind);
+                word_end = pos;
+            }
+            if style == Some(TokenKind::Keyword) {
+                break;
+            }
+            let next_after_sep = chars.get(start + pos + 1).copied().unwrap_or('\0');
+            if (c_ident == '.' || c_ident == ':') && is_lua_word_start(next_after_sep) {
+                ident.push(c_ident);
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        (pos, style, word_end)
+    }
+
+    /// Tokenize one line of Lua following Lexilla's `LexLua`.
+    ///
+    /// `--` starts a line comment (`COMMENT LINE`, or `COMMENT DOC` after a
+    /// `---` line until code breaks the doc run) and `--[[…]]` / `--[=[…]=]`
+    /// starts a long-bracket block comment (`COMMENT`). `[[…]]` / `[=[…]=]`
+    /// are long-bracket literal strings (`LITERAL STRING`); delimiters match
+    /// by `=` level and continue across lines. Double- and single-quoted
+    /// strings (`STRING` / `CHARACTER`) support escapes, backslash line
+    /// continuation and `\z` whitespace skipping; unclosed strings are
+    /// `STRING EOL`. Numbers include hex, decimals, exponents and hex floats.
+    /// Identifiers follow LexLua's dotted/colon chain lookup across
+    /// `instre1` / `instre2` / `type1`..`type6` and `substyle1`..`substyle8`;
+    /// `goto` labels and `::label::` constructs are `LABEL`. A leading `#!`
+    /// line is a line comment and a `$` at column 0 is `PREPROCESSOR`.
+    fn tokenize_lua(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut long_level = state.in_long_bracket;
+        let mut long_comment = state.in_block_comment && long_level > 0;
+        let mut string_quote = state.in_string;
+        let mut string_ws = state.lua_string_ws && string_quote.is_some();
+        let mut doc_comment = state.lua_doc_comment;
+        let mut i = 0usize;
+
+        if n == 0 {
+            if string_quote.is_some() && !string_ws {
+                string_quote = None;
+                doc_comment = false;
+            }
+        } else {
+            while i < n {
+                if long_level > 0 {
+                    let kind = if long_comment {
+                        TokenKind::Comment
+                    } else {
+                        TokenKind::LiteralString
+                    };
+                    match find_long_bracket_close(&chars, i, long_level) {
+                        Some(end) => {
+                            tokens.push(Token::new(i, end, kind));
+                            i = end;
+                            long_level = 0;
+                            long_comment = false;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, kind));
+                            i = n;
+                        }
+                    }
+                    continue;
+                }
+                if let Some(quote) = string_quote {
+                    let base = if quote == '"' {
+                        TokenKind::String
+                    } else {
+                        TokenKind::Char
+                    };
+                    let (end, outcome, next_ws) =
+                        scan_lua_quoted_string(&chars, i, quote, string_ws);
+                    match outcome {
+                        LuaStringOutcome::Closed => {
+                            tokens.push(Token::new(i, end, base));
+                            string_quote = None;
+                            string_ws = false;
+                        }
+                        LuaStringOutcome::Continued => {
+                            tokens.push(Token::new(i, end, base));
+                            string_quote = Some(quote);
+                            string_ws = next_ws;
+                        }
+                        LuaStringOutcome::Eol => {
+                            tokens.push(Token::new(i, end, TokenKind::StringEol));
+                            string_quote = None;
+                            string_ws = false;
+                            doc_comment = false;
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+
+                let ch = chars[i];
+                if i == 0 && n >= 2 && ch == '#' && chars[1] == '!' {
+                    tokens.push(Token::new(0, n, TokenKind::CommentLine));
+                    doc_comment = false;
+                    break;
+                }
+
+                let is_number = ch.is_ascii_digit()
+                    || (ch == '.' && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit()));
+                if is_number {
+                    let start = i;
+                    let mut j = if ch == '0'
+                        && chars
+                            .get(i + 1)
+                            .is_some_and(|next| matches!(next, 'x' | 'X'))
+                    {
+                        i + 2
+                    } else {
+                        i + 1
+                    };
+                    let mut prev = chars[j - 1];
+                    while j < n {
+                        let c = chars[j];
+                        if !is_lua_number_char(c) {
+                            break;
+                        }
+                        if (c == '-' || c == '+') && !is_lua_exponent_char(prev) {
+                            break;
+                        }
+                        prev = c;
+                        j += 1;
+                    }
+                    tokens.push(Token::new(start, j, TokenKind::Number));
+                    doc_comment = false;
+                    i = j;
+                    continue;
+                }
+
+                if is_lua_word_start(ch) {
+                    let start = i;
+                    let (chain_len, style, word_end) = self.scan_lua_identifier(&chars, start);
+                    let end = start + chain_len;
+                    if let Some(kind) = style {
+                        let prefix_end = start + word_end;
+                        if prefix_end > start {
+                            tokens.push(Token::new(start, prefix_end, kind));
+                        }
+                        if end > prefix_end {
+                            tokens.push(Token::new(prefix_end, end, TokenKind::Identifier));
+                        }
+                    } else if end > start {
+                        tokens.push(Token::new(start, end, TokenKind::Identifier));
+                    }
+                    doc_comment = false;
+                    let is_goto = style == Some(TokenKind::Keyword)
+                        && word_end == 4
+                        && chars.get(start..start + 4) == Some(&['g', 'o', 't', 'o'][..]);
+                    i = end;
+                    if is_goto {
+                        let mut k = i;
+                        while k < n && matches!(chars[k], ' ' | '\t') {
+                            k += 1;
+                        }
+                        if k < n && is_lua_word_start(chars[k]) {
+                            let label_start = k;
+                            k += 1;
+                            while k < n && is_lua_word_char(chars[k]) {
+                                k += 1;
+                            }
+                            let label: String = chars[label_start..k].iter().collect();
+                            let kind = if self.keywords.contains(&label) {
+                                TokenKind::Keyword
+                            } else {
+                                TokenKind::Label
+                            };
+                            tokens.push(Token::new(label_start, k, kind));
+                            i = k;
+                        }
+                    }
+                    continue;
+                }
+
+                if ch == '"' || ch == '\'' {
+                    let quote = ch;
+                    let kind = if quote == '"' {
+                        TokenKind::String
+                    } else {
+                        TokenKind::Char
+                    };
+                    doc_comment = false;
+                    let (end, outcome, ws) = scan_lua_quoted_string(&chars, i + 1, quote, false);
+                    match outcome {
+                        LuaStringOutcome::Closed => {
+                            tokens.push(Token::new(i, end, kind));
+                            string_quote = None;
+                            string_ws = false;
+                        }
+                        LuaStringOutcome::Continued => {
+                            tokens.push(Token::new(i, end, kind));
+                            string_quote = Some(quote);
+                            string_ws = ws;
+                        }
+                        LuaStringOutcome::Eol => {
+                            tokens.push(Token::new(i, end, TokenKind::StringEol));
+                            string_quote = None;
+                            string_ws = false;
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+
+                if ch == '['
+                    && let Some((level, body_start)) = scan_long_bracket_open(&chars, i)
+                {
+                    doc_comment = false;
+                    match find_long_bracket_close(&chars, body_start, level) {
+                        Some(end) => {
+                            tokens.push(Token::new(i, end, TokenKind::LiteralString));
+                            i = end;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::LiteralString));
+                            long_level = level;
+                            long_comment = false;
+                            i = n;
+                        }
+                    }
+                    continue;
+                }
+                if ch == '[' {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    doc_comment = false;
+                    i += 1;
+                    continue;
+                }
+
+                if ch == '-' && chars.get(i + 1) == Some(&'-') {
+                    let third = chars.get(i + 2).copied();
+                    if third == Some('[')
+                        && let Some((level, body_start)) = scan_long_bracket_open(&chars, i + 2)
+                    {
+                        doc_comment = false;
+                        match find_long_bracket_close(&chars, body_start, level) {
+                            Some(end) => {
+                                tokens.push(Token::new(i, end, TokenKind::Comment));
+                                i = end;
+                            }
+                            None => {
+                                tokens.push(Token::new(i, n, TokenKind::Comment));
+                                long_level = level;
+                                long_comment = true;
+                                i = n;
+                            }
+                        }
+                        continue;
+                    }
+                    if third == Some('-') {
+                        tokens.push(Token::new(i, n, TokenKind::CommentDoc));
+                        doc_comment = true;
+                    } else if doc_comment {
+                        tokens.push(Token::new(i, n, TokenKind::CommentDoc));
+                    } else {
+                        tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                    }
+                    break;
+                }
+
+                if ch == ':' && chars.get(i + 1) == Some(&':') {
+                    let after_open = i + 2;
+                    let mut ln = after_open;
+                    while ln < n && matches!(chars[ln], ' ' | '\t') {
+                        ln += 1;
+                    }
+                    let ws1 = ln - after_open;
+                    if ln < n && is_lua_word_start(chars[ln]) {
+                        let label_start = ln;
+                        ln += 1;
+                        while ln < n && is_lua_word_char(chars[ln]) {
+                            ln += 1;
+                        }
+                        let label_end = ln;
+                        let label: String = chars[label_start..label_end].iter().collect();
+                        if !self.keywords.contains(&label) {
+                            let mut close = label_end;
+                            while close < n && matches!(chars[close], ' ' | '\t') {
+                                close += 1;
+                            }
+                            if chars.get(close) == Some(&':') && chars.get(close + 1) == Some(&':')
+                            {
+                                doc_comment = false;
+                                let ws2 = close - label_end;
+                                if ws1 == 0 && ws2 == 0 {
+                                    tokens.push(Token::new(i, close + 2, TokenKind::Label));
+                                } else {
+                                    tokens.push(Token::new(i, i + 2, TokenKind::Label));
+                                    tokens.push(Token::new(
+                                        label_start,
+                                        label_end,
+                                        TokenKind::Label,
+                                    ));
+                                    tokens.push(Token::new(close, close + 2, TokenKind::Label));
+                                }
+                                i = close + 2;
+                                continue;
+                            }
+                        }
+                    }
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    tokens.push(Token::new(i + 1, i + 2, TokenKind::Operator));
+                    doc_comment = false;
+                    i += 2;
+                    continue;
+                }
+
+                if i == 0 && ch == '$' {
+                    tokens.push(Token::new(i, n, TokenKind::Preprocessor));
+                    doc_comment = false;
+                    break;
+                }
+
+                if is_lua_operator(ch) {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    doc_comment = false;
+                    i += 1;
+                    continue;
+                }
+
+                i += 1;
+            }
+        }
+
+        state.in_long_bracket = long_level;
+        state.in_block_comment = long_level > 0 && long_comment;
+        state.in_string = string_quote;
+        state.lua_string_ws = string_quote.is_some() && string_ws;
+        state.lua_doc_comment = doc_comment;
+        (tokens, state)
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -9724,7 +10157,7 @@ fn scan_long_bracket_open(chars: &[char], i: usize) -> Option<(u8, usize)> {
     let mut eq = 0u8;
     while j < n && chars[j] == '=' {
         eq = eq.saturating_add(1);
-        if eq > 32 {
+        if eq > 254 {
             return None;
         }
         j += 1;
@@ -9756,6 +10189,94 @@ fn find_long_bracket_close(chars: &[char], from: usize, level: u8) -> Option<usi
         j += 1;
     }
     None
+}
+
+/// Outcome of scanning a Lua quoted string segment on one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LuaStringOutcome {
+    /// The closing quote was consumed.
+    Closed,
+    /// A backslash line continuation or `\z` whitespace run carries the
+    /// string to the next line.
+    Continued,
+    /// The line ended with no closing quote or continuation (`STRING EOL`).
+    Eol,
+}
+
+fn is_lua_word_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()
+}
+
+fn is_lua_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii()
+}
+
+fn is_lua_number_char(ch: char) -> bool {
+    ch.is_ascii_digit()
+        || matches!(
+            ch,
+            '.' | '-' | '+' | 'a'..='f' | 'A'..='F' | 'p' | 'P'
+        )
+}
+
+fn is_lua_exponent_char(ch: char) -> bool {
+    matches!(ch, 'e' | 'E' | 'p' | 'P')
+}
+
+fn is_lua_space(ch: char) -> bool {
+    ch == ' ' || ('\t'..='\r').contains(&ch)
+}
+
+fn is_lua_operator(ch: char) -> bool {
+    "*/-+()={}~[];<>,.^%:#&|".contains(ch)
+}
+
+/// Scan a Lua quoted string body from `from`, stopping at `quote`,
+/// backslash-newline continuation, a `\z` whitespace run reaching end of
+/// line, or an unclosed end of line.
+fn scan_lua_quoted_string(
+    chars: &[char],
+    from: usize,
+    quote: char,
+    mut ws: bool,
+) -> (usize, LuaStringOutcome, bool) {
+    let n = chars.len();
+    let mut j = from;
+    while j < n {
+        let ch = chars[j];
+        if ch == '\\' && (j + 1 == n || matches!(chars[j + 1], '\r' | '\n')) {
+            return (n, LuaStringOutcome::Continued, ws);
+        }
+        if ws {
+            if is_lua_space(ch) {
+                j += 1;
+                continue;
+            }
+            ws = false;
+        }
+        if ch == '\\' {
+            let Some(&next) = chars.get(j + 1) else {
+                return (n, LuaStringOutcome::Continued, ws);
+            };
+            if matches!(next, '"' | '\'' | '\\') {
+                j += 2;
+            } else if next == 'z' {
+                j += 2;
+                ws = true;
+            } else {
+                j += 1;
+            }
+        } else if ch == quote {
+            return (j + 1, LuaStringOutcome::Closed, false);
+        } else {
+            j += 1;
+        }
+    }
+    if ws {
+        (n, LuaStringOutcome::Continued, true)
+    } else {
+        (n, LuaStringOutcome::Eol, false)
+    }
 }
 
 /// Scan a SQL dollar-quoted string at `i` (`$$…$$` or `$tag$…$tag$`).
@@ -12754,7 +13275,7 @@ mod tests {
         assert!(
             kinds
                 .iter()
-                .any(|(k, s)| *k == TokenKind::String && s == "[[a ]]"),
+                .any(|(k, s)| *k == TokenKind::LiteralString && s == "[[a ]]"),
             "{kinds:?}"
         );
         // `[==[` opens a level-3 long string that carries across lines.
@@ -12762,7 +13283,7 @@ mod tests {
         assert_eq!(state.in_long_bracket, 3);
         let (tokens, state) = lexer.tokenize_line("body ]==] done", state);
         assert!(
-            tokens.iter().any(|t| t.kind == TokenKind::String),
+            tokens.iter().any(|t| t.kind == TokenKind::LiteralString),
             "{tokens:?}"
         );
         assert_eq!(state.in_long_bracket, 0);
@@ -23763,6 +24284,467 @@ mod tests {
         assert!(!state.fortran_continued_line);
         assert_eq!(state.fortran_string, None);
         assert_eq!(LexState::default().fortran_string, None);
+    }
+
+    #[test]
+    fn lua_comments_and_long_brackets() {
+        let lua = lexer("lua");
+        assert_eq!(lexer_kind(Language::from_name("lua")), Some(LexerKind::Lua));
+        assert_eq!(
+            tokens_of(&lua, "-- note"),
+            vec![(TokenKind::CommentLine, "-- note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "#!/usr/bin/env lua"),
+            vec![(TokenKind::CommentLine, "#!/usr/bin/env lua".to_string())]
+        );
+        // `---` starts a doc comment run that continues across blank lines
+        // until code is seen.
+        let (tokens, state) = lua.tokenize_line("--- doc", LexState::default());
+        assert_eq!(
+            token_texts("--- doc", &tokens),
+            vec![(TokenKind::CommentDoc, "--- doc".to_string())]
+        );
+        assert!(state.lua_doc_comment);
+        let (tokens, state) = lua.tokenize_line("-- still doc", state);
+        assert_eq!(
+            token_texts("-- still doc", &tokens),
+            vec![(TokenKind::CommentDoc, "-- still doc".to_string())]
+        );
+        assert!(state.lua_doc_comment);
+        let (tokens, state) = lua.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.lua_doc_comment);
+        let (tokens, state) = lua.tokenize_line("2 -- code breaks doc", state);
+        assert_eq!(
+            token_texts("2 -- code breaks doc", &tokens),
+            vec![
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::CommentLine, "-- code breaks doc".to_string()),
+            ]
+        );
+        assert!(!state.lua_doc_comment);
+
+        // Block comments with level-1 and level-2 long brackets.
+        let (tokens, state) = lua.tokenize_line("--[[ block", LexState::default());
+        assert_eq!(
+            token_texts("--[[ block", &tokens),
+            vec![(TokenKind::Comment, "--[[ block".to_string())]
+        );
+        assert_eq!(state.in_long_bracket, 1);
+        assert!(state.in_block_comment);
+        let (tokens, state) = lua.tokenize_line("body", state);
+        assert_eq!(
+            token_texts("body", &tokens),
+            vec![(TokenKind::Comment, "body".to_string())]
+        );
+        assert!(state.in_block_comment);
+        let (tokens, state) = lua.tokenize_line("]] tail", state);
+        assert_eq!(
+            token_texts("]] tail", &tokens),
+            vec![
+                (TokenKind::Comment, "]]".to_string()),
+                (TokenKind::Identifier, "tail".to_string()),
+            ]
+        );
+        assert_eq!(state.in_long_bracket, 0);
+        assert!(!state.in_block_comment);
+
+        let (tokens, state) = lua.tokenize_line("--[=[ a ]] b ]=] tail", LexState::default());
+        assert_eq!(
+            token_texts("--[=[ a ]] b ]=] tail", &tokens),
+            vec![
+                (TokenKind::Comment, "--[=[ a ]] b ]=]".to_string()),
+                (TokenKind::Identifier, "tail".to_string()),
+            ]
+        );
+        assert_eq!(state.in_long_bracket, 0);
+        let (tokens, state) = lua.tokenize_line("--[==[ a ]=] b ]==] tail", LexState::default());
+        assert_eq!(
+            token_texts("--[==[ a ]=] b ]==] tail", &tokens),
+            vec![
+                (TokenKind::Comment, "--[==[ a ]=] b ]==]".to_string()),
+                (TokenKind::Identifier, "tail".to_string()),
+            ]
+        );
+        assert_eq!(state.in_long_bracket, 0);
+        assert_eq!(
+            tokens_of(&lua, "--[ not block"),
+            vec![(TokenKind::CommentLine, "--[ not block".to_string())]
+        );
+
+        // `$` at column 0 is the obsolete preprocessor style.
+        assert_eq!(
+            tokens_of(&lua, "$if"),
+            vec![(TokenKind::Preprocessor, "$if".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "  $if"),
+            vec![(TokenKind::Keyword, "if".to_string())]
+        );
+    }
+
+    #[test]
+    fn lua_strings_and_escapes() {
+        let lua = lexer("lua");
+        assert_eq!(
+            tokens_of(&lua, r#"x = "a\"b""#),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, r#""a\"b""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, r"x = 'it\'s'"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Char, r"'it\'s'".to_string()),
+            ]
+        );
+        let (tokens, state) = lua.tokenize_line(r#""oops"#, LexState::default());
+        assert_eq!(
+            token_texts(r#""oops"#, &tokens),
+            vec![(TokenKind::StringEol, r#""oops"#.to_string())]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.lua_string_ws);
+
+        // Backslash-newline continues a quoted string on the next line.
+        let line = "\"open\\";
+        let (tokens, state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, line.to_string())]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        assert!(!state.lua_string_ws);
+        let line = r#"close" tail"#;
+        let (tokens, state) = lua.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::String, r#"close""#.to_string()),
+                (TokenKind::Identifier, "tail".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+
+        let line = "'a\\";
+        let (tokens, state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Char, line.to_string())]
+        );
+        assert_eq!(state.in_string, Some('\''));
+        let line = "b'";
+        let (tokens, state) = lua.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Char, "b'".to_string())]
+        );
+        assert_eq!(state.in_string, None);
+
+        // `\z` skips whitespace including newlines until a non-space char.
+        let line = r#""a\z  "#;
+        let (tokens, state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, line.to_string())]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.lua_string_ws);
+        let line = r#"  b""#;
+        let (tokens, state) = lua.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, line.to_string())]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.lua_string_ws);
+        let line = r#""a\z b"#;
+        let (tokens, state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::StringEol, line.to_string())]
+        );
+        assert_eq!(state.in_string, None);
+    }
+
+    #[test]
+    fn lua_long_strings_levels_and_multiline() {
+        let lua = lexer("lua");
+        assert_eq!(
+            tokens_of(&lua, "local s = [[a ]]"),
+            vec![
+                (TokenKind::Keyword, "local".to_string()),
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::LiteralString, "[[a ]]".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, "x = [=[a ]=]"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::LiteralString, "[=[a ]=]".to_string()),
+            ]
+        );
+        // A mismatched close delimiter does not end the long string.
+        assert_eq!(
+            tokens_of(&lua, "[[a ]=] b]]"),
+            vec![(TokenKind::LiteralString, "[[a ]=] b]]".to_string())]
+        );
+        // `[==[` carries level 3 across lines; the closing level must match.
+        let line = "local t = [==[open";
+        let (tokens, state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "local".to_string()),
+                (TokenKind::Identifier, "t".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::LiteralString, "[==[open".to_string()),
+            ]
+        );
+        assert_eq!(state.in_long_bracket, 3);
+        assert!(!state.in_block_comment);
+        let line = "body ]==] done";
+        let (tokens, state) = lua.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::LiteralString, "body ]==]".to_string()),
+                (TokenKind::Identifier, "done".to_string()),
+            ]
+        );
+        assert_eq!(state.in_long_bracket, 0);
+        assert_eq!(
+            tokens_of(&lua, "[x]"),
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, "[=x"),
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lua_keywords_numbers_operators_and_labels() {
+        let lua = lexer("lua");
+        for number in ["42", "3.14", ".5", "0xFF", "1e-3", "1.5E+2", "0x1.8p-1"] {
+            assert_eq!(
+                tokens_of(&lua, number),
+                vec![(TokenKind::Number, number.to_string())],
+                "{number}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&lua, "and"),
+            vec![(TokenKind::Keyword, "and".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "print"),
+            vec![(TokenKind::Keyword2, "print".to_string())]
+        );
+        // Dotted library names match the longest keyword-list entry.
+        assert_eq!(
+            tokens_of(&lua, "string.byte"),
+            vec![(TokenKind::Type, "string.byte".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "coroutine.create"),
+            vec![(TokenKind::Type2, "coroutine.create".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "math.ab"),
+            vec![
+                (TokenKind::Keyword2, "math".to_string()),
+                (TokenKind::Identifier, ".ab".to_string()),
+            ]
+        );
+        // Colon chains that do not match any keyword list are one identifier.
+        assert_eq!(
+            tokens_of(&lua, "foo.bar"),
+            vec![(TokenKind::Identifier, "foo.bar".to_string())]
+        );
+        // A later keyword segment cannot be mixed into an identifier.
+        assert_eq!(
+            tokens_of(&lua, "foo.if"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Keyword, "if".to_string()),
+            ]
+        );
+
+        let mut custom = lexer("lua");
+        custom.types3.insert("u3".to_string());
+        custom.types4.insert("u4".to_string());
+        for (index, word) in ["s1", "s2", "s3", "s4"].into_iter().enumerate() {
+            custom.substyles[index].insert(word.to_string());
+        }
+        assert_eq!(
+            tokens_of(&custom, "u3"),
+            vec![(TokenKind::Type3, "u3".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&custom, "u4"),
+            vec![(TokenKind::Type4, "u4".to_string())]
+        );
+        for (index, word) in ["s1", "s2", "s3", "s4"].into_iter().enumerate() {
+            assert_eq!(
+                tokens_of(&custom, word),
+                vec![(TokenKind::Substyle(index as u8 + 1), word.to_string())],
+                "{word}"
+            );
+        }
+
+        assert_eq!(
+            tokens_of(&lua, "x = a + b * c"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "*".to_string()),
+                (TokenKind::Identifier, "c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, "#t"),
+            vec![
+                (TokenKind::Operator, "#".to_string()),
+                (TokenKind::Identifier, "t".to_string()),
+            ]
+        );
+
+        assert_eq!(
+            tokens_of(&lua, "::label::"),
+            vec![(TokenKind::Label, "::label::".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, ":: label ::"),
+            vec![
+                (TokenKind::Label, "::".to_string()),
+                (TokenKind::Label, "label".to_string()),
+                (TokenKind::Label, "::".to_string()),
+            ]
+        );
+        let keyword_label = tokens_of(&lua, "::if::");
+        assert!(
+            !keyword_label
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::Label),
+            "{keyword_label:?}"
+        );
+        assert!(
+            keyword_label.contains(&(TokenKind::Keyword, "if".to_string())),
+            "{keyword_label:?}"
+        );
+        assert_eq!(
+            tokens_of(&lua, "goto label"),
+            vec![
+                (TokenKind::Keyword, "goto".to_string()),
+                (TokenKind::Label, "label".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, "goto end"),
+            vec![
+                (TokenKind::Keyword, "goto".to_string()),
+                (TokenKind::Keyword, "end".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&lua, "goto"),
+            vec![(TokenKind::Keyword, "goto".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&lua, "::label"),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Identifier, "label".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lua_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let lua = table.lexer("lua").expect("lua styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::CommentLine, "COMMENT LINE", 0x008000),
+            (TokenKind::CommentDoc, "COMMENT DOC", 0x008080),
+            (TokenKind::LiteralString, "LITERAL STRING", 0x95004A),
+            (TokenKind::Preprocessor, "PREPROCESSOR", 0x804000),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::Char, "CHARACTER", 0x808080),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Keyword2, "FUNC1", 0x0080C0),
+            (TokenKind::Type, "FUNC2", 0x8000FF),
+            (TokenKind::Type2, "FUNC3", 0x0000A0),
+            (TokenKind::Type3, "USER KEYWORDS 1", 0x0000A0),
+            (TokenKind::Type4, "USER KEYWORDS 2", 0x0000A0),
+            (TokenKind::Type5, "USER KEYWORDS 3", 0x0000A0),
+            (TokenKind::Type6, "USER KEYWORDS 4", 0x0000A0),
+            (TokenKind::Substyle(1), "USER KEYWORDS 5", 0x000000),
+            (TokenKind::Substyle(2), "USER KEYWORDS 6", 0x000000),
+            (TokenKind::Substyle(3), "USER KEYWORDS 7", 0x000000),
+            (TokenKind::Substyle(4), "USER KEYWORDS 8", 0x000000),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (TokenKind::Label, "LABEL", 0x808000),
+        ] {
+            let resolved = lua
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        // The bundled lua table has no STRING EOL WordsStyle.
+        assert!(lua.style_for_kind(TokenKind::StringEol).is_none());
+    }
+
+    #[test]
+    fn lua_state_resets_for_embedded_markup() {
+        let lua = lexer("lua");
+        let (_, mut state) = lua.tokenize_line("--[[ open", LexState::default());
+        assert!(state.in_block_comment);
+        assert_eq!(state.in_long_bracket, 1);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let (_, mut state) = lua.tokenize_line("--- doc", LexState::default());
+        assert!(state.lua_doc_comment);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let line = "\"open\\";
+        let (_, mut state) = lua.tokenize_line(line, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let line = r#""a\z "#;
+        let (_, mut state) = lua.tokenize_line(line, LexState::default());
+        assert!(state.lua_string_ws);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
