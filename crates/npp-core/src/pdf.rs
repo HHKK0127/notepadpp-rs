@@ -490,6 +490,11 @@ struct EmbeddedFontUsage {
     unicode: BTreeMap<u16, char>,
 }
 
+/// Upper bound for an embedded font's line gap (1 em, in 1000-unit em
+/// fractions). Unusual or malicious font tables can report huge gaps; capping
+/// keeps page layout and line counts sane.
+const MAX_LINE_GAP_PER_MILLE: i32 = 1000;
+
 /// A validated, embedded TrueType font program.
 struct EmbeddedFont {
     base_name: String,
@@ -497,6 +502,9 @@ struct EmbeddedFont {
     units_per_em: f32,
     ascent: i32,
     descent: i32,
+    /// Recommended extra line spacing in 1000-unit em fractions, clamped to
+    /// `0..=MAX_LINE_GAP_PER_MILLE`.
+    line_gap: i32,
     cap_height: i32,
     italic_angle: f32,
     bbox: [i32; 4],
@@ -538,6 +546,7 @@ impl EmbeddedFont {
         }
         let ascent = scale(face.ascender() as i32);
         let descent = scale(face.descender() as i32);
+        let line_gap = scale(face.line_gap() as i32).clamp(0, MAX_LINE_GAP_PER_MILLE);
         let cap_height = scale(cap_height as i32);
         let italic_angle = face.italic_angle();
         let bbox = [
@@ -552,6 +561,7 @@ impl EmbeddedFont {
             units_per_em,
             ascent,
             descent,
+            line_gap,
             cap_height,
             italic_angle,
             bbox,
@@ -633,6 +643,7 @@ struct Os2Info {
     use_typo_metrics: bool,
     typo_ascender: i16,
     typo_descender: i16,
+    typo_line_gap: i16,
     win_ascent: i16,
     win_descent: i16,
     cap_height: Option<i16>,
@@ -666,6 +677,7 @@ fn parse_os2_table(data: &[u8]) -> Option<Os2Info> {
         use_typo_metrics: version >= 4 && fs_selection & (1 << 7) != 0,
         typo_ascender: be_i16(data, 68)?,
         typo_descender: be_i16(data, 70)?,
+        typo_line_gap: be_i16(data, 72)?,
         win_ascent: be_i16(data, 74)?,
         win_descent: -be_i16(data, 76)?,
         cap_height: (version >= 2).then(|| be_i16(data, 88)).flatten(),
@@ -709,6 +721,7 @@ struct SfntFace<'a> {
     bbox: [i16; 4],
     ascent: i16,
     descent: i16,
+    line_gap: i16,
     cap_height: Option<i16>,
     italic_angle: f32,
     monospaced: bool,
@@ -757,6 +770,7 @@ impl<'a> SfntFace<'a> {
         }
         let hhea_ascender = be_i16(hhea, 4)?;
         let hhea_descender = be_i16(hhea, 6)?;
+        let hhea_line_gap = be_i16(hhea, 8)?;
         let number_of_h_metrics = be_u16(hhea, 34)?;
         let maxp = sfnt_table(&tables, b"maxp")?;
         if maxp.len() < 6 {
@@ -774,14 +788,19 @@ impl<'a> SfntFace<'a> {
         let post = sfnt_table(&tables, b"post").and_then(parse_post_table);
         let italic_angle = post.as_ref().map(|p| p.italic_angle).unwrap_or(0.0);
         let monospaced = post.as_ref().is_some_and(|p| p.monospaced);
-        let (ascender, descender) = match &os2 {
-            Some(os2) if os2.use_typo_metrics => (os2.typo_ascender, os2.typo_descender),
+        let (ascender, descender, line_gap) = match &os2 {
+            Some(os2) if os2.use_typo_metrics => {
+                (os2.typo_ascender, os2.typo_descender, os2.typo_line_gap)
+            }
             Some(os2) => {
                 let mut ascender = hhea_ascender;
+                let mut line_gap = hhea_line_gap;
                 if ascender == 0 {
                     ascender = os2.typo_ascender;
                     if ascender == 0 {
                         ascender = os2.win_ascent;
+                    } else {
+                        line_gap = os2.typo_line_gap;
                     }
                 }
                 let mut descender = hhea_descender;
@@ -791,9 +810,9 @@ impl<'a> SfntFace<'a> {
                         descender = os2.win_descent;
                     }
                 }
-                (ascender, descender)
+                (ascender, descender, line_gap)
             }
-            None => (hhea_ascender, hhea_descender),
+            None => (hhea_ascender, hhea_descender, hhea_line_gap),
         };
         let italic = os2.as_ref().is_some_and(|os2| os2.italic) || italic_angle != 0.0;
         let embedding_allowed = os2
@@ -809,6 +828,7 @@ impl<'a> SfntFace<'a> {
             bbox,
             ascent: ascender,
             descent: descender,
+            line_gap,
             cap_height: os2.as_ref().and_then(|os2| os2.cap_height),
             italic_angle,
             monospaced,
@@ -842,6 +862,10 @@ impl<'a> SfntFace<'a> {
 
     fn descender(&self) -> i16 {
         self.descent
+    }
+
+    fn line_gap(&self) -> i16 {
+        self.line_gap
     }
 
     fn capital_height(&self) -> Option<i16> {
@@ -1467,9 +1491,9 @@ impl PrintFonts {
         width
     }
 
-    /// Vertical font metrics (ascent, descent) as fractions of the em square
-    /// for the embedded body font, when available.
-    fn body_vertical_metrics(&self) -> Option<(f32, f32)> {
+    /// Vertical font metrics (ascent, descent, line gap) as fractions of the
+    /// em square for the embedded body font, when available.
+    fn body_vertical_metrics(&self) -> Option<(f32, f32, f32)> {
         let slot = self.body?;
         let font = &self.embedded[slot];
         let ascent = font.ascent.max(0) as f32;
@@ -1477,7 +1501,8 @@ impl PrintFonts {
         if ascent + descent <= 0.0 {
             return None;
         }
-        Some((ascent / 1000.0, descent / 1000.0))
+        let line_gap = font.line_gap.clamp(0, MAX_LINE_GAP_PER_MILLE) as f32;
+        Some((ascent / 1000.0, descent / 1000.0, line_gap / 1000.0))
     }
 
     fn measure_body_char(&mut self, ch: char, size: f32) -> f32 {
@@ -2074,10 +2099,11 @@ impl PageGeometry {
             .as_deref_mut()
             .and_then(|fonts| fonts.body_vertical_metrics())
         {
-            Some((ascent, descent)) => {
+            Some((ascent, descent, line_gap)) => {
                 let ascent = body_fs * ascent;
                 let descent = body_fs * descent;
-                let leading = (((ascent + descent) * 10.0).round() / 10.0).max(1.0);
+                let line_gap = body_fs * line_gap;
+                let leading = (((ascent + descent + line_gap) * 10.0).round() / 10.0).max(1.0);
                 (ascent, descent, leading)
             }
             None => (
@@ -2606,15 +2632,26 @@ fn wrap_styled_chunks(
     let mut start = 0;
     while start < chars.len() {
         let mut width = 0.0;
-        let mut end = start;
-        while end < chars.len() {
-            let char_width = fonts.measure_body_char(chars[end].0, font_size);
-            if end > start && width + char_width > available + 0.001 {
+        let mut fit = start;
+        while fit < chars.len() {
+            let char_width = fonts.measure_body_char(chars[fit].0, font_size);
+            if fit > start && width + char_width > available + 0.001 {
                 break;
             }
             width += char_width;
-            end += 1;
+            fit += 1;
         }
+        // Prefer the end of a space run (Scintilla's word-wrap boundary), so
+        // a word moves intact to the next line. Runs of spaces stay together;
+        // a word wider than the line falls through to the forced split.
+        let end = if fit < chars.len() {
+            (start + 1..=fit)
+                .rev()
+                .find(|&boundary| chars[boundary - 1].0 == ' ' && chars[boundary].0 != ' ')
+                .unwrap_or(fit)
+        } else {
+            fit
+        };
         chunks.push(chars[start..end].to_vec());
         start = end;
     }
@@ -3557,6 +3594,7 @@ mod tests {
             units_per_em: 1000.0,
             ascent,
             descent,
+            line_gap: 0,
             cap_height: 700,
             italic_angle: 0.0,
             bbox: [0, descent, 1000, ascent],
@@ -3751,6 +3789,253 @@ mod tests {
         // both the first chunk and the continuation chunk.
         let first_rect = format!("{} 120.50 699.00 369.00 10.00 re f\n", rgb_fill(background));
         let second_rect = format!("{} 120.50 689.00 9.00 10.00 re f\n", rgb_fill(background));
+        assert!(s.contains(&first_rect), "expected {first_rect:?} in {s}");
+        assert!(s.contains(&second_rect), "expected {second_rect:?} in {s}");
+    }
+
+    #[test]
+    fn word_wrap_prefers_space_boundaries_and_keeps_style_ranges() {
+        let background = 0xCFE2F7;
+        let foreground = 0x112233;
+        let text = "aaaa bbbb cccc dddd eeee ffff";
+        assert_eq!(text.chars().count(), 29);
+        let spans = vec![vec![
+            PrintSpan {
+                chars: 20,
+                color: Some(foreground),
+                background: Some(background),
+            },
+            PrintSpan {
+                chars: 7,
+                color: None,
+                background: Some(background),
+            },
+            PrintSpan {
+                chars: 2,
+                color: None,
+                background: None,
+            },
+        ]];
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            print_option: 0,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(
+            &[
+                ('a', 1400),
+                ('b', 1400),
+                ('c', 1400),
+                ('d', 1400),
+                ('e', 1400),
+                ('f', 1400),
+                (' ', 250),
+            ],
+            700,
+            -300,
+        );
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        let pages = layout_pages(text, &settings, &g, &mut fonts, Some(&spans));
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text, "aaaa bbbb cccc dddd eeee ");
+        assert_eq!(pages[0][1].text, "ffff");
+        assert_eq!(pages[0][0].colors[..20], vec![Some(foreground); 20]);
+        assert!(pages[0][0].colors[20..].iter().all(|color| color.is_none()));
+        assert!(
+            pages[0][0]
+                .backgrounds
+                .iter()
+                .all(|value| value == &Some(background))
+        );
+        assert_eq!(
+            pages[0][1].backgrounds,
+            vec![Some(background), Some(background), None, None]
+        );
+        assert!(pages[0][1].colors.iter().all(|color| color.is_none()));
+
+        let content = content_stream(&pages[0], 1, "t", &context, &settings, &g, &mut fonts);
+        let s = String::from_utf8_lossy(&content);
+        let first_rect = format!("{} 150.00 789.00 292.50 10.00 re f\n", rgb_fill(background));
+        let second_rect = format!("{} 150.00 779.00 28.00 10.00 re f\n", rgb_fill(background));
+        assert!(s.contains(&first_rect), "expected {first_rect:?} in {s}");
+        assert!(s.contains(&second_rect), "expected {second_rect:?} in {s}");
+    }
+
+    #[test]
+    fn word_wrap_forced_splits_words_wider_than_line() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(&[('W', 1500), (' ', 250)], 700, -300);
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        let text = "W".repeat(45);
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 1);
+        let lengths: Vec<usize> = pages[0]
+            .iter()
+            .map(|line| line.text.chars().count())
+            .collect();
+        assert_eq!(lengths, vec![19, 19, 7]);
+        assert_eq!(
+            pages[0]
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<String>(),
+            text
+        );
+    }
+
+    #[test]
+    fn word_wrap_preserves_leading_whitespace_tabs_and_space_runs() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(&[('a', 1500), ('b', 1500), (' ', 250)], 700, -300);
+        let g = PageGeometry::new_with_fonts(&settings, 2, Some(&mut fonts));
+
+        // Leading spaces, the word, and the spacing between words must stay
+        // together; the second word moves intact to the next line.
+        let text = format!("    {} bbbb", "a".repeat(16));
+        let tabbed = format!("\t{} bbbb", "a".repeat(16));
+        let expected_first = format!("    {} ", "a".repeat(16));
+        for input in [&text, &tabbed] {
+            let pages = layout_pages(input, &settings, &g, &mut fonts, None);
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].len(), 2);
+            assert_eq!(pages[0][0].text, expected_first);
+            assert_eq!(pages[0][1].text, "bbbb");
+        }
+
+        // A space run stays together at the end of the line it fits on.
+        let spaced = format!("{}    bbbb", "a".repeat(16));
+        let pages = layout_pages(&spaced, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text, format!("{}    ", "a".repeat(16)));
+        assert_eq!(pages[0][1].text, "bbbb");
+    }
+
+    #[test]
+    fn word_wrap_handles_cjk_without_spaces_by_character() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            ..PrintSettings::default()
+        };
+        let mut fonts = PrintFonts::default();
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        let text = format!("{} 字字字字", "漢".repeat(30));
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text, "漢".repeat(29));
+        assert_eq!(pages[0][1].text, "漢 字字字字");
+    }
+
+    #[test]
+    fn sfnt_line_gap_metrics_are_parsed_and_capped() {
+        let face = EmbeddedFont::from_bytes(test_sfnt_with_hhea_gap(100), "Gap")
+            .expect("font with positive line gap");
+        assert_eq!(face.ascent, 800);
+        assert_eq!(face.descent, -200);
+        assert_eq!(face.line_gap, 100);
+
+        let negative = EmbeddedFont::from_bytes(test_sfnt_with_hhea_gap(-300), "NegativeGap")
+            .expect("font with negative line gap");
+        assert_eq!(negative.line_gap, 0);
+
+        let huge = EmbeddedFont::from_bytes(test_sfnt_with_hhea_gap(i16::MAX), "HugeGap")
+            .expect("font with huge line gap");
+        assert_eq!(huge.line_gap, MAX_LINE_GAP_PER_MILLE);
+
+        let typo_face = EmbeddedFont::from_bytes(
+            test_sfnt_with_os2_typo_metrics(100, 4, true, 700, -200, 150),
+            "TypoGap",
+        )
+        .expect("font using typo metrics");
+        assert_eq!(typo_face.ascent, 700);
+        assert_eq!(typo_face.descent, -200);
+        assert_eq!(typo_face.line_gap, 150);
+
+        let hhea_face = EmbeddedFont::from_bytes(
+            test_sfnt_with_os2_typo_metrics(100, 4, false, 700, -200, 150),
+            "HheaGap",
+        )
+        .expect("font without USE_TYPO_METRICS");
+        assert_eq!(hhea_face.ascent, 800);
+        assert_eq!(hhea_face.descent, -200);
+        assert_eq!(hhea_face.line_gap, 100);
+    }
+
+    #[test]
+    fn line_gap_changes_leading_pages_baselines_and_backgrounds() {
+        let background = 0xCFE2F7;
+        let settings = PrintSettings {
+            line_numbers: false,
+            header_left: "H".to_string(),
+            footer_left: "F".to_string(),
+            print_option: 0,
+            ..PrintSettings::default()
+        };
+        let mut zero_fonts = synthetic_layout_fonts(&[('x', 500)], 700, -300);
+        let zero = PageGeometry::new_with_fonts(&settings, 140, Some(&mut zero_fonts));
+        assert_eq!(zero.leading, 10.0);
+        assert_eq!(zero.lines_per_page, 74);
+
+        let mut gap_fonts = synthetic_layout_fonts(&[('x', 500)], 700, -300);
+        gap_fonts.embedded[0].line_gap = 100;
+        let gap = PageGeometry::new_with_fonts(&settings, 140, Some(&mut gap_fonts));
+        assert_eq!(gap.leading, 11.0);
+        assert_eq!(gap.body_ascent, 7.0);
+        assert_eq!(gap.body_descent, 3.0);
+        assert_eq!(gap.lines_per_page, 67);
+        // Header/footer anchors and the document area stay put; only line
+        // advance and page capacity change.
+        assert_eq!(gap.header_y, zero.header_y);
+        assert_eq!(gap.footer_y, zero.footer_y);
+        assert_eq!(gap.content_top, zero.content_top);
+        assert_eq!(gap.content_bottom, zero.content_bottom);
+
+        let spans: Vec<Vec<PrintSpan>> = (0..140)
+            .map(|_| {
+                vec![PrintSpan {
+                    chars: 1,
+                    color: None,
+                    background: Some(background),
+                }]
+            })
+            .collect();
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let text = vec!["x"; 140].join("\n");
+        let pages = layout_pages(&text, &settings, &gap, &mut gap_fonts, Some(&spans));
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].len(), 67);
+        assert_eq!(pages[1].len(), 67);
+        assert_eq!(pages[2].len(), 6);
+
+        let content = content_stream(&pages[0], 1, "t", &context, &settings, &gap, &mut gap_fonts);
+        let s = String::from_utf8_lossy(&content);
+        assert!(s.contains("1 0 0 1 50.00 792.00 Tm\n"), "{s}");
+        assert!(s.contains("1 0 0 1 50.00 781.00 Tm\n"), "{s}");
+        let first_rect = format!("{} 50.00 789.00 5.00 10.00 re f\n", rgb_fill(background));
+        let second_rect = format!("{} 50.00 778.00 5.00 10.00 re f\n", rgb_fill(background));
         assert!(s.contains(&first_rect), "expected {first_rect:?} in {s}");
         assert!(s.contains(&second_rect), "expected {second_rect:?} in {s}");
     }
@@ -3983,6 +4268,67 @@ mod tests {
         glyph
     }
 
+    fn sfnt_table_data_offset(data: &[u8], tag: &[u8; 4]) -> Option<usize> {
+        let count = be_u16(data, 4)? as usize;
+        for index in 0..count {
+            let record = 12 + index * 16;
+            if data.get(record..record + 4)? == tag.as_slice() {
+                return Some(be_u32(data, record + 8)? as usize);
+            }
+        }
+        None
+    }
+
+    fn test_sfnt_with_hhea_gap(gap: i16) -> Vec<u8> {
+        let mut font = build_test_sfnt(&[test_simple_glyph(0, 0, 100, 100)], false);
+        let offset = sfnt_table_data_offset(&font, b"hhea").expect("hhea table");
+        font[offset + 8..offset + 10].copy_from_slice(&gap.to_be_bytes());
+        font
+    }
+
+    fn test_sfnt_with_os2_typo_metrics(
+        hhea_gap: i16,
+        version: u16,
+        use_typo_metrics: bool,
+        typo_ascender: i16,
+        typo_descender: i16,
+        typo_line_gap: i16,
+    ) -> Vec<u8> {
+        let base = build_test_sfnt(&[test_simple_glyph(0, 0, 100, 100)], false);
+        let (sfnt_version, tables) = parse_sfnt_tables(&base).expect("base tables");
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        for (tag, data) in &mut tables {
+            if tag == b"hhea" {
+                data[8..10].copy_from_slice(&hhea_gap.to_be_bytes());
+            }
+        }
+        let len = match version {
+            0 => 78,
+            1 => 86,
+            2..=4 => 96,
+            5 => 100,
+            _ => unreachable!("test OS/2 version"),
+        };
+        let mut os2 = vec![0u8; len];
+        os2[0..2].copy_from_slice(&version.to_be_bytes());
+        let selection = if use_typo_metrics { 1u16 << 7 } else { 0 };
+        os2[62..64].copy_from_slice(&selection.to_be_bytes());
+        os2[68..70].copy_from_slice(&typo_ascender.to_be_bytes());
+        os2[70..72].copy_from_slice(&typo_descender.to_be_bytes());
+        os2[72..74].copy_from_slice(&typo_line_gap.to_be_bytes());
+        os2[74..76].copy_from_slice(&800i16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200i16.to_be_bytes());
+        if len >= 96 {
+            os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+        }
+        tables.push((*b"OS/2", os2));
+        tables.sort_by_key(|(tag, _)| *tag);
+        build_sfnt(sfnt_version, tables).expect("sfnt with OS/2")
+    }
+
     fn build_test_sfnt(glyphs: &[Vec<u8>], with_post: bool) -> Vec<u8> {
         let num_glyphs = glyphs.len();
         let mut glyf = Vec::new();
@@ -4081,6 +4427,7 @@ mod tests {
             units_per_em: 1000.0,
             ascent: 800,
             descent: -200,
+            line_gap: 0,
             cap_height: 700,
             italic_angle: 0.0,
             bbox: [0, 0, 200, 200],
