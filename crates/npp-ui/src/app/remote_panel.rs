@@ -44,6 +44,7 @@ struct QuickConnectForm {
     port_text: String,
     remote_dir_text: String,
     key_path_text: String,
+    key_passphrase: String,
     use_ssh_agent: bool,
 }
 
@@ -51,7 +52,9 @@ impl QuickConnectForm {
     /// Build a connection profile, keeping `existing` profile values for
     /// empty port/remote_dir fields. An empty key path selects ssh-agent
     /// authentication when `use_ssh_agent` is set, otherwise password
-    /// authentication. The caller validates `name` and `host`.
+    /// authentication. The key passphrase is taken verbatim from the form
+    /// (empty means no passphrase; it is never inherited from `existing`).
+    /// The caller validates `name` and `host`.
     fn to_connection(
         &self,
         existing: Option<&npp_core::remote::RemoteConnection>,
@@ -61,6 +64,7 @@ impl QuickConnectForm {
             &self.port_text,
             &self.remote_dir_text,
             &self.key_path_text,
+            &self.key_passphrase,
             self.use_ssh_agent,
             existing,
         )?;
@@ -73,6 +77,7 @@ impl QuickConnectForm {
             remote_dir: settings.remote_dir,
             protocol: self.protocol.as_str().to_string(),
             key_path: settings.key_path,
+            key_passphrase: settings.key_passphrase,
             use_ssh_agent: settings.use_ssh_agent,
         })
     }
@@ -307,6 +312,7 @@ impl NotepadApp {
             port_text: self.remote_port_input.read(cx).value().to_string(),
             remote_dir_text: self.remote_dir_input.read(cx).value().to_string(),
             key_path_text: self.remote_key_input.read(cx).value().to_string(),
+            key_passphrase: self.remote_passphrase_input.read(cx).value().to_string(),
             use_ssh_agent: self.remote_use_ssh_agent,
         };
         let mut conns = npp_core::remote::load_connections();
@@ -593,6 +599,21 @@ impl NotepadApp {
                             .child(
                                 div()
                                     .w(px(60.0))
+                                    .child(self.loc.get("remote.passphrase").to_string()),
+                            )
+                            .child(input_box(
+                                self.remote_passphrase_input.clone(),
+                                "rpassphrase",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
                                     .child(self.loc.get("remote.port").to_string()),
                             )
                             .child(input_box(self.remote_port_input.clone(), "rport"))
@@ -715,6 +736,7 @@ mod tests {
             port_text: port_text.to_string(),
             remote_dir_text: remote_dir_text.to_string(),
             key_path_text: key_path_text.to_string(),
+            key_passphrase: String::new(),
             use_ssh_agent: false,
         }
     }
@@ -795,6 +817,7 @@ mod tests {
             remote_dir: "/srv/data".to_string(),
             protocol: "sftp".to_string(),
             key_path: "/home/old/.ssh/id_rsa".to_string(),
+            key_passphrase: "old passphrase".to_string(),
             use_ssh_agent: true,
         };
         let kept = sftp_form("", "", "")
@@ -803,10 +826,11 @@ mod tests {
         assert_eq!(kept.port, 2200);
         assert_eq!(kept.remote_dir, "/srv/data");
         assert_eq!(kept.host, "example.com");
-        // Credential fields are explicit: empty key text and an off toggle
-        // select password authentication instead of inheriting from the
-        // existing profile.
+        // Credential fields are explicit: empty key text, empty passphrase and
+        // an off toggle select password authentication instead of inheriting
+        // from the existing profile.
         assert_eq!(kept.key_path, "");
+        assert_eq!(kept.key_passphrase, "");
         assert!(!kept.use_ssh_agent);
 
         let overridden = sftp_form("2022", "/opt/app", "/home/dev/.ssh/id_ed25519")
@@ -846,5 +870,37 @@ mod tests {
             ..sftp_form("21", "/", "")
         };
         assert!(agent_ftp.to_connection(None).is_err());
+
+        let passphrase_ftp = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftp,
+            key_passphrase: "secret-phrase".to_string(),
+            ..sftp_form("21", "/", "")
+        };
+        let error = match passphrase_ftp.to_connection(None) {
+            Ok(_) => panic!("FTP with a key passphrase must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("passphrase"), "{error}");
+        assert!(!error.contains("secret-phrase"), "{error}");
+    }
+
+    #[test]
+    fn quick_connect_form_stores_key_passphrase_verbatim_and_empty_clears_it() {
+        let mut form = sftp_form("", "", "/home/alice/.ssh/id_ed25519");
+        form.key_passphrase = " pass phrase ".to_string();
+        let conn = form.to_connection(None).expect("passphrase");
+        assert_eq!(conn.key_path, "/home/alice/.ssh/id_ed25519");
+        assert_eq!(conn.key_passphrase, " pass phrase ");
+        // The password stays independent from the key passphrase.
+        assert_eq!(conn.password, "secret");
+
+        let existing = npp_core::remote::RemoteConnection {
+            key_passphrase: "saved passphrase".to_string(),
+            ..conn.clone()
+        };
+        form.key_passphrase.clear();
+        let cleared = form.to_connection(Some(&existing)).expect("cleared");
+        assert_eq!(cleared.key_passphrase, "");
+        assert_eq!(cleared.key_path, "/home/alice/.ssh/id_ed25519");
     }
 }

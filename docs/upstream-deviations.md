@@ -849,24 +849,26 @@
 - View メニュー「Remote Files」の内蔵ブラウザで FTP（平文、FTPS/TLS なし）と
   SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 / ssh-agent 認証）を選択可能。
   クイック接続はプロトコル切替で既定ポート（FTP 21 / SFTP 22）を設定しつつ、
-  カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、ssh-agent
-  トグルを入力できる。プロトコル切替時にカスタムポートは保持し、プロファイル
-  一覧に プロトコル://ホスト:ポート を表示する
+  カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
+  （マスク表示）、ssh-agent トグルを入力できる。プロトコル切替時にカスタムポートは
+  保持し、プロファイル一覧に プロトコル://ホスト:ポート を表示する
 - 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
-  ディレクトリの ACL に従う。パスワードは平文）に保存し、
-  protocol/port/key_path/use_ssh_agent が欠落した旧プロファイルは
-  FTP/21・空の鍵パス・use_ssh_agent=false として読む。壊れたエントリが
-  あっても他のプロファイルは保持する。クイック接続のポート/remote_dir 欄が
-  空のときは同名既存プロファイル（同一プロトコル）の値を維持し、それ以外は
-  既定値（ポート 21/22、/）を使う。鍵ファイル欄と ssh-agent トグルは認証情報
-  として扱い、空欄・オフなら常にパスワード認証（既存プロファイルの鍵パスや
-  agent 指定は引き継がない）。認証方法は鍵ファイルパス > ssh-agent トグル >
-  パスワードの優先順位（両方指定時は鍵ファイルを優先）。不正なポート
-  （1..=65535 外・数値以外）、不正な remote_dir、制御文字・長すぎる・末尾が
-  ディレクトリ区切りの鍵ファイルパス、FTP での鍵ファイル指定・ssh-agent 有効は
-  保存・接続前に拒否する。鍵ファイルの存在・通常ファイルであることの確認は
-  接続時に行う（プロファイル一覧からの直接接続でも FTP の鍵パス/agent 指定は
-  接続 API が拒否する）
+  ディレクトリの ACL に従う。パスワードと鍵パスフレーズは平文で保存し、
+  マスターパスワードによる暗号化はしない）に保存し、
+  protocol/port/key_path/key_passphrase/use_ssh_agent が欠落した旧プロファイルは
+  FTP/21・空の鍵パス・空のパスフレーズ・use_ssh_agent=false として読む。
+  壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
+  ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
+  維持し、それ以外は既定値（ポート 21/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
+  と ssh-agent トグルは認証情報として扱い、空欄・オフなら常にパスワード認証
+  （既存プロファイルの鍵パス・パスフレーズ・agent 指定は引き継がない）。
+  パスフレーズは入力値を trim せずそのまま保持する。認証方法は鍵ファイルパス >
+  ssh-agent トグル > パスワードの優先順位（両方指定時は鍵ファイルを優先）。
+  不正なポート（1..=65535 外・数値以外）、不正な remote_dir、制御文字・
+  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス、FTP での鍵ファイル指定・
+  鍵パスフレーズ指定・ssh-agent 有効は保存・接続前に拒否する。鍵ファイルの
+  存在・通常ファイルであることの確認は接続時に行う（プロファイル一覧からの
+  直接接続でも FTP の鍵パス/パスフレーズ/agent 指定は接続 API が拒否する）
 - 一覧・ディレクトリ移動（enter / up）・ダウンロードしてタブで開く・アップロード・
   削除・mkdir/rmdir を FTP と SFTP の共通インターフェース（RemoteSession）で提供。
   リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う。パスは
@@ -874,19 +876,26 @@
   コンポーネントのみ許可する
 - SFTP は Rust 実装の russh（暗号バックエンドは ring。AES CTR/GCM・SHA-1・DH・
   ECDSA/RSA 鍵に限定した最小フィーチャーで、ring のビルドに C コンパイラが必要）
-  + russh-sftp + Tokio（rt/time/net）で実装。専用シングルスレッドランタイムを
+  + russh-sftp + Tokio（rt/time/net）+ ssh-key の encryption フィーチャー
+  （鍵復号用。russh の key-encryption は PPK 用 argon2 ^0.6 が安定版で解決
+  できないため有効にせず、ssh-key/encryption のみ追加して Cargo.lock に
+  bcrypt-pbkdf と blowfish を追加）で実装。専用シングルスレッドランタイムを
   セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
   初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
   していない）。一覧は READDIR を逐次処理して 10 万件上限で打ち切り、アップロードは
   一時ファイル + posix-rename（未対応時 rename）で置換、ダウンロードは 64 MiB まで
 - SFTP の公開鍵認証（鍵ファイル）: 鍵ファイルパス指定時は
-  russh::keys::load_secret_key でパスフレーズなし OpenSSH/PEM 秘密鍵
+  russh::keys::load_secret_key で OpenSSH/PEM 秘密鍵
   （Ed25519/RSA/ECDSA P-256/P-384/P-521）を読み込み、鍵認証を優先して
-  パスワードは送信しない。~ 展開対応。鍵ファイルの不在・ディレクトリ指定・
-  不正パス・読み込み失敗・パスフレーズ付き鍵は分かりやすいエラーで拒否し、
-  パスワードはエラー/ログに含めない。RSA 鍵は rsa-sha2（SHA-256/512）のみ
-  許可し、レガシー ssh-rsa（SHA-1）しか提示されないサーバーは明示エラーで
-  拒否する（非 RSA 鍵では server-sig-algs 待ちを行わない）
+  パスワードは送信しない。~ 展開対応。パスフレーズ付きの暗号化 OpenSSH 秘密鍵は
+  RemoteConnection::key_passphrase（serde default で空文字）を ssh-key の
+  PrivateKey::decrypt に渡して復号する（暗号化 PEM/PKCS#8 は未対応）。
+  鍵ファイルの不在・ディレクトリ指定・不正パス・読み込み失敗・パスフレーズ未指定・
+  誤ったパスフレーズは分かりやすいエラーで拒否し、パスワードと鍵パスフレーズは
+  エラー/ログに含めない（RemoteConnection の Debug でも両方マスクする）。
+  RSA 鍵は rsa-sha2（SHA-256/512）のみ許可し、レガシー ssh-rsa（SHA-1）しか
+  提示されないサーバーは明示エラーで拒否する（非 RSA 鍵では server-sig-algs
+  待ちを行わない。パスフレーズ付き RSA 鍵でも同じ方針）
 - SFTP の公開鍵認証（ssh-agent）: 鍵ファイルパスが空で use_ssh_agent が true の
   とき、Unix は SSH_AUTH_SOCK のソケット、Windows は OpenSSH agent の名前付き
   パイプ（\\.\pipe\openssh-ssh-agent）へ接続し、agent の plain identity
@@ -906,21 +915,22 @@
 
 制約・差分
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
-- SFTP はパスワード・パスフレーズなし秘密鍵ファイル・ssh-agent 認証に対応。
-  パスフレーズ付き鍵の復号（key-encryption フィーチャー無効）、SSH 証明書認証
+- SFTP はパスワード・秘密鍵ファイル（パスフレーズ付き暗号化 OpenSSH 鍵の復号を
+  含む）・ssh-agent 認証に対応。暗号化 PEM/PKCS#8 鍵、SSH 証明書認証
   （agent の証明書 identity はスキップ）、Pageant、ホスト鍵の対話的信頼
   （TOFU）は未対応。ダウンロードは 64 MiB まで
 - FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テストとローカルソケットのモック agent のみ
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
-  ポート/remote_dir/鍵パス/agent 解決・プロトコル切替時のポート連動・鍵パス検証・
-  鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容・暗号化鍵）・
-  認証方法の優先順位・SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の
-  identity なし・RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での agent 拒否・
-  パスワード非漏洩・パス処理・FTP 一覧パース・SFTP 属性/時刻変換・known_hosts の
-  一致/未知/変更）。`cargo test -p npp-core remote::` で実行。実 SFTP サーバーとの
-  接続テストは未実施（Windows ビルドは CI で確認）
+  ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
+  鍵パス検証・鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容、
+  暗号化鍵の復号成功・パスフレーズ未指定・誤パスフレーズ）・認証方法の優先順位・
+  SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
+  RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での鍵パス/パスフレーズ/agent 拒否・
+  パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・
+  SFTP 属性/時刻変換・known_hosts の一致/未知/変更）。`cargo test -p npp-core remote::`
+  で実行。実 SFTP サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
 ```
 
 ## 意図的な独自差分

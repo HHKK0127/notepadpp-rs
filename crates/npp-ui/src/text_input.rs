@@ -46,6 +46,8 @@ pub struct TextInput {
     selecting: bool,
     /// Use the monospaced UI font (Find dialog option).
     monospace: bool,
+    /// Render bullets instead of the real characters (passwords/passphrases).
+    masked: bool,
 }
 
 impl TextInput {
@@ -61,6 +63,7 @@ impl TextInput {
             marked_range: None,
             selecting: false,
             monospace: true,
+            masked: false,
         }
     }
 
@@ -98,6 +101,23 @@ impl TextInput {
         if self.monospace != on {
             self.monospace = on;
             cx.notify();
+        }
+    }
+
+    /// Mask the displayed characters while keeping the real value intact.
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.masked != masked {
+            self.masked = masked;
+            cx.notify();
+        }
+    }
+
+    /// Text shown in the input, with one bullet per real character when masked.
+    fn display_text(&self) -> String {
+        if self.masked {
+            "\u{2022}".repeat(self.value.chars().count())
+        } else {
+            self.value.clone()
         }
     }
 
@@ -480,9 +500,10 @@ impl EntityInputHandler for TextInput {
         let start = utf16_to_char(&self.value, range_utf16.start);
         let end = utf16_to_char(&self.value, range_utf16.end);
         let font = self.input_font();
-        let shaped = shape_input(&self.value, &font, rgb(theme::text()).into(), window);
-        let b1 = char_to_byte(&self.value, start);
-        let b2 = char_to_byte(&self.value, end);
+        let displayed = self.display_text();
+        let shaped = shape_input(&displayed, &font, rgb(theme::text()).into(), window);
+        let b1 = char_to_byte(&displayed, start);
+        let b2 = char_to_byte(&displayed, end);
         let x1 = last_bounds.left() + px(4.0) + shaped.x_for_index(b1);
         let x2 = last_bounds.left() + px(4.0) + shaped.x_for_index(b2);
         Some(Bounds::new(
@@ -503,11 +524,11 @@ impl EntityInputHandler for TextInput {
             return Some(0);
         }
         let font = self.input_font();
-        let shaped = shape_input(&self.value, &font, rgb(theme::text()).into(), window);
+        let displayed = self.display_text();
+        let shaped = shape_input(&displayed, &font, rgb(theme::text()).into(), window);
         let byte_idx = shaped.closest_index_for_x(rel_x);
-        let char_idx = self
-            .value
-            .get(..byte_idx.min(self.value.len()))
+        let char_idx = displayed
+            .get(..byte_idx.min(displayed.len()))
             .map(|s| s.chars().count())
             .unwrap_or(0);
         Some(char_to_utf16(&self.value, char_idx))
@@ -604,19 +625,20 @@ impl Element for InputElement {
         let (start, end) = view.selection();
         let value_len = view.value.chars().count();
         let cursor = view.cursor.min(value_len);
+        let displayed = view.display_text();
 
         let (shaped, text_x) = if view.value.is_empty() {
             let shaped = shape_input(&view.placeholder, &editor_font, placeholder_color, window);
             (shaped, bounds.left() + px(4.0))
         } else {
-            let shaped = shape_input(&view.value, &editor_font, text_color, window);
+            let shaped = shape_input(&displayed, &editor_font, text_color, window);
             (shaped, bounds.left() + px(4.0))
         };
 
         let mut selection = None;
         if start != end && !view.value.is_empty() {
-            let b1 = char_to_byte(&view.value, start);
-            let b2 = char_to_byte(&view.value, end);
+            let b1 = char_to_byte(&displayed, start);
+            let b2 = char_to_byte(&displayed, end);
             let x1 = text_x + shaped.x_for_index(b1);
             let x2 = text_x + shaped.x_for_index(b2);
             selection = Some(fill(
@@ -628,7 +650,7 @@ impl Element for InputElement {
             ));
         }
         let cursor_quad = if view.focus_handle.is_focused(window) {
-            let byte = char_to_byte(&view.value, cursor);
+            let byte = char_to_byte(&displayed, cursor);
             let x = text_x + shaped.x_for_index(byte);
             Some(fill(
                 Bounds::new(

@@ -90,6 +90,7 @@ impl Localization {
             ("remote.user", "User"),
             ("remote.pass", "Pass"),
             ("remote.key", "Key"),
+            ("remote.passphrase", "Passphrase"),
             ("remote.ssh_agent", "ssh-agent"),
             ("remote.connect", "Connect"),
             ("remote.up", "Up"),
@@ -916,6 +917,10 @@ impl Localization {
             (
                 "placeholder.remote_key",
                 "key file (empty = password or ssh-agent)",
+            ),
+            (
+                "placeholder.remote_passphrase",
+                "key passphrase (empty = unencrypted key)",
             ),
             ("placeholder.remote_name", "name"),
             ("placeholder.folder", "Folder"),

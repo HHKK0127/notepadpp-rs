@@ -5,15 +5,16 @@
 //! `Runtime::block_on` under a fixed timeout. This matches the synchronous
 //! FTP session but keeps per-operation network waits bounded.
 //!
-//! When `RemoteConnection::key_path` is set, an unencrypted OpenSSH/PEM
-//! private key is loaded with `russh::keys::load_secret_key` and public key
-//! authentication is attempted instead of password authentication. Keys that
-//! need a passphrase are rejected because the `key-encryption` feature is not
-//! enabled. A non-empty `key_path` takes precedence over
-//! `RemoteConnection::use_ssh_agent`; with an empty `key_path`,
-//! `use_ssh_agent` selects agent authentication (`SSH_AUTH_SOCK` on Unix,
-//! the OpenSSH agent named pipe on Windows) and otherwise password
-//! authentication is used.
+//! When `RemoteConnection::key_path` is set, an OpenSSH/PEM private key is
+//! loaded with `russh::keys::load_secret_key` and public key authentication is
+//! attempted instead of password authentication. A passphrase-protected
+//! OpenSSH key is decrypted with `RemoteConnection::key_passphrase` (via the
+//! `ssh-key` encryption feature); a missing or wrong passphrase is rejected
+//! with a clear error that never includes the passphrase. A non-empty
+//! `key_path` takes precedence over `RemoteConnection::use_ssh_agent`; with an
+//! empty `key_path`, `use_ssh_agent` selects agent authentication
+//! (`SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on Windows) and
+//! otherwise password authentication is used.
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
 //! hashed hostnames when the `hash-sha1` feature is enabled). Unknown host
@@ -139,10 +140,11 @@ impl SftpSession {
     /// the SFTP subsystem.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let key_path = normalize_key_path(&conn.key_path)?;
+        let passphrase = (!conn.key_passphrase.is_empty()).then_some(conn.key_passphrase.as_str());
         let auth = match select_sftp_auth_method(&key_path, conn.use_ssh_agent) {
             SftpAuthMethod::Password => SftpAuth::Password(conn.password.clone()),
             SftpAuthMethod::PrivateKey => {
-                SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path)?))
+                SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path, passphrase)?))
             }
             SftpAuthMethod::Agent => SftpAuth::Agent,
         };
@@ -776,8 +778,10 @@ async fn authenticate_agent_publickey(
 }
 
 /// Load and validate a local private key file for SFTP public key
-/// authentication. Error messages never include key contents or passwords.
-fn load_client_key(key_path: &str) -> Result<PrivateKey, String> {
+/// authentication, decrypting a passphrase-protected OpenSSH key when
+/// `passphrase` is provided. Error messages never include key contents,
+/// passwords or passphrases.
+fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKey, String> {
     let normalized = normalize_key_path(key_path)?;
     if normalized.is_empty() {
         return Err("Key file path is empty".to_string());
@@ -795,10 +799,15 @@ fn load_client_key(key_path: &str) -> Result<PrivateKey, String> {
     }
     match load_secret_key(&path, None) {
         Ok(key) => Ok(key),
-        Err(russh::keys::Error::KeyIsEncrypted) => Err(format!(
-            "Key file is passphrase-protected (passphrase-protected keys are not supported): {}",
-            path.display()
-        )),
+        Err(russh::keys::Error::KeyIsEncrypted) => {
+            let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) else {
+                return Err(format!(
+                    "Key file is passphrase-protected (enter the key passphrase): {}",
+                    path.display()
+                ));
+            };
+            decrypt_openssh_key(&path, passphrase)
+        }
         Err(russh::keys::Error::IO(error)) => {
             Err(format!("Cannot read key file {}: {error}", path.display()))
         }
@@ -807,6 +816,25 @@ fn load_client_key(key_path: &str) -> Result<PrivateKey, String> {
             path.display()
         )),
     }
+}
+
+/// Decrypt a passphrase-protected OpenSSH private key. Error messages never
+/// include the passphrase.
+fn decrypt_openssh_key(path: &Path, passphrase: &str) -> Result<PrivateKey, String> {
+    let contents = std::fs::read_to_string(path)
+        .map_err(|error| format!("Cannot read key file {}: {error}", path.display()))?;
+    let encrypted = PrivateKey::from_openssh(&contents).map_err(|_| {
+        format!(
+            "Key file is passphrase-protected but is not a supported encrypted OpenSSH private key: {}",
+            path.display()
+        )
+    })?;
+    encrypted.decrypt(passphrase.as_bytes()).map_err(|_| {
+        format!(
+            "Failed to decrypt key file {}: wrong passphrase or invalid key data",
+            path.display()
+        )
+    })
 }
 
 /// Expand a leading `~` in a key file path using the current home directory.
@@ -1132,10 +1160,10 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
         let ecdsa = write_temp_key(&dir, "id_ecdsa", TEST_ECDSA_KEY);
         let rsa = write_temp_key(&dir, "id_rsa", TEST_RSA_KEY);
 
-        let key = load_client_key(ed25519.to_str().unwrap()).unwrap();
+        let key = load_client_key(ed25519.to_str().unwrap(), None).unwrap();
         assert_eq!(key.algorithm(), Algorithm::Ed25519);
 
-        let key = load_client_key(ecdsa.to_str().unwrap()).unwrap();
+        let key = load_client_key(ecdsa.to_str().unwrap(), None).unwrap();
         assert!(matches!(
             key.algorithm(),
             Algorithm::Ecdsa {
@@ -1143,18 +1171,48 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
             }
         ));
 
-        let key = load_client_key(rsa.to_str().unwrap()).unwrap();
+        let key = load_client_key(rsa.to_str().unwrap(), None).unwrap();
         assert!(key.algorithm().is_rsa());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rejects_encrypted_private_keys_with_a_clear_error() {
+    fn requires_passphrase_for_encrypted_private_keys_with_a_clear_error() {
         let dir = temp_key_dir("encrypted");
         let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
-        let error = load_client_key(encrypted.to_str().unwrap()).unwrap_err();
+        let error = load_client_key(encrypted.to_str().unwrap(), None).unwrap_err();
         assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(error.contains("passphrase"), "{error}");
+        // An explicitly empty passphrase behaves like no passphrase.
+        let error = load_client_key(encrypted.to_str().unwrap(), Some("")).unwrap_err();
+        assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_passphrase_protected_openssh_key() {
+        let dir = temp_key_dir("decrypt");
+        let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
+        let key = load_client_key(encrypted.to_str().unwrap(), Some("testpass")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        // A passphrase on an unencrypted key is ignored, not an error.
+        let plain = write_temp_key(&dir, "id_ed25519", TEST_ED25519_KEY);
+        let key = load_client_key(plain.to_str().unwrap(), Some("ignored")).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_wrong_passphrase_without_leaking_it() {
+        let dir = temp_key_dir("wrong-passphrase");
+        let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
+        let error =
+            load_client_key(encrypted.to_str().unwrap(), Some("wrong-secret-phrase")).unwrap_err();
+        assert!(error.contains("Failed to decrypt key file"), "{error}");
+        assert!(error.contains("wrong passphrase"), "{error}");
+        assert!(!error.contains("wrong-secret-phrase"), "{error}");
         assert!(!error.contains("testpass"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1163,18 +1221,18 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
     fn rejects_missing_directory_and_invalid_key_files() {
         let dir = temp_key_dir("invalid");
         let missing = dir.join("missing_key");
-        let error = load_client_key(missing.to_str().unwrap()).unwrap_err();
+        let error = load_client_key(missing.to_str().unwrap(), None).unwrap_err();
         assert!(error.contains("Key file not found"), "{error}");
 
-        let error = load_client_key(dir.to_str().unwrap()).unwrap_err();
+        let error = load_client_key(dir.to_str().unwrap(), None).unwrap_err();
         assert!(error.contains("not a regular file"), "{error}");
 
         let invalid = write_temp_key(&dir, "not_a_key", "not a private key\n");
-        let error = load_client_key(invalid.to_str().unwrap()).unwrap_err();
+        let error = load_client_key(invalid.to_str().unwrap(), None).unwrap_err();
         assert!(error.contains("Failed to load key file"), "{error}");
 
         for bad in ["", "  ", "/tmp/key\0", "/tmp/key\nname", "/tmp/keys/"] {
-            let error = load_client_key(bad).unwrap_err();
+            let error = load_client_key(bad, None).unwrap_err();
             assert!(!error.is_empty());
         }
 
@@ -1214,6 +1272,7 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
             remote_dir: "/".to_string(),
             protocol: "sftp".to_string(),
             key_path: missing.to_str().unwrap().to_string(),
+            key_passphrase: String::new(),
             use_ssh_agent: true,
         };
         let error = match SftpSession::connect(&conn) {
@@ -1221,6 +1280,45 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
             Err(error) => error,
         };
         assert!(error.contains("Key file not found"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_rejects_wrong_key_passphrase_before_network_without_leaking_secrets() {
+        let dir = temp_key_dir("connect-encrypted");
+        let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
+        let conn = RemoteConnection {
+            name: "encrypted-key".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "sftp".to_string(),
+            key_path: encrypted.to_str().unwrap().to_string(),
+            key_passphrase: "wrong-secret-phrase".to_string(),
+            use_ssh_agent: false,
+        };
+        let error = match SftpSession::connect(&conn) {
+            Ok(_) => panic!("connect must fail before opening a network connection"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Failed to decrypt key file"), "{error}");
+        assert!(!error.contains("wrong-secret-phrase"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+
+        // A missing passphrase is rejected clearly before any network I/O.
+        let no_passphrase = RemoteConnection {
+            key_passphrase: String::new(),
+            ..conn
+        };
+        let error = match SftpSession::connect(&no_passphrase) {
+            Ok(_) => panic!("connect must fail before opening a network connection"),
+            Err(error) => error,
+        };
+        assert!(error.contains("passphrase-protected"), "{error}");
         assert!(!error.contains("super-secret-password"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1305,6 +1403,7 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
             remote_dir: "/".to_string(),
             protocol: "sftp".to_string(),
             key_path: String::new(),
+            key_passphrase: String::new(),
             use_ssh_agent: true,
         };
 
