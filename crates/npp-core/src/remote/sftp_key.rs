@@ -9,8 +9,8 @@
 //!   DES-CBC, or RC2-CBC (RC2-40/64-CBC with matching effective key bits);
 //! - PKCS#8 encrypted keys (`ENCRYPTED PRIVATE KEY`), using PKCS#5 PBES2 with
 //!   PBKDF2 (HMAC-SHA1/SHA-2) or scrypt and AES-CBC or 3DES-CBC, PKCS#5 PBES1
-//!   with PBKDF1 (MD5/SHA-1) and DES-CBC or RC2-CBC, or PKCS#12 PBE with
-//!   SHA-1 and 3-key/2-key 3DES or 128/40-bit RC2;
+//!   with PBKDF1 (MD2/MD5/SHA-1) and DES-CBC or RC2-CBC, or PKCS#12 PBE with
+//!   SHA-1 and 3-key/2-key 3DES, 128/40-bit RC2-CBC, or 128/40-bit RC4;
 //! - unencrypted PEM/PKCS#8 RSA, ECDSA (P-256/P-384/P-521) and Ed25519 keys.
 //!
 //! RC2 effective key bits are derived the way OpenSSL does when the cipher
@@ -20,8 +20,7 @@
 //! 128-bit or 40-bit effective keys as named by the algorithm OID.
 //!
 //! Error messages never include key contents or passphrases. Unsupported
-//! formats/algorithms (for example MD2-based PBES1 or RC4) are rejected with a
-//! clear message.
+//! formats/algorithms are rejected with a clear message.
 
 use std::path::Path;
 
@@ -257,6 +256,14 @@ fn decrypt_pkcs8_data(
                 .map(Zeroizing::new)
                 .map_err(|error| map_pkcs5_decrypt_error(path, error))
         }
+        PBE_WITH_MD2_AND_DES_CBC_OID => decrypt_pbes1(
+            path,
+            Pbkdf1Digest::Md2,
+            PbeCipher::DesCbc,
+            algorithm,
+            passphrase,
+            encrypted_data,
+        ),
         PBE_WITH_MD5_AND_DES_CBC_OID => decrypt_pbes1(
             path,
             Pbkdf1Digest::Md5,
@@ -269,6 +276,14 @@ fn decrypt_pkcs8_data(
             path,
             Pbkdf1Digest::Sha1,
             PbeCipher::DesCbc,
+            algorithm,
+            passphrase,
+            encrypted_data,
+        ),
+        PBE_WITH_MD2_AND_RC2_CBC_OID => decrypt_pbes1(
+            path,
+            Pbkdf1Digest::Md2,
+            PbeCipher::Rc2 { effective_bits: 64 },
             algorithm,
             passphrase,
             encrypted_data,
@@ -323,16 +338,20 @@ fn decrypt_pkcs8_data(
             passphrase,
             encrypted_data,
         ),
-        PBE_WITH_MD2_AND_DES_CBC_OID | PBE_WITH_MD2_AND_RC2_CBC_OID => Err(key_load_error(
+        PBE_WITH_SHA1_AND_128_BIT_RC4_OID => decrypt_pkcs12_pbe(
             path,
-            "unsupported encrypted PKCS#8 algorithm (PBES1 with MD2)",
-        )),
-        PBE_WITH_SHA1_AND_128_BIT_RC4_OID | PBE_WITH_SHA1_AND_40_BIT_RC4_OID => {
-            Err(key_load_error(
-                path,
-                "unsupported encrypted PKCS#8 algorithm (PKCS#12 PBE with RC4)",
-            ))
-        }
+            Pkcs12Cipher::Rc4 { key_len: 16 },
+            algorithm,
+            passphrase,
+            encrypted_data,
+        ),
+        PBE_WITH_SHA1_AND_40_BIT_RC4_OID => decrypt_pkcs12_pbe(
+            path,
+            Pkcs12Cipher::Rc4 { key_len: 5 },
+            algorithm,
+            passphrase,
+            encrypted_data,
+        ),
         oid => Err(key_load_error(
             path,
             format!("unsupported encrypted PKCS#8 algorithm ({oid})"),
@@ -480,6 +499,7 @@ where
 
 #[derive(Clone, Copy)]
 enum Pbkdf1Digest {
+    Md2,
     Md5,
     Sha1,
 }
@@ -497,6 +517,9 @@ enum Pkcs12Cipher {
     Rc2 {
         key_len: usize,
         effective_bits: usize,
+    },
+    Rc4 {
+        key_len: usize,
     },
 }
 
@@ -532,6 +555,7 @@ fn decrypt_pbes1(
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let params = parse_pbe_parameters(algorithm).map_err(|detail| key_load_error(path, detail))?;
     let dk = match digest {
+        Pbkdf1Digest::Md2 => pbkdf1_md2(passphrase, &params.salt, params.iterations),
         Pbkdf1Digest::Md5 => pbkdf1_md5(passphrase, &params.salt, params.iterations),
         Pbkdf1Digest::Sha1 => pbkdf1_sha1(passphrase, &params.salt, params.iterations),
     };
@@ -552,10 +576,10 @@ fn decrypt_pkcs12_pbe(
     ciphertext: &[u8],
 ) -> Result<Zeroizing<Vec<u8>>, String> {
     let params = parse_pbe_parameters(algorithm).map_err(|detail| key_load_error(path, detail))?;
-    let (key_len, iv_len) = match cipher {
-        Pkcs12Cipher::TdesEde3 => (24, 8),
-        Pkcs12Cipher::TdesEde2 => (16, 8),
-        Pkcs12Cipher::Rc2 { key_len, .. } => (key_len, 8),
+    let key_len = match cipher {
+        Pkcs12Cipher::TdesEde3 => 24,
+        Pkcs12Cipher::TdesEde2 => 16,
+        Pkcs12Cipher::Rc2 { key_len, .. } | Pkcs12Cipher::Rc4 { key_len } => key_len,
     };
     let encoded_password = pkcs12_encode_password(passphrase);
     let key = pkcs12_kdf_sha1(
@@ -565,21 +589,46 @@ fn decrypt_pkcs12_pbe(
         params.iterations,
         key_len,
     );
-    let iv = pkcs12_kdf_sha1(
-        &encoded_password,
-        &params.salt,
-        2,
-        params.iterations,
-        iv_len,
-    );
-    let plaintext = match cipher {
-        Pkcs12Cipher::TdesEde3 => decrypt_cbc::<des::TdesEde3>(&key, &iv, ciphertext),
-        Pkcs12Cipher::TdesEde2 => decrypt_cbc::<des::TdesEde2>(&key, &iv, ciphertext),
-        Pkcs12Cipher::Rc2 { effective_bits, .. } => {
-            decrypt_rc2_cbc(&key, effective_bits, &iv, ciphertext)
+    let plaintext = if matches!(cipher, Pkcs12Cipher::Rc4 { .. }) {
+        decrypt_rc4(&key, ciphertext)
+    } else {
+        let iv = pkcs12_kdf_sha1(&encoded_password, &params.salt, 2, params.iterations, 8);
+        match cipher {
+            Pkcs12Cipher::TdesEde3 => decrypt_cbc::<des::TdesEde3>(&key, &iv, ciphertext),
+            Pkcs12Cipher::TdesEde2 => decrypt_cbc::<des::TdesEde2>(&key, &iv, ciphertext),
+            Pkcs12Cipher::Rc2 { effective_bits, .. } => {
+                decrypt_rc2_cbc(&key, effective_bits, &iv, ciphertext)
+            }
+            Pkcs12Cipher::Rc4 { .. } => unreachable!("RC4 handled above"),
         }
     };
     plaintext.map_err(|()| decrypt_error(path))
+}
+
+fn decrypt_rc4(key: &[u8], ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>, ()> {
+    use rc4::{KeyInit, StreamCipher};
+
+    let mut cipher = rc4::Rc4::new_from_slice(key).map_err(|_| ())?;
+    let mut buffer = Zeroizing::new(ciphertext.to_vec());
+    cipher.apply_keystream(&mut buffer);
+    Ok(buffer)
+}
+
+/// PBKDF1 (RFC 8018 Section 5.1) with MD2, returning the 16-byte DK used by
+/// PBES1 (8-byte key followed by 8-byte IV).
+fn pbkdf1_md2(password: &[u8], salt: &[u8], iterations: u32) -> Zeroizing<[u8; 16]> {
+    use md2::{Digest, Md2};
+
+    let mut hasher = Md2::new();
+    hasher.update(password);
+    hasher.update(salt);
+    let mut digest = Zeroizing::new([0u8; 16]);
+    digest.copy_from_slice(&hasher.finalize());
+    for _ in 1..iterations {
+        let next = Md2::digest(&digest[..]);
+        digest.copy_from_slice(&next);
+    }
+    digest
 }
 
 /// PBKDF1 (RFC 8018 Section 5.1) with MD5, returning the 16-byte DK used by

@@ -1899,6 +1899,21 @@ l70pSmJZ
 -----END ENCRYPTED PRIVATE KEY-----
 "#;
 
+    // MD2-based PBES1 fixtures were generated with an RFC 1319 MD2
+    // implementation for PBKDF1 and OpenSSL's raw DES-CBC/RC2-64-CBC for the
+    // payload, since OpenSSL 3 no longer provides MD2.
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUBMA4ECG1kMmRlczAxAgIIAAQ42LTaGLX7y3u1j5XQKOqw
+SAVPzlrNMX7DJ6964ym0VXCObez7+QQLdZUoDSTNkJ0Y09grXXpvE9E=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_RC2: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUEMA4ECG1kMnJjMjAxAgIIAAQ4VIYPZ/mMTj2Z7QnjubU3
+Hd3yvHEw7fxj6O4EieRbWZf5LRZBKMk/3S9ei3EhsgpXWPWOEjr8YJ0=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
     const TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
 MFcwGwYJKoZIhvcNAQUDMA4ECDRlQKK8EsldAgIIAAQ4u2wc8f7p0qSYCt3bjlWH
 qvrtDnQ7IcOkHqKks7JsFkGQkcXjPGcMS0S+VF9iDrTbHtwpqgyPZNU=
@@ -1944,6 +1959,18 @@ kA0PxAqQhH/q9GCvd9E6oJ0ypGYkzrLhTEB1TQwim3RpTKknUFzhIVlE
     const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_40: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
 MFgwHAYKKoZIhvcNAQwBBjAOBAjAaDnVwGWVJgICCAAEOAX6PEq/z5MTml/RiCPc
 qCfqONZkStByt7G9wzE0WPRKSKfYCCHby87pafRzHJYYHZBtpX2+b4Nr
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_128: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFAwHAYKKoZIhvcNAQwBATAOBAh4Egz873Ll6QICCAAEMBNyqy14oLCj5PgaXJi8
+xIaJCyc4nV8USf39enSAPX0foAYVlMs4knMwa26/KLjh6Q==
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_40: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFAwHAYKKoZIhvcNAQwBAjAOBAiLYIXx8mNTNQICCAAEMLTR/Wz48noykZW+tSBt
+qSLa67TAluaudTwEX4xB21xlHlYL2Vr3UNTZygD+g/ykJA==
 -----END ENCRYPTED PRIVATE KEY-----
 "#;
 
@@ -2140,6 +2167,8 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
     fn decrypts_pbes1_and_pkcs12_encrypted_pkcs8_private_keys() {
         let dir = temp_key_dir("pkcs8-pbes1");
         let pbes1 = [
+            ("md2_des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_DES),
+            ("md2_rc2.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_RC2),
             ("md5_des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES),
             ("sha1_des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_DES),
             ("md5_rc2.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_RC2),
@@ -2160,6 +2189,14 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
             (
                 "sha1_rc2_40.pem",
                 TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_40,
+            ),
+            (
+                "sha1_rc4_128.pem",
+                TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_128,
+            ),
+            (
+                "sha1_rc4_40.pem",
+                TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_40,
             ),
         ];
         for (name, fixture) in pkcs12 {
@@ -2227,12 +2264,31 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
         let legacy_rc2 = write_temp_key(&dir, "rc2.pem", TEST_EC_PEM_ENCRYPTED_RC2);
         let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
         let pbes1 = write_temp_key(&dir, "pbes1.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES);
+        let pbes1_md2 = write_temp_key(
+            &dir,
+            "pbes1_md2.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_DES,
+        );
         let pkcs12 = write_temp_key(
             &dir,
             "pkcs12.pem",
             TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES,
         );
-        for path in [&legacy, &legacy_des, &legacy_rc2, &pkcs8, &pbes1, &pkcs12] {
+        let pkcs12_rc4 = write_temp_key(
+            &dir,
+            "pkcs12_rc4.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_128,
+        );
+        for path in [
+            &legacy,
+            &legacy_des,
+            &legacy_rc2,
+            &pkcs8,
+            &pbes1,
+            &pbes1_md2,
+            &pkcs12,
+            &pkcs12_rc4,
+        ] {
             for passphrase in [None, Some("")] {
                 let error = load_client_key(path.to_str().unwrap(), passphrase).unwrap_err();
                 assert!(error.contains("passphrase-protected"), "{error}");
@@ -2252,12 +2308,31 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
         let legacy_rc2 = write_temp_key(&dir, "rc2.pem", TEST_EC_PEM_ENCRYPTED_RC2);
         let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
         let pbes1 = write_temp_key(&dir, "pbes1.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES);
+        let pbes1_md2 = write_temp_key(
+            &dir,
+            "pbes1_md2.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD2_DES,
+        );
         let pkcs12 = write_temp_key(
             &dir,
             "pkcs12.pem",
             TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES,
         );
-        for path in [&legacy, &legacy_des, &legacy_rc2, &pkcs8, &pbes1, &pkcs12] {
+        let pkcs12_rc4 = write_temp_key(
+            &dir,
+            "pkcs12_rc4.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC4_128,
+        );
+        for path in [
+            &legacy,
+            &legacy_des,
+            &legacy_rc2,
+            &pkcs8,
+            &pbes1,
+            &pbes1_md2,
+            &pkcs12,
+            &pkcs12_rc4,
+        ] {
             let error =
                 load_client_key(path.to_str().unwrap(), Some("wrong-secret-phrase")).unwrap_err();
             assert!(error.contains("Failed to decrypt key file"), "{error}");
@@ -2347,13 +2422,12 @@ AAAA
                 "invalid encrypted PKCS#8 private key",
             ),
             (
-                "unsupported_pbes1_md2.pem",
+                "unsupported_pbes1_oid.pem",
                 r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
-MFcwGwYJKoZIhvcNAQUBMA4ECDRlQKK8EsldAgIIAAQ4u2wc8f7p0qSYCt3bjlWH
-qvrtDnQ7IcOkHqKks7JsFkGQkcXjPGcMS0S+VF9iDrTbHtwpqgyPZNU=
+MBEwCwYJKoZIhvcNAQUCBAIAAA==
 -----END ENCRYPTED PRIVATE KEY-----
 "#,
-                "unsupported encrypted PKCS#8 algorithm (PBES1 with MD2)",
+                "unsupported encrypted PKCS#8 algorithm (1.2.840.113549.1.5.2)",
             ),
             (
                 "invalid_pkcs8.pem",
