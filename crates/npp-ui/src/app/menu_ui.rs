@@ -162,6 +162,7 @@ impl NotepadApp {
             MenuCommand::UdlManager => {
                 self.udl_manager_open = true;
                 self.udl_status.clear();
+                self.clear_udl_form(cx);
                 self.reload_udl_table(cx);
                 cx.notify();
             }

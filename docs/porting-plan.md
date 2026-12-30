@@ -131,7 +131,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### M10: レクサー・スタイルの本格移植（一部、M14 へ切り出し）
 - `stylers.model.xml` の `fontName` / `fontSize` を適用（lexer DEFAULT → GlobalStyles → 設定のグローバルフォントの順。行の高さもフォントサイズに追従）
 - 関数リストの全ルール: `npp-core::outline` を 17 種の言語別ルールへ拡充（C 系 / JS・TS / Python / Rust / Go / Ruby / Perl / Lua / SQL / Pascal / Tcl / VB / Batch / INI / TeX / Shell / Markdown）
-- User Defined Language（UDL）: `userDefineLang.xml` と `udl/*.xml` を解析し、拡張子が一致する文書にキーワード・コメント・スタイルを適用（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`）
+- User Defined Language（UDL）: `userDefineLang.xml` と `udl/*.xml` を解析し、拡張子が一致する文書にキーワード・コメント・スタイルを適用（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`）。UDL マネージャから既存 UDL の編集・リネーム、XML インポート/エクスポートに対応（`UdlDef::parse_strict` / `UdlTable::create_udl` / `update_udl` / `import_udl_file` / `export_udl`）
 - Lexilla の本格移植は規模が大きいため M14 として独立（簡易トークナイザで代替）
 
 ### M11: 設定・文字コードの完成（完了）
@@ -324,6 +324,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 
 ### M21: 未移植領域の追補（完了）
 - **UDL マネージャ UI**: `UdlDef::to_xml` / `UdlTable::save_udl` / `delete_udl` を追加し、Language メニュー「Define your language…」から一覧・削除・新規作成。`udl/<name>.xml` に保存。
+- **UDL 編集・インポート/エクスポート**: UDL マネージャで一覧の UDL を選択して名前・拡張子・キーワード・行/ブロックコメント・大文字小文字無視を編集し保存可能。`userDefineLang.xml` の定義は同ファイル内で更新し、`udl/*.xml` の定義はリネーム時に `udl/<新名>.xml`（衝突時は `-2` 等の一意名）へ移動。新規作成・編集・インポートは名前/拡張子を検証し、既存名との衝突を拒否。XML インポートは `parse_strict` でルート・整形式・`<UserLang>` 存在を検証し、全件検証してから `udl/*.xml` へ原子的に書き込み、開いているタブへ即時反映。エクスポートは選択 UDL を `<NotepadPlus>` XML として保存（拡張子なしは `.xml` を補完）。
 - **スペルチェックの affix 展開**: `AffixRules::parse` で Hunspell `.aff` の `SFX`/`PFX` を解析し、`.dic` と同じ場所の `.aff` で活用形を展開。
 - **レクサーのキーワードクラス拡張**: `TokenKind` に `Keyword2` / `Type2`〜`Type4` を追加し、`instre2` / `type2`〜`type4` / `type5`〜`type8` を対応するスタイル名へマップ。
 - **変更履歴ナビ / 文書統計**: Alt+↓/↑ で変更行へ移動・履歴クリア。Tools メニューの統計ダイアログで行/単語/文字/段落/選択を表示。

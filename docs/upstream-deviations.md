@@ -1178,6 +1178,51 @@
   コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
 ```
 
+## User Defined Language（UDL）（照合済み: 2026-12-31）
+
+```text
+実装内容
+- `userDefineLang.xml`（複数 `<UserLang>` 可）と `udl/*.xml` を読み込み、拡張子一致で
+  文書へキーワード（Keywords1〜8）・行/ブロックコメント・スタイル・大文字小文字無視を
+  適用する（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`）。読み込み順は
+  `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
+- Language メニュー「Define your language…」の独自 GPUI モーダルで、読み込み済み UDL の
+  一覧・削除・新規作成に加え、一覧をクリックして選択した既存 UDL の編集保存に対応する。
+  編集フォームは名前・拡張子・Keywords1・行コメント・ブロックコメント開始/終了・
+  大文字小文字無視で、選択中 UDL の他のキーワードクラスとスタイルは保持する。
+- 保存先と衝突処理: 新規作成は `udl/<sanitized name>.xml`（同名 UDL が既にあれば
+  `DuplicateName`、拡張子なしは `MissingExtension`）。既存 UDL の編集は
+  `userDefineLang.xml` の定義なら同ファイル内で更新し、`udl/*.xml` の定義なら元のファイルを
+  更新（名前変更時は `udl/<sanitized new name>.xml` へ移動。移動先に無関係なファイルが
+  ある場合は `-2`, `-3` … の一意名を選び上書きしない）。同じ名前の重複定義が複数
+  ソースにある場合は先頭ソースを残して他ソースから除去する。
+- インポート: ファイルピッカーで選んだ XML を `UdlDef::parse_strict` で検証し、
+  ルート `<NotepadPlus>`・整形式・`<UserLang>` 1 件以上・各定義の名前と拡張子・
+  ファイル内重複名・既インストール名との衝突をすべて検査してから、1 定義ずつ
+  `udl/<sanitized name>.xml`（ファイル名衝突時は一意名）へ原子的に書き込み、全タブへ
+  即時反映する。検証失敗時は何も書かない（全件 all-or-nothing）。
+- エクスポート: 選択中 UDL を `<NotepadPlus>` XML（`UdlDef::to_xml`）として保存し、
+  保存先拡張子が無い場合は `.xml` を補完する。パスはファイル名をサニタイズするため
+  `../` 等のディレクトリトラバーサルは `udl/` 内の安全なファイル名になる。
+- 空の `udl/*.xml` は削除し、空の `userDefineLang.xml` は空ルート文書を残す。
+- テスト: `cargo test -p npp-core udl::`（既存の解析・適用・削除・round-trip 回帰、
+  編集保存、リネーム/名前衝突/ファイル衝突、`userDefineLang.xml` 内更新、
+  インポート/エクスポート round-trip、不正 XML/拡張子なし/重複名拒否、トラバーサル防止、
+  読み込み優先順位）。UI バインディング（ダイアログ表示・ファイルピッカー・タブ反映）は
+  既存の GPUI アプリ側で、ロジックを `npp-core` に切り出して単体テストしている。
+
+残差（未実装）
+- 上流 `UserDefineDialog` の全タブ（フォルダー/演算子/区切り/数値/スタイル色設定・
+  「Save As」複製・テーマ連動の darkModeTheme 等）は再現せず、独自 GPUI UI の
+  サブセット（名前・拡張子・Keywords1・コメント・大文字小文字無視）。
+- XML のモデル化は既存どおり `Keywords`（Comments の 00/01/02/03 のうち 00/02/03）と
+  `<WordsStyle>` のみで、Operators/Numbers/Delimiters、01 等の未使用コメントマーカー、
+  未知属性は保存・書き戻し時に保持されない（編集/削除で書き戻すファイルに限る）。
+- インポートは上流のように `userDefineLang.xml` へ追記せず各 UDL を `udl/*.xml` へ
+  分割保存する。上流の 20 言語上限や `<NotepadPlus>` 1 言語前提のダイアログ挙動は
+  採用しない。ファイルピッカー/保存ダイアログの見た目は OS ネイティブ（rfd）依存。
+```
+
 ## リモートファイル（FTP / FTPS / SFTP）（照合済み: 2026-12-31）
 
 ```text

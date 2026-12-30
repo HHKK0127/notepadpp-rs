@@ -279,10 +279,16 @@ pub struct NotepadApp {
     udl_table: npp_core::udl::UdlTable,
     /// Whether the UDL manager dialog is open.
     udl_manager_open: bool,
+    /// Name of the installed UDL being edited (`None` = new UDL).
+    udl_editing_old_name: Option<String>,
     /// UDL editor form inputs.
     udl_name_input: gpui::Entity<TextInput>,
     udl_ext_input: gpui::Entity<TextInput>,
     udl_keywords_input: gpui::Entity<TextInput>,
+    udl_comment_line_input: gpui::Entity<TextInput>,
+    udl_comment_start_input: gpui::Entity<TextInput>,
+    udl_comment_end_input: gpui::Entity<TextInput>,
+    udl_case_ignored: bool,
     /// Status message inside the UDL dialog.
     udl_status: String,
     /// Whether the document statistics dialog is open.
@@ -528,12 +534,20 @@ impl NotepadApp {
                 .new(|cx| TextInput::new(loc.get("placeholder.run_command").to_string(), cx)),
             udl_table: npp_core::udl::UdlTable::load(),
             udl_manager_open: false,
+            udl_editing_old_name: None,
             udl_name_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_name").to_string(), cx)),
             udl_ext_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_extensions").to_string(), cx)),
             udl_keywords_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_comment_line_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_comment_line").to_string(), cx)),
+            udl_comment_start_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_comment_start").to_string(), cx)),
+            udl_comment_end_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_comment_end").to_string(), cx)),
+            udl_case_ignored: true,
             udl_status: String::new(),
             stats_open: false,
             ui_lang_open: false,
@@ -899,6 +913,12 @@ impl NotepadApp {
             (&self.udl_name_input, "placeholder.udl_name"),
             (&self.udl_ext_input, "placeholder.udl_extensions"),
             (&self.udl_keywords_input, "placeholder.udl_keywords"),
+            (&self.udl_comment_line_input, "placeholder.udl_comment_line"),
+            (
+                &self.udl_comment_start_input,
+                "placeholder.udl_comment_start",
+            ),
+            (&self.udl_comment_end_input, "placeholder.udl_comment_end"),
             (&self.remote_host_input, "placeholder.remote_host"),
             (&self.remote_port_input, "placeholder.remote_port"),
             (&self.remote_dir_input, "placeholder.remote_dir"),

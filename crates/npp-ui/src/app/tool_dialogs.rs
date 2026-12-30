@@ -14,7 +14,48 @@ impl NotepadApp {
         }
     }
 
-    /// Save the UDL currently described by the dialog form.
+    /// Clear the UDL editor form and leave edit mode.
+    pub(super) fn clear_udl_form(&mut self, cx: &mut Context<Self>) {
+        self.udl_editing_old_name = None;
+        self.udl_name_input.update(cx, |i, cx| i.set_value("", cx));
+        self.udl_ext_input.update(cx, |i, cx| i.set_value("", cx));
+        self.udl_keywords_input
+            .update(cx, |i, cx| i.set_value("", cx));
+        self.udl_comment_line_input
+            .update(cx, |i, cx| i.set_value("", cx));
+        self.udl_comment_start_input
+            .update(cx, |i, cx| i.set_value("", cx));
+        self.udl_comment_end_input
+            .update(cx, |i, cx| i.set_value("", cx));
+        self.udl_case_ignored = true;
+    }
+
+    /// Fill the UDL editor form from an installed definition.
+    fn select_udl_def(&mut self, def: &npp_core::udl::UdlDef, cx: &mut Context<Self>) {
+        self.udl_editing_old_name = Some(def.name.clone());
+        self.udl_name_input
+            .update(cx, |i, cx| i.set_value(def.name.clone(), cx));
+        self.udl_ext_input
+            .update(cx, |i, cx| i.set_value(def.extensions.join(" "), cx));
+        self.udl_keywords_input.update(cx, |i, cx| {
+            i.set_value(def.keyword_class("Keywords1").unwrap_or("").to_string(), cx)
+        });
+        self.udl_comment_line_input.update(cx, |i, cx| {
+            i.set_value(def.comment_line.clone().unwrap_or_default(), cx)
+        });
+        self.udl_comment_start_input.update(cx, |i, cx| {
+            i.set_value(def.comment_start.clone().unwrap_or_default(), cx)
+        });
+        self.udl_comment_end_input.update(cx, |i, cx| {
+            i.set_value(def.comment_end.clone().unwrap_or_default(), cx)
+        });
+        self.udl_case_ignored = def.case_ignored;
+        self.udl_status.clear();
+        cx.notify();
+    }
+
+    /// Save the UDL currently described by the dialog form (update selected
+    /// UDL or create a new one).
     pub(super) fn save_udl_from_form(&mut self, cx: &mut Context<Self>) {
         let name = self.udl_name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
@@ -23,42 +64,144 @@ impl NotepadApp {
             return;
         }
         let ext_raw = self.udl_ext_input.read(cx).value().to_string();
-        let extensions: Vec<String> = ext_raw
-            .split_whitespace()
-            .map(|s| s.trim_start_matches('.').to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let keywords = self.udl_keywords_input.read(cx).value().to_string();
-        let mut def = npp_core::udl::UdlDef {
-            name,
-            extensions,
-            keywords: Vec::new(),
-            comment_line: None,
-            comment_start: None,
-            comment_end: None,
-            styles: Vec::new(),
-            case_ignored: true,
-        };
-        if !keywords.trim().is_empty() {
-            def.keywords
-                .push(("Keywords1".to_string(), keywords.trim().to_string()));
+        let extensions = npp_core::udl::parse_extensions(&ext_raw);
+        if extensions.is_empty() {
+            self.udl_status = self.loc.get("udl.need_extension").to_string();
+            cx.notify();
+            return;
         }
-        match npp_core::udl::UdlTable::save_udl(&def) {
+        let non_empty = |value: String| {
+            let trimmed = value.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let keywords = self.udl_keywords_input.read(cx).value().to_string();
+        let comment_line = non_empty(self.udl_comment_line_input.read(cx).value().to_string());
+        let comment_start = non_empty(self.udl_comment_start_input.read(cx).value().to_string());
+        let comment_end = non_empty(self.udl_comment_end_input.read(cx).value().to_string());
+        let old_name = self.udl_editing_old_name.clone();
+        let mut def = old_name
+            .as_deref()
+            .and_then(|old| self.udl_table.all().iter().find(|d| d.name == old))
+            .cloned()
+            .unwrap_or_else(|| npp_core::udl::UdlDef {
+                name: String::new(),
+                extensions: Vec::new(),
+                keywords: Vec::new(),
+                comment_line: None,
+                comment_start: None,
+                comment_end: None,
+                styles: Vec::new(),
+                case_ignored: true,
+            });
+        def.name = name;
+        def.extensions = extensions;
+        def.comment_line = comment_line;
+        def.comment_start = comment_start;
+        def.comment_end = comment_end;
+        def.case_ignored = self.udl_case_ignored;
+        def.set_keyword_class("Keywords1", &keywords);
+        let result = match &old_name {
+            Some(old) => npp_core::udl::UdlTable::update_udl(old, &def),
+            None => npp_core::udl::UdlTable::create_udl(&def),
+        };
+        match result {
             Ok(path) => {
                 self.udl_status =
                     loc_format(self.loc.get("status.saved"), &[&path.display().to_string()]);
                 self.reload_udl_table(cx);
-                // Clear the form.
-                self.udl_name_input.update(cx, |i, cx| i.set_value("", cx));
-                self.udl_ext_input.update(cx, |i, cx| i.set_value("", cx));
-                self.udl_keywords_input
-                    .update(cx, |i, cx| i.set_value("", cx));
+                self.clear_udl_form(cx);
             }
             Err(e) => {
                 self.udl_status = loc_format(self.loc.get("status.save_failed"), &[&e.to_string()]);
             }
         }
         cx.notify();
+    }
+
+    /// Show the import file picker and import the chosen UDL XML.
+    fn start_udl_import(&mut self, cx: &mut Context<Self>) {
+        let filter = self.loc.get("udl.dialog_filter").to_string();
+        let dialog = rfd::FileDialog::new().add_filter(filter, &["xml"]);
+        let task = super::file_dialogs::pick_file(cx, dialog);
+        cx.spawn(async move |this, cx| {
+            let Some(path) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.import_udl_from_path(&path, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn import_udl_from_path(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        match npp_core::udl::UdlTable::import_udl_file(path) {
+            Ok(imported) => {
+                let names = imported
+                    .iter()
+                    .map(|u| u.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.udl_status = loc_format(self.loc.get("udl.imported"), &[&names]);
+                self.reload_udl_table(cx);
+            }
+            Err(e) => {
+                self.udl_status = loc_format(self.loc.get("udl.import_failed"), &[&e.to_string()]);
+            }
+        }
+    }
+
+    /// Export the selected UDL to a user-chosen XML file.
+    fn start_udl_export(&mut self, cx: &mut Context<Self>) {
+        let Some(selected) = self.udl_editing_old_name.clone() else {
+            self.udl_status = self.loc.get("udl.need_select").to_string();
+            cx.notify();
+            return;
+        };
+        let Some(def) = self
+            .udl_table
+            .all()
+            .iter()
+            .find(|d| d.name == selected)
+            .cloned()
+        else {
+            self.udl_status = self.loc.get("udl.need_select").to_string();
+            cx.notify();
+            return;
+        };
+        let filter = self.loc.get("udl.dialog_filter").to_string();
+        let default_name = npp_core::udl::UdlTable::export_file_name(&def.name);
+        let dialog = rfd::FileDialog::new()
+            .add_filter(filter, &["xml"])
+            .set_file_name(&default_name);
+        let task = super::file_dialogs::save_file(cx, dialog);
+        cx.spawn(async move |this, cx| {
+            let Some(path) = task.await else {
+                return;
+            };
+            let dest = if path.extension().is_none() {
+                path.with_extension("xml")
+            } else {
+                path
+            };
+            let _ = this.update(cx, |this, cx| {
+                match npp_core::udl::UdlTable::export_udl(&def, &dest) {
+                    Ok(()) => {
+                        this.udl_status = loc_format(
+                            this.loc.get("udl.exported"),
+                            &[&dest.display().to_string()],
+                        );
+                    }
+                    Err(e) => {
+                        this.udl_status =
+                            loc_format(this.loc.get("udl.export_failed"), &[&e.to_string()]);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn render_stats_dialog(
@@ -157,23 +300,20 @@ impl NotepadApp {
     }
 
     pub(super) fn render_udl_dialog(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let udls: Vec<(String, String)> = self
-            .udl_table
-            .all()
-            .iter()
-            .map(|d| (d.name.clone(), d.extensions.join(" ")))
-            .collect();
+        let selected_name = self.udl_editing_old_name.clone();
+        let udls: Vec<npp_core::udl::UdlDef> = self.udl_table.all().to_vec();
         let rows: Vec<gpui::AnyElement> = udls
             .iter()
             .enumerate()
-            .map(|(i, (name, ext))| {
-                let name_del = name.clone();
-                let label = if ext.is_empty() {
-                    name.clone()
+            .map(|(i, def)| {
+                let name_del = def.name.clone();
+                let def_select = def.clone();
+                let label = if def.extensions.is_empty() {
+                    def.name.clone()
                 } else {
-                    format!("{name}  ({ext})")
+                    format!("{}  ({})", def.name, def.extensions.join(" "))
                 };
-                div()
+                let row = div()
                     .id(("udl-row", i))
                     .w_full()
                     .flex()
@@ -182,6 +322,12 @@ impl NotepadApp {
                     .gap(px(6.0))
                     .px(px(8.0))
                     .py(px(3.0))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme::hover_bg())))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                        this.select_udl_def(&def_select, cx);
+                    }))
                     .child(div().flex_1().min_w_0().child(label))
                     .child(
                         div()
@@ -192,6 +338,7 @@ impl NotepadApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(theme::danger_bg())))
                             .on_click(cx.listener(move |this, _: &ClickEvent, _w, cx| {
+                                cx.stop_propagation();
                                 match npp_core::udl::UdlTable::delete_udl(&name_del) {
                                     Ok(0) => {
                                         this.udl_status =
@@ -200,6 +347,11 @@ impl NotepadApp {
                                     Ok(_) => {
                                         this.udl_status =
                                             loc_format(this.loc.get("udl.deleted"), &[&name_del]);
+                                        if this.udl_editing_old_name.as_deref()
+                                            == Some(name_del.as_str())
+                                        {
+                                            this.clear_udl_form(cx);
+                                        }
                                         this.reload_udl_table(cx);
                                     }
                                     Err(e) => {
@@ -212,8 +364,13 @@ impl NotepadApp {
                                 cx.notify();
                             }))
                             .child(self.loc.get("button.delete").to_string()),
-                    )
-                    .into_any_element()
+                    );
+                let row = if selected_name.as_deref() == Some(def.name.as_str()) {
+                    row.bg(rgb(theme::hover_bg()))
+                } else {
+                    row
+                };
+                row.into_any_element()
             })
             .collect();
 
@@ -227,6 +384,10 @@ impl NotepadApp {
                 .rounded_md()
                 .overflow_hidden()
                 .child(input)
+        };
+        let form_header = match &self.udl_editing_old_name {
+            Some(old) => loc_format(self.loc.get("udl.editing"), &[old]),
+            None => self.loc.get("udl.new").to_string(),
         };
 
         div()
@@ -251,8 +412,8 @@ impl NotepadApp {
                     .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                     }))
-                    .w(px(480.0))
-                    .max_h(px(560.0))
+                    .w(px(560.0))
+                    .max_h(px(680.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -277,7 +438,7 @@ impl NotepadApp {
                     .child(
                         div()
                             .id("udl-list")
-                            .max_h(px(160.0))
+                            .max_h(px(130.0))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
@@ -291,7 +452,7 @@ impl NotepadApp {
                         div()
                             .text_xs()
                             .text_color(rgb(theme::text_muted()))
-                            .child(self.loc.get("udl.new").to_string()),
+                            .child(form_header),
                     )
                     .child(
                         div()
@@ -300,7 +461,7 @@ impl NotepadApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(70.0))
+                                    .w(px(110.0))
                                     .child(self.loc.get("udl.name").to_string()),
                             )
                             .child(input_box(self.udl_name_input.clone(), "udl-name")),
@@ -312,7 +473,7 @@ impl NotepadApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(70.0))
+                                    .w(px(110.0))
                                     .child(self.loc.get("udl.extensions").to_string()),
                             )
                             .child(input_box(self.udl_ext_input.clone(), "udl-ext")),
@@ -324,10 +485,74 @@ impl NotepadApp {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(70.0))
+                                    .w(px(110.0))
                                     .child(self.loc.get("udl.keywords").to_string()),
                             )
                             .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .child(self.loc.get("udl.comment_line").to_string()),
+                            )
+                            .child(input_box(
+                                self.udl_comment_line_input.clone(),
+                                "udl-comment-line",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .child(self.loc.get("udl.comment_start").to_string()),
+                            )
+                            .child(input_box(
+                                self.udl_comment_start_input.clone(),
+                                "udl-comment-start",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .child(self.loc.get("udl.comment_end").to_string()),
+                            )
+                            .child(input_box(
+                                self.udl_comment_end_input.clone(),
+                                "udl-comment-end",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .child(self.loc.get("udl.case_ignored").to_string()),
+                            )
+                            .child(toggle_switch(
+                                "udl-case-ignored",
+                                self.udl_case_ignored,
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.udl_case_ignored = !this.udl_case_ignored;
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .children((!self.udl_status.is_empty()).then(|| {
                         crate::components::Banner::new()
@@ -337,23 +562,57 @@ impl NotepadApp {
                     .child(
                         div()
                             .flex()
-                            .justify_end()
+                            .justify_between()
+                            .items_center()
                             .gap(px(8.0))
-                            .child(dialog_button(
-                                self.loc.get("button.save").to_string(),
-                                "udl-save",
-                                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.save_udl_from_form(cx);
-                                }),
-                            ))
-                            .child(dialog_button(
-                                self.loc.get("button.close").to_string(),
-                                "udl-close",
-                                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.udl_manager_open = false;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(dialog_button(
+                                        self.loc.get("udl.new_button").to_string(),
+                                        "udl-new",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.clear_udl_form(cx);
+                                            this.udl_status.clear();
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(dialog_button(
+                                        self.loc.get("udl.import").to_string(),
+                                        "udl-import",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.start_udl_import(cx);
+                                        }),
+                                    ))
+                                    .child(dialog_button(
+                                        self.loc.get("udl.export").to_string(),
+                                        "udl-export",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.start_udl_export(cx);
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(dialog_button(
+                                        self.loc.get("button.save").to_string(),
+                                        "udl-save",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.save_udl_from_form(cx);
+                                        }),
+                                    ))
+                                    .child(dialog_button(
+                                        self.loc.get("button.close").to_string(),
+                                        "udl-close",
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.udl_manager_open = false;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
                     ),
             )
     }
