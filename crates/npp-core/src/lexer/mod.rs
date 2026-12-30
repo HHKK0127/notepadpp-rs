@@ -83,6 +83,12 @@ pub enum TokenKind {
     Operator,
     /// An Oracle SQL `q'…'` quote operator literal (`Q OPERATOR`).
     QOperator,
+    /// An SQL*Plus command keyword (`SQLPLUS`).
+    SqlPlus,
+    /// Text after an SQL*Plus `PROMPT` command (`SQLPLUS PROMPT`).
+    SqlPlusPrompt,
+    /// Text after an SQL*Plus `REMARK` command (`SQLPLUS COMMENT`).
+    SqlPlusComment,
     /// A Fortran dot operator (`.and.`, `.or.`, `.eq.`, `OPERATOR2`).
     Operator2,
     /// A Fortran continuation marker (`&` or fixed-form column 6).
@@ -266,8 +272,12 @@ pub enum TokenKind {
     StringR,
     /// A PowerShell comment stream block (`<# ... #>`).
     CommentStream,
-    /// A PowerShell comment-based help keyword (`.SYNOPSIS`).
+    /// A documentation-comment keyword (PowerShell `.SYNOPSIS`,
+    /// SQL Doxygen `@param`).
     CommentDocKeyword,
+    /// An unknown or malformed documentation-comment keyword
+    /// (`COMMENT DOC KEYWORD ERROR`, SQL Doxygen).
+    CommentDocKeywordError,
     /// A PowerShell double-quoted here-string (`@"..."@`).
     HereString,
     /// A PowerShell single-quoted here-string (`@'...'@`).
@@ -496,7 +506,7 @@ impl TokenKind {
             ],
             TokenKind::LiteralString => &["LITERAL STRING", "STRING", "DOUBLE STRING"],
             TokenKind::String2 => &["STRING2", "STRING"],
-            TokenKind::QuotedIdentifier => &["QUOTED IDENTIFIER", "IDENTIFIER"],
+            TokenKind::QuotedIdentifier => &["QUOTED IDENTIFIER", "IDENTIFIER", "STRING"],
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
             TokenKind::StringEol => &["STRING EOL"],
@@ -512,6 +522,9 @@ impl TokenKind {
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::QOperator => &["Q OPERATOR", "OPERATOR"],
+            TokenKind::SqlPlus => &["SQLPLUS", "KEYWORD"],
+            TokenKind::SqlPlusPrompt => &["SQLPLUS PROMPT", "SQLPLUS", "STRING"],
+            TokenKind::SqlPlusComment => &["SQLPLUS COMMENT", "SQLPLUS", "COMMENT LINE"],
             TokenKind::Operator2 => &["OPERATOR2", "OPERATOR"],
             TokenKind::Continuation => &["CONTINUATION"],
             TokenKind::Comment => &[
@@ -630,7 +643,12 @@ impl TokenKind {
             TokenKind::StringL => &["STRING L"],
             TokenKind::StringR => &["STRING R"],
             TokenKind::CommentStream => &["COMMENT STREAM"],
-            TokenKind::CommentDocKeyword => &["COMMENT DOC KEYWORD"],
+            TokenKind::CommentDocKeyword => &["COMMENT DOC KEYWORD", "COMMENT DOC"],
+            TokenKind::CommentDocKeywordError => &[
+                "COMMENT DOC KEYWORD ERROR",
+                "COMMENT DOC KEYWORD",
+                "COMMENT DOC",
+            ],
             TokenKind::HereString => &["HERE STRING"],
             TokenKind::HereCharacter => &["HERE CHARACTER"],
             TokenKind::Header => &["HEADER"],
@@ -8097,16 +8115,19 @@ impl Lexer {
 
     /// Tokenize one line of SQL following Lexilla's `LexSQL`.
     ///
-    /// Handles `--` line comments (`COMMENT LINE`), `/* ... */` block comments
-    /// (`COMMENT`, not nested) and `/**` / `/*!` doc comments (`COMMENT DOC`),
-    /// single-quoted strings (`STRING2`, `''` escape, optional backslash
-    /// escape, multi-line), double-quoted strings (`STRING`, `""` escape,
-    /// multi-line), backtick/bracket quoted identifiers (`QUOTED IDENTIFIER`,
-    /// doubled closing delimiter, multi-line), Oracle `q'...'` quote
-    /// operators (`Q OPERATOR`, multi-line), dollar-quoted strings
-    /// (`STRING`, multi-line), numbers (decimal/fraction/exponent plus
-    /// `0x`/`0b` prefixes), case-insensitive keyword classes (`instre1` /
-    /// `instre2` / `type*`), identifiers and one-character operators.
+    /// Handles `--` / `#` line comments (`COMMENT LINE`), `/* ... */` block
+    /// comments (`COMMENT`, not nested) and `/**` / `/*!` doc comments
+    /// (`COMMENT DOC`, with Doxygen keywords/errors inside), single-quoted
+    /// strings (`STRING2`, `''` escape, optional backslash escape,
+    /// multi-line), double-quoted strings (`STRING`, `""` escape, multi-line),
+    /// backtick/bracket quoted identifiers (`QUOTED IDENTIFIER`, doubled
+    /// closing delimiter, multi-line), Oracle `q'...'` quote operators
+    /// (`Q OPERATOR`, multi-line), dollar-quoted strings (`STRING`,
+    /// multi-line), SQL*Plus commands (`SQLPLUS` / `SQLPLUS PROMPT` /
+    /// `SQLPLUS COMMENT`), numbers (decimal/fraction/exponent plus `0x`/`0b`
+    /// prefixes), case-insensitive keyword classes (`instre1` / `instre2` /
+    /// `type3`), dotted identifiers (always-on `lexer.sql.allow.dotted.word`
+    /// extension) and one-character operators.
     fn tokenize_sql(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let mut chars: Vec<char> = line.chars().collect();
         while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
@@ -8135,16 +8156,10 @@ impl Lexer {
                     continue;
                 }
                 SqlLineState::BlockCommentDoc => {
-                    match find_sql_pair_close(&chars, i, '*', '/') {
-                        Some(end) => {
-                            tokens.push(Token::new(i, end, TokenKind::CommentDoc));
-                            sql_state = SqlLineState::Default;
-                            i = end;
-                        }
-                        None => {
-                            tokens.push(Token::new(i, n, TokenKind::CommentDoc));
-                            i = n;
-                        }
+                    let (end, closed) = self.scan_sql_doc_comment(&chars, i, None, &mut tokens);
+                    i = end;
+                    if closed {
+                        sql_state = SqlLineState::Default;
                     }
                     continue;
                 }
@@ -8220,25 +8235,32 @@ impl Lexer {
                 i = n;
                 continue;
             }
+            // `#` line comment (always-on `lexer.sql.numbersign.comment`
+            // extension; upstream uses `COMMENT LINE DOC`, absent from the
+            // bundled sql table, so it resolves through `COMMENT LINE`).
+            if ch == '#' {
+                tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                i = n;
+                continue;
+            }
             // `/* ... */` block comment (`/**` / `/*!` are doc comments).
             if ch == '/' && chars.get(i + 1) == Some(&'*') {
-                let kind = if matches!(chars.get(i + 2).copied(), Some('*' | '!')) {
-                    TokenKind::CommentDoc
-                } else {
-                    TokenKind::Comment
-                };
+                if matches!(chars.get(i + 2).copied(), Some('*' | '!')) {
+                    let (end, closed) = self.scan_sql_doc_comment(&chars, i, None, &mut tokens);
+                    if !closed {
+                        sql_state = SqlLineState::BlockCommentDoc;
+                    }
+                    i = end;
+                    continue;
+                }
                 match find_sql_pair_close(&chars, i + 2, '*', '/') {
                     Some(end) => {
-                        tokens.push(Token::new(i, end, kind));
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
                         i = end;
                     }
                     None => {
-                        tokens.push(Token::new(i, n, kind));
-                        sql_state = if kind == TokenKind::CommentDoc {
-                            SqlLineState::BlockCommentDoc
-                        } else {
-                            SqlLineState::BlockComment
-                        };
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        sql_state = SqlLineState::BlockComment;
                         i = n;
                     }
                 }
@@ -8332,6 +8354,20 @@ impl Lexer {
                 let word: String = chars[start..i].iter().collect();
                 let kind = self.classify_sql_word(&word);
                 tokens.push(Token::new(start, i, kind));
+                if kind == TokenKind::SqlPlus {
+                    let lower = word.to_ascii_lowercase();
+                    if lower.starts_with("rem") {
+                        if i < n {
+                            tokens.push(Token::new(i, n, TokenKind::SqlPlusComment));
+                        }
+                        i = n;
+                    } else if lower.starts_with("pro") {
+                        if i < n {
+                            tokens.push(Token::new(i, n, TokenKind::SqlPlusPrompt));
+                        }
+                        i = n;
+                    }
+                }
                 continue;
             }
             if is_sql_operator(ch) {
@@ -8347,16 +8383,20 @@ impl Lexer {
     }
 
     /// Classify an SQL word case-insensitively against the keyword classes.
+    ///
+    /// Upstream `LexSQL` word lists map to `instre1` (keywords), `instre2`
+    /// (database objects), `type1` (PLDoc, used only inside doc comments),
+    /// `type2` (SQL*Plus, abbreviated with `~`) and `type3`..`type6` (user
+    /// keywords 1..4). The bundled model leaves `type1` / `type2` empty, so
+    /// built-in default vocabularies are consulted for PLDoc and SQL*Plus.
     fn classify_sql_word(&self, word: &str) -> TokenKind {
         let word = word.to_ascii_lowercase();
         if self.keywords.contains(&word) {
             TokenKind::Keyword
         } else if self.keywords2.contains(&word) {
             TokenKind::Keyword2
-        } else if self.types.contains(&word) {
-            TokenKind::Type
-        } else if self.types2.contains(&word) {
-            TokenKind::Type2
+        } else if self.sqlplus_matches(&word) {
+            TokenKind::SqlPlus
         } else if self.types3.contains(&word) {
             TokenKind::Type3
         } else if self.types4.contains(&word) {
@@ -8372,6 +8412,113 @@ impl Lexer {
         } else {
             TokenKind::Identifier
         }
+    }
+
+    /// Whether `word` matches the SQL*Plus word list (`type2` plus the
+    /// built-in default vocabulary, using Lexilla `~` abbreviations).
+    fn sqlplus_matches(&self, word: &str) -> bool {
+        self.types2
+            .iter()
+            .any(|entry| sql_abbreviated_word_matches(entry, word, '~'))
+            || SQLPLUS_DEFAULT_WORDS
+                .iter()
+                .any(|entry| sql_abbreviated_word_matches(entry, word, '~'))
+    }
+
+    /// Whether `word` is a PLDoc/Doxygen keyword (`type1` plus the built-in
+    /// default vocabulary).
+    fn sql_pldoc_contains(&self, word: &str) -> bool {
+        self.types.contains(word) || SQL_PLDOC_DEFAULT_WORDS.contains(&word)
+    }
+
+    /// Scan a doc-comment body (or the remainder of one) and emit
+    /// `CommentDoc` spans split around Doxygen/PLDoc keywords and errors.
+    /// Returns the index just past `*/` (or `chars.len()`) and whether the
+    /// comment closed on this line.
+    fn scan_sql_doc_comment(
+        &self,
+        chars: &[char],
+        start: usize,
+        prev_before_start: Option<char>,
+        tokens: &mut Vec<Token>,
+    ) -> (usize, bool) {
+        let n = chars.len();
+        let mut i = start;
+        let mut pending_start = start;
+        let mut prev = prev_before_start;
+        while i < n {
+            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                let end = i + 2;
+                if end > pending_start {
+                    tokens.push(Token::new(pending_start, end, TokenKind::CommentDoc));
+                }
+                return (end, true);
+            }
+            let ch = chars[i];
+            if matches!(ch, '@' | '\\')
+                && (prev.is_none_or(is_sql_space) || prev == Some('*'))
+                && chars.get(i + 1).is_some_and(|next| !is_sql_space(*next))
+            {
+                let keyword_start = i;
+                let mut j = i + 1;
+                let mut closed_at = None;
+                while j < n {
+                    if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                        closed_at = Some(j + 2);
+                        break;
+                    }
+                    if is_sql_doxygen_char(chars[j]) {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(end) = closed_at {
+                    if keyword_start > pending_start {
+                        tokens.push(Token::new(
+                            pending_start,
+                            keyword_start,
+                            TokenKind::CommentDoc,
+                        ));
+                    }
+                    tokens.push(Token::new(
+                        keyword_start,
+                        end,
+                        TokenKind::CommentDocKeywordError,
+                    ));
+                    return (end, true);
+                }
+                let terminator_is_space = j >= n || is_sql_space(chars[j]);
+                let word: String = chars[keyword_start + 1..j].iter().collect();
+                let kind = if terminator_is_space && self.sql_pldoc_contains(&word) {
+                    TokenKind::CommentDocKeyword
+                } else {
+                    TokenKind::CommentDocKeywordError
+                };
+                if keyword_start > pending_start {
+                    tokens.push(Token::new(
+                        pending_start,
+                        keyword_start,
+                        TokenKind::CommentDoc,
+                    ));
+                }
+                tokens.push(Token::new(keyword_start, j, kind));
+                pending_start = j;
+                i = j;
+                prev = if i > 0 {
+                    chars.get(i - 1).copied()
+                } else {
+                    None
+                };
+                continue;
+            }
+            prev = Some(ch);
+            i += 1;
+        }
+        if n > pending_start {
+            tokens.push(Token::new(pending_start, n, TokenKind::CommentDoc));
+        }
+        (n, false)
     }
 
     /// Tokenize one line of a Properties / INI file following Lexilla's
@@ -11594,16 +11741,199 @@ fn scan_verilog_string(chars: &[char], content_start: usize) -> (usize, bool) {
     (n, false)
 }
 
+/// Built-in PLDoc/Doxygen keywords for SQL doc comments (`type1` words are
+/// accepted in addition). The bundled `langs.model.xml` leaves the upstream
+/// PLDoc word list empty, so these defaults keep `@param` / `@return` from
+/// being reported as errors.
+const SQL_PLDOC_DEFAULT_WORDS: &[&str] = &[
+    "addtogroup",
+    "attention",
+    "author",
+    "brief",
+    "bug",
+    "category",
+    "class",
+    "code",
+    "copydoc",
+    "date",
+    "def",
+    "defgroup",
+    "deprecated",
+    "details",
+    "dot",
+    "endcode",
+    "enddot",
+    "endverbatim",
+    "enum",
+    "example",
+    "exception",
+    "field",
+    "file",
+    "fn",
+    "history",
+    "htmlonly",
+    "image",
+    "implements",
+    "ingroup",
+    "interface",
+    "internal",
+    "invariant",
+    "latexonly",
+    "memberof",
+    "name",
+    "namespace",
+    "nosubgrouping",
+    "note",
+    "overload",
+    "overview",
+    "package",
+    "page",
+    "paragraph",
+    "param",
+    "post",
+    "pre",
+    "private",
+    "property",
+    "protected",
+    "protocol",
+    "public",
+    "ref",
+    "remark",
+    "result",
+    "return",
+    "returns",
+    "retval",
+    "sa",
+    "section",
+    "see",
+    "since",
+    "spec",
+    "status",
+    "struct",
+    "subsection",
+    "test",
+    "throws",
+    "todo",
+    "typedef",
+    "usage",
+    "var",
+    "verbatim",
+    "version",
+    "warning",
+    "xmlonly",
+];
+
+/// Built-in SQL*Plus command vocabulary (upstream Lexilla test uses
+/// `a~ppend`, `pro~mpt`, `rem~ark`; `~` marks an abbreviation point). The
+/// bundled `langs.model.xml` leaves the upstream SQL*Plus word list empty, so
+/// these defaults enable SQL*Plus colouring without a configurable word list.
+const SQLPLUS_DEFAULT_WORDS: &[&str] = &[
+    "a~ccept",
+    "a~ppend",
+    "b~reak",
+    "b~title",
+    "c~hange",
+    "cl~ear",
+    "co~lumn",
+    "co~mpute",
+    "con~nect",
+    "cop~y",
+    "def~ine",
+    "des~cribe",
+    "disc~onnect",
+    "ed~it",
+    "ex~ecute",
+    "ex~it",
+    "ho~st",
+    "l~ist",
+    "p~rint",
+    "pass~word",
+    "paus~e",
+    "pro~mpt",
+    "qui~t",
+    "rec~over",
+    "rem~ark",
+    "rep~footer",
+    "rep~header",
+    "run",
+    "s~ave",
+    "sh~ow",
+    "shut~down",
+    "spo~ol",
+    "sta~rt",
+    "ti~ming",
+    "tt~title",
+    "und~efine",
+    "var~iable",
+    "when~ever",
+];
+
 /// Whether `ch` starts an SQL word (upstream `IsAWordStart`: ASCII letter or
 /// `_`).
 fn is_sql_word_start(ch: char) -> bool {
     ch.is_ascii_alphabetic() || ch == '_'
 }
 
-/// Whether `ch` continues an SQL word (upstream `IsAWordChar`: ASCII
-/// alphanumeric or `_`, dotted words disabled by default).
+/// Whether `ch` continues an SQL word (upstream `IsAWordChar` with
+/// `lexer.sql.allow.dotted.word` enabled by this port, so `.` is included).
 fn is_sql_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '.'
+}
+
+/// Whether `ch` is a character accepted in a Doxygen doc-comment keyword
+/// (upstream `IsADoxygenChar`: lowercase ASCII letters and `$@\&<>#{}[]`).
+fn is_sql_doxygen_char(ch: char) -> bool {
+    ch.is_ascii_lowercase()
+        || matches!(
+            ch,
+            '$' | '@' | '\\' | '&' | '<' | '>' | '#' | '{' | '}' | '[' | ']'
+        )
+}
+
+/// Whether `ch` is whitespace as tested by upstream `IsASpace`.
+fn is_sql_space(ch: char) -> bool {
+    ch.is_ascii_whitespace()
+}
+
+/// Match `word` against a Lexilla `InListAbbreviated` entry using `marker`
+/// (for example `pro~mpt` matches `pro`, `prom`, `promp` and `prompt`).
+///
+/// Mirrors `WordList::InListAbbreviated` in Lexilla's `WordList.cxx`, including
+/// the `^` prefix marker and the special handling of a marker directly after
+/// the first character (for example `a~ppend` does not match the single-letter
+/// word `a`).
+fn sql_abbreviated_word_matches(entry: &str, word: &str, marker: char) -> bool {
+    let ec: Vec<char> = entry.chars().collect();
+    let sc: Vec<char> = word.chars().collect();
+    if ec.is_empty() || sc.is_empty() {
+        return false;
+    }
+    if ec[0] == '^' {
+        return sc.starts_with(&ec[1..]);
+    }
+    if ec[0] != sc[0] {
+        return false;
+    }
+    let mut is_subword = false;
+    let mut start = 1usize;
+    if ec.get(1) == Some(&marker) {
+        is_subword = true;
+        start += 1;
+    }
+    if sc.get(1) != ec.get(start) {
+        return false;
+    }
+    let mut a = start;
+    let mut b = 1usize;
+    while a < ec.len() && b < sc.len() && ec[a] == sc[b] {
+        a += 1;
+        if a < ec.len() && ec[a] == marker {
+            is_subword = true;
+            a += 1;
+        }
+        b += 1;
+    }
+    (a >= ec.len() || is_subword) && b >= sc.len()
 }
 
 /// Whether `ch` is an SQL operator (Lexilla `isoperator`).
@@ -31347,6 +31677,15 @@ mod tests {
             (TokenKind::CommentLine, "COMMENT LINE"),
             (TokenKind::CommentDoc, "COMMENT DOC"),
             (TokenKind::QOperator, "Q OPERATOR"),
+            // The bundled sql table has no dedicated SQLPLUS / COMMENT DOC
+            // KEYWORD / COMMENT DOC KEYWORD ERROR / QUOTED IDENTIFIER styles,
+            // so these fall back to the closest existing style.
+            (TokenKind::SqlPlus, "KEYWORD"),
+            (TokenKind::SqlPlusPrompt, "STRING"),
+            (TokenKind::SqlPlusComment, "COMMENT LINE"),
+            (TokenKind::CommentDocKeyword, "COMMENT DOC"),
+            (TokenKind::CommentDocKeywordError, "COMMENT DOC"),
+            (TokenKind::QuotedIdentifier, "STRING"),
         ] {
             assert_eq!(
                 sql.style_for_kind(kind).map(|s| s.name.as_str()),
@@ -31354,9 +31693,241 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // The bundled sql table has no QUOTED IDENTIFIER style, so it falls
-        // back to the default foreground colour.
-        assert!(sql.style_for_kind(TokenKind::QuotedIdentifier).is_none());
+    }
+
+    #[test]
+    fn sql_sqlplus_keywords_and_prompt_comment() {
+        let sql = lexer("sql");
+        assert_eq!(
+            tokens_of(&sql, "append"),
+            vec![(TokenKind::SqlPlus, "append".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "prompt SQL+Prompt"),
+            vec![
+                (TokenKind::SqlPlus, "prompt".to_string()),
+                (TokenKind::SqlPlusPrompt, " SQL+Prompt".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "REMARK sqlplus comment"),
+            vec![
+                (TokenKind::SqlPlus, "REMARK".to_string()),
+                (TokenKind::SqlPlusComment, " sqlplus comment".to_string()),
+            ]
+        );
+        // Upstream `InListAbbreviated`: `a~ppend` accepts `ap` but not the
+        // single-letter word `a`.
+        assert_eq!(
+            tokens_of(&sql, "ap"),
+            vec![(TokenKind::SqlPlus, "ap".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "a<=b;"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        // SQL keywords take precedence over SQL*Plus commands.
+        assert_eq!(
+            tokens_of(&sql, "select"),
+            vec![(TokenKind::Keyword, "select".to_string())]
+        );
+        // `pro` matches `pro~mpt` and starts a prompt remainder.
+        assert_eq!(
+            tokens_of(&sql, "pro hi"),
+            vec![
+                (TokenKind::SqlPlus, "pro".to_string()),
+                (TokenKind::SqlPlusPrompt, " hi".to_string()),
+            ]
+        );
+        // A `type2` word list (`SQL*Plus` in LexSQL) is also honoured.
+        let mut custom = lexer("sql");
+        custom.types2.insert("foo~bar".to_string());
+        assert_eq!(
+            tokens_of(&custom, "foobar"),
+            vec![(TokenKind::SqlPlus, "foobar".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&custom, "foo tail"),
+            vec![
+                (TokenKind::SqlPlus, "foo".to_string()),
+                (TokenKind::Identifier, "tail".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sql_doc_comment_keywords_and_errors() {
+        let sql = lexer("sql");
+        assert_eq!(
+            tokens_of(&sql, "/** @param x */"),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeyword, "@param".to_string()),
+                (TokenKind::CommentDoc, " x */".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/*! @return value */"),
+            vec![
+                (TokenKind::CommentDoc, "/*! ".to_string()),
+                (TokenKind::CommentDocKeyword, "@return".to_string()),
+                (TokenKind::CommentDoc, " value */".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/** \\param name */"),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeyword, "\\param".to_string()),
+                (TokenKind::CommentDoc, " name */".to_string()),
+            ]
+        );
+        // `*@see` is accepted because the previous character is `*`.
+        assert_eq!(
+            tokens_of(&sql, "/** *@see */"),
+            vec![
+                (TokenKind::CommentDoc, "/** *".to_string()),
+                (TokenKind::CommentDocKeyword, "@see".to_string()),
+                (TokenKind::CommentDoc, " */".to_string()),
+            ]
+        );
+        // Unknown keywords and non-space terminators become errors.
+        assert_eq!(
+            tokens_of(&sql, "/** @error */"),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeywordError, "@error".to_string()),
+                (TokenKind::CommentDoc, " */".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/** @param, x */"),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeywordError, "@param".to_string()),
+                (TokenKind::CommentDoc, ", x */".to_string()),
+            ]
+        );
+        // A `@` not preceded by space/`*` stays plain comment text.
+        assert_eq!(
+            tokens_of(&sql, "/** foo@bar */"),
+            vec![(TokenKind::CommentDoc, "/** foo@bar */".to_string())]
+        );
+        // A keyword running into the closing delimiter becomes an error
+        // together with `*/`.
+        let (tokens, state) = sql.tokenize_line("/** @param*/", LexState::default());
+        assert_eq!(
+            token_texts("/** @param*/", &tokens),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeywordError, "@param*/".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Doc keywords work on continuation lines and an unclosed line keeps
+        // the doc comment state.
+        let (tokens, state) = sql.tokenize_line("/**", LexState::default());
+        assert_eq!(
+            token_texts("/**", &tokens),
+            vec![(TokenKind::CommentDoc, "/**".to_string())]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::BlockCommentDoc);
+        let (tokens, state) = sql.tokenize_line("* @param x", state);
+        assert_eq!(
+            token_texts("* @param x", &tokens),
+            vec![
+                (TokenKind::CommentDoc, "* ".to_string()),
+                (TokenKind::CommentDocKeyword, "@param".to_string()),
+                (TokenKind::CommentDoc, " x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::BlockCommentDoc);
+        let (tokens, state) = sql.tokenize_line("*/", state);
+        assert_eq!(
+            token_texts("*/", &tokens),
+            vec![(TokenKind::CommentDoc, "*/".to_string())]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        let (tokens, state) = sql.tokenize_line("/** @param", LexState::default());
+        assert_eq!(
+            token_texts("/** @param", &tokens),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeyword, "@param".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::BlockCommentDoc);
+
+        // A `type1` word list (PLDoc in LexSQL) extends the keyword set.
+        let mut custom = lexer("sql");
+        custom.types.insert("customtag".to_string());
+        assert_eq!(
+            tokens_of(&custom, "/** @customtag */"),
+            vec![
+                (TokenKind::CommentDoc, "/** ".to_string()),
+                (TokenKind::CommentDocKeyword, "@customtag".to_string()),
+                (TokenKind::CommentDoc, " */".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn sql_numbersign_comments_and_dotted_words() {
+        let sql = lexer("sql");
+        assert_eq!(
+            tokens_of(&sql, "# hash comment"),
+            vec![(TokenKind::CommentLine, "# hash comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "SELECT 1 # note"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::CommentLine, "# note".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "foo#bar"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::CommentLine, "#bar".to_string()),
+            ]
+        );
+        // `#` comments have no cross-line state.
+        let (_, state) = sql.tokenize_line("# comment", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+        assert_eq!(
+            tokens_of(&sql, "dbms_output.disable"),
+            vec![(TokenKind::Identifier, "dbms_output.disable".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "SELECT t.col FROM t"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::Identifier, "t.col".to_string()),
+                (TokenKind::Keyword, "FROM".to_string()),
+                (TokenKind::Identifier, "t".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "a..b"),
+            vec![(TokenKind::Identifier, "a..b".to_string())]
+        );
+        // Dotted words match keyword classes as a single token.
+        let mut custom = lexer("sql");
+        custom.types3.insert("dbms_output.disable".to_string());
+        assert_eq!(
+            tokens_of(&custom, "dbms_output.disable"),
+            vec![(TokenKind::Type3, "dbms_output.disable".to_string())]
+        );
     }
 
     #[test]

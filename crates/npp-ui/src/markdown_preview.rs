@@ -2948,6 +2948,9 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
         TokenKind::QOperator => 0x808080,
+        TokenKind::SqlPlus => 0x0000FF,
+        TokenKind::SqlPlusPrompt => 0x808080,
+        TokenKind::SqlPlusComment => 0x008000,
         TokenKind::Operator2 => 0x808080,
         TokenKind::Continuation => 0x008000,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
@@ -3009,6 +3012,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::MacroDef => 0xFF0000,
         TokenKind::StringD | TokenKind::StringL | TokenKind::StringR => 0x808080,
         TokenKind::CommentStream | TokenKind::CommentDocKeyword => 0x008000,
+        TokenKind::CommentDocKeywordError => 0xCC0000,
         TokenKind::HereString | TokenKind::HereCharacter => 0x808080,
         TokenKind::Header => 0x8000FF,
         TokenKind::Position => 0xFF8000,
@@ -4553,6 +4557,9 @@ mod tests {
             0x8080C0
         );
         assert_eq!(fallback_token_color(TokenKind::QOperator, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::SqlPlus, 0), 0x0000FF);
+        assert_eq!(fallback_token_color(TokenKind::SqlPlusPrompt, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::SqlPlusComment, 0), 0x008000);
         assert_eq!(fallback_token_color(TokenKind::Operator2, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Continuation, 0), 0x008000);
         assert_eq!(
@@ -4669,6 +4676,7 @@ mod tests {
             (TokenKind::StringR, 0x808080),
             (TokenKind::CommentStream, 0x008000),
             (TokenKind::CommentDocKeyword, 0x008000),
+            (TokenKind::CommentDocKeywordError, 0xCC0000),
             (TokenKind::HereString, 0x808080),
             (TokenKind::HereCharacter, 0x808080),
             (TokenKind::Header, 0x8000FF),

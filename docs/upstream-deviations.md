@@ -931,29 +931,44 @@
   1 つの NUMBER に統合する
 - SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs.rs の KIND_OVERRIDES で
   割り当て、CL_LIKE_OVERRIDES から sql を除外する。上流 LexSQL に従い、-- 行コメント
-  （COMMENT LINE）、/* ... */ ブロックコメント（COMMENT、上流同様に非ネスト）、
-  /** / /*! ドキュメントコメント（COMMENT DOC）、単一引用符文字列（STRING2、'' エスケープ、
+  （COMMENT LINE）、# 行コメント（常時有効の独自拡張 lexer.sql.numbersign.comment。
+  上流は既定 false だが本移植は # から行末までを CommentLine として色分けする。上流の
+  COMMENT LINE DOC は同梱 sql 表に無いため COMMENT LINE へフォールバック）、
+  /* ... */ ブロックコメント（COMMENT、上流同様に非ネスト）、
+  /** / /*! ドキュメントコメント（COMMENT DOC）と内部の Doxygen/PLDoc キーワード
+  （@ または \ が空白/* の直後で次が空白以外なら CommentDocKeyword を開始し、
+  IsADoxygenChar の文字列を切り出す。type1 と組み込み既定語彙の照合に成功し空白で
+  終われば COMMENT DOC KEYWORD、未知語・非空白終端・*/ 衝突は COMMENT DOC KEYWORD ERROR。
+  同梱 sql 表に COMMENT DOC KEYWORD / COMMENT DOC KEYWORD ERROR が無いため両方
+  COMMENT DOC へフォールバックする。上流 PLDoc 語彙は同梱 langs.model.xml で空のため
+  param / return 等の組み込み既定語彙を併用する）、
+  SQL*Plus コマンド（type2 と組み込み既定語彙を Lexilla の ~ 省略記法
+  InListAbbreviated と同じ規則で照合し SqlPlus。語頭が rem なら行末まで SQLPLUS COMMENT、
+  pro なら行末まで SQLPLUS PROMPT。同梱 sql 表に専用スタイルが無いため SqlPlus は
+  KEYWORD、SqlPlusPrompt は STRING、SqlPlusComment は COMMENT LINE へフォールバック。
+  上流 SQL*Plus 語彙も同梱 langs.model.xml で空のため a~ppend / pro~mpt / rem~ark 等の
+  組み込み既定語彙を併用する）、単一引用符文字列（STRING2、'' エスケープ、
   sql_backslash_escape 設定に従うバックスラッシュエスケープ、複数行）、二重引用符文字列
   （STRING、上流 SCE_SQL_STRING と同じ "" エスケープ・複数行）、バッククォート/角括弧の
   引用識別子（QuotedIdentifier、二重デリミタエスケープ・複数行。上流既定の
-  lexer.sql.backticks.identifier は無効だが本移植では常に有効、角括弧は上流に無い拡張）、
+  lexer.sql.backticks.identifier は無効だが本移植では常に有効、角括弧は上流に無い拡張。
+  同梱表に QUOTED IDENTIFIER / IDENTIFIER が無いため STRING へフォールバック）、
   Oracle q'...' クォート演算子（QOperator / Q OPERATOR、[ -> ] / ( -> ) / { -> } / < -> >
   と任意文字の閉じデリミタ、複数行）、ドル引用文字列（STRING、$$...$$ / $tag$...$tag$、
   複数行）、数値（NUMBER、整数・小数・指数・符号・先頭ドット。0x / 0b は上流拡張）、
-  大文字小文字を無視した instre1 / instre2 / type3 キーワード（Keyword -> KEYWORD、
-  Keyword2 -> USER1、Type3 -> KEYWORD2）、識別子（Identifier、. で分割）、1 文字ずつの
-  演算子（OPERATOR）を色分けする。複数行状態は LexState::sql_line_state
+  大文字小文字を無視した instre1 / instre2 / type1（ドキュメントコメント内のみ）/
+  type2（SQL*Plus）/ type3 キーワード（Keyword -> KEYWORD、Keyword2 -> USER1、
+  Type3 -> KEYWORD2）、ドット付き識別子（常時有効の独自拡張
+  lexer.sql.allow.dotted.word。. を含む語を1トークンにしてキーワードクラスと照合する）、
+  1 文字ずつの演算子（OPERATOR）を色分けする。複数行状態は LexState::sql_line_state
   （SqlLineState: Default / BlockComment / BlockCommentDoc / SingleQuote / DoubleQuote /
   Backtick / Bracket / QOperator(char) / DollarQuote(String)）に保持し、
-  reset_embedded_code_state でクリアする。TokenKind に QOperator / QuotedIdentifier を
-  追加し、style_names() を Q OPERATOR / QUOTED IDENTIFIER へ解決させる
+  reset_embedded_code_state でクリアする。TokenKind に QOperator / SqlPlus /
+  SqlPlusPrompt / SqlPlusComment / QuotedIdentifier / CommentDocKeywordError を
+  追加し、style_names() を対応スタイルへ解決させる
   （npp-ui::markdown_preview のフォールバック色にも追加）。上流 LexSQL には @var / :var の
   変数ルールが無いため : は演算子、@ は既定色のまま（$ はドル引用文字列のみ）とする。
-  残差: 上流の折りたたみ（fold）、SQL*Plus キーワード（SQLPLUS / SQLPLUS PROMPT /
-  SQLPLUS COMMENT）、Doxygen コメント内キーワード（COMMENTDOCKEYWORD / ERROR）、
-  # コメントオプション（lexer.sql.numbersign.comment）、ドット付きキーワード
-  （lexer.sql.allow.dotted.word）は未対応。同梱 sql 表に QUOTED IDENTIFIER の
-  WordsStyle が無いため引用識別子は既定色へフォールバックする
+  残差: 上流の折りたたみ（fold）のみ未対応
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -1001,9 +1016,10 @@
   Verilog は折りたたみ、レクサープロパティによるプリプロセッサ追跡の切替、wordlist 5 の
   初期定義、STRING EOL / ATTRIBUTE / INACTIVE の専用 WordsStyle が同梱表に無いため既定色へ
   フォールバックする。define は \ 継続行の本体を連結する（上流は1行のみ）。
-  SQL は折りたたみ、SQL*Plus キーワード、Doxygen コメント内キーワード、# コメント、
-  ドット付きキーワードを未対応とし、QUOTED IDENTIFIER の専用 WordsStyle が同梱表に
-  無いため引用識別子は既定色へフォールバックする。
+  SQL は折りたたみ（fold）のみ未対応（SQL*Plus キーワード、Doxygen コメント内キーワード、
+  # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
+  常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC
+  KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
