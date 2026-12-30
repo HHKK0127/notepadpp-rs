@@ -10,9 +10,10 @@ use std::rc::Rc;
 
 mod text_metrics;
 use self::text_metrics::{
-    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics,
+    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics, WrapKey,
     can_incrementally_update_line_widths, fallback_grapheme_width, follow_caret_scroll_x,
     horizontal_scroll_extent, max_scroll_x as measured_max_scroll_x, virtual_caret_x,
+    wrap_cache_is_current,
 };
 
 use gpui::{
@@ -311,8 +312,11 @@ pub struct EditorView {
     image_viewer_blur_subscription: Option<gpui::Subscription>,
     /// Clipboard storage for macro Cut/Copy/Paste playback.
     clipboard: Option<String>,
-    /// Visual-row cache (word wrap). `cpr == usize::MAX` means no wrapping.
+    /// Visual-row cache keyed by document version, wrap width, font, tab
+    /// setting, wrap mode and fold revision.
     wrap_cache: Option<WrapCache>,
+    /// Preferred x offset (px) preserved across wrapped vertical moves.
+    wrap_preferred_x: Option<f32>,
     /// Macro recording state.
     macro_recording: bool,
     macro_playing: bool,
@@ -405,16 +409,44 @@ impl GraphemeWidthSource for EditorTextWidthSource {
     }
 }
 
-/// Visual rows for the current document version and wrap width.
+/// Visual rows for one layout key.
 struct WrapCache {
-    version: u64,
-    cpr: usize,
-    /// Fold revision (bumped when folds change).
-    fold_rev: u64,
-    /// `(line, start_char, end_char)` per visual row.
+    key: WrapKey,
+    /// `(line, start_char, end_char)` per visual row. Unwrapped rows use
+    /// `end_char == usize::MAX` to mean the whole line.
     rows: Vec<(usize, usize, usize)>,
     /// `line_start[line]` is the first row index of `line` (length = lines + 1).
     line_start: Vec<usize>,
+}
+
+impl WrapCache {
+    /// Visual row range belonging to document line `line`.
+    fn line_rows(&self, line: usize) -> Range<usize> {
+        let start = self.line_start.get(line).copied().unwrap_or(line);
+        let end = self
+            .line_start
+            .get(line + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
+        start.min(self.rows.len())..end.min(self.rows.len())
+    }
+
+    /// Visual row containing character column `col` of `line`.
+    fn row_for_col(&self, line: usize, col: usize) -> Option<usize> {
+        let rows = self.line_rows(line);
+        if rows.is_empty() {
+            return None;
+        }
+        if col == 0 {
+            return Some(rows.start);
+        }
+        rows.clone()
+            .find(|&row| {
+                let (_, start, end) = self.rows[row];
+                col > start && (col <= end || end == usize::MAX)
+            })
+            .or_else(|| Some(rows.end - 1))
+    }
 }
 
 /// Line-start lexer states for the current document version.
@@ -707,6 +739,7 @@ impl EditorView {
             image_viewer_blur_subscription: None,
             clipboard: None,
             wrap_cache: None,
+            wrap_preferred_x: None,
             macro_recording: false,
             macro_playing: false,
             macro_steps: Vec::new(),
@@ -759,6 +792,7 @@ impl EditorView {
         self.fold_cache = None;
         self.fold_rev += 1;
         self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         self.lex_cache = LexCache::default();
         self.word_cache = None;
         self.tag_match_cache = None;
@@ -1214,9 +1248,9 @@ impl EditorView {
     fn completion_anchor(&mut self) -> Point<Pixels> {
         let head = self.state.head();
         let (line, col) = self.state.line_col_for_char(head);
-        let (caret_x, _) = self.caret_geometry_at(line, col, self.state.head_virtual());
+        let (row, _, caret_x) = self.caret_row_geometry(line, col, self.state.head_virtual());
         let x = self.gutter_width() - self.scroll_x + px(caret_x);
-        let y = self.line_height() * (line as f32 + 1.0) - self.scroll_y;
+        let y = self.line_height() * (row as f32 + 1.0) - self.scroll_y;
         point(x, y)
     }
 
@@ -1594,6 +1628,7 @@ impl EditorView {
         self.last_char_width = px(reference);
         self.text_source_key = Some(key);
         self.line_width_cache = None;
+        self.wrap_cache = None;
         true
     }
 
@@ -1608,6 +1643,130 @@ impl EditorView {
             virtual_caret_x(x, self.text_metrics.space_width(), virtual_columns),
             advance,
         )
+    }
+
+    /// Resolved `(line, start_char, end_char)` of visual row `row`, with the
+    /// unwrapped sentinel replaced by the line's character length.
+    fn visual_row_range(&self, row: usize) -> Option<(usize, usize, usize)> {
+        let cache = self.wrap_cache.as_ref()?;
+        let (line, start, end) = *cache.rows.get(row)?;
+        let line_len = self
+            .state
+            .line_char_range(line)
+            .map(|(s, e)| e.saturating_sub(s))
+            .unwrap_or(0);
+        let start = start.min(line_len);
+        let end = if end == usize::MAX {
+            line_len
+        } else {
+            end.min(line_len)
+        };
+        Some((line, start, end))
+    }
+
+    /// Visual row, row start character and caret x offset (px relative to the
+    /// row's left edge) for `(line, col, virtual_columns)`.
+    fn caret_row_geometry(
+        &mut self,
+        line: usize,
+        col: usize,
+        virtual_columns: usize,
+    ) -> (usize, usize, f32) {
+        self.ensure_wrap();
+        let row = self
+            .wrap_cache
+            .as_ref()
+            .and_then(|cache| cache.row_for_col(line, col));
+        let Some(row) = row else {
+            let (x, _) = self.caret_geometry_at(line, col, virtual_columns);
+            return (line, 0, x);
+        };
+        let Some((row_line, start, end)) = self.visual_row_range(row) else {
+            let (x, _) = self.caret_geometry_at(line, col, virtual_columns);
+            return (row, 0, x);
+        };
+        let line_text = self.state.line(row_line).unwrap_or_default();
+        let line_len = line_text.chars().count();
+        let row_text: String = if start == 0 && end >= line_len {
+            line_text
+        } else {
+            line_text
+                .chars()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect()
+        };
+        let rel_col = col.saturating_sub(start).min(end.saturating_sub(start));
+        let (mut x, _) =
+            self.text_metrics
+                .caret_geometry(&row_text, rel_col, &mut self.width_source);
+        if col >= end && virtual_columns > 0 {
+            x += self.text_metrics.space_width() * virtual_columns as f32;
+        }
+        (row, start, x)
+    }
+
+    /// Move the caret by visual rows when word wrap is active. Returns false
+    /// for non-vertical motions and when wrapping is off.
+    fn move_wrap_vertical(&mut self, motion: Motion, extend: bool, virtual_space: bool) -> bool {
+        if !self.word_wrap {
+            return false;
+        }
+        let delta: isize = match motion {
+            Motion::Up => -1,
+            Motion::Down => 1,
+            Motion::PageUp => -(self.viewport_rows().max(1) as isize),
+            Motion::PageDown => self.viewport_rows().max(1) as isize,
+            _ => return false,
+        };
+        self.ensure_wrap();
+        let Some(total) = self.wrap_cache.as_ref().map(|cache| cache.rows.len()) else {
+            return false;
+        };
+        if total == 0 {
+            return false;
+        }
+        let (line, col) = self.state.line_col();
+        let (current_row, _, current_x) =
+            self.caret_row_geometry(line, col, self.state.head_virtual());
+        let preferred_x = *self.wrap_preferred_x.get_or_insert(current_x);
+        let target_row = (current_row as isize + delta).clamp(0, total as isize - 1) as usize;
+        let Some((target_line, row_start, row_end)) = self.visual_row_range(target_row) else {
+            return false;
+        };
+        let line_text = self.state.line(target_line).unwrap_or_default();
+        let line_len = line_text.chars().count();
+        let row_text: String = if row_start == 0 && row_end >= line_len {
+            line_text
+        } else {
+            line_text
+                .chars()
+                .skip(row_start)
+                .take(row_end.saturating_sub(row_start))
+                .collect()
+        };
+        let mut col_in_row =
+            self.text_metrics
+                .char_col_at_x(&row_text, preferred_x, &mut self.width_source);
+        let row_width = self
+            .text_metrics
+            .measure_line(&row_text, &mut self.width_source);
+        let at_line_end = row_end >= line_len;
+        let mut virtual_cols = 0usize;
+        if at_line_end && preferred_x > row_width {
+            col_in_row = row_text.chars().count();
+            if virtual_space {
+                virtual_cols = virtual_columns_from_extra_width(
+                    preferred_x - row_width,
+                    self.text_metrics.space_width(),
+                );
+            }
+        }
+        let target_col = (row_start + col_in_row).min(row_end.max(row_start));
+        let (line_start, _) = self.state.line_char_range(target_line).unwrap_or((0, 0));
+        let idx = line_start + target_col.min(line_len);
+        self.state.set_cursor_virtual(idx, virtual_cols, extend);
+        true
     }
 
     /// Widest line in the document using measured advances. Cached per
@@ -1723,6 +1882,8 @@ impl EditorView {
         self.zoom = zoom.clamp(0.4, 4.0);
         self.text_source_key = None;
         self.line_width_cache = None;
+        self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         self.ensure_cursor_visible();
         cx.notify();
     }
@@ -1837,6 +1998,8 @@ impl EditorView {
         self.font_language = Some(self.state.language());
         self.text_source_key = None;
         self.line_width_cache = None;
+        self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         cx.notify();
     }
 
@@ -2014,6 +2177,7 @@ impl EditorView {
             self.word_wrap = effective;
             self.scroll_x = px(0.0);
             self.wrap_cache = None;
+            self.wrap_preferred_x = None;
             self.line_width_cache = None;
         }
         cx.notify();
@@ -2021,8 +2185,7 @@ impl EditorView {
 
     /// Scroll so that `line` is at the top of the viewport.
     pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        let cpr = self.chars_per_row();
-        self.ensure_wrap(cpr);
+        self.ensure_wrap();
         let row = self
             .wrap_cache
             .as_ref()
@@ -2051,45 +2214,47 @@ impl EditorView {
         self.total_rows().max(1)
     }
 
-    /// Characters that fit on one visual row (`usize::MAX` when not wrapping).
-    fn chars_per_row(&self) -> usize {
-        if !self.word_wrap {
-            return usize::MAX;
-        }
-        let visible = (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH))
+    /// Width available to text when wrapping, in pixels.
+    fn wrap_available_width(&self) -> f32 {
+        (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH))
             .max(px(1.0))
-            .as_f32();
-        let cw = self.last_char_width.max(px(1.0)).as_f32();
-        ((visible / cw).floor() as usize).max(1)
+            .as_f32()
     }
 
-    /// Rows used by line `line`.
-    fn rows_for_line(&self, line: usize, cpr: usize) -> usize {
-        if cpr == usize::MAX {
-            return 1;
-        }
-        let len = self
-            .state
-            .line_char_range(line)
-            .map(|(s, e)| e.saturating_sub(s))
-            .unwrap_or(0);
-        if len == 0 { 1 } else { len.div_ceil(cpr) }
+    /// Identity of the visual-row layout for the current view state.
+    fn wrap_key(&self) -> WrapKey {
+        WrapKey::new(
+            self.state.version(),
+            self.wrap_available_width(),
+            self.font_family.clone(),
+            self.font_size * self.zoom,
+            self.state.tab_width(),
+            self.word_wrap,
+            self.fold_rev,
+        )
     }
 
-    /// Rebuild the visual-row cache when needed.
-    fn ensure_wrap(&mut self, cpr: usize) {
-        let version = self.state.version();
-        let fold_rev = self.fold_rev;
-        if let Some(cache) = &self.wrap_cache
-            && cache.version == version
-            && cache.cpr == cpr
-            && cache.fold_rev == fold_rev
-        {
+    /// Rebuild the visual-row cache when its layout key changed.
+    ///
+    /// Wrapped line splitting uses measured grapheme advances, so an edit can
+    /// change row counts anywhere in the document and folds can hide or reveal
+    /// rows across lines. When the key changes (document version, available
+    /// width, font family/size/zoom, tab setting, wrap mode or fold revision)
+    /// every visible line is re-split, reusing the cached per-grapheme advances
+    /// in `TextMetrics`. Unchanged frames hit the key check and do no work.
+    fn ensure_wrap(&mut self) {
+        let key = self.wrap_key();
+        if wrap_cache_is_current(self.wrap_cache.as_ref().map(|cache| &cache.key), &key) {
             return;
         }
         let line_count = self.state.line_count();
         self.ensure_folds();
         let hidden = self.hidden_lines(line_count);
+        let available_width = self.wrap_available_width();
+        let word_wrap = self.word_wrap;
+        let state = &self.state;
+        let metrics = &mut self.text_metrics;
+        let source = &mut self.width_source;
         let mut rows = Vec::new();
         let mut line_start = Vec::with_capacity(line_count + 1);
         for (ln, is_hidden) in hidden.iter().enumerate() {
@@ -2097,22 +2262,18 @@ impl EditorView {
             if *is_hidden {
                 continue;
             }
-            let count = self.rows_for_line(ln, cpr);
-            for r in 0..count {
-                let start = r * cpr;
-                let end = if cpr == usize::MAX {
-                    usize::MAX
-                } else {
-                    ((r + 1) * cpr).min(start + cpr)
-                };
+            if !word_wrap {
+                rows.push((ln, 0, usize::MAX));
+                continue;
+            }
+            let text = state.line(ln).unwrap_or_default();
+            for (start, end) in metrics.wrap_line(&text, available_width, source) {
                 rows.push((ln, start, end));
             }
         }
         line_start.push(rows.len());
         self.wrap_cache = Some(WrapCache {
-            version,
-            cpr,
-            fold_rev,
+            key,
             rows,
             line_start,
         });
@@ -2199,20 +2360,31 @@ impl EditorView {
     }
 
     /// Visual row index of the cursor.
-    fn cursor_row(&self, cpr: usize) -> usize {
+    fn cursor_row(&self) -> usize {
         let (line, col) = self.state.line_col();
-        let base = self
-            .wrap_cache
-            .as_ref()
-            .and_then(|c| c.line_start.get(line).copied())
-            .unwrap_or(line);
-        if cpr == usize::MAX {
-            base
-        } else {
-            let row = if col == 0 { 0 } else { (col - 1) / cpr };
-            let max_row = self.rows_for_line(line, cpr).saturating_sub(1);
-            base + row.min(max_row)
+        let Some(cache) = &self.wrap_cache else {
+            return line;
+        };
+        let base = cache.line_start.get(line).copied().unwrap_or(line);
+        let line_rows_end = cache
+            .line_start
+            .get(line + 1)
+            .copied()
+            .unwrap_or(cache.rows.len());
+        if line_rows_end <= base {
+            return base;
         }
+        if col == 0 {
+            return base;
+        }
+        for (offset, &(_, start, end)) in cache.rows[base..line_rows_end].iter().enumerate() {
+            // A caret at a row boundary belongs to the row ending there,
+            // matching the rendering/hit-test rules.
+            if col > start && (col <= end || end == usize::MAX) {
+                return base + offset;
+            }
+        }
+        line_rows_end - 1
     }
 
     /// Total number of visual rows (uses the cache; call `ensure_wrap` first).
@@ -2424,6 +2596,8 @@ impl EditorView {
         self.mark_matches.clear();
         self.collapsed.clear();
         self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         self.refresh_smart_highlight();
         self.ensure_cursor_visible();
         cx.notify();
@@ -2465,6 +2639,8 @@ impl EditorView {
         // Line-shifting edits invalidate fold start indices.
         self.collapsed.clear();
         self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         self.after_edit(window, cx);
     }
 
@@ -2476,13 +2652,14 @@ impl EditorView {
         self.mark_matches.clear();
         self.collapsed.clear();
         self.fold_rev += 1;
+        self.wrap_cache = None;
+        self.wrap_preferred_x = None;
         self.after_edit_with_hint(window, cx, false);
     }
 
     fn clamp_scroll(&mut self) {
         let line_height = self.line_height();
-        let cpr = self.chars_per_row();
-        self.ensure_wrap(cpr);
+        self.ensure_wrap();
         let mut total = line_height * self.total_rows().max(1) as f32;
         if self.scroll_beyond_last_line {
             total += line_height * 3.0;
@@ -2513,9 +2690,8 @@ impl EditorView {
     /// Keep the caret line/column inside the visible viewport.
     fn ensure_cursor_visible(&mut self) {
         let line_height = self.line_height();
-        let cpr = self.chars_per_row();
-        self.ensure_wrap(cpr);
-        let row = self.cursor_row(cpr);
+        self.ensure_wrap();
+        let row = self.cursor_row();
         let row_top = line_height * row as f32;
         let row_bottom = row_top + line_height;
         let vh = self.viewport_height;
@@ -3124,6 +3300,7 @@ impl EditorView {
     fn goto_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((start, _)) = self.state.line_char_range(line) {
             self.state.set_cursor(start, false);
+            self.wrap_preferred_x = None;
             self.after_edit(window, cx);
         }
     }
@@ -3139,6 +3316,15 @@ impl EditorView {
             return;
         }
         self.record(MacroStep::Motion(motion, extend));
+        let vertical = matches!(
+            motion,
+            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown
+        );
+        if vertical && self.move_wrap_vertical(motion, extend, self.virtual_space) {
+            self.after_edit(window, cx);
+            return;
+        }
+        self.wrap_preferred_x = None;
         self.state
             .move_cursor_virtual(motion, extend, PAGE_LINES, self.virtual_space);
         self.after_edit(window, cx);
@@ -3386,6 +3572,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
+        self.wrap_preferred_x = None;
         if self.context_menu.take().is_some() {
             self.context_suggestions.clear();
             cx.notify();
@@ -4001,24 +4188,39 @@ impl EntityInputHandler for EditorView {
         let end = self.state.utf16_to_char(range_utf16.end);
         let last_bounds = self.last_bounds?;
         let (line, col) = self.state.line_col_for_char(start);
-        let (start_x, _) = self.caret_geometry_at(line, col, 0);
+        let (row, _, start_x) = self.caret_row_geometry(line, col, 0);
         let width = if end > start {
             let (end_line, end_col) = self.state.line_col_for_char(end);
-            if end_line == line {
-                let (end_x, _) = self.caret_geometry_at(line, end_col, 0);
+            let (end_row, _, end_x) = self.caret_row_geometry(end_line, end_col, 0);
+            if end_row == row {
                 (end_x - start_x).max(0.0)
             } else {
-                let line_text = self.state.line(line).unwrap_or_default();
-                let line_end_x = self
-                    .text_metrics
-                    .measure_line(&line_text, &mut self.width_source);
-                (line_end_x - start_x).max(0.0)
+                // Extend to the end of the visual row containing the range start.
+                let line_len = self
+                    .state
+                    .line(line)
+                    .map(|text| text.chars().count())
+                    .unwrap_or(0);
+                let row_end_col = self
+                    .wrap_cache
+                    .as_ref()
+                    .and_then(|cache| cache.rows.get(row).copied())
+                    .map(|(_, _, row_end)| {
+                        if row_end == usize::MAX {
+                            line_len
+                        } else {
+                            row_end.min(line_len)
+                        }
+                    })
+                    .unwrap_or(line_len);
+                let (_, _, row_end_x) = self.caret_row_geometry(line, row_end_col, 0);
+                (row_end_x - start_x).max(0.0)
             }
         } else {
             0.0
         };
         let x = last_bounds.left() + self.gutter_width() - self.scroll_x + px(start_x);
-        let y = last_bounds.top() + self.line_height() * line as f32 - self.scroll_y;
+        let y = last_bounds.top() + self.line_height() * row as f32 - self.scroll_y;
         Some(Bounds::new(
             point(x, y),
             size(px(width), self.line_height()),
@@ -4888,20 +5090,24 @@ impl Element for EditorElement {
             scroll_y,
             rows,
             view_scroll_x,
-            cpr,
+            word_wrap,
             editor_font,
             font_size,
             line_height,
         ) = self.view.update(cx, |view, _cx| {
+            // Use the current frame's bounds when computing the wrap width so
+            // resize does not render one frame with a stale width.
+            view.viewport_width = viewport_width;
+            view.viewport_height = viewport_height;
             view.refresh_font_if_needed();
             let editor_font = editor_font(&view.font_family);
             let font_size = px(view.font_size * view.zoom);
             if view.sync_text_source(window, editor_font.clone(), font_size) {
                 view.clamp_scroll();
             }
-            let cpr = view.chars_per_row();
             let line_height = view.line_height();
-            view.ensure_wrap(cpr);
+            view.ensure_wrap();
+            let word_wrap = view.word_wrap;
             let total = view.total_rows().max(1);
             let mut content_h = line_height * total as f32;
             if view.scroll_beyond_last_line {
@@ -4926,14 +5132,13 @@ impl Element for EditorElement {
                 sy,
                 slice,
                 view_scroll_x,
-                cpr,
+                word_wrap,
                 editor_font,
                 font_size,
                 line_height,
             )
         });
         let content_height = line_height * total_rows as f32;
-        let word_wrap = cpr != usize::MAX;
         let scroll_x = if word_wrap {
             px(0.0)
         } else {
@@ -6665,5 +6870,31 @@ mod tests {
         assert_eq!(remove_marks_in_range(&marks, 3, 14), vec![(0, 3), (14, 18)]);
         assert_eq!(remove_marks_in_range(&marks, 4, 12), vec![(0, 4), (12, 18)]);
         assert_eq!(remove_marks_in_range(&marks, 6, 6), marks.to_vec());
+    }
+
+    #[test]
+    fn wrap_cache_maps_columns_and_handles_continuation_rows() {
+        let cache = WrapCache {
+            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0),
+            rows: vec![(0, 0, 4), (0, 4, 8), (1, 0, usize::MAX)],
+            line_start: vec![0, 2, 3],
+        };
+        // A caret at a wrapped row boundary belongs to the row ending there.
+        assert_eq!(cache.row_for_col(0, 0), Some(0));
+        assert_eq!(cache.row_for_col(0, 4), Some(0));
+        assert_eq!(cache.row_for_col(0, 5), Some(1));
+        assert_eq!(cache.row_for_col(0, 8), Some(1));
+        // Unwrapped sentinel row covers the whole line.
+        assert_eq!(cache.row_for_col(1, 0), Some(2));
+        assert_eq!(cache.row_for_col(1, 99), Some(2));
+        // Hidden lines have no rows and resolve to None.
+        let folded = WrapCache {
+            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0),
+            rows: vec![(1, 0, 3)],
+            line_start: vec![0, 0, 1],
+        };
+        assert_eq!(folded.line_rows(0), 0..0);
+        assert_eq!(folded.row_for_col(0, 1), None);
+        assert_eq!(folded.line_rows(1), 0..1);
     }
 }

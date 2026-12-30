@@ -130,6 +130,90 @@ impl TextMetrics {
         x
     }
 
+    /// Split `text` into `(start_char, end_char)` ranges for visual rows that
+    /// fit within `available_width` pixels.
+    ///
+    /// Breaks prefer the end of a whitespace run (Scintilla's word-wrap
+    /// boundary), but a row is never left containing only leading whitespace:
+    /// indentation stays with the following word. Words or clusters wider than
+    /// the available width are forced to split at grapheme boundaries, with at
+    /// least one grapheme on every row. Tabs advance relative to the start of
+    /// each visual row, matching how GPUI shapes each row independently. Empty
+    /// text yields one empty row.
+    pub(crate) fn wrap_line(
+        &mut self,
+        text: &str,
+        available_width: f32,
+        source: &mut impl GraphemeWidthSource,
+    ) -> Vec<(usize, usize)> {
+        if text.is_empty() {
+            return vec![(0, 0)];
+        }
+        const EPSILON: f32 = 0.001;
+        let available = sanitize_width(available_width);
+        let mut clusters: Vec<(&str, usize, bool)> = Vec::new();
+        let mut char_end = 0usize;
+        for grapheme in text.graphemes(true) {
+            char_end += grapheme.chars().count();
+            let whitespace = grapheme.chars().all(char::is_whitespace);
+            clusters.push((grapheme, char_end, whitespace));
+        }
+        let mut rows = Vec::new();
+        let mut start = 0usize;
+        while start < clusters.len() {
+            let mut x = 0.0f32;
+            let mut fit = start;
+            while fit < clusters.len() {
+                let (grapheme, _, _) = clusters[fit];
+                let advance = self.advance_at(x, grapheme, source);
+                if fit > start && x + advance > available + EPSILON {
+                    break;
+                }
+                x += advance;
+                fit += 1;
+            }
+            let end = if fit < clusters.len() {
+                (start + 1..=fit)
+                    .rev()
+                    .find(|&boundary| {
+                        clusters[boundary - 1].2
+                            && !clusters[boundary].2
+                            && clusters[start..boundary].iter().any(|c| !c.2)
+                    })
+                    .unwrap_or(fit)
+            } else {
+                fit
+            };
+            let start_char = if start == 0 { 0 } else { clusters[start - 1].1 };
+            rows.push((start_char, clusters[end - 1].1));
+            start = end;
+        }
+        rows
+    }
+
+    /// Character column in `text` whose caret position is nearest to
+    /// `target_x` pixels from the start of the line.
+    pub(crate) fn char_col_at_x(
+        &mut self,
+        text: &str,
+        target_x: f32,
+        source: &mut impl GraphemeWidthSource,
+    ) -> usize {
+        let target = sanitize_width(target_x);
+        let mut x = 0.0f32;
+        let mut chars_seen = 0usize;
+        for grapheme in text.graphemes(true) {
+            let advance = self.advance_at(x, grapheme, source);
+            let next = x + advance;
+            if target < (x + next) * 0.5 {
+                return chars_seen;
+            }
+            x = next;
+            chars_seen += grapheme.chars().count();
+        }
+        chars_seen
+    }
+
     /// Caret x offset and the advance of the caret's grapheme for `char_col`
     /// (0-based character column). `char_col` at the line end returns the line
     /// width and one space advance.
@@ -224,6 +308,60 @@ impl LineWidthKey {
             font_size_bits: font_size.to_bits(),
         }
     }
+}
+
+/// Identity of the measured visual-row wrap cache.
+///
+/// Wrapped rows depend on the document version, viewport text width, font
+/// family and effective size (including zoom), tab setting, word-wrap mode and
+/// fold state. When wrapping is off the width is ignored because every visible
+/// line is one visual row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WrapKey {
+    pub(crate) version: u64,
+    pub(crate) width_bits: u32,
+    pub(crate) font_family: String,
+    pub(crate) font_size_bits: u32,
+    pub(crate) tab_width: usize,
+    pub(crate) word_wrap: bool,
+    pub(crate) fold_rev: u64,
+}
+
+impl WrapKey {
+    pub(crate) fn new(
+        version: u64,
+        available_width: f32,
+        font_family: impl Into<String>,
+        font_size: f32,
+        tab_width: usize,
+        word_wrap: bool,
+        fold_rev: u64,
+    ) -> Self {
+        let width = if word_wrap {
+            sanitize_width(available_width)
+        } else {
+            0.0
+        };
+        let font_size = if font_size.is_finite() {
+            font_size.max(0.0)
+        } else {
+            0.0
+        };
+        Self {
+            version,
+            width_bits: width.to_bits(),
+            font_family: font_family.into(),
+            font_size_bits: font_size.to_bits(),
+            tab_width,
+            word_wrap,
+            fold_rev,
+        }
+    }
+}
+
+/// Whether `cached` still describes the layout required by `current`.
+pub(crate) fn wrap_cache_is_current(cached: Option<&WrapKey>, current: &WrapKey) -> bool {
+    cached == Some(current)
 }
 
 /// Measured widths of every document line for one document version.
@@ -529,5 +667,163 @@ mod tests {
         cache.update_range(0..1, |line| replacements[line]);
         approx(cache.max_width, 40.0);
         assert_eq!(cache.widths, vec![40.0, 5.0, 15.0]);
+    }
+
+    #[test]
+    fn wrap_prefers_measured_width_over_character_count() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0), (" ", 8.0)]);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        // i+i+W = 4+4+12 = 20 fits exactly; a char-count split by average width
+        // would cut in a different place.
+        assert_eq!(wrapped("iiWW", 20.0), vec![(0, 3), (3, 4)]);
+        assert_eq!(wrapped("iiWW", 19.0), vec![(0, 2), (2, 3), (3, 4)]);
+        assert_eq!(wrapped("WWW", 24.0), vec![(0, 2), (2, 3)]);
+        assert_eq!(wrapped("WWW", 23.0), vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn wrap_handles_tabs_and_exact_width_boundaries() {
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = MapSource::new(&[
+            ("a", 10.0),
+            ("b", 10.0),
+            ("c", 10.0),
+            ("d", 10.0),
+            (" ", 10.0),
+        ]);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        // "ab" (20) + tab to the next 40px stop + "c" (10) = 50.
+        assert_eq!(wrapped("ab\tcd", 60.0), vec![(0, 5)]);
+        // At 50px the tab boundary moves the whole "cd" word to the next row.
+        assert_eq!(wrapped("ab\tcd", 50.0), vec![(0, 3), (3, 5)]);
+        // A tab at the start of a row resets to the next tab stop.
+        assert_eq!(wrapped("\tcd", 40.0), vec![(0, 1), (1, 3)]);
+        assert_eq!(wrapped("\tcd", 30.0), vec![(0, 1), (1, 3)]);
+        // Leading tab stays with the following word when it fits partially.
+        assert_eq!(wrapped("\tcd", 50.0), vec![(0, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn wrap_handles_cjk_emoji_and_combining_clusters() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[
+            ("あ", 16.0),
+            ("😀", 18.0),
+            ("e\u{301}", 9.0),
+            ("x", 7.0),
+            (" ", 8.0),
+        ]);
+        // 32px fits two CJK glyphs exactly and wraps at grapheme boundaries.
+        assert_eq!(
+            metrics.wrap_line("あああ", 32.0, &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+        assert_eq!(
+            metrics.wrap_line("あああ", 33.0, &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+        // A combining sequence stays in one cluster and is never split.
+        assert_eq!(
+            metrics.wrap_line("e\u{301}x", 10.0, &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+        // Emoji cluster (18px) plus CJK (16px) does not fit in 35px.
+        assert_eq!(
+            metrics.wrap_line("e\u{301}あ😀", 35.0, &mut source),
+            vec![(0, 3), (3, 4)]
+        );
+        // Mixed widths fit exactly at 25px (9 + 16).
+        assert_eq!(
+            metrics.wrap_line("e\u{301}あ😀x", 25.0, &mut source),
+            vec![(0, 3), (3, 5)]
+        );
+    }
+
+    #[test]
+    fn wrap_prefers_whitespace_boundaries_and_forced_splits() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[
+            ("a", 8.0),
+            ("b", 8.0),
+            ("c", 8.0),
+            ("d", 8.0),
+            ("e", 8.0),
+            ("f", 8.0),
+            (" ", 8.0),
+        ]);
+        let mut wrapped = |text, width| metrics.wrap_line(text, width, &mut source);
+        // Break after the space so the whole word moves together.
+        assert_eq!(wrapped("ab cd", 24.0), vec![(0, 3), (3, 5)]);
+        // A word wider than the row is split at grapheme boundaries.
+        assert_eq!(wrapped("abcdef", 24.0), vec![(0, 3), (3, 6)]);
+        // A whitespace run stays together at the end of the row.
+        assert_eq!(wrapped("ab  cd", 32.0), vec![(0, 4), (4, 6)]);
+        // Leading whitespace stays with the word instead of forming an empty row.
+        assert_eq!(wrapped("  abcdef", 24.0), vec![(0, 3), (3, 6), (6, 8)]);
+        assert_eq!(wrapped("", 24.0), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn wrap_is_safe_with_narrow_and_wide_content() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("a", 8.0), ("b", 8.0), ("あ", 16.0), ("😀", 30.0)]);
+        // A grapheme wider than the row still occupies its own row.
+        assert_eq!(
+            metrics.wrap_line("あb", 2.0, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+        assert_eq!(
+            metrics.wrap_line("😀a", 20.0, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+        // Zero width falls back to one grapheme per row without looping.
+        assert_eq!(
+            metrics.wrap_line("ab", 0.0, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+        assert_eq!(
+            metrics.wrap_line("ab", f32::NAN, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+    }
+
+    #[test]
+    fn char_col_at_x_uses_measured_grapheme_midpoints() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("i", 4.0), ("W", 12.0), ("a", 7.0)]);
+        // Boundaries at x = 0, 4, 16, 23.
+        assert_eq!(metrics.char_col_at_x("iWa", 1.0, &mut source), 0);
+        assert_eq!(metrics.char_col_at_x("iWa", 3.0, &mut source), 1);
+        assert_eq!(metrics.char_col_at_x("iWa", 15.0, &mut source), 2);
+        assert_eq!(metrics.char_col_at_x("iWa", 22.0, &mut source), 3);
+        assert_eq!(metrics.char_col_at_x("iWa", 100.0, &mut source), 3);
+        assert_eq!(metrics.char_col_at_x("", 5.0, &mut source), 0);
+    }
+
+    #[test]
+    fn wrap_cache_key_invalidates_on_layout_changes() {
+        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0);
+        assert!(wrap_cache_is_current(Some(&base), &base));
+        assert!(!wrap_cache_is_current(None, &base));
+        // Document version.
+        let other = base.clone();
+        assert_ne!(WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0), other);
+        // Available width.
+        assert_ne!(WrapKey::new(1, 250.0, "TestFont", 14.0, 4, true, 0), base);
+        // Font family.
+        assert_ne!(WrapKey::new(1, 200.0, "OtherFont", 14.0, 4, true, 0), base);
+        // Font size / zoom.
+        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 16.0, 4, true, 0), base);
+        // Tab setting.
+        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 8, true, 0), base);
+        // Wrap mode.
+        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0), base);
+        // Fold revision.
+        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 1), base);
+        // When wrapping is off, width changes keep the cached layout valid.
+        let unwrapped = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0);
+        let resized = WrapKey::new(1, 300.0, "TestFont", 14.0, 4, false, 0);
+        assert!(wrap_cache_is_current(Some(&unwrapped), &resized));
     }
 }
