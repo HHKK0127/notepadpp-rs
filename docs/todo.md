@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 884e7f6b671e5bfefc4cc81b6d73761a77338393 -->
+<!-- hash: 9779c71330dc16f433c10785524f1f45a75d0f77 -->
 
 ## todo
 
@@ -12,11 +12,11 @@
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
-- [ ] `  #114.039` エディタ幅計測で太字・斜体・カーニングを反映
-- [ ] `  #114.045` SFTP の SSH 証明書認証を可能な範囲で対応
 - [ ] `  #114.046` FTPS のクライアント証明書認証に対応
 - [ ] `  #114.047` 検索・置換の Boost.Regex 互換残差（\Q...\E 等）を改善
 - [ ] `  #114.048` FTP/FTPS のアクティブモード（PORT/EPRT）対応
+- [ ] `  #114.049` known_hosts の @revoked マーカー対応
+- [ ] `  #114.050` エディタ計測のラン境界を描画と一致させる
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.1.056` VB レクサーの keywords2〜4 対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
@@ -512,6 +512,8 @@
   > エディタの行番号ガター幅・エッジ線位置を実測幅化して main へ統合 commit: 3253aea
 - [x] `  #114.038` FTP over TLS (FTPS) に対応
   > FTP over TLS (FTPS) 対応を main へ統合 commit: fd9bf08
+- [x] `  #114.039` エディタ幅計測で太字・斜体・カーニングを反映
+  > エディタ幅計測の太字・斜体・カーニング反映を main へ統合 commit: e6e4c87
 - [x] `  #114.040` エディタ折り返しキャッシュを変更行差分更新にする
   > エディタ折り返しキャッシュの変更行差分更新を main へ統合 commit: d82b8f1
 - [x] `  #114.041` SFTP 未知ホスト鍵の確認付き TOFU 信頼を実装
@@ -522,6 +524,8 @@
   > エディタのタブ描画・計測を言語別タブ幅設定に追従させ main へ統合 commit: d1c11fb
 - [x] `  #114.044` FTPS の暗黙的 TLS（implicit FTPS、既定ポート 990）に対応
   > FTPS 暗黙的 TLS 対応を main へ統合 commit: 680e646
+- [x] `  #114.045` SFTP の SSH 証明書認証を可能な範囲で対応
+  > SFTP SSH 証明書認証を main へ統合 commit: e9fd7d5
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
