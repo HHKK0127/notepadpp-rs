@@ -1319,6 +1319,9 @@ pub struct LexState {
     pub matlab_in_arguments_scope: bool,
     /// MATLAB: inside a `classdef ... end` class scope.
     pub matlab_in_class_scope: bool,
+    /// MATLAB (Octave mode): a double-quoted string continues on this line
+    /// because the previous line ended with a trailing backslash escape.
+    pub matlab_octave_string_continued: bool,
     /// Fortran: the previous free-form line ended with `&`, so a leading `&`
     /// on this line is a continuation marker.
     pub fortran_continued_line: bool,
@@ -1415,6 +1418,7 @@ impl LexState {
         self.matlab_expecting_arguments_block = false;
         self.matlab_in_arguments_scope = false;
         self.matlab_in_class_scope = false;
+        self.matlab_octave_string_continued = false;
         self.fortran_continued_line = false;
         self.fortran_string = None;
         self.erlang_quote = None;
@@ -1504,6 +1508,19 @@ pub fn set_sql_backslash_escape(enabled: bool) {
 
 fn sql_backslash_escape_enabled() -> bool {
     SQL_BACKSLASH_ESCAPE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static MATLAB_OCTAVE_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configure whether the MATLAB lexer uses Lexilla's Octave variant
+/// (`ColouriseOctaveDoc` / `ColouriseMatlabOctaveDoc(..., false)`).
+pub fn set_matlab_octave_mode(enabled: bool) {
+    MATLAB_OCTAVE_MODE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn matlab_octave_mode_enabled() -> bool {
+    MATLAB_OCTAVE_MODE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A configured lexer for one language.
@@ -1599,6 +1616,8 @@ pub struct Lexer {
     /// Whether the Fortran lexer uses fixed-form columns (label 1-5,
     /// continuation 6, code 7-72, comment after 72).
     fixed_form: bool,
+    /// Whether the MATLAB lexer uses Octave rules (`ColouriseOctaveDoc`).
+    matlab_octave: bool,
 }
 
 impl Lexer {
@@ -1759,6 +1778,7 @@ impl Lexer {
             perl_mode: language.name() == "perl",
             json5_mode: language.name() == "json5",
             fixed_form: language.name() == "fortran77",
+            matlab_octave: language.name() == "matlab" && matlab_octave_mode_enabled(),
         })
     }
 
@@ -1844,6 +1864,7 @@ impl Lexer {
             perl_mode: false,
             json5_mode: false,
             fixed_form: false,
+            matlab_octave: false,
         }
     }
 
@@ -5925,12 +5946,20 @@ impl Lexer {
     /// related scope flags live in [`LexState`]; unterminated strings stay in
     /// their string style until the line end and do not carry over (upstream
     /// has no error or string-EOL style).
-    fn tokenize_matlab(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+    ///
+    /// With `matlab_octave` enabled (Lexilla's `ColouriseOctaveDoc`,
+    /// `ismatlab=false`), `#` is also a comment character (including `#{` /
+    /// `#}` block markers), `!` is an operator instead of a command start,
+    /// double-quoted strings honour backslash escapes and continue across a
+    /// line ending in an unescaped trailing backslash, and the `arguments`
+    /// block awaiting state is disabled.
+    fn tokenize_matlab(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let mut chars: Vec<char> = line.chars().collect();
         while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
             chars.pop();
         }
         let n = chars.len();
+        let octave = self.matlab_octave;
         let mut tokens = Vec::new();
         let mut comment_depth = state.matlab_comment_depth;
         let mut folding_level = state.matlab_fold_level;
@@ -5938,13 +5967,21 @@ impl Lexer {
         let mut expecting_arguments_block = state.matlab_expecting_arguments_block;
         let mut in_arguments_scope = state.matlab_in_arguments_scope;
         let mut in_class_scope = state.matlab_in_class_scope;
+        let mut octave_string_continued =
+            octave && state.matlab_octave_string_continued && comment_depth == 0;
+        if octave {
+            // Upstream keeps `arguments` block tracking MATLAB-only.
+            expecting_arguments_block = false;
+            in_arguments_scope = false;
+        }
         let mut i = 0usize;
         let mut transpose = false;
         let mut func_declaration_line = false;
 
-        // Continue a nested block comment (`%{ ... %}`) from a previous line.
+        // Continue a nested block comment (`%{ ... %}` / `#{ ... #}`) from a
+        // previous line.
         if comment_depth > 0 {
-            match matlab_comment_marker(&chars) {
+            match matlab_comment_marker(&chars, octave) {
                 Some((_, '{')) => {
                     comment_depth += 1;
                     if n > 0 {
@@ -5964,6 +6001,8 @@ impl Lexer {
                     }
                 }
             }
+            octave_string_continued = false;
+            state.matlab_octave_string_continued = octave_string_continued;
             return (
                 tokens,
                 save_matlab_state(
@@ -5978,6 +6017,32 @@ impl Lexer {
             );
         }
 
+        // Continue an Octave double-quoted string whose previous line ended
+        // with a trailing backslash escaping the newline.
+        if octave_string_continued {
+            let (end, closed, continues) = scan_matlab_octave_double_string(&chars, 0);
+            if end > 0 {
+                tokens.push(Token::new(0, end, TokenKind::DoubleQuoteString));
+            }
+            octave_string_continued = continues;
+            if !closed {
+                state.matlab_octave_string_continued = octave_string_continued;
+                return (
+                    tokens,
+                    save_matlab_state(
+                        state,
+                        comment_depth,
+                        folding_level,
+                        allow_end_op,
+                        expecting_arguments_block,
+                        in_arguments_scope,
+                        in_class_scope,
+                    ),
+                );
+            }
+            i = end;
+        }
+
         while i < n {
             if folding_level == 0 && in_class_scope {
                 in_class_scope = false;
@@ -5986,9 +6051,9 @@ impl Lexer {
             if i > 0 && chars[i - 1] == ';' {
                 func_declaration_line = false;
             }
-            if ch == '%' {
+            if matlab_is_comment_char(ch, octave) {
                 let first_nonspace = chars[..i].iter().all(|c| is_matlab_space(*c));
-                if first_nonspace && matlab_comment_marker(&chars) == Some((i, '{')) {
+                if first_nonspace && matlab_comment_marker(&chars, octave) == Some((i, '{')) {
                     comment_depth = 1;
                 }
                 tokens.push(Token::new(i, n, TokenKind::Comment));
@@ -5999,7 +6064,7 @@ impl Lexer {
                 i += 1;
                 continue;
             }
-            if ch == '!' && chars.get(i + 1) != Some(&'=') {
+            if !octave && ch == '!' && chars.get(i + 1) != Some(&'=') {
                 tokens.push(Token::new(i, n, TokenKind::Command));
                 if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
                     expecting_arguments_block = false;
@@ -6038,18 +6103,27 @@ impl Lexer {
             }
             if ch == '"' {
                 let start = i;
-                let mut j = i + 1;
-                while j < n && chars[j] != '"' {
-                    j += 1;
-                }
-                if j < n {
-                    j += 1;
-                }
+                let (j, closed, continues) = if octave {
+                    scan_matlab_octave_double_string(&chars, i + 1)
+                } else {
+                    let mut j = i + 1;
+                    while j < n && chars[j] != '"' {
+                        j += 1;
+                    }
+                    if j < n {
+                        j += 1;
+                    }
+                    (j, true, false)
+                };
                 tokens.push(Token::new(start, j, TokenKind::DoubleQuoteString));
                 if expecting_arguments_block && !(func_declaration_line || in_arguments_scope) {
                     expecting_arguments_block = false;
                 }
+                octave_string_continued = octave && continues;
                 i = j;
+                if octave && !closed {
+                    break;
+                }
                 continue;
             }
             if ch.is_ascii_digit()
@@ -6091,7 +6165,7 @@ impl Lexer {
                         }
                         if word == "function" {
                             func_declaration_line = true;
-                            expecting_arguments_block = true;
+                            expecting_arguments_block = !octave;
                         }
                         if word == "classdef" {
                             in_class_scope = true;
@@ -6183,6 +6257,7 @@ impl Lexer {
             transpose = false;
             i += 1;
         }
+        state.matlab_octave_string_continued = octave_string_continued;
         (
             tokens,
             save_matlab_state(
@@ -10890,11 +10965,17 @@ fn matlab_keyword_fold_point(word: &str) -> i32 {
     0
 }
 
-/// Return the first non-space `%{` / `%}` block-comment marker on `chars`,
-/// when it is the first non-space text and only whitespace follows it.
-fn matlab_comment_marker(chars: &[char]) -> Option<(usize, char)> {
+/// Whether `ch` starts a MATLAB comment (`%`) or, in Octave mode, `#` too.
+fn matlab_is_comment_char(ch: char, octave: bool) -> bool {
+    ch == '%' || (octave && ch == '#')
+}
+
+/// Return the first non-space `%{` / `%}` (or Octave `#{` / `#}`)
+/// block-comment marker on `chars`, when it is the first non-space text and
+/// only whitespace follows it.
+fn matlab_comment_marker(chars: &[char], octave: bool) -> Option<(usize, char)> {
     let pos = chars.iter().position(|ch| !is_matlab_space(*ch))?;
-    if chars.get(pos) != Some(&'%') {
+    if !matlab_is_comment_char(*chars.get(pos)?, octave) {
         return None;
     }
     let mark = *chars.get(pos + 1)?;
@@ -10905,6 +10986,28 @@ fn matlab_comment_marker(chars: &[char]) -> Option<(usize, char)> {
         return None;
     }
     Some((pos, mark))
+}
+
+/// Scan an Octave double-quoted string starting at `start` (just after the
+/// opening quote, or at 0 for a line continuing a string). Returns the end
+/// index, whether the closing quote was found, and whether an unescaped
+/// trailing backslash escapes the line end (continuing on the next line).
+fn scan_matlab_octave_double_string(chars: &[char], start: usize) -> (usize, bool, bool) {
+    let n = chars.len();
+    let mut j = start;
+    while j < n {
+        match chars[j] {
+            '\\' => {
+                if j + 1 >= n {
+                    return (n, false, true);
+                }
+                j += 2;
+            }
+            '"' => return (j + 1, true, false),
+            _ => j += 1,
+        }
+    }
+    (n, false, false)
 }
 
 /// Save the MATLAB sub-lexer state, clearing the class scope when the fold
@@ -22044,6 +22147,7 @@ mod tests {
             perl_mode: false,
             json5_mode: false,
             fixed_form: false,
+            matlab_octave: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -28533,10 +28637,248 @@ mod tests {
             matlab_expecting_arguments_block: true,
             matlab_in_arguments_scope: true,
             matlab_in_class_scope: true,
+            matlab_octave_string_continued: true,
             ..LexState::default()
         };
         state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn matlab_octave_comments_commands_and_blocks() {
+        let matlab = lexer("matlab");
+        let mut octave = lexer("matlab");
+        octave.matlab_octave = true;
+
+        // `#` starts line comments only in Octave.
+        assert_eq!(
+            tokens_of(&octave, "# note"),
+            vec![(TokenKind::Comment, "# note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&octave, "x = 1 # note"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+        assert!(
+            !tokens_of(&matlab, "# note")
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::Comment)
+        );
+
+        // Octave block comments accept `#{` / `#}` as well as `%{` / `%}`;
+        // upstream checks the comment character independently on each marker,
+        // so mixed markers are valid too.
+        let (tokens, state) = octave.tokenize_line("#{", LexState::default());
+        assert_eq!(
+            token_texts("#{", &tokens),
+            vec![(TokenKind::Comment, "#{".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 1);
+        let (tokens, state) = octave.tokenize_line("  #}   ", state);
+        assert_eq!(
+            token_texts("  #}   ", &tokens),
+            vec![(TokenKind::Comment, "  #}".to_string())]
+        );
+        assert_eq!(state.matlab_comment_depth, 0);
+        let (_, state) = octave.tokenize_line("#{ not a block", LexState::default());
+        assert_eq!(state.matlab_comment_depth, 0);
+        let (tokens, state) = octave.tokenize_line("x = #{", LexState::default());
+        assert_eq!(
+            token_texts("x = #{", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Comment, "#{".to_string()),
+            ]
+        );
+        assert_eq!(state.matlab_comment_depth, 0);
+        let (_, state) = octave.tokenize_line("%{", LexState::default());
+        assert_eq!(state.matlab_comment_depth, 1);
+        let (_, state) = octave.tokenize_line("#}", state);
+        assert_eq!(state.matlab_comment_depth, 0);
+        let (_, state) = matlab.tokenize_line("#{", LexState::default());
+        assert_eq!(state.matlab_comment_depth, 0);
+
+        // `!` is an operator in Octave, not a command prefix.
+        assert_eq!(
+            tokens_of(&octave, "!x"),
+            vec![
+                (TokenKind::Operator, "!".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&octave, "!rmdir old"),
+            vec![
+                (TokenKind::Operator, "!".to_string()),
+                (TokenKind::Identifier, "rmdir".to_string()),
+                (TokenKind::Identifier, "old".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&octave, "a != b"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "!".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&matlab, "!ls"),
+            vec![(TokenKind::Command, "!ls".to_string())]
+        );
+    }
+
+    #[test]
+    fn matlab_octave_strings_and_arguments_scope() {
+        let matlab = lexer("matlab");
+        let mut octave = lexer("matlab");
+        octave.matlab_octave = true;
+
+        // Octave backslash escapes the quote in double-quoted strings.
+        let line = r#"i = "\" "; % " %"#;
+        assert_eq!(
+            tokens_of(&octave, line),
+            vec![
+                (TokenKind::Identifier, "i".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, r#""\" ""#.to_string()),
+                (TokenKind::Operator, ";".to_string()),
+                (TokenKind::Comment, r#"% " %"#.to_string()),
+            ]
+        );
+        // Default MATLAB mode keeps closing at the first quote.
+        assert_eq!(
+            tokens_of(&matlab, line),
+            vec![
+                (TokenKind::Identifier, "i".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, r#""\""#.to_string()),
+                (TokenKind::DoubleQuoteString, r#""; % ""#.to_string()),
+                (TokenKind::Comment, "%".to_string()),
+            ]
+        );
+
+        // A trailing unescaped backslash continues the Octave string on the
+        // next line.
+        let first = r#"b = "multi\"#;
+        let (tokens, state) = octave.tokenize_line(first, LexState::default());
+        assert_eq!(
+            token_texts(first, &tokens),
+            vec![
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, r#""multi\"#.to_string()),
+            ]
+        );
+        assert!(state.matlab_octave_string_continued);
+        let (tokens, state) = octave.tokenize_line("line\"; x", state);
+        assert_eq!(
+            token_texts("line\"; x", &tokens),
+            vec![
+                (TokenKind::DoubleQuoteString, "line\"".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert!(!state.matlab_octave_string_continued);
+
+        // Two backslashes escape each other, so the string ends at EOL.
+        let escaped_slash = r#"c = "a\\"#;
+        let (tokens, state) = octave.tokenize_line(escaped_slash, LexState::default());
+        assert_eq!(
+            token_texts(escaped_slash, &tokens),
+            vec![
+                (TokenKind::Identifier, "c".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, r#""a\\"#.to_string()),
+            ]
+        );
+        assert!(!state.matlab_octave_string_continued);
+
+        // No escape: an unterminated string ends at line end and does not
+        // carry over.
+        let (tokens, state) = octave.tokenize_line(r#"c = "multi"#, LexState::default());
+        assert_eq!(
+            token_texts(r#"c = "multi"#, &tokens),
+            vec![
+                (TokenKind::Identifier, "c".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::DoubleQuoteString, r#""multi"#.to_string()),
+            ]
+        );
+        assert!(!state.matlab_octave_string_continued);
+        let (tokens, _) = octave.tokenize_line("line\"", state);
+        assert_eq!(
+            token_texts("line\"", &tokens),
+            vec![
+                (TokenKind::Identifier, "line".to_string()),
+                (TokenKind::DoubleQuoteString, "\"".to_string()),
+            ]
+        );
+
+        // A blank line breaks a continued string.
+        let (_, state) = octave.tokenize_line(r#"x = "\"#, LexState::default());
+        assert!(state.matlab_octave_string_continued);
+        let (tokens, state) = octave.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(!state.matlab_octave_string_continued);
+
+        // Default MATLAB ignores a stale Octave continuation state.
+        let stale = LexState {
+            matlab_octave_string_continued: true,
+            ..LexState::default()
+        };
+        let (tokens, state) = matlab.tokenize_line("line\"", stale);
+        assert_eq!(
+            token_texts("line\"", &tokens),
+            vec![
+                (TokenKind::Identifier, "line".to_string()),
+                (TokenKind::DoubleQuoteString, "\"".to_string()),
+            ]
+        );
+        assert!(!state.matlab_octave_string_continued);
+
+        // Octave disables the `arguments` block waiting state; `arguments`
+        // is an ordinary identifier unless it is in the keyword list.
+        let (_, state) = octave.tokenize_line("function f(x)", LexState::default());
+        assert!(!state.matlab_expecting_arguments_block);
+        assert_eq!(state.matlab_fold_level, 1);
+        let (tokens, state) = octave.tokenize_line("    arguments", state);
+        assert_eq!(
+            token_texts("    arguments", &tokens),
+            vec![(TokenKind::Identifier, "arguments".to_string())]
+        );
+        assert!(!state.matlab_in_arguments_scope);
+        assert_eq!(state.matlab_fold_level, 1);
+
+        let incoming = LexState {
+            matlab_expecting_arguments_block: true,
+            matlab_in_arguments_scope: true,
+            ..LexState::default()
+        };
+        let (tokens, state) = octave.tokenize_line("arguments", incoming);
+        assert_eq!(
+            token_texts("arguments", &tokens),
+            vec![(TokenKind::Identifier, "arguments".to_string())]
+        );
+        assert!(!state.matlab_expecting_arguments_block);
+        assert!(!state.matlab_in_arguments_scope);
+
+        // Class scope handling is unchanged in Octave mode.
+        let (_, state) = octave.tokenize_line("classdef C", LexState::default());
+        assert!(state.matlab_in_class_scope);
+        let (tokens, _) = octave.tokenize_line("    properties", state);
+        assert_eq!(
+            token_texts("    properties", &tokens),
+            vec![(TokenKind::Keyword, "properties".to_string())]
+        );
     }
 
     #[test]

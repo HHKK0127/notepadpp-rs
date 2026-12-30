@@ -461,6 +461,10 @@ impl Localization {
                 "settings.backslash_sql",
                 "Treat backslash as escape character for SQL",
             ),
+            (
+                "settings.matlab_octave_mode",
+                "Parse MATLAB files with Octave rules",
+            ),
             ("section.date_time", "Multi-Instance & Date"),
             (
                 "settings.date_time_reverse",

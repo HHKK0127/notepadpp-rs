@@ -624,6 +624,9 @@ pub struct Config {
     /// Treat backslash as escape character for SQL.
     #[serde(default = "default_true")]
     pub backslash_escape_sql: bool,
+    /// Parse MATLAB files with Lexilla's Octave rules (off = MATLAB).
+    #[serde(default)]
+    pub matlab_octave_mode: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
     /// Keep a `<file>.bak` copy of the previous file contents on save.
@@ -909,6 +912,7 @@ impl Default for Config {
             language_menu_compact: true,
             excluded_languages: Vec::new(),
             backslash_escape_sql: true,
+            matlab_octave_mode: false,
             auto_save: true,
             backup_on_save: false,
             backup_verbose: false,
@@ -1713,8 +1717,9 @@ impl Config {
             xml_escape(&self.uri_customized_schemes)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" />\n",
-            yesno(self.backslash_escape_sql)
+            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" />\n",
+            yesno(self.backslash_escape_sql),
+            yesno(self.matlab_octave_mode)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
@@ -2120,6 +2125,9 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
         "MISC" => {
             if let Some(v) = xml_bool(e, b"backSlashIsEscapeCharacterForSql") {
                 config.backslash_escape_sql = v;
+            }
+            if let Some(v) = xml_bool(e, b"matlabOctaveMode") {
+                config.matlab_octave_mode = v;
             }
         }
         "FinderConfig" => {
@@ -2993,6 +3001,7 @@ mod tests {
             search_engine_custom: "https://example.test/?q=$(CURRENT_WORD)".to_string(),
             uri_customized_schemes: "git:// ssh://".to_string(),
             backslash_escape_sql: true,
+            matlab_octave_mode: true,
             ..Config::default()
         };
         let xml = c.to_xml();
@@ -3025,6 +3034,32 @@ mod tests {
         );
         assert_eq!(p.uri_customized_schemes, "git:// ssh://");
         assert!(p.backslash_escape_sql);
+        assert!(xml.contains("matlabOctaveMode=\"yes\""));
+        assert!(p.matlab_octave_mode);
+    }
+
+    #[test]
+    fn matlab_octave_mode_roundtrips_json_and_defaults_off() {
+        let c = Config::default();
+        assert!(!c.matlab_octave_mode);
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(!missing.matlab_octave_mode);
+
+        let c = Config {
+            matlab_octave_mode: true,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        let round: Config = serde_json::from_str(&json).unwrap();
+        assert!(round.matlab_octave_mode);
+
+        let xml = c.to_xml();
+        assert!(xml.contains("matlabOctaveMode=\"yes\""));
+        assert!(Config::from_xml(&xml).matlab_octave_mode);
+        let disabled = Config::default();
+        let xml = disabled.to_xml();
+        assert!(xml.contains("matlabOctaveMode=\"no\""));
+        assert!(!Config::from_xml(&xml).matlab_octave_mode);
     }
 
     #[test]

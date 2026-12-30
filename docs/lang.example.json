@@ -283,6 +283,7 @@
     "section.language": "言語",
     "settings.language_menu_compact": "言語メニューをコンパクトにする",
     "settings.backslash_sql": "SQL でバックスラッシュをエスケープ文字として扱う",
+    "settings.matlab_octave_mode": "MATLAB を Octave の規則で解析する",
     "section.date_time": "マルチインスタンスと日時",
     "settings.date_time_reverse": "既定の日時順序を反転する",
     "settings.date_time_format": "日時フォーマット",

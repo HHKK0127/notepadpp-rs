@@ -109,6 +109,7 @@ impl NotepadApp {
         let fill_find_dir_from_active_doc = self.settings_draft.fill_find_dir_from_active_doc;
         let language_menu_compact = self.settings_draft.language_menu_compact;
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
+        let matlab_octave_mode = self.settings_draft.matlab_octave_mode;
         let date_time_reverse = self.settings_draft.date_time_reverse_order;
         let date_time_format = self.settings_draft.date_time_format.clone();
         let delimiter_word_chars_default = self.settings_draft.delimiter_word_chars_default;
@@ -1137,6 +1138,18 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.backslash_escape_sql =
                                             !this.settings_draft.backslash_escape_sql;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.matlab_octave_mode"),
+                                toggle_switch(
+                                    "set-matlab-octave",
+                                    matlab_octave_mode,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.matlab_octave_mode =
+                                            !this.settings_draft.matlab_octave_mode;
                                         cx.notify();
                                     }),
                                 ),

@@ -766,7 +766,20 @@
   matlab_in_class_scope に保持し、reset_embedded_code_state でクリアする。
   未終端文字列は上流にエラー / STRING EOL スタイルが無いため行末まで文字列スタイルのまま
   行末で終了する。npp-ui::markdown_preview のフォールバック色にも DoubleQuoteString を追加。
-  残差: 上流の折りたたみ（fold）と Octave モードは対象外。上流 line state の 8 ビット
+  Octave モード: 上流 LexMatlab.cxx に lexer.matlab.octave プロパティは無く、別レクサー
+  lmOctave（SCLEX_OCTAVE / ColouriseOctaveDoc）が ColouriseMatlabOctaveDoc を
+  ismatlab=false で呼び出す形で提供される。本移植は Config::matlab_octave_mode（既定 false =
+  従来の MATLAB、config.json / config.xml の GUIConfig name="MISC" matlabOctaveMode /
+  設定 UI の settings.matlab_octave_mode で切替）が true のとき Lexer::matlab_octave を
+  有効にし、上流の ismatlab=false 分岐を反映する: # もコメント文字（#{ / #} のネスト可能
+  ブロックコメントを含み、% と # は開閉で混在可）、!（!= は除く）は COMMAND ではなく
+  OPERATOR、二重引用符文字列は \ エスケープと行末 \ による次行への文字列継続
+  （LexState::matlab_octave_string_continued）、function 後の arguments ブロック待ち
+  無効化（arguments スコープも無効）。単一引用符文字列・転置・数値・演算子・... 行継続・
+  classdef スコープ・折り返しレベル・括弧内 end は MATLAB と共通。
+  残差: 上流の折りたたみ（fold）は未対応。Octave は独立言語ではなく matlab 言語の
+  グローバル切替で、文書単位/レクサー別プロパティではなく、Octave 専用のキーワード表・
+  スタイル表も持たない（instre1 は matlab の表を共用）。上流 line state の 8 ビット
   折り返しレベルは再現せず i32 で保持する
 - Fortran: LexerKind::Fortran / tokenize_fortran を追加し、自由形式 fortran と
   固定形式 fortran77 を langs.rs の KIND_OVERRIDES で割り当てる。上流 LexFortran
@@ -1005,7 +1018,7 @@
   CMake は折りたたみを未対応（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
   LaTeX は折りたたみのみ未対応（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
-  MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
+  MATLAB は折りたたみを未対応とし、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Erlang は折りたたみを未対応とし、単独の + / -、符号付き指数、@... 検出の一部の
