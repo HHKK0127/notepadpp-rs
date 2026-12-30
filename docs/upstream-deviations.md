@@ -976,23 +976,31 @@
   コンポーネントのみ許可する
 - SFTP は Rust 実装の russh（暗号バックエンドは ring。AES CTR/GCM・SHA-1・DH・
   ECDSA/RSA 鍵に限定した最小フィーチャーで、ring のビルドに C コンパイラが必要）
-  + russh-sftp + Tokio（rt/time/net）+ ssh-key の encryption フィーチャー
-  （鍵復号用。russh の key-encryption は PPK 用 argon2 ^0.6 が安定版で解決
-  できないため有効にせず、ssh-key/encryption のみ追加して Cargo.lock に
-  bcrypt-pbkdf と blowfish を追加）で実装。専用シングルスレッドランタイムを
+  + russh-sftp + Tokio（rt/time/net）+ ssh-key の encryption フィーチャー +
+  pkcs8 の encryption/sha1-insecure/3des フィーチャー等（鍵復号用。russh の
+  key-encryption は PPK 用 argon2 ^0.6 が安定版で解決できないため有効にせず、
+  ssh-key/encryption と pkcs8/encryption 系のみ追加して Cargo.lock に
+  bcrypt-pbkdf・blowfish・pkcs5・scrypt・salsa20 を追加。RSA/ECDSA/Ed25519 の
+  鍵材料変換のため rsa・ed25519-dalek・p256/p384/p521、従来 PEM 復号のため
+  aes・cbc・des・md-5、PEM 解析のため base64・zeroize を直接依存に追加）。
+  専用シングルスレッドランタイムを
   セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
   初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
   していない）。一覧は READDIR を逐次処理して 10 万件上限で打ち切り、アップロードは
   一時ファイル + posix-rename（未対応時 rename）で置換、ダウンロードは 64 MiB まで
-- SFTP の公開鍵認証（鍵ファイル）: 鍵ファイルパス指定時は
-  russh::keys::load_secret_key で OpenSSH/PEM 秘密鍵
-  （Ed25519/RSA/ECDSA P-256/P-384/P-521）を読み込み、鍵認証を優先して
-  パスワードは送信しない。~ 展開対応。パスフレーズ付きの暗号化 OpenSSH 秘密鍵は
-  RemoteConnection::key_passphrase（serde default で空文字）を ssh-key の
-  PrivateKey::decrypt に渡して復号する（暗号化 PEM/PKCS#8 は未対応）。
+- SFTP の公開鍵認証（鍵ファイル）: 鍵ファイルパス指定時は OpenSSH/PEM/PKCS#8
+  秘密鍵（Ed25519/RSA/ECDSA P-256/P-384/P-521）を読み込み、鍵認証を優先して
+  パスワードは送信しない。~ 展開対応。非暗号鍵は russh::keys::load_secret_key で
+  読み込む。パスフレーズ付きの暗号化鍵は RemoteConnection::key_passphrase
+  （serde default で空文字）を使い、OpenSSH 鍵は ssh-key の PrivateKey::decrypt、
+  従来 PEM（Proc-Type: 4,ENCRYPTED / DEK-Info）は EVP_BytesToKey（MD5、IV 先頭
+  8 バイトを salt）+ CBC（AES-128/192/256-CBC・DES-EDE3-CBC）、PKCS#8 の
+  ENCRYPTED PRIVATE KEY は pkcs8/pkcs5 の PBES2（PBKDF2 HMAC-SHA1/SHA-2・scrypt、
+  AES-128/192/256-CBC・3DES-CBC）で復号する（RC2・単 DES・PBES1 は未対応）。
   鍵ファイルの不在・ディレクトリ指定・不正パス・読み込み失敗・パスフレーズ未指定・
-  誤ったパスフレーズは分かりやすいエラーで拒否し、パスワードと鍵パスフレーズは
-  エラー/ログに含めない（RemoteConnection の Debug でも両方マスクする）。
+  誤ったパスフレーズ・不正/非対応 PEM・非対応暗号方式は分かりやすいエラーで拒否し、
+  パスワードと鍵パスフレーズはエラー/ログに含めない（RemoteConnection の Debug
+  でも両方マスクする）。
   RSA 鍵は rsa-sha2（SHA-256/512）のみ許可し、レガシー ssh-rsa（SHA-1）しか
   提示されないサーバーは明示エラーで拒否する（非 RSA 鍵では server-sig-algs
   待ちを行わない。パスフレーズ付き RSA 鍵でも同じ方針）
@@ -1015,17 +1023,18 @@
 
 制約・差分
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
-- SFTP はパスワード・秘密鍵ファイル（パスフレーズ付き暗号化 OpenSSH 鍵の復号を
-  含む）・ssh-agent 認証に対応。暗号化 PEM/PKCS#8 鍵、SSH 証明書認証
-  （agent の証明書 identity はスキップ）、Pageant、ホスト鍵の対話的信頼
-  （TOFU）は未対応。ダウンロードは 64 MiB まで
+- SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
+  暗号化鍵の復号を含む）・ssh-agent 認証に対応。RC2・単 DES・PBES1 の暗号化鍵、
+  SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant、ホスト鍵の
+  対話的信頼（TOFU）は未対応。ダウンロードは 64 MiB まで
 - FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テストとローカルソケットのモック agent のみ
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   鍵パス検証・鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容、
-  暗号化鍵の復号成功・パスフレーズ未指定・誤パスフレーズ）・認証方法の優先順位・
+  暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵の復号成功・パスフレーズ未指定・
+  誤パスフレーズ・不正/非対応 PEM）・認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・

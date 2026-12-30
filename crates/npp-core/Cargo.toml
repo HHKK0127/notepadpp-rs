@@ -17,6 +17,7 @@ encoding_rs.workspace = true
 quick-xml.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 fontdb = "0.24"
 russh = { version = "0.67.1", default-features = false, features = [
     "ring",
@@ -30,9 +31,34 @@ russh = { version = "0.67.1", default-features = false, features = [
 # Enable passphrase-protected OpenSSH key decryption in ssh-key without
 # russh's `key-encryption` feature, which also enables PPK support whose
 # `argon2 ^0.6` dependency does not resolve from a stable release.
-ssh-key = { version = "0.7.1", features = ["encryption"] }
+ssh-key = { version = "0.7.1", features = [
+    "encryption",
+    "rsa",
+    "ed25519",
+    "p256",
+    "p384",
+    "p521",
+] }
 russh-sftp = "4.0.0"
 tokio = { version = "1", default-features = false, features = ["rt", "time", "net"] }
+# Encrypted PEM/PKCS#8 private key decoding for SFTP public key authentication.
+pkcs8 = { version = "0.11", features = [
+    "std",
+    "pem",
+    "encryption",
+    "sha1-insecure",
+    "3des",
+] }
+rsa = { version = "0.10", default-features = false, features = ["std", "encoding"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "pkcs8"] }
+p256 = "0.14"
+p384 = "0.14"
+p521 = "0.14"
+aes = "0.9"
+cbc = "0.2"
+des = "0.9"
+md-5 = "0.11"
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

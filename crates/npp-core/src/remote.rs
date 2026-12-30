@@ -2,9 +2,9 @@
 //!
 //! Supports connecting to FTP servers and SFTP (SSH) servers, listing
 //! directories, and uploading/downloading/deleting files. SFTP uses
-//! password, OpenSSH private key (optionally passphrase-protected), or
-//! ssh-agent authentication and verifies the server host key against
-//! `~/.ssh/known_hosts` before authenticating.
+//! password, private key (OpenSSH, PEM, or PKCS#8, optionally
+//! passphrase-protected), or ssh-agent authentication and verifies the server
+//! host key against `~/.ssh/known_hosts` before authenticating.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 
 mod sftp;
+mod sftp_key;
 pub use sftp::SftpSession;
 
 /// Maximum length of one FTP control response line.
@@ -87,9 +88,9 @@ pub struct RemoteConnection {
     pub remote_dir: String,
     /// Protocol: "ftp" or "sftp".
     pub protocol: String,
-    /// Optional local OpenSSH private key file path for SFTP public key
-    /// authentication. Takes precedence over `use_ssh_agent`; when both are
-    /// empty/false, password authentication is selected.
+    /// Optional local private key file path (OpenSSH, PEM, or PKCS#8) for
+    /// SFTP public key authentication. Takes precedence over `use_ssh_agent`;
+    /// when both are empty/false, password authentication is selected.
     pub key_path: String,
     /// Passphrase for an encrypted `key_path` key file (stored in plain text
     /// like `password`). Empty means no passphrase. Ignored for FTP (rejected

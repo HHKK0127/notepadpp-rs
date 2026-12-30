@@ -5,14 +5,15 @@
 //! `Runtime::block_on` under a fixed timeout. This matches the synchronous
 //! FTP session but keeps per-operation network waits bounded.
 //!
-//! When `RemoteConnection::key_path` is set, an OpenSSH/PEM private key is
-//! loaded with `russh::keys::load_secret_key` and public key authentication is
-//! attempted instead of password authentication. A passphrase-protected
-//! OpenSSH key is decrypted with `RemoteConnection::key_passphrase` (via the
-//! `ssh-key` encryption feature); a missing or wrong passphrase is rejected
-//! with a clear error that never includes the passphrase. A non-empty
-//! `key_path` takes precedence over `RemoteConnection::use_ssh_agent`; with an
-//! empty `key_path`, `use_ssh_agent` selects agent authentication
+//! When `RemoteConnection::key_path` is set, an OpenSSH, PEM, or PKCS#8
+//! private key is loaded and public key authentication is attempted instead
+//! of password authentication. A passphrase-protected key is decrypted with
+//! `RemoteConnection::key_passphrase` (encrypted OpenSSH keys via the
+//! `ssh-key` encryption feature; encrypted PEM/PKCS#8 keys via `pkcs8` and
+//! the legacy PEM decoder in `sftp_key`); a missing or wrong passphrase is
+//! rejected with a clear error that never includes the passphrase. A
+//! non-empty `key_path` takes precedence over `RemoteConnection::use_ssh_agent`;
+//! with an empty `key_path`, `use_ssh_agent` selects agent authentication
 //! (`SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on Windows) and
 //! otherwise password authentication is used.
 //!
@@ -40,6 +41,7 @@ use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::runtime::Runtime;
 
+use super::sftp_key::load_pem_key;
 use super::{
     MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
     normalize_key_path, validate_remote_name, validate_remote_path,
@@ -778,9 +780,9 @@ async fn authenticate_agent_publickey(
 }
 
 /// Load and validate a local private key file for SFTP public key
-/// authentication, decrypting a passphrase-protected OpenSSH key when
-/// `passphrase` is provided. Error messages never include key contents,
-/// passwords or passphrases.
+/// authentication, decrypting a passphrase-protected OpenSSH, PEM, or PKCS#8
+/// key when `passphrase` is provided. Error messages never include key
+/// contents, passwords or passphrases.
 fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKey, String> {
     let normalized = normalize_key_path(key_path)?;
     if normalized.is_empty() {
@@ -800,22 +802,42 @@ fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKe
     match load_secret_key(&path, None) {
         Ok(key) => Ok(key),
         Err(russh::keys::Error::KeyIsEncrypted) => {
-            let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) else {
-                return Err(format!(
-                    "Key file is passphrase-protected (enter the key passphrase): {}",
-                    path.display()
-                ));
-            };
-            decrypt_openssh_key(&path, passphrase)
+            let contents = read_key_file(&path)?;
+            if is_openssh_private_key(&contents) {
+                let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) else {
+                    return Err(format!(
+                        "Key file is passphrase-protected (enter the key passphrase): {}",
+                        path.display()
+                    ));
+                };
+                decrypt_openssh_key(&path, passphrase)
+            } else {
+                load_pem_key(&path, &contents, passphrase)?.ok_or_else(|| {
+                    format!(
+                        "Key file is passphrase-protected but is not a supported encrypted \
+                         OpenSSH or PEM private key: {}",
+                        path.display()
+                    )
+                })
+            }
         }
-        Err(russh::keys::Error::IO(error)) => {
-            Err(format!("Cannot read key file {}: {error}", path.display()))
+        Err(load_error) => {
+            let contents = read_key_file(&path)?;
+            load_pem_key(&path, &contents, passphrase)?
+                .ok_or_else(|| format!("Failed to load key file {}: {load_error}", path.display()))
         }
-        Err(error) => Err(format!(
-            "Failed to load key file {}: {error}",
-            path.display()
-        )),
     }
+}
+
+fn read_key_file(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("Cannot read key file {}: {error}", path.display()))
+}
+
+fn is_openssh_private_key(contents: &str) -> bool {
+    contents
+        .lines()
+        .any(|line| line.trim() == "-----BEGIN OPENSSH PRIVATE KEY-----")
 }
 
 /// Decrypt a passphrase-protected OpenSSH private key. Error messages never
@@ -1140,6 +1162,126 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
 -----END OPENSSH PRIVATE KEY-----
 "#;
 
+    // Locally generated test-only PEM/PKCS#8 keys (never use them on a real
+    // system). Encrypted fixtures use the passphrase "testpass" unless noted.
+    const TEST_RSA_PEM_ENCRYPTED_AES256: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-256-CBC,635C09FD738442D28BF990D029529E62
+
+OaOQGeZYfu6VupA7KrE+xWf4onTMmEcRMxVlJmam1/xJsXeFcrQq1s3ji0VTSxLJ
+FDiDZlnnzc8vXGHXYejKGbpT84uyt+3xK5Hs5LyzfgLeUZzrEbtYwguANf2CwYHR
+CX9XBr0trJrGNd6aOYkizbUYGxQJGRGLYen4j/qWglyUZawN6kC7rUXXxVAmqXtE
+ekfBDDdxTY54sycSN1AxLoNahFomRQDVJVZGLcqdMs/Fst4fBYfv/WOMKy7GVhVT
+nA4fi2BGq1LFb74m+2naBIyWvOegrTt28zamopNpAEx2nS3HUkoBT5b2qqh3SyW8
+rhGVLs7exVBqzuMQYeeWgSNrxjyg3CoiPgHi8zU2hvVM4RZHjaCO3GBJZ7rUFsiW
+m1nfuktRA2U8s8UF0eSd/Qym7YTPPFmzoL/hwFvv3xBMZi42laNuA6oNYmHy4CYd
+02+MWaO8jgL9Algg93SPHI+nGzRllsdX9dqC71FgUW3s52b5t5d13pHMh60kktK4
+zw2NLnm4VKImeoiJXYe5UfulGnpkjYtbM2Viv3e/QNXiuL/7b2i9HjO3/3O4+uqf
+TU66P+MQdqM5+AIeG6M8pkT2KqroM0iDi5MkDrsi42kxFkZZOrEapssNd5R9RRg2
+37nDyaLgOKLwqvCojIJA2fYHRTDJUn23WRXVABNP1R6ZFTzIGYRaGZ6WMYcGx08d
+e8GGewOA5tnB2otkF2FKAcDj3Im0GWrOJDn47McL2zCUEJskYDTAlw2XuDe+9dqK
+7A29fp4KURoodcmwGTblm5jdbymecXCvdLRNgEidfMoaiCEAtZbbJw6eM0xoZUrW
+EMAEaB56mTu56BONC2JawunueoLS0ta//0Qc2x6/fJhzMKCMpFrWd17Cwg7Uvbjq
+4/aS7fvLFW8qWzdyr594B72OEWtmJy3tXGPfQry24vaM2Bdcxn9jW2291Dsa5bxR
+lM6guTxDc8IATUKaN9CvsEQNKWZAI6iEE7f/suw9jM89xFr3nNjxI0SoemaMUIid
+LcnNZ+FXpKiXsm8znUdN84fDHjuE6jk+kzDrCxb/9+10M65tF5BIFdCFidTgajR/
+m4kAs1Y4dRE3Pk6hLRVGli0jg79XG2R/0VPfhNU8mMYKYfbGffxVoF9wSiF7UCXW
+kIPkhKMCMBriiPz5iwgxZOqbP1bG21gkKqP+ajiURh97/jgeEaIlENTYTpl45Uc8
+w2/lmydK4FpG4yLDa3lo7MhDOY/HFj8Tc4NjeQ+ycF2EVup3RV5XM+k+qZn5XPTl
++Gmif2EjY8ThuRxk2Rnhq4E7dMxBT+XIZDJn4PmCk4Vp/wcXNhD8rhYI7XXkCHNP
+Ud7LHU3BW2WNvM6qsmMOdAZMwuaA4enWyFVP6b4OAQf+eDmktUdGFxSVpvXVqDcx
+Iz30XIJ+5h7UjUvEIVjbmxlbO1grbRRi7CYZljUiHjdYkVviZlDywAdTld87IFuX
+6p6qE/tcQs5M5x5FR4gPD3HeVbLlAswJkoz5XjZKioyo6Pc9eT4IX59NCjHJfiQn
+A0EI/LQlC+tB8eV/j37In09FZYAyCdypcAHBQ4nKaKM2e0wAGPqrrnQmjD6RNYjt
+-----END RSA PRIVATE KEY-----
+"#;
+
+    const TEST_EC_PEM_ENCRYPTED_AES128: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,752FA78F05463811BAF2F9F39670850E
+
+MTgjdy0sZWzvYdsgx3IbgmzctH2xjyiMdNyKmq/eiwvgbcFqKrDZNSr4dzXDOg0v
+COCbyGQm0tHqyH2ysH+KfIMl1aEYj563D5zRyWYbD6+wjkci3rgzEo6rpP2FwfPS
+eDoxiSLjzA75tRnroav74jcLEYjV2K/HW0kX4ovd2gY=
+-----END EC PRIVATE KEY-----
+"#;
+
+    const TEST_EC384_PEM_ENCRYPTED_DES3: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,8A4FCB95B6C715CF
+
+Qx8A/+7kSh6NbI3aWmPeHRvAsyY9x/M7kQ4204/v6mxoiiYNfsPQu3sQNUx1Djna
+t+xjsAtcWo9O9o8hgRJptMPnh3A9EuUvlUJUjkUCCWQLh3nGGkOpviPCAlLxRvld
+h2h7je2c1l3BToKHrnWaOFSAQgciU9pXJh9yY/LDqdpMu7CjkwNCkhQVKM2v0A4b
+gYL3CN51BdAy7Q1p0FwtNa6phCGzy3un
+-----END EC PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhGBnH3uT43wAICCAAw
+DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEECYMNyNKRwze3RpNxnhP/aEEQH0A
+FZUar+DE66QS4wtdgeoC86DFbkQMmNYKLuGbrDpEyJyx7m03DPqo3pTCXXHSSH9g
+Y+sVGmnRsHs8jrU4I1s=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_SHA1: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGNMEkGCSqGSIb3DQEFDTA8MBsGCSqGSIb3DQEFDDAOBAhQ519BFamuXwICCAAw
+HQYJYIZIAWUDBAECBBDF7snzrExvBU+QutSRKCZDBEAri2HAW2JOpt3/rwmooBl4
+v8aQXXjxUsD6TbHskTrnt/sNZDkJHrXgtI4FdacOXU2/0q/QNO6eG8LUnlrcnOte
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_SCRYPT: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGTME8GCSqGSIb3DQEFDTBCMCEGCSsGAQQB2kcECzAUBAgS1uVptth4twICQAAC
+AQgCAQEwHQYJYIZIAWUDBAEqBBAc6y+C030BkyTJDA7p2FR4BED4zcUQAxpZUJHs
+iEHfCjC0h+ODIRBjm1lNMEKDc+Ocwe2yeXH1vestoES8boMEx3Kx7Hp8wyMl+F9+
+l70pSmJZ
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_PLAIN: &str = r#"-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIND23LMexciQ2zaE0Khz4ezB2f0ppC8cy2ZDUoa/b1no
+-----END PRIVATE KEY-----
+"#;
+
+    const TEST_RSA_PKCS8_PLAIN: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDBX2HUg7c/rp/d
+FXzY5OktXPHRSdsASArZjJhjZsHj7JdGugkUIiddjMnCT/Vbj8n4xNCwVObZ5lsa
+GoO/4dQ4zunyt2hxtQrs64tUpSmZ970VvitV5BiiRlTcK0y4kwuI8RFgupcESOIb
+oEnDe/lF17+XCVzCAuX0Y2PArordAEeebjPr+FNKsr+ACCueMMz8AZdYFNV/hWOR
+NdUPwNaoCpr+UeDMJlWy9EbPSHClJ8O8wy/AwZsXrnOhe5kPewEPMOh7ivQ/memf
+Szg+uuNOlXfIjhudMpjdNtR+/8FhSmFXxUsAaM77xeOXyaQsdo64tZoHYZ+yE9kx
+SOIJju2PAgMBAAECggEAAleFeuPl4VhCW/r8vWNRIAYEpBxVxSdnAW+ukGGegbdy
+gfffahMbaldTdQF8slFHyM+Yl9Iam5/3d+KQHul9JWHIIb+vFm8MkblgJ7QtkICy
+FXEHDrq89TyOnleXgPkmH7a/sNROeOeDD+kwi4Gh9ekUSzl6gJtolCQFNMB7mQwr
+tTMkfOKYgEpal8ZEVy9iPukEIJRgMaXStlHKXImJ8PNIoKZmyct4G1OgZxBe/chV
+4DU0gDZUYFuXGGZ62/tx1cO5nm1T8Ui8tsGrQmjKGs7tL2uhuHES9UaXxJLgO3M1
+/pujwvyaxbEED3r02K6E+cw0ioky6A+W3f6Whn8OiQKBgQDz7tHQdtADvPJ8ORHr
+dLckMkbgH9XzoXJ44lkJwr+bELZgajVZUo43QnhSFpw1Y9bq122CnVqIdSVDvTNe
+sjxoTeaA6yu8BfBADs81nKgrciwwedh5fTiwHRsHoGbD14gAQeN4q0KvxFSqMGCt
+qBqp66jbooMqThVJWtQXorhgOQKBgQDK8EOQovak3rkbmHsRWDxVo54P4yiacxT2
+LxqAjzCe79uz6EC0sj735a86+UD4FcOnFOpdTdbN59xJ2/f19zlNLlJw7txwgS0p
+nWQ75BTPaDjmTfZSVkswd54PY1dJfOiFdj77IBoavArVUi5yEd5HM9EwuJ6lfopw
+O+jViM6sBwKBgBlVFekGTbf1qWEJNDk1l8dkiUPBSqDQhWjUaNbAqNFbvPTqUrwB
+/M70UjaELpjE047z7GWCHeLJ96K/RVRyQh+651NAGPyfyUF9yDsTF8vbQYePP9Hu
+FTME8sep+sIf4fnU3eCsOHK0eu5ps8CVEp/O32xfxitgjIlfq2MA/RDRAoGBAKXZ
+Gu5+L+FnX5Hs2E7BdHVshMVpGIq4mB3lOtxrqQmK7lsl6JODxDAllkI052KXrtDC
+KBJehbi6zu3RheCOzVaFD7zZiG+tMfJ7fSnw6QzjmPSmLDL38PTIHPVoczJMkV5Y
+13m1r3+/w364bdqtPaGk+EW/629Gbe7xFwRDjNtLAoGBALnTozXddp5QhLhirizW
+uqdoh17hsZ3ortdwe4KBZDm84kUWH8mAg41eHRUInkqALAh6sJE9RTLeZhnScQ6I
+fc/pnKIB11rU8lGd+BgMhZI1cKXFt7eK+vL2wT2zwbYbXcQ7w4tCyDqSVGaokm70
+f5BKZrRSCCnV9aTHSNvYFJki
+-----END PRIVATE KEY-----
+"#;
+
+    const TEST_EC_PKCS8_PLAIN: &str = r#"-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg/YSJyEkNxX1Juuqg
+mGXsFfStA4EK0zzZ28Y/Z6LLfzihRANCAAQnBg2TqXsc322kIh+trfBneYIprfyG
+KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
+-----END PRIVATE KEY-----
+"#;
+
     fn temp_key_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("npp-sftp-key-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1214,6 +1356,271 @@ UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
         assert!(error.contains("wrong passphrase"), "{error}");
         assert!(!error.contains("wrong-secret-phrase"), "{error}");
         assert!(!error.contains("testpass"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_legacy_encrypted_pem_private_keys() {
+        let dir = temp_key_dir("legacy-pem");
+        let rsa = write_temp_key(&dir, "rsa_aes256.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let ec256 = write_temp_key(&dir, "ec_aes128.pem", TEST_EC_PEM_ENCRYPTED_AES128);
+        let ec384 = write_temp_key(&dir, "ec_des3.pem", TEST_EC384_PEM_ENCRYPTED_DES3);
+
+        let key = load_client_key(rsa.to_str().unwrap(), Some("testpass")).unwrap();
+        assert!(key.algorithm().is_rsa());
+
+        let key = load_client_key(ec256.to_str().unwrap(), Some("testpass")).unwrap();
+        assert!(matches!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256
+            }
+        ));
+
+        let key = load_client_key(ec384.to_str().unwrap(), Some("testpass")).unwrap();
+        assert!(matches!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP384
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_encrypted_pkcs8_pem_private_keys() {
+        let dir = temp_key_dir("pkcs8-encrypted");
+        let fixtures = [
+            ("pbkdf2_sha256.pem", TEST_ED25519_PKCS8_ENCRYPTED),
+            ("pbkdf2_sha1.pem", TEST_ED25519_PKCS8_ENCRYPTED_SHA1),
+            ("scrypt.pem", TEST_ED25519_PKCS8_ENCRYPTED_SCRYPT),
+        ];
+        for (name, fixture) in fixtures {
+            let path = write_temp_key(&dir, name, fixture);
+            let key = load_client_key(path.to_str().unwrap(), Some("testpass")).unwrap();
+            assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_unencrypted_pkcs8_pem_private_keys() {
+        let dir = temp_key_dir("pkcs8-plain");
+        let ed = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_PLAIN);
+        let rsa = write_temp_key(&dir, "rsa.pem", TEST_RSA_PKCS8_PLAIN);
+        let ec = write_temp_key(&dir, "ec.pem", TEST_EC_PKCS8_PLAIN);
+
+        let key = load_client_key(ed.to_str().unwrap(), None).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        let key = load_client_key(rsa.to_str().unwrap(), None).unwrap();
+        assert!(key.algorithm().is_rsa());
+        let key = load_client_key(ec.to_str().unwrap(), None).unwrap();
+        assert!(matches!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256
+            }
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_pem_and_pkcs8_keys_directly() {
+        let path = Path::new("key.pem");
+        let key = load_pem_key(path, TEST_ED25519_PKCS8_PLAIN, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        let key = load_pem_key(path, TEST_RSA_PKCS8_PLAIN, None)
+            .unwrap()
+            .unwrap();
+        assert!(key.algorithm().is_rsa());
+        let key = load_pem_key(path, TEST_EC_PKCS8_PLAIN, None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256
+            }
+        ));
+        let key = load_pem_key(path, TEST_RSA_PEM_ENCRYPTED_AES256, Some("testpass"))
+            .unwrap()
+            .unwrap();
+        assert!(key.algorithm().is_rsa());
+        assert!(load_pem_key(path, "not a PEM key", None).unwrap().is_none());
+    }
+
+    #[test]
+    fn requires_passphrase_for_encrypted_pem_keys_without_leaking_it() {
+        let dir = temp_key_dir("pem-missing-passphrase");
+        let legacy = write_temp_key(&dir, "rsa.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
+        for path in [&legacy, &pkcs8] {
+            for passphrase in [None, Some("")] {
+                let error = load_client_key(path.to_str().unwrap(), passphrase).unwrap_err();
+                assert!(error.contains("passphrase-protected"), "{error}");
+                assert!(error.contains("passphrase"), "{error}");
+                assert!(!error.contains("testpass"), "{error}");
+                assert!(!error.contains("super-secret"), "{error}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_wrong_passphrase_for_encrypted_pem_without_leaking_it() {
+        let dir = temp_key_dir("pem-wrong-passphrase");
+        let legacy = write_temp_key(&dir, "rsa.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
+        for path in [&legacy, &pkcs8] {
+            let error =
+                load_client_key(path.to_str().unwrap(), Some("wrong-secret-phrase")).unwrap_err();
+            assert!(error.contains("Failed to decrypt key file"), "{error}");
+            assert!(error.contains("wrong passphrase"), "{error}");
+            assert!(!error.contains("wrong-secret-phrase"), "{error}");
+            assert!(!error.contains("testpass"), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_and_unsupported_pem_private_keys() {
+        let dir = temp_key_dir("pem-invalid");
+        let cases = [
+            (
+                "missing_dek_info.pem",
+                r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+
+AAAA
+-----END RSA PRIVATE KEY-----
+"#,
+                "missing the DEK-Info header",
+            ),
+            (
+                "unsupported_cipher.pem",
+                r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-CBC,0011223344556677
+
+AAAA
+-----END RSA PRIVATE KEY-----
+"#,
+                "unsupported encrypted PEM cipher",
+            ),
+            (
+                "bad_iv.pem",
+                r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,0011
+
+AAAA
+-----END RSA PRIVATE KEY-----
+"#,
+                "invalid PEM DEK-Info IV",
+            ),
+            (
+                "bad_proc_type.pem",
+                r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,MIC-ONLY
+DEK-Info: AES-128-CBC,00112233445566778899aabbccddeeff
+
+AAAA
+-----END RSA PRIVATE KEY-----
+"#,
+                "Proc-Type",
+            ),
+            (
+                "bad_base64.pem",
+                r#"-----BEGIN RSA PRIVATE KEY-----
+!!!!
+-----END RSA PRIVATE KEY-----
+"#,
+                "not valid base64",
+            ),
+            (
+                "missing_end.pem",
+                r#"-----BEGIN PRIVATE KEY-----
+AAAA
+"#,
+                "missing its end marker",
+            ),
+            (
+                "unsupported_label.pem",
+                r#"-----BEGIN CERTIFICATE-----
+AAAA
+-----END CERTIFICATE-----
+"#,
+                "unsupported PEM private key label",
+            ),
+            (
+                "invalid_encrypted_pkcs8.pem",
+                r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+AAAA
+-----END ENCRYPTED PRIVATE KEY-----
+"#,
+                "invalid encrypted PKCS#8 private key",
+            ),
+            (
+                "invalid_pkcs8.pem",
+                r#"-----BEGIN PRIVATE KEY-----
+AAAA
+-----END PRIVATE KEY-----
+"#,
+                "invalid private key data",
+            ),
+        ];
+        for (name, contents, expected) in cases {
+            let path = write_temp_key(&dir, name, contents);
+            let error = load_client_key(path.to_str().unwrap(), Some("super-secret-passphrase"))
+                .unwrap_err();
+            assert!(error.contains(expected), "{name}: {error}");
+            assert!(
+                !error.contains("super-secret-passphrase"),
+                "{name}: {error}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_rejects_wrong_pem_passphrase_before_network_without_leaking_secrets() {
+        let dir = temp_key_dir("connect-pem-encrypted");
+        let encrypted = write_temp_key(&dir, "rsa.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let conn = RemoteConnection {
+            name: "encrypted-pem-key".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "sftp".to_string(),
+            key_path: encrypted.to_str().unwrap().to_string(),
+            key_passphrase: "wrong-secret-phrase".to_string(),
+            use_ssh_agent: false,
+        };
+        let error = match SftpSession::connect(&conn) {
+            Ok(_) => panic!("connect must fail before opening a network connection"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Failed to decrypt key file"), "{error}");
+        assert!(!error.contains("wrong-secret-phrase"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+
+        let no_passphrase = RemoteConnection {
+            key_passphrase: String::new(),
+            ..conn
+        };
+        let error = match SftpSession::connect(&no_passphrase) {
+            Ok(_) => panic!("connect must fail before opening a network connection"),
+            Err(error) => error,
+        };
+        assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
