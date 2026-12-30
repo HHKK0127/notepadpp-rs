@@ -1151,6 +1151,12 @@ pub struct LexState {
     /// keyword/command checking was disabled (`echo`, `set`, ...), so this
     /// line continues in default-text mode.
     pub batch_continued_line: bool,
+    /// Batch: a `set` command's first assignment `=` is still pending and
+    /// must be highlighted as an operator (`LexBatch` `isNotAssigned`).
+    /// Carried across `^` continuation lines; cleared when the assignment is
+    /// consumed, another command/operator starts, `==` is seen, or the logical
+    /// line ends without a continuation.
+    pub batch_set_assignment: bool,
     /// CMake: inside a bracket comment `#[[...]]` / `#[=[...]=]`; the value
     /// is the number of `=` characters in the opening delimiter (arbitrary
     /// length; CMake brackets do not nest).
@@ -1264,6 +1270,7 @@ impl LexState {
         self.toml_trim_indent = false;
         self.in_make_define = false;
         self.batch_continued_line = false;
+        self.batch_set_assignment = false;
         self.cmake_bracket_comment = None;
         self.cmake_comment_continue = false;
         self.powershell_here_quote = None;
@@ -8283,12 +8290,14 @@ impl Lexer {
         let mut tokens = Vec::new();
         if end == 0 {
             state.batch_continued_line = false;
+            state.batch_set_assignment = false;
             return (tokens, state);
         }
         let lower: Vec<char> = chars.iter().map(|ch| ch.to_ascii_lowercase()).collect();
         let mut continue_processing = !state.batch_continued_line;
+        let mut is_not_assigned = state.batch_continued_line && state.batch_set_assignment;
         state.batch_continued_line = false;
-        let mut is_not_assigned = false;
+        state.batch_set_assignment = false;
 
         let mut offset = skip_batch_space(&chars, 0, end);
         let mut cmd_loc = offset;
@@ -8540,6 +8549,7 @@ impl Lexer {
                         );
                     }
                     offset = word_start + 2;
+                    is_not_assigned = false;
                 } else if first == '|'
                     && !(batch_is_escaped(&chars, word_start)
                         || batch_text_quoted(&chars, word_start))
@@ -8548,6 +8558,7 @@ impl Lexer {
                     push_batch_token(&mut tokens, word_start, word_start + 1, TokenKind::Operator);
                     offset = word_start + 1;
                     continue_processing = true;
+                    is_not_assigned = false;
                 } else {
                     if matches!(first, '>' | ')' | '(' | '&')
                         && !(!continue_processing
@@ -8588,6 +8599,7 @@ impl Lexer {
         if !continue_processing {
             state.batch_continued_line = batch_is_continuation(&chars);
         }
+        state.batch_set_assignment = state.batch_continued_line && is_not_assigned;
         (tokens, state)
     }
     /// Tokenize one CMake line following Lexilla's `LexCmake` token classes.
@@ -25109,6 +25121,100 @@ mod tests {
     }
 
     #[test]
+    fn batch_set_assignment_spans_continuations() {
+        let batch = lexer("batch");
+
+        // A pending `set` assignment is carried to the continued line, where
+        // its first `=` is highlighted as an operator.
+        let (tokens, state) = batch.tokenize_line("set VAR^", LexState::default());
+        assert_eq!(
+            token_texts("set VAR^", &tokens),
+            vec![(TokenKind::Keyword, "set".to_string())]
+        );
+        assert!(state.batch_continued_line);
+        assert!(state.batch_set_assignment);
+        let (tokens, state) = batch.tokenize_line("=value", state);
+        assert_eq!(
+            token_texts("=value", &tokens),
+            vec![(TokenKind::Operator, "=".to_string())]
+        );
+        assert!(!state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+
+        // Once consumed on the first line, a later `=` on the continued line
+        // stays default text.
+        let (tokens, state) = batch.tokenize_line("set VAR=^", LexState::default());
+        assert_eq!(
+            token_texts("set VAR=^", &tokens),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+            ]
+        );
+        assert!(state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+        let (tokens, state) = batch.tokenize_line("=more", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+        assert!(!state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+
+        // Multiple continuation lines keep the pending assignment.
+        let (_, state) = batch.tokenize_line("set VAR^", LexState::default());
+        let (tokens, state) = batch.tokenize_line("  ^", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+        assert!(state.batch_continued_line);
+        assert!(state.batch_set_assignment);
+        let (tokens, _) = batch.tokenize_line("=value", state);
+        assert_eq!(
+            token_texts("=value", &tokens),
+            vec![(TokenKind::Operator, "=".to_string())]
+        );
+
+        // A continuation from a non-`set` command does not create an
+        // assignment.
+        let (_, state) = batch.tokenize_line("echo one ^", LexState::default());
+        let (tokens, state) = batch.tokenize_line("=two", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+        assert!(!state.batch_set_assignment);
+
+        // Without a `^` continuation the pending state is cleared and does not
+        // leak into the next line.
+        let (_, state) = batch.tokenize_line("set VAR", LexState::default());
+        assert!(!state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+        let (tokens, _) = batch.tokenize_line("=value", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+
+        // `==` clears the pending assignment state as well.
+        let (_, state) = batch.tokenize_line("set VAR ==^", LexState::default());
+        assert!(state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+        let (tokens, _) = batch.tokenize_line("=value", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+
+        // Another command (`&`) clears the pending assignment state.
+        let (_, state) = batch.tokenize_line("set VAR^", LexState::default());
+        let (tokens, state) = batch.tokenize_line("& echo x=1", state);
+        assert_eq!(
+            token_texts("& echo x=1", &tokens),
+            vec![
+                (TokenKind::Operator, "&".to_string()),
+                (TokenKind::Keyword, "echo".to_string()),
+            ]
+        );
+        assert!(!state.batch_set_assignment);
+
+        // An empty line ends the continuation and clears the assignment state.
+        let (_, state) = batch.tokenize_line("set VAR^", LexState::default());
+        let (tokens, state) = batch.tokenize_line("", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+        assert!(!state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
+        let (tokens, _) = batch.tokenize_line("=value", state);
+        assert!(tokens.is_empty(), "{tokens:?}");
+    }
+
+    #[test]
     fn batch_styles_resolve() {
         let styles = crate::style::StyleTable::embedded();
         let batch = styles.lexer("batch").expect("batch style table");
@@ -25442,10 +25548,12 @@ mod tests {
     fn batch_state_resets_for_embedded_markup() {
         let mut state = LexState {
             batch_continued_line: true,
+            batch_set_assignment: true,
             ..LexState::default()
         };
         state.reset_embedded_code_state();
         assert!(!state.batch_continued_line);
+        assert!(!state.batch_set_assignment);
     }
 
     #[test]

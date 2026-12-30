@@ -615,7 +615,13 @@
   set / choice の既定テキスト扱いを色分けする。行末 ^ の継続は
   LexState::batch_continued_line で次行へ持ち越す。バッチのスタイル表に STRING / NUMBER
   が無いため文字列・数値は上流同様 DEFAULT のまま。set の代入状態（直後の = 判定）は
-  行内のみで保持し、複数行継続をまたぐ状態は未対応
+  LexState::batch_set_assignment で行末 ^ の継続行へ持ち越し、継続行の最初の = を
+  OPERATOR にする。上流 LexBatch は isNotAssigned を Lex() の関数スコープで保持し、
+  ^ 継続を特別扱いせず continueProcessing だけを IsContinuation() で継続行へ引き継ぐ
+  ため、継続なしの行をまたいでも isNotAssigned が残る。本移植は継続行に限定して
+  持ち越し、= の消費・==・& / | / > / ) / ( の別コマンド/演算子・継続なしの行末・
+  空行・reset_embedded_code_state で解除する（上流が == や | で解除しない点も含め
+  本移植の改善）
 - CMake: LexerKind::Cmake / tokenize_cmake を追加し、instre1 のコマンド
   （大文字小文字無視、COMMAND）、instre2 のパラメータ（大文字小文字区別、PARAMETER）、
   type1 のユーザー定義語（USER DEFINED）、if/elseif/else/endif（IFDEF）、
