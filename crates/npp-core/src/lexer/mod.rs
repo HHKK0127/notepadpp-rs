@@ -7822,8 +7822,9 @@ impl Lexer {
     /// doubling it (`""`), character literals `'x'` use the `STRING` style,
     /// and an unterminated string is `STRING EOL` with no carry-over.
     /// Numbers use the upstream wide continuation set (including `#` for
-    /// based literals) plus signed decimal exponents. Words match
-    /// case-insensitively against `instre1`/`instre2`/`type1`..`type5`.
+    /// based literals), so a sign ends the `NUMBER` token and `1.0e-3`
+    /// splits into `1.0e`, `-`, `3`. Words match case-insensitively against
+    /// `instre1`/`instre2`/`type1`..`type5`.
     /// Extended identifiers `\...\` stay identifiers, and every operator
     /// character is emitted individually (so `<<...>>` and `?` are plain
     /// operators, matching upstream).
@@ -11627,30 +11628,16 @@ fn is_vhdl_operator(ch: char) -> bool {
 }
 
 /// Scan a VHDL number starting at `start` (a digit or `.` followed by a
-/// digit). Like upstream it keeps alphanumerics, `.`, `_` and `#` (for
-/// `16#FF#` based literals). Signed decimal exponents (`1.0e-3`) are
-/// accepted as a small extension over upstream.
+/// digit). Upstream keeps the `NUMBER` state while `IsAWordChar` is true
+/// (alphanumeric, `.`, `_`) or the character is `#` (for `16#FF#` based
+/// literals); `+` and `-` always terminate the number, so signed exponents
+/// such as `1.0e-3` split into `1.0e`, `-`, `3` just like upstream.
 fn scan_vhdl_number(chars: &[char], start: usize) -> usize {
     let n = chars.len();
     let mut j = start;
-    let mut has_hash = false;
     while j < n {
         let ch = chars[j];
-        if ch == '#' {
-            has_hash = true;
-            j += 1;
-            continue;
-        }
-        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
-            j += 1;
-            continue;
-        }
-        if !has_hash
-            && matches!(ch, '+' | '-')
-            && j > start
-            && matches!(chars[j - 1], 'e' | 'E')
-            && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())
-        {
+        if ch == '#' || ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
             j += 1;
             continue;
         }
@@ -31111,7 +31098,7 @@ mod tests {
     fn vhdl_numbers() {
         let vhdl = lexer("vhdl");
         for line in [
-            "42", "3.14", ".5", "16#FF#", "16#ff#", "2#1010#", "1.0e-3", "1E+5",
+            "42", "3.14", ".5", "16#FF#", "16#ff#", "2#1010#", "1.0e3", "1e3", "1e34",
         ] {
             assert_eq!(
                 tokens_of(&vhdl, line),
@@ -31119,16 +31106,27 @@ mod tests {
                 "{line}"
             );
         }
-        // A based literal does not absorb a following signed exponent-like
-        // `+1`.
-        assert_eq!(
-            tokens_of(&vhdl, "16#FE+1"),
-            vec![
-                (TokenKind::Number, "16#FE".to_string()),
-                (TokenKind::Operator, "+".to_string()),
-                (TokenKind::Number, "1".to_string()),
-            ]
-        );
+        // Upstream's NUMBER state stops at `+`/`-` (IsAWordChar or `#` only),
+        // so a signed exponent splits into NUMBER, OPERATOR and NUMBER.
+        for (line, number, sign, exponent) in [
+            ("1.0e-3", "1.0e", "-", "3"),
+            ("1.0e+3", "1.0e", "+", "3"),
+            ("1e-3", "1e", "-", "3"),
+            ("1e+3", "1e", "+", "3"),
+            ("1e-34", "1e", "-", "34"),
+            ("1E+5", "1E", "+", "5"),
+            ("16#FE+1", "16#FE", "+", "1"),
+        ] {
+            assert_eq!(
+                tokens_of(&vhdl, line),
+                vec![
+                    (TokenKind::Number, number.to_string()),
+                    (TokenKind::Operator, sign.to_string()),
+                    (TokenKind::Number, exponent.to_string()),
+                ],
+                "{line}"
+            );
+        }
         assert_eq!(
             tokens_of(&vhdl, "1+2"),
             vec![

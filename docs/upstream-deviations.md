@@ -903,7 +903,8 @@
   （STRING、"" エスケープ、未終端は STRING EOL で複数行へ持ち越さない）、'x' 文字
   リテラル（上流同様 STRING）、属性 '（tick は既定色で event 等は type1 の ATTRIBUTE、
   '('x') の曖昧 tick 判定を含む）、数値（NUMBER、16#FF# / 2#1010# 等の基数付き、
-  小数、指数）、大文字小文字無視の instre1（INSTRUCTION）/ instre2（STD OPERATOR）/
+  小数、指数。上流同様に指数の符号で数値を分割し 1.0e-3 は NUMBER 1.0e / OPERATOR -
+  / NUMBER 3）、大文字小文字無視の instre1（INSTRUCTION）/ instre2（STD OPERATOR）/
   type1（ATTRIBUTE）/ type2（STD FUNCTION）/ type3（STD PACKAGE）/ type4（STD TYPE）/
   type5（USER DEFINE）、識別子（IDENTIFIER、. で終了）、\...\ 拡張識別子（閉じ \ または
   行末まで IDENTIFIER）、演算子（OPERATOR、1 文字ずつ。<<...>> 外部名と ? は上流同様に
@@ -911,9 +912,8 @@
   reset_embedded_code_state でクリアする。TokenKind に CommentLineBang を追加し、
   style_names() を COMMENT LINE BANG へ解決させる。npp-ui::markdown_preview の
   フォールバック色にも追加する。
-  残差: 上流の折りたたみ（fold）は対象外。上流は指数の符号で数値を分割するが、本移植は
-  1.0e-3 のような符号付き 1 桁指数を数値に含める（基数付き 16#FE+1 は分割する）。
-  ブロックコメント開始直後の /*/ は上流同様に */ の重なりを認める。
+  残差: 上流の折りたたみ（fold）は対象外のみ（符号付き指数の数値・演算子・数値への分割と、
+  ブロックコメント開始直後の /*/ で */ の重なりを認める挙動は上流を再現済み）。
 - Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs.rs の KIND_OVERRIDES で
   割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
   の COMMENT BOX 継続、#~ の BLOCK COMMENT、末尾奇数バックスラッシュによる
@@ -1055,7 +1055,7 @@
   Erlang は折りたたみを未対応とし、@ を複数含む引用アトムやノード名、
   foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする（単独の
   + / -、符号付き指数、コメントの @... 検出は上流の挙動を再現済み）。
-  VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
+  VHDL は折りたたみを未対応とする（符号付き指数は上流同様に数値・演算子・数値へ分割）。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
   Verilog は折りたたみ、レクサープロパティによるプリプロセッサ追跡の切替、wordlist 5 の
