@@ -83,6 +83,8 @@ pub enum TokenKind {
     Comment,
     /// A line comment.
     CommentLine,
+    /// A VHDL `--!` line comment (`COMMENT LINE BANG`).
+    CommentLineBang,
     /// A documentation comment.
     CommentDoc,
     /// A regular-expression literal (JavaScript / TypeScript).
@@ -496,6 +498,7 @@ impl TokenKind {
                 "DEFAULT COMMENT",
             ],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
+            TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
@@ -1114,6 +1117,8 @@ pub struct LexState {
     pub fortran_string: Option<char>,
     /// Erlang: active multi-line quoted literal, if any.
     pub erlang_quote: Option<ErlangQuoteState>,
+    /// VHDL: inside a `/* ... */` block comment that continues on this line.
+    pub vhdl_block_comment: bool,
 }
 
 impl LexState {
@@ -1174,6 +1179,7 @@ impl LexState {
         self.fortran_continued_line = false;
         self.fortran_string = None;
         self.erlang_quote = None;
+        self.vhdl_block_comment = false;
     }
 }
 
@@ -1225,6 +1231,10 @@ pub enum LexerKind {
     /// Erlang: comments, atoms, variables, macros, records, numbers, strings,
     /// characters, directives and function/module/node names.
     Erlang,
+    /// VHDL: `--` / `--!` / `/* ... */` comments, strings, character
+    /// literals, based/suffixed numbers, keyword classes, extended
+    /// identifiers and operators.
+    Vhdl,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1350,7 +1360,7 @@ impl Lexer {
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
         let case_ignored = matches!(
             language.name(),
-            "php" | "batch" | "vb" | "fortran" | "fortran77"
+            "php" | "batch" | "vb" | "fortran" | "fortran77" | "vhdl"
         );
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
@@ -1602,6 +1612,7 @@ impl Lexer {
             LexerKind::Fortran => self.tokenize_fortran(line, state),
             LexerKind::Lua => self.tokenize_lua(line, state),
             LexerKind::Erlang => self.tokenize_erlang(line, state),
+            LexerKind::Vhdl => self.tokenize_vhdl(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -6763,6 +6774,158 @@ impl Lexer {
         }
     }
 
+    /// Tokenize one line of VHDL following Lexilla's `LexVHDL`.
+    ///
+    /// `--` starts a `COMMENT` line comment, `--!` a `COMMENT LINE BANG`
+    /// comment, and `/* ... */` a `COMMENT BLOCK` comment carried across
+    /// lines by [`LexState::vhdl_block_comment`]. Strings escape `"` by
+    /// doubling it (`""`), character literals `'x'` use the `STRING` style,
+    /// and an unterminated string is `STRING EOL` with no carry-over.
+    /// Numbers use the upstream wide continuation set (including `#` for
+    /// based literals) plus signed decimal exponents. Words match
+    /// case-insensitively against `instre1`/`instre2`/`type1`..`type5`.
+    /// Extended identifiers `\...\` stay identifiers, and every operator
+    /// character is emitted individually (so `<<...>>` and `?` are plain
+    /// operators, matching upstream).
+    fn tokenize_vhdl(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+
+        if state.vhdl_block_comment {
+            if let Some(close) = find_vhdl_block_comment_end(&chars, 0) {
+                tokens.push(Token::new(0, close, TokenKind::CommentBlock));
+                state.vhdl_block_comment = false;
+                i = close;
+            } else {
+                if n > 0 {
+                    tokens.push(Token::new(0, n, TokenKind::CommentBlock));
+                }
+                return (tokens, state);
+            }
+        }
+
+        while i < n {
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            if ch == '-' && chars.get(i + 1) == Some(&'-') {
+                let kind = if chars.get(i + 2) == Some(&'!') {
+                    TokenKind::CommentLineBang
+                } else {
+                    TokenKind::Comment
+                };
+                tokens.push(Token::new(i, n, kind));
+                break;
+            }
+            if ch == '/' && chars.get(i + 1) == Some(&'*') {
+                // Upstream can match the `*/` over the opening `*`.
+                if let Some(close) = find_vhdl_block_comment_end(&chars, i + 1) {
+                    tokens.push(Token::new(i, close, TokenKind::CommentBlock));
+                    i = close;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::CommentBlock));
+                    state.vhdl_block_comment = true;
+                    break;
+                }
+                continue;
+            }
+            if ch == '"' {
+                let (end, closed) = scan_vhdl_string(&chars, i);
+                let kind = if closed {
+                    TokenKind::String
+                } else {
+                    TokenKind::StringEol
+                };
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                continue;
+            }
+            if ch == '\'' {
+                // `'x'` is a character literal unless upstream's ambiguous
+                // tick before `'('x')` (chNext == '(' && relative 4 == '\'').
+                if chars.get(i + 2) == Some(&'\'')
+                    && (chars.get(i + 1) != Some(&'(') || chars.get(i + 4) != Some(&'\''))
+                {
+                    tokens.push(Token::new(i, i + 3, TokenKind::String));
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == '\\' {
+                // Extended identifier ends at the closing `\` or line end.
+                let mut end = i + 1;
+                while end < n && chars[end] != '\\' {
+                    end += 1;
+                }
+                if end < n {
+                    end += 1;
+                }
+                tokens.push(Token::new(i, end, TokenKind::Identifier));
+                i = end;
+                continue;
+            }
+            let number_start = ch.is_ascii_digit()
+                || (ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()));
+            if number_start {
+                let end = scan_vhdl_number(&chars, i);
+                tokens.push(Token::new(i, end, TokenKind::Number));
+                i = end;
+                continue;
+            }
+            if is_vhdl_word_start(ch) {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && is_vhdl_word_char(chars[j]) {
+                    j += 1;
+                }
+                let word = chars[start..j]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                tokens.push(Token::new(start, j, self.classify_vhdl_word(&word)));
+                i = j;
+                continue;
+            }
+            if is_vhdl_operator(ch) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
+
+    /// Classify a lowercased VHDL word using upstream's keyword-list order.
+    fn classify_vhdl_word(&self, word: &str) -> TokenKind {
+        if self.keywords.contains(word) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(word) {
+            TokenKind::Keyword2
+        } else if self.types.contains(word) {
+            TokenKind::Type
+        } else if self.types2.contains(word) {
+            TokenKind::Type2
+        } else if self.types3.contains(word) {
+            TokenKind::Type3
+        } else if self.types4.contains(word) {
+            TokenKind::Type4
+        } else if self.types5.contains(word) {
+            TokenKind::Type5
+        } else {
+            TokenKind::Identifier
+        }
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -9290,6 +9453,112 @@ fn scan_erlang_number(chars: &[char], start: usize) -> (usize, TokenKind) {
         }
     }
     (j, TokenKind::Number)
+}
+
+/// Whether `ch` starts a VHDL identifier (upstream `IsAWordStart`).
+fn is_vhdl_word_start(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether `ch` continues a VHDL identifier (upstream `IsAWordChar` without
+/// the dot, which terminates identifiers in `LexVHDL`).
+fn is_vhdl_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether `ch` is a VHDL operator (upstream `isoperator`).
+fn is_vhdl_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Scan a VHDL number starting at `start` (a digit or `.` followed by a
+/// digit). Like upstream it keeps alphanumerics, `.`, `_` and `#` (for
+/// `16#FF#` based literals). Signed decimal exponents (`1.0e-3`) are
+/// accepted as a small extension over upstream.
+fn scan_vhdl_number(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let mut j = start;
+    let mut has_hash = false;
+    while j < n {
+        let ch = chars[j];
+        if ch == '#' {
+            has_hash = true;
+            j += 1;
+            continue;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
+            j += 1;
+            continue;
+        }
+        if !has_hash
+            && matches!(ch, '+' | '-')
+            && j > start
+            && matches!(chars[j - 1], 'e' | 'E')
+            && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit())
+        {
+            j += 1;
+            continue;
+        }
+        break;
+    }
+    j
+}
+
+/// Scan a VHDL double-quoted string starting at `start`; `""` is an escaped
+/// quote. Returns the end index and whether the string closed on this line.
+fn scan_vhdl_string(chars: &[char], start: usize) -> (usize, bool) {
+    let n = chars.len();
+    let mut j = start + 1;
+    while j < n {
+        if chars[j] == '"' {
+            if chars.get(j + 1) == Some(&'"') {
+                j += 2;
+                continue;
+            }
+            return (j + 1, true);
+        }
+        j += 1;
+    }
+    (n, false)
+}
+
+/// Find the end (just past `*/`) of a VHDL block comment starting the search
+/// at `start`.
+fn find_vhdl_block_comment_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j + 1 < n {
+        if chars[j] == '*' && chars[j + 1] == '/' {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -25731,6 +26000,283 @@ mod tests {
     }
 
     #[test]
+    fn vhdl_comments() {
+        let vhdl = lexer("vhdl");
+        assert_eq!(
+            lexer_kind(Language::from_name("vhdl")),
+            Some(LexerKind::Vhdl)
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "-- note"),
+            vec![(TokenKind::Comment, "-- note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "  --! bang"),
+            vec![(TokenKind::CommentLineBang, "--! bang".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "signal -- trailing"),
+            vec![
+                (TokenKind::Keyword, "signal".to_string()),
+                (TokenKind::Comment, "-- trailing".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "a /* block */ b"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::CommentBlock, "/* block */".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "/**/x"),
+            vec![
+                (TokenKind::CommentBlock, "/**/".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn vhdl_strings_characters_and_identifiers() {
+        let vhdl = lexer("vhdl");
+        for line in [r#""hello""#, r#""a""b""#, r#""""#] {
+            assert_eq!(
+                tokens_of(&vhdl, line),
+                vec![(TokenKind::String, line.to_string())],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&vhdl, r#""a" "b""#),
+            vec![
+                (TokenKind::String, r#""a""#.to_string()),
+                (TokenKind::String, r#""b""#.to_string()),
+            ]
+        );
+        for line in ["'x'", "'0'", "'('"] {
+            assert_eq!(
+                tokens_of(&vhdl, line),
+                vec![(TokenKind::String, line.to_string())],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&vhdl, "\"unterminated"),
+            vec![(TokenKind::StringEol, "\"unterminated".to_string())]
+        );
+        // An attribute tick is left unstyled and the attribute word comes
+        // from `type1`.
+        assert_eq!(
+            tokens_of(&vhdl, "sig'event"),
+            vec![
+                (TokenKind::Identifier, "sig".to_string()),
+                (TokenKind::Type, "event".to_string()),
+            ]
+        );
+        // Ambiguous `'('x')`: the first tick stays a tick and `'x'` is a
+        // character literal.
+        assert_eq!(
+            tokens_of(&vhdl, "foo'('x')"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::String, "'x'".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        // Extended identifiers keep everything up to `\` or line end.
+        assert_eq!(
+            tokens_of(&vhdl, r"\my id\"),
+            vec![(TokenKind::Identifier, r"\my id\".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, r"\open"),
+            vec![(TokenKind::Identifier, r"\open".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "my_sig_1"),
+            vec![(TokenKind::Identifier, "my_sig_1".to_string())]
+        );
+    }
+
+    #[test]
+    fn vhdl_numbers() {
+        let vhdl = lexer("vhdl");
+        for line in [
+            "42", "3.14", ".5", "16#FF#", "16#ff#", "2#1010#", "1.0e-3", "1E+5",
+        ] {
+            assert_eq!(
+                tokens_of(&vhdl, line),
+                vec![(TokenKind::Number, line.to_string())],
+                "{line}"
+            );
+        }
+        // A based literal does not absorb a following signed exponent-like
+        // `+1`.
+        assert_eq!(
+            tokens_of(&vhdl, "16#FE+1"),
+            vec![
+                (TokenKind::Number, "16#FE".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "1+2"),
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn vhdl_keywords_operators_and_external_names() {
+        let vhdl = lexer("vhdl");
+        assert_eq!(
+            tokens_of(&vhdl, "signal SIGNAL and AND"),
+            vec![
+                (TokenKind::Keyword, "signal".to_string()),
+                (TokenKind::Keyword, "SIGNAL".to_string()),
+                (TokenKind::Keyword2, "and".to_string()),
+                (TokenKind::Keyword2, "AND".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "event rising_edge ieee std_logic boolean"),
+            vec![
+                (TokenKind::Type, "event".to_string()),
+                (TokenKind::Type2, "rising_edge".to_string()),
+                (TokenKind::Type3, "ieee".to_string()),
+                (TokenKind::Type4, "std_logic".to_string()),
+                (TokenKind::Type4, "boolean".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vhdl, "a <= b;"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        // Upstream styles `?` and `<<...>>` as operator characters.
+        assert_eq!(
+            tokens_of(&vhdl, "? <<signal .x>>"),
+            vec![
+                (TokenKind::Operator, "?".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Keyword, "signal".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ">".to_string()),
+                (TokenKind::Operator, ">".to_string()),
+            ]
+        );
+        assert_eq!(tokens_of(&vhdl, "$ @ # `"), Vec::new());
+    }
+
+    #[test]
+    fn vhdl_multiline_block_comments_and_unterminated_input() {
+        let vhdl = lexer("vhdl");
+        let (tokens, state) = vhdl.tokenize_line("x /* open", LexState::default());
+        assert_eq!(
+            token_texts("x /* open", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::CommentBlock, "/* open".to_string()),
+            ]
+        );
+        assert!(state.vhdl_block_comment);
+
+        let (tokens, state) = vhdl.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.vhdl_block_comment);
+
+        let (tokens, state) = vhdl.tokenize_line("still comment", state);
+        assert_eq!(
+            token_texts("still comment", &tokens),
+            vec![(TokenKind::CommentBlock, "still comment".to_string())]
+        );
+        assert!(state.vhdl_block_comment);
+
+        let (tokens, state) = vhdl.tokenize_line("close */ signal", state);
+        assert_eq!(
+            token_texts("close */ signal", &tokens),
+            vec![
+                (TokenKind::CommentBlock, "close */".to_string()),
+                (TokenKind::Keyword, "signal".to_string()),
+            ]
+        );
+        assert!(!state.vhdl_block_comment);
+
+        // Strings do not carry across lines; an unterminated string ends as
+        // `STRING EOL` and resets the state.
+        let (tokens, state) = vhdl.tokenize_line("x \"open", LexState::default());
+        assert_eq!(
+            token_texts("x \"open", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::StringEol, "\"open".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        let (tokens, state) = vhdl.tokenize_line("/* open", LexState::default());
+        assert_eq!(
+            token_texts("/* open", &tokens),
+            vec![(TokenKind::CommentBlock, "/* open".to_string())]
+        );
+        assert!(state.vhdl_block_comment);
+    }
+
+    #[test]
+    fn vhdl_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let vhdl = table.lexer("vhdl").expect("vhdl styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::CommentLineBang, "COMMENT LINE BANG", 0x008080),
+            (TokenKind::CommentBlock, "COMMENT BLOCK", 0x008000),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::StringEol, "STRING EOL", 0x808080),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (TokenKind::Keyword, "INSTRUCTION", 0x0000FF),
+            (TokenKind::Keyword2, "STD OPERATOR", 0x0080C0),
+            (TokenKind::Type, "ATTRIBUTE", 0x8080FF),
+            (TokenKind::Type2, "STD FUNCTION", 0x0080FF),
+            (TokenKind::Type3, "STD PACKAGE", 0x800000),
+            (TokenKind::Type4, "STD TYPE", 0x8000FF),
+            (TokenKind::Type5, "USER DEFINE", 0xB5E71F),
+        ] {
+            let resolved = vhdl
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn vhdl_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            vhdl_block_comment: true,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert!(!state.vhdl_block_comment);
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
     fn comment_syntax_drives_lexer_family() {
         // Languages whose tokenizer is picked from their comment syntax.
         for name in [
@@ -25776,6 +26322,7 @@ mod tests {
             "coffeescript",
             "scheme",
             "d",
+            "vhdl",
         ] {
             let language = Language::from_name(name);
             assert!(

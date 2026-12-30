@@ -2502,6 +2502,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Operator2 => 0x808080,
         TokenKind::Continuation => 0x008000,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
+        TokenKind::CommentLineBang => 0x008080,
         TokenKind::Function => 0x95004A,
         TokenKind::Tag | TokenKind::TagEnd => 0x0000FF,
         TokenKind::Attribute | TokenKind::Important => 0xFF0000,
@@ -4072,6 +4073,10 @@ mod tests {
             0x3F5FBF
         );
         assert_eq!(fallback_token_color(TokenKind::CommentModule, 0), 0x3F5FBF);
+        assert_eq!(
+            fallback_token_color(TokenKind::CommentLineBang, 0),
+            0x008080
+        );
         assert_eq!(fallback_token_color(TokenKind::Atom, 0), 0x7F7F00);
         assert_eq!(fallback_token_color(TokenKind::AtomQuoted, 0), 0x7F7F00);
         assert_eq!(fallback_token_color(TokenKind::Record, 0), 0x7F7F00);

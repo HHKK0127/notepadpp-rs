@@ -750,6 +750,23 @@
   @ の切り詰め、foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする。
   未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
   字句スタイルで出力し erlang_quote を持ち越す
+- VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs.rs の KIND_OVERRIDES
+  で割り当てる。上流 LexVHDL に従い、-- 行コメント（COMMENT）、--! 行コメント
+  （COMMENT LINE BANG）、/* ... */ ブロックコメント（COMMENT BLOCK）、"..." 文字列
+  （STRING、"" エスケープ、未終端は STRING EOL で複数行へ持ち越さない）、'x' 文字
+  リテラル（上流同様 STRING）、属性 '（tick は既定色で event 等は type1 の ATTRIBUTE、
+  '('x') の曖昧 tick 判定を含む）、数値（NUMBER、16#FF# / 2#1010# 等の基数付き、
+  小数、指数）、大文字小文字無視の instre1（INSTRUCTION）/ instre2（STD OPERATOR）/
+  type1（ATTRIBUTE）/ type2（STD FUNCTION）/ type3（STD PACKAGE）/ type4（STD TYPE）/
+  type5（USER DEFINE）、識別子（IDENTIFIER、. で終了）、\...\ 拡張識別子（閉じ \ または
+  行末まで IDENTIFIER）、演算子（OPERATOR、1 文字ずつ。<<...>> 外部名と ? は上流同様に
+  演算子文字）を色分けする。/* ... */ は LexState::vhdl_block_comment で次行へ持ち越し、
+  reset_embedded_code_state でクリアする。TokenKind に CommentLineBang を追加し、
+  style_names() を COMMENT LINE BANG へ解決させる。npp-ui::markdown_preview の
+  フォールバック色にも追加する。
+  残差: 上流の折りたたみ（fold）は対象外。上流は指数の符号で数値を分割するが、本移植は
+  1.0e-3 のような符号付き 1 桁指数を数値に含める（基数付き 16#FE+1 は分割する）。
+  ブロックコメント開始直後の /*/ は上流同様に */ の重なりを認める。
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -780,7 +797,7 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/VHDL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
@@ -790,6 +807,7 @@
   Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Erlang は折りたたみを未対応とし、単独の + / -、符号付き指数、@... 検出の一部の
   上流の癖を単純化している。
+  VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
