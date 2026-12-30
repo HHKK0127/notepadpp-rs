@@ -126,6 +126,16 @@ pub(crate) fn slice_style_spans(spans: &[StyleSpan], start: usize, end: usize) -
         .collect()
 }
 
+/// Glyph style of the character at `char_pos` (character index relative to the
+/// measured text). Gaps between spans use the default normal style.
+pub(crate) fn glyph_style_at(spans: &[StyleSpan], char_pos: usize) -> GlyphStyle {
+    spans
+        .iter()
+        .find(|span| span.start <= char_pos && char_pos < span.end)
+        .map(|span| span.style)
+        .unwrap_or(GlyphStyle::NORMAL)
+}
+
 /// Source of a shaped grapheme's advance width in pixels.
 pub(crate) trait GraphemeWidthSource {
     /// Advance width of one non-tab grapheme cluster with normal style.
@@ -174,11 +184,12 @@ pub(crate) fn fallback_grapheme_width(
 /// Maximum number of shaped run fragments kept in [`TextMetrics`].
 const MAX_RUN_CACHE_ENTRIES: usize = 4096;
 
-/// One grapheme's advance, or a tab whose width depends on the current x.
+/// One grapheme's advance, or a tab carrying the glyph style that determines
+/// its styled space width and whose advance depends on the current x.
 #[derive(Clone, Copy, Debug)]
 enum GraphemeAdvance {
     Width(f32),
-    Tab,
+    Tab(GlyphStyle),
 }
 
 /// Measured per-grapheme advances, tab stops and caches for one font
@@ -187,6 +198,8 @@ enum GraphemeAdvance {
 pub(crate) struct TextMetrics {
     space_width: f32,
     reference_width: f32,
+    /// Measured space advance per [normal, bold, italic, bold italic] style.
+    space_widths: [f32; 4],
     ascii: [[Option<f32>; 4]; 128],
     clusters: [HashMap<String, f32>; 4],
     run_cache: [HashMap<String, Rc<[f32]>>; 4],
@@ -198,6 +211,7 @@ impl TextMetrics {
         let mut metrics = Self {
             space_width: 0.0,
             reference_width: 0.0,
+            space_widths: [0.0; 4],
             ascii: [[None; 4]; 128],
             clusters: std::array::from_fn(|_| HashMap::new()),
             run_cache: std::array::from_fn(|_| HashMap::new()),
@@ -218,6 +232,7 @@ impl TextMetrics {
         } else {
             self.space_width
         };
+        self.space_widths = [self.space_width; 4];
         self.ascii = [[None; 4]; 128];
         for cache in &mut self.clusters {
             cache.clear();
@@ -230,6 +245,61 @@ impl TextMetrics {
 
     pub(crate) fn space_width(&self) -> f32 {
         self.space_width
+    }
+
+    /// Space advance for `style`, falling back to the normal space advance
+    /// when the source reports no positive width for the styled space.
+    pub(crate) fn styled_space_width(
+        &mut self,
+        style: GlyphStyle,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        let index = style.cache_index();
+        let width = if style == GlyphStyle::NORMAL {
+            self.space_width
+        } else {
+            let measured = self.styled_grapheme_width_cached(" ", style, source);
+            if measured > 0.0 {
+                measured
+            } else {
+                self.space_width
+            }
+        };
+        self.space_widths[index] = width;
+        width
+    }
+
+    /// Measure the space advance for every bold/italic combination so the
+    /// paint path can read styled tab widths without mutating metrics.
+    pub(crate) fn preload_styled_spaces(&mut self, source: &mut impl GraphemeWidthSource) {
+        for style in [
+            GlyphStyle {
+                bold: true,
+                italic: false,
+            },
+            GlyphStyle {
+                bold: false,
+                italic: true,
+            },
+            GlyphStyle {
+                bold: true,
+                italic: true,
+            },
+        ] {
+            self.styled_space_width(style, source);
+        }
+    }
+
+    /// Previously measured space advance for `style` (normal until a styled
+    /// space has been measured or preloaded).
+    pub(crate) fn space_width_for_style(&self, style: GlyphStyle) -> f32 {
+        self.space_widths[style.cache_index()]
+    }
+
+    /// Tab advance at `x` using the space advance of the tab's glyph style.
+    /// Paint and measurement both call this so tab stops stay identical.
+    pub(crate) fn styled_tab_advance_px(&self, x: f32, style: GlyphStyle, tab_width: usize) -> f32 {
+        tab_advance_px(x, self.space_width_for_style(style), tab_width)
     }
 
     /// Measure ASCII digits once so line-number labels can be sized without a
@@ -351,7 +421,10 @@ impl TextMetrics {
         let mut i = 0;
         while i < graphemes.len() {
             if graphemes[i].4 {
-                result.push(GraphemeAdvance::Tab);
+                let style = graphemes[i].2;
+                // Populate the styled space width cache for this tab style.
+                self.styled_space_width(style, source);
+                result.push(GraphemeAdvance::Tab(style));
                 i += 1;
                 continue;
             }
@@ -391,7 +464,7 @@ impl TextMetrics {
     fn advance_of(&self, x: f32, advance: GraphemeAdvance, tab_width: usize) -> f32 {
         match advance {
             GraphemeAdvance::Width(width) => width,
-            GraphemeAdvance::Tab => tab_advance_px(x, self.space_width, tab_width),
+            GraphemeAdvance::Tab(style) => self.styled_tab_advance_px(x, style, tab_width),
         }
     }
 
@@ -1761,6 +1834,288 @@ mod tests {
             source.grapheme_calls.get(&("b".to_owned(), 0)).copied(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn styled_tabs_use_style_space_width_and_document_tab_width() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = StyledSource::new()
+            .normal(&[("a", 8.0), ("b", 8.0), ("c", 8.0), ("d", 8.0), (" ", 8.0)])
+            .bold(&[("a", 10.0), ("b", 10.0), (" ", 12.0)])
+            .italic(&[("a", 6.0), ("b", 6.0), (" ", 10.0)]);
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let italic = GlyphStyle {
+            bold: false,
+            italic: true,
+        };
+        let bold_tab = [StyleSpan {
+            start: 1,
+            end: 2,
+            style: bold,
+            run: RunKey::default(),
+        }];
+        let italic_tab = [StyleSpan {
+            start: 1,
+            end: 2,
+            style: italic,
+            run: RunKey::default(),
+        }];
+
+        // Normal space 8px: 4-column stops at 32px; a(8) + tab(8..32) + b(8) = 40.
+        approx(
+            metrics.measure_line_styled("a\tb", 4, &[], &mut source),
+            40.0,
+        );
+        // Bold tab: 12px space => 48px stops; a(8) + tab(8..48) + b(8) = 56.
+        approx(
+            metrics.measure_line_styled("a\tb", 4, &bold_tab, &mut source),
+            56.0,
+        );
+        // Italic tab: 10px space => 40px stops; a(8) + tab(8..40) + b(8) = 48.
+        approx(
+            metrics.measure_line_styled("a\tb", 4, &italic_tab, &mut source),
+            48.0,
+        );
+        // The document tab width still applies to the styled space advance:
+        // bold 2-column stops are 24px apart, so a(8) jumps to 24.
+        approx(
+            metrics.measure_line_styled("a\tb", 2, &bold_tab, &mut source),
+            32.0,
+        );
+        // A tab at the line start advances one full styled tab stop.
+        let bold_leading = [StyleSpan {
+            start: 0,
+            end: 1,
+            style: bold,
+            run: RunKey::default(),
+        }];
+        let italic_leading = [StyleSpan {
+            start: 0,
+            end: 1,
+            style: italic,
+            run: RunKey::default(),
+        }];
+        approx(
+            metrics.measure_line_styled("\t", 4, &bold_leading, &mut source),
+            48.0,
+        );
+        approx(
+            metrics.measure_line_styled("\t", 4, &italic_leading, &mut source),
+            40.0,
+        );
+        // A run that includes the tab and the following glyph styles both.
+        let bold_run = [StyleSpan {
+            start: 1,
+            end: 3,
+            style: bold,
+            run: RunKey::default(),
+        }];
+        approx(
+            metrics.measure_line_styled("a\tb", 4, &bold_run, &mut source),
+            58.0,
+        );
+
+        // Caret, click hit-testing and wrapping use the same styled tab stop.
+        let (x, advance) = metrics.caret_geometry_styled("a\tb", 1, 4, &bold_tab, &mut source);
+        approx(x, 8.0);
+        approx(advance, 40.0);
+        let (x, advance) = metrics.caret_geometry_styled("a\tb", 2, 4, &bold_tab, &mut source);
+        approx(x, 48.0);
+        approx(advance, 8.0);
+        let (x, _) = metrics.caret_geometry_styled("a\tb", 2, 4, &italic_tab, &mut source);
+        approx(x, 40.0);
+        // Bold tab midpoint is (8 + 48) / 2 = 28; normal tab midpoint is 20.
+        assert_eq!(
+            metrics.char_col_at_x_styled("a\tb", 27.0, 4, &bold_tab, &mut source),
+            1
+        );
+        assert_eq!(
+            metrics.char_col_at_x_styled("a\tb", 29.0, 4, &bold_tab, &mut source),
+            2
+        );
+        assert_eq!(
+            metrics.char_col_at_x_styled("a\tb", 21.0, 4, &[], &mut source),
+            2
+        );
+        // Bold "\tcd" has a 48px tab, normal has 32px: at 40px available the
+        // bold tab occupies the first row by itself while normal fits "c".
+        let bold_tab_only = [StyleSpan {
+            start: 0,
+            end: 1,
+            style: bold,
+            run: RunKey::default(),
+        }];
+        assert_eq!(
+            metrics.wrap_line_styled("\tcd", 40.0, 4, &bold_tab_only, &mut source),
+            vec![(0, 1), (1, 3)]
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("\tcd", 40.0, 4, &[], &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+    }
+
+    #[test]
+    fn tab_style_follows_the_tab_character_across_run_boundaries() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = StyledSource::new()
+            .normal(&[("a", 8.0), ("b", 8.0), ("c", 8.0), ("d", 8.0), (" ", 8.0)])
+            .bold(&[
+                ("a", 10.0),
+                ("b", 10.0),
+                ("c", 10.0),
+                ("d", 10.0),
+                (" ", 12.0),
+            ]);
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let span = |start, end| StyleSpan {
+            start,
+            end,
+            style: bold,
+            run: RunKey::default(),
+        };
+
+        // "ab\tcd": tab is char 2. A bold span ending before the tab leaves
+        // the tab normal: bold ab = 20, normal tab to 32, normal cd = 16.
+        approx(
+            metrics.measure_line_styled("ab\tcd", 4, &[span(0, 2)], &mut source),
+            48.0,
+        );
+        // A bold span ending after the tab gives the tab bold space width:
+        // bold ab = 20, bold tab jumps to 48, normal cd = 16.
+        approx(
+            metrics.measure_line_styled("ab\tcd", 4, &[span(0, 3)], &mut source),
+            64.0,
+        );
+        // A span covering only the tab is enough to style the tab itself:
+        // normal ab = 16, bold tab jumps to 48, normal cd = 16.
+        approx(
+            metrics.measure_line_styled("ab\tcd", 4, &[span(2, 3)], &mut source),
+            64.0,
+        );
+        // Styling only the text after the tab keeps the tab normal:
+        // normal ab = 16, normal tab to 32, bold cd = 20.
+        approx(
+            metrics.measure_line_styled("ab\tcd", 4, &[span(3, 5)], &mut source),
+            52.0,
+        );
+        // Adjacent spans before and after the tab do not style the tab gap.
+        approx(
+            metrics.measure_line_styled("ab\tcd", 4, &[span(0, 2), span(3, 5)], &mut source),
+            52.0,
+        );
+        assert_eq!(glyph_style_at(&[span(0, 2)], 1), bold);
+        assert_eq!(glyph_style_at(&[span(0, 2)], 2), GlyphStyle::NORMAL);
+        assert_eq!(glyph_style_at(&[span(2, 3)], 2), bold);
+
+        // The tab's style also shifts caret/click positions at the boundary.
+        let (x, advance) =
+            metrics.caret_geometry_styled("ab\tcd", 3, 4, &[span(0, 3)], &mut source);
+        approx(x, 48.0);
+        approx(advance, 8.0);
+        assert_eq!(
+            metrics.char_col_at_x_styled("ab\tcd", 40.0, 4, &[span(0, 3)], &mut source),
+            3
+        );
+        // Normal tab spans 20..32, so its midpoint is 26 and 27 is past it.
+        assert_eq!(
+            metrics.char_col_at_x_styled("ab\tcd", 24.0, 4, &[span(0, 2)], &mut source),
+            2
+        );
+        assert_eq!(
+            metrics.char_col_at_x_styled("ab\tcd", 27.0, 4, &[span(0, 2)], &mut source),
+            3
+        );
+        // Bold tab spans 20..48, midpoint 34: 33 stays before, 35 moves after.
+        assert_eq!(
+            metrics.char_col_at_x_styled("ab\tcd", 33.0, 4, &[span(0, 3)], &mut source),
+            2
+        );
+        assert_eq!(
+            metrics.char_col_at_x_styled("ab\tcd", 35.0, 4, &[span(0, 3)], &mut source),
+            3
+        );
+    }
+
+    #[test]
+    fn styled_space_width_cache_preloads_resets_and_falls_back() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = StyledSource::new()
+            .normal(&[(" ", 8.0)])
+            .bold(&[(" ", 12.0)]);
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let italic = GlyphStyle {
+            bold: false,
+            italic: true,
+        };
+        let bold_italic = GlyphStyle {
+            bold: true,
+            italic: true,
+        };
+        // Before measurement/preload every style starts from the normal space.
+        approx(metrics.space_width_for_style(bold), 8.0);
+        metrics.preload_styled_spaces(&mut source);
+        approx(metrics.space_width_for_style(GlyphStyle::NORMAL), 8.0);
+        approx(metrics.space_width_for_style(bold), 12.0);
+        // The source has no italic space entry, so it falls back to normal.
+        approx(metrics.space_width_for_style(italic), 8.0);
+        // Bold+italic uses the bold table in the test source.
+        approx(metrics.space_width_for_style(bold_italic), 12.0);
+        assert_eq!(
+            source
+                .grapheme_calls
+                .get(&(" ".to_owned(), style_bits(bold))),
+            Some(&1)
+        );
+
+        // Repeated styled tab measurements reuse the cached space width.
+        let bold_tab = [StyleSpan {
+            start: 1,
+            end: 2,
+            style: bold,
+            run: RunKey::default(),
+        }];
+        metrics.measure_line_styled("a\tb", 4, &bold_tab, &mut source);
+        metrics.measure_line_styled("a\tb", 4, &bold_tab, &mut source);
+        assert_eq!(
+            source
+                .grapheme_calls
+                .get(&(" ".to_owned(), style_bits(bold))),
+            Some(&1)
+        );
+        approx(metrics.styled_tab_advance_px(0.0, bold, 4), 48.0);
+
+        // Reconfiguring the font drops the styled space cache and resets it to
+        // the new normal space width until measured again.
+        metrics.configure(9.0, 9.0);
+        approx(metrics.space_width_for_style(bold), 9.0);
+        metrics.preload_styled_spaces(&mut source);
+        approx(metrics.space_width_for_style(bold), 12.0);
+        assert_eq!(
+            source
+                .grapheme_calls
+                .get(&(" ".to_owned(), style_bits(bold))),
+            Some(&2)
+        );
+
+        // A zero-width styled space falls back to the normal space width
+        // instead of collapsing tab advances.
+        let mut zero_bold = StyledSource::new()
+            .normal(&[(" ", 8.0)])
+            .bold(&[(" ", 0.0)]);
+        let mut zero_metrics = TextMetrics::new(8.0, 8.0);
+        zero_metrics.preload_styled_spaces(&mut zero_bold);
+        approx(zero_metrics.space_width_for_style(bold), 8.0);
+        approx(zero_metrics.styled_tab_advance_px(0.0, bold, 4), 32.0);
     }
 
     #[test]

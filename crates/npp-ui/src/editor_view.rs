@@ -15,8 +15,8 @@ use self::text_metrics::{
     GlyphStyle, GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache,
     LineWidthKey, MIN_LINE_NUMBER_WIDTH, RunKey, StyleSpan, TextMetrics, WrapKey,
     can_incrementally_update_line_widths, edge_line_x, fallback_grapheme_width,
-    follow_caret_scroll_x, horizontal_scroll_extent, line_number_gutter_width,
-    max_scroll_x as measured_max_scroll_x, slice_style_spans, tab_advance_px, virtual_caret_x,
+    follow_caret_scroll_x, glyph_style_at, horizontal_scroll_extent, line_number_gutter_width,
+    max_scroll_x as measured_max_scroll_x, slice_style_spans, virtual_caret_x,
     wrap_cache_is_current,
 };
 
@@ -815,19 +815,10 @@ fn style_revision_changed(
         || prev_marked != marked
 }
 
-/// Measured style spans for `text`, built from the same paint-run segments
-/// (`resolve_run_segments`) as `build_line_runs` so shaping boundaries match
-/// colour, background, underline and bold/italic changes exactly.
-fn style_spans_from_tokens(
-    text: &str,
-    tokens: &[Token],
-    styles: &SyntaxStyles<'_>,
-    marked: Option<&Range<usize>>,
-    line_start_char: usize,
-) -> Vec<StyleSpan> {
-    let default_rgb = theme::editor_fg();
-    resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb)
-        .into_iter()
+/// Convert resolved paint runs into character-range style spans.
+fn style_spans_from_run_segments(segments: &[RunSeg]) -> Vec<StyleSpan> {
+    segments
+        .iter()
         .map(|seg| StyleSpan {
             start: seg.start,
             end: seg.end,
@@ -842,6 +833,21 @@ fn style_spans_from_tokens(
             },
         })
         .collect()
+}
+
+/// Measured style spans for `text`, built from the same paint-run segments
+/// (`resolve_run_segments`) as `build_line_runs` so shaping boundaries match
+/// colour, background, underline and bold/italic changes exactly.
+fn style_spans_from_tokens(
+    text: &str,
+    tokens: &[Token],
+    styles: &SyntaxStyles<'_>,
+    marked: Option<&Range<usize>>,
+    line_start_char: usize,
+) -> Vec<StyleSpan> {
+    let default_rgb = theme::editor_fg();
+    let merged = resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb);
+    style_spans_from_run_segments(&merged)
 }
 
 /// Candidate words for autocomplete, cached per document version and language.
@@ -2063,6 +2069,8 @@ impl EditorView {
         source.fallback_reference_width = reference;
         self.width_source = source;
         self.text_metrics.configure(space, reference);
+        self.text_metrics
+            .preload_styled_spaces(&mut self.width_source);
         self.text_metrics.preload_digits(&mut self.width_source);
         self.last_char_width = px(reference);
         self.text_source_key = Some(key);
@@ -4405,7 +4413,6 @@ impl EditorView {
         let font = editor_font(&self.font_family);
         let font_size = px(self.font_size * self.zoom);
         let color: gpui::Hsla = rgb(theme::editor_fg()).into();
-        let space_width = self.text_metrics.space_width();
         let tab_width = self.state.tab_width();
         let marked = self.marked_range.clone();
         let shaped = if row_text.is_empty() {
@@ -4438,7 +4445,7 @@ impl EditorView {
                 .collect();
             let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
             let styles = tables.syntax_styles(&self.style_overrides);
-            let runs = build_line_runs(
+            let (runs, spans) = build_line_runs_and_spans(
                 &row_text,
                 &row_tokens,
                 &styles,
@@ -4450,11 +4457,12 @@ impl EditorView {
             Some(shape_row_segments(
                 &row_text,
                 &runs,
+                &spans,
                 window,
                 font.clone(),
                 color,
                 font_size,
-                space_width,
+                &self.text_metrics,
                 tab_width,
             ))
         };
@@ -4682,23 +4690,40 @@ fn run_background_at(runs: &[TextRun], byte_index: usize) -> Option<Hsla> {
     None
 }
 
-/// Shape one visible row, expanding tabs to the document tab width.
+/// Tab advance at `x` for the character at `char_pos`, using the glyph style
+/// resolved from the same measured spans as the paint runs and the shared
+/// styled tab-stop calculation.
+fn row_tab_advance_px(
+    x: f32,
+    char_pos: usize,
+    spans: &[StyleSpan],
+    metrics: &TextMetrics,
+    tab_width: usize,
+) -> f32 {
+    metrics.styled_tab_advance_px(x, glyph_style_at(spans, char_pos), tab_width)
+}
+
+/// Shape one visible row, expanding tabs to the document tab width with the
+/// space advance of each tab's glyph style.
 #[allow(clippy::too_many_arguments)]
 fn shape_row_segments(
     text: &str,
     runs: &[TextRun],
+    spans: &[StyleSpan],
     window: &mut Window,
     font: Font,
     color: Hsla,
     font_size: Pixels,
-    space_width: f32,
+    metrics: &TextMetrics,
     tab_width: usize,
 ) -> ShapedRow {
     let mut segments = Vec::new();
     let mut x = 0.0f32;
     let mut segment_start = 0usize;
+    let mut char_pos = 0usize;
     for (byte, ch) in text.char_indices() {
         if ch != '\t' {
+            char_pos += 1;
             continue;
         }
         if segment_start < byte {
@@ -4728,7 +4753,7 @@ fn shape_row_segments(
             });
             x += width;
         }
-        let advance = tab_advance_px(x, space_width, tab_width);
+        let advance = row_tab_advance_px(x, char_pos, spans, metrics, tab_width);
         segments.push(RowSegment {
             start_byte: byte,
             end_byte: byte + 1,
@@ -4739,6 +4764,7 @@ fn shape_row_segments(
         });
         x += advance;
         segment_start = byte + 1;
+        char_pos += 1;
     }
     if segment_start < text.len() {
         let segment_text = &text[segment_start..];
@@ -5994,7 +6020,6 @@ impl Element for EditorElement {
 
         let char_width = view.last_char_width;
         let space_width = px(view.text_metrics.space_width());
-        let space_width_f32 = view.text_metrics.space_width();
         let tab_width = state.tab_width();
         let gutter = view.gutter_width();
         let bookmark_width = view.bookmark_margin_width();
@@ -6089,7 +6114,7 @@ impl Element for EditorElement {
                     }
                 })
                 .collect();
-            let runs = build_line_runs(
+            let (runs, spans) = build_line_runs_and_spans(
                 &row_text,
                 &row_tokens,
                 &syntax_styles,
@@ -6101,11 +6126,12 @@ impl Element for EditorElement {
             let shaped = shape_row_segments(
                 &row_text,
                 &runs,
+                &spans,
                 window,
                 editor_font.clone(),
                 text_color,
                 font_size,
-                space_width_f32,
+                &view.text_metrics,
                 tab_width,
             );
 
@@ -6968,23 +6994,14 @@ fn resolve_run_segments(
     merged
 }
 
-/// Build the `TextRun`s for one line: syntax colours from `styles` plus
-/// the IME underline for the marked range.
-fn build_line_runs(
+/// Convert resolved paint runs into `TextRun`s for one line.
+fn runs_from_run_segments(
     text: &str,
-    tokens: &[Token],
-    styles: &SyntaxStyles<'_>,
-    marked: Option<&Range<usize>>,
-    line_start_char: usize,
+    merged: &[RunSeg],
     font: &Font,
     default_color: Hsla,
 ) -> Vec<TextRun> {
-    if text.is_empty() {
-        return Vec::new();
-    }
     let default_rgb = theme::editor_fg();
-    let merged = resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb);
-
     // Convert character ranges to byte lengths and build the runs.
     let mut byte_offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
     byte_offsets.push(text.len());
@@ -7025,6 +7042,48 @@ fn build_line_runs(
         });
     }
     runs
+}
+
+/// Build the `TextRun`s for one line: syntax colours from `styles` plus
+/// the IME underline for the marked range.
+#[cfg(test)]
+fn build_line_runs(
+    text: &str,
+    tokens: &[Token],
+    styles: &SyntaxStyles<'_>,
+    marked: Option<&Range<usize>>,
+    line_start_char: usize,
+    font: &Font,
+    default_color: Hsla,
+) -> Vec<TextRun> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let default_rgb = theme::editor_fg();
+    let merged = resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb);
+    runs_from_run_segments(text, &merged, font, default_color)
+}
+
+/// Build a row's paint `TextRun`s and measured `StyleSpan`s from one
+/// `resolve_run_segments` call so paint tabs, painted glyph shaping and
+/// measurement use identical run boundaries and glyph styles.
+fn build_line_runs_and_spans(
+    text: &str,
+    tokens: &[Token],
+    styles: &SyntaxStyles<'_>,
+    marked: Option<&Range<usize>>,
+    line_start_char: usize,
+    font: &Font,
+    default_color: Hsla,
+) -> (Vec<TextRun>, Vec<StyleSpan>) {
+    if text.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let default_rgb = theme::editor_fg();
+    let merged = resolve_run_segments(text, tokens, styles, marked, line_start_char, default_rgb);
+    let spans = style_spans_from_run_segments(&merged);
+    let runs = runs_from_run_segments(text, &merged, font, default_color);
+    (runs, spans)
 }
 
 fn byte_index_of_char(text: &str, char_idx: usize) -> usize {
@@ -8022,6 +8081,119 @@ mod tests {
         assert_eq!(runs.len(), 3);
         assert!(runs[1].underline.is_some());
         assert!(runs[0].underline.is_none());
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn styled_tab_paint_and_measurement_share_style_and_advance() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        use npp_core::{Embedded, TokenKind};
+
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <Styles>
+                <WordsStyle name="DEFAULT" fgColor="000000" fontStyle="0" />
+                <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="1" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let defs = npp_core::udl::UdlDef::parse(xml);
+        let lexer = LexerStyle::from_udl(&defs[0]);
+        let styles = SyntaxStyles::new(Some(&lexer), None);
+
+        // Paint and measurement are built from the same resolved runs.
+        let text = "ab\tcd";
+        let tokens = vec![Token {
+            start: 0,
+            end: 3,
+            kind: TokenKind::Keyword,
+            embedded: Embedded::None,
+        }];
+        let font = editor_font("monospace");
+        let default_color: Hsla = rgb(theme::editor_fg()).into();
+        let (runs, spans) =
+            build_line_runs_and_spans(text, &tokens, &styles, None, 0, &font, default_color);
+        let span_ends: Vec<usize> = spans
+            .iter()
+            .map(|span| byte_index_of_char(text, span.end))
+            .collect();
+        assert_eq!(run_end_bytes(&runs), span_ends);
+        let tab_byte = 2usize;
+        let tab_run = runs
+            .iter()
+            .scan(0usize, |pos, run| {
+                let start = *pos;
+                *pos += run.len;
+                Some((start, *pos, run))
+            })
+            .find(|(start, end, _)| (*start..*end).contains(&tab_byte))
+            .map(|(_, _, run)| run)
+            .expect("run covering the tab");
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        assert_eq!(glyph_style_at(&spans, 2), bold);
+        assert_eq!(tab_run.font.weight, styled_editor_font(&font, bold).weight);
+
+        struct EmphasisSource {
+            normal: f32,
+            bold: f32,
+        }
+        impl GraphemeWidthSource for EmphasisSource {
+            fn grapheme_width(&mut self, _grapheme: &str) -> f32 {
+                self.normal
+            }
+            fn styled_grapheme_width(&mut self, _grapheme: &str, style: GlyphStyle) -> f32 {
+                if style.bold { self.bold } else { self.normal }
+            }
+        }
+        let mut source = EmphasisSource {
+            normal: 8.0,
+            bold: 12.0,
+        };
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        metrics.preload_styled_spaces(&mut source);
+
+        // Bold "ab" (24px), bold tab space 12px => 4-column stop 48px, so the
+        // tab advances 24px; normal "cd" is 16px. Total 64px.
+        approx(
+            metrics.measure_line_styled(text, 4, &spans, &mut source),
+            64.0,
+        );
+        let paint_advance = row_tab_advance_px(24.0, 2, &spans, &metrics, 4);
+        approx(paint_advance, 24.0);
+        approx(24.0 + paint_advance + 16.0, 64.0);
+        let (x, advance) = metrics.caret_geometry_styled(text, 3, 4, &spans, &mut source);
+        approx(x, 48.0);
+        approx(advance, 8.0);
+
+        // A bold token ending before the tab leaves the tab at normal style in
+        // both the paint runs and the measured spans.
+        let tokens = vec![Token {
+            start: 0,
+            end: 2,
+            kind: TokenKind::Keyword,
+            embedded: Embedded::None,
+        }];
+        let (runs, spans) =
+            build_line_runs_and_spans(text, &tokens, &styles, None, 0, &font, default_color);
+        let tab_run = runs
+            .iter()
+            .scan(0usize, |pos, run| {
+                let start = *pos;
+                *pos += run.len;
+                Some((start, *pos, run))
+            })
+            .find(|(start, end, _)| (*start..*end).contains(&tab_byte))
+            .map(|(_, _, run)| run)
+            .expect("run covering the tab");
+        assert_eq!(glyph_style_at(&spans, 2), GlyphStyle::NORMAL);
+        assert_eq!(tab_run.font.weight, font.weight);
+        approx(
+            metrics.measure_line_styled(text, 4, &spans, &mut source),
+            48.0,
+        );
+        approx(row_tab_advance_px(24.0, 2, &spans, &metrics, 4), 8.0);
         theme::apply(npp_core::config::ThemeMode::Light, false);
     }
 
