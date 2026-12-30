@@ -43,6 +43,8 @@ pub enum TokenKind {
     Number,
     /// A string literal.
     String,
+    /// A secondary string style (Fortran double-quoted `STRING2`).
+    String2,
     /// A JSON/JSON5 property name string (`"key"` followed by `:`).
     PropertyName,
     /// An escape sequence inside a JSON string (`\"`, `\n`, `\uXXXX`).
@@ -71,6 +73,10 @@ pub enum TokenKind {
     Char,
     /// An operator or delimiter.
     Operator,
+    /// A Fortran dot operator (`.and.`, `.or.`, `.eq.`, `OPERATOR2`).
+    Operator2,
+    /// A Fortran continuation marker (`&` or fixed-form column 6).
+    Continuation,
     /// A block comment.
     Comment,
     /// A line comment.
@@ -443,6 +449,7 @@ impl TokenKind {
                 "DOUBLE STRING",
                 "STRING DQ",
             ],
+            TokenKind::String2 => &["STRING2", "STRING"],
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
             TokenKind::StringEol => &["STRING EOL"],
@@ -457,6 +464,8 @@ impl TokenKind {
             TokenKind::EscapeChar => &["ESCAPE CHAR"],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
+            TokenKind::Operator2 => &["OPERATOR2", "OPERATOR"],
+            TokenKind::Continuation => &["CONTINUATION"],
             TokenKind::Comment => &["COMMENT", "COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
@@ -1037,6 +1046,12 @@ pub struct LexState {
     pub matlab_in_arguments_scope: bool,
     /// MATLAB: inside a `classdef ... end` class scope.
     pub matlab_in_class_scope: bool,
+    /// Fortran: the previous free-form line ended with `&`, so a leading `&`
+    /// on this line is a continuation marker.
+    pub fortran_continued_line: bool,
+    /// Fortran: quote delimiter of a string carried across a continuation
+    /// line (`&` continuation in free form or column 6 marker in fixed form).
+    pub fortran_string: Option<char>,
 }
 
 impl LexState {
@@ -1092,6 +1107,8 @@ impl LexState {
         self.matlab_expecting_arguments_block = false;
         self.matlab_in_arguments_scope = false;
         self.matlab_in_class_scope = false;
+        self.fortran_continued_line = false;
+        self.fortran_string = None;
     }
 }
 
@@ -1134,6 +1151,9 @@ pub enum LexerKind {
     Latex,
     /// MATLAB: `%` / `%{ ... %}` comments, transpose-aware strings, commands.
     Matlab,
+    /// Fortran: free-form and fixed-form comments, strings, keywords, labels,
+    /// operators, directives and continuation markers.
+    Fortran,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1238,6 +1258,9 @@ pub struct Lexer {
     /// Whether JSON5 extensions (single-quoted strings and unquoted keys) are
     /// accepted by the JSON tokenizer.
     json5_mode: bool,
+    /// Whether the Fortran lexer uses fixed-form columns (label 1-5,
+    /// continuation 6, code 7-72, comment after 72).
+    fixed_form: bool,
 }
 
 impl Lexer {
@@ -1254,7 +1277,10 @@ impl Lexer {
     }
 
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
-        let case_ignored = matches!(language.name(), "php" | "batch" | "vb");
+        let case_ignored = matches!(
+            language.name(),
+            "php" | "batch" | "vb" | "fortran" | "fortran77"
+        );
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
         let mut types = HashSet::new();
@@ -1394,6 +1420,7 @@ impl Lexer {
             bash_mode: language.lexer() == "bash" || language.name() == "bash",
             perl_mode: language.name() == "perl",
             json5_mode: language.name() == "json5",
+            fixed_form: language.name() == "fortran77",
         })
     }
 
@@ -1478,6 +1505,7 @@ impl Lexer {
             bash_mode: false,
             perl_mode: false,
             json5_mode: false,
+            fixed_form: false,
         }
     }
 
@@ -1500,6 +1528,7 @@ impl Lexer {
             LexerKind::Vb => self.tokenize_vb(line, state),
             LexerKind::Latex => self.tokenize_latex(line, state),
             LexerKind::Matlab => self.tokenize_matlab(line, state),
+            LexerKind::Fortran => self.tokenize_fortran(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -5591,6 +5620,319 @@ impl Lexer {
         )
     }
 
+    /// Tokenize one line of Fortran following Lexilla's `LexFortran`.
+    ///
+    /// The free-form lexer (`fortran`) handles `!` comments, `!dir$` /
+    /// `!$omp`-style directive comments, line-start `#` preprocessor lines,
+    /// single- and double-quoted strings with doubled-quote escapes, numbers
+    /// (including `b'…'` / `o'…'` / `z'…'` literals), dot operators
+    /// (`.and.`, `.eq.`, …), case-insensitive keyword lists (`instre1` /
+    /// `instre2` / `type1`), statement labels, operators, and `&` line
+    /// continuation (including continued string literals). The fixed-form
+    /// lexer (`fortran77`) additionally treats column 1 `C`/`c`/`*` lines as
+    /// comments, columns 1–5 as labels, column 6 as a continuation marker,
+    /// and columns 73+ as comments. The upstream folding pass (`fold`) is not
+    /// ported.
+    fn tokenize_fortran(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let end = chars.len();
+        let mut tokens = Vec::new();
+        if end == 0 {
+            state.fortran_continued_line = false;
+            state.fortran_string = None;
+            return (tokens, state);
+        }
+        let free_form = !self.fixed_form;
+        let line_limit = if self.fixed_form { end.min(72) } else { end };
+        let mut seen_non_blank = false;
+        let mut i = 0usize;
+        let mut carry_quote: Option<char> = None;
+
+        if self.fixed_form {
+            let old_carry = state.fortran_string.take();
+            let mut label_start: Option<usize> = None;
+            let prefix_end = end.min(6);
+            let mut j = 0usize;
+            while j < prefix_end {
+                let c = chars[j];
+                let comment_starter = (j == 0 && matches!(c, '*' | 'c' | 'C')) || c == '!';
+                if comment_starter {
+                    if let Some(ls) = label_start.take() {
+                        tokens.push(Token::new(ls, j, TokenKind::Label));
+                    }
+                    let kind = if fortran_preprocessor_at(&chars, j) {
+                        TokenKind::Preprocessor
+                    } else {
+                        TokenKind::Comment
+                    };
+                    tokens.push(Token::new(j, end, kind));
+                    state.fortran_string = None;
+                    state.fortran_continued_line = false;
+                    return (tokens, state);
+                }
+                if j < 5 {
+                    if c.is_ascii_digit() {
+                        if label_start.is_none() {
+                            label_start = Some(j);
+                        }
+                    } else if let Some(ls) = label_start.take() {
+                        tokens.push(Token::new(ls, j, TokenKind::Label));
+                    }
+                    if !matches!(c, ' ' | '\t') {
+                        seen_non_blank = true;
+                    }
+                } else {
+                    if let Some(ls) = label_start.take() {
+                        tokens.push(Token::new(ls, j, TokenKind::Label));
+                    }
+                    if !matches!(c, ' ' | '\t') {
+                        seen_non_blank = true;
+                        tokens.push(Token::new(j, j + 1, TokenKind::Continuation));
+                        if c != '0' {
+                            carry_quote = old_carry;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if let Some(ls) = label_start.take() {
+                tokens.push(Token::new(ls, prefix_end, TokenKind::Label));
+            }
+            if end <= 5 {
+                state.fortran_string = None;
+            }
+            i = prefix_end;
+        } else {
+            let continued = state.fortran_continued_line;
+            state.fortran_continued_line = false;
+            let old_carry = if continued {
+                state.fortran_string.take()
+            } else {
+                state.fortran_string = None;
+                None
+            };
+            if continued {
+                let first = (0..end).find(|&k| !matches!(chars[k], ' ' | '\t'));
+                let Some(first) = first else {
+                    state.fortran_string = None;
+                    return (tokens, state);
+                };
+                if chars[first] == '&' {
+                    tokens.push(Token::new(first, first + 1, TokenKind::Continuation));
+                    i = first + 1;
+                } else {
+                    i = first;
+                }
+                seen_non_blank = true;
+                carry_quote = old_carry;
+            }
+        }
+
+        // Resume a string carried across a continuation marker.
+        if let Some(quote) = carry_quote {
+            if i < line_limit {
+                let kind = if quote == '"' {
+                    TokenKind::String2
+                } else {
+                    TokenKind::String
+                };
+                let (scan_end, outcome) =
+                    scan_fortran_string(&chars, i, quote, free_form, line_limit, end);
+                match outcome {
+                    FortranStringOutcome::Closed | FortranStringOutcome::Truncated => {
+                        if scan_end > i {
+                            tokens.push(Token::new(i, scan_end, kind));
+                        }
+                        state.fortran_string = None;
+                        i = scan_end;
+                        seen_non_blank = true;
+                    }
+                    FortranStringOutcome::Unterminated => {
+                        if scan_end > i {
+                            tokens.push(Token::new(i, scan_end, TokenKind::StringEol));
+                        }
+                        state.fortran_string = if self.fixed_form { Some(quote) } else { None };
+                        i = scan_end;
+                        seen_non_blank = true;
+                    }
+                    FortranStringOutcome::Continued => {
+                        if scan_end > i {
+                            tokens.push(Token::new(i, scan_end, kind));
+                        }
+                        tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
+                        state.fortran_string = Some(quote);
+                        state.fortran_continued_line = true;
+                        return (tokens, state);
+                    }
+                }
+            } else if self.fixed_form {
+                state.fortran_string = Some(quote);
+            }
+        }
+
+        while i < line_limit {
+            let ch = chars[i];
+            if matches!(ch, ' ' | '\t') {
+                i += 1;
+                continue;
+            }
+            if free_form && ch == '&' {
+                let mut k = i + 1;
+                while k < end && is_fortran_blank(chars[k]) {
+                    k += 1;
+                }
+                if k >= end {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Continuation));
+                    state.fortran_continued_line = true;
+                    state.fortran_string = None;
+                    return (tokens, state);
+                }
+                if chars[k] == '!' {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Continuation));
+                    let kind = if fortran_preprocessor_at(&chars, k) {
+                        TokenKind::Preprocessor
+                    } else {
+                        TokenKind::Comment
+                    };
+                    tokens.push(Token::new(k, end, kind));
+                    state.fortran_string = None;
+                    return (tokens, state);
+                }
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                seen_non_blank = true;
+                i += 1;
+                continue;
+            }
+            if ch == '#' && !seen_non_blank {
+                tokens.push(Token::new(i, end, TokenKind::Preprocessor));
+                state.fortran_string = None;
+                return (tokens, state);
+            }
+            if ch == '!' {
+                let kind = if fortran_preprocessor_at(&chars, i) {
+                    TokenKind::Preprocessor
+                } else {
+                    TokenKind::Comment
+                };
+                tokens.push(Token::new(i, end, kind));
+                state.fortran_string = None;
+                return (tokens, state);
+            }
+            if free_form && ch.is_ascii_digit() && !seen_non_blank {
+                let mut j = i;
+                while j < line_limit && j < i + 5 && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Label));
+                seen_non_blank = true;
+                i = j;
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                let quote = ch;
+                let kind = if quote == '"' {
+                    TokenKind::String2
+                } else {
+                    TokenKind::String
+                };
+                let (scan_end, outcome) =
+                    scan_fortran_string(&chars, i + 1, quote, free_form, line_limit, end);
+                match outcome {
+                    FortranStringOutcome::Closed | FortranStringOutcome::Truncated => {
+                        tokens.push(Token::new(i, scan_end, kind));
+                        state.fortran_string = None;
+                        i = scan_end;
+                        seen_non_blank = true;
+                    }
+                    FortranStringOutcome::Unterminated => {
+                        tokens.push(Token::new(i, scan_end, TokenKind::StringEol));
+                        state.fortran_string = if self.fixed_form { Some(quote) } else { None };
+                        i = scan_end;
+                        seen_non_blank = true;
+                    }
+                    FortranStringOutcome::Continued => {
+                        if scan_end > i {
+                            tokens.push(Token::new(i, scan_end, kind));
+                        }
+                        tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
+                        state.fortran_string = Some(quote);
+                        state.fortran_continued_line = true;
+                        return (tokens, state);
+                    }
+                }
+                continue;
+            }
+            let is_bzo_quote = matches!(ch.to_ascii_lowercase(), 'b' | 'o' | 'z')
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(*next, '\'' | '"'));
+            let is_number = ch.is_ascii_digit()
+                || (ch == '.' && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit()))
+                || is_bzo_quote;
+            if is_number {
+                let mut j = i + 1;
+                while j < line_limit && is_fortran_number_char(chars[j]) {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Number));
+                seen_non_blank = true;
+                i = j;
+                continue;
+            }
+            if ch == '.'
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|next| next.is_ascii_alphabetic())
+            {
+                let mut j = i + 1;
+                while j < line_limit && chars[j] != '.' {
+                    j += 1;
+                }
+                let token_end = if j < line_limit { j + 1 } else { line_limit };
+                tokens.push(Token::new(i, token_end, TokenKind::Operator2));
+                seen_non_blank = true;
+                i = token_end;
+                continue;
+            }
+            if ch.is_ascii_alphabetic() {
+                let mut j = i + 1;
+                while j < line_limit && is_fortran_ident_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[i..j].iter().map(|c| c.to_ascii_lowercase()).collect();
+                let kind = if self.keywords.contains(&word) {
+                    TokenKind::Keyword
+                } else if self.keywords2.contains(&word) {
+                    TokenKind::Keyword2
+                } else if self.types.contains(&word) {
+                    TokenKind::Type
+                } else {
+                    TokenKind::Identifier
+                };
+                tokens.push(Token::new(i, j, kind));
+                seen_non_blank = true;
+                i = j;
+                continue;
+            }
+            if is_fortran_operator(ch) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                seen_non_blank = true;
+                i += 1;
+                continue;
+            }
+            seen_non_blank = true;
+            i += 1;
+        }
+        if self.fixed_form && end > line_limit {
+            tokens.push(Token::new(line_limit, end, TokenKind::Comment));
+        }
+        state.fortran_continued_line = false;
+        (tokens, state)
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -7843,6 +8185,123 @@ fn save_matlab_state(
     state.matlab_in_arguments_scope = in_arguments_scope;
     state.matlab_in_class_scope = in_class_scope && folding_level != 0;
     state
+}
+
+/// Outcome of scanning a Fortran string literal within one line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FortranStringOutcome {
+    /// The closing quote was found.
+    Closed,
+    /// A free-form trailing `&` continues the string on the next line.
+    Continued,
+    /// The line ended before the closing quote (`STRING EOL`).
+    Unterminated,
+    /// Fixed-form code ended at column 72 before the closing quote.
+    Truncated,
+}
+
+/// Whether `ch` is a Fortran blank (`IsABlank` in LexFortran.cxx).
+fn is_fortran_blank(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\u{0b}')
+}
+
+/// Whether `ch` continues a Fortran identifier (upstream terminates on `%`).
+fn is_fortran_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether `ch` continues a Fortran numeric literal in the upstream
+/// `SCE_F_NUMBER` state.
+fn is_fortran_number_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '%' | '\'' | '"' | '.')
+}
+
+/// Whether `ch` is an operator recognised by Lexilla's `isoperator`.
+fn is_fortran_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Whether `chars[start..]` starts with `needle`, ignoring ASCII case.
+fn fortran_starts_with_ignore_case(chars: &[char], start: usize, needle: &str) -> bool {
+    let mut index = start;
+    for expected in needle.chars() {
+        match chars.get(index) {
+            Some(actual) if actual.eq_ignore_ascii_case(&expected) => index += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether the comment starter at `pos` is an upstream Fortran compiler
+/// directive (`!dir$`, `!dec$`, `cdec$`, `!$omp`, …) instead of a comment.
+fn fortran_preprocessor_at(chars: &[char], pos: usize) -> bool {
+    [
+        "cdec$", "*dec$", "!dec$", "cdir$", "*dir$", "!dir$", "cms$", "*ms$", "!ms$", "!gcc$",
+    ]
+    .iter()
+    .any(|prefix| fortran_starts_with_ignore_case(chars, pos, prefix))
+        || chars.get(pos + 1) == Some(&'$')
+}
+
+/// Scan a Fortran string body from `scan_from` up to `limit`.
+///
+/// `scan_from` is just after the opening quote for a fresh string, or the
+/// first content character when resuming a continued string. Returns the
+/// token end index and how the string ended.
+fn scan_fortran_string(
+    chars: &[char],
+    scan_from: usize,
+    quote: char,
+    free_form: bool,
+    limit: usize,
+    line_end: usize,
+) -> (usize, FortranStringOutcome) {
+    let mut j = scan_from;
+    while j < limit {
+        let ch = chars[j];
+        if free_form && ch == '&' && (j + 1..line_end).all(|index| is_fortran_blank(chars[index])) {
+            return (j, FortranStringOutcome::Continued);
+        }
+        if ch == quote {
+            if j + 1 < limit && chars[j + 1] == quote {
+                j += 2;
+                continue;
+            }
+            return (j + 1, FortranStringOutcome::Closed);
+        }
+        j += 1;
+    }
+    if !free_form && line_end > limit {
+        (limit, FortranStringOutcome::Truncated)
+    } else {
+        (limit, FortranStringOutcome::Unterminated)
+    }
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -17190,6 +17649,7 @@ mod tests {
             bash_mode: false,
             perl_mode: false,
             json5_mode: false,
+            fixed_form: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -22820,6 +23280,337 @@ mod tests {
         };
         state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn fortran_comments_strings_and_preprocessor() {
+        let fortran = lexer("fortran");
+        assert_eq!(
+            lexer_kind(Language::from_name("fortran")),
+            Some(LexerKind::Fortran)
+        );
+        assert_eq!(
+            tokens_of(&fortran, "! note"),
+            vec![(TokenKind::Comment, "! note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fortran, "x = 1 ! trailing"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "! trailing".to_string()),
+            ]
+        );
+        // Doubled quotes escape a quote inside either string style.
+        assert_eq!(
+            tokens_of(&fortran, "x = 'it''s' ! c"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'it''s'".to_string()),
+                (TokenKind::Comment, "! c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&fortran, r#"x = "a""b""#),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String2, r#""a""b""#.to_string()),
+            ]
+        );
+        // A leading `#` and compiler directives (`!dir$`, `!$omp`) are
+        // preprocessor lines.
+        assert_eq!(
+            tokens_of(&fortran, "  #include <x>"),
+            vec![(TokenKind::Preprocessor, "#include <x>".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fortran, "!dir$ vector"),
+            vec![(TokenKind::Preprocessor, "!dir$ vector".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fortran, "!$omp parallel"),
+            vec![(TokenKind::Preprocessor, "!$omp parallel".to_string())]
+        );
+        let line = "x = 'oops";
+        let (tokens, state) = fortran.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "'oops".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn fortran_keywords_numbers_operators_and_labels() {
+        let fortran = lexer("fortran");
+        assert_eq!(
+            tokens_of(&fortran, "program hello"),
+            vec![
+                (TokenKind::Keyword, "program".to_string()),
+                (TokenKind::Identifier, "hello".to_string()),
+            ]
+        );
+        // Keywords match case-insensitively against instre1/instre2/type1.
+        assert_eq!(
+            tokens_of(&fortran, "PROGRAM Hello"),
+            vec![
+                (TokenKind::Keyword, "PROGRAM".to_string()),
+                (TokenKind::Identifier, "Hello".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&fortran, "x = sin(y) + doublecomplex(z)"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Keyword2, "sin".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "y".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Type, "doublecomplex".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "z".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        for number in ["42", "3.14", ".5", "b'1010'", "1.0d0"] {
+            let line = format!("x = {number}");
+            let kinds = tokens_of(&fortran, &line);
+            assert!(
+                kinds.contains(&(TokenKind::Number, number.to_string())),
+                "{number}: {kinds:?}"
+            );
+        }
+        // Dot operators are OPERATOR2, and labels are only recognised at the
+        // start of a free-form line.
+        let kinds = tokens_of(&fortran, "if (a .and. b .eq. c) then");
+        assert!(kinds.contains(&(TokenKind::Keyword, "if".to_string())));
+        assert!(kinds.contains(&(TokenKind::Operator2, ".and.".to_string())));
+        assert!(kinds.contains(&(TokenKind::Operator2, ".eq.".to_string())));
+        assert!(kinds.contains(&(TokenKind::Keyword, "then".to_string())));
+        assert_eq!(
+            tokens_of(&fortran, "100 continue"),
+            vec![
+                (TokenKind::Label, "100".to_string()),
+                (TokenKind::Keyword, "continue".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&fortran, "  10x = 5"),
+            vec![
+                (TokenKind::Label, "10".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "5".to_string()),
+            ]
+        );
+        // `%` terminates an identifier and becomes an operator.
+        assert_eq!(
+            tokens_of(&fortran, "a%b"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "%".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn fortran_continuation_and_string_continuation() {
+        let fortran = lexer("fortran");
+        let line = "x = 1 + &";
+        let (tokens, state) = fortran.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Continuation, "&".to_string()),
+            ]
+        );
+        assert!(state.fortran_continued_line);
+        assert_eq!(state.fortran_string, None);
+
+        let line = "& 2";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // `&` followed by a comment is a continuation marker plus comment.
+        assert_eq!(
+            tokens_of(&fortran, "x = 1 & ! note"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::Comment, "! note".to_string()),
+            ]
+        );
+
+        // A string can be continued across lines with trailing/leading `&`.
+        let line = "s = 'abc&";
+        let (tokens, state) = fortran.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'abc".to_string()),
+                (TokenKind::Continuation, "&".to_string()),
+            ]
+        );
+        assert_eq!(state.fortran_string, Some('\''));
+        assert!(state.fortran_continued_line);
+
+        let line = "&def'";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::String, "def'".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn fortran_fixed_form_comments_labels_continuation_and_columns() {
+        let fixed = lexer("fortran77");
+        assert_eq!(
+            lexer_kind(Language::from_name("fortran77")),
+            Some(LexerKind::Fortran)
+        );
+        assert_eq!(Language::from_name("fortran77").lexer(), "fortran77");
+        assert_eq!(
+            tokens_of(&fixed, "C comment"),
+            vec![(TokenKind::Comment, "C comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fixed, "*star comment"),
+            vec![(TokenKind::Comment, "*star comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fixed, "      ! note"),
+            vec![(TokenKind::Comment, "! note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&fixed, "cdec$ vector"),
+            vec![(TokenKind::Preprocessor, "cdec$ vector".to_string())]
+        );
+        // Digits in columns 1-5 are a label; columns 7+ are code.
+        assert_eq!(
+            tokens_of(&fixed, "  100 CONTINUE"),
+            vec![
+                (TokenKind::Label, "100".to_string()),
+                (TokenKind::Keyword, "CONTINUE".to_string()),
+            ]
+        );
+        // Any non-blank/non-zero column 6 character is a continuation marker.
+        assert_eq!(
+            tokens_of(&fixed, "     1x = 1"),
+            vec![
+                (TokenKind::Continuation, "1".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        // Columns 73+ are comments.
+        let line = format!("      x{}!tail", " ".repeat(65));
+        assert_eq!(
+            token_texts(&line, &fixed.tokenize_line(&line, LexState::default()).0),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Comment, "!tail".to_string()),
+            ]
+        );
+        // A fixed-form string carries over a column 6 continuation marker.
+        let line = "      x = 'abc";
+        let (tokens, state) = fixed.tokenize_line(line, LexState::default());
+        assert_eq!(state.fortran_string, Some('\''));
+        assert!(
+            tokens
+                .iter()
+                .any(|t| t.kind == TokenKind::StringEol && t.start == 10),
+            "{tokens:?}"
+        );
+        let line = "     1def'";
+        let (tokens, state) = fixed.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Continuation, "1".to_string()),
+                (TokenKind::String, "def'".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn fortran_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let fortran = table.lexer("fortran").expect("fortran styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::String2, "STRING2", 0x808080),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Operator2, "OPERATOR2", 0x808080),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::Keyword2, "FUNCTION1", 0x8000FF),
+            (TokenKind::Type, "FUNCTION2", 0x0080C0),
+            (TokenKind::Preprocessor, "PREPROCESSOR", 0x800000),
+            (TokenKind::Label, "LABEL", 0x000000),
+            (TokenKind::Continuation, "CONTINUATION", 0x008000),
+        ] {
+            let resolved = fortran
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        // The bundled fortran table has no STRING EOL WordsStyle.
+        assert!(fortran.style_for_kind(TokenKind::StringEol).is_none());
+        let fixed = table.lexer("fortran77").expect("fortran77 styles");
+        assert_eq!(
+            fixed
+                .style_for_kind(TokenKind::Keyword2)
+                .map(|style| style.name.as_str()),
+            Some("FUNCTION1")
+        );
+    }
+
+    #[test]
+    fn fortran_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            fortran_continued_line: true,
+            fortran_string: Some('"'),
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert!(!state.fortran_continued_line);
+        assert_eq!(state.fortran_string, None);
+        assert_eq!(LexState::default().fortran_string, None);
     }
 
     #[test]

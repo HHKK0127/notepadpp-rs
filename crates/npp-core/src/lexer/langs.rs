@@ -35,6 +35,8 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("vb", LexerKind::Vb),
     ("latex", LexerKind::Latex),
     ("matlab", LexerKind::Matlab),
+    ("fortran", LexerKind::Fortran),
+    ("fortran77", LexerKind::Fortran),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -107,6 +109,8 @@ mod tests {
         assert_eq!(explicit_kind("vb"), Some(LexerKind::Vb));
         assert_eq!(explicit_kind("latex"), Some(LexerKind::Latex));
         assert_eq!(explicit_kind("matlab"), Some(LexerKind::Matlab));
+        assert_eq!(explicit_kind("fortran"), Some(LexerKind::Fortran));
+        assert_eq!(explicit_kind("fortran77"), Some(LexerKind::Fortran));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

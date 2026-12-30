@@ -167,6 +167,9 @@ impl LanguageTable {
                     // PHP files use HTML markup styles outside `<?php … ?>`
                     // and the `php` style table for embedded PHP tokens.
                     "php" => "html".to_string(),
+                    // Upstream's fixed-form Fortran `_lexerID` is `f77`, while
+                    // the bundled style table is named `fortran77`.
+                    "fortran77" => "fortran77".to_string(),
                     _ => (*lexer).to_string(),
                 };
             } else {

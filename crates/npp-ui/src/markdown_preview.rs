@@ -2069,6 +2069,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
         TokenKind::String
+        | TokenKind::String2
         | TokenKind::DoubleQuoteString
         | TokenKind::Char
         | TokenKind::Regex
@@ -2094,6 +2095,8 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Date => 0x00FF00,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
+        TokenKind::Operator2 => 0x808080,
+        TokenKind::Continuation => 0x008000,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
         TokenKind::Function => 0x95004A,
         TokenKind::Tag | TokenKind::TagEnd => 0x0000FF,
@@ -3522,6 +3525,9 @@ mod tests {
         );
         assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
         assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
+        assert_eq!(fallback_token_color(TokenKind::String2, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::Operator2, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::Continuation, 0), 0x008000);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
         assert_eq!(fallback_token_color(TokenKind::Param, 0), 0x008080);
         assert_eq!(fallback_token_color(TokenKind::Scalar, 0), 0xFF8040);
