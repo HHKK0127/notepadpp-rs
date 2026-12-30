@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 80c423c8acda1733a628d88d7628cbe58352651d -->
+<!-- hash: 14f6efc872ab0c9099af592097ce191e9ee121f6 -->
 
 ## todo
 
@@ -12,12 +12,6 @@
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
-- [ ] `  #114.048` FTP/FTPS のアクティブモード（PORT/EPRT）対応
-- [ ] `  #114.052` PDF 印刷で TTC/CFF/可変フォントの対応範囲を拡張
-- [ ] `  #114.053` 検索正規表現の Boost.Regex 残差（相対後方参照・相対再帰・\N{name}）を改善
-- [ ] `  #114.055` エディタの太字・斜体ラン内のタブ・スペース幅計測を改善
-- [ ] `  #114.056` リモートのダウンロードをストリーミング化し 64 MiB 上限を緩和
-- [ ] `  #114.057` UDL XML の未モデル要素・属性を保存時に保持
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -28,6 +22,9 @@
 
 ## in_progress
 
+- [ ] `  #114.055` エディタの太字・斜体ラン内のタブ・スペース幅計測を改善
+- [ ] `  #114.056` リモートのダウンロードをストリーミング化し 64 MiB 上限を緩和
+- [ ] `  #114.057` UDL XML の未モデル要素・属性を保存時に保持
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
@@ -530,12 +527,18 @@
   > FTPS クライアント証明書認証を main へ統合 commit: 6604653
 - [x] `  #114.047` 検索・置換の Boost.Regex 互換残差（\Q...\E 等）を改善
   > Boost.Regex 互換正規化を main へ統合 commit: 2dc3e60
+- [x] `  #114.048` FTP/FTPS のアクティブモード（PORT/EPRT）対応
+  > FTP/FTPS アクティブモード対応の実装完了（main 検証後統合待ち） commit: 2b9525b
 - [x] `  #114.049` known_hosts の @revoked マーカー対応
   > known_hosts @revoked 対応を main へ統合 commit: 3ee744e
 - [x] `  #114.050` エディタ計測のラン境界を描画と一致させる
   > エディタ計測と描画のラン境界一致を main へ統合 commit: 4d60a95
 - [x] `  #114.051` FTPS クライアント認証で OpenSSH 秘密鍵形式に対応
   > FTPS クライアント認証 OpenSSH 鍵対応を main へ統合 commit: 946e69e
+- [x] `  #114.052` PDF 印刷で TTC/CFF/可変フォントの対応範囲を拡張
+  > PDF の TTC/CFF/可変フォント対応（実装完了・main 検証後統合待ち） commit: 1f97fff
+- [x] `  #114.053` 検索正規表現の Boost.Regex 残差（相対後方参照・相対再帰・\N{name}）を改善
+  > Boost.Regex 残差改善（実装完了・main 検証後統合待ち） commit: 0b25d06
 - [x] `  #114.054` UDL マネージャの既存 UDL 編集・インポート/エクスポート対応
   > UDL マネージャ編集・インポート/エクスポート対応を main へ統合 commit: 0536b34
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
