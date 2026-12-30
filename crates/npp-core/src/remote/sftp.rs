@@ -64,7 +64,7 @@ use tokio::runtime::Runtime;
 
 use super::sftp_key::{OpenSshKeyError, load_openssh_private_key, load_pem_key};
 use super::{
-    MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
+    DownloadOptions, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
     normalize_key_path, validate_remote_name, validate_remote_path,
 };
 
@@ -440,9 +440,25 @@ impl SftpSession {
         })
     }
 
-    /// Download a remote file into a local buffer.
+    /// Download a remote file into a local buffer (64 MiB in-memory cap).
+    /// Use [`Self::download_to_writer`] for larger files.
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
+        let mut buffer = Vec::new();
+        self.download_to_writer(remote_path, &mut buffer, DownloadOptions::in_memory())?;
+        Ok(buffer)
+    }
+
+    /// Stream a remote file into `writer` in chunks without buffering the
+    /// whole file in memory. The SFTP handle is closed on every exit path.
+    pub fn download_to_writer<W: Write>(
+        &mut self,
+        remote_path: &str,
+        writer: &mut W,
+        options: DownloadOptions,
+    ) -> Result<u64, String> {
         let path = self.resolve_path(remote_path)?;
+        let chunk_size = options.validated_chunk_size()?;
+        let read_chunk = chunk_size.min(IO_CHUNK as usize) as u32;
         self.run(async {
             let handle = self
                 .sftp
@@ -450,28 +466,34 @@ impl SftpSession {
                 .await
                 .map_err(|e| format!("Open failed: {e}"))?
                 .handle;
-            if let Ok(attrs) = self.sftp.fstat(handle.clone()).await
-                && attrs.attrs.len() > MAX_DOWNLOAD_BYTES
+            if let Some(max_bytes) = options.max_bytes
+                && let Ok(attrs) = self.sftp.fstat(handle.clone()).await
+                && attrs.attrs.len() > max_bytes
             {
                 let _ = self.sftp.close(handle.clone()).await;
                 return Err("Download exceeds size limit".to_string());
             }
-            let mut buf = Vec::new();
+            let mut total = 0u64;
             let mut offset = 0u64;
             loop {
-                match self.sftp.read(handle.clone(), offset, IO_CHUNK).await {
+                match self.sftp.read(handle.clone(), offset, read_chunk).await {
                     Ok(data) => {
                         if data.data.is_empty() {
                             break;
                         }
-                        if (buf.len() as u64).saturating_add(data.data.len() as u64)
-                            > MAX_DOWNLOAD_BYTES
+                        let chunk_len = data.data.len() as u64;
+                        if let Some(max_bytes) = options.max_bytes
+                            && total.saturating_add(chunk_len) > max_bytes
                         {
                             let _ = self.sftp.close(handle.clone()).await;
                             return Err("Download exceeds size limit".to_string());
                         }
-                        offset = offset.saturating_add(data.data.len() as u64);
-                        buf.extend_from_slice(&data.data);
+                        if let Err(error) = writer.write_all(&data.data) {
+                            let _ = self.sftp.close(handle.clone()).await;
+                            return Err(format!("Download write failed: {error}"));
+                        }
+                        offset = offset.saturating_add(chunk_len);
+                        total = total.saturating_add(chunk_len);
                     }
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
                         break;
@@ -486,7 +508,7 @@ impl SftpSession {
                 .close(handle)
                 .await
                 .map_err(|e| format!("Close failed: {e}"))?;
-            Ok(buf)
+            Ok(total)
         })
     }
 

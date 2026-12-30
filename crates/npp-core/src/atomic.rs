@@ -199,6 +199,128 @@ fn open_new_temp(path: &Path, mode_policy: &ModePolicy) -> io::Result<std::fs::F
     opts.open(path)
 }
 
+/// Streaming writer for an owner-only (0600) file that atomically replaces its
+/// target when [`AtomicPrivateFile::finish`] succeeds.
+///
+/// The temporary file is created as a sibling of the target with `0600`
+/// permissions and is removed automatically if the writer is dropped before
+/// `finish` (including on a download or write error). Unlike
+/// [`atomic_write_private`], a symlink at the target path is rejected instead
+/// of being followed.
+#[derive(Debug)]
+pub struct AtomicPrivateFile {
+    target: PathBuf,
+    parent: PathBuf,
+    tmp_path: PathBuf,
+    file: Option<std::fs::File>,
+    finished: bool,
+}
+
+impl AtomicPrivateFile {
+    /// Create a private temporary file next to `path`. A symlink at `path` is
+    /// rejected without touching its target.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Refusing to overwrite a symlink",
+            ));
+        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        let file_name = path
+            .file_name()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid download target path")
+            })?
+            .to_string_lossy()
+            .into_owned();
+        let mut tmp_path = None;
+        let mut file = None;
+        for _ in 0..100 {
+            let n = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
+            #[cfg(unix)]
+            let result = open_new_temp(&candidate, &ModePolicy::Private, None);
+            #[cfg(not(unix))]
+            let result = open_new_temp(&candidate, &ModePolicy::Private);
+            match result {
+                Ok(handle) => {
+                    tmp_path = Some(candidate);
+                    file = Some(handle);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let (Some(tmp_path), Some(file)) = (tmp_path, file) else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique temporary file",
+            ));
+        };
+        Ok(Self {
+            target: path.to_path_buf(),
+            parent,
+            tmp_path,
+            file: Some(file),
+            finished: false,
+        })
+    }
+
+    /// Flush and `fsync` the temporary file, rename it over the target, and
+    /// best-effort `fsync` the parent directory.
+    pub fn finish(mut self) -> io::Result<()> {
+        let Some(file) = self.file.take() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "download file already finished",
+            ));
+        };
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&self.tmp_path, &self.target)?;
+        self.finished = true;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(&self.parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+impl Write for AtomicPrivateFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.file.as_mut() {
+            Some(file) => file.write(buf),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "download file already finished",
+            )),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for AtomicPrivateFile {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
 /// Like [`atomic_write`] but accepts a string.
 pub fn atomic_write_str(path: &Path, text: &str) -> io::Result<()> {
     atomic_write(path, text.as_bytes())
@@ -339,6 +461,72 @@ mod tests {
         atomic_write_private_str(&path, "sensitive").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "new private file should be 0600, got {mode:o}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_private_file_streams_chunks_and_replaces_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("private-stream");
+        let path = dir.join("streamed.bin");
+        std::fs::write(&path, b"old").unwrap();
+        {
+            let mut writer = AtomicPrivateFile::create(&path).unwrap();
+            writer.write_all(b"hello ").unwrap();
+            writer.write_all(b"world").unwrap();
+            writer.finish().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_private_file_drop_without_finish_removes_temporary_file() {
+        let dir = test_dir("private-stream-drop");
+        let path = dir.join("partial.bin");
+        std::fs::write(&path, b"original").unwrap();
+        {
+            let mut writer = AtomicPrivateFile::create(&path).unwrap();
+            writer.write_all(b"partial").unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let leftover: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftover.is_empty(), "{leftover:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_private_file_refuses_symlink_target() {
+        let dir = test_dir("private-stream-symlink");
+        let target = dir.join("target.bin");
+        let link = dir.join("link.bin");
+        std::fs::write(&target, b"safe").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = AtomicPrivateFile::create(&link).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"safe");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

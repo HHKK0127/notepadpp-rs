@@ -20,11 +20,14 @@
 //! connection profile) and can present a client certificate and a PEM or
 //! OpenSSH private key (optionally passphrase-protected) for client certificate
 //! authentication.
+//! FTP/FTPS/SFTP downloads stream chunks into a private temporary file before
+//! atomically replacing the destination, so large files do not need to fit in
+//! memory.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -44,12 +47,57 @@ const MAX_FTP_LINE: usize = 8 * 1024;
 const MAX_FTP_RESPONSE_LINES: usize = 100;
 /// Maximum entries accepted from one LIST response.
 const MAX_LIST_LINES: usize = 100_000;
-/// Maximum downloaded file size (64 MiB).
-const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum size accepted by the in-memory `retrieve` buffer APIs (64 MiB).
+/// Streaming downloads to disk use `DownloadOptions` instead.
+pub const MAX_IN_MEMORY_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Default chunk size for streaming downloads written to disk (32 KiB).
+pub const DEFAULT_DOWNLOAD_CHUNK_BYTES: usize = 32 * 1024;
+/// Default maximum size for streaming downloads written to disk (4 GiB).
+/// Callers can override or remove the limit with `DownloadOptions`.
+pub const DEFAULT_DOWNLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Read/write timeout applied to established control and data connections.
 const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for establishing a data connection (passive connect or active accept).
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Options controlling how a downloaded file is streamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadOptions {
+    /// Maximum bytes accepted, or `None` for no explicit limit. Streaming
+    /// downloads are still bounded by available disk space and surface write
+    /// errors without replacing the target file.
+    pub max_bytes: Option<u64>,
+    /// Maximum number of bytes read from the remote stream per chunk. Must be
+    /// greater than zero.
+    pub chunk_size: usize,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            max_bytes: Some(DEFAULT_DOWNLOAD_MAX_BYTES),
+            chunk_size: DEFAULT_DOWNLOAD_CHUNK_BYTES,
+        }
+    }
+}
+
+impl DownloadOptions {
+    /// Options for the in-memory `retrieve` APIs (64 MiB cap).
+    pub fn in_memory() -> Self {
+        Self {
+            max_bytes: Some(MAX_IN_MEMORY_DOWNLOAD_BYTES),
+            chunk_size: DEFAULT_DOWNLOAD_CHUNK_BYTES,
+        }
+    }
+
+    fn validated_chunk_size(self) -> Result<usize, String> {
+        if self.chunk_size == 0 {
+            Err("Invalid download chunk size".to_string())
+        } else {
+            Ok(self.chunk_size)
+        }
+    }
+}
 
 /// Supported remote file transfer protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -279,6 +327,67 @@ pub struct RemoteFile {
     pub is_dir: bool,
     pub size: u64,
     pub mod_time: Option<String>,
+}
+
+/// Ensure `<config_dir>/remote-cache` exists as an owner-only (0700 on Unix)
+/// real directory, rejecting symlinks and non-directories.
+pub fn ensure_remote_cache_dir(config_dir: &Path) -> Result<PathBuf, String> {
+    let dir = config_dir.join("remote-cache");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let metadata = fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("Invalid remote download directory".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
+}
+
+/// Build a safe local download path for a single remote file `name` inside
+/// `cache_dir`, rejecting path traversal and multi-component names.
+pub fn remote_cache_file_path(cache_dir: &Path, name: &str) -> Result<PathBuf, String> {
+    validate_remote_name(name)?;
+    let local = cache_dir.join(name);
+    if local.parent() != Some(cache_dir)
+        || !local.starts_with(cache_dir)
+        || local.file_name().and_then(|value| value.to_str()) != Some(name)
+    {
+        return Err("Invalid remote file name".to_string());
+    }
+    Ok(local)
+}
+
+/// Copy at most `options.max_bytes` from a download stream to `writer` in
+/// chunks, rejecting the chunk that would cross the limit before writing it.
+fn stream_download_to_writer<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    options: DownloadOptions,
+) -> Result<u64, String> {
+    let chunk_size = options.validated_chunk_size()?;
+    let mut buffer = vec![0u8; chunk_size];
+    let mut total = 0u64;
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        if let Some(max_bytes) = options.max_bytes
+            && total.saturating_add(read as u64) > max_bytes
+        {
+            return Err("Download exceeds size limit".to_string());
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|e| format!("Download write failed: {e}"))?;
+        total = total.saturating_add(read as u64);
+    }
+    Ok(total)
 }
 
 /// Saved connection profiles file.
@@ -527,10 +636,26 @@ impl FtpSession {
         }
     }
 
-    /// Download a remote file into a local buffer.
+    /// Download a remote file into a local buffer (64 MiB in-memory cap).
+    /// Use [`Self::download_to_writer`] for larger files.
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
+        let mut buffer = Vec::new();
+        self.download_to_writer(remote_path, &mut buffer, DownloadOptions::in_memory())?;
+        Ok(buffer)
+    }
+
+    /// Stream a remote file into `writer` in chunks without buffering the
+    /// whole file in memory. The final FTP response is drained even when the
+    /// read, write, or size limit fails so the control session stays in sync.
+    pub fn download_to_writer<W: Write>(
+        &mut self,
+        remote_path: &str,
+        writer: &mut W,
+        options: DownloadOptions,
+    ) -> Result<u64, String> {
         self.require_authenticated()?;
         Self::validate_name(remote_path)?;
+        options.validated_chunk_size()?;
         let data_endpoint = self.prepare_data_connection()?;
         self.send_command(&format!("RETR {}", remote_path))?;
         let preliminary = self.read_response()?;
@@ -542,23 +667,16 @@ impl FtpSession {
             .inspect_err(|_| {
                 let _ = self.read_final_transfer_response("RETR");
             })?;
-        let mut buf = Vec::new();
-        let reader = BufReader::new(data);
-        let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
-        let read_res = limited
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("Download failed: {e}"));
-        let read_ok = read_res.is_ok();
-        let too_large = buf.len() as u64 > MAX_DOWNLOAD_BYTES;
+        let copy_result = {
+            let mut reader = BufReader::new(data);
+            stream_download_to_writer(&mut reader, writer, options)
+        };
         // Always drain the final control response so the session stays in
         // sync, even when the data transfer itself failed partway.
         let transfer_ok = self.read_final_transfer_response("RETR").is_ok();
-        if too_large {
-            Err("Download exceeds size limit".to_string())
-        } else if read_ok && transfer_ok {
-            Ok(buf)
-        } else if !read_ok {
-            Err("Download failed".to_string())
+        let bytes = copy_result?;
+        if transfer_ok {
+            Ok(bytes)
         } else {
             Err("RETR final response not OK".to_string())
         }
@@ -1285,12 +1403,43 @@ impl RemoteSession {
         }
     }
 
-    /// Download a remote file into memory.
+    /// Download a remote file into memory (64 MiB in-memory cap).
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         match self {
             Self::Ftp(session) => session.retrieve(remote_path),
             Self::Sftp(session) => session.retrieve(remote_path),
         }
+    }
+
+    /// Stream a remote file into `writer` in chunks using `options`.
+    pub fn download_to_writer<W: Write>(
+        &mut self,
+        remote_path: &str,
+        writer: &mut W,
+        options: DownloadOptions,
+    ) -> Result<u64, String> {
+        match self {
+            Self::Ftp(session) => session.download_to_writer(remote_path, writer, options),
+            Self::Sftp(session) => session.download_to_writer(remote_path, writer, options),
+        }
+    }
+
+    /// Stream a remote file into `local_path` through a private (0600)
+    /// sibling temporary file and atomically replace the target on success.
+    /// Symlink targets are refused and the temporary file is removed on any
+    /// failure. Returns the number of bytes written.
+    pub fn download_to_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        options: DownloadOptions,
+    ) -> Result<u64, String> {
+        let mut file =
+            crate::atomic::AtomicPrivateFile::create(local_path).map_err(|e| e.to_string())?;
+        let bytes = self.download_to_writer(remote_path, &mut file, options)?;
+        file.finish()
+            .map_err(|e| format!("Download write failed: {e}"))?;
+        Ok(bytes)
     }
 
     /// Upload data to a remote file.
@@ -2689,12 +2838,25 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         Ok(tls)
     }
 
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone)]
     struct MockFtpOptions {
         reject_auth_tls: bool,
         implicit_tls: bool,
         reject_active_mode: bool,
         client_ca_b64: Option<&'static str>,
+        retr_payload: Vec<u8>,
+    }
+
+    impl Default for MockFtpOptions {
+        fn default() -> Self {
+            Self {
+                reject_auth_tls: false,
+                implicit_tls: false,
+                reject_active_mode: false,
+                client_ca_b64: None,
+                retr_payload: b"hello".to_vec(),
+            }
+        }
     }
 
     #[derive(Default)]
@@ -2783,8 +2945,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             MockFtpOptions {
                 reject_auth_tls,
                 implicit_tls,
-                reject_active_mode: false,
-                client_ca_b64: None,
+                ..MockFtpOptions::default()
             },
         )
     }
@@ -2802,6 +2963,28 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         SocketAddr,
         std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
     ) {
+        spawn_mock_ftp_server_with_payload(
+            cert_b64,
+            key_b64,
+            reject_auth_tls,
+            implicit_tls,
+            client_ca_b64,
+            b"hello".to_vec(),
+        )
+    }
+
+    /// Mock FTP server whose RETR data responses send `retr_payload`.
+    fn spawn_mock_ftp_server_with_payload(
+        cert_b64: &'static str,
+        key_b64: &'static str,
+        reject_auth_tls: bool,
+        implicit_tls: bool,
+        client_ca_b64: Option<&'static str>,
+        retr_payload: Vec<u8>,
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
+    ) {
         spawn_mock_ftp_server_full(
             cert_b64,
             key_b64,
@@ -2810,6 +2993,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 implicit_tls,
                 reject_active_mode: false,
                 client_ca_b64,
+                retr_payload,
             },
         )
     }
@@ -2977,7 +3161,8 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                                 ctl.as_mut().unwrap().write_line("226 Transfer complete");
                             }
                             "RETR" => {
-                                data.write_all(b"hello").map_err(|e| e.to_string())?;
+                                data.write_all(&options.retr_payload)
+                                    .map_err(|e| e.to_string())?;
                                 data.flush().map_err(|e| e.to_string())?;
                                 data.close_data();
                                 ctl.as_mut().unwrap().write_line("226 Transfer complete");
@@ -4084,5 +4269,351 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         let transcript = handle.join().unwrap().unwrap();
         assert_eq!(transcript.port_requests, 1);
         assert_eq!(transcript.pasv_requests, 0);
+    }
+
+    fn plain_ftp_connection(port: u16) -> RemoteConnection {
+        RemoteConnection {
+            name: "plain".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            ..RemoteConnection::default()
+        }
+    }
+
+    #[test]
+    fn download_options_default_allow_files_over_old_64_mib_limit() {
+        let streaming = DownloadOptions::default();
+        assert!(streaming.max_bytes.unwrap() > 64 * 1024 * 1024);
+        assert_eq!(streaming.chunk_size, 32 * 1024);
+        let in_memory = DownloadOptions::in_memory();
+        assert_eq!(in_memory.max_bytes, Some(MAX_IN_MEMORY_DOWNLOAD_BYTES));
+    }
+
+    #[test]
+    fn stream_download_writer_respects_chunk_boundaries_and_limit() {
+        struct ChunkedReader {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let remaining = &self.data[self.pos..];
+                let len = remaining.len().min(buf.len());
+                buf[..len].copy_from_slice(&remaining[..len]);
+                self.pos += len;
+                Ok(len)
+            }
+        }
+
+        #[derive(Default)]
+        struct RecordingWriter {
+            data: Vec<u8>,
+            writes: Vec<usize>,
+        }
+        impl Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.data.extend_from_slice(buf);
+                self.writes.push(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload: Vec<u8> = (0..13).collect();
+        let options = DownloadOptions {
+            max_bytes: Some(13),
+            chunk_size: 5,
+        };
+        let mut reader = ChunkedReader {
+            data: payload.clone(),
+            pos: 0,
+        };
+        let mut writer = RecordingWriter::default();
+        let total = stream_download_to_writer(&mut reader, &mut writer, options).unwrap();
+        assert_eq!(total, 13);
+        assert_eq!(writer.data, payload);
+        assert_eq!(writer.writes, vec![5, 5, 3]);
+        assert!(writer.writes.iter().all(|&len| len <= 5));
+
+        // Crossing the limit rejects the offending chunk before writing it.
+        let mut reader = ChunkedReader {
+            data: payload,
+            pos: 0,
+        };
+        let mut writer = RecordingWriter::default();
+        let error = stream_download_to_writer(
+            &mut reader,
+            &mut writer,
+            DownloadOptions {
+                max_bytes: Some(12),
+                chunk_size: 5,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("size limit"), "{error}");
+        assert_eq!(writer.data.len(), 10);
+        assert_eq!(writer.writes, vec![5, 5]);
+
+        let error = stream_download_to_writer(
+            &mut reader,
+            &mut writer,
+            DownloadOptions {
+                max_bytes: None,
+                chunk_size: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("chunk size"), "{error}");
+    }
+
+    #[test]
+    fn streaming_ftp_download_writes_chunks_and_replaces_target() {
+        let payload: Vec<u8> = (0..(128 * 1024 + 17)).map(|i| (i % 251) as u8).collect();
+        let (addr, handle) = spawn_mock_ftp_server_with_payload(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            None,
+            payload.clone(),
+        );
+        let conn = plain_ftp_connection(addr.port());
+        let mut session = RemoteSession::connect(&conn).expect("plain FTP connect");
+        let dir = ftps_temp_dir("stream-download");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("large.bin");
+        fs::write(&target, b"old").unwrap();
+        let bytes = session
+            .download_to_file(
+                "/hello.txt",
+                &target,
+                DownloadOptions {
+                    max_bytes: Some(256 * 1024),
+                    chunk_size: 4096,
+                },
+            )
+            .expect("stream download");
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.pasv_requests, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_ftp_download_works_in_active_mode() {
+        let payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 239) as u8).collect();
+        let (addr, handle) = spawn_mock_ftp_server_with_payload(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            None,
+            payload.clone(),
+        );
+        let mut conn = plain_ftp_connection(addr.port());
+        conn.passive = false;
+        let mut session = RemoteSession::connect(&conn).expect("active FTP connect");
+        let dir = ftps_temp_dir("stream-download-active");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("active.bin");
+        let bytes = session
+            .download_to_file(
+                "/hello.txt",
+                &target,
+                DownloadOptions {
+                    max_bytes: Some(128 * 1024),
+                    chunk_size: 4096,
+                },
+            )
+            .expect("active stream download");
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.port_requests, 1);
+        assert_eq!(transcript.pasv_requests, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_download_limit_failure_removes_temp_file_and_keeps_session() {
+        let payload: Vec<u8> = (0..100).map(|i| i as u8).collect();
+        let (addr, handle) = spawn_mock_ftp_server_with_payload(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            None,
+            payload.clone(),
+        );
+        let conn = plain_ftp_connection(addr.port());
+        let mut session = RemoteSession::connect(&conn).expect("plain FTP connect");
+        let dir = ftps_temp_dir("stream-limit");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("partial.bin");
+        fs::write(&target, b"keep").unwrap();
+        let error = session
+            .download_to_file(
+                "/hello.txt",
+                &target,
+                DownloadOptions {
+                    max_bytes: Some(40),
+                    chunk_size: 16,
+                },
+            )
+            .unwrap_err();
+        assert!(error.contains("size limit"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        // The failed RETR still drained its final control response.
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), payload);
+        session.quit();
+        let _ = handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streaming_download_refuses_symlink_target_and_preserves_link() {
+        let payload = b"downloaded".to_vec();
+        let (addr, handle) = spawn_mock_ftp_server_with_payload(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            None,
+            payload,
+        );
+        let conn = plain_ftp_connection(addr.port());
+        let mut session = RemoteSession::connect(&conn).expect("plain FTP connect");
+        let dir = ftps_temp_dir("stream-symlink");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.bin");
+        let link = dir.join("link.bin");
+        fs::write(&target, b"safe").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = session
+            .download_to_file("/hello.txt", &link, DownloadOptions::default())
+            .unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(fs::read(&target).unwrap(), b"safe");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        session.quit();
+        let _ = handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_streams_download_to_file_over_tls() {
+        let dir = ftps_temp_dir("ftps-stream");
+        fs::create_dir_all(&dir).unwrap();
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let payload: Vec<u8> = (0..70_000).map(|i| (i % 241) as u8).collect();
+        let (addr, handle) = spawn_mock_ftp_server_with_payload(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            None,
+            payload.clone(),
+        );
+        let conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let mut session = RemoteSession::connect(&conn).expect("FTPS connect with custom CA");
+        let target = dir.join("downloaded.bin");
+        let bytes = session
+            .download_to_file(
+                "/hello.txt",
+                &target,
+                DownloadOptions {
+                    max_bytes: Some(128 * 1024),
+                    chunk_size: 8192,
+                },
+            )
+            .expect("FTPS stream download");
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(fs::read(&target).unwrap(), payload);
+        session.quit();
+        let _ = handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_cache_directory_and_paths_are_private_and_safe() {
+        let config_dir = ftps_temp_dir("cache");
+        fs::create_dir_all(&config_dir).unwrap();
+        let cache = ensure_remote_cache_dir(&config_dir).expect("create cache dir");
+        assert_eq!(cache, config_dir.join("remote-cache"));
+        let metadata = fs::symlink_metadata(&cache).unwrap();
+        assert!(metadata.is_dir());
+        assert!(!metadata.file_type().is_symlink());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        let path = remote_cache_file_path(&cache, "notes.txt").expect("safe name");
+        assert_eq!(path.parent(), Some(cache.as_path()));
+        assert_eq!(
+            path.file_name().and_then(|name| name.to_str()),
+            Some("notes.txt")
+        );
+        for bad in ["../escape", "a/b", "a\\b", ".", "..", "", "nul\0byte"] {
+            assert!(remote_cache_file_path(&cache, bad).is_err(), "{bad:?}");
+        }
+        let _ = fs::remove_dir_all(&config_dir);
+
+        #[cfg(unix)]
+        {
+            let config_dir = ftps_temp_dir("cache-symlink");
+            let target = ftps_temp_dir("cache-target");
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, config_dir.join("remote-cache")).unwrap();
+            let error = ensure_remote_cache_dir(&config_dir).unwrap_err();
+            assert!(
+                error.contains("Invalid remote download directory"),
+                "{error}"
+            );
+            let _ = fs::remove_dir_all(&config_dir);
+            let _ = fs::remove_dir_all(&target);
+        }
     }
 }

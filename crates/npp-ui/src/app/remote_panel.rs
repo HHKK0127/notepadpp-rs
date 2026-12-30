@@ -6,32 +6,12 @@ use super::*;
 
 /// Private per-user cache directory for downloaded remote files.
 fn remote_download_dir() -> Result<PathBuf, String> {
-    let dir = Config::config_dir().join("remote-cache");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let metadata = std::fs::symlink_metadata(&dir).map_err(|e| e.to_string())?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("Invalid remote download directory".to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(dir)
+    npp_core::remote::ensure_remote_cache_dir(&Config::config_dir())
 }
 
 /// Build a safe local path for `name` inside `dir`, rejecting traversal.
 fn local_download_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    npp_core::remote::validate_remote_name(name)?;
-    let local = dir.join(name);
-    if local.parent() != Some(dir)
-        || !local.starts_with(dir)
-        || local.file_name().and_then(|value| value.to_str()) != Some(name)
-    {
-        return Err("Invalid remote file name".to_string());
-    }
-    Ok(local)
+    npp_core::remote::remote_cache_file_path(dir, name)
 }
 
 /// A connection waiting for the user to confirm an unknown SFTP host key.
@@ -277,32 +257,23 @@ impl NotepadApp {
             return;
         };
         let path = npp_core::remote::join_remote_path(session.pwd(), name);
-        match session.retrieve(&path) {
+        let target = match remote_download_dir().and_then(|dir| local_download_path(&dir, name)) {
+            Ok(target) => target,
+            Err(e) => {
+                self.remote_status =
+                    loc_format(self.loc.get("remote.write_failed"), &[&e.to_string()]);
+                cx.notify();
+                return;
+            }
+        };
+        match session.download_to_file(&path, &target, npp_core::remote::DownloadOptions::default())
+        {
             Ok(bytes) => {
-                let write_result = remote_download_dir().and_then(|dir| {
-                    let local = local_download_path(&dir, name)?;
-                    if std::fs::symlink_metadata(&local)
-                        .is_ok_and(|meta| meta.file_type().is_symlink())
-                    {
-                        return Err("Refusing to overwrite a symlink".to_string());
-                    }
-                    npp_core::atomic::atomic_write_private(&local, &bytes)
-                        .map_err(|e| e.to_string())?;
-                    Ok(local)
-                });
-                match write_result {
-                    Ok(local) => {
-                        self.open_path(local, cx);
-                        self.remote_status = loc_format(
-                            self.loc.get("remote.downloaded"),
-                            &[name, &bytes.len().to_string()],
-                        );
-                    }
-                    Err(e) => {
-                        self.remote_status =
-                            loc_format(self.loc.get("remote.write_failed"), &[&e.to_string()]);
-                    }
-                }
+                self.open_path(target, cx);
+                self.remote_status = loc_format(
+                    self.loc.get("remote.downloaded"),
+                    &[name, &bytes.to_string()],
+                );
             }
             Err(e) => {
                 self.remote_status =
