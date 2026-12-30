@@ -607,6 +607,19 @@
   COMMAND、PATCH_ADD / PATCH_DELETE（++ / +-）は ADDED、REMOVED_PATCH_ADD /
   REMOVED_PATCH_DELETE（-+ / --）は DELETED へ割り当てる独自差分。行末の CR/LF はトークン
   範囲から除き、空行はトークンを出さない。上流の折りたたみ（fold）は対象外
+- VB: LexerKind::Vb / tokenize_vb を追加し、upstream LexVB に合わせて ' と Rem の
+  行コメント（COMMENT）、"" エスケープと閉じ引用符後の c サフィックスを含む文字列
+  （STRING）、未閉文字列（STRING EOL）、#...# 日付リテラル（DATE。1〜3 桁の #1 等は
+  行末/`,` までのファイル番号として NUMBER、4 桁目以降やその他の文字で DATE へ移行）、
+  &H / &O / &B 進数と小数・指数・_ 区切りの数値（NUMBER）、大文字小文字無視の
+  instre1 キーワード（WORD。keywordClass="instre1" 経由で解決）、行頭 # の
+  プリプロセッサ（PREPROCESSOR）、\ を含む演算子（OPERATOR）、. と型宣言サフィックス
+  （% & @ ! # $）と角括弧 [...] を含む識別子（IDENTIFIER。同梱 vb 表の DEFAULT に解決）
+  を色分けする。TokenKind に Date を追加し style_names() を DATE へ解決させ、
+  Identifier の style_names() 候補末尾に DEFAULT を追加する。上流既定の
+  allowMultilineStr=false に合わせて文字列・日付・コメント・プリプロセッサは行末で
+  終わるため複数行状態は持たない。lexer.vb.strings.multiline と fold、keywords2〜4
+  （同梱モデルでは空）は未対応で、同梱 vb 表に無い STRING EOL は既定色へフォールバック
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -637,15 +650,16 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
+  VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
 - 印刷 PDF の背景矩形と折り返しは埋め込み TrueType 本文フォントがある場合は実測
   グリフ幅・フォントメトリクス基準だが、未収録グリフの幅計測と CJK Type0 等の
   フォールバック本文は従来の近似幅（ASCII 0.6em・非 ASCII 1em）のまま（後者は
   既定行送り 1.2 倍も維持）。折り返しは文字単位の強制折り返しで単語境界折り返し
   ではない。Markdown プレビューは
-  コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない
+  コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
 ```
 
 ## リモートファイル（FTP / SFTP）（照合済み: 2026-12-28）

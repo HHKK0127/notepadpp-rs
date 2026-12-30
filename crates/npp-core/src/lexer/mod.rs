@@ -61,6 +61,8 @@ pub enum TokenKind {
     Key,
     /// A TOML date/time literal.
     Datetime,
+    /// A VB/VBScript date literal (`#...#`).
+    Date,
     /// A TOML escape sequence inside a double-quoted string.
     EscapeChar,
     /// A character literal.
@@ -430,6 +432,7 @@ impl TokenKind {
             TokenKind::Table => &["TABLE"],
             TokenKind::Key => &["KEY"],
             TokenKind::Datetime => &["DATETIME"],
+            TokenKind::Date => &["DATE"],
             TokenKind::EscapeChar => &["ESCAPE CHAR"],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
@@ -467,6 +470,9 @@ impl TokenKind {
                 "IDENTIFIER 2",
                 "IDENTIFIER 3",
                 "EXTENDED IDENTIFIER",
+                // LexVB's SCE_B_IDENTIFIER (style 7) is named DEFAULT in the
+                // bundled vb style table.
+                "DEFAULT",
             ],
             TokenKind::UnknownIdentifier => &["UNKNOWN IDENTIFIER", "IDENTIFIER"],
             TokenKind::Entity => &["ENTITY"],
@@ -1059,6 +1065,8 @@ pub enum LexerKind {
     PowerShell,
     /// Diff: file headers, hunk positions, added/deleted lines, comments.
     Diff,
+    /// VB / VBScript: `'`/`Rem` comments, strings, dates, keywords, operators.
+    Vb,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1179,7 +1187,7 @@ impl Lexer {
     }
 
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
-        let case_ignored = matches!(language.name(), "php" | "batch");
+        let case_ignored = matches!(language.name(), "php" | "batch" | "vb");
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
         let mut types = HashSet::new();
@@ -1422,6 +1430,7 @@ impl Lexer {
             LexerKind::Cmake => self.tokenize_cmake(line, state),
             LexerKind::PowerShell => self.tokenize_powershell(line, state),
             LexerKind::Diff => self.tokenize_diff(line, state),
+            LexerKind::Vb => self.tokenize_vb(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4966,6 +4975,131 @@ impl Lexer {
         }
         (tokens, state)
     }
+
+    /// Tokenize one line of Visual Basic following Lexilla's `LexVB`.
+    ///
+    /// `'` and the keyword `Rem` start a comment to end of line. Strings use
+    /// `""` for an embedded quote and may carry a trailing `c` after the
+    /// closing quote; an unterminated string is `STRING EOL`. A leading `#`
+    /// starts a preprocessor line, while `#...#` elsewhere is a date literal
+    /// (or a `#1`..`#511` file number / comma-terminated form). Keywords match
+    /// case-insensitively against `instre1`. All states end at the line end
+    /// (upstream `lexer.vb.strings.multiline` is off), so no state is carried
+    /// across lines.
+    fn tokenize_vb(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let end = chars.len();
+        let mut tokens = Vec::new();
+        let mut visible_chars = 0usize;
+        let mut i = 0usize;
+        while i < end {
+            let ch = chars[i];
+            match ch {
+                '\'' => {
+                    tokens.push(Token::new(i, end, TokenKind::Comment));
+                    break;
+                }
+                '"' => {
+                    let (str_end, closed) = scan_vb_string(&chars, i);
+                    let kind = if closed {
+                        TokenKind::String
+                    } else {
+                        TokenKind::StringEol
+                    };
+                    tokens.push(Token::new(i, str_end, kind));
+                    visible_chars += count_vb_visible(&chars[i..str_end]);
+                    i = str_end;
+                    continue;
+                }
+                '#' if visible_chars == 0 => {
+                    tokens.push(Token::new(i, end, TokenKind::Preprocessor));
+                    break;
+                }
+                '#' => {
+                    let (hash_end, kind) = scan_vb_hash(&chars, i);
+                    tokens.push(Token::new(i, hash_end, kind));
+                    visible_chars += count_vb_visible(&chars[i..hash_end]);
+                    i = hash_end;
+                    continue;
+                }
+                '&' if chars
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(next.to_ascii_lowercase(), 'h' | 'o' | 'b')) =>
+                {
+                    let mut j = i + 2;
+                    while j < end && is_vb_number_char(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Number));
+                    visible_chars += count_vb_visible(&chars[i..j]);
+                    i = j;
+                    continue;
+                }
+                _ if ch.is_ascii_digit()
+                    || (ch == '.'
+                        && chars.get(i + 1).is_some_and(|next| next.is_ascii_digit())) =>
+                {
+                    let mut j = i + 1;
+                    while j < end && is_vb_number_char(chars[j]) {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Number));
+                    visible_chars += count_vb_visible(&chars[i..j]);
+                    i = j;
+                    continue;
+                }
+                _ if is_vb_word_start(ch) || ch == '[' => {
+                    let start = i;
+                    let mut j = i + 1;
+                    while j < end && is_vb_word_char(chars[j]) {
+                        j += 1;
+                    }
+                    let mut token_end = j;
+                    let mut keyword_end = j;
+                    if j < end && is_vb_type_char(chars[j]) {
+                        // VB type-declaration suffix (`x%`, `fn$`, ...) is part
+                        // of the identifier but not part of the keyword text.
+                        token_end = j + 1;
+                    } else if j < end && chars[j] == ']' {
+                        token_end = j + 1;
+                        keyword_end = token_end;
+                    }
+                    let word: String = chars[start..keyword_end]
+                        .iter()
+                        .map(|ch| ch.to_ascii_lowercase())
+                        .collect();
+                    if word == "rem" {
+                        tokens.push(Token::new(start, end, TokenKind::Comment));
+                        break;
+                    }
+                    let kind = if self.keywords.contains(&word) {
+                        TokenKind::Keyword
+                    } else {
+                        TokenKind::Identifier
+                    };
+                    tokens.push(Token::new(start, token_end, kind));
+                    visible_chars += count_vb_visible(&chars[start..token_end]);
+                    i = token_end;
+                    continue;
+                }
+                _ if is_vb_operator(ch) || ch == '\\' => {
+                    tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    visible_chars += 1;
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if !is_vb_space(ch) {
+                visible_chars += 1;
+            }
+            i += 1;
+        }
+        (tokens, state)
+    }
     /// Tokenize one batch line following Lexilla's `LexBatch` token classes.
     /// Internal commands use `KEYWORDS`, external commands `COMMAND`, labels
     /// `LABEL`, text after labels `AFTER LABEL`, a leading `@` `HIDE SYMBOL`,
@@ -5842,6 +5976,131 @@ fn push_batch_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: Tok
         return;
     }
     tokens.push(Token::new(start, end, kind));
+}
+
+/// Whether `ch` is whitespace for LexVB's `visibleChars` tracking
+/// (`IsASpace`: space or `\t`..`\r`).
+fn is_vb_space(ch: char) -> bool {
+    ch == ' ' || ('\t'..='\r').contains(&ch)
+}
+
+/// Count non-space characters in `chars` for LexVB's `visibleChars`.
+fn count_vb_visible(chars: &[char]) -> usize {
+    chars.iter().filter(|&&ch| !is_vb_space(ch)).count()
+}
+
+/// Whether `ch` starts a LexVB word (`IsAWordStart`).
+fn is_vb_word_start(ch: char) -> bool {
+    !ch.is_ascii() || ch.is_ascii_alphabetic() || ch == '_'
+}
+
+/// Whether `ch` continues a LexVB word (`IsAWordChar` includes `.`).
+fn is_vb_word_char(ch: char) -> bool {
+    !ch.is_ascii() || ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_')
+}
+
+/// Whether `ch` is a VB type-declaration suffix (`IsTypeCharacter`).
+fn is_vb_type_char(ch: char) -> bool {
+    matches!(ch, '%' | '&' | '@' | '!' | '#' | '$')
+}
+
+/// Whether `ch` continues a LexVB number (`IsANumberChar`).
+fn is_vb_number_char(ch: char) -> bool {
+    ch.is_ascii_hexdigit() || matches!(ch, '.' | '-' | '+' | '_')
+}
+
+/// Whether `ch` is a LexVB operator (Scintilla `isoperator`, excluding the
+/// eight punctuation marks it omits); `\` is handled separately by the lexer.
+fn is_vb_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Scan a VB double-quoted string starting at `start`; returns the end index
+/// and whether the closing quote was found (`""` is an embedded quote and a
+/// trailing `c` after the closing quote belongs to the string).
+fn scan_vb_string(chars: &[char], start: usize) -> (usize, bool) {
+    let n = chars.len();
+    let mut i = start + 1;
+    while i < n {
+        if chars[i] == '"' {
+            if chars.get(i + 1) == Some(&'"') {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            if chars.get(i).is_some_and(|ch| ch.eq_ignore_ascii_case(&'c')) {
+                i += 1;
+            }
+            return (i, true);
+        }
+        i += 1;
+    }
+    (n, false)
+}
+
+/// Scan from a `#` that is not at the start of the line: LexVB treats 1–3
+/// digits followed by line end or `,` as a file number (`NUMBER`), and any
+/// other content as a date literal, `DATE` if closed by `#`, otherwise
+/// `STRING EOL`.
+fn scan_vb_hash(chars: &[char], start: usize) -> (usize, TokenKind) {
+    let n = chars.len();
+    let mut i = start + 1;
+    let mut digits = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch.is_ascii_digit() {
+            digits += 1;
+            i += 1;
+            if digits > 3 {
+                return scan_vb_date(chars, i);
+            }
+        } else if ch == ',' {
+            return (i, TokenKind::Number);
+        } else if ch == '#' {
+            return (i + 1, TokenKind::Date);
+        } else {
+            return scan_vb_date(chars, i);
+        }
+    }
+    (n, TokenKind::Number)
+}
+
+/// Scan the body of a VB date literal from `start` to the closing `#`.
+fn scan_vb_date(chars: &[char], start: usize) -> (usize, TokenKind) {
+    let n = chars.len();
+    let mut i = start;
+    while i < n {
+        if chars[i] == '#' {
+            return (i + 1, TokenKind::Date);
+        }
+        i += 1;
+    }
+    (n, TokenKind::StringEol)
 }
 
 /// Whether `ch` continues a CMake word in LexCmake (`isCmakeChar`).
@@ -20455,6 +20714,250 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn vb_comments_rem_strings_and_dates() {
+        let vb = lexer("vb");
+        assert_eq!(
+            tokens_of(&vb, "x = 1 ' note"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "' note".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "' comment"),
+            vec![(TokenKind::Comment, "' comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vb, "REM comment"),
+            vec![(TokenKind::Comment, "REM comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vb, "  rem note"),
+            vec![(TokenKind::Comment, "rem note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vb, "x = 1 : Rem tail"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Comment, "Rem tail".to_string()),
+            ]
+        );
+        // `Rem` only matches as a whole identifier, not inside a word.
+        assert_eq!(
+            tokens_of(&vb, "remove"),
+            vec![(TokenKind::Identifier, "remove".to_string())]
+        );
+        // Doubled quotes are escapes and a trailing `c` stays in the string.
+        assert_eq!(
+            tokens_of(&vb, r#"s = "a""b""#),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, r#""a""b""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, r#"x = "hi"c"#),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, r#""hi"c"#.to_string()),
+            ]
+        );
+        // An unterminated string becomes STRING EOL and does not carry over.
+        let line = r#"x = "oops"#;
+        let (tokens, state) = vb.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "\"oops".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Date literals and file numbers.
+        assert_eq!(
+            tokens_of(&vb, "d = #1/1/2020#"),
+            vec![
+                (TokenKind::Identifier, "d".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Date, "#1/1/2020#".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "d = #January 1, 1993#"),
+            vec![
+                (TokenKind::Identifier, "d".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Date, "#January 1, 1993#".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "d = #1234#"),
+            vec![
+                (TokenKind::Identifier, "d".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Date, "#1234#".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "d = #1/1/2020"),
+            vec![
+                (TokenKind::Identifier, "d".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "#1/1/2020".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "Put #1, x"),
+            vec![
+                (TokenKind::Identifier, "Put".to_string()),
+                (TokenKind::Number, "#1".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "Close #1"),
+            vec![
+                (TokenKind::Identifier, "Close".to_string()),
+                (TokenKind::Number, "#1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn vb_keywords_numbers_operators_and_preprocessor() {
+        let vb = lexer("vb");
+        assert_eq!(
+            tokens_of(&vb, "Dim x As Integer"),
+            vec![
+                (TokenKind::Keyword, "Dim".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Keyword, "As".to_string()),
+                (TokenKind::Keyword, "Integer".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&vb, "dIM x aS iNTEGER"),
+            vec![
+                (TokenKind::Keyword, "dIM".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Keyword, "aS".to_string()),
+                (TokenKind::Keyword, "iNTEGER".to_string()),
+            ]
+        );
+        // `.` is a word character, so member access is a single identifier.
+        assert_eq!(
+            tokens_of(&vb, "Console.WriteLine"),
+            vec![(TokenKind::Identifier, "Console.WriteLine".to_string())]
+        );
+        // Type-declaration suffixes stay in the identifier and are excluded
+        // from the keyword lookup.
+        assert_eq!(
+            tokens_of(&vb, "Dim x% As String$"),
+            vec![
+                (TokenKind::Keyword, "Dim".to_string()),
+                (TokenKind::Identifier, "x%".to_string()),
+                (TokenKind::Keyword, "As".to_string()),
+                (TokenKind::Keyword, "String$".to_string()),
+            ]
+        );
+        // Bracketed identifiers are one token.
+        assert_eq!(
+            tokens_of(&vb, "Dim [My] As Long"),
+            vec![
+                (TokenKind::Keyword, "Dim".to_string()),
+                (TokenKind::Identifier, "[My]".to_string()),
+                (TokenKind::Keyword, "As".to_string()),
+                (TokenKind::Keyword, "Long".to_string()),
+            ]
+        );
+        for number in [
+            "42", "3.14", ".5", "&HFF", "&o17", "&B1010", "1e+5", "1_000",
+        ] {
+            assert_eq!(
+                tokens_of(&vb, number),
+                vec![(TokenKind::Number, number.to_string())],
+                "{number}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&vb, "a = b \\ 2 + 1"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "\\".to_string()),
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        // A leading `#` (after optional whitespace) styles the whole line as
+        // preprocessor; after code it is a file number/date.
+        assert_eq!(
+            tokens_of(&vb, "#If DEBUG Then"),
+            vec![(TokenKind::Preprocessor, "#If DEBUG Then".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vb, "  #Const X = 1"),
+            vec![(TokenKind::Preprocessor, "#Const X = 1".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&vb, "x #1"),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Number, "#1".to_string()),
+            ]
+        );
+        // Trailing CR/LF is not part of the token range.
+        assert_eq!(
+            token_texts(
+                "x = 1\r\n",
+                &vb.tokenize_line("x = 1\r\n", LexState::default()).0
+            ),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn vb_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let vb = table.lexer("vb").expect("vb styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::Number, "NUMBER", 0xFF0000),
+            (TokenKind::Keyword, "WORD", 0x0000FF),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::Preprocessor, "PREPROCESSOR", 0xFF0000),
+            (TokenKind::Operator, "OPERATOR", 0x000000),
+            (TokenKind::Date, "DATE", 0x00FF00),
+            (TokenKind::Identifier, "DEFAULT", 0x000000),
+        ] {
+            let resolved = vb
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        // The bundled vb table has no STRING EOL WordsStyle.
+        assert!(vb.style_for_kind(TokenKind::StringEol).is_none());
+        assert_eq!(lexer_kind(Language::from_name("vb")), Some(LexerKind::Vb));
     }
 
     #[test]

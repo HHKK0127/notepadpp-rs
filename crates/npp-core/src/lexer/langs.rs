@@ -32,6 +32,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("cmake", LexerKind::Cmake),
     ("powershell", LexerKind::PowerShell),
     ("diff", LexerKind::Diff),
+    ("vb", LexerKind::Vb),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -101,6 +102,7 @@ mod tests {
         assert_eq!(explicit_kind("cmake"), Some(LexerKind::Cmake));
         assert_eq!(explicit_kind("powershell"), Some(LexerKind::PowerShell));
         assert_eq!(explicit_kind("diff"), Some(LexerKind::Diff));
+        assert_eq!(explicit_kind("vb"), Some(LexerKind::Vb));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }
