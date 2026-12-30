@@ -132,10 +132,25 @@ impl SftpSession {
                             }
                         }
                         SftpAuth::PrivateKey(key) => {
-                            let hash_alg = match ssh.best_supported_rsa_hash().await {
-                                Ok(Some(alg)) => alg,
-                                Ok(None) => Some(HashAlg::Sha256),
-                                Err(e) => return Err(format!("Authentication failed: {e}")),
+                            // Legacy ssh-rsa (SHA-1) signatures are rejected;
+                            // only RSA keys need the server-sig-algs lookup.
+                            let hash_alg = if key.algorithm().is_rsa() {
+                                match ssh.best_supported_rsa_hash().await {
+                                    Ok(Some(Some(alg))) => Some(alg),
+                                    Ok(Some(None)) => {
+                                        return Err(
+                                            "Login failed: server only supports legacy ssh-rsa \
+                                             (SHA-1) signatures; rsa-sha2 is required"
+                                                .to_string(),
+                                        );
+                                    }
+                                    Ok(None) => Some(HashAlg::Sha256),
+                                    Err(e) => {
+                                        return Err(format!("Authentication failed: {e}"));
+                                    }
+                                }
+                            } else {
+                                None
                             };
                             let key = PrivateKeyWithHashAlg::new(key, hash_alg);
                             let result = ssh

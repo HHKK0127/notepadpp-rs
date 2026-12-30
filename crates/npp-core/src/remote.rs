@@ -726,9 +726,18 @@ pub enum RemoteSession {
 
 impl RemoteSession {
     /// Connect using the profile's protocol ("ftp" or "sftp").
+    ///
+    /// Key file paths are validated on every connection path; FTP profiles
+    /// with a key path are rejected before any network I/O.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
+        let key_path = normalize_key_path(&conn.key_path)?;
         match conn.protocol_kind()? {
-            RemoteProtocol::Ftp => FtpSession::connect(conn).map(Self::Ftp),
+            RemoteProtocol::Ftp => {
+                if !key_path.is_empty() {
+                    return Err("Key file authentication is only supported for SFTP".to_string());
+                }
+                FtpSession::connect(conn).map(Self::Ftp)
+            }
             RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
         }
     }
@@ -1365,5 +1374,37 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn session_connect_rejects_ftp_profile_with_key_path() {
+        let conn = RemoteConnection {
+            name: "ftp-key".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            key_path: "/home/u/.ssh/id_ed25519".to_string(),
+        };
+        let error = match RemoteSession::connect(&conn) {
+            Ok(_) => panic!("FTP profile with key_path must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error.contains("only supported for SFTP"),
+            "unexpected error: {error}"
+        );
+        assert!(!error.contains("secret-password"), "{error}");
+
+        let invalid = RemoteConnection {
+            key_path: "/home/u/id\nkey".to_string(),
+            ..conn
+        };
+        let error = match RemoteSession::connect(&invalid) {
+            Ok(_) => panic!("invalid key path must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Invalid key file path"), "{error}");
     }
 }

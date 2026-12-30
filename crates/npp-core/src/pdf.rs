@@ -1685,6 +1685,11 @@ impl TextRender<'_> {
         hex.clear();
     }
 
+    fn set_text_matrix(&mut self, x: f32, y: f32) {
+        self.buf
+            .extend_from_slice(format!("1 0 0 1 {:.2} {:.2} Tm\n", x, y).as_bytes());
+    }
+
     fn emit(
         &mut self,
         text: &str,
@@ -2032,7 +2037,10 @@ struct PageGeometry {
     content_width: f32,
     lines_per_page: usize,
     gutter_width: usize,
+    /// Horizontal distance from the left margin to the body text start.
     gutter_advance: f32,
+    /// Advance width of one space in the gutter at body font size.
+    gutter_space_advance: f32,
     header_present: bool,
     footer_present: bool,
     header_fs: i32,
@@ -2102,14 +2110,18 @@ impl PageGeometry {
         } else {
             0
         };
-        let gutter_advance = if gutter_width == 0 {
-            0.0
+        let (gutter_advance, gutter_space_advance) = if gutter_width == 0 {
+            (0.0, 0.0)
         } else if let Some(fonts) = fonts {
             let digits = gutter_width - 1;
-            let prefix = format!("{:>digits$} ", source_line_count.max(1));
-            fonts.measure_body_text(&prefix, body_fs)
+            let space = fonts.measure_body_char(' ', body_fs);
+            let max_digit = ('0'..='9')
+                .map(|digit| fonts.measure_body_char(digit, body_fs))
+                .fold(0.0_f32, f32::max);
+            (digits as f32 * max_digit + space, space)
         } else {
-            gutter_width as f32 * body_fs * 0.6
+            let space = body_fs * 0.6;
+            (gutter_width as f32 * space, space)
         };
         let header_y = header_baseline;
         let footer_y = footer_baseline;
@@ -2125,6 +2137,7 @@ impl PageGeometry {
             lines_per_page,
             gutter_width,
             gutter_advance,
+            gutter_space_advance,
             header_present,
             footer_present,
             header_fs,
@@ -2282,7 +2295,20 @@ pub fn preview_first_page(
     let total_lines = pages.iter().map(Vec::len).sum();
     let first: Vec<String> = pages
         .first()
-        .map(|lines| lines.iter().map(|line| line.text.clone()).collect())
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|line| {
+                    if g.gutter_width == 0 {
+                        line.text.clone()
+                    } else if let Some(gutter) = line.gutter.as_deref() {
+                        format!("{gutter} {}", line.text)
+                    } else {
+                        format!("{}{}", " ".repeat(g.gutter_width), line.text)
+                    }
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let mut out = String::new();
     if g.header_present {
@@ -2411,11 +2437,14 @@ fn expand_tokens(template: &str, page: usize, title: &str, context: &PrintContex
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StyledLine {
+    /// Body text without the line-number gutter prefix.
     text: String,
     /// Foreground override per character in `text` (aligned with `text`).
     colors: Vec<Option<u32>>,
     /// Explicit token background per character in `text`.
     backgrounds: Vec<Option<u32>>,
+    /// Right-aligned line number for the first chunk of a source line.
+    gutter: Option<String>,
 }
 
 impl StyledLine {
@@ -2425,6 +2454,7 @@ impl StyledLine {
             text,
             colors: vec![None; count],
             backgrounds: vec![None; count],
+            gutter: None,
         }
     }
 }
@@ -2529,14 +2559,7 @@ fn layout_pages(
                 pending_break = true;
                 continue;
             }
-            let chunks = wrap_styled_chunks(
-                part,
-                settings.font_size as f32,
-                g,
-                line_no,
-                part_index,
-                fonts,
-            );
+            let chunks = wrap_styled_chunks(part, settings.font_size as f32, g, fonts);
             for (chunk_index, chunk) in chunks.into_iter().enumerate() {
                 let first_of_source_line = part_index == 0 && chunk_index == 0;
                 let chunk_text: String = chunk.iter().map(|(ch, _, _)| *ch).collect();
@@ -2544,30 +2567,17 @@ fn layout_pages(
                     chunk.iter().map(|(_, color, _)| *color).collect();
                 let chunk_backgrounds: Vec<Option<u32>> =
                     chunk.iter().map(|(_, _, background)| *background).collect();
-                let line = if g.gutter_width > 0 {
-                    let prefix = if first_of_source_line {
-                        let digits = g.gutter_width.saturating_sub(1);
-                        format!("{line_no:>digits$} ")
-                    } else {
-                        " ".repeat(g.gutter_width)
-                    };
-                    let mut text = prefix;
-                    text.push_str(&chunk_text);
-                    let mut colors = vec![None; g.gutter_width];
-                    colors.extend(chunk_colors);
-                    let mut backgrounds = vec![None; g.gutter_width];
-                    backgrounds.extend(chunk_backgrounds);
-                    StyledLine {
-                        text,
-                        colors,
-                        backgrounds,
-                    }
+                let gutter = if g.gutter_width > 0 && first_of_source_line {
+                    let digits = g.gutter_width.saturating_sub(1);
+                    Some(format!("{line_no:>digits$}"))
                 } else {
-                    StyledLine {
-                        text: chunk_text,
-                        colors: chunk_colors,
-                        backgrounds: chunk_backgrounds,
-                    }
+                    None
+                };
+                let line = StyledLine {
+                    text: chunk_text,
+                    colors: chunk_colors,
+                    backgrounds: chunk_backgrounds,
+                    gutter,
                 };
                 emit(line, &mut pages, &mut current);
             }
@@ -2584,38 +2594,17 @@ fn wrap_styled_chunks(
     chars: &[StyledChar],
     font_size: f32,
     g: &PageGeometry,
-    line_no: usize,
-    part_index: usize,
     fonts: &mut PrintFonts,
 ) -> Vec<Vec<StyledChar>> {
     if chars.is_empty() {
         return vec![Vec::new()];
     }
-    let continuation_prefix = if g.gutter_width > 0 {
-        " ".repeat(g.gutter_width)
-    } else {
-        String::new()
-    };
-    let first_prefix = if g.gutter_width == 0 {
-        String::new()
-    } else if part_index == 0 {
-        let digits = g.gutter_width.saturating_sub(1);
-        format!("{line_no:>digits$} ")
-    } else {
-        continuation_prefix.clone()
-    };
-    let first_available =
-        (g.content_width - fonts.measure_body_text(&first_prefix, font_size)).max(0.0);
-    let continuation_available =
-        (g.content_width - fonts.measure_body_text(&continuation_prefix, font_size)).max(0.0);
+    // The gutter width is fixed for every line and continuation chunk, so
+    // body text always starts at the same x and wraps at the same width.
+    let available = (g.content_width - g.gutter_advance).max(0.0);
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < chars.len() {
-        let available = if chunks.is_empty() {
-            first_available
-        } else {
-            continuation_available
-        };
         let mut width = 0.0;
         let mut end = start;
         while end < chars.len() {
@@ -2731,6 +2720,7 @@ fn content_stream(
         // as wrapping, tab expansion and the line-number gutter; the baseline
         // of line `i` follows the `T*` leading steps used by the text block.
         let font_size = settings.font_size as f32;
+        let body_x = settings.margin_left as f32 + g.gutter_advance;
         for (i, line) in lines.iter().enumerate() {
             let baseline = g.content_top - i as f32 * g.leading;
             let top = baseline + g.body_ascent;
@@ -2756,7 +2746,7 @@ fn content_stream(
                 while end < limit && line.backgrounds[end] == Some(background) {
                     end += 1;
                 }
-                let x = settings.margin_left as f32 + positions[start];
+                let x = body_x + positions[start];
                 let width = positions[end] - positions[start];
                 buf.extend_from_slice(
                     format!(
@@ -2774,18 +2764,15 @@ fn content_stream(
         }
     }
     // Body text. The font is selected on the first emitted run so an unused
-    // embedded font is neither emitted nor referenced.
-    buf.extend_from_slice(
-        format!(
-            "BT\n{:.1} TL\n{} {} {:.2} Td\n",
-            g.leading,
-            rgb_fill(body_fg),
-            settings.margin_left,
-            g.content_top
-        )
-        .as_bytes(),
-    );
+    // embedded font is neither emitted nor referenced. Gutter numbers and
+    // body text are positioned independently so proportional fonts keep a
+    // fixed body origin and right-aligned line numbers.
+    buf.extend_from_slice(format!("BT\n{}\n", rgb_fill(body_fg)).as_bytes());
     {
+        let margin_left = settings.margin_left as f32;
+        let body_x = margin_left + g.gutter_advance;
+        let gutter_right = margin_left + g.gutter_advance - g.gutter_space_advance;
+        let font_size = settings.font_size as f32;
         let mut render = TextRender {
             buf: &mut buf,
             fonts,
@@ -2794,22 +2781,15 @@ fn content_stream(
             font: String::new(),
         };
         for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                render.buf.extend_from_slice(b"T*\n");
+            let baseline = g.content_top - i as f32 * g.leading;
+            if let Some(gutter) = line.gutter.as_deref() {
+                let number_width = render.fonts.measure_body_text(gutter, font_size);
+                let x = (gutter_right - number_width).max(margin_left);
+                render.set_text_matrix(x, baseline);
+                render.emit(gutter, &[], gutter_fg, false, body_slot);
             }
-            if g.gutter_width > 0 {
-                let prefix: String = line.text.chars().take(g.gutter_width).collect();
-                let rest: String = line.text.chars().skip(g.gutter_width).collect();
-                render.emit(&prefix, &[], gutter_fg, false, body_slot);
-                let rest_colors = if line.colors.len() > g.gutter_width {
-                    &line.colors[g.gutter_width..]
-                } else {
-                    &[]
-                };
-                if !rest.is_empty() {
-                    render.emit(&rest, rest_colors, body_fg, syntax_enabled, body_slot);
-                }
-            } else {
+            if !line.text.is_empty() {
+                render.set_text_matrix(body_x, baseline);
                 render.emit(&line.text, &line.colors, body_fg, syntax_enabled, body_slot);
             }
         }
@@ -3000,9 +2980,9 @@ mod tests {
         };
         let pdf = text_to_pdf_with_context(text, "doc.txt", &context, Some(&settings));
         let s = String::from_utf8_lossy(&pdf);
-        assert!(s.contains(&hex_text("1 ")), "{s}");
+        assert!(s.contains(&hex_text("1")), "{s}");
         assert!(s.contains(&hex_text("alpha")), "{s}");
-        assert!(s.contains(&hex_text("2 ")), "{s}");
+        assert!(s.contains(&hex_text("2")), "{s}");
         assert!(s.contains(&hex_text("beta")), "{s}");
         assert!(s.contains(&std_hex_text("/work/doc.txt")), "{s}");
         assert!(s.contains(&std_hex_text("-1-")), "{s}");
@@ -3132,14 +3112,17 @@ mod tests {
         let mut fonts = PrintFonts::default();
         let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
         assert_eq!(pages.len(), 2, "{pages:?}");
-        assert_eq!(pages[0][9].text, "10 l10");
-        assert!(pages[1][0].text.starts_with("   "));
-        assert_eq!(pages[1][0].text.trim_start(), "tail");
-        let max_cols = (g.content_width / (settings.font_size as f32 * 0.6)).floor() as usize;
+        assert_eq!(pages[0][9].gutter.as_deref(), Some("10"));
+        assert_eq!(pages[0][9].text, "l10");
+        assert_eq!(pages[1][0].gutter, None);
+        assert_eq!(pages[1][0].text, "tail");
+        let max_body_cols = ((g.content_width - g.gutter_advance)
+            / (settings.font_size as f32 * 0.6))
+            .floor() as usize;
         for page in &pages {
             for line in page {
                 assert!(
-                    line.text.chars().count() <= max_cols,
+                    line.text.chars().count() <= max_body_cols,
                     "line too wide: {:?}",
                     line.text
                 );
@@ -3520,7 +3503,8 @@ mod tests {
         let g = PageGeometry::new_with_fonts(&settings, 1, None);
         assert_eq!(g.gutter_width, 2);
         let char_w = (settings.font_size as f32 * 0.6).max(1.0);
-        let x = settings.margin_left as f32 + g.gutter_width as f32 * char_w;
+        assert_eq!(g.gutter_advance, g.gutter_width as f32 * char_w);
+        let x = settings.margin_left as f32 + g.gutter_advance;
         let bottom = g.content_top - settings.font_size as f32 * 0.2;
         let expected = format!(
             "{} {:.2} {:.2} {:.2} {:.2} re f\n",
@@ -3656,21 +3640,119 @@ mod tests {
             print_option: 0,
             ..PrintSettings::default()
         };
-        let mut fonts =
-            synthetic_layout_fonts(&[('1', 500), (' ', 250), ('i', 250), ('W', 900)], 700, -300);
+        let mut fonts = synthetic_layout_fonts(
+            &[
+                ('0', 500),
+                ('1', 500),
+                ('2', 500),
+                ('3', 500),
+                ('4', 500),
+                ('5', 500),
+                ('6', 500),
+                ('7', 500),
+                ('8', 500),
+                ('9', 500),
+                (' ', 250),
+                ('i', 250),
+                ('W', 900),
+            ],
+            700,
+            -300,
+        );
         let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
         assert_eq!(g.gutter_width, 2);
         assert_eq!(g.gutter_advance, 7.5);
         let pages = layout_pages("iW", &settings, &g, &mut fonts, Some(&spans));
-        assert_eq!(pages[0][0].text, "1 iW");
+        assert_eq!(pages[0][0].gutter.as_deref(), Some("1"));
+        assert_eq!(pages[0][0].text, "iW");
         assert_eq!(
             pages[0][0].backgrounds,
-            vec![None, None, Some(background), Some(background)]
+            vec![Some(background), Some(background)]
         );
         let content = content_stream(&pages[0], 1, "t", &context, &settings, &g, &mut fonts);
         let s = String::from_utf8_lossy(&content);
         let expected = format!("{} 57.50 789.00 11.50 10.00 re f\n", rgb_fill(background));
         assert!(s.contains(&expected), "expected {expected:?} in {s}");
+    }
+
+    #[test]
+    fn proportional_font_line_numbers_align_body_and_wrap() {
+        let background = 0xCFE2F7;
+        let mut spans: Vec<Vec<PrintSpan>> = (0..9)
+            .map(|_| {
+                vec![PrintSpan {
+                    chars: 2,
+                    color: None,
+                    background: None,
+                }]
+            })
+            .collect();
+        spans.push(vec![PrintSpan {
+            chars: 42,
+            color: None,
+            background: Some(background),
+        }]);
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: true,
+            print_option: 0,
+            margin_left: 100,
+            margin_right: 100,
+            font_size: 10,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(
+            &[
+                ('0', 900),
+                ('1', 500),
+                ('2', 500),
+                ('3', 500),
+                ('4', 500),
+                ('5', 500),
+                ('6', 500),
+                ('7', 500),
+                ('8', 500),
+                ('9', 500),
+                (' ', 250),
+                ('i', 250),
+                ('W', 900),
+            ],
+            700,
+            -300,
+        );
+        let g = PageGeometry::new_with_fonts(&settings, 10, Some(&mut fonts));
+        assert_eq!(g.gutter_width, 3);
+        assert_eq!(g.gutter_advance, 20.5);
+        let mut text: Vec<String> = (1..=9).map(|n| format!("i{n}")).collect();
+        text.push("W".repeat(42));
+        let text = text.join("\n");
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, Some(&spans));
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].len(), 11);
+        assert_eq!(pages[0][0].gutter.as_deref(), Some(" 1"));
+        assert_eq!(pages[0][0].text, "i1");
+        assert_eq!(pages[0][9].gutter.as_deref(), Some("10"));
+        assert_eq!(pages[0][9].text.chars().count(), 41);
+        assert_eq!(pages[0][10].gutter, None);
+        assert_eq!(pages[0][10].text, "W");
+
+        let content = content_stream(&pages[0], 1, "t", &context, &settings, &g, &mut fonts);
+        let s = String::from_utf8_lossy(&content);
+        // Body text starts at margin_left + gutter_advance on every line.
+        assert!(s.contains("1 0 0 1 120.50 792.00 Tm\n"), "{s}");
+        // Line numbers are right-aligned to the same gutter edge even though
+        // the single space and the digits have different widths.
+        assert!(s.contains("1 0 0 1 110.50 792.00 Tm\n"), "{s}");
+        assert!(s.contains("1 0 0 1 104.00 702.00 Tm\n"), "{s}");
+        // Syntax background on the wrapped line starts at the body origin for
+        // both the first chunk and the continuation chunk.
+        let first_rect = format!("{} 120.50 699.00 369.00 10.00 re f\n", rgb_fill(background));
+        let second_rect = format!("{} 120.50 689.00 9.00 10.00 re f\n", rgb_fill(background));
+        assert!(s.contains(&first_rect), "expected {first_rect:?} in {s}");
+        assert!(s.contains(&second_rect), "expected {second_rect:?} in {s}");
     }
 
     #[test]
