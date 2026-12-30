@@ -1368,6 +1368,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                 runs,
                 fg,
                 true,
+                Some(*level),
             )),
         MdBlock::Paragraph(runs) => div().mb(px(6.0)).text_size(px(14.0)).child(render_inline(
             env,
@@ -1375,6 +1376,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
             runs,
             fg,
             false,
+            None,
         )),
         MdBlock::CodeBlock { lang, text } => render_code_block(env, lang.as_deref(), text, index),
         MdBlock::ListItem {
@@ -1400,6 +1402,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                 runs,
                 fg,
                 false,
+                None,
             ))),
         MdBlock::Quote(paragraphs) => div()
             .flex()
@@ -1426,6 +1429,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                             runs,
                             muted,
                             false,
+                            None,
                         ))
                     })),
             ),
@@ -1445,6 +1449,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                                 cell,
                                 fg,
                                 row.header,
+                                None,
                             ))
                     }),
                 ));
@@ -1467,6 +1472,7 @@ fn render_inline(
     runs: &[Run],
     color: Hsla,
     force_bold: bool,
+    heading_level: Option<u8>,
 ) -> Div {
     if !runs
         .iter()
@@ -1525,6 +1531,7 @@ fn render_inline(
                     format!("{id_base}-m{item_index}"),
                     color,
                     force_bold,
+                    heading_level,
                 )
                 .into_any_element(),
             );
@@ -2122,11 +2129,45 @@ struct MathCache {
     images: HashMap<MathCacheKey, Option<Arc<Image>>>,
 }
 
+/// Em size of a rendered math SVG, kept as an exact rational so the cache key
+/// can separate body text from heading-scaled expressions without float noise.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct MathFontSize {
+    numerator: i64,
+    denominator: i64,
+}
+
+impl MathFontSize {
+    fn new(numerator: i64, denominator: i64) -> Self {
+        Self {
+            numerator,
+            denominator,
+        }
+    }
+
+    fn to_dim(self) -> latex_rust::Dim {
+        latex_rust::Dim::ratio(self.numerator, self.denominator)
+    }
+}
+
+/// Math font size for a display/inline expression. Inline math in a heading
+/// scales with the heading's pixel size relative to the 14px body text.
+fn math_font_size(display: bool, heading_level: Option<u8>) -> MathFontSize {
+    if display {
+        return MathFontSize::new(15, 1);
+    }
+    match heading_level {
+        Some(level @ 1..=6) => MathFontSize::new(10 * heading_px_value(level), 14),
+        _ => MathFontSize::new(10, 1),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct MathCacheKey {
     latex: String,
     display: bool,
     color: u32,
+    font_size: MathFontSize,
 }
 
 static MATH_CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
@@ -2136,9 +2177,10 @@ fn render_math_svg(
     latex: &str,
     display: bool,
     color_rgb: u32,
+    font_size: MathFontSize,
 ) -> Option<String> {
     let options = latex_rust::SvgOptions {
-        font_size_pt: latex_rust::Dim::from_i64(if display { 15 } else { 10 }),
+        font_size_pt: font_size.to_dim(),
         color: latex_rust::Color::rgb(
             ((color_rgb >> 16) & 0xff) as u8,
             ((color_rgb >> 8) & 0xff) as u8,
@@ -2149,11 +2191,17 @@ fn render_math_svg(
     latex_rust::latex_to_svg(latex, font, &options).ok()
 }
 
-fn math_image(latex: &str, display: bool, color_rgb: u32) -> Option<Arc<Image>> {
+fn math_image(
+    latex: &str,
+    display: bool,
+    color_rgb: u32,
+    font_size: MathFontSize,
+) -> Option<Arc<Image>> {
     let key = MathCacheKey {
         latex: latex.to_string(),
         display,
         color: color_rgb,
+        font_size,
     };
     let mut cache = MATH_CACHE
         .get_or_init(|| Mutex::new(MathCache::default()))
@@ -2168,7 +2216,7 @@ fn math_image(latex: &str, display: bool, color_rgb: u32) -> Option<Arc<Image>> 
     let image = cache
         .font
         .as_ref()
-        .and_then(|font| render_math_svg(font, latex, display, color_rgb))
+        .and_then(|font| render_math_svg(font, latex, display, color_rgb, font_size))
         .map(|svg| Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())));
     if cache.images.len() >= 512 {
         cache.images.clear();
@@ -2192,20 +2240,23 @@ fn render_inline_math(
     id: String,
     color: Hsla,
     force_bold: bool,
+    heading_level: Option<u8>,
 ) -> Div {
     let color_rgb = hsla_to_rgb_u32(color);
-    if let Some(image) = math_image(&math.latex, math.display, color_rgb) {
+    let font_size = math_font_size(math.display, heading_level);
+    if let Some(image) = math_image(&math.latex, math.display, color_rgb, font_size) {
         let label = if math.display {
             format!("$${}$$", math.latex)
         } else {
             format!("${}$", math.latex)
         };
+        let fallback_text_size = heading_level.map(heading_px).unwrap_or(px(13.0));
         let fallback_color = color;
         let img_el = img(image)
             .max_w(relative(1.0))
             .with_fallback(move || {
                 div()
-                    .text_size(px(13.0))
+                    .text_size(fallback_text_size)
                     .text_color(fallback_color)
                     .child(label.clone())
                     .into_any_element()
@@ -2273,7 +2324,7 @@ fn render_inline_math(
 }
 
 fn render_display_math(env: &RenderEnv<'_>, latex: &str, index: usize) -> Div {
-    if let Some(image) = math_image(latex, true, theme::text()) {
+    if let Some(image) = math_image(latex, true, theme::text(), math_font_size(true, None)) {
         let label = format!("$${latex}$$");
         let fallback_color = color(theme::text());
         let img_el = img(image)
@@ -2885,14 +2936,18 @@ fn build_styled_text(
     (StyledText::new(text).with_runs(text_runs), links)
 }
 
+fn heading_px_value(level: u8) -> i64 {
+    match level {
+        1 => 24,
+        2 => 20,
+        3 => 17,
+        4 => 15,
+        _ => 14,
+    }
+}
+
 fn heading_px(level: u8) -> Pixels {
-    px(match level {
-        1 => 24.0,
-        2 => 20.0,
-        3 => 17.0,
-        4 => 15.0,
-        _ => 14.0,
-    })
+    px(heading_px_value(level) as f32)
 }
 
 fn color(c: u32) -> Hsla {
@@ -3775,17 +3830,98 @@ mod tests {
     #[test]
     fn math_svg_renders_and_cache_reuses_the_image() {
         let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
-        let svg = render_math_svg(&font, r"\frac{1}{2}", false, 0x123456).expect("svg");
+        let body = math_font_size(false, None);
+        let svg = render_math_svg(&font, r"\frac{1}{2}", false, 0x123456, body).expect("svg");
         assert!(svg.contains("<svg"));
         assert!(svg.contains("#123456"));
         assert!(svg.contains("<path"));
-        assert!(render_math_svg(&font, r"\frac{1}{", false, 0).is_none());
-        let first = math_image(r"x^2+\alpha", false, 0).expect("math image");
-        let second = math_image(r"x^2+\alpha", false, 0).expect("cached math image");
+        assert!(render_math_svg(&font, r"\frac{1}{", false, 0, body).is_none());
+        let first = math_image(r"x^2+\alpha", false, 0, body).expect("math image");
+        let second = math_image(r"x^2+\alpha", false, 0, body).expect("cached math image");
         assert!(Arc::ptr_eq(&first, &second));
-        let colored = math_image(r"x^2+\alpha", false, 0xFFFFFF).expect("colored math image");
+        let colored = math_image(r"x^2+\alpha", false, 0xFFFFFF, body).expect("colored math image");
         assert!(!Arc::ptr_eq(&first, &colored));
-        assert!(math_image(r"\frac{1}{", false, 0).is_none());
+        assert!(math_image(r"\frac{1}{", false, 0, body).is_none());
+    }
+
+    #[test]
+    fn heading_math_font_size_follows_heading_scale() {
+        assert_eq!(math_font_size(false, None), MathFontSize::new(10, 1));
+        assert_eq!(math_font_size(true, None), MathFontSize::new(15, 1));
+        assert_eq!(math_font_size(true, Some(1)), MathFontSize::new(15, 1));
+        let expected = [
+            (1, MathFontSize::new(240, 14)),
+            (2, MathFontSize::new(200, 14)),
+            (3, MathFontSize::new(170, 14)),
+            (4, MathFontSize::new(150, 14)),
+            (5, MathFontSize::new(140, 14)),
+            (6, MathFontSize::new(140, 14)),
+        ];
+        for (level, size) in expected {
+            assert_eq!(math_font_size(false, Some(level)), size, "h{level}");
+            assert_eq!(
+                heading_px(level),
+                px(heading_px_value(level) as f32),
+                "h{level}"
+            );
+            assert!(
+                size.to_dim()
+                    .eq_dim(&latex_rust::Dim::ratio(10 * heading_px_value(level), 14))
+            );
+        }
+        assert_eq!(math_font_size(false, Some(0)), MathFontSize::new(10, 1));
+    }
+
+    #[test]
+    fn heading_math_uses_separate_cache_entries_and_scaled_svg() {
+        let body = math_font_size(false, None);
+        let h1 = math_font_size(false, Some(1));
+        let h2 = math_font_size(false, Some(2));
+        assert_ne!(body, h1);
+        assert_ne!(h1, h2);
+        let body_img = math_image(r"x^2+\alpha", false, 0, body).expect("body math");
+        let h1_img = math_image(r"x^2+\alpha", false, 0, h1).expect("h1 math");
+        let h2_img = math_image(r"x^2+\alpha", false, 0, h2).expect("h2 math");
+        assert!(!Arc::ptr_eq(&body_img, &h1_img));
+        assert!(!Arc::ptr_eq(&h1_img, &h2_img));
+        let h1_again = math_image(r"x^2+\alpha", false, 0, h1).expect("cached h1 math");
+        assert!(Arc::ptr_eq(&h1_img, &h1_again));
+        let body_again = math_image(r"x^2+\alpha", false, 0, body).expect("cached body math");
+        assert!(Arc::ptr_eq(&body_img, &body_again));
+
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
+        let body_svg = render_math_svg(&font, r"x^2", false, 0, body).expect("body svg");
+        let h1_svg = render_math_svg(&font, r"x^2", false, 0, h1).expect("h1 svg");
+        assert_ne!(body_svg, h1_svg);
+    }
+
+    #[test]
+    fn heading_with_multiple_inline_math_keeps_runs_and_anchor() {
+        let blocks = parse_markdown("## Area $\\pi r^2$ and $a^2+b^2$ end\n");
+        let MdBlock::Heading { level, runs } = &blocks[0] else {
+            panic!("expected heading, got {blocks:?}");
+        };
+        assert_eq!(*level, 2);
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec![r"\pi r^2", "a^2+b^2"]);
+        assert!(
+            !runs
+                .iter()
+                .any(|run| run.math.as_ref().is_some_and(|m| m.display))
+        );
+        assert!(
+            runs.iter()
+                .any(|run| run.math.is_none() && run.text.contains("Area"))
+        );
+        assert!(
+            runs.iter()
+                .any(|run| run.math.is_none() && run.text.contains("end"))
+        );
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(anchors.get("area-pi-r2-and-a2b2-end"), Some(&0));
     }
 
     #[test]
