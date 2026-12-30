@@ -1289,17 +1289,19 @@
   （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
   FTPS 用クライアント証明書 PEM パス・クライアント秘密鍵（PEM/OpenSSH）パス・
   クライアント鍵パスフレーズ（マスク表示）、
-  証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）を
-  入力できる。プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
-  プロトコル://ホスト:ポート を表示する
+  証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）、
+  FTP/FTPS データ転送モード（パッシブ（既定）/アクティブ）のトグルを入力できる。
+  プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
+  プロトコル://ホスト:ポート を表示する。SFTP 選択時はデータ転送モードを
+  パッシブ（既定）へ戻し、SFTP でアクティブモードを指定した場合は保存・接続前に拒否する
 - 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
   ディレクトリの ACL に従う。パスワードと鍵パスフレーズは平文で保存し、
   マスターパスワードによる暗号化はしない）に保存し、
   protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs/
-  client_cert_path/client_key_path/client_key_passphrase
+  client_cert_path/client_key_path/client_key_passphrase/passive
   が欠落した旧プロファイルは FTP/21・空の鍵パス・空のパスフレーズ・
   use_ssh_agent=false・空の CA パス・accept_invalid_certs=false・空のクライアント
-  証明書/鍵/パスフレーズとして読む。
+  証明書/鍵/パスフレーズ・passive=true（パッシブ）として読む。
   壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
   ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
   維持し、それ以外は既定値（ポート 21/990/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
@@ -1344,6 +1346,23 @@
   一覧 10 万行・ダウンロード 64 MiB の上限を共有する。TLS は rustls 0.23
   （暗号バックエンド ring、TLS 1.2/1.3、std）を使用し、OpenSSL 等のシステム TLS
   ライブラリには依存しない
+- FTP/FTPS のデータ接続モードはプロファイルの passive（真で既定のパッシブ）で切り替える。
+  パッシブモードは従来どおり IPv4 で PASV（ホストは制御接続のピア IP を採用し、
+  0.0.0.0 は制御 IP へフォールバック）、IPv6 制御接続では EPSV（229 応答の
+  ポートのみ採用しホストは制御ピア IP）を使う。アクティブモードは制御接続の
+  ローカル IP にポート 0 の待ち受けソケットをバインドし、IPv4 は PORT
+  （RFC 959: h1,h2,h3,h4,p1,p2）、IPv6 は EPRT |2|addr|port|（RFC 2428）を送って
+  200 応答を確認した後に転送コマンドを発行する。サーバーからのデータ接続は
+  15 秒タイムアウトで非ブロッキング待ち受けし、制御接続のピア IP と一致しない
+  接続は拒否する。バインド失敗・PORT/EPRT 拒否・待ち受けタイムアウト・想定外ピア・
+  データ接続失敗は区別したエラーにする。各転送（LIST/RETR/STOR）ごとに新しい
+  待ち受けソケットと PORT/EPRT を用意する。FTPS（明示的・暗黙的）のアクティブモードでも
+  データ接続を TLS（PROT P 固定）で保護し、TCP 接続の向きによらず TLS ハンドシェイクは
+  FTP クライアント側から開始する（RFC 4217）。SFTP でのアクティブモード指定は
+  保存・接続前に拒否する。パスワード等の秘密情報はアクティブモードのエラーや Debug
+  出力にも含めない。アクティブモードはサーバーからクライアントの待ち受けポートへの
+  到達性が必要で、NAT/ファイアウォール環境では追加設定なしに利用できない
+  （パッシブモードは既定として維持）
 - FTPS の証明書検証は既定で有効。信頼ストアは OS のネイティブルート
   （rustls-native-certs）と同梱の Mozilla ルート（webpki-roots）を併用し、
   プロファイルの ca_cert_path に PEM ファイル（複数証明書可・~ 展開可）を指定すると
@@ -1466,7 +1485,10 @@
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
   のみ）。クライアント証明書認証（PEM 秘密鍵の PKCS#8/PKCS#1/SEC1 と暗号化 PEM/
   PKCS#8 復号、OpenSSH 秘密鍵の RSA/Ed25519/ECDSA P-256/P-384 と暗号化 OpenSSH 鍵の
-  復号）に対応済みだが、PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的
+  復号）に対応済み。FTP/FTPS のデータ接続は既定のパッシブ（IPv4 は PASV、IPv6 制御
+  接続は EPSV）とアクティブ（IPv4 は PORT、IPv6 は EPRT |2|、FTPS でもデータは TLS）を
+  プロファイルの passive と UI から切り替えられる。SFTP でのアクティブ指定は
+  保存・接続前に拒否する。PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的
   取得、DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応。
   FTP は平文も引き続き選択できる。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
@@ -1478,7 +1500,10 @@
   秘密鍵の RSA/ECDSA/Ed25519 と暗号化 OpenSSH 鍵の復号、証明書なし/不受信の失敗、
   カスタム CA 併用、不在/不正 PEM/不正 OpenSSH/非対応鍵種別/不一致鍵/パスフレーズ
   未指定・誤り、暗号化 PKCS#8 と従来 PEM 鍵の復号、クライアント認証の FTP/SFTP 拒否、
-  Debug マスク）、平文 FTP 回帰）で
+  Debug マスク）、平文 FTP 回帰、FTP/FTPS のパッシブ/アクティブ両モードの
+  一覧・取得・保存・削除・mkdir/rmdir/cwd、PORT/EPRT 発行と PASV 不使用、
+  PORT 拒否エラー、アクティブ待ち受けタイムアウト・想定外ピア拒否、
+  PORT/EPRT コマンド生成と EPSV パース）で
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   TLS オプション検証・
@@ -1503,8 +1528,10 @@
   指定/暗号化鍵との併用/不一致・非ユーザー証明書・壊れた証明書の拒否・
   ホスト証明書の @cert-authority 検証（一致・ハッシュ化ホスト名・ワイルドカード/
   否定・ポート指定・未信頼 CA・平文鍵エントリ非流用・期限切れ・principal 不一致・
-  critical options・非ホスト証明書））。`cargo test -p npp-core remote::`
-  で実行。実 SFTP/FTPS サーバーとの接続テストは未実施（Windows ビルドは CI で確認）。
+  critical options・非ホスト証明書）・passive 欠落時の既定パッシブ・
+  SFTP アクティブ拒否・クイック接続フォームのモード設定）。`cargo test -p npp-core remote::`
+  で実行。実 FTP/FTPS/SFTP サーバーとの接続テストおよびアクティブモードの
+  実サーバー/NAT 越え検証は未実施（Windows ビルドは CI で確認）。
   FTPS クライアント認証での DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は
   未対応
 ```

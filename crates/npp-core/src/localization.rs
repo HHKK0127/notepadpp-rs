@@ -105,6 +105,9 @@ impl Localization {
             ("remote.client_cert", "Client cert"),
             ("remote.client_key", "Client key"),
             ("remote.insecure_tls", "Allow invalid certs"),
+            ("remote.data_mode", "Data mode"),
+            ("remote.passive_mode", "Passive"),
+            ("remote.active_mode", "Active"),
             (
                 "remote.insecure_tls_warning",
                 "Warning: certificate and host name verification are disabled. \

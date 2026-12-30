@@ -317,6 +317,7 @@ pub struct NotepadApp {
     remote_protocol: npp_core::remote::RemoteProtocol,
     remote_use_ssh_agent: bool,
     remote_accept_invalid_certs: bool,
+    remote_passive: bool,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
     /// Pending unknown SFTP host key awaiting explicit TOFU confirmation.
@@ -570,6 +571,7 @@ impl NotepadApp {
             remote_protocol: npp_core::remote::RemoteProtocol::Ftp,
             remote_use_ssh_agent: false,
             remote_accept_invalid_certs: false,
+            remote_passive: true,
             remote_files: Vec::new(),
             remote_status: String::new(),
             remote_host_key_prompt: None,

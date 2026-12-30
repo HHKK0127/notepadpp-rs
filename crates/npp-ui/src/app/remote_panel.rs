@@ -58,6 +58,7 @@ struct QuickConnectForm {
     client_cert_path_text: String,
     client_key_path_text: String,
     client_key_passphrase: String,
+    passive: bool,
 }
 
 impl QuickConnectForm {
@@ -92,6 +93,7 @@ impl QuickConnectForm {
                 &self.client_key_path_text,
                 &self.client_key_passphrase,
             )?;
+        npp_core::remote::validate_ftp_data_mode(self.protocol, self.passive)?;
         Ok(npp_core::remote::RemoteConnection {
             name: self.name.clone(),
             host: self.host.clone(),
@@ -108,6 +110,7 @@ impl QuickConnectForm {
             client_cert_path,
             client_key_path,
             client_key_passphrase,
+            passive: self.passive,
         })
     }
 }
@@ -374,6 +377,9 @@ impl NotepadApp {
     ) {
         let previous = self.remote_protocol;
         self.remote_protocol = protocol;
+        if protocol == npp_core::remote::RemoteProtocol::Sftp {
+            self.remote_passive = true;
+        }
         let current = self.remote_port_input.read(cx).value().to_string();
         let next = npp_core::remote::port_text_after_protocol_switch(&current, previous, protocol);
         if next != current {
@@ -413,6 +419,7 @@ impl NotepadApp {
                 .read(cx)
                 .value()
                 .to_string(),
+            passive: self.remote_passive,
         };
         let mut conns = npp_core::remote::load_connections();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -447,6 +454,7 @@ impl NotepadApp {
                 let client_key_path = conn.client_key_path.clone();
                 self.remote_client_key_input
                     .update(cx, |input, cx| input.set_value(client_key_path, cx));
+                self.remote_passive = conn.passive;
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -821,6 +829,40 @@ impl NotepadApp {
                                 .child(self.loc.get("remote.insecure_tls_warning").to_string()),
                         )
                     })
+                    .when(
+                        self.remote_protocol != npp_core::remote::RemoteProtocol::Sftp,
+                        |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w(px(60.0))
+                                            .child(self.loc.get("remote.data_mode").to_string()),
+                                    )
+                                    .child(toggle_chip(
+                                        self.loc.get("remote.passive_mode").to_string(),
+                                        "remote-mode-passive",
+                                        self.remote_passive,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.remote_passive = true;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(toggle_chip(
+                                        self.loc.get("remote.active_mode").to_string(),
+                                        "remote-mode-active",
+                                        !self.remote_passive,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.remote_passive = false;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .flex()
@@ -1040,6 +1082,7 @@ mod tests {
             client_cert_path_text: String::new(),
             client_key_path_text: String::new(),
             client_key_passphrase: String::new(),
+            passive: true,
         }
     }
 
@@ -1126,6 +1169,7 @@ mod tests {
             client_cert_path: String::new(),
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
+            passive: true,
         };
         let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
@@ -1337,5 +1381,47 @@ mod tests {
         assert_eq!(conn.port, 990);
         assert_eq!(conn.ca_cert_path, "");
         assert!(!conn.accept_invalid_certs);
+    }
+
+    #[test]
+    fn quick_connect_form_builds_active_ftp_connection_and_rejects_sftp_active() {
+        let default = sftp_form("", "/", "")
+            .to_connection(None)
+            .expect("default form");
+        assert!(default.passive);
+
+        let mut active = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftp,
+            passive: false,
+            ..sftp_form("21", "/", "")
+        };
+        let conn = active.to_connection(None).expect("active FTP form");
+        assert_eq!(conn.protocol, "ftp");
+        assert!(!conn.passive);
+
+        active.protocol = npp_core::remote::RemoteProtocol::Ftps;
+        active.ca_cert_path_text = " /etc/ssl/ca.pem ".to_string();
+        let conn = active
+            .to_connection(None)
+            .expect("active explicit FTPS form");
+        assert_eq!(conn.protocol, "ftps");
+        assert!(!conn.passive);
+        assert_eq!(conn.ca_cert_path, "/etc/ssl/ca.pem");
+
+        active.protocol = npp_core::remote::RemoteProtocol::Ftpsi;
+        let conn = active
+            .to_connection(None)
+            .expect("active implicit FTPS form");
+        assert_eq!(conn.protocol, "ftpsi");
+        assert!(!conn.passive);
+
+        active.protocol = npp_core::remote::RemoteProtocol::Sftp;
+        active.ca_cert_path_text.clear();
+        let error = match active.to_connection(None) {
+            Ok(_) => panic!("active SFTP form must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Active FTP mode"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
     }
 }

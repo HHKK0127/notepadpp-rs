@@ -2,7 +2,9 @@
 //!
 //! Supports connecting to FTP servers (plain, explicit FTPS, and implicit FTPS
 //! with TLS on the control and data connections) and SFTP (SSH) servers,
-//! listing directories, and uploading/downloading/deleting files. SFTP uses
+//! listing directories, and uploading/downloading/deleting files. FTP and FTPS
+//! support passive data connections (PASV/EPSV, the default) and active data
+//! connections (PORT for IPv4, EPRT for IPv6). SFTP uses
 //! password, private key (OpenSSH, PEM, or PKCS#8, optionally
 //! passphrase-protected), OpenSSH user certificate (sibling `-cert.pub` or
 //! explicit certificate path), or ssh-agent authentication (including
@@ -21,9 +23,9 @@
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,10 @@ const MAX_FTP_RESPONSE_LINES: usize = 100;
 const MAX_LIST_LINES: usize = 100_000;
 /// Maximum downloaded file size (64 MiB).
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
+/// Read/write timeout applied to established control and data connections.
+const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for establishing a data connection (passive connect or active accept).
+const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Supported remote file transfer protocols.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -168,6 +174,11 @@ pub struct RemoteConnection {
     /// `password`). Empty means the key is not encrypted. Rejected for FTP/SFTP.
     #[serde(default)]
     pub client_key_passphrase: String,
+    /// Use passive FTP data connections (PASV/EPSV). Defaults to true and is
+    /// preserved for profiles saved without this field. Set to false to use
+    /// active mode (PORT for IPv4, EPRT for IPv6). Rejected for SFTP.
+    #[serde(default = "default_passive_true")]
+    pub passive: bool,
 }
 
 impl RemoteConnection {
@@ -175,6 +186,10 @@ impl RemoteConnection {
     pub fn protocol_kind(&self) -> Result<RemoteProtocol, String> {
         RemoteProtocol::parse(&self.protocol)
     }
+}
+
+fn default_passive_true() -> bool {
+    true
 }
 
 impl std::fmt::Debug for RemoteConnection {
@@ -212,6 +227,7 @@ impl std::fmt::Debug for RemoteConnection {
                     "***"
                 },
             )
+            .field("passive", &self.passive)
             .finish()
     }
 }
@@ -251,6 +267,7 @@ impl Default for RemoteConnection {
             client_cert_path: String::new(),
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
+            passive: true,
         }
     }
 }
@@ -305,10 +322,15 @@ pub struct FtpSession {
     authenticated: bool,
     /// Current remote directory.
     pub pwd: String,
-    /// The address we connected to (for PASV 0.0.0.0 fallback).
+    /// The address we connected to (for PASV 0.0.0.0 fallback and active peer checks).
     control_addr: Option<SocketAddr>,
+    /// Local address of the control connection (used for active mode PORT/EPRT).
+    local_addr: Option<SocketAddr>,
     /// Negotiated protocol (`Ftp`, `Ftps` or `Ftpsi`).
     protocol: RemoteProtocol,
+    /// Whether data connections use passive mode (PASV/EPSV) or active mode
+    /// (PORT/EPRT).
+    passive: bool,
     /// TLS context for the control and data connections (FTPS only).
     tls: Option<FtpTlsContext>,
 }
@@ -328,6 +350,7 @@ impl FtpSession {
                 &conn.client_key_path,
                 &conn.client_key_passphrase,
             )?;
+        validate_ftp_data_mode(protocol, conn.passive)?;
         let tls_context = if protocol.uses_tls() {
             Some(tls::build_context(
                 &conn.host,
@@ -351,10 +374,11 @@ impl FtpSession {
             .first()
             .copied()
             .ok_or_else(|| format!("No address found for {addr}"))?;
-        let stream = TcpStream::connect_timeout(&target, Duration::from_secs(15))
+        let stream = TcpStream::connect_timeout(&target, DATA_CONNECT_TIMEOUT)
             .map_err(|e| format!("Connection timed out: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_read_timeout(Some(FTP_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(FTP_IO_TIMEOUT));
+        let local_addr = stream.local_addr().ok();
         let control_addr = target; // save for PASV 0.0.0.0 fallback
         let control_stream = match (protocol, tls_context.as_ref()) {
             (RemoteProtocol::Ftpsi, Some(context)) => {
@@ -367,7 +391,9 @@ impl FtpSession {
             authenticated: false,
             pwd: "/".to_string(),
             control_addr: Some(control_addr),
+            local_addr,
             protocol,
+            passive: conn.passive,
             tls: tls_context.clone(),
         };
         // Read the banner (for implicit FTPS it arrives inside TLS).
@@ -458,18 +484,20 @@ impl FtpSession {
     /// List the current directory. Returns file entries.
     pub fn list(&mut self) -> Result<Vec<RemoteFile>, String> {
         self.require_authenticated()?;
-        let data_addr = self.get_data_address()?;
+        let data_endpoint = self.prepare_data_connection()?;
         self.send_command("LIST")?;
         // Preliminary response (150/125) arrives before the data stream.
         let preliminary = self.read_response()?;
         if !preliminary.starts_with('1') {
             return Err(format!("LIST failed: {preliminary}"));
         }
-        let data = self.open_data_stream(&data_addr, "LIST").inspect_err(|_| {
-            // Data connection failed — read the final response to keep the
-            // control session in sync before propagating the error.
-            let _ = self.read_final_transfer_response("LIST");
-        })?;
+        let data = self
+            .open_data_stream(data_endpoint, "LIST")
+            .inspect_err(|_| {
+                // Data connection failed — read the final response to keep the
+                // control session in sync before propagating the error.
+                let _ = self.read_final_transfer_response("LIST");
+            })?;
         let reader = BufReader::new(data);
         let mut lines = Vec::new();
         let mut list_err: Option<String> = None;
@@ -503,15 +531,17 @@ impl FtpSession {
     pub fn retrieve(&mut self, remote_path: &str) -> Result<Vec<u8>, String> {
         self.require_authenticated()?;
         Self::validate_name(remote_path)?;
-        let data_addr = self.get_data_address()?;
+        let data_endpoint = self.prepare_data_connection()?;
         self.send_command(&format!("RETR {}", remote_path))?;
         let preliminary = self.read_response()?;
         if !preliminary.starts_with('1') {
             return Err(format!("RETR failed: {preliminary}"));
         }
-        let data = self.open_data_stream(&data_addr, "RETR").inspect_err(|_| {
-            let _ = self.read_final_transfer_response("RETR");
-        })?;
+        let data = self
+            .open_data_stream(data_endpoint, "RETR")
+            .inspect_err(|_| {
+                let _ = self.read_final_transfer_response("RETR");
+            })?;
         let mut buf = Vec::new();
         let reader = BufReader::new(data);
         let mut limited = reader.take(MAX_DOWNLOAD_BYTES + 1);
@@ -538,15 +568,17 @@ impl FtpSession {
     pub fn store(&mut self, remote_path: &str, data: &[u8]) -> Result<(), String> {
         self.require_authenticated()?;
         Self::validate_name(remote_path)?;
-        let data_addr = self.get_data_address()?;
+        let data_endpoint = self.prepare_data_connection()?;
         self.send_command(&format!("STOR {}", remote_path))?;
         let preliminary = self.read_response()?;
         if !preliminary.starts_with('1') {
             return Err(format!("STOR failed: {preliminary}"));
         }
-        let mut data_conn = self.open_data_stream(&data_addr, "STOR").inspect_err(|_| {
-            let _ = self.read_final_transfer_response("STOR");
-        })?;
+        let mut data_conn = self
+            .open_data_stream(data_endpoint, "STOR")
+            .inspect_err(|_| {
+                let _ = self.read_final_transfer_response("STOR");
+            })?;
         let write_ok = data_conn
             .write_all(data)
             .map_err(|e| format!("Upload failed: {e}"))
@@ -630,15 +662,24 @@ impl FtpSession {
     }
 
     /// Open a data connection (plain for FTP, TLS-wrapped for FTPS PROT P) and
-    /// apply the standard 30 second read/write timeouts.
-    fn open_data_stream(&self, data_addr: &str, label: &str) -> Result<FtpStream, String> {
-        let target = data_addr
-            .parse()
-            .map_err(|e| format!("Bad addr {data_addr}: {e}"))?;
-        let stream = TcpStream::connect_timeout(&target, Duration::from_secs(15))
-            .map_err(|e| format!("Data connection failed: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    /// apply the standard 30 second read/write timeouts. In active mode the
+    /// server connects to our listener; the TLS handshake is still initiated
+    /// by the FTP client (RFC 4217) regardless of which side opened TCP.
+    fn open_data_stream(&self, endpoint: DataEndpoint, label: &str) -> Result<FtpStream, String> {
+        let stream = match endpoint {
+            DataEndpoint::Passive(target) => {
+                TcpStream::connect_timeout(&target, DATA_CONNECT_TIMEOUT)
+                    .map_err(|e| format!("Data connection failed: {e}"))?
+            }
+            DataEndpoint::Active(listener) => accept_active_data_connection(
+                listener,
+                self.control_addr.map(|addr| addr.ip()),
+                label,
+                DATA_CONNECT_TIMEOUT,
+            )?,
+        };
+        let _ = stream.set_read_timeout(Some(FTP_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(FTP_IO_TIMEOUT));
         match self.tls.as_ref() {
             Some(context) => tls::wrap_tls(stream, context, &format!("{label} data TLS handshake")),
             None => Ok(FtpStream::plain(stream)),
@@ -725,13 +766,65 @@ impl FtpSession {
         Ok(())
     }
 
-    fn get_data_address(&mut self) -> Result<String, String> {
+    /// Negotiate the data endpoint for the next transfer. Passive mode asks
+    /// the server for a listening port (EPSV for IPv6, PASV for IPv4); active
+    /// mode binds a local listener and tells the server where to connect with
+    /// PORT (IPv4) or EPRT (IPv6).
+    fn prepare_data_connection(&mut self) -> Result<DataEndpoint, String> {
+        if !self.passive {
+            let listener = self.prepare_active_data_connection()?;
+            return Ok(DataEndpoint::Active(listener));
+        }
+        let control_is_ipv6 = self.control_addr.is_some_and(|addr| addr.is_ipv6());
+        if control_is_ipv6 {
+            self.send_command("EPSV")?;
+            let resp = self.read_response()?;
+            let port =
+                parse_epsv_response(&resp).ok_or_else(|| format!("EPSV parse failed: {resp}"))?;
+            let peer_ip = self
+                .control_addr
+                .map(|addr| addr.ip())
+                .ok_or_else(|| "Missing control peer address".to_string())?;
+            return Ok(DataEndpoint::Passive(SocketAddr::new(peer_ip, port)));
+        }
         self.send_command("PASV")?;
         let resp = self.read_response()?;
-        if let Some(addr) = parse_pasv_response(&resp, self.control_addr.as_ref()) {
-            return Ok(addr);
+        let addr = parse_pasv_response(&resp, self.control_addr.as_ref())
+            .ok_or_else(|| format!("PASV parse failed: {resp}"))?;
+        let target = addr
+            .parse::<SocketAddr>()
+            .map_err(|e| format!("Bad PASV address {addr}: {e}"))?;
+        Ok(DataEndpoint::Passive(target))
+    }
+
+    /// Bind a local listener for active mode and send PORT (IPv4) or EPRT
+    /// (IPv6). The listener stays alive until the transfer completes.
+    fn prepare_active_data_connection(&mut self) -> Result<TcpListener, String> {
+        let local = self.local_addr.ok_or_else(|| {
+            "Active FTP mode requires the local control connection address".to_string()
+        })?;
+        let bind_addr = SocketAddr::new(local.ip(), 0);
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("Active data listener bind failed on {}: {e}", local.ip()))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Active data listener address failed: {e}"))?
+            .port();
+        if port == 0 {
+            return Err("Active data listener returned port 0".to_string());
         }
-        Err(format!("PASV parse failed: {resp}"))
+        let command = active_mode_command(local.ip(), port)?;
+        let verb = if command.starts_with("PORT ") {
+            "PORT"
+        } else {
+            "EPRT"
+        };
+        self.send_command(&command)?;
+        let resp = self.read_response()?;
+        if !resp.starts_with("200") {
+            return Err(format!("{verb} failed: {resp}"));
+        }
+        Ok(listener)
     }
 }
 
@@ -1115,6 +1208,7 @@ fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, St
         &conn.client_key_path,
         &conn.client_key_passphrase,
     )?;
+    validate_ftp_data_mode(protocol, conn.passive)?;
     Ok(protocol)
 }
 
@@ -1238,6 +1332,109 @@ impl RemoteSession {
             Self::Sftp(session) => session.quit(),
         }
     }
+}
+
+/// Data endpoint negotiated for one FTP transfer.
+enum DataEndpoint {
+    /// Passive mode: client connects to the server's address.
+    Passive(SocketAddr),
+    /// Active mode: server connects to the client's listening socket.
+    Active(TcpListener),
+}
+
+/// Validate the FTP data connection mode for a protocol. Active mode uses the
+/// FTP data channel (PORT/EPRT), so it is only valid for FTP and FTPS.
+pub fn validate_ftp_data_mode(protocol: RemoteProtocol, passive: bool) -> Result<(), String> {
+    if protocol == RemoteProtocol::Sftp && !passive {
+        return Err("Active FTP mode is only supported for FTP/FTPS".to_string());
+    }
+    Ok(())
+}
+
+/// Build the active-mode command for the local address: `PORT` for IPv4
+/// (RFC 959) and `EPRT |2|addr|port|` for IPv6 (RFC 2428).
+fn active_mode_command(ip: IpAddr, port: u16) -> Result<String, String> {
+    if port == 0 {
+        return Err("Invalid active mode port: 0".to_string());
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Ok(format!(
+                "PORT {},{},{},{},{},{}",
+                o[0],
+                o[1],
+                o[2],
+                o[3],
+                port / 256,
+                port % 256
+            ))
+        }
+        IpAddr::V6(v6) => Ok(format!("EPRT |2|{}|{}|", v6, port)),
+    }
+}
+
+/// Accept one incoming active-mode data connection with a bounded wait and
+/// verify that it comes from the control connection's peer IP.
+fn accept_active_data_connection(
+    listener: TcpListener,
+    expected_peer: Option<IpAddr>,
+    label: &str,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("{label} active data listener setup failed: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                if let Some(expected) = expected_peer
+                    && peer.ip() != expected
+                {
+                    return Err(format!(
+                        "Active data connection rejected from unexpected peer {peer}"
+                    ));
+                }
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(format!(
+                        "{label} active data connection timed out after {} seconds",
+                        timeout.as_secs()
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("{label} active data connection failed: {e}")),
+        }
+    }
+}
+
+/// Parse an EPSV reply (`229 Entering Extended Passive Mode (|||port|)`) into
+/// the advertised port. The host is always taken from the control connection.
+fn parse_epsv_response(resp: &str) -> Option<u16> {
+    let paren = resp.find('(')?;
+    let rest = &resp[paren + 1..];
+    let close_rel = rest.find(')')?;
+    let inner = &rest[..close_rel];
+    let delimiter = inner.chars().next()?;
+    if !delimiter.is_ascii_graphic() || delimiter.is_ascii_digit() {
+        return None;
+    }
+    let fields: Vec<&str> = inner.split(delimiter).collect();
+    if fields.len() != 5 || !fields[1].is_empty() || !fields[2].is_empty() {
+        return None;
+    }
+    let port = fields[3].parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some(port)
 }
 
 /// Parse a PASV reply (`227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).`) into
@@ -1410,7 +1607,9 @@ mod tests {
             authenticated: false,
             pwd: "/".to_string(),
             control_addr: None,
+            local_addr: None,
             protocol: RemoteProtocol::Ftp,
+            passive: true,
             tls: None,
         };
         (session, handle)
@@ -1856,6 +2055,17 @@ mod tests {
                 key_path: String::new(),
                 key_passphrase: String::new(),
                 use_ssh_agent: false,
+                ..RemoteConnection::default()
+            },
+            RemoteConnection {
+                name: "active-ftp".to_string(),
+                host: "active.example.com".to_string(),
+                port: 2121,
+                username: "user".to_string(),
+                password: "pass".to_string(),
+                remote_dir: "/pub".to_string(),
+                protocol: "ftp".to_string(),
+                passive: false,
                 ..RemoteConnection::default()
             },
             RemoteConnection {
@@ -2479,20 +2689,78 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         Ok(tls)
     }
 
+    #[derive(Clone, Copy, Default)]
+    struct MockFtpOptions {
+        reject_auth_tls: bool,
+        implicit_tls: bool,
+        reject_active_mode: bool,
+        client_ca_b64: Option<&'static str>,
+    }
+
+    #[derive(Default)]
+    struct MockFtpTranscript {
+        stored: Vec<u8>,
+        verbs: Vec<String>,
+        pasv_requests: usize,
+        epsv_requests: usize,
+        port_requests: usize,
+        eprt_requests: usize,
+    }
+
+    fn parse_mock_port(rest: &str) -> Option<SocketAddr> {
+        let nums: Vec<u32> = rest
+            .trim()
+            .split(',')
+            .map(|part| part.trim().parse::<u32>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        if nums.len() != 6 || nums.iter().any(|&n| n > 255) {
+            return None;
+        }
+        let port = nums[4] * 256 + nums[5];
+        if port == 0 || port > u16::MAX as u32 {
+            return None;
+        }
+        let ip =
+            std::net::Ipv4Addr::new(nums[0] as u8, nums[1] as u8, nums[2] as u8, nums[3] as u8);
+        Some(SocketAddr::new(IpAddr::V4(ip), port as u16))
+    }
+
+    fn parse_mock_eprt(rest: &str) -> Option<SocketAddr> {
+        let delim = rest.chars().next()?;
+        let fields: Vec<&str> = rest.split(delim).collect();
+        if fields.len() != 5 || !fields[0].is_empty() || !fields[4].is_empty() {
+            return None;
+        }
+        let port = fields[3].parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let ip: IpAddr = match fields[1] {
+            "1" => IpAddr::V4(fields[2].parse().ok()?),
+            "2" => IpAddr::V6(fields[2].parse().ok()?),
+            _ => return None,
+        };
+        Some(SocketAddr::new(ip, port))
+    }
+
     /// Spawn a local mock FTP server that supports explicit TLS (AUTH TLS,
-    /// PBSZ 0, PROT P) and protected data connections. Returns the address and
-    /// a handle yielding the last STOR payload.
+    /// PBSZ 0, PROT P), passive (PASV/EPSV) and active (PORT/EPRT) data
+    /// connections. Returns the address and a handle yielding the transcript.
     fn spawn_mock_ftp_server(
         cert_b64: &'static str,
         key_b64: &'static str,
         reject_auth_tls: bool,
-    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
-        spawn_mock_ftp_server_with_mode_and_client_ca(
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
+    ) {
+        spawn_mock_ftp_server_full(
             cert_b64,
             key_b64,
-            reject_auth_tls,
-            false,
-            None,
+            MockFtpOptions {
+                reject_auth_tls,
+                ..MockFtpOptions::default()
+            },
         )
     }
 
@@ -2505,13 +2773,19 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         key_b64: &'static str,
         reject_auth_tls: bool,
         implicit_tls: bool,
-    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
-        spawn_mock_ftp_server_with_mode_and_client_ca(
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
+    ) {
+        spawn_mock_ftp_server_full(
             cert_b64,
             key_b64,
-            reject_auth_tls,
-            implicit_tls,
-            None,
+            MockFtpOptions {
+                reject_auth_tls,
+                implicit_tls,
+                reject_active_mode: false,
+                client_ca_b64: None,
+            },
         )
     }
 
@@ -2524,21 +2798,48 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         reject_auth_tls: bool,
         implicit_tls: bool,
         client_ca_b64: Option<&'static str>,
-    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
+    ) {
+        spawn_mock_ftp_server_full(
+            cert_b64,
+            key_b64,
+            MockFtpOptions {
+                reject_auth_tls,
+                implicit_tls,
+                reject_active_mode: false,
+                client_ca_b64,
+            },
+        )
+    }
+
+    fn spawn_mock_ftp_server_full(
+        cert_b64: &'static str,
+        key_b64: &'static str,
+        options: MockFtpOptions,
+    ) -> (
+        SocketAddr,
+        std::thread::JoinHandle<Result<MockFtpTranscript, String>>,
+    ) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let handle = std::thread::spawn(move || -> Result<MockFtpTranscript, String> {
             let (tcp, _) = listener.accept().map_err(|e| e.to_string())?;
             tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
             let data_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-            let config =
-                std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64, client_ca_b64));
+            let config = std::sync::Arc::new(mock_tls_server_config(
+                cert_b64,
+                key_b64,
+                options.client_ca_b64,
+            ));
             let mut tls_config: Option<std::sync::Arc<rustls::ServerConfig>> = None;
             let mut protected = false;
-            let mut stored = Vec::new();
-            let mut ctl = if implicit_tls {
+            let mut transcript = MockFtpTranscript::default();
+            let mut active_target: Option<SocketAddr> = None;
+            let mut ctl = if options.implicit_tls {
                 let tls = accept_mock_tls(tcp, config.clone())?;
                 tls_config = Some(config.clone());
                 protected = true;
@@ -2550,12 +2851,15 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             while let Some(line) = ctl.as_mut().unwrap().read_line() {
                 let upper = line.to_ascii_uppercase();
                 let verb = upper.split_whitespace().next().unwrap_or("");
-                if implicit_tls && matches!(verb, "AUTH" | "PBSZ" | "PROT" | "FEAT") {
+                if !verb.is_empty() {
+                    transcript.verbs.push(verb.to_string());
+                }
+                if options.implicit_tls && matches!(verb, "AUTH" | "PBSZ" | "PROT" | "FEAT") {
                     return Err(format!("unexpected explicit TLS command: {line}"));
                 }
                 match verb {
                     "AUTH" if upper == "AUTH TLS" => {
-                        if reject_auth_tls {
+                        if options.reject_auth_tls {
                             ctl.as_mut()
                                 .unwrap()
                                 .write_line("502 AUTH TLS not supported");
@@ -2587,6 +2891,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                     "MKD" => ctl.as_mut().unwrap().write_line("257 \"/newdir\" created"),
                     "RMD" | "DELE" => ctl.as_mut().unwrap().write_line("250 OK"),
                     "PASV" => {
+                        transcript.pasv_requests += 1;
                         let port = data_listener
                             .local_addr()
                             .map_err(|e| e.to_string())?
@@ -2597,11 +2902,62 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                             port % 256
                         ));
                     }
+                    "EPSV" => {
+                        transcript.epsv_requests += 1;
+                        let port = data_listener
+                            .local_addr()
+                            .map_err(|e| e.to_string())?
+                            .port();
+                        ctl.as_mut().unwrap().write_line(&format!(
+                            "229 Entering Extended Passive Mode (|||{}|)",
+                            port
+                        ));
+                    }
+                    "PORT" => {
+                        transcript.port_requests += 1;
+                        if options.reject_active_mode {
+                            ctl.as_mut()
+                                .unwrap()
+                                .write_line("502 Active mode not supported");
+                            continue;
+                        }
+                        let target = line.split_whitespace().nth(1).and_then(parse_mock_port);
+                        match target {
+                            Some(addr) => {
+                                active_target = Some(addr);
+                                ctl.as_mut().unwrap().write_line("200 PORT ok");
+                            }
+                            None => ctl.as_mut().unwrap().write_line("501 Bad PORT"),
+                        }
+                    }
+                    "EPRT" => {
+                        transcript.eprt_requests += 1;
+                        if options.reject_active_mode {
+                            ctl.as_mut()
+                                .unwrap()
+                                .write_line("502 Active mode not supported");
+                            continue;
+                        }
+                        let target = line.split_whitespace().nth(1).and_then(parse_mock_eprt);
+                        match target {
+                            Some(addr) => {
+                                active_target = Some(addr);
+                                ctl.as_mut().unwrap().write_line("200 EPRT ok");
+                            }
+                            None => ctl.as_mut().unwrap().write_line("501 Bad EPRT"),
+                        }
+                    }
                     "LIST" | "RETR" | "STOR" => {
                         ctl.as_mut()
                             .unwrap()
                             .write_line("150 Opening data connection");
-                        let (data_tcp, _) = data_listener.accept().map_err(|e| e.to_string())?;
+                        let data_tcp = if let Some(target) = active_target.take() {
+                            TcpStream::connect_timeout(&target, Duration::from_secs(5))
+                                .map_err(|e| format!("active connect to {target} failed: {e}"))?
+                        } else {
+                            let (tcp, _) = data_listener.accept().map_err(|e| e.to_string())?;
+                            tcp
+                        };
                         data_tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
                         data_tcp
                             .set_write_timeout(Some(Duration::from_secs(5)))
@@ -2629,7 +2985,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                             "STOR" => {
                                 let mut payload = Vec::new();
                                 data.read_to_end(&mut payload).map_err(|e| e.to_string())?;
-                                stored = payload;
+                                transcript.stored = payload;
                                 ctl.as_mut().unwrap().write_line("226 Transfer complete");
                             }
                             _ => unreachable!(),
@@ -2645,7 +3001,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                         .write_line("502 Command not implemented"),
                 }
             }
-            Ok(stored)
+            Ok(transcript)
         });
         (addr, handle)
     }
@@ -2709,6 +3065,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             client_cert_path: String::new(),
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
+            passive: true,
         }
     }
 
@@ -2743,8 +3100,8 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         session.cwd("/sub").unwrap();
         assert_eq!(session.pwd(), "/sub");
         session.quit();
-        let stored = handle.join().unwrap().unwrap();
-        assert_eq!(stored, b"uploaded");
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"uploaded");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2854,8 +3211,8 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         session.cwd("/sub").unwrap();
         assert_eq!(session.pwd(), "/sub");
         session.quit();
-        let stored = handle.join().unwrap().unwrap();
-        assert_eq!(stored, b"uploaded");
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"uploaded");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2964,7 +3321,8 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
         session.store("/stored.txt", b"uploaded-client").unwrap();
         session.quit();
-        assert_eq!(handle.join().unwrap().unwrap(), b"uploaded-client");
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"uploaded-client");
 
         let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
             FTPS_TEST_CERT_B64,
@@ -3441,6 +3799,290 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
         session.store("/plain.txt", b"plain-upload").unwrap();
         session.quit();
-        assert_eq!(handle.join().unwrap().unwrap(), b"plain-upload");
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"plain-upload");
+        assert!(transcript.pasv_requests >= 3, "passive mode must use PASV");
+        assert_eq!(transcript.port_requests, 0);
+        assert_eq!(transcript.eprt_requests, 0);
+    }
+
+    #[test]
+    fn ftp_passive_mode_profile_defaults_validation_and_debug() {
+        let legacy: RemoteConnection =
+            serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert!(
+            legacy.passive,
+            "missing passive field must default to passive mode"
+        );
+
+        let active: RemoteConnection =
+            serde_json::from_str(r#"{"name":"act","host":"example.com","passive":false}"#).unwrap();
+        assert!(!active.passive);
+        let roundtrip = serde_json::to_string(&active).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            active
+        );
+
+        assert!(validate_ftp_data_mode(RemoteProtocol::Ftp, true).is_ok());
+        assert!(validate_ftp_data_mode(RemoteProtocol::Ftp, false).is_ok());
+        assert!(validate_ftp_data_mode(RemoteProtocol::Ftps, false).is_ok());
+        assert!(validate_ftp_data_mode(RemoteProtocol::Ftpsi, false).is_ok());
+        let error = validate_ftp_data_mode(RemoteProtocol::Sftp, false).unwrap_err();
+        assert!(error.contains("Active FTP mode"), "{error}");
+        assert!(validate_ftp_data_mode(RemoteProtocol::Sftp, true).is_ok());
+
+        let sftp_active = RemoteConnection {
+            protocol: "sftp".to_string(),
+            passive: false,
+            password: "sftp-secret".to_string(),
+            ..RemoteConnection::default()
+        };
+        let error = match validate_remote_profile(&sftp_active) {
+            Ok(_) => panic!("active mode must be rejected for SFTP"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Active FTP mode"), "{error}");
+        assert!(!error.contains("sftp-secret"), "{error}");
+
+        let ftp_active = RemoteConnection {
+            protocol: "ftp".to_string(),
+            passive: false,
+            ..RemoteConnection::default()
+        };
+        assert_eq!(
+            validate_remote_profile(&ftp_active).unwrap(),
+            RemoteProtocol::Ftp
+        );
+
+        let debug_conn = RemoteConnection {
+            password: "active-secret".to_string(),
+            passive: false,
+            ..RemoteConnection::default()
+        };
+        let debug = format!("{debug_conn:?}");
+        assert!(debug.contains("passive: false"), "{debug}");
+        assert!(!debug.contains("active-secret"), "{debug}");
+    }
+
+    #[test]
+    fn active_mode_commands_and_epsv_parser() {
+        assert_eq!(
+            active_mode_command("127.0.0.1".parse().unwrap(), 2580).unwrap(),
+            "PORT 127,0,0,1,10,20"
+        );
+        assert_eq!(
+            active_mode_command("::1".parse().unwrap(), 2580).unwrap(),
+            "EPRT |2|::1|2580|"
+        );
+        assert!(active_mode_command("127.0.0.1".parse().unwrap(), 0).is_err());
+
+        assert_eq!(
+            parse_epsv_response("229 Entering Extended Passive Mode (|||6446|)"),
+            Some(6446)
+        );
+        assert_eq!(parse_epsv_response("229 ok (!!!1234!)"), Some(1234));
+        assert_eq!(parse_epsv_response("229 (|||0|)"), None);
+        assert_eq!(parse_epsv_response("229 no parentheses"), None);
+        assert_eq!(parse_epsv_response("229 (|||99999|)"), None);
+    }
+
+    #[test]
+    fn active_data_accept_times_out_and_rejects_foreign_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let started = Instant::now();
+        let error = accept_active_data_connection(
+            listener,
+            Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            "LIST",
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(error.contains("LIST"), "{error}");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connector = std::thread::spawn(move || {
+            let _ = TcpStream::connect(addr);
+        });
+        let error = accept_active_data_connection(
+            listener,
+            Some("192.0.2.1".parse().unwrap()),
+            "RETR",
+            Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(error.contains("unexpected peer"), "{error}");
+        connector.join().unwrap();
+    }
+
+    #[test]
+    fn plain_ftp_active_mode_runs_all_operations() {
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let conn = RemoteConnection {
+            name: "active".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            passive: false,
+            ..RemoteConnection::default()
+        };
+        let mut session = RemoteSession::connect(&conn).expect("active plain FTP connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftp);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(files[0].size, 5);
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/active.txt", b"active-upload").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"active-upload");
+        assert!(transcript.port_requests >= 3, "active IPv4 must use PORT");
+        assert_eq!(transcript.eprt_requests, 0);
+        assert_eq!(transcript.pasv_requests, 0);
+        assert_eq!(transcript.epsv_requests, 0);
+        for verb in ["LIST", "RETR", "STOR", "DELE", "MKD", "RMD", "CWD"] {
+            assert!(
+                transcript.verbs.iter().any(|seen| seen == verb),
+                "missing {verb} in {:?}",
+                transcript.verbs
+            );
+        }
+    }
+
+    #[test]
+    fn ftps_explicit_active_mode_protects_data_connection() {
+        let dir = ftps_temp_dir("active-explicit");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let mut conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        conn.passive = false;
+        let mut session = RemoteSession::connect(&conn).expect("active explicit FTPS connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftps);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/active-ftps.txt", b"active-ftps").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"active-ftps");
+        assert!(transcript.port_requests >= 3);
+        assert_eq!(transcript.pasv_requests, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn implicit_ftps_active_mode_protects_data_connection() {
+        let dir = ftps_temp_dir("active-implicit");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true);
+        let mut conn = ftpsi_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        conn.passive = false;
+        let mut session = RemoteSession::connect(&conn).expect("active implicit FTPS connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftpsi);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session
+            .store("/active-implicit.txt", b"active-implicit")
+            .unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"active-implicit");
+        assert!(transcript.port_requests >= 3);
+        assert_eq!(transcript.pasv_requests, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_works_with_active_mode() {
+        let dir = ftps_temp_dir("client-active");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let cert = write_cert_pem(&dir, "client.pem", FTPS_CLIENT_CERT_B64);
+        let key = write_pem(&dir, "client.key", "PRIVATE KEY", FTPS_CLIENT_KEY_B64);
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let mut conn = ftps_profile_with_client_auth(
+            addr.port(),
+            ca.to_string_lossy().into_owned(),
+            cert.to_string_lossy().into_owned(),
+            key.to_string_lossy().into_owned(),
+            "",
+        );
+        conn.passive = false;
+        let mut session = RemoteSession::connect(&conn).expect("active FTPS client cert connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftps);
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session
+            .store("/active-client.txt", b"active-client-cert")
+            .unwrap();
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"active-client-cert");
+        assert!(transcript.port_requests >= 3);
+        assert_eq!(transcript.pasv_requests, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_mode_port_rejection_reports_clear_error_without_secret() {
+        let (addr, handle) = spawn_mock_ftp_server_full(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            MockFtpOptions {
+                reject_active_mode: true,
+                ..MockFtpOptions::default()
+            },
+        );
+        let conn = RemoteConnection {
+            name: "active-reject".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: addr.port(),
+            username: "u".to_string(),
+            password: "secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "ftp".to_string(),
+            passive: false,
+            ..RemoteConnection::default()
+        };
+        let mut session = RemoteSession::connect(&conn).expect("connect succeeds");
+        let error = session.list().unwrap_err();
+        assert!(error.contains("PORT failed"), "{error}");
+        assert!(error.contains("502"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.port_requests, 1);
+        assert_eq!(transcript.pasv_requests, 0);
     }
 }
