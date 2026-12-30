@@ -359,6 +359,8 @@ pub struct NotepadApp {
     project_panel_focus: FocusHandle,
     project_menu: Option<project_panel::ProjectMenu>,
     project_dialog: Option<project_panel::ProjectDialog>,
+    project_dirty_prompt: Option<project_panel::ProjectDirtyPrompt>,
+    project_dirty_save_inflight: bool,
     project_input: gpui::Entity<TextInput>,
     /// Panel index awaiting the "workspace modified" prompt while quitting.
     pending_project_quit: Option<usize>,
@@ -594,6 +596,8 @@ impl NotepadApp {
             project_panel_focus: cx.focus_handle(),
             project_menu: None,
             project_dialog: None,
+            project_dirty_prompt: None,
+            project_dirty_save_inflight: false,
             project_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.project_name").to_string(), cx)),
             pending_project_quit: None,
@@ -760,6 +764,8 @@ impl NotepadApp {
             || self.rename_open
             || self.project_menu.is_some()
             || self.project_dialog.is_some()
+            || self.project_dirty_prompt.is_some()
+            || self.project_dirty_save_inflight
             || self.pending_project_quit.is_some()
             || self.project_quit_save_inflight
             || self.pending_close.is_some()
@@ -1566,6 +1572,8 @@ impl NotepadApp {
             cx.notify();
         } else if self.project_dialog.is_some() {
             self.cancel_project_dialog(window, cx);
+        } else if self.project_dirty_prompt.is_some() {
+            self.cancel_project_dirty_prompt(cx);
         } else if self.pending_project_quit.is_some() {
             self.cancel_project_quit_prompt(cx);
         } else if self.tab_menu.is_some() {
@@ -1914,6 +1922,9 @@ impl Render for NotepadApp {
             .project_dialog
             .is_some()
             .then(|| self.render_project_dialog(cx));
+        let project_dirty_dialog = self
+            .project_dirty_prompt
+            .map(|prompt| self.render_project_dirty_confirm(prompt, cx));
         let project_quit_dialog = self
             .pending_project_quit
             .map(|panel| self.render_project_quit_confirm(panel, cx));
@@ -2082,6 +2093,7 @@ impl Render for NotepadApp {
             .children(tab_menu)
             .children(project_menu)
             .children(project_dialog)
+            .children(project_dirty_dialog)
             .children(project_quit_dialog)
     }
 }

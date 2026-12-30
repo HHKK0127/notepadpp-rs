@@ -1,8 +1,8 @@
 //! Project Panel 1/2/3 (upstream `WinControls/ProjectPanel`).
 //!
-//! Each panel holds one project workspace XML tree. The panel toolbar mirrors
-//! the upstream Workspace / Edit menus in a compact form, and project files can
-//! be searched/replaced through Find in Files by enabling the panel chips.
+//! Each panel holds one project workspace XML tree. The panel toolbar has the
+//! upstream Workspace / Edit dropdown buttons, and project files can be
+//! searched/replaced through Find in Files by enabling the panel chips.
 
 use std::collections::BTreeSet;
 
@@ -60,7 +60,215 @@ pub(super) struct ProjectMenu {
     pub(super) pos: gpui::Point<gpui::Pixels>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Action requested from the dirty-workspace confirmation prompt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProjectWorkspaceAction {
+    New,
+    Open,
+}
+
+impl ProjectWorkspaceAction {
+    fn title_key(self) -> &'static str {
+        match self {
+            Self::New => "project.new_workspace",
+            Self::Open => "project.open_workspace",
+        }
+    }
+}
+
+/// Pending Yes / No / Cancel prompt before New / Open replaces a dirty
+/// workspace (upstream `ProjectPanelNewDoSaveDirtyWsOrNot` /
+/// `ProjectPanelOpenDoSaveDirtyWsOrNot`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct ProjectDirtyPrompt {
+    pub(super) panel: usize,
+    pub(super) action: ProjectWorkspaceAction,
+}
+
+/// Answer chosen in the dirty-workspace prompt.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProjectDirtyChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// What to do after a dirty-workspace prompt answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ProjectDirtyStep {
+    /// Continue with the requested workspace action.
+    Run {
+        action: ProjectWorkspaceAction,
+        discard: bool,
+    },
+    /// Save to the current path, then run the action if the save succeeds.
+    SaveExisting(ProjectWorkspaceAction),
+    /// Ask for a path, save, then run the action if the save succeeds.
+    SaveAs(ProjectWorkspaceAction),
+    /// Cancel or refuse the action (save failure / load_failed).
+    Abort,
+}
+
+/// Pure decision table for the dirty-workspace prompt answer.
+fn plan_project_dirty_choice(
+    action: ProjectWorkspaceAction,
+    choice: ProjectDirtyChoice,
+    has_path: bool,
+    load_failed: bool,
+) -> ProjectDirtyStep {
+    match choice {
+        ProjectDirtyChoice::Cancel => ProjectDirtyStep::Abort,
+        ProjectDirtyChoice::Discard => ProjectDirtyStep::Run {
+            action,
+            discard: true,
+        },
+        ProjectDirtyChoice::Save => {
+            if load_failed {
+                ProjectDirtyStep::Abort
+            } else if has_path {
+                ProjectDirtyStep::SaveExisting(action)
+            } else {
+                ProjectDirtyStep::SaveAs(action)
+            }
+        }
+    }
+}
+
+/// Node kind used to pick the Edit dropdown menu (upstream `getMenuHandler`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProjectNodeKind {
+    Project,
+    Folder,
+    File,
+}
+
+/// Resolve the selected tree item to the menu variant it should show.
+fn selection_node_kind(
+    workspace: &ProjectWorkspace,
+    selection: &Option<ProjectSelection>,
+) -> Option<ProjectNodeKind> {
+    match selection {
+        None => None,
+        Some(ProjectSelection::Project(project)) => workspace
+            .projects
+            .get(*project)
+            .map(|_| ProjectNodeKind::Project),
+        Some(ProjectSelection::Entry { project, path }) => match workspace.entry(*project, path)? {
+            ProjectEntry::Folder(_) => Some(ProjectNodeKind::Folder),
+            ProjectEntry::File(_) => Some(ProjectNodeKind::File),
+        },
+    }
+}
+
+/// Static description of one Project Panel menu row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ProjectMenuEntry {
+    Item {
+        label_key: &'static str,
+        action: ProjectMenuAction,
+    },
+    Separator,
+}
+
+fn workspace_menu_entries() -> Vec<ProjectMenuEntry> {
+    vec![
+        ProjectMenuEntry::Item {
+            label_key: "project.new_workspace",
+            action: ProjectMenuAction::NewWorkspace,
+        },
+        ProjectMenuEntry::Item {
+            label_key: "project.open_workspace",
+            action: ProjectMenuAction::OpenWorkspace,
+        },
+        ProjectMenuEntry::Item {
+            label_key: "project.reload_workspace",
+            action: ProjectMenuAction::ReloadWorkspace,
+        },
+        ProjectMenuEntry::Item {
+            label_key: "project.save_workspace",
+            action: ProjectMenuAction::SaveWorkspace,
+        },
+        ProjectMenuEntry::Item {
+            label_key: "project.save_as_workspace",
+            action: ProjectMenuAction::SaveAsWorkspace,
+        },
+        ProjectMenuEntry::Item {
+            label_key: "project.save_copy_as",
+            action: ProjectMenuAction::SaveCopyAsWorkspace,
+        },
+        ProjectMenuEntry::Separator,
+        ProjectMenuEntry::Item {
+            label_key: "project.add_new_project",
+            action: ProjectMenuAction::AddProject,
+        },
+        ProjectMenuEntry::Separator,
+        ProjectMenuEntry::Item {
+            label_key: "project.find_in_projects",
+            action: ProjectMenuAction::FindInProjects,
+        },
+    ]
+}
+
+fn edit_menu_entries(kind: ProjectNodeKind) -> Vec<ProjectMenuEntry> {
+    match kind {
+        ProjectNodeKind::File => vec![
+            ProjectMenuEntry::Item {
+                label_key: "project.move_up",
+                action: ProjectMenuAction::MoveUp,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.move_down",
+                action: ProjectMenuAction::MoveDown,
+            },
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Item {
+                label_key: "project.rename",
+                action: ProjectMenuAction::Rename,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.remove",
+                action: ProjectMenuAction::Remove,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.modify_file_path",
+                action: ProjectMenuAction::ModifyPath,
+            },
+        ],
+        ProjectNodeKind::Project | ProjectNodeKind::Folder => vec![
+            ProjectMenuEntry::Item {
+                label_key: "project.move_up",
+                action: ProjectMenuAction::MoveUp,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.move_down",
+                action: ProjectMenuAction::MoveDown,
+            },
+            ProjectMenuEntry::Separator,
+            ProjectMenuEntry::Item {
+                label_key: "project.rename",
+                action: ProjectMenuAction::Rename,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.add_folder_menu",
+                action: ProjectMenuAction::AddFolder,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.add_files_menu",
+                action: ProjectMenuAction::AddFiles,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.add_dir_menu",
+                action: ProjectMenuAction::AddDir,
+            },
+            ProjectMenuEntry::Item {
+                label_key: "project.remove",
+                action: ProjectMenuAction::Remove,
+            },
+        ],
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ProjectMenuAction {
     NewWorkspace,
     OpenWorkspace,
@@ -491,10 +699,23 @@ impl NotepadApp {
         let index = self.active_project_panel;
         self.ensure_project_panel_loaded(index, cx);
         if self.project_panels[index].dirty {
-            self.project_panels[index].status = self.loc.get("project.unsaved_block").to_string();
-            cx.notify();
+            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::New, cx);
             return;
         }
+        self.reset_project_panel(index, cx);
+    }
+
+    pub(super) fn project_panel_open(&mut self, cx: &mut Context<Self>) {
+        let index = self.active_project_panel;
+        self.ensure_project_panel_loaded(index, cx);
+        if self.project_panels[index].dirty {
+            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::Open, cx);
+            return;
+        }
+        self.pick_project_panel_file(index, false, cx);
+    }
+
+    fn reset_project_panel(&mut self, index: usize, cx: &mut Context<Self>) {
         let status = self.loc.get("project.new_status").to_string();
         let state = &mut self.project_panels[index];
         state.workspace = ProjectWorkspace::default();
@@ -509,14 +730,36 @@ impl NotepadApp {
         save_project_panel_config(self, cx);
     }
 
-    pub(super) fn project_panel_open(&mut self, cx: &mut Context<Self>) {
-        let index = self.active_project_panel;
-        self.ensure_project_panel_loaded(index, cx);
-        if self.project_panels[index].dirty {
-            self.project_panels[index].status = self.loc.get("project.unsaved_block").to_string();
-            cx.notify();
-            return;
+    fn open_project_dirty_prompt(
+        &mut self,
+        panel: usize,
+        action: ProjectWorkspaceAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_menu = None;
+        self.project_dirty_prompt = Some(ProjectDirtyPrompt { panel, action });
+        cx.notify();
+    }
+
+    fn run_project_workspace_action(
+        &mut self,
+        panel: usize,
+        action: ProjectWorkspaceAction,
+        discard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ProjectWorkspaceAction::New => self.reset_project_panel(panel, cx),
+            ProjectWorkspaceAction::Open => self.pick_project_panel_file(panel, discard, cx),
         }
+    }
+
+    fn pick_project_panel_file(
+        &mut self,
+        index: usize,
+        discard_unsaved: bool,
+        cx: &mut Context<Self>,
+    ) {
         let dialog =
             rfd::FileDialog::new().add_filter(self.loc.get("project.dialog_filter"), &["xml"]);
         let task = super::file_dialogs::pick_file(cx, dialog);
@@ -524,13 +767,21 @@ impl NotepadApp {
             let Some(path) = task.await else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| this.load_project_panel_file(index, path, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.load_project_panel_file(index, path, discard_unsaved, cx);
+            });
         })
         .detach();
     }
 
-    fn load_project_panel_file(&mut self, index: usize, path: PathBuf, cx: &mut Context<Self>) {
-        if self.project_panels[index].dirty {
+    fn load_project_panel_file(
+        &mut self,
+        index: usize,
+        path: PathBuf,
+        discard_unsaved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_panels[index].dirty && !discard_unsaved {
             self.project_panels[index].status = self.loc.get("project.unsaved_block").to_string();
             cx.notify();
             return;
@@ -1322,100 +1573,57 @@ impl NotepadApp {
         cx.notify();
     }
 
+    pub(super) fn open_project_toolbar_workspace_menu(
+        &mut self,
+        panel: usize,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_project_workspace_menu(panel, pos, cx);
+    }
+
+    pub(super) fn open_project_toolbar_edit_menu(
+        &mut self,
+        panel: usize,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_project_panel = panel;
+        let selection = self.project_panels[panel].selection.clone();
+        if selection_node_kind(&self.project_panels[panel].workspace, &selection).is_none() {
+            return;
+        }
+        self.project_menu = Some(ProjectMenu {
+            panel,
+            selection,
+            pos,
+        });
+        cx.notify();
+    }
+
+    fn menu_rows_from_entries(&self, entries: Vec<ProjectMenuEntry>) -> Vec<ProjectMenuRow> {
+        entries
+            .into_iter()
+            .map(|entry| match entry {
+                ProjectMenuEntry::Item { label_key, action } => {
+                    ProjectMenuRow::item(self.loc.get(label_key).to_string(), action, true)
+                }
+                ProjectMenuEntry::Separator => ProjectMenuRow::separator(),
+            })
+            .collect()
+    }
+
     fn project_menu_rows(&self, menu: &ProjectMenu) -> Vec<ProjectMenuRow> {
-        let loc = |key: &str| self.loc.get(key).to_string();
-        let Some(selection) = &menu.selection else {
+        let Some(kind) =
+            selection_node_kind(&self.project_panels[menu.panel].workspace, &menu.selection)
+        else {
             return self.workspace_menu_rows();
         };
-        let is_file = matches!(
-            selection,
-            ProjectSelection::Entry { project, path }
-                if matches!(
-                    self.project_panels[menu.panel].workspace.entry(*project, path),
-                    Some(ProjectEntry::File(_))
-                )
-        );
-        if is_file {
-            vec![
-                ProjectMenuRow::item(loc("project.move_up"), ProjectMenuAction::MoveUp, true),
-                ProjectMenuRow::item(loc("project.move_down"), ProjectMenuAction::MoveDown, true),
-                ProjectMenuRow::separator(),
-                ProjectMenuRow::item(loc("project.rename"), ProjectMenuAction::Rename, true),
-                ProjectMenuRow::item(loc("project.remove"), ProjectMenuAction::Remove, true),
-                ProjectMenuRow::item(
-                    loc("project.modify_file_path"),
-                    ProjectMenuAction::ModifyPath,
-                    true,
-                ),
-            ]
-        } else {
-            vec![
-                ProjectMenuRow::item(loc("project.move_up"), ProjectMenuAction::MoveUp, true),
-                ProjectMenuRow::item(loc("project.move_down"), ProjectMenuAction::MoveDown, true),
-                ProjectMenuRow::separator(),
-                ProjectMenuRow::item(loc("project.rename"), ProjectMenuAction::Rename, true),
-                ProjectMenuRow::item(
-                    loc("project.add_folder_menu"),
-                    ProjectMenuAction::AddFolder,
-                    true,
-                ),
-                ProjectMenuRow::item(
-                    loc("project.add_files_menu"),
-                    ProjectMenuAction::AddFiles,
-                    true,
-                ),
-                ProjectMenuRow::item(loc("project.add_dir_menu"), ProjectMenuAction::AddDir, true),
-                ProjectMenuRow::item(loc("project.remove"), ProjectMenuAction::Remove, true),
-            ]
-        }
+        self.menu_rows_from_entries(edit_menu_entries(kind))
     }
 
     fn workspace_menu_rows(&self) -> Vec<ProjectMenuRow> {
-        let loc = |key: &str| self.loc.get(key).to_string();
-        vec![
-            ProjectMenuRow::item(
-                loc("project.new_workspace"),
-                ProjectMenuAction::NewWorkspace,
-                true,
-            ),
-            ProjectMenuRow::item(
-                loc("project.open_workspace"),
-                ProjectMenuAction::OpenWorkspace,
-                true,
-            ),
-            ProjectMenuRow::item(
-                loc("project.reload_workspace"),
-                ProjectMenuAction::ReloadWorkspace,
-                true,
-            ),
-            ProjectMenuRow::item(
-                loc("project.save_workspace"),
-                ProjectMenuAction::SaveWorkspace,
-                true,
-            ),
-            ProjectMenuRow::item(
-                loc("project.save_as_workspace"),
-                ProjectMenuAction::SaveAsWorkspace,
-                true,
-            ),
-            ProjectMenuRow::item(
-                loc("project.save_copy_as"),
-                ProjectMenuAction::SaveCopyAsWorkspace,
-                true,
-            ),
-            ProjectMenuRow::separator(),
-            ProjectMenuRow::item(
-                loc("project.add_new_project"),
-                ProjectMenuAction::AddProject,
-                true,
-            ),
-            ProjectMenuRow::separator(),
-            ProjectMenuRow::item(
-                loc("project.find_in_projects"),
-                ProjectMenuAction::FindInProjects,
-                true,
-            ),
-        ]
+        self.menu_rows_from_entries(workspace_menu_entries())
     }
 
     fn run_project_menu_action(
@@ -1606,6 +1814,176 @@ impl NotepadApp {
                                 "project-dialog-ok",
                                 cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.confirm_project_dialog(window, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn resolve_project_dirty_choice(
+        &mut self,
+        choice: ProjectDirtyChoice,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.project_dirty_prompt else {
+            return;
+        };
+        let state = &self.project_panels[prompt.panel];
+        let has_path = state.path.is_some();
+        let load_failed = state.load_failed;
+        let step = plan_project_dirty_choice(prompt.action, choice, has_path, load_failed);
+        match step {
+            ProjectDirtyStep::Abort => {
+                if choice == ProjectDirtyChoice::Save && load_failed {
+                    let status = self.loc.get("project.save_blocked").to_string();
+                    self.project_panels[prompt.panel].status = status;
+                }
+                self.project_dirty_prompt = None;
+                cx.notify();
+            }
+            ProjectDirtyStep::Run { action, discard } => {
+                self.project_dirty_prompt = None;
+                self.run_project_workspace_action(prompt.panel, action, discard, cx);
+            }
+            ProjectDirtyStep::SaveExisting(action) => {
+                let Some(path) = self.project_panels[prompt.panel].path.clone() else {
+                    self.project_dirty_prompt = None;
+                    cx.notify();
+                    return;
+                };
+                self.save_project_panel_to(prompt.panel, path, cx);
+                self.finish_project_dirty_save(prompt, action, cx);
+            }
+            ProjectDirtyStep::SaveAs(action) => {
+                self.start_project_dirty_save_as(prompt, action, cx);
+            }
+        }
+    }
+
+    fn finish_project_dirty_save(
+        &mut self,
+        prompt: ProjectDirtyPrompt,
+        action: ProjectWorkspaceAction,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.project_panels[prompt.panel].dirty {
+            self.project_dirty_prompt = None;
+            self.run_project_workspace_action(prompt.panel, action, false, cx);
+        } else {
+            self.project_dirty_prompt = None;
+            cx.notify();
+        }
+    }
+
+    fn start_project_dirty_save_as(
+        &mut self,
+        prompt: ProjectDirtyPrompt,
+        action: ProjectWorkspaceAction,
+        cx: &mut Context<Self>,
+    ) {
+        let index = prompt.panel;
+        let default_name = self.project_panels[index]
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "project.xml".to_string());
+        let dialog = rfd::FileDialog::new()
+            .add_filter(self.loc.get("project.dialog_filter"), &["xml"])
+            .set_file_name(default_name);
+        let task = super::file_dialogs::save_file(cx, dialog);
+        self.project_dirty_save_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let path = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.project_dirty_save_inflight = false;
+                if this.project_dirty_prompt != Some(prompt) {
+                    return;
+                }
+                let Some(path) = path else {
+                    this.project_dirty_prompt = None;
+                    cx.notify();
+                    return;
+                };
+                this.save_project_panel_to(index, path, cx);
+                this.finish_project_dirty_save(prompt, action, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn cancel_project_dirty_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.project_dirty_prompt.is_some() {
+            self.project_dirty_prompt = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_project_dirty_confirm(
+        &mut self,
+        prompt: ProjectDirtyPrompt,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let title = self.loc.get(prompt.action.title_key()).to_string();
+        let message = self.loc.get("project.save_changes").to_string();
+        div()
+            .key_context("ProjectDirtyConfirm")
+            .id("project-dirty-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(
+                div()
+                    .w(px(460.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(div().text_base().child(title))
+                    .child(message)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("button.yes").to_string(),
+                                "project-dirty-yes",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.resolve_project_dirty_choice(ProjectDirtyChoice::Save, cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.no").to_string(),
+                                "project-dirty-no",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.resolve_project_dirty_choice(
+                                        ProjectDirtyChoice::Discard,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("button.cancel").to_string(),
+                                "project-dirty-cancel",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.resolve_project_dirty_choice(
+                                        ProjectDirtyChoice::Cancel,
+                                        cx,
+                                    );
                                 }),
                             )),
                     ),
@@ -1952,109 +2330,29 @@ impl NotepadApp {
                 .flex_wrap()
                 .children(buttons)
         };
-        let new_button = panel_button(
-            self.loc.get("project.new").to_string(),
-            "project-new",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_new(cx)),
-        )
-        .into_any_element();
-        let open_button = panel_button(
-            self.loc.get("project.open").to_string(),
-            "project-open",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_open(cx)),
-        )
-        .into_any_element();
-        let save_button = panel_button(
-            self.loc.get("project.save").to_string(),
-            "project-save",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_save(cx)),
-        )
-        .into_any_element();
-        let save_as_button = panel_button(
-            self.loc.get("project.save_as").to_string(),
-            "project-save-as",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_save_as(cx)),
-        )
-        .into_any_element();
-        let save_copy_button = panel_button(
-            self.loc.get("project.save_copy_as").to_string(),
-            "project-save-copy",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_save_copy_as(cx)),
-        )
-        .into_any_element();
-        let reload_button = panel_button(
-            self.loc.get("project.reload").to_string(),
-            "project-reload",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_reload(cx)),
-        )
-        .into_any_element();
-        let add_project_button = panel_button(
-            self.loc.get("project.add_project").to_string(),
-            "project-add-project",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_add_project(cx)),
-        )
-        .into_any_element();
-        let add_folder_button = panel_button(
-            self.loc.get("project.add_folder").to_string(),
-            "project-add-folder",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_add_folder(cx)),
-        )
-        .into_any_element();
-        let add_files_button = panel_button(
-            self.loc.get("project.add_files").to_string(),
-            "project-add-files",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_add_files(cx)),
-        )
-        .into_any_element();
-        let add_dir_button = panel_button(
-            self.loc.get("project.add_dir").to_string(),
-            "project-add-dir",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_add_directory(cx)),
-        )
-        .into_any_element();
-        let rename_button = panel_button(
-            self.loc.get("project.rename").to_string(),
-            "project-rename",
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.project_panel_rename_selected(window, cx)
+        let workspace_menu_button = panel_button(
+            self.loc.get("project.workspace_menu").to_string(),
+            "project-workspace-menu",
+            cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                let pos = event.position();
+                let menu_pos = gpui::Point {
+                    x: pos.x,
+                    y: pos.y + px(10.0),
+                };
+                this.open_project_toolbar_workspace_menu(panel, menu_pos, cx);
             }),
         )
         .into_any_element();
-        let move_up_button = panel_button(
-            self.loc.get("project.move_up").to_string(),
-            "project-move-up",
-            cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.project_panel_move_selected_up(cx)
-            }),
-        )
-        .into_any_element();
-        let move_down_button = panel_button(
-            self.loc.get("project.move_down").to_string(),
-            "project-move-down",
-            cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.project_panel_move_selected_down(cx)
-            }),
-        )
-        .into_any_element();
-        let modify_path_button = panel_button(
-            self.loc.get("project.modify_file_path").to_string(),
-            "project-modify-path",
-            cx.listener(|this, _: &ClickEvent, window, cx| {
-                this.project_panel_modify_selected_path(window, cx)
-            }),
-        )
-        .into_any_element();
-        let remove_button = panel_button(
-            self.loc.get("project.remove").to_string(),
-            "project-remove",
-            cx.listener(|this, _: &ClickEvent, _window, cx| this.project_panel_remove_selected(cx)),
-        )
-        .into_any_element();
-        let find_button = panel_button(
-            self.loc.get("project.find").to_string(),
-            "project-find",
-            cx.listener(|this, _: &ClickEvent, _window, cx| {
-                this.project_panel_find_in_projects(cx)
+        let edit_menu_button = panel_button(
+            self.loc.get("project.edit_menu").to_string(),
+            "project-edit-menu",
+            cx.listener(move |this, event: &ClickEvent, _window, cx| {
+                let pos = event.position();
+                let menu_pos = gpui::Point {
+                    x: pos.x,
+                    y: pos.y + px(10.0),
+                };
+                this.open_project_toolbar_edit_menu(panel, menu_pos, cx);
             }),
         )
         .into_any_element();
@@ -2092,27 +2390,7 @@ impl NotepadApp {
                     .child(title)
                     .child(panel_tabs),
             )
-            .child(toolbar_row(vec![
-                new_button,
-                open_button,
-                save_button,
-                save_as_button,
-                save_copy_button,
-            ]))
-            .child(toolbar_row(vec![
-                reload_button,
-                add_project_button,
-                add_folder_button,
-                add_files_button,
-                add_dir_button,
-            ]))
-            .child(toolbar_row(vec![
-                rename_button,
-                move_up_button,
-                move_down_button,
-                modify_path_button,
-            ]))
-            .child(toolbar_row(vec![remove_button, find_button]))
+            .child(toolbar_row(vec![workspace_menu_button, edit_menu_button]))
             .when(!status.is_empty(), |el| {
                 el.child(div().text_color(rgb(theme::text_muted())).child(status))
             })
@@ -2224,5 +2502,165 @@ mod tests {
         remap_expanded_project_swap(&mut projects, 0, 1);
         assert!(projects.contains(&project_key(1)));
         assert!(projects.contains(&folder_key(0, &[3])));
+    }
+
+    #[test]
+    fn workspace_menu_matches_upstream_order() {
+        use ProjectMenuAction::*;
+        use ProjectMenuEntry::{Item, Separator};
+        let entries = workspace_menu_entries();
+        let actions: Vec<_> = entries
+            .iter()
+            .map(|entry| match entry {
+                Item { label_key, action } => Some((*label_key, *action)),
+                Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![
+                Some(("project.new_workspace", NewWorkspace)),
+                Some(("project.open_workspace", OpenWorkspace)),
+                Some(("project.reload_workspace", ReloadWorkspace)),
+                Some(("project.save_workspace", SaveWorkspace)),
+                Some(("project.save_as_workspace", SaveAsWorkspace)),
+                Some(("project.save_copy_as", SaveCopyAsWorkspace)),
+                None,
+                Some(("project.add_new_project", AddProject)),
+                None,
+                Some(("project.find_in_projects", FindInProjects)),
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_menu_matches_selected_node_kind() {
+        use ProjectMenuAction::*;
+        use ProjectMenuEntry::{Item, Separator};
+        let project_actions: Vec<_> = edit_menu_entries(ProjectNodeKind::Project)
+            .into_iter()
+            .map(|entry| match entry {
+                Item { action, .. } => Some(action),
+                Separator => None,
+            })
+            .collect();
+        let folder_actions: Vec<_> = edit_menu_entries(ProjectNodeKind::Folder)
+            .into_iter()
+            .map(|entry| match entry {
+                Item { action, .. } => Some(action),
+                Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            project_actions,
+            vec![
+                Some(MoveUp),
+                Some(MoveDown),
+                None,
+                Some(Rename),
+                Some(AddFolder),
+                Some(AddFiles),
+                Some(AddDir),
+                Some(Remove),
+            ]
+        );
+        assert_eq!(folder_actions, project_actions);
+        let file_actions: Vec<_> = edit_menu_entries(ProjectNodeKind::File)
+            .into_iter()
+            .map(|entry| match entry {
+                Item { action, .. } => Some(action),
+                Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            file_actions,
+            vec![
+                Some(MoveUp),
+                Some(MoveDown),
+                None,
+                Some(Rename),
+                Some(Remove),
+                Some(ModifyPath),
+            ]
+        );
+    }
+
+    #[test]
+    fn edit_menu_selection_resolves_node_kind() {
+        let dir = std::env::temp_dir().join(format!("npp-proj-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("file.rs");
+        std::fs::write(&file, "x").unwrap();
+
+        let mut ws = ProjectWorkspace::default();
+        let project = ws.add_project("P");
+        let folder = ws.add_folder(project, &[], "F").unwrap();
+        ws.add_file(project, &folder, file).unwrap();
+        let folder_path = folder.clone();
+        let file_path = [folder, vec![0]].concat();
+
+        assert_eq!(selection_node_kind(&ws, &None), None);
+        assert_eq!(
+            selection_node_kind(&ws, &Some(ProjectSelection::Project(project))),
+            Some(ProjectNodeKind::Project)
+        );
+        assert_eq!(
+            selection_node_kind(
+                &ws,
+                &Some(ProjectSelection::Entry {
+                    project,
+                    path: folder_path,
+                })
+            ),
+            Some(ProjectNodeKind::Folder)
+        );
+        assert_eq!(
+            selection_node_kind(
+                &ws,
+                &Some(ProjectSelection::Entry {
+                    project,
+                    path: file_path,
+                })
+            ),
+            Some(ProjectNodeKind::File)
+        );
+        assert_eq!(
+            selection_node_kind(&ws, &Some(ProjectSelection::Project(99))),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_prompt_choice_branches_follow_upstream() {
+        use ProjectDirtyChoice::*;
+        use ProjectDirtyStep::*;
+        use ProjectWorkspaceAction::*;
+        for action in [New, Open] {
+            assert_eq!(
+                plan_project_dirty_choice(action, Cancel, true, false),
+                Abort
+            );
+            assert_eq!(
+                plan_project_dirty_choice(action, Discard, true, false),
+                Run {
+                    action,
+                    discard: true
+                }
+            );
+            assert_eq!(
+                plan_project_dirty_choice(action, Save, true, false),
+                SaveExisting(action)
+            );
+            assert_eq!(
+                plan_project_dirty_choice(action, Save, false, false),
+                SaveAs(action)
+            );
+            // A workspace whose load failed cannot be saved; abort instead of
+            // overwriting the existing file with an empty tree.
+            assert_eq!(plan_project_dirty_choice(action, Save, true, true), Abort);
+            assert_eq!(plan_project_dirty_choice(action, Save, false, true), Abort);
+        }
     }
 }

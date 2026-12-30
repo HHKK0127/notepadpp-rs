@@ -223,8 +223,11 @@
 - パネル操作: New / Open / Save / Save As / Reload、Add Project、Add Folder、
   Add Files（複数選択）、Add Files from Directory（隠しファイル/フォルダと
   シンボリックリンクを除外して再帰追加）、Remove、Find in Projects。
-  ファイルクリックで開く。未保存変更がある状態での New / Open は上書きを拒否し、
-  Reload で保存済みファイルの再読込または破棄が可能。読み込み失敗時は
+  ファイルクリックで開く。未保存変更がある状態での New / Open は上流同様の
+  Yes（保存）/ No（破棄）/ Cancel（中止）確認を表示し、保存失敗・キャンセル時は
+  遷移を中止、Open のファイル選択をキャンセルまたは読み込みに失敗した場合は
+  現在のワークスペースと dirty 状態を維持する。Reload で保存済みファイルの
+  再読込または破棄が可能。読み込み失敗時は
   load_failed を保持して Save による既存ファイルの空上書きを拒否する。
   非同期追加はパネル revision を確認し、追加中のツリー変更を検出したら中止する。
   ツリーはスクロール可能
@@ -235,8 +238,13 @@
   隠しフォルダ・VCS 除外）をディレクトリ検索と同様に適用して検索・置換。
   置換は確認ダイアログ（対象パネル・フィルタ表示）・開きタブ処理・
   文字コード/EOL 保持・未更新/打ち切り報告をディレクトリ検索と共通化
-- 編集操作: 右クリックのコンテキストメニュー（Workspace / Project / Folder /
-  File で項目を切替）とツールバー、およびショートカット（F2 名前の変更、
+- 編集操作: 上部ツールバーの Workspace / Edit ドロップダウンボタン（上流
+  `IDB_PROJECT_BTN` / `IDB_EDIT_BTN` 相当。Workspace は上流の
+  New / Open / Reload / Save / Save As / Save a Copy As / 区切り /
+  Add New Project / 区切り / Find in Projects 構成、Edit は選択ノード種別に
+  応じて Project・Folder 用または File 用メニューを開き、未選択時は何も
+  開かない）、右クリックのコンテキストメニュー（Workspace / Project /
+  Folder / File で項目を切替）、およびショートカット（F2 名前の変更、
   Ctrl+Up / Ctrl+Down 上へ/下へ移動、Delete 削除）を追加。Project / Folder /
   File の rename は TextInput ダイアログで行い、ファイルは同一ディレクトリ内の
   名前だけを変更する（上流 TVN_ENDLABELEDIT 相当）。兄弟要素の move up/down は
@@ -256,6 +264,12 @@
 - Save a Copy As: 現在のワークスペースを別パスへ書き出す（書き出し先を基準に
   相対パスを再計算し、現在のパスと dirty 状態は変更しない。上流
   `saveWorkSpaceAs(true)` 相当）
+- New / Open 時の dirty 確認: 未保存のワークスペースがある状態で New / Open を
+  実行すると、上流 `ProjectPanelNewDoSaveDirtyWsOrNot` /
+  `ProjectPanelOpenDoSaveDirtyWsOrNot` 相当の Yes（保存）/ No（破棄）/
+  Cancel（中止）モーダルを表示する。Yes は既存パスへ保存、未保存なら Save As
+  ダイアログを開き、保存失敗・キャンセル・load_failed 時は遷移を中止する。
+  No の Open はファイル選択と読み込み成功後にだけ dirty を解除する。
 - 終了時の dirty 確認: 終了（ウィンドウを閉じる / Ctrl+Q / Window メニュー）時に
   未保存の Project Panel ごとにファイル名（未保存ならパネル名）をタイトルにした
   「ワークスペースが変更されています。保存しますか？」を Save / Don't Save /
@@ -270,15 +284,6 @@
   移動・Project 削除の編集操作でも未知要素の位置を維持する）。未知要素内に
   ある既知名の要素は生 XML の一部として扱い、ツリーには追加しない。
   `ProjectEntry::File` は `ProjectFile`（path と未知属性・未知子要素）を持つ
-```
-
-### 残差（未実装）
-
-```text
-- Project Panel の Workspace / Edit ツールバーボタンは上流のドロップダウン
-  メニューではなく、コンパクトな個別ボタンと右クリックメニューで提供する
-- New / Open 時の dirty 確認は上流の Yes/No/Cancel ではなく、既存の
-  「先に保存するか Reload で破棄」ブロックを維持する
 ```
 
 ## パラメータヒント / Auto-Completion（照合済み: 2026-12-28）
