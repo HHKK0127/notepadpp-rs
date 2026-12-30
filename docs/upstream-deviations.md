@@ -898,13 +898,26 @@
   抑止、\escaped は空白まで）、演算子（OPERATOR、1 文字ずつ）、バックチックの
   コンパイラ指令（`define / `ifdef 等を PREPROCESSOR、直後の空白も取り込む）、
   `protected〜`endprotected 区間（既定色）、複数行 (* ... *) 属性（Attribute）を色分けする。
-  複数行状態は LexState の in_block_comment / verilog_attribute / verilog_protected /
-  verilog_after_dot に保持し、reset_embedded_code_state でクリアする。
   TokenKind::CommentLineBang は VHDL と共有し style_names() を COMMENT LINE BANG へ
   解決させる（npp-ui::markdown_preview のフォールバック色も共有）。
-  残差: 上流の折りたたみ（fold）とプリプロセッサ追跡（trackPreprocessor /
-  updatePreprocessor）、keywords3〜keywords5（WORD3 / USER / COMMENT WORD）は未対応。
-  同梱 verilog 表に STRING EOL / ATTRIBUTE の WordsStyle が無いため既定色へフォールバックする。
+  上流 LexVerilog の trackPreprocessor / updatePreprocessor 相当として、
+  LexState::verilog_pp_state に条件コンパイルのネスト（ifdef / ifndef / elsif / else /
+  endif、各レベルの選択済みフラグ）と define マクロ表（オブジェクト/関数ライクなマクロ、
+  引数、本体）、undef / undefineall を常時保持し、非アクティブ区間のトークンは
+  TokenKind::Inactive（INACTIVE、npp-ui::markdown_preview のフォールバック色にも追加）へ
+  置き換える。アクティブな `define は行末 \ の継続行を LexState::verilog_pp_continuation
+  でつなぎ、継続行の本体を値へ連結し、継続行中のバックチック語は新たな条件指令として扱わない。
+  ifdef / ifndef / elsif / undef のオペランドはコメント（// / /*）より前の最初の
+  空白区切り語を採る。複数行状態は LexState の in_block_comment / verilog_attribute /
+  verilog_protected / verilog_after_dot / verilog_pp_state / verilog_pp_continuation に
+  保持し、reset_embedded_code_state でクリアする。
+  残差: 上流の折りたたみ（fold）、keywords3〜keywords5（WORD3 / USER / COMMENT WORD）、
+  レクサープロパティ（lexer.verilog.track.preprocessor / update.preprocessor /
+  portstyling / allupperkeywords）による切替、初期定義 wordlist 5（ppDefinitions）の
+  読み込みは未対応（追跡は常時有効）。同梱 verilog 表に STRING EOL / ATTRIBUTE / INACTIVE の
+  WordsStyle が無いため既定色へフォールバックする。上流の非アクティブは基本スタイルに
+  activeFlag（0x40）を付ける方式だが、本移植は基本種別を失う単一の Inactive にまとめる。
+  define は \ 継続行の本体を連結する（上流の GetRestOfLine は1行のみ）。
   属性は上流 LexVerilog では特別扱いされないが、本移植では複数行対応の Attribute として
   トークン化する。属性開始は直前の非空白が @ の感度リスト @(*) と空の (*) を除外し、
   属性内文字列の *) では閉じない。演算子は上流同様に 1 文字ずつトークン化する。
@@ -979,8 +992,9 @@
   VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
-  Verilog は折りたたみとプリプロセッサ追跡を未対応とし、STRING EOL / ATTRIBUTE の
-  専用 WordsStyle が同梱表に無いため既定色へフォールバックする。
+  Verilog は折りたたみ、レクサープロパティによるプリプロセッサ追跡の切替、wordlist 5 の
+  初期定義、STRING EOL / ATTRIBUTE / INACTIVE の専用 WordsStyle が同梱表に無いため既定色へ
+  フォールバックする。define は \ 継続行の本体を連結する（上流は1行のみ）。
   SQL は折りたたみ、SQL*Plus キーワード、Doxygen コメント内キーワード、# コメント、
   ドット付きキーワードを未対応とし、QUOTED IDENTIFIER の専用 WordsStyle が同梱表に
   無いため引用識別子は既定色へフォールバックする。

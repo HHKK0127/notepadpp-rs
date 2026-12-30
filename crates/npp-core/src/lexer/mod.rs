@@ -11,7 +11,8 @@
 //! full Lexilla port, but it covers the common cases for the supported
 //! languages.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::language::Language;
 pub mod langs;
@@ -39,6 +40,9 @@ pub enum TokenKind {
     Substyle(u8),
     /// A preprocessor directive (`#include`, `#define`, …).
     Preprocessor,
+    /// Code inside an inactive conditional-compilation branch
+    /// (Verilog `` `ifdef `` / `` `ifndef ``).
+    Inactive,
     /// A numeric literal.
     Number,
     /// A string literal.
@@ -480,6 +484,7 @@ impl TokenKind {
             // Out-of-range substyle values (the lexer only emits 1..=8).
             TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
             TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
+            TokenKind::Inactive => &["INACTIVE"],
             TokenKind::Number => &["NUMBER", "NUMBERS"],
             TokenKind::String => &[
                 "STRING",
@@ -1032,6 +1037,96 @@ pub enum SqlLineState {
     DollarQuote(String),
 }
 
+/// One active Verilog conditional-compilation section (`ifdef`/`ifndef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerilogConditionalBranch {
+    /// Whether the current branch at this nesting level is selected.
+    active: bool,
+    /// Whether an earlier branch at this nesting level was already taken.
+    taken: bool,
+}
+
+/// A macro definition tracked by the Verilog lexer (`define`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerilogMacroDefinition {
+    /// Replacement text with backslash-newline continuations joined.
+    pub value: String,
+    /// Formal parameter list for a function-like macro; `None` otherwise.
+    pub arguments: Option<String>,
+}
+
+/// Verilog preprocessor state carried from one line to the next.
+///
+/// Mirrors `LexVerilog`'s `LinePPState` conditional stack and
+/// `ppDefineHistory`: `ifdef` / `ifndef` / `elsif` / `else` / `endif`
+/// determine whether code is active, and active `define` / `undef` /
+/// `undefineall` directives update the macro table.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VerilogPreprocessorState {
+    /// Open conditional sections, innermost last.
+    branches: Vec<VerilogConditionalBranch>,
+    /// Macros defined by `define`.
+    macros: Arc<BTreeMap<String, VerilogMacroDefinition>>,
+    /// Name of an active `define` whose body continues on the next line.
+    pending_define: Option<String>,
+}
+
+impl VerilogPreprocessorState {
+    /// Whether the current line is inside an inactive conditional branch.
+    pub fn is_inactive(&self) -> bool {
+        self.branches.iter().any(|branch| !branch.active)
+    }
+
+    /// Whether `name` is currently defined.
+    pub fn is_macro_defined(&self, name: &str) -> bool {
+        self.macros.contains_key(name)
+    }
+
+    /// Look up a tracked `define` macro.
+    pub fn macro_definition(&self, name: &str) -> Option<&VerilogMacroDefinition> {
+        self.macros.get(name)
+    }
+
+    /// Number of currently open conditional sections.
+    pub fn nesting_depth(&self) -> usize {
+        self.branches.len()
+    }
+
+    fn start_section(&mut self, on: bool) {
+        self.branches.push(VerilogConditionalBranch {
+            active: on,
+            taken: on,
+        });
+    }
+
+    fn end_section(&mut self) {
+        self.branches.pop();
+    }
+
+    fn current_if_taken(&self) -> bool {
+        self.branches.last().is_some_and(|branch| branch.taken)
+    }
+
+    fn invert_current(&mut self) {
+        if let Some(branch) = self.branches.last_mut() {
+            branch.active = !branch.active;
+            branch.taken = true;
+        }
+    }
+
+    fn define_macro(&mut self, name: String, definition: VerilogMacroDefinition) {
+        Arc::make_mut(&mut self.macros).insert(name, definition);
+    }
+
+    fn undef_macro(&mut self, name: &str) {
+        Arc::make_mut(&mut self.macros).remove(name);
+    }
+
+    fn undefine_all(&mut self) {
+        Arc::make_mut(&mut self.macros).clear();
+    }
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1229,6 +1324,11 @@ pub struct LexState {
     /// Verilog: the next identifier follows a `.` operator (upstream `kwDot`),
     /// so it must not be classified as a keyword.
     pub verilog_after_dot: bool,
+    /// Verilog: conditional-compilation stack and tracked `define` macros
+    /// (upstream `trackPreprocessor` / `updatePreprocessor` state).
+    pub verilog_pp_state: VerilogPreprocessorState,
+    /// Verilog: the next line continues a preprocessor line ending in `\`.
+    pub verilog_pp_continuation: bool,
     /// SQL: multi-line comment/string/quoted-identifier state carried across
     /// lines (`LexSQL`).
     pub sql_line_state: SqlLineState,
@@ -1307,6 +1407,8 @@ impl LexState {
         self.verilog_attribute = false;
         self.verilog_protected = false;
         self.verilog_after_dot = false;
+        self.verilog_pp_state = VerilogPreprocessorState::default();
+        self.verilog_pp_continuation = false;
         self.sql_line_state = SqlLineState::Default;
     }
 }
@@ -7671,7 +7773,12 @@ impl Lexer {
     /// based/decimal/exponent numbers, `instre1` / `instre2` / `type*`
     /// keywords, `$system` tasks, backtick compiler directives, escaped
     /// identifiers, multi-line `(* ... *)` attributes, `` `protected ``
-    /// regions, identifiers and operators.
+    /// regions, identifiers and operators. Tracks conditional compilation
+    /// (`ifdef` / `ifndef` / `elsif` / `else` / `endif`) and `define` /
+    /// `undef` / `undefineall` macros, emitting inactive code as
+    /// [`TokenKind::Inactive`]. A trailing backslash continues a
+    /// preprocessor line into the next line and joins a continued `define`
+    /// body.
     fn tokenize_verilog(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         let mut chars: Vec<char> = line.chars().collect();
         while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
@@ -7684,17 +7791,33 @@ impl Lexer {
         let mut in_attribute = state.verilog_attribute;
         let mut protected = state.verilog_protected;
         let mut after_dot = state.verilog_after_dot;
+        let mut pp = std::mem::take(&mut state.verilog_pp_state);
+        let was_continuation = state.verilog_pp_continuation;
+        let line_continues = verilog_preprocessor_continues(&chars);
+        let mut saw_preprocessor = false;
+
+        // Finish a `` `define `` body continued with a trailing backslash.
+        if was_continuation && let Some(name) = pp.pending_define.take() {
+            let text = verilog_continuation_body(&chars, line_continues);
+            if let Some(definition) = Arc::make_mut(&mut pp.macros).get_mut(&name) {
+                definition.value.push_str(&text);
+            }
+            if line_continues {
+                pp.pending_define = Some(name);
+            }
+        }
+        let mut inactive = pp.is_inactive();
 
         while i < n {
             if in_block_comment {
                 match find_verilog_pair_close(&chars, i, '*', '/') {
                     Some(end) => {
-                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        push_verilog_token(&mut tokens, i, end, TokenKind::Comment, inactive);
                         in_block_comment = false;
                         i = end;
                     }
                     None => {
-                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        push_verilog_token(&mut tokens, i, n, TokenKind::Comment, inactive);
                         i = n;
                     }
                 }
@@ -7703,12 +7826,12 @@ impl Lexer {
             if in_attribute {
                 match find_verilog_attribute_close(&chars, i) {
                     Some(end) => {
-                        tokens.push(Token::new(i, end, TokenKind::Attribute));
+                        push_verilog_token(&mut tokens, i, end, TokenKind::Attribute, inactive);
                         in_attribute = false;
                         i = end;
                     }
                     None => {
-                        tokens.push(Token::new(i, n, TokenKind::Attribute));
+                        push_verilog_token(&mut tokens, i, n, TokenKind::Attribute, inactive);
                         i = n;
                     }
                 }
@@ -7734,12 +7857,84 @@ impl Lexer {
                     j += 1;
                 }
                 let word: String = chars[word_start..j].iter().collect();
-                tokens.push(Token::new(start, j, TokenKind::Preprocessor));
-                if word == "protected" {
-                    protected = true;
-                } else if word == "endprotected" {
-                    protected = false;
+                let mut token_inactive = inactive;
+                // Directives on a continued preprocessor line are part of the
+                // continued macro body rather than new directives.
+                if !was_continuation {
+                    if word == "protected" {
+                        protected = true;
+                    } else if word == "endprotected" {
+                        protected = false;
+                    } else if !protected {
+                        match word.as_str() {
+                            "ifdef" | "ifndef" => {
+                                let is_ifdef = word == "ifdef";
+                                let name = verilog_pp_operand(&chars, j);
+                                let found = !name.is_empty() && pp.is_macro_defined(&name);
+                                pp.start_section(is_ifdef == found);
+                            }
+                            "else" => {
+                                let old_inactive = inactive;
+                                if !pp.current_if_taken() || !pp.is_inactive() {
+                                    pp.invert_current();
+                                    inactive = pp.is_inactive();
+                                }
+                                token_inactive = old_inactive && inactive;
+                            }
+                            "elsif" => {
+                                let old_inactive = inactive;
+                                if !pp.current_if_taken() {
+                                    let name = verilog_pp_operand(&chars, j);
+                                    let if_good = !name.is_empty() && pp.is_macro_defined(&name);
+                                    if if_good {
+                                        pp.invert_current();
+                                    }
+                                } else if !pp.is_inactive() {
+                                    pp.invert_current();
+                                }
+                                inactive = pp.is_inactive();
+                                token_inactive = old_inactive && inactive;
+                            }
+                            "endif" => {
+                                pp.end_section();
+                                inactive = pp.is_inactive();
+                                token_inactive = inactive;
+                            }
+                            "define" if !inactive => {
+                                if let Some((name, definition)) =
+                                    parse_verilog_define(&chars, j, line_continues)
+                                {
+                                    if line_continues {
+                                        pp.pending_define = Some(name.clone());
+                                    }
+                                    pp.define_macro(name, definition);
+                                }
+                            }
+                            "undefineall" if !inactive => {
+                                pp.undefine_all();
+                            }
+                            "undef" if !inactive => {
+                                let name = verilog_pp_operand(&chars, j);
+                                if !name.is_empty() {
+                                    pp.undef_macro(&name);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                push_verilog_token(
+                    &mut tokens,
+                    start,
+                    j,
+                    if token_inactive {
+                        TokenKind::Inactive
+                    } else {
+                        TokenKind::Preprocessor
+                    },
+                    false,
+                );
+                saw_preprocessor = true;
                 i = j;
                 continue;
             }
@@ -7747,7 +7942,15 @@ impl Lexer {
             // Inside `` `protected `` ... `` `endprotected `` upstream leaves
             // the text in the default style and recognises only directives.
             if protected {
-                i += 1;
+                if inactive {
+                    let start = i;
+                    while i < n && chars[i] != '`' {
+                        i += 1;
+                    }
+                    push_verilog_token(&mut tokens, start, i, TokenKind::Inactive, false);
+                } else {
+                    i += 1;
+                }
                 continue;
             }
 
@@ -7757,18 +7960,18 @@ impl Lexer {
                 } else {
                     TokenKind::CommentLine
                 };
-                tokens.push(Token::new(i, n, kind));
+                push_verilog_token(&mut tokens, i, n, kind, inactive);
                 i = n;
                 continue;
             }
             if ch == '/' && chars.get(i + 1) == Some(&'*') {
                 match find_verilog_pair_close(&chars, i + 2, '*', '/') {
                     Some(end) => {
-                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        push_verilog_token(&mut tokens, i, end, TokenKind::Comment, inactive);
                         i = end;
                     }
                     None => {
-                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        push_verilog_token(&mut tokens, i, n, TokenKind::Comment, inactive);
                         in_block_comment = true;
                         i = n;
                     }
@@ -7782,7 +7985,7 @@ impl Lexer {
                 } else {
                     TokenKind::StringEol
                 };
-                tokens.push(Token::new(i, end, kind));
+                push_verilog_token(&mut tokens, i, end, kind, inactive);
                 i = end;
                 continue;
             }
@@ -7793,7 +7996,7 @@ impl Lexer {
                     while j < n && !chars[j].is_whitespace() {
                         j += 1;
                     }
-                    tokens.push(Token::new(i, j, TokenKind::Identifier));
+                    push_verilog_token(&mut tokens, i, j, TokenKind::Identifier, inactive);
                     after_dot = false;
                     i = j;
                 } else {
@@ -7805,7 +8008,7 @@ impl Lexer {
             }
             if is_verilog_number_start(&chars, i) {
                 let end = scan_verilog_number(&chars, i);
-                tokens.push(Token::new(i, end, TokenKind::Number));
+                push_verilog_token(&mut tokens, i, end, TokenKind::Number, inactive);
                 i = end;
                 continue;
             }
@@ -7821,18 +8024,18 @@ impl Lexer {
                     self.classify_verilog_word(&word)
                 };
                 after_dot = false;
-                tokens.push(Token::new(i, j, kind));
+                push_verilog_token(&mut tokens, i, j, kind, inactive);
                 i = j;
                 continue;
             }
             if verilog_attribute_starts(&chars, i) {
                 match find_verilog_attribute_close(&chars, i + 2) {
                     Some(end) => {
-                        tokens.push(Token::new(i, end, TokenKind::Attribute));
+                        push_verilog_token(&mut tokens, i, end, TokenKind::Attribute, inactive);
                         i = end;
                     }
                     None => {
-                        tokens.push(Token::new(i, n, TokenKind::Attribute));
+                        push_verilog_token(&mut tokens, i, n, TokenKind::Attribute, inactive);
                         in_attribute = true;
                         i = n;
                     }
@@ -7840,7 +8043,7 @@ impl Lexer {
                 continue;
             }
             if is_verilog_operator(ch) {
-                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                push_verilog_token(&mut tokens, i, i + 1, TokenKind::Operator, inactive);
                 if ch == '.' {
                     after_dot = true;
                 } else if ch == ';' {
@@ -7856,6 +8059,12 @@ impl Lexer {
         state.verilog_attribute = in_attribute;
         state.verilog_protected = protected;
         state.verilog_after_dot = after_dot;
+        state.verilog_pp_continuation = if was_continuation || saw_preprocessor {
+            line_continues
+        } else {
+            false
+        };
+        state.verilog_pp_state = pp;
         (tokens, state)
     }
 
@@ -11075,6 +11284,114 @@ fn find_vhdl_block_comment_end(chars: &[char], start: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+/// Push a Verilog token, replacing active token kinds with
+/// [`TokenKind::Inactive`] inside an inactive conditional branch.
+fn push_verilog_token(
+    tokens: &mut Vec<Token>,
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+    inactive: bool,
+) {
+    if end > start {
+        tokens.push(Token::new(
+            start,
+            end,
+            if inactive { TokenKind::Inactive } else { kind },
+        ));
+    }
+}
+
+/// Find the start of a `//` or `/*` comment on a Verilog line (upstream
+/// `GetRestOfLine` stops at either).
+fn verilog_line_comment_start(chars: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i + 1 < chars.len() {
+        if chars[i] == '/' && matches!(chars[i + 1], '/' | '*') {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a Verilog preprocessor line ends with a trailing backslash
+/// continuation (upstream `continuationLine`). A backslash inside a comment
+/// does not continue the directive.
+fn verilog_preprocessor_continues(chars: &[char]) -> bool {
+    chars.last() == Some(&'\\') && verilog_line_comment_start(chars, 0).is_none()
+}
+
+/// Text appended to a continued `` `define `` body. The trailing backslash is
+/// removed so backslash-newline is joined away; comments are stripped like
+/// upstream `GetRestOfLine`.
+fn verilog_continuation_body(chars: &[char], continues: bool) -> String {
+    let end = if continues {
+        chars.len().saturating_sub(1)
+    } else {
+        verilog_line_comment_start(chars, 0).unwrap_or(chars.len())
+    };
+    chars[..end].iter().collect()
+}
+
+/// Operand of `ifdef` / `ifndef` / `elsif` / `undef`: the first
+/// whitespace-delimited word before a comment.
+fn verilog_pp_operand(chars: &[char], from: usize) -> String {
+    let end = verilog_line_comment_start(chars, from).unwrap_or(chars.len());
+    let start = from.min(end);
+    let rest: String = chars[start..end].iter().collect();
+    rest.split_whitespace().next().unwrap_or("").to_string()
+}
+
+/// Whether `ch` may appear in a Verilog macro name (upstream `setWord`:
+/// alphanumeric, `_`, `.` and non-ASCII characters).
+fn is_verilog_macro_name_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') || !ch.is_ascii()
+}
+
+/// Parse the name, optional parameter list and body of an active `` `define ``
+/// directive starting at `from` (just after the directive word).
+fn parse_verilog_define(
+    chars: &[char],
+    from: usize,
+    continues: bool,
+) -> Option<(String, VerilogMacroDefinition)> {
+    let end = if continues {
+        chars.len().saturating_sub(1)
+    } else {
+        verilog_line_comment_start(chars, from).unwrap_or(chars.len())
+    };
+    let mut pos = from.min(end);
+    while pos < end && matches!(chars[pos], ' ' | '\t') {
+        pos += 1;
+    }
+    let name_start = pos;
+    while pos < end && is_verilog_macro_name_char(chars[pos]) {
+        pos += 1;
+    }
+    if pos == name_start {
+        return None;
+    }
+    let name: String = chars[name_start..pos].iter().collect();
+    let (arguments, mut value_start) = if pos < end && chars[pos] == '(' {
+        let args_start = pos + 1;
+        let mut args_end = args_start;
+        while args_end < end && chars[args_end] != ')' {
+            args_end += 1;
+        }
+        let arguments: String = chars[args_start..args_end].iter().collect();
+        let after_args = if args_end < end { args_end + 1 } else { end };
+        (Some(arguments), after_args)
+    } else {
+        (None, pos)
+    };
+    while value_start < end && matches!(chars[value_start], ' ' | '\t') {
+        value_start += 1;
+    }
+    let value: String = chars[value_start.min(end)..end].iter().collect();
+    Some((name, VerilogMacroDefinition { value, arguments }))
 }
 
 /// Whether `ch` starts a Verilog word (upstream `IsAWordStart`: alphanumeric,
@@ -30373,9 +30690,11 @@ mod tests {
             assert_eq!(resolved.name, name, "{kind:?}");
             assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
         }
-        // The bundled verilog table has no STRING EOL or ATTRIBUTE style.
+        // The bundled verilog table has no STRING EOL, ATTRIBUTE or INACTIVE
+        // style.
         assert!(verilog.style_for_kind(TokenKind::StringEol).is_none());
         assert!(verilog.style_for_kind(TokenKind::Attribute).is_none());
+        assert!(verilog.style_for_kind(TokenKind::Inactive).is_none());
     }
 
     #[test]
@@ -30386,17 +30705,366 @@ mod tests {
             ("(* attr", 1),
             ("`protected", 2),
             ("foo.", 3),
+            ("`ifdef MISSING", 4),
+            ("`define CONT \\", 5),
         ] {
             let (_, mut state) = verilog.tokenize_line(line, LexState::default());
             match check {
                 0 => assert!(state.in_block_comment),
                 1 => assert!(state.verilog_attribute),
                 2 => assert!(state.verilog_protected),
-                _ => assert!(state.verilog_after_dot),
+                3 => assert!(state.verilog_after_dot),
+                4 => assert!(state.verilog_pp_state.is_inactive()),
+                _ => {
+                    assert!(state.verilog_pp_continuation);
+                    assert!(state.verilog_pp_state.is_macro_defined("CONT"));
+                }
             }
             state.reset_embedded_code_state();
             assert_eq!(state, LexState::default());
         }
+    }
+
+    #[test]
+    fn verilog_preprocessor_tracks_conditionals() {
+        let verilog = lexer("verilog");
+        let line = "`define SIM 1";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`define".to_string()),
+                (TokenKind::Identifier, "SIM".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert!(state.verilog_pp_state.is_macro_defined("SIM"));
+        let definition = state
+            .verilog_pp_state
+            .macro_definition("SIM")
+            .expect("SIM definition");
+        assert_eq!(definition.value, "1");
+        assert_eq!(definition.arguments, None);
+        assert!(!state.verilog_pp_state.is_inactive());
+
+        let line = "`ifdef SIM";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`ifdef".to_string()),
+                (TokenKind::Identifier, "SIM".to_string()),
+            ]
+        );
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 1);
+
+        let line = "wire active;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "active".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+
+        let line = "`else";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Preprocessor, "`else".to_string())]
+        );
+        assert!(state.verilog_pp_state.is_inactive());
+
+        let line = "wire inactive; // note";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Inactive, "wire".to_string()),
+                (TokenKind::Inactive, "inactive".to_string()),
+                (TokenKind::Inactive, ";".to_string()),
+                (TokenKind::Inactive, "// note".to_string()),
+            ]
+        );
+
+        let line = "`endif";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Preprocessor, "`endif".to_string())]
+        );
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        let line = "wire after;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "after".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert!(state.verilog_pp_state.is_macro_defined("SIM"));
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+    }
+
+    #[test]
+    fn verilog_preprocessor_handles_undefined_and_elsif() {
+        let verilog = lexer("verilog");
+        let line = "`ifdef MISSING";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`ifdef".to_string()),
+                (TokenKind::Identifier, "MISSING".to_string()),
+            ]
+        );
+        assert!(state.verilog_pp_state.is_inactive());
+
+        let line = "wire x;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Inactive, "wire".to_string()),
+                (TokenKind::Inactive, "x".to_string()),
+                (TokenKind::Inactive, ";".to_string()),
+            ]
+        );
+
+        // `else flips an untaken branch active and highlights its directive.
+        let line = "`else";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Preprocessor, "`else".to_string())]
+        );
+        assert!(!state.verilog_pp_state.is_inactive());
+        let line = "wire y;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "y".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state, LexState::default());
+
+        // `ifndef selects the branch when the macro is undefined.
+        let (_, state) = verilog.tokenize_line("`ifndef MISSING", LexState::default());
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state, LexState::default());
+
+        // `elsif selects a later defined branch and leaves the rest inactive.
+        let (_, state) = verilog.tokenize_line("`define B 1", LexState::default());
+        let (_, state) = verilog.tokenize_line("`ifdef MISSING", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let line = "`elsif B";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`elsif".to_string()),
+                (TokenKind::Identifier, "B".to_string()),
+            ]
+        );
+        assert!(!state.verilog_pp_state.is_inactive());
+        let line = "wire b;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        let (_, state) = verilog.tokenize_line("`elsif MISSING", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`else", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        // Unmatched directives are ignored without corrupting the stack.
+        let (_, state) = verilog.tokenize_line("`endif", LexState::default());
+        assert_eq!(state, LexState::default());
+        let (_, state) = verilog.tokenize_line("`else", LexState::default());
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_preprocessor_tracks_nested_conditions_and_inactive_defines() {
+        let verilog = lexer("verilog");
+        let mut state = LexState::default();
+        for line in ["`define A", "`define B", "`ifdef A", "`ifdef B"] {
+            let (_, next) = verilog.tokenize_line(line, state);
+            state = next;
+        }
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 2);
+        let line = "wire both;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "both".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+
+        let (_, state) = verilog.tokenize_line("`ifdef MISSING", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let line = "wire deep;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert!(
+            token_texts(line, &tokens)
+                .iter()
+                .all(|(kind, _)| *kind == TokenKind::Inactive)
+        );
+        // A define in an inactive branch is ignored.
+        let (_, state) = verilog.tokenize_line("`define HIDDEN 1", state);
+        assert!(!state.verilog_pp_state.is_macro_defined("HIDDEN"));
+
+        // `else at the inner level activates the inner branch again.
+        let line = "`else";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Preprocessor, "`else".to_string())]
+        );
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        let (_, state) = verilog.tokenize_line("`ifdef HIDDEN", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+    }
+
+    #[test]
+    fn verilog_preprocessor_updates_define_and_undef() {
+        let verilog = lexer("verilog");
+        let (_, state) = verilog.tokenize_line("`define FOO 1 // note", LexState::default());
+        let definition = state
+            .verilog_pp_state
+            .macro_definition("FOO")
+            .expect("FOO definition");
+        assert_eq!(definition.value.trim(), "1");
+
+        let (_, state) = verilog.tokenize_line("`undef FOO // done", state);
+        assert!(!state.verilog_pp_state.is_macro_defined("FOO"));
+        let (_, state) = verilog.tokenize_line("`ifdef FOO", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        let line = "`define MAX(a, b) ((a) > (b) ? (a) : (b))";
+        let (_, state) = verilog.tokenize_line(line, LexState::default());
+        let definition = state
+            .verilog_pp_state
+            .macro_definition("MAX")
+            .expect("MAX definition");
+        assert_eq!(definition.arguments.as_deref(), Some("a, b"));
+        assert_eq!(definition.value, "((a) > (b) ? (a) : (b))");
+
+        let (_, state) = verilog.tokenize_line("`define A", state);
+        let (_, state) = verilog.tokenize_line("`define B", state);
+        let (_, state) = verilog.tokenize_line("`undefineall", state);
+        assert!(!state.verilog_pp_state.is_macro_defined("MAX"));
+        assert!(!state.verilog_pp_state.is_macro_defined("A"));
+        assert!(!state.verilog_pp_state.is_macro_defined("B"));
+    }
+
+    #[test]
+    fn verilog_preprocessor_joins_define_continuations() {
+        let verilog = lexer("verilog");
+        let line = "`define MACRO(a) \\";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`define".to_string()),
+                (TokenKind::Identifier, "MACRO".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert!(state.verilog_pp_continuation);
+        let definition = state
+            .verilog_pp_state
+            .macro_definition("MACRO")
+            .expect("MACRO definition");
+        assert_eq!(definition.arguments.as_deref(), Some("a"));
+        assert_eq!(definition.value, "");
+
+        let line = "  ((a) > (b) ? (a) : (b))";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert!(!tokens.iter().any(|t| t.kind == TokenKind::Inactive));
+        assert!(!state.verilog_pp_continuation);
+        let definition = state
+            .verilog_pp_state
+            .macro_definition("MACRO")
+            .expect("MACRO definition");
+        assert_eq!(definition.value, line);
+        let (_, state) = verilog.tokenize_line("`ifdef MACRO", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = verilog.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        // Multiple continued lines join until a line without a trailing `\`.
+        let (_, state) = verilog.tokenize_line("`define MULTI 1 \\", LexState::default());
+        let (_, state) = verilog.tokenize_line("  2 \\", state);
+        assert!(state.verilog_pp_continuation);
+        let (_, state) = verilog.tokenize_line("  3", state);
+        assert!(!state.verilog_pp_continuation);
+        assert_eq!(
+            state
+                .verilog_pp_state
+                .macro_definition("MULTI")
+                .expect("MULTI definition")
+                .value,
+            "1   2   3"
+        );
+
+        // A directive-looking line inside a continued body is not tracked.
+        let (_, state) = verilog.tokenize_line("`define BODY \\", LexState::default());
+        assert!(state.verilog_pp_continuation);
+        let line = "  `ifdef MISSING";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`ifdef".to_string()),
+                (TokenKind::Identifier, "MISSING".to_string()),
+            ]
+        );
+        assert!(!state.verilog_pp_continuation);
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+
+        // A backslash inside a comment does not continue the directive.
+        let (_, state) = verilog.tokenize_line("`define X 1 // \\", LexState::default());
+        assert!(!state.verilog_pp_continuation);
+        assert!(state.verilog_pp_state.is_macro_defined("X"));
     }
 
     #[test]

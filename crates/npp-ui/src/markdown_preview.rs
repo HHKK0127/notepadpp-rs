@@ -2937,6 +2937,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::EscapeSequence | TokenKind::Uri | TokenKind::CompactIri => 0x0000FF,
         TokenKind::EscapeChar => 0x8080FF,
         TokenKind::StringEol => 0x808080,
+        TokenKind::Inactive => 0x808080,
         TokenKind::Error => 0xCC0000,
         TokenKind::Table => 0x804000,
         TokenKind::Key => 0x0000FF,
@@ -4636,6 +4637,7 @@ mod tests {
             assert_eq!(fallback_token_color(kind, 0), 0x0000FF, "{kind:?}");
         }
         assert_eq!(fallback_token_color(TokenKind::StringEol, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::Inactive, 0), 0x808080);
         assert_eq!(
             fallback_token_color(TokenKind::DoubleQuoteString, 0),
             0x808080
