@@ -7,7 +7,7 @@
 //! (`accept_invalid_certs`) for self-signed servers. The server name used for
 //! SNI and host name verification is the profile host (IP addresses are
 //! verified against IP SANs and do not send SNI). FTPS can also present a
-//! client certificate and PEM private key (`client_cert_path`,
+//! client certificate and PEM/OpenSSH private key (`client_cert_path`,
 //! `client_key_path`, optional `client_key_passphrase`) for client certificate
 //! authentication; the same key decryption support as SFTP key files is used.
 
@@ -31,7 +31,7 @@ use rustls::{
     InconsistentKeys, RootCertStore, SignatureScheme, StreamOwned,
 };
 
-use super::sftp_key::{PemPrivateKeyDer, load_pem_key_der};
+use super::sftp_key::{PemPrivateKeyDer, load_tls_client_key_der};
 
 /// Per-connection TLS configuration shared by the control and data sockets.
 #[derive(Clone)]
@@ -167,9 +167,9 @@ fn load_client_identity(
     let expanded_key = crate::remote::expand_home_path_for(&key_path, "client private key")?;
     let key_pem = read_pem_file(&expanded_key, "client private key")?;
     let passphrase = (!auth.key_passphrase.is_empty()).then_some(auth.key_passphrase);
-    let key = load_pem_key_der(&expanded_key, &key_pem, passphrase)?.ok_or_else(|| {
+    let key = load_tls_client_key_der(&expanded_key, &key_pem, passphrase)?.ok_or_else(|| {
         format!(
-            "Client private key file is not a PEM private key: {}",
+            "Client private key file is not a PEM private key or an OpenSSH private key: {}",
             expanded_key.display()
         )
     })?;

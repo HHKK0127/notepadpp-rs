@@ -15,8 +15,9 @@
 //! can show the fingerprint and trust it (TOFU) only on explicit user
 //! confirmation. FTPS verifies the server certificate and host name by default
 //! (optional custom CA file or explicit verification override in the
-//! connection profile) and can present a client certificate and PEM private
-//! key (optionally passphrase-protected) for client certificate authentication.
+//! connection profile) and can present a client certificate and a PEM or
+//! OpenSSH private key (optionally passphrase-protected) for client certificate
+//! authentication.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -159,8 +160,8 @@ pub struct RemoteConnection {
     /// `client_key_path`; rejected for FTP/SFTP.
     #[serde(default)]
     pub client_cert_path: String,
-    /// PEM private key file matching `client_cert_path` (PKCS#8, PKCS#1 RSA or
-    /// SEC1 EC; optionally encrypted). Rejected for FTP/SFTP.
+    /// Private key file matching `client_cert_path` (PEM PKCS#8, PKCS#1 RSA or
+    /// SEC1 EC, or OpenSSH; optionally encrypted). Rejected for FTP/SFTP.
     #[serde(default)]
     pub client_key_path: String,
     /// Passphrase for an encrypted `client_key_path` (stored in plain text like
@@ -865,7 +866,7 @@ pub fn normalize_client_cert_path(value: &str) -> Result<String, String> {
     normalize_optional_file_path(value, "client certificate")
 }
 
-/// Normalize the optional FTPS client private key PEM path.
+/// Normalize the optional FTPS client private key path.
 pub fn normalize_client_key_path(value: &str) -> Result<String, String> {
     normalize_optional_file_path(value, "client private key")
 }
@@ -2268,6 +2269,85 @@ mod tests {
     const FTPS_CLIENT_ENCRYPTED_PKCS8_B64: &str = "MIIFLTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQIEwOfw2t+ORkCAggAMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBs7G1VB5EJmYI3z9iQMMnqBIIE0FTwHRqavAbQs60hGzoeFGllFqxEMRYcmYHjqXUjEPUYIZU7sy6iUu+CmLuOMEox/KuOl4pTtUCWtDYTbVRvTAJWz2CkrH2HhhCCFALMt0kkmZDORNLaUaVWqImdGOeWz9Rqteqk1/qJlDtrao7nxnQDP4491UzNMJPIvhkIkKA1rL+4Hz4Xh+axSzSll9Krx3HzYrMVXGLFuTmak5B0kl/wbWUOjDbrzyQkvdorUavqfY+QXx/fcyZ2yefjx6Kj3cmwR5rulkdMEGIpmoJeB3ZHznB0wdkm1+rVzer7Yju0Tn0r8amyoE5+r9Hkmp2Et7c2Ls8VMTIkUEPu32ypRv7GwjW1zVbaLNHlWSiZ5YMtFfbDQPptTy9telrI1GpXp0w5lWOzxgJDE4UV5pAugp2CbUu6HHAwdZQvXJj1t7mpbqwby7Z7rR9LVTLj5E5a2g2VEN/BsQS+gkyO/+zXWraTWZhgdBZdxiJM5iIqFR0kQ6d/S0o9lZB1HNcYF+WLUEN8XYTDYRE29NybHnZQ2GUjL2zFEVSkTM8rJV5bleATq00Wr7EchzwuouoxOpURgbSe/hUPT9KwK/zNrRIZrDWkIlihT/Y3zpKSdQez+px2Gwb7nmlg5akNOlwITonniwks8fCunjFgXegS37pi4b5U7xyP++Zua/X4Bb4NtO8yl7J32ANSqzdMbaCtzCCoplWUfYv7h6R1YTnMaQf3HKJhF9S6MkOkzaOfVse78Kmhp2NW71lqtL9iHGJiLR0qDJ+p9L8r2Vy0Inju1B7D80RTaxoDfjxPHJIdiIKmlzIz1asJ2cLopwWH+1dwAidQIVCOAmraLluhA5U8ftcH0B/vEJN5bWPrP5WyO7lz/vxiGxdlI3qEJuRbouFth6VsVU9izTDxgjNMyNRqJLgC9weGazGvvZ32q48nQBY8raOT/ItY0/m0hOzq4xDepCuo3603Ovrv5ziwhdb+IpaUowfhqpQUZc++wtldESh4Z2Yf1hTPdqNSFRrAsGFCkTgbCW2gMhx5ivWVAA+6f8jAkCd4s3EmBAGEvW12hJfFOkTgsWaLMD1Phn8zZnA0YGlAU+UnluAYe8/NFjfhEHuapWFPW1UeOYEXaBsHsaPiQeH//uqZQFUXwa/vAJv9yZjpnqMQV8ntNS+NWIsRxgy7t07J96JEkBIiDqpwYsykUHi3beDjwahLa7kCOKvgoRzayNLgVGFofg7GmrdkAPcShJOpcxC35a8/j6OiuuRR2XoQkUxjqKt0J2rkmsPkCRLrkT2mgtsUxp90mW3eDwyYlhY8BtQYf5Cy8lxx6SwB5j3aCX+NAmeBaEsMyRCG0/KXAdHANSr0gC3LVhVoSfeTMvS0wLIaXkKn/fspMIt/BQnZXxDBi/y+xstGVCEYA0QKba6gtJChgirBfbaMKiFX7qySuYSpenNSIU9IIz/r9REvLw/AV+DnN8+A0UTLYIscxTXCpWK7euwPnTxVyuscG7cPNEundS4yz3gfIw1356NjRPSCYUKRKin+4W2An7RG9te6HFMKuvuDdGgcHOjYABTChn/oqUojk5KFR8TIPsQ7QDKuBQY4MPXG0P0gPHjwYlCpfTprYw0floFogBAugZTTf8NUjL64F5c1wtpG9bgu";
     const FTPS_CLIENT_ENCRYPTED_LEGACY_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,9DD681D0B9DEF50BBA9B0156514D0FB2\n\nRjeYcwWpaDEK9+PR+8eLjTDKt89YjSNTAs4pqwLGOu+kECFqfzWFlTA44WQfW+F6\n+7XC9UoZh35JtLAdHnkz9mj19v7njD9Lffh7DGO537b/I/0VvforluMFFFzjw26G\nsCca23hjzIfYGoaYD4R/8Rz/DY6BS1CiNJJgb/a8/si3+Q5lQx62Px5EoOOCDy9M\nkYAqX6mtBV63FFF6WdvXuM7EVvHr/TgiBsOW4PWiGuhApfbZ52dPD6GQoJQjn+w6\nm/uJ1wXEa/bUWkibadMGBl5dGRIHN4z/2Yr0GoNNOlVwDwWN4cZxYP2c5EmbAYC9\n3g6fHoRDBlN620KkM1WLMUs54GX0IVISO+StfYfP3dHRU5TS7dK9Aezh0iCC1IkM\nGLlBTwbtETAmjpwRvjr6RZqDtXsyEhvpB/vChs5TaNEYoC18J6tOe15wTnNm768R\nLnV14XapgQdYj4K4HBBfbKuI49KjlAmjZaAveeuqoS8qTHkHioYrN4RzsSXy2LT8\nO7MP8q/kVS42xLGV7lR1gZoTHn1JEwz5cpMYvjcGukU+i7ZZR7BstrUW3oswjs+D\nUA1Wpcnva3iUQf579drn0AggvoKGrvFERNJUzs220Vm6sEERIddtD1jaL0yhaG2l\nmuWiCWh2VOkbpjIIW6tkV1NKXp9US3tVzqgZ+oAd6IAyo+pQSw6pDY/ZS0AZ7JNi\nfZffWOQ4k38SCtJjtRRrFuKnqCG2UJmyR278FPuJqC9JerQx69dp0v/65k2RodxU\nadMpQ9EUS7pznV3V/bCPQKkHwPkQIEguwvm+5RtHg8ZdnlWrzxj/PHe9ABocEMB2\nzjM78sUmNN/NKQPCLnbVp7eyDSh4Vi06dq/FnQE2mIscxJvI5/OW4FDByUKKDYFj\n9ajsHzHMP2qr6pRYvWwzxa+86PFcOKYPtFs/ceGwRYFLSq4GLGoKsLTQqV+T7lJ4\nvbbbcOpk5yLRtx8mCq73PwxvVGkNUjc6kW/MFQo6RkRD0yLxPbGhIuqVYVCATcl5\nc5CGvV9qOtORKnlkkW7V/6+nt+et6ewTuicVxfkJFupJmM6jvfUxdyQ4/+HSow4R\nDe8tpYxh+0h90lt+8FgfpaVhR9RzQ29NqWCBFxC/KgLLGaNYIeIfqmpEHzHPDpMm\nIgGCfYSramSLd/zDzoDzg+jfvcDeb4d3VjvaBB5s/E5KWHIzSqFMZT92R30xxTXr\n1MApibz7Hn15WI0MlWtW78IkZYdVt97pQSqhmPPkhFVAXI3iN3Chvnm3k4kl88iu\n39ZU+kM2fd3FujfQk58midFpTBBqcOfB82FD87K2Xgubhm5UfUzB7gNkLtMqY7Ey\n/vzPDTa5J52wllMNdgKlisOVVwRgE/GSnS3i2z1Vp5ks+Pc8wrnNCYGzBHRhTgz7\nvHg9JEXmGNRJ0KfQXJH/C3gru/bB20R8CvPI/+cCcPvUy7/ecbibzuZA7jcH70s6\nDavuKuC1Brwa+HF52e5xxVJTMu6dgyZCT8nxVHa3Fvn3mjh5TYCkP6bSUMUSsjBA\nf9GssbXNGwTNFrGEU5WQpKS0TVrYg1TUpnkfhiCjV0tdPZg+hboLNWcCbTLL42+d\n-----END RSA PRIVATE KEY-----\n";
 
+    // OpenSSH client authentication fixtures. The client CA signs the
+    // Ed25519/ECDSA/RSA public keys from the existing SFTP OpenSSH key
+    // fixtures (remote/sftp.rs) plus the encrypted Ed25519 key (passphrase
+    // "testpass"), so those fixtures are reused for FTPS client auth.
+    const FTPS_OPENSSH_CLIENT_CA_B64: &str = "MIIDRzCCAi+gAwIBAgIUQdLA/nGoPWKWy6uC72FzhzCl5mgwDQYJKoZIhvcNAQELBQAwKzEpMCcGA1UEAwwgTm90ZXBhZHBwIEZUUFMgT3BlblNTSCBDbGllbnQgQ0EwHhcNMjYxMjMwMjE0OTEwWhcNMzYxMjI3MjE0OTEwWjArMSkwJwYDVQQDDCBOb3RlcGFkcHAgRlRQUyBPcGVuU1NIIENsaWVudCBDQTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAN51cT50cTNqoxwZFgkyfCRC3UIoW0O0xQyFIsZ2kk3wSxccmiaydnyhHOK1YfR3iIFAmXIjZSqC9jinYpPQkT7QUNV0lnO1d0NwjA2RoYm/4m1+ur5jr5CCaiouC+Gy22JpoofzN0NB4s3RrlYptxdFcu9Cf9uTVbuWjGMaxOhOQgl+Q65aPTfNYM5lm8B1zhhVVxUzL94+QDOLouGtpCJkNGJ7sc+/ffzssKE33ixRO29fRaiuRsXKW7WWqEwyXE5C0tzeh3Hsnmcdyh+LU+xXkZgw3TrAEWTzRiXVIj5YiizBc65FolBJQmqooRgaBYpQLQ48LwnZ9J4QPDDsIIkCAwEAAaNjMGEwHQYDVR0OBBYEFEzU923wEac7BDj/jEnb9BbQH6l0MB8GA1UdIwQYMBaAFEzU923wEac7BDj/jEnb9BbQH6l0MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEBCwUAA4IBAQB435ixXOgLHth26jb5o0wZKwyeNCtNmndtNepTlFDAy0uhFYOsVHWOe3foashZB+Gt1Yi2EDpbsNX1fT1D1RDopw5b2Wy8mwrOoBNOCs0QN1jJcxytrdE5YbjnYpelJMAhSmFzfarp14ex60emIBhvNE1wZq6+SFK+6RnxeWVlY1fGbd5Q3LRRjxfy8iPZkNQnBo6A3Ecr5XON+vzPHucd5DiVMgG3jxW80S5L+WX0Bs82FN6+08GYsLd4glWcS6agfrUowzV+16rl+kXxpb7HstW4NxCW/zFq5gzUZWyrmm9t6vSOyxo4v5Ugoh+sHXWFOKUCY+Wj9K/AKcGKTJWW";
+    const FTPS_OPENSSH_ED25519_CERT_B64: &str = "MIICQTCCASmgAwIBAgIBZDANBgkqhkiG9w0BAQsFADArMSkwJwYDVQQDDCBOb3RlcGFkcHAgRlRQUyBPcGVuU1NIIENsaWVudCBDQTAeFw0yNjEyMzAyMTQ5MjBaFw0zNjEyMjcyMTQ5MjBaMCAxHjAcBgNVBAMMFW5vdGVwYWRwcC1mdHBzLWNsaWVudDAqMAUGAytlcAMhAMubjuRD+jZiv0YsIHDHcvZdAjLuLu9NE0XBdVKiOkQro3UwczAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAdBgNVHQ4EFgQUYsWu4rbYDpdIlNY5PkBr+a5ETy8wHwYDVR0jBBgwFoAUTNT3bfARpzsEOP+MSdv0FtAfqXQwDQYJKoZIhvcNAQELBQADggEBAAedrZyypB88RggSPlPjGce8Njp+MP/Y9SP25DdCsPOkfwgLxZAHQ7cu2/96CmRbAtMlVrZLPlCzZDNRfVYtqt5AKMIj/yVzaxw941IBerPoZTuGPJpavhCkYp2PG+zL1JbkhpM6yzVvrLvaZnC7a09FOt4wxvOmZ+LSpHj9PC44M2kWum7mrirslXLGUViLEUrSoE86IeXrcvGQHDSCt1jfRneRtmwAdj45g3ZvyLDWcdqh5vqLR7g+5ss69/Pg++imvaiTHps5wTX0bqz7wr+qKRdUZo0D1tb7gfzPDM7oTSENfFoD4hpbx0x5S2VNPZ8gONllSIfWM6YhXFSzHK8=";
+    const FTPS_OPENSSH_ECDSA_CERT_B64: &str = "MIICcDCCAVigAwIBAgIBZTANBgkqhkiG9w0BAQsFADArMSkwJwYDVQQDDCBOb3RlcGFkcHAgRlRQUyBPcGVuU1NIIENsaWVudCBDQTAeFw0yNjEyMzAyMTQ5MjBaFw0zNjEyMjcyMTQ5MjBaMCAxHjAcBgNVBAMMFW5vdGVwYWRwcC1mdHBzLWNsaWVudDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABO9gqSiRfA1aw+jlls9EeOQ7ctdj+QqWGcMaLW3REBlNWFqmWQZ8AC8bl+mNL1s/bX0Ne2nw7B480Q2Ccv7EIjOjdTBzMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMCMB0GA1UdDgQWBBTKzaT86yCjLCeK4TsnlyAdgiTzYjAfBgNVHSMEGDAWgBRM1Pdt8BGnOwQ4/4xJ2/QW0B+pdDANBgkqhkiG9w0BAQsFAAOCAQEAoPz84KwlH78qgvefKJFQlD4HPVIGsbQX6mk9oVKq3j5giw5+bCGnmJ18eAzDqnnKbBp4D+rXUi+2izPNZAKoKiRhF2A3TRt3I+DSCT42Au2tEfS+iuNkFByFwpr57H4rN5JLEgwCjuruYZzTYc4L4SQuFJz7biLtupUjBNhDZV50mixV7DNY6hOL8MdyoFUG9YyXZVDmvBDZJaEpWXO0p7hQvjMu1+x44//+4pgrxAA/aEQHgghyduq8sISl0KNh4743u+zznB6QVnoY3/dNjaXWFhV6ybIW0nru0CU50ueSCUn/FWHZcCqwWttBWX39GTdptWqCmOP1InIObfHbOQ==";
+    const FTPS_OPENSSH_RSA_CERT_B64: &str = "MIIDOzCCAiOgAwIBAgIBZjANBgkqhkiG9w0BAQsFADArMSkwJwYDVQQDDCBOb3RlcGFkcHAgRlRQUyBPcGVuU1NIIENsaWVudCBDQTAeFw0yNjEyMzAyMTQ5MjBaFw0zNjEyMjcyMTQ5MjBaMCAxHjAcBgNVBAMMFW5vdGVwYWRwcC1mdHBzLWNsaWVudDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAIfknDOaLFYjq7zNjW2UHDnlg5rK8cic0xBQmK3LdLQQWAxtg8iaFWbvjkJI4xiv4QiFNiwlWb+bIzIxtgydI+YYD3AzU9j4fijmqRT+BcRG0DLh60G6TMdI9UxdH6KxtzeWuSGxALknImDxWTLBQSyyEmBfB+xmrChovAj1gXKXdi3uMMGD0p/c8/oP6XhiPxINLrmjy6US/9AbO73juOQB4V0f3iHQXc6biwULvx/QkXQu9ea/22NKsZPguN9uxJdRIUeZMW/T3zxp/UzRvzHpvop8wzr1M/xri5wWlg8qBPVUeHHcc+aTNG7/IwjwdA4WiMniqaqKo7lOA3J2ymECAwEAAaN1MHMwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwIwHQYDVR0OBBYEFER1KJZYk5Oq+PbGCkQHzCXg7yTYMB8GA1UdIwQYMBaAFEzU923wEac7BDj/jEnb9BbQH6l0MA0GCSqGSIb3DQEBCwUAA4IBAQClW1UjQGmf0WtnT52fsq7/557RiDoAfaz0LRVfKgWbqqUtwBytGwZe8C7dK0lZj89q3dTuyB/8ZWaPhi+rhYs0F1234kAmPJ2zC/I1HRy0WDE0ykRnQTfshIXljse7BU9fVpq3ExDDlxrlnmhJHSan66C+eEoHHPDi09VpxYBzjYEoqETp/uiBYjwGlAHm5jPeK4YEZJc3yAYxSEYH2xqPUoUQJOnjjkaGtU6NgIscy9ozhEff37ORMyW3ngj90Lez5I+WjF/mIhUqxkaWXSstw8S5W1zwTrWRMjvXQDaPZemT7AFuXBmc4lJGb9O4HV1iMmBRdlXHlCagIU/NuY5N";
+    const FTPS_OPENSSH_ENCRYPTED_ED25519_CERT_B64: &str = "MIICQTCCASmgAwIBAgIBZzANBgkqhkiG9w0BAQsFADArMSkwJwYDVQQDDCBOb3RlcGFkcHAgRlRQUyBPcGVuU1NIIENsaWVudCBDQTAeFw0yNjEyMzAyMTQ5MjBaFw0zNjEyMjcyMTQ5MjBaMCAxHjAcBgNVBAMMFW5vdGVwYWRwcC1mdHBzLWNsaWVudDAqMAUGAytlcAMhAK1KosTy7SO3qrb5ujAajP+gPvISzoFAnw1xn39oXGKco3UwczAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDAjAdBgNVHQ4EFgQUdsW5ZOXW7u5SFlTWoZ/c5jkREc8wHwYDVR0jBBgwFoAUTNT3bfARpzsEOP+MSdv0FtAfqXQwDQYJKoZIhvcNAQELBQADggEBAEdxgagrC2nPfx6IVXZc5ksvcL/qgRQ2WfpWyrNBxUrG+R+7rCQh/DWnv1SYoSiK2w4x4N09mqg0rM9DetTtqLByGY/fXjJxp84O0QTsC/bIWZ33alwk6+HmgyRvP+/A4/c7xSCHkVo5E7khrWZXE6KDhr9zIgzYYopz/qaI4nwj0kCeLWhQI11ZV1hCRXVmrrjTzfXxCA1dfg0EGnd6NZiY568b6cmc4IykPEFE30cvwXJQoTWJZ7Mznla5NFedNRp30KYFF2/ubMmfZ2JyKrVShNMma3vh/gAJw5bgQw05FoGg675wUXzACEGD0vzBh0GfCrQyJsShQ+P7Hd9Q5ew=";
+    const FTPS_OPENSSH_ED25519_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDLm47kQ/o2Yr9GLCBwx3L2XQIy7i7vTRNFwXVSojpEKwAAAJgwrVfBMK1X
+wQAAAAtzc2gtZWQyNTUxOQAAACDLm47kQ/o2Yr9GLCBwx3L2XQIy7i7vTRNFwXVSojpEKw
+AAAEBbtHLwWVZ/lD0+ZzBFBB+/xrby2N882WkpqVwdnij6NMubjuRD+jZiv0YsIHDHcvZd
+AjLuLu9NE0XBdVKiOkQrAAAAFW5vdGVwYWRwcC1ycyB0ZXN0IGtleQ==
+-----END OPENSSH PRIVATE KEY-----
+"#;
+    const FTPS_OPENSSH_ECDSA_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
+1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQTvYKkokXwNWsPo5ZbPRHjkO3LXY/kK
+lhnDGi1t0RAZTVhaplkGfAAvG5fpjS9bP219DXtp8OwePNENgnL+xCIzAAAAsHfB5zB3we
+cwAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBO9gqSiRfA1aw+jl
+ls9EeOQ7ctdj+QqWGcMaLW3REBlNWFqmWQZ8AC8bl+mNL1s/bX0Ne2nw7B480Q2Ccv7EIj
+MAAAAgaLw+gQoG844j3ATMgI5Q8U2031bwW8Dnk2zc7jOD4EcAAAAVbm90ZXBhZHBwLXJz
+IHRlc3Qga2V5AQID
+-----END OPENSSH PRIVATE KEY-----
+"#;
+    const FTPS_OPENSSH_RSA_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEAh+ScM5osViOrvM2NbZQcOeWDmsrxyJzTEFCYrct0tBBYDG2DyJoV
+Zu+OQkjjGK/hCIU2LCVZv5sjMjG2DJ0j5hgPcDNT2Ph+KOapFP4FxEbQMuHrQbpMx0j1TF
+0forG3N5a5IbEAuSciYPFZMsFBLLISYF8H7GasKGi8CPWBcpd2Le4wwYPSn9zz+g/peGI/
+Eg0uuaPLpRL/0Bs7veO45AHhXR/eIdBdzpuLBQu/H9CRdC715r/bY0qxk+C4327El1EhR5
+kxb9PfPGn9TNG/Mem+inzDOvUz/GuLnBaWDyoE9VR4cdxz5pM0bv8jCPB0DhaIyeKpqoqj
+uU4DcnbKYQAAA9COS4X0jkuF9AAAAAdzc2gtcnNhAAABAQCH5JwzmixWI6u8zY1tlBw55Y
+OayvHInNMQUJity3S0EFgMbYPImhVm745CSOMYr+EIhTYsJVm/myMyMbYMnSPmGA9wM1PY
++H4o5qkU/gXERtAy4etBukzHSPVMXR+isbc3lrkhsQC5JyJg8VkywUEsshJgXwfsZqwoaL
+wI9YFyl3Yt7jDBg9Kf3PP6D+l4Yj8SDS65o8ulEv/QGzu947jkAeFdH94h0F3Om4sFC78f
+0JF0LvXmv9tjSrGT4LjfbsSXUSFHmTFv0988af1M0b8x6b6KfMM69TP8a4ucFpYPKgT1VH
+hx3HPmkzRu/yMI8HQOFojJ4qmqiqO5TgNydsphAAAAAwEAAQAAAQASuVckbQvK2qNhIllo
+Tc4N1Cfr/iaOY71ZNCG1YKE15kKbg8NysnhcdIl/bJeN4T36dJBgSM0y72dMFTlmR4iYvZ
+vy87+L18FaVV3avJ2Cy9cIC8Tki4zksJLL8NDZE++Qwz3C/KaC3HeKL/cAXUxjoi2SBcYL
+tqHl93hhK6KobS6/CqsEtmVyDhzHqXsChvhWW/wF0Vh8/WtbTfiLW2nfbmpCJ2ZPpg3w1o
+r0eei7aSN3zE+HXZTyiefJYOwuFPGRZNbJkM1O+7zkeltqGHrHJNObKK0eD1yuALvCu2ja
+m2gGctMWLqN5fUpMv6AHmwN+X0r3G7+qgaRagfifuf0ZAAAAgARZ/uG2sRoomBbdFq4EfV
+rKoV0W35bfQaeNI5bsGkYBY6zmTONy1CUrxcDJuWMix1jch7MmiBJLlMgb7ZhFOPoUkEYm
+oYK4gA2OT3ko5ptpg9W0w/jSMQkZ4WF/+Bb9OgsksgpQQZcoto8c83NseoSzDLOHHgs5I7
+qcXSDiV1Q1AAAAgQC7ezH8Rt/0K7/tvxSmA9Tq0/t8BOG7sqA3CE5obFs3On22BPYZcHg/
+kWjLME3fBJ7fxz103MP/svgCKlizTVIk2JcEFnTYfXkzwLvRpwUwy5Df65tbBT1yguZmK0
+gMi4AX4dLR/dyvpDWG0txgb7HI+Bwv2g3jKs8Rlsxkbl2r9wAAAIEAuY7N1kLrtAd9Keap
+UCfk9mxTvhu+MrHQKMC7TzoPh+ANrOMzc2l+vgz9WAqVBGnXLRWsof2mAXKNeUi9GvmOqE
+wRe8GC9GyDRT9CcZo8OvK/ThfQOBuCREyhY7ZYKNcs4oi826pwU1269JjZbNVfsXQiVvDj
+Ycrvtdn6XB5jtmcAAAAVbm90ZXBhZHBwLXJzIHRlc3Qga2V5AQIDBAUG
+-----END OPENSSH PRIVATE KEY-----
+"#;
+    // Encrypted with the passphrase "testpass" (same fixture as SFTP tests).
+    const FTPS_OPENSSH_ENCRYPTED_ED25519_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC8nb/c94
+0HRWRvSLbQU529AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIK1KosTy7SO3qrb5
+ujAajP+gPvISzoFAnw1xn39oXGKcAAAAoIIyEHA1Vbqy5CHvCnMFnb1qf9evvQq1FqyY2H
+dmuD0rN5l4cMjTxCoGczWP0IjZe7YsSY8J6Q2QRlrWqBDeo0iZXPwFJDWjX0C6hCawgZ/d
+XLfAtXE/z5i670zge4Ql/E3PmT7mBwtOmqhDUVucV79Y9pylZZgqVtPBgkx2l8RpKR1/Ao
+UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
+-----END OPENSSH PRIVATE KEY-----
+"#;
+    const FTPS_OPENSSH_P521_UNSUPPORTED_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAArAAAABNlY2RzYS
+1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQB6bTUfMjG7XEMd/ZUoQedtndHFDw+
+5rNhWYvdioFqmJl2rQrywDhj+bqj6c4Im3OdsEZkncVH83ZIgVA3hWbZIxUByCzE4tsPtb
+4ZulfFDgoiDkjrjqOsXhDWYylJfmC+akhNmtnpVX8xg4mSAyiVm+/MVqm+eqHWTUQ5ndxU
+J20bOKoAAAEYVN92wlTfdsIAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQ
+AAAIUEAem01HzIxu1xDHf2VKEHnbZ3RxQ8PuazYVmL3YqBapiZdq0K8sA4Y/m6o+nOCJtz
+nbBGZJ3FR/N2SIFQN4Vm2SMVAcgsxOLbD7W+GbpXxQ4KIg5I646jrF4Q1mMpSX5gvmpITZ
+rZ6VV/MYOJkgMolZvvzFapvnqh1k1EOZ3cVCdtGziqAAAAQgHiGxfLB2GENQSTzeyzRL2y
+6NZI7aDFmBGOiT3mbTw1n7CExMVHMYn/xOhWgvvGktTlBuJglLbJ7ErZiJG07oSH+QAAAB
+pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
     enum MockControl {
         Plain(TcpStream),
         Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
@@ -3138,6 +3218,207 @@ mod tests {
         let error = connect_error(&legacy_wrong);
         assert!(error.contains("Failed to decrypt"), "{error}");
         assert!(!error.contains("wrong-client-passphrase"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_supports_openssh_keys() {
+        let dir = ftps_temp_dir("client-openssh");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let ca_path = ca.to_string_lossy().into_owned();
+        let cases = [
+            (
+                "id_ed25519",
+                "ed25519.pem",
+                FTPS_OPENSSH_ED25519_CERT_B64,
+                FTPS_OPENSSH_ED25519_KEY,
+                "",
+            ),
+            (
+                "id_ecdsa",
+                "ecdsa.pem",
+                FTPS_OPENSSH_ECDSA_CERT_B64,
+                FTPS_OPENSSH_ECDSA_KEY,
+                "",
+            ),
+            (
+                "id_rsa",
+                "rsa.pem",
+                FTPS_OPENSSH_RSA_CERT_B64,
+                FTPS_OPENSSH_RSA_KEY,
+                "",
+            ),
+            (
+                "id_ed25519_encrypted",
+                "encrypted.pem",
+                FTPS_OPENSSH_ENCRYPTED_ED25519_CERT_B64,
+                FTPS_OPENSSH_ENCRYPTED_ED25519_KEY,
+                "testpass",
+            ),
+        ];
+        for (key_name, cert_name, cert_b64, key_contents, passphrase) in cases {
+            let cert = write_cert_pem(&dir, cert_name, cert_b64);
+            let key = dir.join(key_name);
+            fs::write(&key, key_contents).unwrap();
+            let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+                FTPS_TEST_CERT_B64,
+                FTPS_TEST_KEY_B64,
+                false,
+                false,
+                Some(FTPS_OPENSSH_CLIENT_CA_B64),
+            );
+            let conn = ftps_profile_with_client_auth(
+                addr.port(),
+                ca_path.clone(),
+                cert.to_string_lossy().into_owned(),
+                key.to_string_lossy().into_owned(),
+                passphrase,
+            );
+            let mut session = RemoteSession::connect(&conn)
+                .unwrap_or_else(|error| panic!("OpenSSH client key {key_name} connect: {error}"));
+            assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+            assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+            session.quit();
+            handle.join().unwrap().unwrap();
+        }
+
+        let cert = write_cert_pem(
+            &dir,
+            "encrypted-implicit.pem",
+            FTPS_OPENSSH_ENCRYPTED_ED25519_CERT_B64,
+        );
+        let key = dir.join("id_ed25519_encrypted");
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            true,
+            Some(FTPS_OPENSSH_CLIENT_CA_B64),
+        );
+        let conn = RemoteConnection {
+            protocol: "ftpsi".to_string(),
+            ..ftps_profile_with_client_auth(
+                addr.port(),
+                ca_path,
+                cert.to_string_lossy().into_owned(),
+                key.to_string_lossy().into_owned(),
+                "testpass",
+            )
+        };
+        let mut session =
+            RemoteSession::connect(&conn).expect("implicit FTPS OpenSSH client key connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftpsi);
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        session.quit();
+        handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_reports_openssh_key_errors() {
+        let dir = ftps_temp_dir("client-openssh-errors");
+        let cert = write_cert_pem(&dir, "ed25519.pem", FTPS_OPENSSH_ED25519_CERT_B64);
+        let cert_path = cert.to_string_lossy().into_owned();
+        let encrypted = dir.join("encrypted.key");
+        fs::write(&encrypted, FTPS_OPENSSH_ENCRYPTED_ED25519_KEY).unwrap();
+        let encrypted_path = encrypted.to_string_lossy().into_owned();
+
+        let no_passphrase = ftps_profile_with_client_auth(
+            1,
+            String::new(),
+            cert_path.clone(),
+            encrypted_path.clone(),
+            "",
+        );
+        let error = connect_error(&no_passphrase);
+        assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+
+        let wrong_passphrase = ftps_profile_with_client_auth(
+            1,
+            String::new(),
+            cert_path.clone(),
+            encrypted_path.clone(),
+            "wrong-openssh-passphrase",
+        );
+        let error = connect_error(&wrong_passphrase);
+        assert!(error.contains("Failed to decrypt"), "{error}");
+        assert!(error.contains("wrong passphrase"), "{error}");
+        assert!(!error.contains("wrong-openssh-passphrase"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+        assert!(!error.contains("b3BlbnNzaC1rZXktdjEAAAAACmFl"), "{error}");
+
+        let malformed = dir.join("malformed.key");
+        fs::write(
+            &malformed,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let malformed_conn = ftps_profile_with_client_auth(
+            1,
+            String::new(),
+            cert_path.clone(),
+            malformed.to_string_lossy().into_owned(),
+            "",
+        );
+        let error = connect_error(&malformed_conn);
+        assert!(
+            error.contains("invalid OpenSSH private key data"),
+            "{error}"
+        );
+        assert!(!error.contains("AAAA"), "{error}");
+
+        let p521 = dir.join("id_ecdsa_p521");
+        fs::write(&p521, FTPS_OPENSSH_P521_UNSUPPORTED_KEY).unwrap();
+        let p521_conn = ftps_profile_with_client_auth(
+            1,
+            String::new(),
+            cert_path.clone(),
+            p521.to_string_lossy().into_owned(),
+            "",
+        );
+        let error = connect_error(&p521_conn);
+        assert!(
+            error.contains("unsupported OpenSSH private key type"),
+            "{error}"
+        );
+        assert!(error.contains("TLS client authentication"), "{error}");
+        assert!(!error.contains("BEGIN OPENSSH PRIVATE KEY"), "{error}");
+
+        let rsa_key = dir.join("id_rsa");
+        fs::write(&rsa_key, FTPS_OPENSSH_RSA_KEY).unwrap();
+        let mismatched = ftps_profile_with_client_auth(
+            1,
+            String::new(),
+            cert_path,
+            rsa_key.to_string_lossy().into_owned(),
+            "",
+        );
+        let error = connect_error(&mismatched);
+        assert!(error.contains("do not match"), "{error}");
+        assert!(!error.contains("BEGIN OPENSSH PRIVATE KEY"), "{error}");
+
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let ed25519_key = dir.join("id_ed25519");
+        fs::write(&ed25519_key, FTPS_OPENSSH_ED25519_KEY).unwrap();
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let rejected = ftps_profile_with_client_auth(
+            addr.port(),
+            ca.to_string_lossy().into_owned(),
+            cert.to_string_lossy().into_owned(),
+            ed25519_key.to_string_lossy().into_owned(),
+            "",
+        );
+        let error = connect_error(&rejected);
+        assert!(error.contains("client certificate"), "{error}");
+        assert!(!error.contains("BEGIN OPENSSH PRIVATE KEY"), "{error}");
+        let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);
     }
 

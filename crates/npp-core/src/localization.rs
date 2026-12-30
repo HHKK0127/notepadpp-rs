@@ -977,7 +977,7 @@ impl Localization {
             ),
             (
                 "placeholder.remote_client_key",
-                "client private key PEM file for FTPS",
+                "client private key file for FTPS (PEM/OpenSSH)",
             ),
             (
                 "placeholder.remote_client_key_passphrase",

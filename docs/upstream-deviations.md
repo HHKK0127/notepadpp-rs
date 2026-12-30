@@ -1233,6 +1233,8 @@
   既定ポート（FTP 21 / FTPS 明示 21 / FTPS 暗黙 990 / SFTP 22）を設定しつつ、
   カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
   （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
+  FTPS 用クライアント証明書 PEM パス・クライアント秘密鍵（PEM/OpenSSH）パス・
+  クライアント鍵パスフレーズ（マスク表示）、
   証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）を
   入力できる。プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
   プロトコル://ホスト:ポート を表示する
@@ -1270,17 +1272,19 @@
   フォールバックなし）。プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
   （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
   プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
-  ~ 展開可）と client_key_path（秘密鍵 PEM、~ 展開可）、必要なら
+  ~ 展開可）と client_key_path（秘密鍵 PEM/OpenSSH、~ 展開可）、必要なら
   client_key_passphrase（平文保存、UI はマスク表示）を制御/データ両方の TLS 接続で
-  提示する（rustls の with_client_auth_cert）。秘密鍵は PKCS#8（PRIVATE KEY /
-  ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）に
-  対応し、暗号化鍵は SFTP 鍵と同じ既存 PEM/PKCS#8 復号（従来 PEM の Proc-Type/
-  DEK-Info、PKCS#8 の PBES2/PBES1/PKCS#12）を再利用する。OPENSSH PRIVATE KEY 形式は
-  FTPS クライアント認証では非対応で明確なエラーで拒否する。秘密鍵の不在・通常ファイル
-  以外・読み込み失敗・不正 PEM・非対応形式・パスフレーズ未指定/誤り・証明書と鍵の
-  不一致・サーバー要求時にクライアント証明書未設定またはサーバーに拒否された場合は
-  区別した明確なエラーにし、秘密鍵の内容とクライアント鍵パスフレーズはエラー/ログ/
-  Debug に含めない。
+  提示する（rustls の with_client_auth_cert）。秘密鍵は PEM の PKCS#8（PRIVATE KEY /
+  ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）と
+  OpenSSH 秘密鍵形式（OPENSSH PRIVATE KEY、暗号化版とパスフレーズを含む）に対応し、
+  OpenSSH の RSA/Ed25519/ECDSA (P-256/P-384) 鍵は PKCS#8/SEC1 DER へ変換して提示する
+  （DSA・ECDSA P-521 など rustls が扱えない鍵種別は明確なエラーで拒否）。暗号化鍵は
+  SFTP 鍵と同じ既存 PEM/PKCS#8 復号（従来 PEM の Proc-Type/DEK-Info、PKCS#8 の
+  PBES2/PBES1/PKCS#12）と OpenSSH 鍵の ssh-key 復号を再利用する。秘密鍵の不在・
+  通常ファイル以外・読み込み失敗・不正 PEM/不正 OpenSSH・非対応鍵種別・パスフレーズ
+  未指定/誤り・証明書と鍵の不一致・サーバー要求時にクライアント証明書未設定または
+  サーバーに拒否された場合は区別した明確なエラーにし、秘密鍵の内容とクライアント鍵
+  パスフレーズはエラー/ログ/Debug に含めない。
   平文 FTP と FTPS は同じ FtpSession 実装・同じ一覧/転送/削除/mkdir/rmdir・
   パス検証・タイムアウト（接続 15 秒・操作 30 秒）・応答行長 8 KiB/継続行 100 行・
   一覧 10 万行・ダウンロード 64 MiB の上限を共有する。TLS は rustls 0.23
@@ -1407,18 +1411,20 @@
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
   のみ）。クライアント証明書認証（PEM 秘密鍵の PKCS#8/PKCS#1/SEC1 と暗号化 PEM/
-  PKCS#8 復号）に対応済みだが、FTPS クライアント認証での OpenSSH 秘密鍵形式、
-  PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的取得は未対応。
+  PKCS#8 復号、OpenSSH 秘密鍵の RSA/Ed25519/ECDSA P-256/P-384 と暗号化 OpenSSH 鍵の
+  復号）に対応済みだが、PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的
+  取得、DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応。
   FTP は平文も引き続き選択できる。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
   モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
   PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・TLS データ接続と AUTH TLS/PBSZ/
   PROT/FEAT 不送出、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
-  AUTH TLS 拒否、クライアント証明書要求/検証（明示的/暗黙的 TLS の正常提示、証明書
-  なし/不受信の失敗、カスタム CA 併用、不在/不正 PEM/不一致鍵/パスフレーズ未指定・
-  誤り、暗号化 PKCS#8 と従来 PEM 鍵の復号、クライアント認証の FTP/SFTP 拒否、Debug
-  マスク）、平文 FTP 回帰）で
+  AUTH TLS 拒否、クライアント証明書要求/検証（明示的/暗黙的 TLS の正常提示、OpenSSH
+  秘密鍵の RSA/ECDSA/Ed25519 と暗号化 OpenSSH 鍵の復号、証明書なし/不受信の失敗、
+  カスタム CA 併用、不在/不正 PEM/不正 OpenSSH/非対応鍵種別/不一致鍵/パスフレーズ
+  未指定・誤り、暗号化 PKCS#8 と従来 PEM 鍵の復号、クライアント認証の FTP/SFTP 拒否、
+  Debug マスク）、平文 FTP 回帰）で
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   TLS オプション検証・
@@ -1426,7 +1432,8 @@
   暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵（PBES2/PBES1/PKCS#12、DES-CBC・RC2(-40/-64)-CBC・
   PBES1 MD2/MD5/SHA-1 + DES/RC2・PKCS#12 3DES/2DES/RC2/RC4 含む）の復号成功・
   パスフレーズ未指定・誤パスフレーズ・不正/非対応 PEM/非対応 PKCS#8 アルゴリズム）・
-  FTPS クライアント証明書認証のプロファイル互換/検証/復号/モック接続・
+  FTPS クライアント証明書認証のプロファイル互換/検証/復号（PEM/PKCS#8 と OpenSSH の
+  RSA/ECDSA/Ed25519・暗号化 OpenSSH 鍵・非対応鍵種別）/モック接続・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   モック agent の証明書 identity 取得と RSA ポリシー分類・
@@ -1443,7 +1450,9 @@
   ホスト証明書の @cert-authority 検証（一致・ハッシュ化ホスト名・ワイルドカード/
   否定・ポート指定・未信頼 CA・平文鍵エントリ非流用・期限切れ・principal 不一致・
   critical options・非ホスト証明書））。`cargo test -p npp-core remote::`
-  で実行。実 SFTP/FTPS サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
+  で実行。実 SFTP/FTPS サーバーとの接続テストは未実施（Windows ビルドは CI で確認）。
+  FTPS クライアント認証での DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は
+  未対応
 ```
 
 ## 意図的な独自差分

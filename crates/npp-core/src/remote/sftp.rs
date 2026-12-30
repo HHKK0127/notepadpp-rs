@@ -62,7 +62,7 @@ use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use sha1::Sha1;
 use tokio::runtime::Runtime;
 
-use super::sftp_key::load_pem_key;
+use super::sftp_key::{OpenSshKeyError, load_openssh_private_key, load_pem_key};
 use super::{
     MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
     normalize_key_path, validate_remote_name, validate_remote_path,
@@ -1079,19 +1079,20 @@ fn is_openssh_private_key(contents: &str) -> bool {
 /// Decrypt a passphrase-protected OpenSSH private key. Error messages never
 /// include the passphrase.
 fn decrypt_openssh_key(path: &Path, passphrase: &str) -> Result<PrivateKey, String> {
-    let contents = std::fs::read_to_string(path)
-        .map_err(|error| format!("Cannot read key file {}: {error}", path.display()))?;
-    let encrypted = PrivateKey::from_openssh(&contents).map_err(|_| {
-        format!(
+    let contents = read_key_file(path)?;
+    load_openssh_private_key(&contents, Some(passphrase)).map_err(|error| match error {
+        OpenSshKeyError::Invalid => format!(
             "Key file is passphrase-protected but is not a supported encrypted OpenSSH private key: {}",
             path.display()
-        )
-    })?;
-    encrypted.decrypt(passphrase.as_bytes()).map_err(|_| {
-        format!(
+        ),
+        OpenSshKeyError::PassphraseRequired => format!(
+            "Key file is passphrase-protected (enter the key passphrase): {}",
+            path.display()
+        ),
+        OpenSshKeyError::DecryptFailed => format!(
             "Failed to decrypt key file {}: wrong passphrase or invalid key data",
             path.display()
-        )
+        ),
     })
 }
 

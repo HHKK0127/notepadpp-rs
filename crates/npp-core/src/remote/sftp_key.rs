@@ -11,7 +11,10 @@
 //!   PBKDF2 (HMAC-SHA1/SHA-2) or scrypt and AES-CBC or 3DES-CBC, PKCS#5 PBES1
 //!   with PBKDF1 (MD2/MD5/SHA-1) and DES-CBC or RC2-CBC, or PKCS#12 PBE with
 //!   SHA-1 and 3-key/2-key 3DES, 128/40-bit RC2-CBC, or 128/40-bit RC4;
-//! - unencrypted PEM/PKCS#8 RSA, ECDSA (P-256/P-384/P-521) and Ed25519 keys.
+//! - unencrypted PEM/PKCS#8 RSA, ECDSA (P-256/P-384/P-521) and Ed25519 keys;
+//! - OpenSSH private keys (`OPENSSH PRIVATE KEY`), including passphrase-
+//!   encrypted keys, converted to PKCS#8/SEC1 DER for FTPS client authentication
+//!   (RSA, Ed25519 and ECDSA P-256/P-384; other key types are rejected).
 //!
 //! RC2 effective key bits are derived the way OpenSSL does when the cipher
 //! name does not carry them: 128 bits (16-byte key) for `RC2-CBC`, 40 bits
@@ -31,9 +34,12 @@ use cbc::cipher::{
 };
 use pkcs8::der::Decode as _;
 use pkcs8::der::asn1::{AnyRef, OctetStringRef};
-use pkcs8::{AlgorithmIdentifierRef, DecodePrivateKey, ObjectIdentifier, PrivateKeyInfoRef};
+use pkcs8::{
+    AlgorithmIdentifierRef, DecodePrivateKey, EncodePrivateKey as _, ObjectIdentifier,
+    PrivateKeyInfoRef,
+};
 use ssh_key::PrivateKey;
-use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, RsaKeypair};
+use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
 use zeroize::Zeroizing;
 
 const RSA_ENCRYPTION_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
@@ -135,7 +141,7 @@ impl PemCipher {
     }
 }
 
-/// DER-encoded PEM private key used for TLS client authentication (FTPS).
+/// DER-encoded private key used for TLS client authentication (FTPS).
 ///
 /// The buffers are wrapped in [`Zeroizing`] so decrypted key material is
 /// cleared on drop.
@@ -145,13 +151,40 @@ pub(super) enum PemPrivateKeyDer {
     Sec1(Zeroizing<Vec<u8>>),
 }
 
-/// Decode a PEM private key to DER for TLS client authentication.
+/// Outcome of decoding an OpenSSH private key without exposing key details.
+pub(super) enum OpenSshKeyError {
+    Invalid,
+    PassphraseRequired,
+    DecryptFailed,
+}
+
+/// Decode an OpenSSH private key and decrypt it with `passphrase` when needed.
+///
+/// Shared by SFTP key loading and FTPS client authentication. Error variants
+/// distinguish invalid key data, a missing passphrase and a wrong passphrase.
+pub(super) fn load_openssh_private_key(
+    contents: &str,
+    passphrase: Option<&str>,
+) -> Result<PrivateKey, OpenSshKeyError> {
+    let key = PrivateKey::from_openssh(contents).map_err(|_| OpenSshKeyError::Invalid)?;
+    if !key.is_encrypted() {
+        return Ok(key);
+    }
+    let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) else {
+        return Err(OpenSshKeyError::PassphraseRequired);
+    };
+    key.decrypt(passphrase.as_bytes())
+        .map_err(|_| OpenSshKeyError::DecryptFailed)
+}
+
+/// Decode a PEM or OpenSSH private key to DER for TLS client authentication.
 ///
 /// Supports the same unencrypted and encrypted PEM/PKCS#8 formats as
 /// [`load_pem_key`] (PKCS#8, PKCS#1 RSA, SEC1 EC, legacy `Proc-Type`
-/// encryption and encrypted PKCS#8) but returns the raw DER so rustls can
-/// load it. Returns `Ok(None)` when `contents` has no PEM begin marker.
-pub(super) fn load_pem_key_der(
+/// encryption and encrypted PKCS#8) plus OpenSSH private keys (RSA, Ed25519
+/// and ECDSA P-256/P-384 are converted to PKCS#8/SEC1 DER for rustls). Returns
+/// `Ok(None)` when `contents` has no PEM begin marker.
+pub(super) fn load_tls_client_key_der(
     path: &Path,
     contents: &str,
     passphrase: Option<&str>,
@@ -191,11 +224,15 @@ pub(super) fn load_pem_key_der(
             PemPrivateKeyDer::Sec1(der)
         }
         "OPENSSH PRIVATE KEY" => {
-            return Err(key_load_error(
-                path,
-                "OpenSSH private key format is not supported for TLS client authentication; \
-                 use PEM (PKCS#8, PKCS#1 RSA or SEC1 EC)",
-            ));
+            let key =
+                load_openssh_private_key(contents, passphrase).map_err(|error| match error {
+                    OpenSshKeyError::Invalid => {
+                        key_load_error(path, "invalid OpenSSH private key data")
+                    }
+                    OpenSshKeyError::PassphraseRequired => passphrase_required_error(path),
+                    OpenSshKeyError::DecryptFailed => decrypt_error(path),
+                })?;
+            openssh_key_to_tls_der(path, &key)?
         }
         other => {
             return Err(key_load_error(
@@ -208,6 +245,57 @@ pub(super) fn load_pem_key_der(
         }
     };
     Ok(Some(key))
+}
+
+/// Convert a decrypted OpenSSH private key to DER formats rustls can use.
+fn openssh_key_to_tls_der(path: &Path, key: &PrivateKey) -> Result<PemPrivateKeyDer, String> {
+    let invalid = || key_load_error(path, "invalid OpenSSH private key data");
+    match key.key_data() {
+        KeypairData::Rsa(keypair) => {
+            let private = rsa::PrivateKey::try_from(keypair).map_err(|_| invalid())?;
+            let der = private.to_pkcs8_der().map_err(|_| invalid())?;
+            Ok(PemPrivateKeyDer::Pkcs8(Zeroizing::new(
+                der.as_bytes().to_vec(),
+            )))
+        }
+        KeypairData::Ecdsa(keypair) => {
+            let der = match keypair {
+                EcdsaKeypair::NistP256 { private, .. } => {
+                    let secret =
+                        p256::SecretKey::from_slice(private.as_slice()).map_err(|_| invalid())?;
+                    secret.to_sec1_der().map_err(|_| invalid())?
+                }
+                EcdsaKeypair::NistP384 { private, .. } => {
+                    let secret =
+                        p384::SecretKey::from_slice(private.as_slice()).map_err(|_| invalid())?;
+                    secret.to_sec1_der().map_err(|_| invalid())?
+                }
+                EcdsaKeypair::NistP521 { .. } => {
+                    return Err(unsupported_openssh_key_error(path, key.algorithm()));
+                }
+            };
+            Ok(PemPrivateKeyDer::Sec1(der))
+        }
+        KeypairData::Ed25519(keypair) => {
+            let signing = ed25519_dalek::SigningKey::from(&keypair.private);
+            let der = signing.to_pkcs8_der().map_err(|_| invalid())?;
+            Ok(PemPrivateKeyDer::Pkcs8(Zeroizing::new(
+                der.as_bytes().to_vec(),
+            )))
+        }
+        _ => Err(unsupported_openssh_key_error(path, key.algorithm())),
+    }
+}
+
+fn unsupported_openssh_key_error(path: &Path, algorithm: ssh_key::Algorithm) -> String {
+    key_load_error(
+        path,
+        format!(
+            "unsupported OpenSSH private key type '{}' for TLS client authentication \
+             (supported: RSA, ECDSA P-256/P-384, Ed25519)",
+            sanitize_label(algorithm.as_ref())
+        ),
+    )
 }
 
 fn validate_pkcs8_der(path: &Path, der: &[u8], encrypted: bool) -> Result<(), String> {
