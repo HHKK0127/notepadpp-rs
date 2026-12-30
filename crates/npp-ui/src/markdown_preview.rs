@@ -2580,6 +2580,9 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::NodeNameQuoted => 0x007F7F,
         TokenKind::FunctionName => 0x00007F,
         TokenKind::MacroQuoted => 0x7F007F,
+        TokenKind::CommentBox => 0x008080,
+        TokenKind::Substitution | TokenKind::SubBrace | TokenKind::InQuote => 0x808080,
+        TokenKind::Modifier => 0x804000,
         TokenKind::Default => default_rgb,
     }
 }
@@ -4085,6 +4088,11 @@ mod tests {
         assert_eq!(fallback_token_color(TokenKind::NodeNameQuoted, 0), 0x007F7F);
         assert_eq!(fallback_token_color(TokenKind::FunctionName, 0), 0x00007F);
         assert_eq!(fallback_token_color(TokenKind::MacroQuoted, 0), 0x7F007F);
+        assert_eq!(fallback_token_color(TokenKind::CommentBox, 0), 0x008080);
+        assert_eq!(fallback_token_color(TokenKind::Substitution, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::SubBrace, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::InQuote, 0), 0x808080);
+        assert_eq!(fallback_token_color(TokenKind::Modifier, 0), 0x804000);
         assert_eq!(fallback_token_color(TokenKind::Substyle(7), 0), 0x3333FF);
         assert_eq!(fallback_token_color(TokenKind::Param, 0), 0x008080);
         assert_eq!(fallback_token_color(TokenKind::Scalar, 0), 0xFF8040);

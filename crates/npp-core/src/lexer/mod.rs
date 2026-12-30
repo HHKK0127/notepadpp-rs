@@ -308,6 +308,16 @@ pub enum TokenKind {
     FunctionName,
     /// An Erlang quoted macro name (`?'MACRO'`).
     MacroQuoted,
+    /// A Tcl `##` / `#-` comment box line (`COMMENT BOX`).
+    CommentBox,
+    /// A Tcl `$var` / `$arr(idx)` variable substitution (`SUBSTITUTION`).
+    Substitution,
+    /// A Tcl `${...}` substitution body (`SUB BRACE`).
+    SubBrace,
+    /// A Tcl leading `-word` modifier (for example `-server`, `MODIFIER`).
+    Modifier,
+    /// A Tcl double-quoted string or word inside one (`IN QUOTE`).
+    InQuote,
 }
 
 impl TokenKind {
@@ -617,7 +627,7 @@ impl TokenKind {
             TokenKind::TagClosing => &["TAG CLOSING"],
             TokenKind::MathInline => &["MATH INLINE"],
             TokenKind::MathBlock => &["MATH BLOCK"],
-            TokenKind::CommentBlock => &["COMMENT BLOCK"],
+            TokenKind::CommentBlock => &["COMMENT BLOCK", "BLOCK COMMENT"],
             TokenKind::VerbatimSegment => &["VERBATIM SEGMENT"],
             TokenKind::ShortCommand => &["SHORT COMMAND"],
             TokenKind::SpecialChar => &["SPECIAL CHAR"],
@@ -632,6 +642,11 @@ impl TokenKind {
             TokenKind::NodeNameQuoted => &["NODE NAME QUOTED"],
             TokenKind::FunctionName => &["FUNCTION NAME"],
             TokenKind::MacroQuoted => &["MACRO QUOTED"],
+            TokenKind::CommentBox => &["COMMENT BOX"],
+            TokenKind::Substitution => &["SUBSTITUTION"],
+            TokenKind::SubBrace => &["SUB BRACE"],
+            TokenKind::Modifier => &["MODIFIER"],
+            TokenKind::InQuote => &["IN QUOTE", "STRING"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -963,6 +978,20 @@ pub enum ErlangQuoteState {
     Record,
 }
 
+/// Tcl line state carried across lines (LexTCL `LineState` mask bits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TclLineState {
+    /// Normal code line.
+    #[default]
+    Default,
+    /// A comment line continued by a trailing backslash (`LS_OPEN_COMMENT`).
+    OpenComment,
+    /// An open double-quoted string (`LS_OPEN_DOUBLE_QUOTE`).
+    OpenDoubleQuote,
+    /// A `##` / `#-` comment box continuing onto this line (`LS_COMMENT_BOX`).
+    CommentBox,
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1119,6 +1148,12 @@ pub struct LexState {
     pub erlang_quote: Option<ErlangQuoteState>,
     /// VHDL: inside a `/* ... */` block comment that continues on this line.
     pub vhdl_block_comment: bool,
+    /// Tcl: multi-line comment/quote/comment-box line state.
+    pub tcl_line_state: TclLineState,
+    /// Tcl: inside a `${...}` substitution brace carried across lines.
+    pub tcl_sub_brace: bool,
+    /// Tcl: command position is expected (`LS_COMMAND_EXPECTED`).
+    pub tcl_command_expected: bool,
 }
 
 impl LexState {
@@ -1180,6 +1215,9 @@ impl LexState {
         self.fortran_string = None;
         self.erlang_quote = None;
         self.vhdl_block_comment = false;
+        self.tcl_line_state = TclLineState::Default;
+        self.tcl_sub_brace = false;
+        self.tcl_command_expected = false;
     }
 }
 
@@ -1235,6 +1273,9 @@ pub enum LexerKind {
     /// literals, based/suffixed numbers, keyword classes, extended
     /// identifiers and operators.
     Vhdl,
+    /// Tcl: `#` comments, command-position keywords, variables, substitutions,
+    /// braces, quoted strings, numbers and modifiers.
+    Tcl,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1613,6 +1654,7 @@ impl Lexer {
             LexerKind::Lua => self.tokenize_lua(line, state),
             LexerKind::Erlang => self.tokenize_erlang(line, state),
             LexerKind::Vhdl => self.tokenize_vhdl(line, state),
+            LexerKind::Tcl => self.tokenize_tcl(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -6711,6 +6753,370 @@ impl Lexer {
         }
     }
 
+    /// Tokenize one line of Tcl following Lexilla's `LexTCL` line state.
+    ///
+    /// Handles `#` comments (`COMMENT` / `COMMENT LINE` / `COMMENT BOX` /
+    /// `BLOCK COMMENT`), command-position keywords (`instre1`, `instre2`,
+    /// `type1`, `type2`, `{expand}` from `type3`, and `type4`..`type7`),
+    /// `"..."` strings (`IN QUOTE`), brace and bracket operators, `$var` /
+    /// `$arr(idx)` substitutions, `${...}` sub-braces, numbers, `-modifier`
+    /// tokens, operators and backslash escapes. Only the upstream line-state
+    /// behaviours (continued comments, open double quotes, comment boxes,
+    /// `${...}` braces and the expected-command flag) carry across lines;
+    /// brace nesting is used for style only (upstream folding is not ported).
+    fn tokenize_tcl(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Normal,
+            Quote,
+            SubBrace,
+        }
+
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut line_state = state.tcl_line_state;
+        let mut sub_brace = state.tcl_sub_brace;
+        let mut expected = state.tcl_command_expected;
+
+        // A comment line continued with a trailing backslash stays COMMENT LINE.
+        if line_state == TclLineState::OpenComment {
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::CommentLine));
+                line_state = if tcl_ends_with_odd_backslash(&chars) {
+                    TclLineState::OpenComment
+                } else {
+                    TclLineState::Default
+                };
+            } else {
+                line_state = TclLineState::Default;
+            }
+            state.tcl_line_state = line_state;
+            state.tcl_sub_brace = sub_brace;
+            state.tcl_command_expected = expected;
+            return (tokens, state);
+        }
+
+        // A comment box continues only on lines starting with `#` or ` #`.
+        if line_state == TclLineState::CommentBox
+            && n > 0
+            && (chars[0] == '#' || (chars[0] == ' ' && chars.get(1) == Some(&'#')))
+        {
+            tokens.push(Token::new(0, n, TokenKind::CommentBox));
+            line_state = if tcl_ends_with_odd_backslash(&chars) {
+                TclLineState::OpenComment
+            } else {
+                TclLineState::CommentBox
+            };
+            state.tcl_line_state = line_state;
+            state.tcl_sub_brace = sub_brace;
+            state.tcl_command_expected = expected;
+            return (tokens, state);
+        }
+
+        if n == 0 {
+            match line_state {
+                TclLineState::CommentBox => {
+                    line_state = TclLineState::Default;
+                    expected = true;
+                }
+                TclLineState::Default if !sub_brace => {
+                    expected = true;
+                }
+                _ => {}
+            }
+            state.tcl_line_state = line_state;
+            state.tcl_sub_brace = sub_brace;
+            state.tcl_command_expected = expected;
+            return (tokens, state);
+        }
+
+        let mut mode = if sub_brace {
+            Mode::SubBrace
+        } else if line_state == TclLineState::OpenDoubleQuote {
+            Mode::Quote
+        } else {
+            Mode::Normal
+        };
+        if mode == Mode::Normal {
+            expected = is_tcl_word_start(chars[0]) || is_tcl_space(chars[0]);
+        }
+        let mut visible_chars = false;
+        let mut quote_run_start = 0usize;
+        let mut comment_kind: Option<TokenKind> = None;
+        let mut i = 0usize;
+
+        while i < n {
+            match mode {
+                Mode::SubBrace => {
+                    if let Some(offset) = chars[i..].iter().position(|&ch| ch == '}') {
+                        let close = i + offset;
+                        if close > i {
+                            tokens.push(Token::new(i, close, TokenKind::SubBrace));
+                        }
+                        tokens.push(Token::new(close, close + 1, TokenKind::Operator));
+                        sub_brace = false;
+                        i = close + 1;
+                        mode = Mode::Normal;
+                    } else {
+                        tokens.push(Token::new(i, n, TokenKind::SubBrace));
+                        i = n;
+                    }
+                }
+                Mode::Quote => {
+                    let mut j = i;
+                    let mut closed = false;
+                    while j < n {
+                        let ch = chars[j];
+                        if ch == '\\' {
+                            j += if j + 1 < n { 2 } else { 1 };
+                            continue;
+                        }
+                        if ch == '"' {
+                            j += 1;
+                            if j > quote_run_start {
+                                tokens.push(Token::new(quote_run_start, j, TokenKind::InQuote));
+                            }
+                            quote_run_start = j;
+                            visible_chars = true;
+                            i = j;
+                            mode = Mode::Normal;
+                            closed = true;
+                            break;
+                        }
+                        if matches!(ch, '[' | ']' | '$') {
+                            if j > quote_run_start {
+                                tokens.push(Token::new(quote_run_start, j, TokenKind::InQuote));
+                            }
+                            tokens.push(Token::new(j, j + 1, TokenKind::Operator));
+                            expected = ch == '[';
+                            j += 1;
+                            quote_run_start = j;
+                            i = j;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !closed && j >= n {
+                        if n > quote_run_start {
+                            tokens.push(Token::new(quote_run_start, n, TokenKind::InQuote));
+                        }
+                        quote_run_start = n;
+                        i = n;
+                    }
+                }
+                Mode::Normal => {
+                    let ch = chars[i];
+                    if is_tcl_space(ch) {
+                        i += 1;
+                        continue;
+                    }
+                    expected = expected && (is_tcl_word_start(ch) || ch == '#');
+
+                    if ch == '\\' {
+                        visible_chars = true;
+                        i += if i + 1 < n { 2 } else { 1 };
+                        continue;
+                    }
+                    if ch == '#' {
+                        if !visible_chars {
+                            let kind = if chars.get(i + 1) == Some(&'~') {
+                                TokenKind::CommentBlock
+                            } else if i == 0 && matches!(chars.get(i + 1), Some('#' | '-')) {
+                                TokenKind::CommentBox
+                            } else {
+                                TokenKind::CommentLine
+                            };
+                            tokens.push(Token::new(i, n, kind));
+                            comment_kind = Some(kind);
+                            break;
+                        }
+                        if expected {
+                            tokens.push(Token::new(i, n, TokenKind::Comment));
+                            comment_kind = Some(TokenKind::Comment);
+                            break;
+                        }
+                        let prev_ok =
+                            i > 0 && (is_tcl_space(chars[i - 1]) || is_tcl_operator(chars[i - 1]));
+                        if prev_ok && chars.get(i + 1).is_some_and(|c| c.is_ascii_hexdigit()) {
+                            let start = i;
+                            let mut j = i + 1;
+                            while j < n && is_tcl_number_char(chars[j]) {
+                                j += 1;
+                            }
+                            tokens.push(Token::new(start, j, TokenKind::Number));
+                            visible_chars = true;
+                            i = j;
+                            continue;
+                        }
+                        visible_chars = true;
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '"' {
+                        visible_chars = true;
+                        mode = Mode::Quote;
+                        quote_run_start = i;
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '$' {
+                        visible_chars = true;
+                        if chars.get(i + 1) == Some(&'{') {
+                            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                            tokens.push(Token::new(i + 1, i + 2, TokenKind::Operator));
+                            sub_brace = true;
+                            i += 2;
+                            mode = Mode::SubBrace;
+                        } else {
+                            i = scan_tcl_substitution(&chars, i, &mut tokens);
+                        }
+                        continue;
+                    }
+                    if matches!(ch, '{' | '}' | '[' | ']' | '(' | ')') {
+                        visible_chars = true;
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                        if matches!(ch, '{' | '}' | '[') {
+                            expected = true;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if ch == ';' {
+                        visible_chars = true;
+                        expected = true;
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '-' {
+                        visible_chars = true;
+                        if chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                            let start = i;
+                            let mut j = i + 1;
+                            while j < n && is_tcl_number_char(chars[j]) {
+                                j += 1;
+                            }
+                            tokens.push(Token::new(start, j, TokenKind::Number));
+                            i = j;
+                        } else {
+                            let start = i;
+                            let mut j = i + 1;
+                            while j < n && is_tcl_word_char(chars[j]) {
+                                j += 1;
+                            }
+                            tokens.push(Token::new(start, j, TokenKind::Modifier));
+                            i = j;
+                        }
+                        continue;
+                    }
+                    if ch.is_ascii_digit() && (i == 0 || !is_tcl_word_char(chars[i - 1])) {
+                        visible_chars = true;
+                        let start = i;
+                        let mut j = i + 1;
+                        while j < n && is_tcl_number_char(chars[j]) {
+                            j += 1;
+                        }
+                        tokens.push(Token::new(start, j, TokenKind::Number));
+                        i = j;
+                        continue;
+                    }
+                    if is_tcl_word_start(ch) {
+                        visible_chars = true;
+                        let start = i;
+                        let mut j = i + 1;
+                        while j < n && is_tcl_word_char(chars[j]) {
+                            j += 1;
+                        }
+                        let word: String = chars[start..j].iter().collect();
+                        let prev = if start > 0 {
+                            Some(chars[start - 1])
+                        } else {
+                            None
+                        };
+                        let next = chars.get(j).copied();
+                        let kind = if expected {
+                            self.classify_tcl_word(&word, prev, next)
+                                .unwrap_or(TokenKind::Identifier)
+                        } else {
+                            TokenKind::Identifier
+                        };
+                        expected = false;
+                        tokens.push(Token::new(start, j, kind));
+                        i = j;
+                        continue;
+                    }
+                    visible_chars = true;
+                    if is_tcl_operator(ch) {
+                        tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                    }
+                    i += 1;
+                }
+            }
+        }
+
+        if mode == Mode::Quote && quote_run_start < n {
+            tokens.push(Token::new(quote_run_start, n, TokenKind::InQuote));
+        }
+
+        let next_line_state = if mode == Mode::Quote {
+            TclLineState::OpenDoubleQuote
+        } else if let Some(kind) = comment_kind {
+            if tcl_ends_with_odd_backslash(&chars) {
+                TclLineState::OpenComment
+            } else if kind == TokenKind::CommentBox {
+                TclLineState::CommentBox
+            } else {
+                TclLineState::Default
+            }
+        } else {
+            TclLineState::Default
+        };
+        state.tcl_line_state = next_line_state;
+        state.tcl_sub_brace = sub_brace;
+        state.tcl_command_expected = expected;
+        (tokens, state)
+    }
+
+    /// Map a Tcl word at command position to its keyword token kind.
+    ///
+    /// Leading `:` characters are ignored for the lookup (like `::set`), and
+    /// `type4`..`type7` user keywords override the earlier classes just as in
+    /// `LexTCL`.
+    fn classify_tcl_word(
+        &self,
+        word: &str,
+        prev: Option<char>,
+        next: Option<char>,
+    ) -> Option<TokenKind> {
+        let trimmed = word.trim_start_matches(':');
+        let mut kind = if self.keywords.contains(trimmed) {
+            Some(TokenKind::Keyword)
+        } else if self.keywords2.contains(trimmed) {
+            Some(TokenKind::Keyword2)
+        } else if self.types.contains(trimmed) {
+            Some(TokenKind::Type)
+        } else if self.types2.contains(trimmed) {
+            Some(TokenKind::Type2)
+        } else if prev == Some('{') && next == Some('}') && self.types3.contains(trimmed) {
+            Some(TokenKind::Type3)
+        } else {
+            None
+        };
+        if self.types4.contains(trimmed) {
+            kind = Some(TokenKind::Type4);
+        } else if self.types5.contains(trimmed) {
+            kind = Some(TokenKind::Type5);
+        } else if self.types6.contains(trimmed) {
+            kind = Some(TokenKind::Type6);
+        } else if self.types7.contains(trimmed) {
+            kind = Some(TokenKind::Type7);
+        }
+        kind
+    }
+
     /// Emit an Erlang `%` comment token (with `%%` / `%%%` header levels) and
     /// split `type3` (documentation helper) and `type4` (documentation macro)
     /// words inside function/module comments.
@@ -9298,6 +9704,131 @@ fn scan_fortran_string(
 }
 
 /// Whether `ch` continues an Erlang word (upstream `IsAWordChar`).
+/// Whether `ch` starts a Tcl word (`LexTCL::IsAWordStart`).
+fn is_tcl_word_start(ch: char) -> bool {
+    ch as u32 >= 0x80 || ch == ':' || ch == '_' || ch.is_ascii_alphabetic()
+}
+
+/// Whether `ch` continues a Tcl word (`LexTCL::IsAWordChar`).
+fn is_tcl_word_char(ch: char) -> bool {
+    ch as u32 >= 0x80 || ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '.')
+}
+
+/// Whether `ch` continues a Tcl number (`LexTCL::IsANumberChar`).
+fn is_tcl_number_char(ch: char) -> bool {
+    ch.is_ascii_hexdigit() || matches!(ch, '.' | '-' | '+')
+}
+
+/// Whether `ch` is whitespace for Tcl's `visibleChars` / `expected` tracking.
+fn is_tcl_space(ch: char) -> bool {
+    ch.is_whitespace()
+}
+
+/// Whether `ch` is a Scintilla `isoperator` character (excludes quotes,
+/// `#`, `$`, `'`, `@`, `\`, `_` and backticks).
+fn is_tcl_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Whether the line ends with an odd number of backslashes (LexTCL skips
+/// escaped pairs when tracking comment continuation).
+fn tcl_ends_with_odd_backslash(chars: &[char]) -> bool {
+    let mut count = 0usize;
+    for &ch in chars.iter().rev() {
+        if ch != '\\' {
+            break;
+        }
+        count += 1;
+    }
+    count % 2 == 1
+}
+
+/// Scan a Tcl `$var` / `$arr(idx)` substitution starting at `start` (`$`).
+///
+/// Returns the next character index to process. Operators inside `$arr(...)`
+/// split the substitution run; a non-word character ends the substitution and
+/// is left for normal lexing.
+fn scan_tcl_substitution(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> usize {
+    let n = chars.len();
+    let mut cur_start = start;
+    let mut j = start + 1;
+    let mut sub_paren = false;
+    loop {
+        if j >= n {
+            if j > cur_start {
+                tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
+            }
+            return n;
+        }
+        let ch = chars[j];
+        if is_tcl_word_char(ch) || ch == '$' {
+            j += 1;
+            continue;
+        }
+        match ch {
+            '(' => {
+                if j > cur_start {
+                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
+                }
+                tokens.push(Token::new(j, j + 1, TokenKind::Operator));
+                sub_paren = true;
+                j += 1;
+                cur_start = j;
+            }
+            ')' => {
+                if j > cur_start {
+                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
+                }
+                tokens.push(Token::new(j, j + 1, TokenKind::Operator));
+                return j + 1;
+            }
+            ',' => {
+                if j > cur_start {
+                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
+                }
+                tokens.push(Token::new(j, j + 1, TokenKind::Operator));
+                j += 1;
+                if sub_paren {
+                    cur_start = j;
+                } else {
+                    return j;
+                }
+            }
+            _ => {
+                if j > cur_start {
+                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
+                }
+                return j;
+            }
+        }
+    }
+}
+
 fn is_erlang_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
@@ -26277,6 +26808,489 @@ mod tests {
     }
 
     #[test]
+    fn tcl_comments_and_line_state() {
+        let tcl = lexer("tcl");
+        assert_eq!(lexer_kind(Language::from_name("tcl")), Some(LexerKind::Tcl));
+        assert_eq!(
+            tokens_of(&tcl, "# tcl tests"),
+            vec![(TokenKind::CommentLine, "# tcl tests".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "## box"),
+            vec![(TokenKind::CommentBox, "## box".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "#- box"),
+            vec![(TokenKind::CommentBox, "#- box".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "#~ block"),
+            vec![(TokenKind::CommentBlock, "#~ block".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "  # indented"),
+            vec![(TokenKind::CommentLine, "# indented".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "set x 1 ;# note"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+
+        // A trailing odd backslash continues a comment line as COMMENT LINE.
+        let (tokens, state) = tcl.tokenize_line("# open \\", LexState::default());
+        assert_eq!(
+            token_texts("# open \\", &tokens),
+            vec![(TokenKind::CommentLine, "# open \\".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::OpenComment);
+        let (tokens, state) = tcl.tokenize_line("more \\", state);
+        assert_eq!(
+            token_texts("more \\", &tokens),
+            vec![(TokenKind::CommentLine, "more \\".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::OpenComment);
+        let (tokens, state) = tcl.tokenize_line("end", state);
+        assert_eq!(
+            token_texts("end", &tokens),
+            vec![(TokenKind::CommentLine, "end".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+
+        // An even run of trailing backslashes does not continue.
+        let (_, state) = tcl.tokenize_line("# even \\\\", LexState::default());
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+
+        // Comment boxes continue on `#` / ` #` lines only.
+        let (tokens, state) = tcl.tokenize_line("## box", LexState::default());
+        assert_eq!(
+            token_texts("## box", &tokens),
+            vec![(TokenKind::CommentBox, "## box".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
+        let (tokens, state) = tcl.tokenize_line("# more", state);
+        assert_eq!(
+            token_texts("# more", &tokens),
+            vec![(TokenKind::CommentBox, "# more".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
+        let (tokens, state) = tcl.tokenize_line(" # still", state);
+        assert_eq!(
+            token_texts(" # still", &tokens),
+            vec![(TokenKind::CommentBox, " # still".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
+        let (tokens, state) = tcl.tokenize_line("x", state);
+        assert_eq!(
+            token_texts("x", &tokens),
+            vec![(TokenKind::Identifier, "x".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+    }
+
+    #[test]
+    fn tcl_strings_braces_and_escapes() {
+        let tcl = lexer("tcl");
+        assert_eq!(
+            tokens_of(&tcl, r#"set s "hello world""#),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::InQuote, r#""hello world""#.to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, r#"set s "a\"b""#),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::InQuote, r#""a\"b""#.to_string()),
+            ]
+        );
+        // Substitution characters inside quotes are OPERATOR and split the
+        // quote run.
+        assert_eq!(
+            tokens_of(&tcl, r#""a$b[c]d""#),
+            vec![
+                (TokenKind::InQuote, "\"a".to_string()),
+                (TokenKind::Operator, "$".to_string()),
+                (TokenKind::InQuote, "b".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::InQuote, "c".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::InQuote, "d\"".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "proc Echo_Server {port} {"),
+            vec![
+                (TokenKind::Keyword, "proc".to_string()),
+                (TokenKind::Identifier, "Echo_Server".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Identifier, "port".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+            ]
+        );
+        // Backslash escapes the next character outside strings.
+        assert_eq!(
+            tokens_of(&tcl, r"set a\ b"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, r"foo\\bar"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Identifier, "bar".to_string()),
+            ]
+        );
+
+        // `${...}` carries across lines until the closing brace.
+        assert_eq!(
+            tokens_of(&tcl, "set x ${foo}"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "$".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::SubBrace, "foo".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        let (tokens, state) = tcl.tokenize_line("set x ${foo", LexState::default());
+        assert_eq!(
+            token_texts("set x ${foo", &tokens),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "$".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::SubBrace, "foo".to_string()),
+            ]
+        );
+        assert!(state.tcl_sub_brace);
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+        let (tokens, state) = tcl.tokenize_line("bar} next", state);
+        assert_eq!(
+            token_texts("bar} next", &tokens),
+            vec![
+                (TokenKind::SubBrace, "bar".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Identifier, "next".to_string()),
+            ]
+        );
+        assert!(!state.tcl_sub_brace);
+
+        // Plain braces are not a multi-line state in LexTCL.
+        let (_, state) = tcl.tokenize_line("set x {", LexState::default());
+        assert!(!state.tcl_sub_brace);
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+        assert!(state.tcl_command_expected);
+    }
+
+    #[test]
+    fn tcl_substitutions() {
+        let tcl = lexer("tcl");
+        assert_eq!(
+            tokens_of(&tcl, "$var"),
+            vec![(TokenKind::Substitution, "$var".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, r#"$s($i,"n")"#),
+            vec![
+                (TokenKind::Substitution, "$s".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Substitution, "$i".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::InQuote, "\"n\"".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, r#"set n $showArray($i,"neighbor")"#),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "n".to_string()),
+                (TokenKind::Substitution, "$showArray".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Substitution, "$i".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::InQuote, "\"neighbor\"".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "$arr($i)"),
+            vec![
+                (TokenKind::Substitution, "$arr".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Substitution, "$i".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tcl_keywords_numbers_operators_and_proc() {
+        let tcl = lexer("tcl");
+        // Keywords only apply in command position.
+        assert_eq!(
+            tokens_of(&tcl, "set x set"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Identifier, "set".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "::set a"),
+            vec![
+                (TokenKind::Keyword, "::set".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "proc foo {a b} {return $a}"),
+            vec![
+                (TokenKind::Keyword, "proc".to_string()),
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Keyword, "return".to_string()),
+                (TokenKind::Substitution, "$a".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "button .b -text hi"),
+            vec![
+                (TokenKind::Keyword2, "button".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Modifier, "-text".to_string()),
+                (TokenKind::Identifier, "hi".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "class Foo"),
+            vec![
+                (TokenKind::Type, "class".to_string()),
+                (TokenKind::Identifier, "Foo".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "tk_messageBox -title x"),
+            vec![
+                (TokenKind::Type2, "tk_messageBox".to_string()),
+                (TokenKind::Modifier, "-title".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "{expand} list"),
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Type3, "expand".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Keyword, "list".to_string()),
+            ]
+        );
+        // `{expand}` is recognised after any `{`; a bare word is not a keyword.
+        assert_eq!(
+            tokens_of(&tcl, "set x {expand}"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Type3, "expand".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "set x expand"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Identifier, "expand".to_string()),
+            ]
+        );
+
+        let mut custom = lexer("tcl");
+        custom.types4.insert("u4".to_string());
+        custom.types5.insert("u5".to_string());
+        custom.types6.insert("u6".to_string());
+        custom.types7.insert("u7".to_string());
+        for (word, kind) in [
+            ("u4", TokenKind::Type4),
+            ("u5", TokenKind::Type5),
+            ("u6", TokenKind::Type6),
+            ("u7", TokenKind::Type7),
+        ] {
+            assert_eq!(
+                tokens_of(&custom, word),
+                vec![(kind, word.to_string())],
+                "{word}"
+            );
+        }
+
+        for (line, text) in [
+            ("42", "42"),
+            ("3.14", "3.14"),
+            ("1e-3", "1e-3"),
+            ("-42", "-42"),
+            ("set x #FF", "#FF"),
+        ] {
+            let kinds = tokens_of(&tcl, line);
+            assert!(
+                kinds.contains(&(TokenKind::Number, text.to_string())),
+                "{line}: {kinds:?}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&tcl, "-server"),
+            vec![(TokenKind::Modifier, "-server".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "set a; set b"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "set x [expr {$a + 1}]"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Keyword, "expr".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Substitution, "$a".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn tcl_multiline_quote_state() {
+        let tcl = lexer("tcl");
+        let (tokens, state) = tcl.tokenize_line("set x \"open", LexState::default());
+        assert_eq!(
+            token_texts("set x \"open", &tokens),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::InQuote, "\"open".to_string()),
+            ]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::OpenDoubleQuote);
+
+        // Blank lines keep an open quote.
+        let (tokens, state) = tcl.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert_eq!(state.tcl_line_state, TclLineState::OpenDoubleQuote);
+
+        let (tokens, state) = tcl.tokenize_line("close\" rest", state);
+        assert_eq!(
+            token_texts("close\" rest", &tokens),
+            vec![
+                (TokenKind::InQuote, "close\"".to_string()),
+                (TokenKind::Identifier, "rest".to_string()),
+            ]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+
+        // A trailing backslash inside a quote does not escape the first
+        // character of the next line.
+        let (tokens, state) = tcl.tokenize_line("\"a\\", LexState::default());
+        assert_eq!(
+            token_texts("\"a\\", &tokens),
+            vec![(TokenKind::InQuote, "\"a\\".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::OpenDoubleQuote);
+        let (tokens, state) = tcl.tokenize_line("\"", state);
+        assert_eq!(
+            token_texts("\"", &tokens),
+            vec![(TokenKind::InQuote, "\"".to_string())]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+    }
+
+    #[test]
+    fn tcl_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let tcl = table.lexer("tcl").expect("tcl styles");
+        for (kind, name, color) in [
+            (TokenKind::Keyword, "TCL KEYWORD", 0x0000FF),
+            (TokenKind::Keyword2, "TK KEYWORD", 0x0000FF),
+            (TokenKind::Type, "iTCL KEYWORD", 0x8000FF),
+            (TokenKind::Type2, "TK COMMAND", 0x0000FF),
+            (TokenKind::Type3, "EXPAND", 0x000000),
+            (TokenKind::Type4, "USER1", 0x0000FF),
+            (TokenKind::Type5, "USER2", 0x0000FF),
+            (TokenKind::Type6, "USER3", 0x0000FF),
+            (TokenKind::Type7, "USER4", 0x0000FF),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::CommentLine, "COMMENT LINE", 0x008000),
+            (TokenKind::CommentBox, "COMMENT BOX", 0x008080),
+            (TokenKind::CommentBlock, "BLOCK COMMENT", 0x008080),
+            (TokenKind::InQuote, "IN QUOTE", 0x000000),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Modifier, "MODIFIER", 0x804000),
+            (TokenKind::Substitution, "SUBSTITUTION", 0x808080),
+            (TokenKind::SubBrace, "SUB BRACE", 0x808080),
+        ] {
+            let resolved = tcl
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn tcl_state_resets_for_embedded_markup() {
+        let tcl = lexer("tcl");
+        let (_, mut state) = tcl.tokenize_line("\"open", LexState::default());
+        assert_eq!(state.tcl_line_state, TclLineState::OpenDoubleQuote);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let (_, mut state) = tcl.tokenize_line("set x ${open", LexState::default());
+        assert!(state.tcl_sub_brace);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let (_, mut state) = tcl.tokenize_line("# open \\", LexState::default());
+        assert_eq!(state.tcl_line_state, TclLineState::OpenComment);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let (_, mut state) = tcl.tokenize_line("## box", LexState::default());
+        assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
     fn comment_syntax_drives_lexer_family() {
         // Languages whose tokenizer is picked from their comment syntax.
         for name in [
@@ -26304,6 +27318,7 @@ mod tests {
             "r",
             "tex",
             "erlang",
+            "tcl",
             "matlab",
             "fortran",
             "lisp",

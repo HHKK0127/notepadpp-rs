@@ -767,6 +767,29 @@
   残差: 上流の折りたたみ（fold）は対象外。上流は指数の符号で数値を分割するが、本移植は
   1.0e-3 のような符号付き 1 桁指数を数値に含める（基数付き 16#FE+1 は分割する）。
   ブロックコメント開始直後の /*/ は上流同様に */ の重なりを認める。
+- Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs.rs の KIND_OVERRIDES で
+  割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
+  の COMMENT BOX 継続、#~ の BLOCK COMMENT、末尾奇数バックスラッシュによる
+  COMMENT LINE 継続）、コマンド位置のキーワードクラス（instre1 → TCL KEYWORD、
+  instre2 → TK KEYWORD、type1 → iTCL KEYWORD、type2 → TK COMMAND、{expand} の
+  type3 → EXPAND、type4〜type7 → USER1〜USER4、先頭 : を除く ::set 相当）、"..."
+  引用符文字列（IN QUOTE、バックスラッシュエスケープ、複数行継続、引用符内の
+  [ / ] / $ は OPERATOR に分割）、{ } [ ] ( ) の演算子と ;（; は既定色）、
+  $var / $arr(idx) 変数（SUBSTITUTION、添字内の ( ) , は OPERATOR でカンマ後の
+  引用符などは通常解析へ復帰）、${...} 波括弧置換（$ と { は OPERATOR、中身は
+  SUB BRACE、複数行継続）、数値（NUMBER、16進文字を含む上流の広い継続文字集合、
+  -数字と空白/演算子後の #FF 形式）、先頭 - の修飾子（MODIFIER）、バックスラッシュ
+  による次文字スキップ、演算子（OPERATOR）を色分けする。TokenKind に CommentBox /
+  Substitution / SubBrace / Modifier / InQuote を追加し、style_names() を
+  COMMENT BOX / SUBSTITUTION / SUB BRACE / MODIFIER / IN QUOTE へ解決させる。
+  CommentBlock の style_names() に BLOCK COMMENT を追加する。npp-ui::markdown_preview
+  のフォールバック色にも追加する。複数行状態は LexState の tcl_line_state
+  （TclLineState: Default / OpenComment / OpenDoubleQuote / CommentBox）、
+  tcl_sub_brace、tcl_command_expected に保持し、reset_embedded_code_state で
+  クリアする。残差: 上流の折りたたみ（fold）は対象外。上流の WORD IN QUOTE は分類
+  条件が IN_QUOTE と一致せず到達しないため出力しない。subParen は行内ローカルで
+  行をまたいで保持しない。{...} のネストは上流同様に折りたたみ専用で行をまたぐ
+  状態としては保持しない（引用符と ${...} のみが行をまたぐ）
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -797,7 +820,7 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/VHDL は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
@@ -808,6 +831,8 @@
   Erlang は折りたたみを未対応とし、単独の + / -、符号付き指数、@... 検出の一部の
   上流の癖を単純化している。
   VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
+  Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
+  subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
