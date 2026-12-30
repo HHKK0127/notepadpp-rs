@@ -14,8 +14,8 @@ use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
 use gpui::{
     AnyElement, App, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
     ImageFormat, InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText,
-    TextRun, UnderlineStyle, Window, div, img, px, relative, rgb,
+    ScrollHandle, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
+    StyledImage, StyledText, TextRun, UnderlineStyle, Window, div, img, point, px, relative, rgb,
 };
 use npp_core::{
     Embedded, Language, LanguageTable, LexState, Lexer, StyleTable, TokenKind, UserStyles,
@@ -28,6 +28,11 @@ use crate::theme;
 /// Callback invoked when a clickable preview image is activated.
 pub type PreviewImageClickHandler = Arc<dyn Fn(ZoomedImage, &mut Window, &mut App) + 'static>;
 
+/// Callback invoked when a document-internal anchor link is clicked.
+///
+/// The argument is the zero-based top-level block index of the target heading.
+pub type PreviewAnchorClickHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + 'static>;
+
 /// Render a Markdown document into a GPUI element tree.
 ///
 /// `font_family` is the editor's configured font, reused so the preview has the
@@ -36,6 +41,11 @@ pub type PreviewImageClickHandler = Arc<dyn Fn(ZoomedImage, &mut Window, &mut Ap
 /// fences use the editor style table plus any user style overrides.
 /// `on_image_click` receives clicks on local and `data:` URI images that are not
 /// wrapped in a safe link, so the caller can toggle the enlarged image overlay.
+/// `on_anchor_click` receives clicks on same-document `#heading` links with the
+/// target heading's block index; external URLs still use the OS opener.
+///
+/// Each top-level block is added directly to the returned root element so a
+/// `ScrollHandle` tracked on it can scroll to the heading block by index.
 pub fn render_markdown(
     text: &str,
     font_family: &str,
@@ -43,8 +53,10 @@ pub fn render_markdown(
     user_styles: Option<&UserStyles>,
     loc: &npp_core::Localization,
     on_image_click: Option<PreviewImageClickHandler>,
+    on_anchor_click: Option<PreviewAnchorClickHandler>,
 ) -> Div {
     let blocks = parse_markdown(text);
+    let anchors = Arc::new(build_anchor_map(&blocks));
     let family = crate::fonts::resolve_family(font_family).to_string();
     let fallbacks = crate::editor_view::fallback_fonts();
     let env = RenderEnv {
@@ -53,10 +65,14 @@ pub fn render_markdown(
         base_dir,
         user_styles,
         loc,
+        anchors,
         on_image_click,
+        on_anchor_click,
     };
 
     let mut root = div().flex().flex_col().p(px(16.0));
+    // Keep one direct child per top-level block: `MarkdownScrollState` maps a
+    // heading's block index to this same child index in GPUI's ScrollHandle.
     for (index, block) in blocks.into_iter().enumerate() {
         root = root.child(render_block(&block, index, &env));
     }
@@ -69,7 +85,9 @@ struct RenderEnv<'a> {
     base_dir: Option<&'a Path>,
     user_styles: Option<&'a UserStyles>,
     loc: &'a npp_core::Localization,
+    anchors: Arc<HashMap<String, usize>>,
     on_image_click: Option<PreviewImageClickHandler>,
+    on_anchor_click: Option<PreviewAnchorClickHandler>,
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +142,91 @@ pub struct ZoomedImage {
 struct DocumentKey {
     path: Option<PathBuf>,
     version: u64,
+}
+
+/// Scroll state and document identity for the Markdown preview pane.
+///
+/// The handle is tracked by the scrollable preview root, whose direct children
+/// are the parsed top-level blocks. Document switches, source reloads/re-renders
+/// and preview toggles reset the scroll offset so a stale position never carries
+/// over to another document.
+#[derive(Clone, Debug)]
+pub struct MarkdownScrollState {
+    scroll: ScrollHandle,
+    document: Option<DocumentKey>,
+}
+
+impl Default for MarkdownScrollState {
+    fn default() -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            document: None,
+        }
+    }
+}
+
+/// Compute the vertical scroll offset that places `heading_top` at the top of
+/// the viewport, clamped to the scrollable range `[-max_scroll, 0]`.
+fn compute_anchor_scroll_offset(viewport_top: f32, heading_top: f32, max_scroll: f32) -> f32 {
+    if !viewport_top.is_finite() || !heading_top.is_finite() || !max_scroll.is_finite() {
+        return 0.0;
+    }
+    let max_scroll = max_scroll.max(0.0);
+    (viewport_top - heading_top).clamp(-max_scroll, 0.0)
+}
+
+impl MarkdownScrollState {
+    /// Scroll handle to pass to GPUI's `track_scroll` on the preview root.
+    pub fn handle(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
+    /// Current vertical scroll offset in pixels (non-positive when scrolled).
+    pub fn offset_y(&self) -> f32 {
+        self.scroll.offset().y.as_f32()
+    }
+
+    /// Synchronize with the rendered document.
+    ///
+    /// Returns `true` when a non-zero scroll offset was reset because the
+    /// document path or buffer version changed.
+    pub fn sync_document(&mut self, path: Option<&Path>, version: u64) -> bool {
+        let key = DocumentKey {
+            path: path.map(Path::to_path_buf),
+            version,
+        };
+        if self.document.as_ref() != Some(&key) {
+            self.document = Some(key);
+            let changed = self.offset_y() != 0.0 || self.scroll.offset().x != px(0.0);
+            self.scroll.set_offset(point(px(0.0), px(0.0)));
+            return changed;
+        }
+        false
+    }
+
+    /// Clear the document key and scroll position (hide, reload, reset).
+    pub fn reset(&mut self) {
+        self.document = None;
+        self.scroll.set_offset(point(px(0.0), px(0.0)));
+    }
+
+    /// Scroll the top-level block at `block_index` to the top of the viewport.
+    ///
+    /// Returns `false` when the block has not been laid out yet.
+    pub fn scroll_to_block(&mut self, block_index: usize) -> bool {
+        let Some(item_bounds) = self.scroll.bounds_for_item(block_index) else {
+            return false;
+        };
+        let viewport = self.scroll.bounds();
+        let max_scroll = self.scroll.max_offset().y.as_f32().max(0.0);
+        let offset = compute_anchor_scroll_offset(
+            viewport.top().as_f32(),
+            item_bounds.top().as_f32(),
+            max_scroll,
+        );
+        self.scroll.set_offset(point(px(0.0), px(offset)));
+        true
+    }
 }
 
 /// Fraction of the overlay viewport used to fit the enlarged image at 1x zoom.
@@ -534,15 +637,23 @@ impl ImageViewerState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ImageClickAction {
     OpenLink,
+    Anchor(usize),
+    AnchorMissing,
     Zoom,
 }
 
-/// Linked images keep opening safe URLs; unlinked images (and images with
-/// unsafe link targets) toggle the enlarged overlay instead.
-fn image_click_action(url: Option<&str>) -> ImageClickAction {
+/// Linked images keep following internal anchors or opening safe URLs;
+/// unlinked images (and images with relative/unsafe link targets) toggle the
+/// enlarged overlay instead.
+fn image_click_action(url: Option<&str>, anchors: &HashMap<String, usize>) -> ImageClickAction {
     match url {
-        Some(url) if is_safe_link_url(url) => ImageClickAction::OpenLink,
-        _ => ImageClickAction::Zoom,
+        Some(url) => match classify_link_target(url, anchors) {
+            LinkAction::External => ImageClickAction::OpenLink,
+            LinkAction::Anchor(index) => ImageClickAction::Anchor(index),
+            LinkAction::AnchorMissing => ImageClickAction::AnchorMissing,
+            LinkAction::Ignore => ImageClickAction::Zoom,
+        },
+        None => ImageClickAction::Zoom,
     }
 }
 
@@ -1092,6 +1203,147 @@ fn heading_level(level: HeadingLevel) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
+// Heading anchors
+// ---------------------------------------------------------------------------
+
+/// Plain text of a heading's inline runs, used for slug generation.
+fn heading_plain_text(runs: &[Run]) -> String {
+    let mut text = String::new();
+    for run in runs {
+        if let Some(image) = &run.image {
+            text.push_str(&image.alt);
+        } else if let Some(math) = &run.math {
+            text.push_str(&math.latex);
+        } else {
+            text.push_str(&run.text);
+        }
+    }
+    text
+}
+
+/// Generate a GitHub-like heading slug.
+///
+/// Unicode letters and numbers, `_` and `-` are kept, whitespace becomes `-`,
+/// and punctuation/symbols are dropped after lowercasing and trimming.
+fn slugify_heading(text: &str) -> String {
+    let mut slug = String::new();
+    for ch in text.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            slug.push(ch);
+        } else if ch.is_whitespace() {
+            slug.push('-');
+        }
+    }
+    slug
+}
+
+/// Make `base` unique among previously emitted heading slugs, appending
+/// `-1`, `-2`, ... like GitHub's slugger.
+fn unique_heading_slug(base: String, occurrences: &mut HashMap<String, usize>) -> String {
+    let is_new = match occurrences.entry(base.clone()) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(0);
+            true
+        }
+        std::collections::hash_map::Entry::Occupied(_) => false,
+    };
+    if is_new {
+        return base;
+    }
+    loop {
+        let count = {
+            let entry = occurrences.entry(base.clone()).or_insert(0);
+            *entry += 1;
+            *entry
+        };
+        let candidate = format!("{base}-{count}");
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            occurrences.entry(candidate.clone())
+        {
+            entry.insert(0);
+            return candidate;
+        }
+    }
+}
+
+/// Map every heading's anchor slug to its top-level block index.
+fn build_anchor_map(blocks: &[MdBlock]) -> HashMap<String, usize> {
+    let mut occurrences = HashMap::new();
+    let mut anchors = HashMap::new();
+    for (index, block) in blocks.iter().enumerate() {
+        let MdBlock::Heading { runs, .. } = block else {
+            continue;
+        };
+        let base = slugify_heading(&heading_plain_text(runs));
+        if base.is_empty() {
+            continue;
+        }
+        let slug = unique_heading_slug(base, &mut occurrences);
+        anchors.insert(slug, index);
+    }
+    anchors
+}
+
+/// Text after the leading `#` of a same-document anchor URL.
+fn anchor_fragment(url: &str) -> Option<&str> {
+    url.trim().strip_prefix('#')
+}
+
+/// Normalize an anchor fragment for lookup: percent-decode, trim, lowercase,
+/// and turn whitespace into `-` to mirror `slugify_heading`.
+fn normalize_anchor_target(fragment: &str) -> String {
+    let decoded = percent_decode_path(fragment);
+    let mut target = String::new();
+    for ch in decoded.trim().to_lowercase().chars() {
+        if ch.is_whitespace() {
+            target.push('-');
+        } else {
+            target.push(ch);
+        }
+    }
+    target
+}
+
+/// Resolve a same-document `#anchor` URL to its heading block index.
+///
+/// Relative links without `#` are not document anchors and return `None`.
+fn resolve_anchor_url(url: &str, anchors: &HashMap<String, usize>) -> Option<usize> {
+    let fragment = anchor_fragment(url)?;
+    let target = normalize_anchor_target(fragment);
+    if target.is_empty() {
+        return None;
+    }
+    anchors.get(&target).copied()
+}
+
+/// Classification of a Markdown link target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkAction {
+    /// Same-document anchor resolved to a top-level heading block index.
+    Anchor(usize),
+    /// Same-document anchor with no matching heading (must not open externally).
+    AnchorMissing,
+    /// Safe external URL that may be handed to the OS opener.
+    External,
+    /// Relative or unsafe URL; ignored for text links.
+    Ignore,
+}
+
+fn classify_link_target(url: &str, anchors: &HashMap<String, usize>) -> LinkAction {
+    if anchor_fragment(url).is_some() {
+        return match resolve_anchor_url(url, anchors) {
+            Some(index) => LinkAction::Anchor(index),
+            None => LinkAction::AnchorMissing,
+        };
+    }
+    if is_safe_link_url(url) {
+        LinkAction::External
+    } else {
+        LinkAction::Ignore
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -1214,10 +1466,9 @@ fn render_inline(
         .any(|run| run.image.is_some() || run.math.is_some())
     {
         return div().child(linkified_text(
+            env,
             id_for(id_base),
             runs,
-            env.family,
-            env.fallbacks,
             color,
             force_bold,
         ));
@@ -1312,14 +1563,7 @@ fn flush_text_chunk(
         div()
             .min_w_0()
             .max_w(relative(1.0))
-            .child(linkified_text(
-                id,
-                &runs,
-                env.family,
-                env.fallbacks,
-                color,
-                force_bold,
-            ))
+            .child(linkified_text(env, id, &runs, color, force_bold))
             .into_any_element(),
     );
 }
@@ -1682,10 +1926,9 @@ fn image_placeholder(
         math: None,
     };
     div().max_w(relative(1.0)).child(linkified_text(
+        env,
         id_for(id),
         &[run],
-        env.family,
-        env.fallbacks,
         fallback_color,
         false,
     ))
@@ -1731,13 +1974,23 @@ fn render_image(
             .into_any_element()
     })
     .id(id_for(format!("{id}-img")));
-    let image_el: AnyElement = match image_click_action(url) {
+    let image_el: AnyElement = match image_click_action(url, &env.anchors) {
         ImageClickAction::OpenLink => {
             let url = url.unwrap_or_default().to_string();
             img_el
                 .on_click(move |_, _, cx| cx.open_url(&url))
                 .into_any_element()
         }
+        ImageClickAction::Anchor(block_index) => {
+            if let Some(handler) = env.on_anchor_click.clone() {
+                img_el
+                    .on_click(move |_, window, cx| handler(block_index, window, cx))
+                    .into_any_element()
+            } else {
+                img_el.into_any_element()
+            }
+        }
+        ImageClickAction::AnchorMissing => img_el.into_any_element(),
         ImageClickAction::Zoom => {
             if let Some(handler) = env.on_image_click.clone() {
                 let zoomed = ZoomedImage::new(source.clone(), image.alt.clone());
@@ -1945,11 +2198,25 @@ fn render_inline_math(
                     .into_any_element()
             })
             .id(id_for(format!("{id}-svg")));
-        let image_el: AnyElement = if let Some(url) = url.filter(|url| is_safe_link_url(url)) {
-            let url = url.to_string();
-            img_el
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .into_any_element()
+        let image_el: AnyElement = if let Some(url) = url {
+            match classify_link_target(url, &env.anchors) {
+                LinkAction::External => {
+                    let url = url.to_string();
+                    img_el
+                        .on_click(move |_, _, cx| cx.open_url(&url))
+                        .into_any_element()
+                }
+                LinkAction::Anchor(block_index) => {
+                    if let Some(handler) = env.on_anchor_click.clone() {
+                        img_el
+                            .on_click(move |_, window, cx| handler(block_index, window, cx))
+                            .into_any_element()
+                    } else {
+                        img_el.into_any_element()
+                    }
+                }
+                LinkAction::AnchorMissing | LinkAction::Ignore => img_el.into_any_element(),
+            }
         } else {
             img_el.into_any_element()
         };
@@ -1984,10 +2251,9 @@ fn render_inline_math(
         math: None,
     };
     div().min_w_0().max_w(relative(1.0)).child(linkified_text(
+        env,
         id_for(id),
         &[run],
-        env.family,
-        env.fallbacks,
         color,
         force_bold,
     ))
@@ -2024,10 +2290,9 @@ fn render_display_math(env: &RenderEnv<'_>, latex: &str, index: usize) -> Div {
         },
     );
     div().my(px(6.0)).child(linkified_text(
+        env,
         id_for(format!("md-{index}-math")),
         &[run],
-        env.family,
-        env.fallbacks,
         color(theme::text()),
         false,
     ))
@@ -2475,24 +2740,32 @@ fn id_for(name: String) -> ElementId {
 }
 
 fn linkified_text(
+    env: &RenderEnv<'_>,
     id: ElementId,
     runs: &[Run],
-    family: &str,
-    fallbacks: &FontFallbacks,
     color: Hsla,
     force_bold: bool,
 ) -> InteractiveText {
-    let (styled, links) = build_styled_text(runs, family, fallbacks, color, force_bold);
+    let (styled, links) = build_styled_text(runs, env.family, env.fallbacks, color, force_bold);
     if links.is_empty() {
         InteractiveText::new(id, styled)
     } else {
         let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
         let urls: Vec<String> = links.into_iter().map(|(_, url)| url).collect();
-        InteractiveText::new(id, styled).on_click(ranges, move |index, _window, cx| {
-            if let Some(url) = urls.get(index)
-                && is_safe_link_url(url)
-            {
-                cx.open_url(url);
+        let anchors = env.anchors.clone();
+        let on_anchor_click = env.on_anchor_click.clone();
+        InteractiveText::new(id, styled).on_click(ranges, move |index, window, cx| {
+            let Some(url) = urls.get(index) else {
+                return;
+            };
+            match classify_link_target(url, &anchors) {
+                LinkAction::Anchor(block_index) => {
+                    if let Some(handler) = &on_anchor_click {
+                        handler(block_index, window, cx);
+                    }
+                }
+                LinkAction::External => cx.open_url(url),
+                LinkAction::AnchorMissing | LinkAction::Ignore => {}
             }
         })
     }
@@ -3065,7 +3338,7 @@ mod tests {
         assert_eq!(linked.1.url.as_deref(), Some("https://example.com"));
         assert!(linked.1.style.link);
         assert_eq!(
-            image_click_action(linked.1.url.as_deref()),
+            image_click_action(linked.1.url.as_deref(), &HashMap::new()),
             ImageClickAction::OpenLink
         );
     }
@@ -3392,28 +3665,29 @@ mod tests {
 
     #[test]
     fn linked_images_keep_opening_links_instead_of_zooming() {
+        let anchors = HashMap::new();
         assert_eq!(
-            image_click_action(Some("https://example.com")),
+            image_click_action(Some("https://example.com"), &anchors),
             ImageClickAction::OpenLink
         );
         assert_eq!(
-            image_click_action(Some("http://example.com/a.png")),
+            image_click_action(Some("http://example.com/a.png"), &anchors),
             ImageClickAction::OpenLink
         );
         assert_eq!(
-            image_click_action(Some("mailto:user@example.com")),
+            image_click_action(Some("mailto:user@example.com"), &anchors),
             ImageClickAction::OpenLink
         );
         // Unsafe link schemes are rejected and fall back to local zoom.
         assert_eq!(
-            image_click_action(Some("javascript:alert(1)")),
+            image_click_action(Some("javascript:alert(1)"), &anchors),
             ImageClickAction::Zoom
         );
         assert_eq!(
-            image_click_action(Some("file:///etc/passwd")),
+            image_click_action(Some("file:///etc/passwd"), &anchors),
             ImageClickAction::Zoom
         );
-        assert_eq!(image_click_action(None), ImageClickAction::Zoom);
+        assert_eq!(image_click_action(None, &anchors), ImageClickAction::Zoom);
     }
 
     #[test]
@@ -3828,7 +4102,9 @@ mod tests {
             base_dir: None,
             user_styles: None,
             loc: &loc,
+            anchors: Arc::new(HashMap::new()),
             on_image_click: None,
+            on_anchor_click: None,
         };
         let text = "<p>&amp;</p>";
         let (out, runs) = build_code_text_runs(&env, Some("html"), text);
@@ -3916,5 +4192,193 @@ mod tests {
     fn parses_thematic_break() {
         let blocks = parse_markdown("a\n\n---\n\nb\n");
         assert!(blocks.iter().any(|b| matches!(b, MdBlock::Rule)));
+    }
+
+    #[test]
+    fn slugifies_heading_text_like_github() {
+        assert_eq!(slugify_heading("Hello, World!"), "hello-world");
+        assert_eq!(
+            slugify_heading("  Multiple   Spaces  "),
+            "multiple---spaces"
+        );
+        assert_eq!(slugify_heading("日本語 の 見出し"), "日本語-の-見出し");
+        assert_eq!(slugify_heading("C++ & Rust_v2"), "c--rust_v2");
+        assert_eq!(slugify_heading("Section 1.2 / API"), "section-12--api");
+        assert_eq!(slugify_heading("Über Café"), "über-café");
+        assert_eq!(slugify_heading("!!!"), "");
+        assert_eq!(slugify_heading("!!! 😀"), "-");
+    }
+
+    #[test]
+    fn heading_anchors_handle_duplicates_and_nested_containers() {
+        let blocks = parse_markdown("# Foo\n\n# Foo\n\n# Foo-1\n\n# Foo\n");
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(anchors.get("foo"), Some(&0));
+        assert_eq!(anchors.get("foo-1"), Some(&1));
+        assert_eq!(anchors.get("foo-1-1"), Some(&2));
+        assert_eq!(anchors.get("foo-2"), Some(&3));
+
+        let blocks = parse_markdown("> # Quoted Heading\n\n- # List Heading\n");
+        let heading_index = |needle: &str| {
+            blocks
+                .iter()
+                .position(|block| {
+                    matches!(block, MdBlock::Heading { runs, .. } if heading_plain_text(runs) == needle)
+                })
+                .unwrap_or_else(|| panic!("missing heading {needle}: {blocks:?}"))
+        };
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(
+            anchors.get("quoted-heading"),
+            Some(&heading_index("Quoted Heading"))
+        );
+        assert_eq!(
+            anchors.get("list-heading"),
+            Some(&heading_index("List Heading"))
+        );
+    }
+
+    #[test]
+    fn resolves_internal_anchor_urls_and_rejects_relative_or_unsafe() {
+        let blocks = parse_markdown(
+            "# Hello, World!\n\n## 日本語 見出し\n\n### Foo\n\n### Foo\n\n[jump](#hello-world)\n",
+        );
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(resolve_anchor_url("#hello-world", &anchors), Some(0));
+        assert_eq!(resolve_anchor_url("#HELLO-WORLD", &anchors), Some(0));
+        assert_eq!(resolve_anchor_url("#日本語-見出し", &anchors), Some(1));
+        assert_eq!(
+            resolve_anchor_url(
+                "#%E6%97%A5%E6%9C%AC%E8%AA%9E-%E8%A6%8B%E5%87%BA%E3%81%97",
+                &anchors
+            ),
+            Some(1)
+        );
+        assert_eq!(resolve_anchor_url("#foo", &anchors), Some(2));
+        assert_eq!(resolve_anchor_url("#foo-1", &anchors), Some(3));
+        assert_eq!(resolve_anchor_url("#missing", &anchors), None);
+        assert_eq!(resolve_anchor_url("#", &anchors), None);
+        assert_eq!(resolve_anchor_url("hello-world", &anchors), None);
+        assert_eq!(resolve_anchor_url("#%E6%97", &anchors), None);
+        assert_eq!(
+            resolve_anchor_url("https://example.com/#hello-world", &anchors),
+            None
+        );
+
+        assert_eq!(
+            classify_link_target("#hello-world", &anchors),
+            LinkAction::Anchor(0)
+        );
+        assert_eq!(
+            classify_link_target("#missing", &anchors),
+            LinkAction::AnchorMissing
+        );
+        assert_eq!(
+            classify_link_target("https://example.com", &anchors),
+            LinkAction::External
+        );
+        assert_eq!(
+            classify_link_target("mailto:a@b.example", &anchors),
+            LinkAction::External
+        );
+        assert_eq!(
+            classify_link_target("hello-world", &anchors),
+            LinkAction::Ignore
+        );
+        assert_eq!(
+            classify_link_target("javascript:alert(1)", &anchors),
+            LinkAction::Ignore
+        );
+        assert_eq!(
+            classify_link_target("file:///etc/passwd", &anchors),
+            LinkAction::Ignore
+        );
+        assert_eq!(
+            classify_link_target("data:text/html,hi", &anchors),
+            LinkAction::Ignore
+        );
+        assert_eq!(
+            classify_link_target("//example.com/x", &anchors),
+            LinkAction::Ignore
+        );
+
+        let jump = blocks
+            .iter()
+            .find_map(|block| match block {
+                MdBlock::Paragraph(runs) => runs
+                    .iter()
+                    .find(|run| run.text == "jump")
+                    .map(|run| run.url.clone()),
+                _ => None,
+            })
+            .expect("jump link");
+        assert_eq!(jump.as_deref(), Some("#hello-world"));
+    }
+
+    #[test]
+    fn internal_anchor_image_links_keep_link_priority_over_zoom() {
+        let mut anchors = HashMap::new();
+        anchors.insert("hello".to_string(), 2);
+        assert_eq!(image_click_action(None, &anchors), ImageClickAction::Zoom);
+        assert_eq!(
+            image_click_action(Some("#hello"), &anchors),
+            ImageClickAction::Anchor(2)
+        );
+        assert_eq!(
+            image_click_action(Some("#missing"), &anchors),
+            ImageClickAction::AnchorMissing
+        );
+        assert_eq!(
+            image_click_action(Some("https://example.com"), &anchors),
+            ImageClickAction::OpenLink
+        );
+        assert_eq!(
+            image_click_action(Some("javascript:alert(1)"), &anchors),
+            ImageClickAction::Zoom
+        );
+        assert_eq!(
+            image_click_action(Some("relative.png"), &anchors),
+            ImageClickAction::Zoom
+        );
+    }
+
+    #[test]
+    fn computes_and_clamps_anchor_scroll_offsets() {
+        assert_eq!(compute_anchor_scroll_offset(100.0, 500.0, 1000.0), -400.0);
+        assert_eq!(compute_anchor_scroll_offset(100.0, 50.0, 1000.0), 0.0);
+        assert_eq!(compute_anchor_scroll_offset(100.0, 2000.0, 300.0), -300.0);
+        assert_eq!(compute_anchor_scroll_offset(0.0, 25.0, 80.0), -25.0);
+        assert_eq!(compute_anchor_scroll_offset(0.0, 25.0, -5.0), 0.0);
+        assert_eq!(compute_anchor_scroll_offset(0.0, f32::NAN, 80.0), 0.0);
+    }
+
+    #[test]
+    fn preview_scroll_state_resets_on_document_change_and_rerender() {
+        let path_a = Path::new("/doc/a.md");
+        let path_b = Path::new("/doc/b.md");
+        let mut state = MarkdownScrollState::default();
+        assert!(!state.sync_document(Some(path_a), 1));
+        assert!(!state.scroll_to_block(0));
+
+        state.handle().set_offset(point(px(0.0), px(-120.0)));
+        assert_eq!(state.offset_y(), -120.0);
+        // Plain re-renders with the same document path and version keep scroll.
+        assert!(!state.sync_document(Some(path_a), 1));
+        assert_eq!(state.offset_y(), -120.0);
+
+        // Editing/re-rendering bumps the buffer version and resets scroll.
+        assert!(state.sync_document(Some(path_a), 2));
+        assert_eq!(state.offset_y(), 0.0);
+
+        // Switching documents resets scroll as well.
+        state.handle().set_offset(point(px(0.0), px(-80.0)));
+        assert!(state.sync_document(Some(path_b), 2));
+        assert_eq!(state.offset_y(), 0.0);
+
+        // Explicit reset (preview off / reload) clears the document key too.
+        state.handle().set_offset(point(px(0.0), px(-50.0)));
+        state.reset();
+        assert_eq!(state.offset_y(), 0.0);
+        assert!(!state.sync_document(Some(path_b), 2));
     }
 }

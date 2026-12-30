@@ -286,6 +286,8 @@ pub struct EditorView {
     show_markdown_preview: bool,
     /// Enlarged-image overlay state for the Markdown preview.
     image_viewer: crate::markdown_preview::ImageViewerState,
+    /// Scroll handle and document identity for the Markdown preview.
+    markdown_scroll: crate::markdown_preview::MarkdownScrollState,
     /// Last painted bounds of the editor view root, used to map overlay
     /// pointer coordinates and size the zoom/pan viewport.
     image_viewer_area: Option<Bounds<Pixels>>,
@@ -606,6 +608,7 @@ impl EditorView {
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
             image_viewer: crate::markdown_preview::ImageViewerState::default(),
+            markdown_scroll: crate::markdown_preview::MarkdownScrollState::default(),
             image_viewer_area: None,
             image_viewer_blur_subscription: None,
             clipboard: None,
@@ -656,6 +659,7 @@ impl EditorView {
         self.signature_cache = None;
         self.document_signature_cache = None;
         self.image_viewer.reset();
+        self.markdown_scroll.reset();
         self.collapsed.clear();
         self.fold_cache = None;
         self.fold_rev += 1;
@@ -1682,6 +1686,7 @@ impl EditorView {
         self.show_markdown_preview = on;
         if !on {
             self.image_viewer.reset();
+            self.markdown_scroll.reset();
         }
         cx.notify();
     }
@@ -3967,16 +3972,17 @@ impl Render for EditorView {
                             .child(EditorElement { view: cx.entity() }),
                     )
                     .child(div().w(px(1.0)).bg(rgb(theme::chrome_border())))
-                    .child(
-                        div()
+                    .child({
+                        let preview = self.render_preview(cx);
+                        preview
                             .id("markdown-preview-pane")
                             .flex_1()
                             .min_w_0()
                             .h_full()
                             .overflow_y_scroll()
+                            .track_scroll(self.markdown_scroll.handle())
                             .bg(rgb(theme::editor_bg()))
-                            .child(self.render_preview(cx)),
-                    )
+                    })
             } else {
                 div().size_full().child(EditorElement { view: cx.entity() })
             })
@@ -4035,14 +4041,23 @@ impl EditorView {
     fn render_preview(&mut self, cx: &mut Context<Self>) -> Div {
         let text = self.state.text();
         let path = self.state.path().map(Path::to_path_buf);
-        self.image_viewer
-            .sync_document(path.as_deref(), self.state.version());
+        let version = self.state.version();
+        self.image_viewer.sync_document(path.as_deref(), version);
+        self.markdown_scroll.sync_document(path.as_deref(), version);
         let base_dir = path.as_deref().and_then(Path::parent);
         let view = cx.entity();
+        let image_view = view.clone();
         let on_image_click: crate::markdown_preview::PreviewImageClickHandler =
             std::sync::Arc::new(move |image, _window, cx| {
-                view.update(cx, |view, cx| {
+                image_view.update(cx, |view, cx| {
                     view.image_viewer.toggle_image(image);
+                    cx.notify();
+                });
+            });
+        let on_anchor_click: crate::markdown_preview::PreviewAnchorClickHandler =
+            std::sync::Arc::new(move |block_index, _window, cx| {
+                view.update(cx, |view, cx| {
+                    view.markdown_scroll.scroll_to_block(block_index);
                     cx.notify();
                 });
             });
@@ -4053,6 +4068,7 @@ impl EditorView {
             Some(&self.style_overrides),
             &self.loc,
             Some(on_image_click),
+            Some(on_anchor_click),
         )
     }
 
