@@ -107,16 +107,174 @@ struct DocumentKey {
     version: u64,
 }
 
+/// Fraction of the overlay viewport used to fit the enlarged image at 1x zoom.
+pub const IMAGE_VIEWER_FIT_FRACTION: f32 = 0.92;
+/// Minimum zoom factor relative to the fitted size.
+pub const IMAGE_VIEWER_MIN_ZOOM: f32 = 0.25;
+/// Maximum zoom factor relative to the fitted size.
+pub const IMAGE_VIEWER_MAX_ZOOM: f32 = 8.0;
+/// Zoom factor applied per wheel notch.
+const IMAGE_VIEWER_ZOOM_STEP: f32 = 1.1;
+/// Pointer travel (in pixels) before a press is treated as a pan instead of a click.
+const IMAGE_VIEWER_DRAG_THRESHOLD: f32 = 4.0;
+
+/// A drag gesture in progress inside the enlarged-image overlay.
+#[derive(Clone, Copy, Debug)]
+struct PanDrag {
+    last_x: f32,
+    last_y: f32,
+    start_pan_x: f32,
+    start_pan_y: f32,
+    total_dx: f32,
+    total_dy: f32,
+    panned: bool,
+}
+
 /// State for the Markdown preview's enlarged-image overlay.
 ///
 /// The state is keyed to the current document path and buffer version so the
 /// overlay closes when the document changes, reloads, or the preview is
 /// re-rendered after an edit. It is held by the preview view rather than the
 /// renderer because GPUI re-renders on every notification.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ImageViewerState {
     zoomed: Option<ZoomedImage>,
     document: Option<DocumentKey>,
+    zoom_factor: f32,
+    pan_x: f32,
+    pan_y: f32,
+    natural_size: Option<(f32, f32)>,
+    drag: Option<PanDrag>,
+    suppress_click: bool,
+}
+
+impl Default for ImageViewerState {
+    fn default() -> Self {
+        Self {
+            zoomed: None,
+            document: None,
+            zoom_factor: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            natural_size: None,
+            drag: None,
+            suppress_click: false,
+        }
+    }
+}
+
+/// Fit `natural` image dimensions into `viewport`, preserving aspect ratio and
+/// never upscaling past 1:1 at the base zoom.
+fn fit_image_size(natural: (f32, f32), viewport: (f32, f32)) -> (f32, f32) {
+    if natural.0 <= 0.0 || natural.1 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
+        return (natural.0, natural.1);
+    }
+    let avail_w = viewport.0 * IMAGE_VIEWER_FIT_FRACTION;
+    let avail_h = viewport.1 * IMAGE_VIEWER_FIT_FRACTION;
+    let scale = (avail_w / natural.0).min(avail_h / natural.1).min(1.0);
+    (natural.0 * scale, natural.1 * scale)
+}
+
+/// Clamp a pan offset so the scaled image cannot leave a gap at its edges
+/// while it is larger than the viewport, and stays centered otherwise.
+fn clamp_image_pan(
+    pan: (f32, f32),
+    zoom: f32,
+    natural: (f32, f32),
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    if viewport.0 <= 0.0 || viewport.1 <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let (base_w, base_h) = fit_image_size(natural, viewport);
+    let max_x = ((base_w * zoom - viewport.0) / 2.0).max(0.0);
+    let max_y = ((base_h * zoom - viewport.1) / 2.0).max(0.0);
+    (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+}
+
+fn load_image_natural_size(path: &Path) -> Option<(f32, f32)> {
+    if let Ok((width, height)) = image::image_dimensions(path) {
+        let width = width as f32;
+        let height = height as f32;
+        if width > 0.0 && height > 0.0 {
+            return Some((width, height));
+        }
+    }
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return svg_natural_size(path);
+    }
+    None
+}
+
+fn svg_natural_size(path: &Path) -> Option<(f32, f32)> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 16 * 1024];
+    let read = file.take(head.len() as u64).read(&mut head).ok()?;
+    let text = String::from_utf8_lossy(&head[..read]);
+    svg_dimensions_from_text(&text)
+}
+
+fn svg_dimensions_from_text(text: &str) -> Option<(f32, f32)> {
+    let start = text.find("<svg")?;
+    let tag_end = text[start..].find('>')? + start;
+    let tag = &text[start..tag_end];
+    let width = svg_attribute(tag, "width").and_then(|value| parse_svg_length(&value));
+    let height = svg_attribute(tag, "height").and_then(|value| parse_svg_length(&value));
+    if let (Some(width), Some(height)) = (width, height) {
+        return Some((width, height));
+    }
+    let view_box = svg_attribute(tag, "viewBox")?;
+    let numbers: Vec<f32> = view_box
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter_map(|part| part.parse::<f32>().ok())
+        .collect();
+    if numbers.len() == 4 && numbers[2] > 0.0 && numbers[3] > 0.0 {
+        Some((numbers[2], numbers[3]))
+    } else {
+        None
+    }
+}
+
+fn svg_attribute(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut search_from = 0;
+    while let Some(offset) = tag[search_from..].find(name) {
+        let index = search_from + offset;
+        let before_ok = index == 0 || bytes[index - 1].is_ascii_whitespace();
+        let after = index + name.len();
+        let after_ok =
+            after < bytes.len() && (bytes[after] == b'=' || bytes[after].is_ascii_whitespace());
+        if before_ok && after_ok {
+            let rest = tag[after..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let value = &rest[quote.len_utf8()..];
+                    let end = value.find(quote)?;
+                    return Some(value[..end].to_string());
+                }
+            }
+        }
+        search_from = index + name.len();
+    }
+    None
+}
+
+fn parse_svg_length(value: &str) -> Option<f32> {
+    let value = value.trim();
+    let numeric = value.strip_suffix("px").unwrap_or(value).trim();
+    let parsed = numeric.parse::<f32>().ok()?;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
 }
 
 impl ImageViewerState {
@@ -128,6 +286,21 @@ impl ImageViewerState {
     /// Whether the enlarged-image overlay is open.
     pub fn is_open(&self) -> bool {
         self.zoomed.is_some()
+    }
+
+    /// Current zoom factor relative to the fitted image size.
+    pub fn zoom(&self) -> f32 {
+        self.zoom_factor
+    }
+
+    /// Current pan offset in viewport pixels from the centered position.
+    pub fn pan(&self) -> (f32, f32) {
+        (self.pan_x, self.pan_y)
+    }
+
+    /// Natural pixel size of the opened image, when it could be read.
+    pub fn natural_size(&self) -> Option<(f32, f32)> {
+        self.natural_size
     }
 
     /// Synchronize with the rendered document.
@@ -151,21 +324,170 @@ impl ImageViewerState {
     /// again.
     pub fn toggle_image(&mut self, image: ZoomedImage) {
         if self.zoomed.as_ref() == Some(&image) {
-            self.zoomed = None;
+            self.close();
         } else {
+            self.natural_size = load_image_natural_size(&image.path);
             self.zoomed = Some(image);
+            self.reset_view();
         }
     }
 
-    /// Close the overlay (backdrop click, image re-click, or Escape).
+    /// Close the overlay (click without dragging, re-click, or Escape).
     pub fn close(&mut self) -> bool {
-        self.zoomed.take().is_some()
+        let closed = self.zoomed.take().is_some();
+        self.natural_size = None;
+        self.reset_view();
+        closed
     }
 
     /// Clear both the overlay and the document key (hide, reload, reset).
     pub fn reset(&mut self) {
-        self.zoomed = None;
         self.document = None;
+        self.close();
+    }
+
+    /// Reset zoom and pan to the fitted, centered view (Ctrl+0 reset).
+    pub fn reset_view(&mut self) -> bool {
+        let changed = self.zoom_factor != 1.0
+            || self.pan_x != 0.0
+            || self.pan_y != 0.0
+            || self.drag.is_some()
+            || self.suppress_click;
+        self.zoom_factor = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.drag = None;
+        self.suppress_click = false;
+        changed
+    }
+
+    /// Clamp the pan offset to the current viewport size (window resize).
+    pub fn clamp_to_viewport(&mut self, viewport: (f32, f32)) {
+        if let Some(natural) = self.natural_size {
+            let pan = clamp_image_pan(
+                (self.pan_x, self.pan_y),
+                self.zoom_factor,
+                natural,
+                viewport,
+            );
+            self.pan_x = pan.0;
+            self.pan_y = pan.1;
+        } else {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+    }
+
+    fn set_zoom(&mut self, target: f32, cursor: Option<(f32, f32)>, viewport: (f32, f32)) -> bool {
+        if !target.is_finite() {
+            return false;
+        }
+        let old = self.zoom_factor;
+        let new = target.clamp(IMAGE_VIEWER_MIN_ZOOM, IMAGE_VIEWER_MAX_ZOOM);
+        if (new - old).abs() <= f32::EPSILON {
+            return false;
+        }
+        let ratio = new / old;
+        let (center_x, center_y) = match cursor {
+            Some((x, y)) => (x - viewport.0 / 2.0, y - viewport.1 / 2.0),
+            None => (0.0, 0.0),
+        };
+        self.pan_x = center_x - (center_x - self.pan_x) * ratio;
+        self.pan_y = center_y - (center_y - self.pan_y) * ratio;
+        self.zoom_factor = new;
+        if let Some(natural) = self.natural_size {
+            let pan = clamp_image_pan((self.pan_x, self.pan_y), new, natural, viewport);
+            self.pan_x = pan.0;
+            self.pan_y = pan.1;
+        }
+        true
+    }
+
+    /// Zoom by `steps` wheel notches, anchoring at `cursor` (viewport-local
+    /// pixels) or at the viewport center when `cursor` is `None`.
+    pub fn apply_scroll_zoom(
+        &mut self,
+        steps: f32,
+        cursor: Option<(f32, f32)>,
+        viewport: (f32, f32),
+    ) -> bool {
+        if !steps.is_finite() || steps == 0.0 {
+            return false;
+        }
+        let target = self.zoom_factor * IMAGE_VIEWER_ZOOM_STEP.powf(steps.clamp(-20.0, 20.0));
+        self.set_zoom(target, cursor, viewport)
+    }
+
+    /// Begin a potential pan gesture at a viewport-local point.
+    pub fn begin_pan(&mut self, x: f32, y: f32) {
+        self.suppress_click = false;
+        self.drag = Some(PanDrag {
+            last_x: x,
+            last_y: y,
+            start_pan_x: self.pan_x,
+            start_pan_y: self.pan_y,
+            total_dx: 0.0,
+            total_dy: 0.0,
+            panned: false,
+        });
+    }
+
+    /// Update the active pan gesture. Returns `true` when the displayed pan
+    /// offset changed and a repaint is needed.
+    pub fn drag_pan(&mut self, x: f32, y: f32, viewport: (f32, f32)) -> bool {
+        let Some(drag) = self.drag.as_mut() else {
+            return false;
+        };
+        let dx = x - drag.last_x;
+        let dy = y - drag.last_y;
+        drag.last_x = x;
+        drag.last_y = y;
+        drag.total_dx += dx;
+        drag.total_dy += dy;
+        if !drag.panned && drag.total_dx.hypot(drag.total_dy) > IMAGE_VIEWER_DRAG_THRESHOLD {
+            drag.panned = true;
+        }
+        let panned = drag.panned;
+        let (start_x, start_y, total_dx, total_dy) = (
+            drag.start_pan_x,
+            drag.start_pan_y,
+            drag.total_dx,
+            drag.total_dy,
+        );
+        if !panned {
+            return false;
+        }
+        let pan = if let Some(natural) = self.natural_size {
+            clamp_image_pan(
+                (start_x + total_dx, start_y + total_dy),
+                self.zoom_factor,
+                natural,
+                viewport,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let changed =
+            (pan.0 - self.pan_x).abs() > f32::EPSILON || (pan.1 - self.pan_y).abs() > f32::EPSILON;
+        self.pan_x = pan.0;
+        self.pan_y = pan.1;
+        changed
+    }
+
+    /// Finish the active pan gesture, remembering whether it moved enough to
+    /// suppress the trailing click-to-close.
+    pub fn end_pan(&mut self) {
+        if let Some(drag) = self.drag.take() {
+            self.suppress_click = drag.panned;
+        }
+    }
+
+    /// Consume the click that follows a pan gesture. Returns `true` when the
+    /// click belongs to a drag and must not close the overlay.
+    pub fn consume_click_after_pan(&mut self) -> bool {
+        let drag_panned = self.drag.take().is_some_and(|drag| drag.panned);
+        let click_suppressed = std::mem::take(&mut self.suppress_click);
+        drag_panned || click_suppressed
     }
 }
 
@@ -1167,9 +1489,19 @@ fn render_image(
 
 /// Render the enlarged view of a local preview image inside its modal overlay.
 ///
-/// The caller supplies the occluding backdrop and close handler; this only
-/// builds the centered image with a fallback label for undecodable files.
-pub fn render_zoomed_image(zoomed: &ZoomedImage, loc: &npp_core::Localization) -> Div {
+/// The caller supplies the occluding backdrop, viewport size, zoom/pan state
+/// and handlers; this only builds the pannable/zoomable image with a fallback
+/// label for undecodable files. When the natural size is unknown (for example
+/// an unsupported header or a non-raster SVG), it falls back to the centered
+/// fit at 1x.
+pub fn render_zoomed_image(
+    zoomed: &ZoomedImage,
+    loc: &npp_core::Localization,
+    viewport: (f32, f32),
+    zoom: f32,
+    pan: (f32, f32),
+    natural_size: Option<(f32, f32)>,
+) -> Div {
     let path_label = zoomed.path.to_string_lossy();
     let alt = zoomed.alt.trim();
     let label = if alt.is_empty() {
@@ -1181,11 +1513,51 @@ pub fn render_zoomed_image(zoomed: &ZoomedImage, loc: &npp_core::Localization) -
         )
     };
     let fallback_color = color(theme::text());
+    if let Some((natural_w, natural_h)) = natural_size
+        && natural_w > 0.0
+        && natural_h > 0.0
+        && viewport.0 > 0.0
+        && viewport.1 > 0.0
+    {
+        let (base_w, base_h) = fit_image_size((natural_w, natural_h), viewport);
+        let display_w = (base_w * zoom).max(1.0);
+        let display_h = (base_h * zoom).max(1.0);
+        let left = (viewport.0 - display_w) / 2.0 + pan.0;
+        let top = (viewport.1 - display_h) / 2.0 + pan.1;
+        let fallback_label = label.clone();
+        let img_el = img(zoomed.path.clone())
+            .size_full()
+            .with_fallback(move || {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size_full()
+                    .text_size(px(14.0))
+                    .text_color(fallback_color)
+                    .child(fallback_label.clone())
+                    .into_any_element()
+            })
+            .id(id_for("markdown-image-zoom-img".to_string()));
+        return div().relative().size_full().overflow_hidden().child(
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(display_w))
+                .h(px(display_h))
+                .child(img_el),
+        );
+    }
     let img_el = img(zoomed.path.clone())
-        .max_w(relative(0.92))
-        .max_h(relative(0.92))
+        .max_w(relative(IMAGE_VIEWER_FIT_FRACTION))
+        .max_h(relative(IMAGE_VIEWER_FIT_FRACTION))
         .with_fallback(move || {
             div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_full()
                 .text_size(px(14.0))
                 .text_color(fallback_color)
                 .child(label.clone())
@@ -2305,6 +2677,170 @@ mod tests {
         viewer.reset();
         assert!(!viewer.is_open());
         assert!(!viewer.sync_document(Some(path_b), 2));
+    }
+
+    fn assert_approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn viewing_image(natural: (f32, f32)) -> ImageViewerState {
+        let mut viewer = ImageViewerState::default();
+        viewer.toggle_image(zoomed_image("/doc/a.png", "a"));
+        viewer.natural_size = Some(natural);
+        viewer
+    }
+
+    #[test]
+    fn image_viewer_reads_svg_dimensions() {
+        assert_eq!(
+            svg_dimensions_from_text(r#"<svg width="320" height="180"></svg>"#),
+            Some((320.0, 180.0))
+        );
+        assert_eq!(
+            svg_dimensions_from_text(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480" stroke-width="2"></svg>"#
+            ),
+            Some((640.0, 480.0))
+        );
+        assert_eq!(
+            svg_dimensions_from_text(r#"<svg width="50%" height="50%"></svg>"#),
+            None
+        );
+    }
+
+    #[test]
+    fn image_viewer_fit_size_and_pan_clamp() {
+        let viewport = (1000.0, 800.0);
+        let (w, h) = fit_image_size((2000.0, 1000.0), viewport);
+        assert_approx(w, 920.0);
+        assert_approx(h, 460.0);
+        // Small images are not upscaled at the base zoom.
+        assert_eq!(fit_image_size((100.0, 50.0), viewport), (100.0, 50.0));
+        // Pan is centered while the image fits, and clamped at the edges once zoomed.
+        assert_eq!(
+            clamp_image_pan((50.0, 50.0), 1.0, (2000.0, 1000.0), viewport),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_image_pan((999.0, -999.0), 2.0, (2000.0, 1000.0), viewport),
+            (420.0, -60.0)
+        );
+    }
+
+    #[test]
+    fn image_viewer_wheel_zoom_clamps_and_anchors_cursor() {
+        let viewport = (1000.0, 800.0);
+        let mut viewer = viewing_image((2000.0, 1000.0));
+
+        // Zoom in around a point slightly right of center: the image point under
+        // the cursor stays in place and the cursor-relative pan is preserved.
+        let cursor = (503.0, 400.0);
+        assert!(viewer.apply_scroll_zoom(1.0, Some(cursor), viewport));
+        assert_approx(viewer.zoom(), 1.1);
+        assert_approx(viewer.pan().0, -0.3);
+        assert_approx(viewer.pan().1, 0.0);
+
+        // Clamp to the maximum and minimum zoom bounds.
+        for _ in 0..10 {
+            viewer.apply_scroll_zoom(20.0, None, viewport);
+        }
+        assert_approx(viewer.zoom(), IMAGE_VIEWER_MAX_ZOOM);
+        for _ in 0..20 {
+            viewer.apply_scroll_zoom(-20.0, None, viewport);
+        }
+        assert_approx(viewer.zoom(), IMAGE_VIEWER_MIN_ZOOM);
+        // At the bound, further scrolling in the same direction is a no-op.
+        assert!(!viewer.apply_scroll_zoom(-1.0, None, viewport));
+    }
+
+    #[test]
+    fn image_viewer_drag_pans_clamped_and_resets() {
+        let viewport = (1000.0, 800.0);
+        let mut viewer = viewing_image((2000.0, 1000.0));
+        viewer.zoom_factor = 2.0;
+
+        viewer.begin_pan(100.0, 100.0);
+        // Movement below the click threshold does not pan yet.
+        assert!(!viewer.drag_pan(101.0, 101.0, viewport));
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+        assert!(viewer.drag_pan(250.0, 150.0, viewport));
+        assert_eq!(viewer.pan(), (150.0, 50.0));
+        // Overshooting clamps to the image edges.
+        assert!(viewer.drag_pan(2000.0, 2000.0, viewport));
+        assert_eq!(viewer.pan(), (420.0, 60.0));
+        assert!(viewer.drag_pan(-2000.0, -2000.0, viewport));
+        assert_eq!(viewer.pan(), (-420.0, -60.0));
+        viewer.end_pan();
+
+        // Viewport resizes clamp the pan as well.
+        viewer.clamp_to_viewport((800.0, 800.0));
+        assert_eq!(viewer.pan().0, -336.0);
+
+        assert!(viewer.reset_view());
+        assert_approx(viewer.zoom(), 1.0);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+        assert!(!viewer.reset_view());
+    }
+
+    #[test]
+    fn image_viewer_drag_suppresses_click_close() {
+        let viewport = (1000.0, 800.0);
+        let mut viewer = viewing_image((2000.0, 1000.0));
+
+        // A plain click (no drag beyond the threshold) still closes the overlay.
+        viewer.begin_pan(10.0, 10.0);
+        viewer.drag_pan(11.0, 11.0, viewport);
+        viewer.end_pan();
+        assert!(!viewer.consume_click_after_pan());
+
+        // A drag suppresses exactly one trailing click.
+        viewer.begin_pan(10.0, 10.0);
+        viewer.drag_pan(30.0, 10.0, viewport);
+        assert!(viewer.consume_click_after_pan());
+        assert!(!viewer.consume_click_after_pan());
+        viewer.end_pan();
+        assert!(!viewer.consume_click_after_pan());
+
+        // Suppression also works when the click is delivered before mouse-up.
+        viewer.begin_pan(10.0, 10.0);
+        viewer.drag_pan(30.0, 10.0, viewport);
+        viewer.end_pan();
+        assert!(viewer.consume_click_after_pan());
+    }
+
+    #[test]
+    fn image_viewer_close_and_document_change_clear_view_transform() {
+        let viewport = (1000.0, 800.0);
+        let path_a = Path::new("/doc/a.md");
+        let path_b = Path::new("/doc/b.md");
+        let mut viewer = viewing_image((2000.0, 1000.0));
+        viewer.sync_document(Some(path_a), 1);
+        viewer.toggle_image(zoomed_image("/doc/a.png", "a"));
+        viewer.natural_size = Some((2000.0, 1000.0));
+        viewer.apply_scroll_zoom(3.0, None, viewport);
+        viewer.begin_pan(10.0, 10.0);
+        viewer.drag_pan(40.0, 40.0, viewport);
+        assert!(viewer.zoom() > 1.0);
+
+        // A document change closes the overlay and resets the transform.
+        assert!(viewer.sync_document(Some(path_b), 1));
+        assert!(!viewer.is_open());
+        assert_eq!(viewer.zoom(), 1.0);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+
+        // Reopening starts at the fitted view again.
+        viewer.toggle_image(zoomed_image("/doc/b.png", "b"));
+        viewer.natural_size = Some((2000.0, 1000.0));
+        viewer.apply_scroll_zoom(2.0, None, viewport);
+        viewer.begin_pan(10.0, 10.0);
+        viewer.drag_pan(30.0, 30.0, viewport);
+        assert!(viewer.close());
+        assert_eq!(viewer.zoom(), 1.0);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+        assert!(!viewer.consume_click_after_pan());
     }
 
     #[test]

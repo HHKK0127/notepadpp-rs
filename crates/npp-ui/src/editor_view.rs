@@ -286,6 +286,9 @@ pub struct EditorView {
     show_markdown_preview: bool,
     /// Enlarged-image overlay state for the Markdown preview.
     image_viewer: crate::markdown_preview::ImageViewerState,
+    /// Last painted bounds of the editor view root, used to map overlay
+    /// pointer coordinates and size the zoom/pan viewport.
+    image_viewer_area: Option<Bounds<Pixels>>,
     /// Closes the enlarged-image overlay when the editor loses focus.
     image_viewer_blur_subscription: Option<gpui::Subscription>,
     /// Clipboard storage for macro Cut/Copy/Paste playback.
@@ -603,6 +606,7 @@ impl EditorView {
             loc: npp_core::Localization::english(),
             show_markdown_preview: false,
             image_viewer: crate::markdown_preview::ImageViewerState::default(),
+            image_viewer_area: None,
             image_viewer_blur_subscription: None,
             clipboard: None,
             wrap_cache: None,
@@ -2799,15 +2803,35 @@ impl EditorView {
         cx.notify();
     }
 
-    fn on_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            let viewport = self.image_viewer_viewport(window);
+            if self.image_viewer.apply_scroll_zoom(1.0, None, viewport) {
+                cx.notify();
+            }
+            return;
+        }
         self.zoom_in(cx);
     }
 
-    fn on_zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            let viewport = self.image_viewer_viewport(window);
+            if self.image_viewer.apply_scroll_zoom(-1.0, None, viewport) {
+                cx.notify();
+            }
+            return;
+        }
         self.zoom_out(cx);
     }
 
     fn on_zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            if self.image_viewer.reset_view() {
+                cx.notify();
+            }
+            return;
+        }
         self.zoom_reset(cx);
     }
 
@@ -3097,6 +3121,9 @@ impl EditorView {
     // ---- scrolling -------------------------------------------------------
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.image_viewer.is_open() {
+            return;
+        }
         if event.modifiers.control {
             let step = match event.delta {
                 ScrollDelta::Lines(p) => p.y,
@@ -3853,6 +3880,7 @@ impl Render for EditorView {
         } else {
             None
         };
+        let view_for_area = cx.entity();
         div()
             .key_context("Editor")
             .track_focus(&self.focus_handle(cx))
@@ -3955,7 +3983,14 @@ impl Render for EditorView {
             .children(completion_popup)
             .children(call_tip_popup)
             .children(self.render_context_menu(cx))
-            .children(self.render_image_viewer_overlay(cx))
+            .children(self.render_image_viewer_overlay(window, cx))
+            .on_children_prepainted(move |bounds, _window, cx| {
+                if let Some(area) = bounds.first().copied() {
+                    view_for_area.update(cx, |view, _| {
+                        view.image_viewer_area = Some(area);
+                    });
+                }
+            })
     }
 }
 
@@ -4021,9 +4056,23 @@ impl EditorView {
         )
     }
 
-    fn render_image_viewer_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    fn render_image_viewer_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
         let zoomed = self.image_viewer.zoomed()?.clone();
-        let content = crate::markdown_preview::render_zoomed_image(&zoomed, &self.loc);
+        let bounds = self.image_viewer_bounds(window);
+        let viewport = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        self.image_viewer.clamp_to_viewport(viewport);
+        let content = crate::markdown_preview::render_zoomed_image(
+            &zoomed,
+            &self.loc,
+            viewport,
+            self.image_viewer.zoom(),
+            self.image_viewer.pan(),
+            self.image_viewer.natural_size(),
+        );
         Some(
             div()
                 .key_context("MarkdownImageViewer")
@@ -4033,13 +4082,22 @@ impl EditorView {
                 .left_0()
                 .size_full()
                 .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(Self::on_image_viewer_mouse_down),
+                )
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                    if this.image_viewer.close() {
-                        cx.notify();
-                    }
-                }))
+                .on_mouse_move(cx.listener(Self::on_image_viewer_mouse_move))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(Self::on_image_viewer_mouse_up),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(Self::on_image_viewer_mouse_up),
+                )
+                .on_scroll(cx.listener(Self::on_image_viewer_scroll))
+                .on_click(cx.listener(Self::on_image_viewer_click))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -4047,6 +4105,103 @@ impl EditorView {
                 .child(content)
                 .into_any_element(),
         )
+    }
+
+    fn image_viewer_bounds(&self, window: &Window) -> Bounds<Pixels> {
+        self.image_viewer_area
+            .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()))
+    }
+
+    fn image_viewer_viewport(&self, window: &Window) -> (f32, f32) {
+        let bounds = self.image_viewer_bounds(window);
+        (bounds.size.width.as_f32(), bounds.size.height.as_f32())
+    }
+
+    fn on_image_viewer_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        if !self.image_viewer.is_open() {
+            return;
+        }
+        let bounds = self.image_viewer_bounds(window);
+        let x = (event.position.x - bounds.left()).as_f32();
+        let y = (event.position.y - bounds.top()).as_f32();
+        self.image_viewer.begin_pan(x, y);
+    }
+
+    fn on_image_viewer_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.image_viewer.is_open() || !event.dragging() {
+            return;
+        }
+        let bounds = self.image_viewer_bounds(window);
+        let x = (event.position.x - bounds.left()).as_f32();
+        let y = (event.position.y - bounds.top()).as_f32();
+        let viewport = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        if self.image_viewer.drag_pan(x, y, viewport) {
+            cx.notify();
+        }
+    }
+
+    fn on_image_viewer_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.image_viewer.is_open() {
+            self.image_viewer.end_pan();
+        }
+    }
+
+    fn on_image_viewer_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.image_viewer.is_open() {
+            return;
+        }
+        let steps = match event.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32() / 50.0,
+        };
+        let bounds = self.image_viewer_bounds(window);
+        let cursor = (
+            (event.position.x - bounds.left()).as_f32(),
+            (event.position.y - bounds.top()).as_f32(),
+        );
+        let viewport = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+        if self
+            .image_viewer
+            .apply_scroll_zoom(steps, Some(cursor), viewport)
+        {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_image_viewer_click(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_viewer.consume_click_after_pan() {
+            return;
+        }
+        if self.image_viewer.close() {
+            cx.notify();
+        }
     }
 }
 

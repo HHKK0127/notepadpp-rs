@@ -3668,6 +3668,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "image",
  "latex-rust",
  "libc",
  "npp-core",

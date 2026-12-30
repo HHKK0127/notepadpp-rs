@@ -37,6 +37,7 @@ smol = "2"
 libloading = "0.8"
 pulldown-cmark = "0.12"
 latex-rust = "2.1"
+image = { version = "0.25", default-features = false }
 
 [profile.dev]
 opt-level = 1
