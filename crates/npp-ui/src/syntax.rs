@@ -63,6 +63,14 @@ impl<'a> SyntaxStyles<'a> {
         self.resolve(kind, embedded).map(|(style, _)| style)
     }
 
+    /// Bold and italic font flags for `kind`, used by width measurement so
+    /// styled runs match the runs passed to GPUI shaping.
+    pub fn emphasis(&self, kind: TokenKind, embedded: Embedded) -> (bool, bool) {
+        self.style(kind, embedded)
+            .map(|style| (style.is_bold(), style.is_italic()))
+            .unwrap_or((false, false))
+    }
+
     /// Resolve `kind` once to both its style and explicit background colour.
     pub fn style_and_background(
         &self,

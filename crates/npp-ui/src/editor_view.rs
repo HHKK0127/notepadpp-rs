@@ -8,13 +8,16 @@ use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::rc::Rc;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 mod text_metrics;
 use self::text_metrics::{
-    GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache, LineWidthKey,
-    MIN_LINE_NUMBER_WIDTH, TextMetrics, WrapKey, can_incrementally_update_line_widths, edge_line_x,
-    fallback_grapheme_width, follow_caret_scroll_x, horizontal_scroll_extent,
-    line_number_gutter_width, max_scroll_x as measured_max_scroll_x, tab_advance_px,
-    virtual_caret_x, wrap_cache_is_current,
+    GlyphStyle, GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache,
+    LineWidthKey, MIN_LINE_NUMBER_WIDTH, StyleSpan, TextMetrics, WrapKey,
+    can_incrementally_update_line_widths, edge_line_x, fallback_grapheme_width,
+    follow_caret_scroll_x, horizontal_scroll_extent, line_number_gutter_width,
+    max_scroll_x as measured_max_scroll_x, slice_style_spans, tab_advance_px, virtual_caret_x,
+    wrap_cache_is_current,
 };
 
 use gpui::{
@@ -165,6 +168,12 @@ pub struct EditorView {
     width_source: EditorTextWidthSource,
     /// Resolved font family + size the width source was measured for.
     text_source_key: Option<(String, u32)>,
+    /// Revision of language / UDL / style overrides for styled measurements.
+    style_rev: u64,
+    /// Language the style revision was synchronised for.
+    style_language: Option<npp_core::Language>,
+    /// UDL revision the style revision was synchronised for.
+    style_udl_rev: u64,
     /// Per-line measured widths cached for the current document version.
     line_width_cache: Option<LineWidthCache>,
     /// IME marked text range, in character indices.
@@ -378,12 +387,38 @@ impl EditorTextWidthSource {
     }
 }
 
+/// Font for a styled run, matching the font construction in
+/// `build_line_runs` so measurement and painting shape the same run.
+fn styled_editor_font(font: &Font, style: GlyphStyle) -> Font {
+    let mut font = font.clone();
+    if style.bold {
+        font = font.bold();
+    }
+    if style.italic {
+        font = font.italic();
+    }
+    font
+}
+
+fn layout_width_px(width: Pixels) -> f32 {
+    let width = width.as_f32();
+    if width.is_finite() {
+        width.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl GraphemeWidthSource for EditorTextWidthSource {
     fn grapheme_width(&mut self, grapheme: &str) -> f32 {
+        self.styled_grapheme_width(grapheme, GlyphStyle::NORMAL)
+    }
+
+    fn styled_grapheme_width(&mut self, grapheme: &str, style: GlyphStyle) -> f32 {
         if let Some(text_system) = &self.text_system {
             let run = TextRun {
                 len: grapheme.len(),
-                font: self.font.clone(),
+                font: styled_editor_font(&self.font, style),
                 color: rgb(0).into(),
                 background_color: None,
                 underline: None,
@@ -395,18 +430,58 @@ impl GraphemeWidthSource for EditorTextWidthSource {
                 std::slice::from_ref(&run),
                 None,
             );
-            let width = layout.width.as_f32();
-            return if width.is_finite() {
-                width.max(0.0)
-            } else {
-                0.0
-            };
+            return layout_width_px(layout.width);
         }
         fallback_grapheme_width(
             grapheme,
             self.fallback_space_width,
             self.fallback_reference_width,
         )
+    }
+
+    fn shaped_run_advances(&mut self, text: &str, style: GlyphStyle) -> Option<Vec<f32>> {
+        if text.is_empty() || text.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+            return None;
+        }
+        let text_system = self.text_system.as_ref()?;
+        let run = TextRun {
+            len: text.len(),
+            font: styled_editor_font(&self.font, style),
+            color: rgb(0).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout =
+            text_system.layout_line(text, px(self.font_size), std::slice::from_ref(&run), None);
+        let total = layout_width_px(layout.width);
+        let mut advances = Vec::new();
+        let mut prev_x = 0.0f32;
+        for (byte_start, grapheme) in text.grapheme_indices(true) {
+            let end = byte_start + grapheme.len();
+            let next_x = if end >= text.len() {
+                total
+            } else {
+                layout.x_for_index(end).as_f32()
+            };
+            let advance = if next_x.is_finite() {
+                (next_x - prev_x).max(0.0)
+            } else {
+                0.0
+            };
+            advances.push(advance);
+            prev_x = next_x;
+        }
+        // Keep the per-grapheme advances summing to layout.width even when
+        // the first glyph carries a non-zero x offset.
+        let sum: f32 = advances.iter().sum();
+        if let Some(last) = advances.last_mut() {
+            let diff = total - sum;
+            if diff.is_finite() && diff.abs() > 0.001 {
+                *last = (*last + diff).max(0.0);
+            }
+        }
+        Some(advances)
     }
 }
 
@@ -589,6 +664,168 @@ fn lex_cache_keep_line(
     keep
 }
 
+/// Synchronise cached lexer line states with the document version/language.
+fn sync_lex_cache_identity(
+    state: &EditorState,
+    lex_cache: &mut LexCache,
+    language: npp_core::Language,
+    udl_rev: u64,
+    udl: Option<&npp_core::udl::UdlDef>,
+) {
+    if lex_cache.language != language || lex_cache.udl_rev != udl_rev {
+        lex_cache.language = language;
+        lex_cache.udl_rev = udl_rev;
+        lex_cache.version = u64::MAX;
+        lex_cache.states.clear();
+        lex_cache.lookahead_deps.clear();
+    }
+    let version = state.version();
+    if lex_cache.version != version {
+        lex_cache.version = version;
+        lex_cache.change_line = state.change_line();
+        lex_cache.lexer = udl
+            .map(Lexer::for_udl)
+            .or_else(|| Lexer::for_language(language));
+        let keep = lex_cache_keep_line(
+            lex_cache.states.len(),
+            lex_cache.change_line,
+            &lex_cache.lookahead_deps,
+        );
+        lex_cache.states.truncate(keep);
+        lex_cache.lookahead_deps.retain(|&(line, _)| line < keep);
+    }
+}
+
+/// Tokenize `line` using the cached lexer states, extending the cache through
+/// `line` when necessary.
+fn lex_tokens_for_line(
+    state: &EditorState,
+    lex_cache: &mut LexCache,
+    language: npp_core::Language,
+    udl_rev: u64,
+    udl: Option<&npp_core::udl::UdlDef>,
+    styling_allowed: bool,
+    line: usize,
+) -> Vec<Token> {
+    if !styling_allowed {
+        return Vec::new();
+    }
+    sync_lex_cache_identity(state, lex_cache, language, udl_rev, udl);
+    let LexCache {
+        lexer,
+        states,
+        lookahead_deps,
+        ..
+    } = lex_cache;
+    let Some(lexer) = lexer.as_ref() else {
+        return Vec::new();
+    };
+    let mut captured = None;
+    while states.len() <= line {
+        let line_idx = states.len();
+        let text = state.line(line_idx).unwrap_or_default();
+        let start_state = states.last().cloned().unwrap_or_default();
+        let (tokens, next) = lexer.tokenize_line_with_lookahead(&text, start_state, |offset| {
+            state.line(line_idx + 1 + offset)
+        });
+        if next.latex_lookahead_span > 0 {
+            lookahead_deps.push((line_idx, line_idx + next.latex_lookahead_span as usize));
+        }
+        if line_idx == line {
+            captured = Some(tokens);
+        }
+        states.push(next);
+    }
+    if let Some(tokens) = captured {
+        return tokens;
+    }
+    let text = state.line(line).unwrap_or_default();
+    let start_state = if line == 0 {
+        LexState::default()
+    } else {
+        states[line - 1].clone()
+    };
+    lexer
+        .tokenize_line_with_lookahead(&text, start_state, |offset| state.line(line + 1 + offset))
+        .0
+}
+
+/// Owned lexer style tables for the current language, UDL and overrides.
+struct LineStyleTables {
+    language: npp_core::Language,
+    udl_style: Option<LexerStyle>,
+    overridden: Option<LexerStyle>,
+}
+
+impl LineStyleTables {
+    fn new(
+        language: npp_core::Language,
+        udl: Option<&npp_core::udl::UdlDef>,
+        overrides: &npp_core::UserStyles,
+    ) -> Self {
+        let udl_style = udl.map(LexerStyle::from_udl);
+        let base_style = udl_style
+            .as_ref()
+            .or_else(|| StyleTable::embedded().lexer(language.lexer()));
+        let overridden = base_style.and_then(|base| {
+            overrides.get(language.lexer()).map(|overrides| {
+                let mut style = base.clone();
+                style.apply_overrides(overrides);
+                style
+            })
+        });
+        Self {
+            language,
+            udl_style,
+            overridden,
+        }
+    }
+
+    fn syntax_styles<'a>(&'a self, overrides: &'a npp_core::UserStyles) -> SyntaxStyles<'a> {
+        let base_style = self
+            .overridden
+            .as_ref()
+            .or(self.udl_style.as_ref())
+            .or_else(|| StyleTable::embedded().lexer(self.language.lexer()));
+        SyntaxStyles::new(base_style, Some(overrides))
+    }
+}
+
+/// Bold/italic character spans for `text` from its lexer tokens, matching the
+/// font runs `build_line_runs` paints.
+fn style_spans_from_tokens(
+    text: &str,
+    tokens: &[Token],
+    styles: &SyntaxStyles<'_>,
+) -> Vec<StyleSpan> {
+    if text.is_empty() || tokens.is_empty() {
+        return Vec::new();
+    }
+    let n = text.chars().count();
+    let mut spans: Vec<StyleSpan> = Vec::new();
+    for token in tokens {
+        let start = token.start.min(n);
+        let end = token.end.min(n);
+        if end <= start {
+            continue;
+        }
+        let (bold, italic) = styles.emphasis(token.kind, token.embedded);
+        let style = GlyphStyle { bold, italic };
+        if style.is_normal() {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.style == style
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            spans.push(StyleSpan { start, end, style });
+        }
+    }
+    spans
+}
+
 /// Candidate words for autocomplete, cached per document version and language.
 struct WordCache {
     language: npp_core::Language,
@@ -759,6 +996,9 @@ impl EditorView {
             text_metrics: TextMetrics::new(8.0, 8.0),
             width_source: EditorTextWidthSource::fallback(8.0),
             text_source_key: None,
+            style_rev: 0,
+            style_language: None,
+            style_udl_rev: u64::MAX,
             line_width_cache: None,
             marked_range: None,
             is_selecting: false,
@@ -901,6 +1141,9 @@ impl EditorView {
         self.wrap_cache = None;
         self.wrap_preferred_x = None;
         self.lex_cache = LexCache::default();
+        self.style_language = None;
+        self.style_udl_rev = u64::MAX;
+        self.bump_style_revision();
         self.word_cache = None;
         self.tag_match_cache = None;
         self.scrollbar_drag = None;
@@ -912,6 +1155,43 @@ impl EditorView {
         if self.macro_recording && !self.macro_playing {
             self.macro_steps.push(step);
         }
+    }
+
+    /// Bump the revision of syntax-style data used in width cache keys.
+    fn bump_style_revision(&mut self) {
+        self.style_rev = self.style_rev.wrapping_add(1);
+    }
+
+    /// Current style revision, bumping it when the language or UDL changed.
+    fn current_style_revision(&mut self) -> u64 {
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        if self.style_language != Some(language) || self.style_udl_rev != udl_rev {
+            self.style_language = Some(language);
+            self.style_udl_rev = udl_rev;
+            self.style_rev = self.style_rev.wrapping_add(1);
+        }
+        self.style_rev
+    }
+
+    /// Bold/italic spans for one document line.
+    fn line_style_spans(&mut self, line: usize) -> Vec<StyleSpan> {
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        let styling_allowed = self.large_file_policy.styling_allowed;
+        let text = self.state.line(line).unwrap_or_default();
+        let tokens = lex_tokens_for_line(
+            &self.state,
+            &mut self.lex_cache,
+            language,
+            udl_rev,
+            self.udl.as_ref(),
+            styling_allowed,
+            line,
+        );
+        let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
+        let styles = tables.syntax_styles(&self.style_overrides);
+        style_spans_from_tokens(&text, &tokens, &styles)
     }
 
     /// Ensure the autocomplete word list is current (per version/language).
@@ -1066,6 +1346,9 @@ impl EditorView {
         self.lex_cache.udl_rev = u64::MAX;
         self.lex_cache.states.clear();
         self.lex_cache.lookahead_deps.clear();
+        self.bump_style_revision();
+        self.line_width_cache = None;
+        self.wrap_cache = None;
         cx.notify();
     }
 
@@ -1155,6 +1438,9 @@ impl EditorView {
             self.refresh_smart_highlight();
         }
         self.lex_cache = LexCache::default();
+        self.bump_style_revision();
+        self.line_width_cache = None;
+        self.wrap_cache = None;
         self.tag_match_cache = None;
         cx.notify();
     }
@@ -1745,9 +2031,14 @@ impl EditorView {
     fn caret_geometry_at(&mut self, line: usize, col: usize, virtual_columns: usize) -> (f32, f32) {
         let tab_width = self.state.tab_width();
         let text = self.state.line(line).unwrap_or_default();
-        let (x, advance) =
-            self.text_metrics
-                .caret_geometry(&text, col, tab_width, &mut self.width_source);
+        let spans = self.line_style_spans(line);
+        let (x, advance) = self.text_metrics.caret_geometry_styled(
+            &text,
+            col,
+            tab_width,
+            &spans,
+            &mut self.width_source,
+        );
         (
             virtual_caret_x(x, self.text_metrics.space_width(), virtual_columns),
             advance,
@@ -1807,9 +2098,15 @@ impl EditorView {
         };
         let rel_col = col.saturating_sub(start).min(end.saturating_sub(start));
         let tab_width = self.state.tab_width();
-        let (mut x, _) =
-            self.text_metrics
-                .caret_geometry(&row_text, rel_col, tab_width, &mut self.width_source);
+        let line_spans = self.line_style_spans(row_line);
+        let row_spans = slice_style_spans(&line_spans, start, end.min(line_len));
+        let (mut x, _) = self.text_metrics.caret_geometry_styled(
+            &row_text,
+            rel_col,
+            tab_width,
+            &row_spans,
+            &mut self.width_source,
+        );
         if col >= end && virtual_columns > 0 {
             x += self.text_metrics.space_width() * virtual_columns as f32;
         }
@@ -1856,15 +2153,21 @@ impl EditorView {
                 .collect()
         };
         let tab_width = self.state.tab_width();
-        let mut col_in_row = self.text_metrics.char_col_at_x(
+        let line_spans = self.line_style_spans(target_line);
+        let row_spans = slice_style_spans(&line_spans, row_start, row_end.min(line_len));
+        let mut col_in_row = self.text_metrics.char_col_at_x_styled(
             &row_text,
             preferred_x,
             tab_width,
+            &row_spans,
             &mut self.width_source,
         );
-        let row_width =
-            self.text_metrics
-                .measure_line(&row_text, tab_width, &mut self.width_source);
+        let row_width = self.text_metrics.measure_line_styled(
+            &row_text,
+            tab_width,
+            &row_spans,
+            &mut self.width_source,
+        );
         let at_line_end = row_end >= line_len;
         let mut virtual_cols = 0usize;
         if at_line_end && preferred_x > row_width {
@@ -1884,8 +2187,10 @@ impl EditorView {
     }
 
     /// Widest line in the document using measured advances. Cached per
-    /// document version and font, and updated only for the changed line range.
+    /// document version, font, tab width and syntax-style revision, and updated
+    /// only for the changed line range after a single edit.
     fn measured_max_line_width(&mut self) -> f32 {
+        let style_rev = self.current_style_revision();
         let version = self.state.version();
         let tab_width = self.state.tab_width();
         let line_count = self.state.line_count().max(1);
@@ -1894,14 +2199,12 @@ impl EditorView {
             self.font_family.clone(),
             self.font_size * self.zoom,
             tab_width,
+            style_rev,
         );
         if let Some(cache) = &self.line_width_cache
             && cache.line_count == line_count
             && cache.widths.len() == line_count
-            && cache.key.version == version
-            && cache.key.font_family == key.font_family
-            && cache.key.font_size_bits == key.font_size_bits
-            && cache.key.tab_width == tab_width
+            && cache.key == key
         {
             return cache.max_width;
         }
@@ -1909,12 +2212,29 @@ impl EditorView {
             .line_width_cache
             .as_ref()
             .is_some_and(|cache| can_incrementally_update_line_widths(cache, &key, line_count));
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        let styling_allowed = self.large_file_policy.styling_allowed;
+        let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
+        let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
+        let udl = self.udl.as_ref();
+        let lex_cache = &mut self.lex_cache;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
         let mut measure = |line: usize| -> f32 {
             let text = state.line(line).unwrap_or_default();
-            metrics.measure_line(&text, tab_width, source)
+            let tokens = lex_tokens_for_line(
+                state,
+                lex_cache,
+                language,
+                udl_rev,
+                udl,
+                styling_allowed,
+                line,
+            );
+            let spans = style_spans_from_tokens(&text, &tokens, &styles);
+            metrics.measure_line_styled(&text, tab_width, &spans, source)
         };
         if reuse {
             let mut cache = self
@@ -2172,6 +2492,9 @@ impl EditorView {
     /// Replace the user style overrides (Style Configurator).
     pub fn set_style_overrides(&mut self, styles: npp_core::UserStyles, cx: &mut Context<Self>) {
         self.style_overrides = styles;
+        self.bump_style_revision();
+        self.line_width_cache = None;
+        self.wrap_cache = None;
         cx.notify();
     }
 
@@ -2334,7 +2657,7 @@ impl EditorView {
     }
 
     /// Identity of the visual-row layout for the current view state.
-    fn wrap_key(&self) -> WrapKey {
+    fn wrap_key(&self, style_rev: u64) -> WrapKey {
         WrapKey::new(
             self.state.version(),
             self.wrap_available_width(),
@@ -2343,6 +2666,7 @@ impl EditorView {
             self.state.tab_width(),
             self.word_wrap,
             self.fold_rev,
+            style_rev,
         )
     }
 
@@ -2358,7 +2682,8 @@ impl EditorView {
     /// `TextMetrics` are reused in both cases, and unchanged frames hit the key
     /// check and do no work.
     fn ensure_wrap(&mut self) {
-        let key = self.wrap_key();
+        let style_rev = self.current_style_revision();
+        let key = self.wrap_key(style_rev);
         if wrap_cache_is_current(self.wrap_cache.as_ref().map(|cache| &cache.key), &key) {
             return;
         }
@@ -2377,7 +2702,14 @@ impl EditorView {
                 self.state.change_end_line(),
             )
         });
+        let language = self.state.language();
+        let udl_rev = self.udl_rev;
+        let styling_allowed = self.large_file_policy.styling_allowed;
+        let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
+        let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
+        let udl = self.udl.as_ref();
+        let lex_cache = &mut self.lex_cache;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
         let mut rows_for_line = |ln: usize| -> Vec<(usize, usize)> {
@@ -2388,7 +2720,17 @@ impl EditorView {
                 return vec![(0, usize::MAX)];
             }
             let text = state.line(ln).unwrap_or_default();
-            metrics.wrap_line(&text, available_width, tab_width, source)
+            let tokens = lex_tokens_for_line(
+                state,
+                lex_cache,
+                language,
+                udl_rev,
+                udl,
+                styling_allowed,
+                ln,
+            );
+            let spans = style_spans_from_tokens(&text, &tokens, &styles);
+            metrics.wrap_line_styled(&text, available_width, tab_width, &spans, source)
         };
         if let Some(changed) = incremental
             && let Some(mut cache) = self.wrap_cache.take()
@@ -3964,14 +4306,18 @@ impl EditorView {
         self.scrollbar_drag = None;
     }
 
-    fn char_index_for_point(&self, position: Point<Pixels>, window: &mut Window) -> Option<usize> {
+    fn char_index_for_point(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+    ) -> Option<usize> {
         self.char_position_for_point(position, window, self.virtual_space)
             .map(|(index, _)| index)
     }
 
     /// Map a point to `(character index, virtual spaces beyond the line end)`.
     fn char_position_for_point(
-        &self,
+        &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         allow_virtual: bool,
@@ -4010,18 +4356,56 @@ impl EditorView {
         let color: gpui::Hsla = rgb(theme::editor_fg()).into();
         let space_width = self.text_metrics.space_width();
         let tab_width = self.state.tab_width();
-        let shaped = (!row_text.is_empty()).then(|| {
-            shape_row_segments(
+        let shaped = if row_text.is_empty() {
+            None
+        } else {
+            let language = self.state.language();
+            let udl_rev = self.udl_rev;
+            let styling_allowed = self.large_file_policy.styling_allowed;
+            let tokens = lex_tokens_for_line(
+                &self.state,
+                &mut self.lex_cache,
+                language,
+                udl_rev,
+                self.udl.as_ref(),
+                styling_allowed,
+                line,
+            );
+            let row_tokens: Vec<Token> = tokens
+                .iter()
+                .filter_map(|t| {
+                    let ts = t.start.max(start);
+                    let te = t.end.min(end);
+                    (te > ts).then_some(Token {
+                        start: ts - start,
+                        end: te - start,
+                        kind: t.kind,
+                        embedded: t.embedded,
+                    })
+                })
+                .collect();
+            let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
+            let styles = tables.syntax_styles(&self.style_overrides);
+            let runs = build_line_runs(
                 &row_text,
-                &[],
+                &row_tokens,
+                &styles,
+                None,
+                line_start + start,
+                &font,
+                color,
+            );
+            Some(shape_row_segments(
+                &row_text,
+                &runs,
                 window,
                 font.clone(),
                 color,
                 font_size,
                 space_width,
                 tab_width,
-            )
-        });
+            ))
+        };
         let text_end_x = shaped
             .as_ref()
             .map(|s| s.x_for_index(row_text.len()))
@@ -6537,13 +6921,13 @@ fn build_line_runs(
             continue;
         }
         let len = byte_offsets[seg.end] - byte_offsets[seg.start];
-        let mut run_font = font.clone();
-        if seg.bold {
-            run_font = run_font.bold();
-        }
-        if seg.italic {
-            run_font = run_font.italic();
-        }
+        let run_font = styled_editor_font(
+            font,
+            GlyphStyle {
+                bold: seg.bold,
+                italic: seg.italic,
+            },
+        );
         runs.push(TextRun {
             len,
             font: run_font,
@@ -7265,6 +7649,7 @@ mod tests {
             state.tab_width(),
             true,
             0,
+            0,
         );
         // A document with the same version/font/layout but a global tab width
         // must not reuse the language-specific layout.
@@ -7275,6 +7660,7 @@ mod tests {
             14.0,
             config.tab_width,
             true,
+            0,
             0,
         );
         assert_ne!(cpp_key, global_key);
@@ -7292,6 +7678,7 @@ mod tests {
             14.0,
             state.tab_width(),
             true,
+            0,
             0,
         );
         assert_ne!(rust_key, cpp_key);
@@ -7323,9 +7710,101 @@ mod tests {
     }
 
     #[test]
+    fn style_spans_follow_token_emphasis_and_merge_adjacent_runs() {
+        use npp_core::{Embedded, TokenKind};
+        let xml = r#"<NotepadPlus><UserLang name="Mini" ext="mn">
+            <Styles>
+                <WordsStyle name="DEFAULT" fgColor="000000" fontStyle="0" />
+                <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="3" />
+                <WordsStyle name="LINE COMMENTS" fgColor="008000" fontStyle="2" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let defs = npp_core::udl::UdlDef::parse(xml);
+        let lexer = LexerStyle::from_udl(&defs[0]);
+        let styles = SyntaxStyles::new(Some(&lexer), None);
+        assert_eq!(
+            styles.emphasis(TokenKind::Keyword, Embedded::None),
+            (true, true)
+        );
+        assert_eq!(
+            styles.emphasis(TokenKind::Default, Embedded::None),
+            (false, false)
+        );
+        assert_eq!(
+            styles.emphasis(TokenKind::CommentLine, Embedded::None),
+            (false, true)
+        );
+
+        let text = "ab cd";
+        let tokens = vec![
+            Token {
+                start: 0,
+                end: 2,
+                kind: TokenKind::Keyword,
+                embedded: Embedded::None,
+            },
+            Token {
+                start: 3,
+                end: 5,
+                kind: TokenKind::CommentLine,
+                embedded: Embedded::None,
+            },
+        ];
+        let spans = style_spans_from_tokens(text, &tokens, &styles);
+        assert_eq!(
+            spans,
+            vec![
+                StyleSpan {
+                    start: 0,
+                    end: 2,
+                    style: GlyphStyle {
+                        bold: true,
+                        italic: true,
+                    },
+                },
+                StyleSpan {
+                    start: 3,
+                    end: 5,
+                    style: GlyphStyle {
+                        bold: false,
+                        italic: true,
+                    },
+                },
+            ]
+        );
+
+        // Adjacent tokens with the same emphasis merge into one span.
+        let tokens = vec![
+            Token {
+                start: 0,
+                end: 3,
+                kind: TokenKind::Keyword,
+                embedded: Embedded::None,
+            },
+            Token {
+                start: 3,
+                end: 6,
+                kind: TokenKind::Keyword,
+                embedded: Embedded::None,
+            },
+        ];
+        assert_eq!(
+            style_spans_from_tokens("abcdef", &tokens, &styles),
+            vec![StyleSpan {
+                start: 0,
+                end: 6,
+                style: GlyphStyle {
+                    bold: true,
+                    italic: true,
+                },
+            }]
+        );
+    }
+
+    #[test]
     fn wrap_cache_maps_columns_and_handles_continuation_rows() {
         let cache = WrapCache {
-            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0),
+            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0, 0),
             rows: vec![(0, 0, 4), (0, 4, 8), (1, 0, usize::MAX)],
             line_start: vec![0, 2, 3],
         };
@@ -7339,7 +7818,7 @@ mod tests {
         assert_eq!(cache.row_for_col(1, 99), Some(2));
         // Hidden lines have no rows and resolve to None.
         let folded = WrapCache {
-            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0),
+            key: WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0, 0),
             rows: vec![(1, 0, 3)],
             line_start: vec![0, 0, 1],
         };
@@ -7367,9 +7846,9 @@ mod tests {
 
     #[test]
     fn incremental_wrap_update_requires_single_same_layout_edit() {
-        let key = WrapKey::new(5, 80.0, "TestFont", 14.0, 4, true, 0);
+        let key = WrapKey::new(5, 80.0, "TestFont", 14.0, 4, true, 0, 0);
         let cache = cache_with_line_rows(key, &[&[(0, 4), (4, 8)], &[(0, 2)], &[(0, usize::MAX)]]);
-        let next = WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 0);
+        let next = WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 0, 0);
         assert_eq!(
             incremental_wrap_change_range(&cache, &next, 3, 1, 1),
             Some(1..=1)
@@ -7386,7 +7865,7 @@ mod tests {
         assert_eq!(
             incremental_wrap_change_range(
                 &cache,
-                &WrapKey::new(7, 80.0, "TestFont", 14.0, 4, true, 0),
+                &WrapKey::new(7, 80.0, "TestFont", 14.0, 4, true, 0, 0),
                 3,
                 1,
                 1,
@@ -7395,12 +7874,13 @@ mod tests {
         );
         // Layout changes fall back: width, font, size/zoom, tab, wrap, fold.
         for layout_key in [
-            WrapKey::new(6, 90.0, "TestFont", 14.0, 4, true, 0),
-            WrapKey::new(6, 80.0, "OtherFont", 14.0, 4, true, 0),
-            WrapKey::new(6, 80.0, "TestFont", 16.0, 4, true, 0),
-            WrapKey::new(6, 80.0, "TestFont", 14.0, 8, true, 0),
-            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, false, 0),
-            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 1),
+            WrapKey::new(6, 90.0, "TestFont", 14.0, 4, true, 0, 0),
+            WrapKey::new(6, 80.0, "OtherFont", 14.0, 4, true, 0, 0),
+            WrapKey::new(6, 80.0, "TestFont", 16.0, 4, true, 0, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 8, true, 0, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, false, 0, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 1, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 0, 1),
         ] {
             assert_eq!(
                 incremental_wrap_change_range(&cache, &layout_key, 3, 1, 1),
@@ -7415,7 +7895,7 @@ mod tests {
 
     #[test]
     fn wrap_cache_update_lines_reuses_unchanged_rows_and_shifts_mapping() {
-        let key = WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0);
+        let key = WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0, 0);
         let mut cache = cache_with_line_rows(
             key,
             &[
@@ -7426,7 +7906,7 @@ mod tests {
             ],
         );
         let mut requested = Vec::new();
-        let next_key = WrapKey::new(2, 80.0, "TestFont", 14.0, 4, true, 0);
+        let next_key = WrapKey::new(2, 80.0, "TestFont", 14.0, 4, true, 0, 0);
         assert!(cache.update_lines(next_key.clone(), 1..=2, |line| {
             requested.push(line);
             if line == 1 {
@@ -7464,7 +7944,7 @@ mod tests {
             cache.key.clone(),
         );
         assert!(!cache.update_lines(
-            WrapKey::new(3, 80.0, "TestFont", 14.0, 4, true, 0),
+            WrapKey::new(3, 80.0, "TestFont", 14.0, 4, true, 0, 0),
             3..=4,
             |_| panic!("out of range"),
         ));
@@ -7483,7 +7963,7 @@ mod tests {
         let mut state = EditorState::from_document(npp_core::Document::from_text(
             "alpha\nbravo\ncharlie\ndelta",
         ));
-        let make_key = |version: u64| WrapKey::new(version, 80.0, "TestFont", 14.0, 4, true, 0);
+        let make_key = |version: u64| WrapKey::new(version, 80.0, "TestFont", 14.0, 4, true, 0, 0);
         let line_rows = [[(0, usize::MAX)]; 4];
         let line_rows: Vec<&[(usize, usize)]> = line_rows.iter().map(|r| r.as_slice()).collect();
         let mut cache = cache_with_line_rows(make_key(state.version()), &line_rows);

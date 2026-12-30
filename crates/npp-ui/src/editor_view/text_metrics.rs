@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -55,10 +56,79 @@ pub(crate) const LINE_NUMBER_PADDING: f32 = 12.0;
 /// Minimum width of the line-number area.
 pub(crate) const MIN_LINE_NUMBER_WIDTH: f32 = 24.0;
 
+/// Font emphasis that changes shaped glyph advances.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct GlyphStyle {
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+}
+
+impl GlyphStyle {
+    pub(crate) const NORMAL: Self = Self {
+        bold: false,
+        italic: false,
+    };
+
+    pub(crate) fn is_normal(self) -> bool {
+        !self.bold && !self.italic
+    }
+
+    fn cache_index(self) -> usize {
+        usize::from(self.bold) | (usize::from(self.italic) << 1)
+    }
+}
+
+/// A character range carrying a uniform [`GlyphStyle`]. Offsets are character
+/// (not byte) indices relative to the measured text; ranges are sorted and
+/// non-overlapping and gaps use [`GlyphStyle::NORMAL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StyleSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) style: GlyphStyle,
+}
+
+/// Clip `spans` to the character range `start..end` and rebase offsets to
+/// `start`, so a wrapped row can reuse its line's style spans.
+pub(crate) fn slice_style_spans(spans: &[StyleSpan], start: usize, end: usize) -> Vec<StyleSpan> {
+    if start >= end {
+        return Vec::new();
+    }
+    spans
+        .iter()
+        .filter_map(|span| {
+            let s = span.start.max(start);
+            let e = span.end.min(end);
+            if e <= s {
+                return None;
+            }
+            Some(StyleSpan {
+                start: s - start,
+                end: e - start,
+                style: span.style,
+            })
+        })
+        .collect()
+}
+
 /// Source of a shaped grapheme's advance width in pixels.
 pub(crate) trait GraphemeWidthSource {
-    /// Advance width of one non-tab grapheme cluster.
+    /// Advance width of one non-tab grapheme cluster with normal style.
     fn grapheme_width(&mut self, grapheme: &str) -> f32;
+
+    /// Advance width of one non-tab grapheme cluster in `style`.
+    fn styled_grapheme_width(&mut self, grapheme: &str, style: GlyphStyle) -> f32 {
+        let _ = style;
+        self.grapheme_width(grapheme)
+    }
+
+    /// Shaped advances (one per grapheme cluster) for a tab-free fragment of
+    /// uniformly styled text. Returning `Some` captures kerning and ligatures;
+    /// `None` falls back to per-grapheme cache lookups.
+    fn shaped_run_advances(&mut self, text: &str, style: GlyphStyle) -> Option<Vec<f32>> {
+        let _ = (text, style);
+        None
+    }
 }
 
 /// Fallback advance used before the GPUI text system has been attached (and
@@ -86,13 +156,26 @@ pub(crate) fn fallback_grapheme_width(
     base * columns as f32
 }
 
-/// Measured per-grapheme advances, tab stops and a cache for one font
-/// configuration.
+/// Maximum number of shaped run fragments kept in [`TextMetrics`].
+const MAX_RUN_CACHE_ENTRIES: usize = 4096;
+
+/// One grapheme's advance, or a tab whose width depends on the current x.
+#[derive(Clone, Copy, Debug)]
+enum GraphemeAdvance {
+    Width(f32),
+    Tab,
+}
+
+/// Measured per-grapheme advances, tab stops and caches for one font
+/// configuration. Cached advances are split by bold/italic style, and shaped
+/// run fragments capture kerning/ligatures within each style run.
 pub(crate) struct TextMetrics {
     space_width: f32,
     reference_width: f32,
-    ascii: [Option<f32>; 128],
-    clusters: HashMap<String, f32>,
+    ascii: [[Option<f32>; 4]; 128],
+    clusters: [HashMap<String, f32>; 4],
+    run_cache: [HashMap<String, Rc<[f32]>>; 4],
+    run_cache_entries: usize,
 }
 
 impl TextMetrics {
@@ -100,14 +183,16 @@ impl TextMetrics {
         let mut metrics = Self {
             space_width: 0.0,
             reference_width: 0.0,
-            ascii: [None; 128],
-            clusters: HashMap::new(),
+            ascii: [[None; 4]; 128],
+            clusters: std::array::from_fn(|_| HashMap::new()),
+            run_cache: std::array::from_fn(|_| HashMap::new()),
+            run_cache_entries: 0,
         };
         metrics.configure(space_width, reference_width);
         metrics
     }
 
-    /// Replace the font measurements and drop cached advances.
+    /// Replace the font measurements and drop every cached advance.
     pub(crate) fn configure(&mut self, space_width: f32, reference_width: f32) {
         let space = sanitize_width(space_width);
         let reference = sanitize_width(reference_width);
@@ -118,8 +203,14 @@ impl TextMetrics {
         } else {
             self.space_width
         };
-        self.ascii = [None; 128];
-        self.clusters.clear();
+        self.ascii = [[None; 4]; 128];
+        for cache in &mut self.clusters {
+            cache.clear();
+        }
+        for cache in &mut self.run_cache {
+            cache.clear();
+        }
+        self.run_cache_entries = 0;
     }
 
     pub(crate) fn space_width(&self) -> f32 {
@@ -142,7 +233,7 @@ impl TextMetrics {
         let mut width = 0.0;
         for ch in label.chars() {
             let advance = if ch.is_ascii() {
-                self.ascii[ch as usize].unwrap_or(self.reference_width)
+                self.ascii[ch as usize][0].unwrap_or(self.reference_width)
             } else {
                 self.reference_width
             };
@@ -151,48 +242,157 @@ impl TextMetrics {
         sanitize_width(width)
     }
 
-    fn advance_at(
-        &mut self,
-        x: f32,
-        grapheme: &str,
-        tab_width: usize,
-        source: &mut impl GraphemeWidthSource,
-    ) -> f32 {
-        if grapheme == "\t" {
-            return tab_advance_px(x, self.space_width, tab_width);
-        }
-        self.grapheme_width(grapheme, source)
+    fn grapheme_width(&mut self, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
+        self.styled_grapheme_width_cached(grapheme, GlyphStyle::NORMAL, source)
     }
 
-    fn grapheme_width(&mut self, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
+    fn styled_grapheme_width_cached(
+        &mut self,
+        grapheme: &str,
+        style: GlyphStyle,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        let index = style.cache_index();
         let bytes = grapheme.as_bytes();
         if bytes.len() == 1 {
-            let index = bytes[0] as usize;
-            if let Some(width) = self.ascii[index] {
+            let byte = bytes[0] as usize;
+            if let Some(width) = self.ascii[byte][index] {
                 return width;
             }
-            let width = sanitize_width(source.grapheme_width(grapheme));
-            self.ascii[index] = Some(width);
+            let width = sanitize_width(source.styled_grapheme_width(grapheme, style));
+            self.ascii[byte][index] = Some(width);
             return width;
         }
-        if let Some(&width) = self.clusters.get(grapheme) {
+        if let Some(&width) = self.clusters[index].get(grapheme) {
             return width;
         }
-        let width = sanitize_width(source.grapheme_width(grapheme));
-        self.clusters.insert(grapheme.to_owned(), width);
+        let width = sanitize_width(source.styled_grapheme_width(grapheme, style));
+        self.clusters[index].insert(grapheme.to_owned(), width);
         width
     }
 
+    fn shaped_run_advances_cached(
+        &mut self,
+        segment: &str,
+        style: GlyphStyle,
+        grapheme_count: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> Option<Rc<[f32]>> {
+        let index = style.cache_index();
+        if let Some(hit) = self.run_cache[index].get(segment) {
+            return Some(hit.clone());
+        }
+        let advances = source.shaped_run_advances(segment, style)?;
+        if advances.len() != grapheme_count {
+            return None;
+        }
+        if self.run_cache_entries >= MAX_RUN_CACHE_ENTRIES {
+            for cache in &mut self.run_cache {
+                cache.clear();
+            }
+            self.run_cache_entries = 0;
+        }
+        let advances: Vec<f32> = advances.into_iter().map(sanitize_width).collect();
+        let advances: Rc<[f32]> = Rc::from(advances);
+        self.run_cache[index].insert(segment.to_owned(), advances.clone());
+        self.run_cache_entries += 1;
+        Some(advances)
+    }
+
+    /// Resolve the per-grapheme advances of `text`, honoring bold/italic
+    /// style spans. Consecutive non-tab graphemes of one style are shaped as
+    /// one run when the source supports it, so kerning and ligatures are
+    /// preserved; tabs remain relative advances resolved by the caller.
+    fn styled_advances(
+        &mut self,
+        text: &str,
+        spans: &[StyleSpan],
+        source: &mut impl GraphemeWidthSource,
+    ) -> Vec<GraphemeAdvance> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut graphemes: Vec<(usize, &str, GlyphStyle, bool)> = Vec::new();
+        let mut span_cursor = 0usize;
+        let mut char_pos = 0usize;
+        for (byte_start, grapheme) in text.grapheme_indices(true) {
+            while span_cursor < spans.len() && spans[span_cursor].end <= char_pos {
+                span_cursor += 1;
+            }
+            let style = spans
+                .get(span_cursor)
+                .filter(|span| span.start <= char_pos && char_pos < span.end)
+                .map(|span| span.style)
+                .unwrap_or(GlyphStyle::NORMAL);
+            graphemes.push((byte_start, grapheme, style, grapheme == "\t"));
+            char_pos += grapheme.chars().count();
+        }
+        let mut result = Vec::with_capacity(graphemes.len());
+        let mut i = 0;
+        while i < graphemes.len() {
+            if graphemes[i].3 {
+                result.push(GraphemeAdvance::Tab);
+                i += 1;
+                continue;
+            }
+            let style = graphemes[i].2;
+            let run_start = graphemes[i].0;
+            let mut j = i + 1;
+            while j < graphemes.len() && !graphemes[j].3 && graphemes[j].2 == style {
+                j += 1;
+            }
+            let count = j - i;
+            let run_end = graphemes[j - 1].0 + graphemes[j - 1].1.len();
+            let segment = &text[run_start..run_end];
+            if count > 1
+                && let Some(advances) =
+                    self.shaped_run_advances_cached(segment, style, count, source)
+            {
+                for advance in advances.iter().copied() {
+                    result.push(GraphemeAdvance::Width(advance));
+                }
+                i = j;
+                continue;
+            }
+            for item in &graphemes[i..j] {
+                let width = self.styled_grapheme_width_cached(item.1, item.2, source);
+                result.push(GraphemeAdvance::Width(width));
+            }
+            i = j;
+        }
+        result
+    }
+
+    fn advance_of(&self, x: f32, advance: GraphemeAdvance, tab_width: usize) -> f32 {
+        match advance {
+            GraphemeAdvance::Width(width) => width,
+            GraphemeAdvance::Tab => tab_advance_px(x, self.space_width, tab_width),
+        }
+    }
+
     /// Measured width of one unwrapped line in pixels.
+    #[cfg(test)]
     pub(crate) fn measure_line(
         &mut self,
         text: &str,
         tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> f32 {
+        self.measure_line_styled(text, tab_width, &[], source)
+    }
+
+    /// Measured width of one unwrapped line with bold/italic style spans.
+    pub(crate) fn measure_line_styled(
+        &mut self,
+        text: &str,
+        tab_width: usize,
+        spans: &[StyleSpan],
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        let advances = self.styled_advances(text, spans, source);
         let mut x = 0.0;
-        for grapheme in text.graphemes(true) {
-            x += self.advance_at(x, grapheme, tab_width, source);
+        for advance in advances {
+            x += self.advance_of(x, advance, tab_width);
         }
         x
     }
@@ -207,6 +407,7 @@ impl TextMetrics {
     /// least one grapheme on every row. Tabs advance relative to the start of
     /// each visual row, matching how GPUI shapes each row independently. Empty
     /// text yields one empty row.
+    #[cfg(test)]
     pub(crate) fn wrap_line(
         &mut self,
         text: &str,
@@ -214,17 +415,31 @@ impl TextMetrics {
         tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> Vec<(usize, usize)> {
+        self.wrap_line_styled(text, available_width, tab_width, &[], source)
+    }
+
+    /// Split `text` into visual-row character ranges using bold/italic style
+    /// spans for measured advances.
+    pub(crate) fn wrap_line_styled(
+        &mut self,
+        text: &str,
+        available_width: f32,
+        tab_width: usize,
+        spans: &[StyleSpan],
+        source: &mut impl GraphemeWidthSource,
+    ) -> Vec<(usize, usize)> {
         if text.is_empty() {
             return vec![(0, 0)];
         }
         const EPSILON: f32 = 0.001;
         let available = sanitize_width(available_width);
-        let mut clusters: Vec<(&str, usize, bool)> = Vec::new();
+        let advances = self.styled_advances(text, spans, source);
+        let mut clusters: Vec<(usize, bool, GraphemeAdvance)> = Vec::new();
         let mut char_end = 0usize;
-        for grapheme in text.graphemes(true) {
+        for (grapheme, advance) in text.graphemes(true).zip(advances) {
             char_end += grapheme.chars().count();
             let whitespace = grapheme.chars().all(char::is_whitespace);
-            clusters.push((grapheme, char_end, whitespace));
+            clusters.push((char_end, whitespace, advance));
         }
         let mut rows = Vec::new();
         let mut start = 0usize;
@@ -232,8 +447,7 @@ impl TextMetrics {
             let mut x = 0.0f32;
             let mut fit = start;
             while fit < clusters.len() {
-                let (grapheme, _, _) = clusters[fit];
-                let advance = self.advance_at(x, grapheme, tab_width, source);
+                let advance = self.advance_of(x, clusters[fit].2, tab_width);
                 if fit > start && x + advance > available + EPSILON {
                     break;
                 }
@@ -244,16 +458,16 @@ impl TextMetrics {
                 (start + 1..=fit)
                     .rev()
                     .find(|&boundary| {
-                        clusters[boundary - 1].2
-                            && !clusters[boundary].2
-                            && clusters[start..boundary].iter().any(|c| !c.2)
+                        clusters[boundary - 1].1
+                            && !clusters[boundary].1
+                            && clusters[start..boundary].iter().any(|c| !c.1)
                     })
                     .unwrap_or(fit)
             } else {
                 fit
             };
-            let start_char = if start == 0 { 0 } else { clusters[start - 1].1 };
-            rows.push((start_char, clusters[end - 1].1));
+            let start_char = if start == 0 { 0 } else { clusters[start - 1].0 };
+            rows.push((start_char, clusters[end - 1].0));
             start = end;
         }
         rows
@@ -261,6 +475,7 @@ impl TextMetrics {
 
     /// Character column in `text` whose caret position is nearest to
     /// `target_x` pixels from the start of the line.
+    #[cfg(test)]
     pub(crate) fn char_col_at_x(
         &mut self,
         text: &str,
@@ -268,11 +483,24 @@ impl TextMetrics {
         tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> usize {
+        self.char_col_at_x_styled(text, target_x, tab_width, &[], source)
+    }
+
+    /// Character column nearest to `target_x` using styled advances.
+    pub(crate) fn char_col_at_x_styled(
+        &mut self,
+        text: &str,
+        target_x: f32,
+        tab_width: usize,
+        spans: &[StyleSpan],
+        source: &mut impl GraphemeWidthSource,
+    ) -> usize {
         let target = sanitize_width(target_x);
+        let advances = self.styled_advances(text, spans, source);
         let mut x = 0.0f32;
         let mut chars_seen = 0usize;
-        for grapheme in text.graphemes(true) {
-            let advance = self.advance_at(x, grapheme, tab_width, source);
+        for (grapheme, advance) in text.graphemes(true).zip(advances) {
+            let advance = self.advance_of(x, advance, tab_width);
             let next = x + advance;
             if target < (x + next) * 0.5 {
                 return chars_seen;
@@ -286,6 +514,7 @@ impl TextMetrics {
     /// Caret x offset and the advance of the caret's grapheme for `char_col`
     /// (0-based character column). `char_col` at the line end returns the line
     /// width and one space advance.
+    #[cfg(test)]
     pub(crate) fn caret_geometry(
         &mut self,
         text: &str,
@@ -293,11 +522,24 @@ impl TextMetrics {
         tab_width: usize,
         source: &mut impl GraphemeWidthSource,
     ) -> (f32, f32) {
+        self.caret_geometry_styled(text, char_col, tab_width, &[], source)
+    }
+
+    /// Caret x offset and grapheme advance using styled advances.
+    pub(crate) fn caret_geometry_styled(
+        &mut self,
+        text: &str,
+        char_col: usize,
+        tab_width: usize,
+        spans: &[StyleSpan],
+        source: &mut impl GraphemeWidthSource,
+    ) -> (f32, f32) {
+        let advances = self.styled_advances(text, spans, source);
         let mut x = 0.0;
         let mut chars_seen = 0usize;
-        for grapheme in text.graphemes(true) {
+        for (grapheme, advance) in text.graphemes(true).zip(advances) {
             let char_len = grapheme.chars().count();
-            let advance = self.advance_at(x, grapheme, tab_width, source);
+            let advance = self.advance_of(x, advance, tab_width);
             if char_col <= chars_seen || char_col < chars_seen + char_len {
                 return (x, advance);
             }
@@ -434,6 +676,9 @@ pub(crate) struct LineWidthKey {
     pub(crate) font_family: String,
     pub(crate) font_size_bits: u32,
     pub(crate) tab_width: usize,
+    /// Revision of the language/UDL/style overrides that select bold/italic
+    /// runs.
+    pub(crate) style_rev: u64,
 }
 
 impl LineWidthKey {
@@ -442,12 +687,14 @@ impl LineWidthKey {
         font_family: impl Into<String>,
         font_size: f32,
         tab_width: usize,
+        style_rev: u64,
     ) -> Self {
         Self {
             version,
             font_family: font_family.into(),
             font_size_bits: font_size.to_bits(),
             tab_width,
+            style_rev,
         }
     }
 }
@@ -455,9 +702,9 @@ impl LineWidthKey {
 /// Identity of the measured visual-row wrap cache.
 ///
 /// Wrapped rows depend on the document version, viewport text width, font
-/// family and effective size (including zoom), tab setting, word-wrap mode and
-/// fold state. When wrapping is off the width is ignored because every visible
-/// line is one visual row.
+/// family and effective size (including zoom), tab setting, word-wrap mode,
+/// fold state and the syntax-style revision (bold/italic runs). When wrapping
+/// is off the width is ignored because every visible line is one visual row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WrapKey {
     pub(crate) version: u64,
@@ -467,9 +714,11 @@ pub(crate) struct WrapKey {
     pub(crate) tab_width: usize,
     pub(crate) word_wrap: bool,
     pub(crate) fold_rev: u64,
+    pub(crate) style_rev: u64,
 }
 
 impl WrapKey {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         version: u64,
         available_width: f32,
@@ -478,6 +727,7 @@ impl WrapKey {
         tab_width: usize,
         word_wrap: bool,
         fold_rev: u64,
+        style_rev: u64,
     ) -> Self {
         let width = if word_wrap {
             sanitize_width(available_width)
@@ -497,6 +747,7 @@ impl WrapKey {
             tab_width,
             word_wrap,
             fold_rev,
+            style_rev,
         }
     }
 
@@ -510,6 +761,7 @@ impl WrapKey {
             && self.tab_width == other.tab_width
             && self.word_wrap == other.word_wrap
             && self.fold_rev == other.fold_rev
+            && self.style_rev == other.style_rev
     }
 }
 
@@ -541,6 +793,7 @@ pub(crate) fn can_incrementally_update_line_widths(
         && cache.key.font_family == key.font_family
         && cache.key.font_size_bits == key.font_size_bits
         && cache.key.tab_width == key.tab_width
+        && cache.key.style_rev == key.style_rev
         && cache.key.version.wrapping_add(1) == key.version
 }
 
@@ -861,7 +1114,7 @@ mod tests {
         let mut measured = Vec::new();
         let widths = [10.0, 50.0, 20.0];
         let mut cache =
-            LineWidthCache::new(LineWidthKey::new(1, "monospace", 14.0, 4), 3, |line| {
+            LineWidthCache::new(LineWidthKey::new(1, "monospace", 14.0, 4, 0), 3, |line| {
                 measured.push(line);
                 widths[line]
             });
@@ -898,45 +1151,45 @@ mod tests {
     }
     #[test]
     fn incremental_line_width_reuse_requires_single_version_step() {
-        let key = LineWidthKey::new(10, "TestFont", 14.0, 4);
+        let key = LineWidthKey::new(10, "TestFont", 14.0, 4, 0);
         let cache = LineWidthCache::new(key.clone(), 2, |line| (line + 1) as f32 * 10.0);
         assert!(can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 14.0, 4),
+            &LineWidthKey::new(11, "TestFont", 14.0, 4, 0),
             2
         ));
         // A version jump (macro playback / multiple edits) must re-measure all.
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(12, "TestFont", 14.0, 4),
+            &LineWidthKey::new(12, "TestFont", 14.0, 4, 0),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "OtherFont", 14.0, 4),
+            &LineWidthKey::new(11, "OtherFont", 14.0, 4, 0),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 16.0, 4),
+            &LineWidthKey::new(11, "TestFont", 16.0, 4, 0),
             2
         ));
         // Tab width changes must invalidate cached line widths.
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 14.0, 8),
+            &LineWidthKey::new(11, "TestFont", 14.0, 8, 0),
             2
         ));
         assert!(!can_incrementally_update_line_widths(
             &cache,
-            &LineWidthKey::new(11, "TestFont", 14.0, 4),
+            &LineWidthKey::new(11, "TestFont", 14.0, 4, 0),
             3
         ));
     }
 
     #[test]
     fn update_range_keeps_max_correct_when_max_line_changes() {
-        let key = LineWidthKey::new(1, "TestFont", 14.0, 4);
+        let key = LineWidthKey::new(1, "TestFont", 14.0, 4, 0);
         let widths = [10.0f32, 50.0, 20.0];
         let mut cache = LineWidthCache::new(key, 3, |line| widths[line]);
         let mut replacements = [10.0f32, 5.0, 20.0];
@@ -1087,40 +1340,61 @@ mod tests {
 
     #[test]
     fn wrap_cache_key_invalidates_on_layout_changes() {
-        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0);
+        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0, 0);
         assert!(wrap_cache_is_current(Some(&base), &base));
         assert!(!wrap_cache_is_current(None, &base));
         // Document version.
         let other = base.clone();
-        assert_ne!(WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0), other);
+        assert_ne!(
+            WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0, 0),
+            other
+        );
         // Available width.
-        assert_ne!(WrapKey::new(1, 250.0, "TestFont", 14.0, 4, true, 0), base);
+        assert_ne!(
+            WrapKey::new(1, 250.0, "TestFont", 14.0, 4, true, 0, 0),
+            base
+        );
         // Font family.
-        assert_ne!(WrapKey::new(1, 200.0, "OtherFont", 14.0, 4, true, 0), base);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "OtherFont", 14.0, 4, true, 0, 0),
+            base
+        );
         // Font size / zoom.
-        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 16.0, 4, true, 0), base);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "TestFont", 16.0, 4, true, 0, 0),
+            base
+        );
         // Tab setting.
-        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 8, true, 0), base);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "TestFont", 14.0, 8, true, 0, 0),
+            base
+        );
         // Wrap mode.
-        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0), base);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0, 0),
+            base
+        );
         // Fold revision.
-        assert_ne!(WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 1), base);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 1, 0),
+            base
+        );
         // When wrapping is off, width changes keep the cached layout valid.
-        let unwrapped = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0);
-        let resized = WrapKey::new(1, 300.0, "TestFont", 14.0, 4, false, 0);
+        let unwrapped = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0, 0);
+        let resized = WrapKey::new(1, 300.0, "TestFont", 14.0, 4, false, 0, 0);
         assert!(wrap_cache_is_current(Some(&unwrapped), &resized));
     }
 
     #[test]
     fn wrap_key_same_layout_ignores_only_document_version() {
-        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0);
-        assert!(base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 250.0, "TestFont", 14.0, 4, true, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "OtherFont", 14.0, 4, true, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 16.0, 4, true, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 8, true, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, false, 0)));
-        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 1)));
+        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0, 0);
+        assert!(base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 250.0, "TestFont", 14.0, 4, true, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "OtherFont", 14.0, 4, true, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 16.0, 4, true, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 8, true, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, false, 0, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 1, 0)));
     }
     #[test]
     fn digit_label_width_uses_measured_digit_advances() {
@@ -1295,5 +1569,328 @@ mod tests {
         approx(metrics.space_width(), 1.0);
         assert!(metrics.digit_label_width("12").is_finite());
         assert!(edge_line_x(80, metrics.space_width()).is_finite());
+    }
+
+    fn style_bits(style: GlyphStyle) -> u8 {
+        u8::from(style.bold) | (u8::from(style.italic) << 1)
+    }
+
+    struct StyledSource {
+        normal: HashMap<&'static str, f32>,
+        bold: HashMap<&'static str, f32>,
+        italic: HashMap<&'static str, f32>,
+        shaped: HashMap<(String, u8), Vec<f32>>,
+        grapheme_calls: HashMap<(String, u8), usize>,
+        shaped_calls: HashMap<(String, u8), usize>,
+    }
+
+    impl StyledSource {
+        fn new() -> Self {
+            Self {
+                normal: HashMap::new(),
+                bold: HashMap::new(),
+                italic: HashMap::new(),
+                shaped: HashMap::new(),
+                grapheme_calls: HashMap::new(),
+                shaped_calls: HashMap::new(),
+            }
+        }
+
+        fn normal(mut self, entries: &[(&'static str, f32)]) -> Self {
+            self.normal.extend(entries.iter().copied());
+            self
+        }
+
+        fn bold(mut self, entries: &[(&'static str, f32)]) -> Self {
+            self.bold.extend(entries.iter().copied());
+            self
+        }
+
+        fn italic(mut self, entries: &[(&'static str, f32)]) -> Self {
+            self.italic.extend(entries.iter().copied());
+            self
+        }
+
+        fn shaped(mut self, text: &str, style: GlyphStyle, advances: &[f32]) -> Self {
+            self.shaped
+                .insert((text.to_owned(), style_bits(style)), advances.to_vec());
+            self
+        }
+
+        fn shaped_calls(&self, text: &str, style: GlyphStyle) -> usize {
+            self.shaped_calls
+                .get(&(text.to_owned(), style_bits(style)))
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    impl GraphemeWidthSource for StyledSource {
+        fn grapheme_width(&mut self, grapheme: &str) -> f32 {
+            self.styled_grapheme_width(grapheme, GlyphStyle::NORMAL)
+        }
+
+        fn styled_grapheme_width(&mut self, grapheme: &str, style: GlyphStyle) -> f32 {
+            *self
+                .grapheme_calls
+                .entry((grapheme.to_owned(), style_bits(style)))
+                .or_default() += 1;
+            let table = if style.bold {
+                &self.bold
+            } else if style.italic {
+                &self.italic
+            } else {
+                &self.normal
+            };
+            table
+                .get(grapheme)
+                .or_else(|| self.normal.get(grapheme))
+                .copied()
+                .unwrap_or(0.0)
+        }
+
+        fn shaped_run_advances(&mut self, text: &str, style: GlyphStyle) -> Option<Vec<f32>> {
+            *self
+                .shaped_calls
+                .entry((text.to_owned(), style_bits(style)))
+                .or_default() += 1;
+            self.shaped
+                .get(&(text.to_owned(), style_bits(style)))
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn styled_measurements_reflect_bold_and_italic_widths() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = StyledSource::new()
+            .normal(&[("a", 8.0), ("b", 8.0), (" ", 8.0)])
+            .bold(&[("b", 12.0), (" ", 9.0)])
+            .italic(&[("a", 7.0), ("b", 9.0)]);
+        let bold_b = [StyleSpan {
+            start: 1,
+            end: 3,
+            style: GlyphStyle {
+                bold: true,
+                italic: false,
+            },
+        }];
+        let italic_a = [StyleSpan {
+            start: 0,
+            end: 1,
+            style: GlyphStyle {
+                bold: false,
+                italic: true,
+            },
+        }];
+
+        // "abb": 8 + 12 + 12 = 32 with bold "bb", 24 unstyle.
+        approx(
+            metrics.measure_line_styled("abb", 4, &bold_b, &mut source),
+            32.0,
+        );
+        approx(metrics.measure_line("abb", 4, &mut source), 24.0);
+        approx(
+            metrics.measure_line_styled("ab", 4, &italic_a, &mut source),
+            15.0,
+        );
+
+        // Caret x and midpoint hit-testing use the same styled advances:
+        // boundaries at 0, 8, 20, 32.
+        let (x, advance) = metrics.caret_geometry_styled("abb", 2, 4, &bold_b, &mut source);
+        approx(x, 20.0);
+        approx(advance, 12.0);
+        assert_eq!(
+            metrics.char_col_at_x_styled("abb", 15.0, 4, &bold_b, &mut source),
+            2
+        );
+
+        // At 28px the bold "bb" (24 + 8 = 32) must wrap after "ab", while the
+        // unstyled line (24px) fits on one row.
+        assert_eq!(
+            metrics.wrap_line_styled("abb", 28.0, 4, &bold_b, &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("abb", 28.0, 4, &[], &mut source),
+            vec![(0, 3)]
+        );
+        // Styles keep independent grapheme caches: "b" normal and bold each
+        // were measured once despite repeated use.
+        assert_eq!(
+            source
+                .grapheme_calls
+                .get(&(
+                    "b".to_owned(),
+                    style_bits(GlyphStyle {
+                        bold: true,
+                        italic: false,
+                    })
+                ))
+                .copied(),
+            Some(1)
+        );
+        assert_eq!(
+            source.grapheme_calls.get(&("b".to_owned(), 0)).copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn styled_wrap_and_caret_honor_both_tab_width_and_emphasis() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = StyledSource::new()
+            .normal(&[("a", 8.0), ("b", 8.0), ("c", 8.0)])
+            .bold(&[("b", 12.0), ("c", 12.0)]);
+        let bold_bc = [StyleSpan {
+            start: 2,
+            end: 4,
+            style: GlyphStyle {
+                bold: true,
+                italic: false,
+            },
+        }];
+        // Text "a\tb c": tab width 4 advances 8 -> 32; bold b/c are 12 each.
+        // At width 4 total = 32 + 12 + 12 = 56; at width 2 total = 32 + 12 + 12 = 56 too.
+        approx(
+            metrics.measure_line_styled("a\tbc", 4, &bold_bc, &mut source),
+            56.0,
+        );
+        approx(
+            metrics.measure_line_styled("a\tbc", 8, &bold_bc, &mut source),
+            88.0,
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("a\tbc", 50.0, 4, &bold_bc, &mut source),
+            vec![(0, 2), (2, 4)]
+        );
+        let (x, advance) = metrics.caret_geometry_styled("a\tbc", 3, 4, &bold_bc, &mut source);
+        approx(x, 44.0);
+        approx(advance, 12.0);
+    }
+
+    #[test]
+    fn shaped_runs_capture_kerning_and_ligatures_and_cache_results() {
+        let mut metrics = TextMetrics::new(5.0, 6.0);
+        let mut source = StyledSource::new()
+            .normal(&[("f", 7.0), ("i", 7.0)])
+            .shaped("fi", GlyphStyle::NORMAL, &[10.0, 0.0]);
+
+        // The "fi" ligature advances 10px as one glyph, not 7 + 7.
+        approx(metrics.measure_line("fi", 4, &mut source), 10.0);
+        approx(metrics.measure_line("fi", 4, &mut source), 10.0);
+        assert_eq!(
+            source.shaped_calls("fi", GlyphStyle::NORMAL),
+            1,
+            "shaped run cache should avoid re-shaping unchanged text"
+        );
+
+        // A 12px row keeps both glyphs of the 10px ligature.
+        assert_eq!(metrics.wrap_line("fi", 12.0, 4, &mut source), vec![(0, 2)]);
+        // The last grapheme of the ligature occupies the remaining advance.
+        let (x, advance) = metrics.caret_geometry("fi", 1, 4, &mut source);
+        approx(x, 10.0);
+        approx(advance, 0.0);
+        let (x, advance) = metrics.caret_geometry("fi", 2, 4, &mut source);
+        approx(x, 10.0);
+        approx(advance, 5.0);
+        assert_eq!(metrics.char_col_at_x("fi", 11.0, 4, &mut source), 2);
+
+        // Bold is shaped separately and falls back to per-glyph advances when
+        // the source has no shaped run for that style.
+        let bold = [StyleSpan {
+            start: 0,
+            end: 2,
+            style: GlyphStyle {
+                bold: true,
+                italic: false,
+            },
+        }];
+        approx(
+            metrics.measure_line_styled("fi", 4, &bold, &mut source),
+            14.0,
+        );
+        assert_eq!(
+            source.shaped_calls(
+                "fi",
+                GlyphStyle {
+                    bold: true,
+                    italic: false
+                }
+            ),
+            1
+        );
+
+        // Reconfiguring the font drops the shaped-run cache.
+        metrics.configure(5.0, 6.0);
+        approx(metrics.measure_line("fi", 4, &mut source), 10.0);
+        assert_eq!(source.shaped_calls("fi", GlyphStyle::NORMAL), 2);
+    }
+
+    #[test]
+    fn slice_style_spans_clips_and_rebases_char_offsets() {
+        let bold = GlyphStyle {
+            bold: true,
+            italic: false,
+        };
+        let italic = GlyphStyle {
+            bold: false,
+            italic: true,
+        };
+        let spans = [
+            StyleSpan {
+                start: 1,
+                end: 4,
+                style: bold,
+            },
+            StyleSpan {
+                start: 5,
+                end: 8,
+                style: italic,
+            },
+        ];
+        assert_eq!(
+            slice_style_spans(&spans, 2, 6),
+            vec![
+                StyleSpan {
+                    start: 0,
+                    end: 2,
+                    style: bold,
+                },
+                StyleSpan {
+                    start: 3,
+                    end: 4,
+                    style: italic,
+                },
+            ]
+        );
+        assert!(slice_style_spans(&spans, 4, 4).is_empty());
+        assert!(slice_style_spans(&spans, 10, 12).is_empty());
+    }
+
+    #[test]
+    fn cache_keys_invalidate_on_style_revision_changes() {
+        let key = LineWidthKey::new(10, "TestFont", 14.0, 4, 0);
+        let cache = LineWidthCache::new(key, 2, |line| (line + 1) as f32 * 10.0);
+        assert!(!can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 14.0, 4, 1),
+            2
+        ));
+        assert!(can_incrementally_update_line_widths(
+            &cache,
+            &LineWidthKey::new(11, "TestFont", 14.0, 4, 0),
+            2
+        ));
+        assert_ne!(
+            LineWidthKey::new(10, "TestFont", 14.0, 4, 1),
+            LineWidthKey::new(10, "TestFont", 14.0, 4, 0)
+        );
+        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0, 0);
+        assert_ne!(
+            WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0, 1),
+            base
+        );
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0, 1)));
     }
 }
