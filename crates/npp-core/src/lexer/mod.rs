@@ -1251,6 +1251,14 @@ pub struct LexState {
     /// tentative multi-line compound key (`[a,`), so a closing line without
     /// `:` can downgrade it to a value sequence.
     pub yaml_tentative_flow_key: bool,
+    /// YAML: whether the active multi-line quoted scalar is a value-side
+    /// string (`STRING`) rather than a key token (`IDENTIFIER`).
+    pub yaml_string_is_value: bool,
+    /// YAML: number of following lines inspected by
+    /// [`Lexer::tokenize_line_with_lookahead`] when resolving whether a
+    /// block-level open flow sequence is a mapping key or a value (0 when no
+    /// lookahead was used).
+    pub yaml_lookahead_span: u32,
     /// TOML: open `[` / `{` bracket and brace depth for multi-line arrays and
     /// inline tables, 0 outside them.
     pub toml_brace_depth: u8,
@@ -1394,6 +1402,8 @@ impl LexState {
         self.yaml_explicit_key = None;
         self.yaml_pending_value_indent = None;
         self.yaml_tentative_flow_key = false;
+        self.yaml_string_is_value = false;
+        self.yaml_lookahead_span = 0;
         self.toml_brace_depth = 0;
         self.toml_trim_indent = false;
         self.in_make_define = false;
@@ -1899,14 +1909,17 @@ impl Lexer {
     }
 
     /// Tokenize one line while consulting following lines for constructs
-    /// whose styling depends on future text (currently LaTeX command
-    /// optional arguments, mirroring Lexilla's document-wide `latexIsCmdOpt`).
+    /// whose styling depends on future text (LaTeX command optional arguments,
+    /// mirroring Lexilla's document-wide `latexIsCmdOpt`, and YAML block-level
+    /// multi-line flow sequences whose key/value role depends on the closing
+    /// line's `:` separator).
     ///
     /// `lookahead(offset)` returns the text of the `offset`-th line after
     /// `line` (0 is the next line), without line terminators, or `None` when
-    /// that line does not exist. For non-LaTeX lexers this is identical to
-    /// [`Self::tokenize_line`]. The returned [`LexState::latex_lookahead_span`]
-    /// records how many following lines influenced the result.
+    /// that line does not exist. For lexers without lookahead-dependent
+    /// constructs this is identical to [`Self::tokenize_line`]. The returned
+    /// [`LexState::latex_lookahead_span`] / [`LexState::yaml_lookahead_span`]
+    /// record how many following lines influenced the result.
     pub fn tokenize_line_with_lookahead<F>(
         &self,
         line: &str,
@@ -1916,10 +1929,10 @@ impl Lexer {
     where
         F: FnMut(usize) -> Option<String>,
     {
-        if matches!(self.kind, LexerKind::Latex) {
-            self.tokenize_latex(line, state, Some(&mut lookahead))
-        } else {
-            self.tokenize_line(line, state)
+        match self.kind {
+            LexerKind::Latex => self.tokenize_latex(line, state, Some(&mut lookahead)),
+            LexerKind::Yaml => self.tokenize_yaml_line(line, state, Some(&mut lookahead)),
+            _ => self.tokenize_line(line, state),
         }
     }
 
@@ -3633,7 +3646,18 @@ impl Lexer {
 
     /// Tokenize one line of YAML (keys, comments, quoted strings, block
     /// scalars, anchors, document markers, and plain/typed scalar values).
-    fn tokenize_yaml(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+    fn tokenize_yaml(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
+        self.tokenize_yaml_line(line, state, None)
+    }
+
+    /// Tokenize one YAML line with optional lookahead over following lines.
+    fn tokenize_yaml_line(
+        &self,
+        line: &str,
+        mut state: LexState,
+        mut lookahead: Option<&mut dyn FnMut(usize) -> Option<String>>,
+    ) -> (Vec<Token>, LexState) {
+        state.yaml_lookahead_span = 0;
         let chars: Vec<char> = line.chars().collect();
         let end = chars
             .iter()
@@ -3646,15 +3670,16 @@ impl Lexer {
             let in_explicit_key = state.yaml_explicit_key.is_some();
             let (token_end, closed) = scan_yaml_quote_body(&chars, 0, quote, end);
             if token_end > 0 {
-                let kind = if in_explicit_key {
-                    TokenKind::Identifier
-                } else {
+                let kind = if state.yaml_string_is_value || !in_explicit_key {
                     TokenKind::String
+                } else {
+                    TokenKind::Identifier
                 };
                 tokens.push(Token::new(0, token_end, kind));
             }
             if closed {
                 state.in_string = None;
+                state.yaml_string_is_value = false;
                 scan_yaml_inline(
                     &self.keywords,
                     &chars,
@@ -3938,9 +3963,24 @@ impl Lexer {
                 &mut tokens,
             );
         } else {
-            let key_flow_candidate = !value_node && yaml_block_flow_key_candidate(&chars, i, end);
-            if key_flow_candidate {
-                state.yaml_tentative_flow_key = true;
+            let key_flow_start = if value_node {
+                None
+            } else {
+                yaml_block_flow_key_start(&chars, i, end)
+            };
+            let mut key_flow_candidate = key_flow_start.is_some();
+            if let Some(root_start) = key_flow_start {
+                if let Some(callback) = lookahead.as_mut() {
+                    let (decision, span) =
+                        yaml_flow_lookahead_decision(&chars, root_start, end, &mut **callback);
+                    state.yaml_lookahead_span = span;
+                    if let Some(is_key) = decision {
+                        key_flow_candidate = is_key;
+                    }
+                }
+                if key_flow_candidate {
+                    state.yaml_tentative_flow_key = true;
+                }
             }
             scan_yaml_inline(
                 &self.keywords,
@@ -15569,6 +15609,7 @@ fn scan_yaml_explicit_key(
         tokens.push(Token::new(i, j, kind));
         if !closed {
             state.in_string = Some(c);
+            state.yaml_string_is_value = kind == TokenKind::String;
             return;
         }
         let mut k = j;
@@ -15855,16 +15896,17 @@ fn yaml_flow_line_closes_root_without_separator(
     false
 }
 
-/// Whether the block node at `start` begins an unclosed flow sequence that can
-/// act as a multi-line mapping key (`[a,\n b]: c`).
-fn yaml_block_flow_key_candidate(chars: &[char], start: usize, end: usize) -> bool {
+/// Return the index of the `[` when the block node at `start` begins an
+/// unclosed flow sequence that can act as a multi-line mapping key
+/// (`[a,\n b]: c`).
+fn yaml_block_flow_key_start(chars: &[char], start: usize, end: usize) -> Option<usize> {
     let mut i = start;
     loop {
         while i < end && matches!(chars[i], ' ' | '\t') {
             i += 1;
         }
         if i >= end {
-            return false;
+            return None;
         }
         match chars[i] {
             '!' => i = scan_yaml_tag(chars, i, end),
@@ -15877,7 +15919,105 @@ fn yaml_block_flow_key_candidate(chars: &[char], start: usize, end: usize) -> bo
             _ => break,
         }
     }
-    chars[i] == '[' && !yaml_flow_collection_closes_on_line(chars, i, end)
+    (i < end && chars[i] == '[' && !yaml_flow_collection_closes_on_line(chars, i, end)).then_some(i)
+}
+
+/// Maximum number of following lines inspected when resolving whether a
+/// block-level open flow collection is a mapping key.
+const YAML_FLOW_LOOKAHEAD_MAX_LINES: usize = 256;
+
+/// Scan one line inside an open flow collection, updating bracket depth and
+/// quote state. Returns the index of the character that closes the root
+/// collection (`depth` reaches 0), if any.
+fn scan_yaml_flow_lookahead_line(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    depth: &mut usize,
+    quote: &mut Option<char>,
+) -> Option<usize> {
+    let mut i = start;
+    while i < end {
+        let ch = chars[i];
+        if let Some(q) = *quote {
+            if q == '"' {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if ch == '"' {
+                    *quote = None;
+                }
+            } else if ch == '\'' {
+                if i + 1 < end && chars[i + 1] == '\'' {
+                    i += 2;
+                    continue;
+                }
+                *quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#' && (i == start || chars[i - 1].is_whitespace()) {
+            break;
+        }
+        match ch {
+            '"' | '\'' => *quote = Some(ch),
+            '[' | '{' => *depth += 1,
+            ']' | '}' => {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Whether a root flow collection closing at `close` is followed by a
+/// mapping-key `:` separator on the same line.
+fn yaml_flow_close_has_separator(chars: &[char], close: usize, end: usize) -> bool {
+    let mut j = close + 1;
+    while j < end && matches!(chars[j], ' ' | '\t' | '\r' | '\n') {
+        j += 1;
+    }
+    j < end && chars[j] == ':' && yaml_colon_ends_token(chars, j, end)
+}
+
+/// Resolve a block-level open flow sequence as a key when its root closing
+/// line is followed by `:`, or as a value otherwise. Returns the decision (if
+/// the collection closed within the lookahead limit) and the number of
+/// following lines inspected.
+fn yaml_flow_lookahead_decision(
+    chars: &[char],
+    root_start: usize,
+    end: usize,
+    lookahead: &mut dyn FnMut(usize) -> Option<String>,
+) -> (Option<bool>, u32) {
+    let mut depth = 0usize;
+    let mut quote = None;
+    if let Some(close) =
+        scan_yaml_flow_lookahead_line(chars, root_start, end, &mut depth, &mut quote)
+    {
+        return (Some(yaml_flow_close_has_separator(chars, close, end)), 0);
+    }
+    for offset in 0..YAML_FLOW_LOOKAHEAD_MAX_LINES {
+        let Some(next) = lookahead(offset) else {
+            return (None, (offset + 1) as u32);
+        };
+        let line: Vec<char> = next.trim_end_matches(['\r', '\n']).chars().collect();
+        let line_end = line.len();
+        if let Some(close) =
+            scan_yaml_flow_lookahead_line(&line, 0, line_end, &mut depth, &mut quote)
+        {
+            let is_key = yaml_flow_close_has_separator(&line, close, line_end);
+            return (Some(is_key), (offset + 1) as u32);
+        }
+    }
+    (None, YAML_FLOW_LOOKAHEAD_MAX_LINES as u32)
 }
 
 /// Tokenize a YAML value / scalar region `chars[start..end]`.
@@ -15942,6 +16082,7 @@ fn scan_yaml_inline(
                 i = j;
                 if !closed {
                     state.in_string = Some(c);
+                    state.yaml_string_is_value = kind == TokenKind::String;
                     break;
                 }
                 continue;
@@ -24456,6 +24597,203 @@ mod tests {
     }
 
     #[test]
+    fn yaml_explicit_key_nested_value_quoted_multiline() {
+        let yaml = lexer("yaml");
+
+        // Quoted value of a nested mapping inside the explicit key body keeps
+        // STRING classification across continuation lines.
+        let (_, state) = yaml.tokenize_line("?", LexState::default());
+        let (tokens, state) = yaml.tokenize_line("  a: \"first line", state);
+        assert_eq!(
+            token_texts("  a: \"first line", &tokens),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "\"first line".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, Some('"'));
+        assert!(state.yaml_string_is_value);
+        let (tokens, state) = yaml.tokenize_line("     second # not comment\" # done", state);
+        assert_eq!(
+            token_texts("     second # not comment\" # done", &tokens),
+            vec![
+                (TokenKind::String, "     second # not comment\"".to_string()),
+                (TokenKind::Comment, "# done".to_string()),
+            ]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.yaml_string_is_value);
+        let (tokens, state) = yaml.tokenize_line(": result", state);
+        assert_eq!(
+            token_texts(": result", &tokens),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "result".to_string()),
+            ]
+        );
+        assert_eq!(state.yaml_explicit_key, None);
+
+        // Quoted value below an empty nested mapping key (`value_node`).
+        let (_, state) = yaml.tokenize_line("?", LexState::default());
+        let (_, state) = yaml.tokenize_line("  key:", state);
+        let (tokens, state) = yaml.tokenize_line("    \"first line", state);
+        assert_eq!(
+            token_texts("    \"first line", &tokens),
+            vec![(TokenKind::String, "\"first line".to_string())]
+        );
+        assert!(state.yaml_string_is_value);
+        let (tokens, state) = yaml.tokenize_line("     second line\"", state);
+        assert_eq!(
+            token_texts("     second line\"", &tokens),
+            vec![(TokenKind::String, "     second line\"".to_string())]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.yaml_string_is_value);
+
+        // A multi-line quoted key at the top of the explicit key body stays
+        // IDENTIFIER.
+        let (tokens, state) = yaml.tokenize_line("? \"multi", LexState::default());
+        assert_eq!(
+            token_texts("? \"multi", &tokens),
+            vec![
+                (TokenKind::Operator, "?".to_string()),
+                (TokenKind::Identifier, "\"multi".to_string()),
+            ]
+        );
+        assert!(!state.yaml_string_is_value);
+        let (tokens, state) = yaml.tokenize_line("  key\"", state);
+        assert_eq!(
+            token_texts("  key\"", &tokens),
+            vec![(TokenKind::Identifier, "  key\"".to_string())]
+        );
+        assert_eq!(state.in_string, None);
+        assert!(!state.yaml_string_is_value);
+    }
+
+    #[test]
+    fn yaml_block_flow_sequence_value_lookahead() {
+        let yaml = lexer("yaml");
+        let lex_lines = |lines: &[&str]| -> Vec<(Vec<(TokenKind, String)>, LexState)> {
+            let mut state = LexState::default();
+            let mut out = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
+                let (tokens, next) = yaml.tokenize_line_with_lookahead(line, state, |offset| {
+                    lines.get(index + 1 + offset).map(|s| (*s).to_string())
+                });
+                out.push((token_texts(line, &tokens), next.clone()));
+                state = next;
+            }
+            out
+        };
+
+        // Standalone block-leading multi-line flow sequence value: lookahead
+        // resolves the start line as a value sequence, so entries on the start
+        // and intermediate lines are STRING rather than IDENTIFIER.
+        let result = lex_lines(&["[a,", " b,", " c] # note"]);
+        assert_eq!(
+            result[0].0,
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::String, "a".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert_eq!(result[0].1.yaml_flow_stack, vec![YamlFlowContext::Sequence]);
+        assert!(!result[0].1.yaml_tentative_flow_key);
+        assert_eq!(result[0].1.yaml_lookahead_span, 2);
+        assert_eq!(
+            result[1].0,
+            vec![
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert_eq!(result[1].1.yaml_lookahead_span, 0);
+        assert_eq!(
+            result[2].0,
+            vec![
+                (TokenKind::String, "c".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Comment, "# note".to_string()),
+            ]
+        );
+        assert!(result[2].1.yaml_flow_stack.is_empty());
+
+        // A block-level multi-line flow sequence key keeps key classification
+        // when the closing line is followed by `:`.
+        let result = lex_lines(&["[a,", " b,", " c]: value"]);
+        assert_eq!(
+            result[0].0,
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert_eq!(
+            result[0].1.yaml_flow_stack,
+            vec![YamlFlowContext::KeySequence]
+        );
+        assert_eq!(result[0].1.yaml_lookahead_span, 2);
+        assert_eq!(
+            result[1].0,
+            vec![
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert_eq!(
+            result[2].0,
+            vec![
+                (TokenKind::Identifier, "c".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::String, "value".to_string()),
+            ]
+        );
+        assert!(result[2].1.yaml_flow_stack.is_empty());
+        assert!(!result[2].1.yaml_tentative_flow_key);
+
+        // Sequence-item flow value and bracket-like text inside quotes/comments.
+        let result = lex_lines(&["- [\"a]\", # ]", "  b]"]);
+        assert_eq!(
+            result[0].0,
+            vec![
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::String, "\"a]\"".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Comment, "# ]".to_string()),
+            ]
+        );
+        assert_eq!(result[0].1.yaml_flow_stack, vec![YamlFlowContext::Sequence]);
+        assert_eq!(result[0].1.yaml_lookahead_span, 1);
+        assert_eq!(
+            result[1].0,
+            vec![
+                (TokenKind::String, "b".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+            ]
+        );
+
+        // EOF before the root closes: no decision, fall back to the tentative
+        // key heuristic and report the inspected span.
+        let result = lex_lines(&["[a,", " b"]);
+        assert_eq!(
+            result[0].0,
+            vec![
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+            ]
+        );
+        assert!(result[0].1.yaml_tentative_flow_key);
+        assert_eq!(result[0].1.yaml_lookahead_span, 2);
+        assert_eq!(result[1].0, vec![(TokenKind::Identifier, "b".to_string())]);
+    }
+
+    #[test]
     fn yaml_block_flow_value_vs_key_heuristic() {
         let yaml = lexer("yaml");
         // A mapping key with an empty inline value makes the following
@@ -24662,6 +25000,8 @@ mod tests {
             }),
             yaml_pending_value_indent: Some(2),
             yaml_tentative_flow_key: true,
+            yaml_string_is_value: true,
+            yaml_lookahead_span: 3,
             ..LexState::default()
         };
         state.reset_embedded_code_state();
@@ -24671,6 +25011,8 @@ mod tests {
         assert_eq!(state.yaml_explicit_key, None);
         assert_eq!(state.yaml_pending_value_indent, None);
         assert!(!state.yaml_tentative_flow_key);
+        assert!(!state.yaml_string_is_value);
+        assert_eq!(state.yaml_lookahead_span, 0);
     }
 
     #[test]

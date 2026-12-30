@@ -568,7 +568,8 @@ struct LexCache {
     /// the start of line `k + 1`). Line 0 starts from [`LexState::default`].
     states: Vec<LexState>,
     /// `(line, last_line)` pairs for cached lines whose tokenization consulted
-    /// later lines (LaTeX command optional-argument lookahead).
+    /// later lines (LaTeX command optional-argument and YAML flow-key
+    /// lookahead).
     lookahead_deps: Vec<(usize, usize)>,
 }
 
@@ -2577,8 +2578,9 @@ impl EditorView {
             let (tokens, next) = lexer.tokenize_line_with_lookahead(&line, state, |offset| {
                 editor_state.line(line_idx + 1 + offset)
             });
-            if next.latex_lookahead_span > 0 {
-                lookahead_deps.push((line_idx, line_idx + next.latex_lookahead_span as usize));
+            let lookahead_span = next.latex_lookahead_span.max(next.yaml_lookahead_span);
+            if lookahead_span > 0 {
+                lookahead_deps.push((line_idx, line_idx + lookahead_span as usize));
             }
             if line_idx >= first {
                 fresh[line_idx - first] = Some(tokens);
