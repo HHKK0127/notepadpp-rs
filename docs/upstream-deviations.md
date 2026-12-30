@@ -950,29 +950,50 @@
   `protected〜`endprotected 区間（既定色）、複数行 (* ... *) 属性（Attribute）を色分けする。
   TokenKind::CommentLineBang は VHDL と共有し style_names() を COMMENT LINE BANG へ
   解決させる（npp-ui::markdown_preview のフォールバック色も共有）。
+  keywords3〜keywords5 は上流ワードリスト順に type1 = wordlist 2 keywords3
+  （TokenKind::Type、SCE_V_WORD3 相当。同梱表に WORD3 style が無く keywordClass="type1" の
+  KEYWORD へフォールバック）、type2 = wordlist 3 keywords4（TokenKind::Type2、
+  SCE_V_USER 相当。style_names() に USER を追加して USER style へ解決）、type3 = wordlist 4
+  keywords5（コメント内の語だけを TokenKind::CommentDocKeyword に分割し、
+  SCE_V_COMMENT_WORD 相当。COMMENT WORD style が無く COMMENT へフォールバック）として
+  対応する。コード中の語は keywords / keywords2 / keywords3 / keywords4 の順に照合する。
   上流 LexVerilog の trackPreprocessor / updatePreprocessor 相当として、
   LexState::verilog_pp_state に条件コンパイルのネスト（ifdef / ifndef / elsif / else /
   endif、各レベルの選択済みフラグ）と define マクロ表（オブジェクト/関数ライクなマクロ、
-  引数、本体）、undef / undefineall を常時保持し、非アクティブ区間のトークンは
+  引数、本体）、undef / undefineall を保持し、非アクティブ区間のトークンは
   TokenKind::Inactive（INACTIVE、npp-ui::markdown_preview のフォールバック色にも追加）へ
   置き換える。アクティブな `define は行末 \ の継続行を LexState::verilog_pp_continuation
   でつなぎ、継続行の本体を値へ連結し、継続行中のバックチック語は新たな条件指令として扱わない。
   ifdef / ifndef / elsif / undef のオペランドはコメント（// / /*）より前の最初の
-  空白区切り語を採る。複数行状態は LexState の in_block_comment / verilog_attribute /
-  verilog_protected / verilog_after_dot / verilog_pp_state / verilog_pp_continuation に
-  保持し、reset_embedded_code_state でクリアする。
-  残差: 上流の折りたたみ（fold）、keywords3〜keywords5（WORD3 / USER / COMMENT WORD）、
-  レクサープロパティ（lexer.verilog.track.preprocessor / update.preprocessor /
-  portstyling / allupperkeywords）による切替、初期定義 wordlist 5（ppDefinitions）の
-  読み込みは未対応（追跡は常時有効）。同梱 verilog 表に STRING EOL / ATTRIBUTE / INACTIVE の
-  WordsStyle が無いため既定色へフォールバックする。上流の非アクティブは基本スタイルに
-  activeFlag（0x40）を付ける方式だが、本移植は基本種別を失う単一の Inactive にまとめる。
-  define は \ 継続行の本体を連結する（上流の GetRestOfLine は1行のみ）。
-  属性は上流 LexVerilog では特別扱いされないが、本移植では複数行対応の Attribute として
-  トークン化する。属性開始は直前の非空白が @ の感度リスト @(*) と空の (*) を除外し、
-  属性内文字列の *) では閉じない。演算子は上流同様に 1 文字ずつトークン化する。
-  数値は小数・指数（符号付き指数を含む）を上流（'.' や符号で NUMBER が終了）と異なり
-  1 つの NUMBER に統合する
+  空白区切り語を採る。レクサープロパティは Config::verilog_track_preprocessor /
+  verilog_update_preprocessor（既定 true。従来の常時追跡を維持するため、上流 LexVerilog の
+  既定 false と異なる）/ verilog_port_styling（既定 false）/ verilog_allupper_keywords
+  （既定 false）として lexer::set_verilog_*、config.json、config.xml の MISC 属性
+  verilogTrackPreprocessor / verilogUpdatePreprocessor / verilogPortStyling /
+  verilogAllUpperKeywords、設定 UI の settings.verilog_* に配線する。追跡無効時は条件追跡と
+  マクロ更新を行わず、更新無効時は条件追跡のみ初期定義で行う。ポートスタイリング有効時は
+  上流 LineState の kwInput / kwOutput / kwInout / kwDot を TokenKind::PortInput /
+  PortOutput / PortInout / PortConnect と LexState::verilog_port_style（VerilogPortStyle）で
+  再現し、input / output / inout 宣言は ; または . まで持続する（同梱表に専用 WordsStyle が
+  無いため INPUT / OUTPUT / INOUT は INSTRUCTION WORD、PORT CONNECT は IDENTIFIER へ
+  フォールバック）。allupperkeywords 有効時は keywords4 と同じ Type2 / USER へ分類する。
+  初期定義 wordlist 5（ppDefinitions）は既存プロジェクトの流儀に合わせて langs.model.xml の
+  type4 クラスに置き、NAME（値 "1"）/ NAME=VALUE / NAME(args)=VALUE を初期マクロとして
+  読み込む（同梱 Verilog モデルでは空）。複数行状態は LexState の in_block_comment /
+  verilog_attribute / verilog_protected / verilog_after_dot / verilog_pp_state /
+  verilog_pp_continuation / verilog_port_style に保持し、reset_embedded_code_state で
+  クリアする。npp-ui::markdown_preview のフォールバック色にも PortInput / PortOutput /
+  PortInout / PortConnect を追加する。
+  残差: 上流の折りたたみ（fold）と折りたたみ用プロパティ（lexer.verilog.fold.preprocessor.else
+  等）は未対応。同梱 verilog 表に STRING EOL / ATTRIBUTE / INACTIVE / INPUT / OUTPUT / INOUT /
+  PORT CONNECT / COMMENT WORD の WordsStyle が無いため既存スタイルまたは既定色へ
+  フォールバックする。上流の非アクティブは基本スタイルに activeFlag（0x40）を付ける方式だが、
+  本移植は基本種別を失う単一の Inactive にまとめる。define は \ 継続行の本体を連結する
+  （上流の GetRestOfLine は1行のみ）。属性は上流 LexVerilog では特別扱いされないが、
+  本移植では複数行対応の Attribute としてトークン化する。属性開始は直前の非空白が @ の
+  感度リスト @(*) と空の (*) を除外し、属性内文字列の *) では閉じない。演算子は上流同様に
+  1 文字ずつトークン化する。数値は小数・指数（符号付き指数を含む）を上流（'.' や符号で
+  NUMBER が終了）と異なり 1 つの NUMBER に統合する
 - SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs.rs の KIND_OVERRIDES で
   割り当て、CL_LIKE_OVERRIDES から sql を除外する。上流 LexSQL に従い、-- 行コメント
   （COMMENT LINE）、# 行コメント（常時有効の独自拡張 lexer.sql.numbersign.comment。
@@ -1058,9 +1079,11 @@
   VHDL は折りたたみを未対応とする（符号付き指数は上流同様に数値・演算子・数値へ分割）。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
-  Verilog は折りたたみ、レクサープロパティによるプリプロセッサ追跡の切替、wordlist 5 の
-  初期定義、STRING EOL / ATTRIBUTE / INACTIVE の専用 WordsStyle が同梱表に無いため既定色へ
-  フォールバックする。define は \ 継続行の本体を連結する（上流は1行のみ）。
+  Verilog は折りたたみと折りたたみ用プロパティを未対応とし、STRING EOL / ATTRIBUTE /
+  INACTIVE / INPUT / OUTPUT / INOUT / PORT CONNECT / COMMENT WORD の専用 WordsStyle が
+  同梱表に無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新の
+  既定値は従来動作維持のため上流 LexVerilog の false と異なり true。define は \ 継続行の
+  本体を連結する（上流は1行のみ）。
   SQL は折りたたみ（fold）のみ未対応（SQL*Plus キーワード、Doxygen コメント内キーワード、
   # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC

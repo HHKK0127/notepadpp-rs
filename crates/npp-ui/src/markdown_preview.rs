@@ -2938,6 +2938,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::EscapeChar => 0x8080FF,
         TokenKind::StringEol => 0x808080,
         TokenKind::Inactive => 0x808080,
+        TokenKind::PortInput | TokenKind::PortOutput | TokenKind::PortInout => 0x0000FF,
         TokenKind::Error => 0xCC0000,
         TokenKind::Table => 0x804000,
         TokenKind::Key => 0x0000FF,
@@ -2966,7 +2967,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Class => 0xFF0000,
         TokenKind::Id | TokenKind::Directive | TokenKind::Media => 0x0080FF,
         TokenKind::Variable => 0xDD9900,
-        TokenKind::Identifier | TokenKind::QuotedIdentifier => 0x8080C0,
+        TokenKind::Identifier | TokenKind::QuotedIdentifier | TokenKind::PortConnect => 0x8080C0,
         TokenKind::UnknownIdentifier | TokenKind::UnknownPseudo | TokenKind::Entity => default_rgb,
         TokenKind::QuestionMark => 0xFF0000,
         TokenKind::Substyle(_) => 0x3333FF,
@@ -4645,6 +4646,14 @@ mod tests {
         }
         assert_eq!(fallback_token_color(TokenKind::StringEol, 0), 0x808080);
         assert_eq!(fallback_token_color(TokenKind::Inactive, 0), 0x808080);
+        for kind in [
+            TokenKind::PortInput,
+            TokenKind::PortOutput,
+            TokenKind::PortInout,
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), 0x0000FF, "{kind:?}");
+        }
+        assert_eq!(fallback_token_color(TokenKind::PortConnect, 0), 0x8080C0);
         assert_eq!(
             fallback_token_color(TokenKind::DoubleQuoteString, 0),
             0x808080

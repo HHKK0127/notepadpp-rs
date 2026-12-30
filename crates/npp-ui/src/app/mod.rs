@@ -412,6 +412,10 @@ impl NotepadApp {
         npp_core::lexer::set_sql_backslash_escape(config.backslash_escape_sql);
         npp_core::lexer::set_matlab_octave_mode(config.matlab_octave_mode);
         npp_core::lexer::set_vb_multiline_strings(config.vb_multiline_strings);
+        npp_core::lexer::set_verilog_track_preprocessor(config.verilog_track_preprocessor);
+        npp_core::lexer::set_verilog_update_preprocessor(config.verilog_update_preprocessor);
+        npp_core::lexer::set_verilog_port_styling(config.verilog_port_styling);
+        npp_core::lexer::set_verilog_allupper_keywords(config.verilog_allupper_keywords);
         theme::apply(config.theme, system_is_dark(cx));
         settings_actions::apply_text_rendering_mode(config.editing_smooth_font, cx);
         let loc = load_localization(&config);

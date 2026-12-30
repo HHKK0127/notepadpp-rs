@@ -476,6 +476,22 @@ impl Localization {
                 "settings.vb_multiline_strings",
                 "Allow VB strings to continue over line ends",
             ),
+            (
+                "settings.verilog_track_preprocessor",
+                "Verilog: track preprocessor conditionals",
+            ),
+            (
+                "settings.verilog_update_preprocessor",
+                "Verilog: update preprocessor definitions",
+            ),
+            (
+                "settings.verilog_port_styling",
+                "Verilog: style input/output/inout ports",
+            ),
+            (
+                "settings.verilog_allupper_keywords",
+                "Verilog: style all-uppercase identifiers as keywords",
+            ),
             ("section.date_time", "Multi-Instance & Date"),
             (
                 "settings.date_time_reverse",

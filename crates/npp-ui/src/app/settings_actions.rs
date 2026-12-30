@@ -118,6 +118,10 @@ impl NotepadApp {
         npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
         npp_core::lexer::set_matlab_octave_mode(self.config.matlab_octave_mode);
         npp_core::lexer::set_vb_multiline_strings(self.config.vb_multiline_strings);
+        npp_core::lexer::set_verilog_track_preprocessor(self.config.verilog_track_preprocessor);
+        npp_core::lexer::set_verilog_update_preprocessor(self.config.verilog_update_preprocessor);
+        npp_core::lexer::set_verilog_port_styling(self.config.verilog_port_styling);
+        npp_core::lexer::set_verilog_allupper_keywords(self.config.verilog_allupper_keywords);
         apply_text_rendering_mode(self.config.editing_smooth_font, cx);
         let max_recent = self.config.max_recent_files.min(30);
         self.config.recent_files.truncate(max_recent);

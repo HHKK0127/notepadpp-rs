@@ -43,6 +43,18 @@ pub enum TokenKind {
     /// Code inside an inactive conditional-compilation branch
     /// (Verilog `` `ifdef `` / `` `ifndef ``).
     Inactive,
+    /// A Verilog `input` port keyword or a word in an input declaration
+    /// (`INPUT`, `lexer.verilog.portstyling`).
+    PortInput,
+    /// A Verilog `output` port keyword or a word in an output declaration
+    /// (`OUTPUT`, `lexer.verilog.portstyling`).
+    PortOutput,
+    /// A Verilog `inout` port keyword or a word in an inout declaration
+    /// (`INOUT`, `lexer.verilog.portstyling`).
+    PortInout,
+    /// A Verilog identifier after `.` when port styling is enabled
+    /// (`PORT CONNECT`, `lexer.verilog.portstyling`).
+    PortConnect,
     /// A numeric literal.
     Number,
     /// A string literal.
@@ -404,6 +416,8 @@ impl TokenKind {
                 "KEYWORD 3",
                 "TYPE WORD",
                 "KEYWORDS",
+                // Verilog `keywords4` / `allupperkeywords` (`SCE_V_USER`).
+                "USER",
             ],
             TokenKind::Type3 => &[
                 "DIRECTIVE OPERAND",
@@ -495,6 +509,10 @@ impl TokenKind {
             TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
             TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
             TokenKind::Inactive => &["INACTIVE"],
+            TokenKind::PortInput => &["INPUT", "INSTRUCTION WORD", "KEYWORD"],
+            TokenKind::PortOutput => &["OUTPUT", "INSTRUCTION WORD", "KEYWORD"],
+            TokenKind::PortInout => &["INOUT", "INSTRUCTION WORD", "KEYWORD"],
+            TokenKind::PortConnect => &["PORT CONNECT", "IDENTIFIER"],
             TokenKind::Number => &["NUMBER", "NUMBERS"],
             TokenKind::String => &[
                 "STRING",
@@ -643,7 +661,12 @@ impl TokenKind {
             TokenKind::StringL => &["STRING L"],
             TokenKind::StringR => &["STRING R"],
             TokenKind::CommentStream => &["COMMENT STREAM"],
-            TokenKind::CommentDocKeyword => &["COMMENT DOC KEYWORD", "COMMENT DOC"],
+            TokenKind::CommentDocKeyword => &[
+                "COMMENT DOC KEYWORD",
+                "COMMENT WORD",
+                "COMMENT DOC",
+                "COMMENT",
+            ],
             TokenKind::CommentDocKeywordError => &[
                 "COMMENT DOC KEYWORD ERROR",
                 "COMMENT DOC KEYWORD",
@@ -1073,6 +1096,21 @@ pub struct VerilogMacroDefinition {
     pub arguments: Option<String>,
 }
 
+/// Active Verilog port declaration (`LexVerilog` `LineState`
+/// `kwInput` / `kwOutput` / `kwInout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerilogPortStyle {
+    /// Not inside an `input` / `output` / `inout` declaration.
+    #[default]
+    Other,
+    /// Inside an `input` declaration (`kwInput`).
+    Input,
+    /// Inside an `output` declaration (`kwOutput`).
+    Output,
+    /// Inside an `inout` declaration (`kwInout`).
+    Inout,
+}
+
 /// Verilog preprocessor state carried from one line to the next.
 ///
 /// Mirrors `LexVerilog`'s `LinePPState` conditional stack and
@@ -1087,6 +1125,9 @@ pub struct VerilogPreprocessorState {
     macros: Arc<BTreeMap<String, VerilogMacroDefinition>>,
     /// Name of an active `define` whose body continues on the next line.
     pending_define: Option<String>,
+    /// Whether the initial wordlist 5 (`ppDefinitions`) definitions have been
+    /// merged into [`Self::macros`].
+    initial_definitions_loaded: bool,
 }
 
 impl VerilogPreprocessorState {
@@ -1358,6 +1399,9 @@ pub struct LexState {
     pub verilog_pp_state: VerilogPreprocessorState,
     /// Verilog: the next line continues a preprocessor line ending in `\`.
     pub verilog_pp_continuation: bool,
+    /// Verilog: active `input` / `output` / `inout` port declaration
+    /// (`lexer.verilog.portstyling`).
+    pub verilog_port_style: VerilogPortStyle,
     /// SQL: multi-line comment/string/quoted-identifier state carried across
     /// lines (`LexSQL`).
     pub sql_line_state: SqlLineState,
@@ -1444,6 +1488,7 @@ impl LexState {
         self.verilog_after_dot = false;
         self.verilog_pp_state = VerilogPreprocessorState::default();
         self.verilog_pp_continuation = false;
+        self.verilog_port_style = VerilogPortStyle::Other;
         self.sql_line_state = SqlLineState::Default;
         self.vb_multiline_string = false;
     }
@@ -1550,6 +1595,60 @@ fn vb_multiline_strings_enabled() -> bool {
     VB_MULTILINE_STRINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Verilog preprocessor tracking/updating previously ran unconditionally.
+// Keeping both true by default preserves that behaviour while exposing the
+// upstream LexVerilog properties (`lexer.verilog.track.preprocessor` /
+// `update.preprocessor`), which upstream defaults to false for backwards
+// compatibility.
+static VERILOG_TRACK_PREPROCESSOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static VERILOG_UPDATE_PREPROCESSOR: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+static VERILOG_PORT_STYLING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static VERILOG_ALLUPPER_KEYWORDS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configure whether the Verilog lexer tracks `` `ifdef `` / `` `else `` /
+/// `` `endif `` conditional compilation (`lexer.verilog.track.preprocessor`).
+pub fn set_verilog_track_preprocessor(enabled: bool) {
+    VERILOG_TRACK_PREPROCESSOR.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn verilog_track_preprocessor_enabled() -> bool {
+    VERILOG_TRACK_PREPROCESSOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the Verilog lexer updates its macro table on `` `define ``
+/// / `` `undef `` / `` `undefineall `` (`lexer.verilog.update.preprocessor`).
+pub fn set_verilog_update_preprocessor(enabled: bool) {
+    VERILOG_UPDATE_PREPROCESSOR.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn verilog_update_preprocessor_enabled() -> bool {
+    VERILOG_UPDATE_PREPROCESSOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the Verilog lexer styles `input` / `output` / `inout`
+/// ports separately (`lexer.verilog.portstyling`).
+pub fn set_verilog_port_styling(enabled: bool) {
+    VERILOG_PORT_STYLING.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn verilog_port_styling_enabled() -> bool {
+    VERILOG_PORT_STYLING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the Verilog lexer styles all-uppercase identifiers as
+/// documentation keywords (`lexer.verilog.allupperkeywords`).
+pub fn set_verilog_allupper_keywords(enabled: bool) {
+    VERILOG_ALLUPPER_KEYWORDS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn verilog_allupper_keywords_enabled() -> bool {
+    VERILOG_ALLUPPER_KEYWORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A configured lexer for one language.
 pub struct Lexer {
     kind: LexerKind,
@@ -1647,6 +1746,16 @@ pub struct Lexer {
     fixed_form: bool,
     /// Whether the MATLAB lexer uses Octave rules (`ColouriseOctaveDoc`).
     matlab_octave: bool,
+    /// Verilog: track conditional compilation (`lexer.verilog.track.preprocessor`).
+    verilog_track_preprocessor: bool,
+    /// Verilog: update macro definitions (`lexer.verilog.update.preprocessor`).
+    verilog_update_preprocessor: bool,
+    /// Verilog: style `input` / `output` / `inout` ports
+    /// (`lexer.verilog.portstyling`).
+    verilog_port_styling: bool,
+    /// Verilog: style all-uppercase identifiers as documentation keywords
+    /// (`lexer.verilog.allupperkeywords`).
+    verilog_allupper_keywords: bool,
 }
 
 impl Lexer {
@@ -1809,6 +1918,13 @@ impl Lexer {
             json5_mode: language.name() == "json5",
             fixed_form: language.name() == "fortran77",
             matlab_octave: language.name() == "matlab" && matlab_octave_mode_enabled(),
+            verilog_track_preprocessor: language.name() == "verilog"
+                && verilog_track_preprocessor_enabled(),
+            verilog_update_preprocessor: language.name() == "verilog"
+                && verilog_update_preprocessor_enabled(),
+            verilog_port_styling: language.name() == "verilog" && verilog_port_styling_enabled(),
+            verilog_allupper_keywords: language.name() == "verilog"
+                && verilog_allupper_keywords_enabled(),
         })
     }
 
@@ -1896,6 +2012,10 @@ impl Lexer {
             json5_mode: false,
             fixed_form: false,
             matlab_octave: false,
+            verilog_track_preprocessor: false,
+            verilog_update_preprocessor: false,
+            verilog_port_styling: false,
+            verilog_allupper_keywords: false,
         }
     }
 
@@ -7993,13 +8113,37 @@ impl Lexer {
         let mut in_attribute = state.verilog_attribute;
         let mut protected = state.verilog_protected;
         let mut after_dot = state.verilog_after_dot;
+        let mut port_style = state.verilog_port_style;
         let mut pp = std::mem::take(&mut state.verilog_pp_state);
         let was_continuation = state.verilog_pp_continuation;
         let line_continues = verilog_preprocessor_continues(&chars);
         let mut saw_preprocessor = false;
+        let track_pp = self.verilog_track_preprocessor;
+        let update_pp = self.verilog_update_preprocessor;
+        let port_styling = self.verilog_port_styling;
+        let all_upper = self.verilog_allupper_keywords;
+        let comment_words = &self.types3;
+
+        // Initial definitions from wordlist 5 (`ppDefinitions`, keyword class
+        // `type4`). Upstream rebuilds `preprocessorDefinitionsStart` from the
+        // word list; merge them once into the carried macro table.
+        if track_pp && !pp.initial_definitions_loaded && !self.types4.is_empty() {
+            let initial = verilog_initial_definitions(&self.types4);
+            if !initial.is_empty() {
+                let macros = Arc::make_mut(&mut pp.macros);
+                for (name, definition) in initial {
+                    macros.entry(name).or_insert(definition);
+                }
+                pp.initial_definitions_loaded = true;
+            }
+        }
 
         // Finish a `` `define `` body continued with a trailing backslash.
-        if was_continuation && let Some(name) = pp.pending_define.take() {
+        if was_continuation
+            && track_pp
+            && update_pp
+            && let Some(name) = pp.pending_define.take()
+        {
             let text = verilog_continuation_body(&chars, line_continues);
             if let Some(definition) = Arc::make_mut(&mut pp.macros).get_mut(&name) {
                 definition.value.push_str(&text);
@@ -8008,18 +8152,34 @@ impl Lexer {
                 pp.pending_define = Some(name);
             }
         }
-        let mut inactive = pp.is_inactive();
+        let mut inactive = track_pp && pp.is_inactive();
 
         while i < n {
             if in_block_comment {
                 match find_verilog_pair_close(&chars, i, '*', '/') {
                     Some(end) => {
-                        push_verilog_token(&mut tokens, i, end, TokenKind::Comment, inactive);
+                        push_verilog_comment_tokens(
+                            &mut tokens,
+                            &chars,
+                            i,
+                            end,
+                            TokenKind::Comment,
+                            inactive,
+                            comment_words,
+                        );
                         in_block_comment = false;
                         i = end;
                     }
                     None => {
-                        push_verilog_token(&mut tokens, i, n, TokenKind::Comment, inactive);
+                        push_verilog_comment_tokens(
+                            &mut tokens,
+                            &chars,
+                            i,
+                            n,
+                            TokenKind::Comment,
+                            inactive,
+                            comment_words,
+                        );
                         i = n;
                     }
                 }
@@ -8067,7 +8227,7 @@ impl Lexer {
                         protected = true;
                     } else if word == "endprotected" {
                         protected = false;
-                    } else if !protected {
+                    } else if !protected && track_pp {
                         match word.as_str() {
                             "ifdef" | "ifndef" => {
                                 let is_ifdef = word == "ifdef";
@@ -8102,7 +8262,7 @@ impl Lexer {
                                 inactive = pp.is_inactive();
                                 token_inactive = inactive;
                             }
-                            "define" if !inactive => {
+                            "define" if !inactive && update_pp => {
                                 if let Some((name, definition)) =
                                     parse_verilog_define(&chars, j, line_continues)
                                 {
@@ -8112,10 +8272,10 @@ impl Lexer {
                                     pp.define_macro(name, definition);
                                 }
                             }
-                            "undefineall" if !inactive => {
+                            "undefineall" if !inactive && update_pp => {
                                 pp.undefine_all();
                             }
-                            "undef" if !inactive => {
+                            "undef" if !inactive && update_pp => {
                                 let name = verilog_pp_operand(&chars, j);
                                 if !name.is_empty() {
                                     pp.undef_macro(&name);
@@ -8162,18 +8322,42 @@ impl Lexer {
                 } else {
                     TokenKind::CommentLine
                 };
-                push_verilog_token(&mut tokens, i, n, kind, inactive);
+                push_verilog_comment_tokens(
+                    &mut tokens,
+                    &chars,
+                    i,
+                    n,
+                    kind,
+                    inactive,
+                    comment_words,
+                );
                 i = n;
                 continue;
             }
             if ch == '/' && chars.get(i + 1) == Some(&'*') {
                 match find_verilog_pair_close(&chars, i + 2, '*', '/') {
                     Some(end) => {
-                        push_verilog_token(&mut tokens, i, end, TokenKind::Comment, inactive);
+                        push_verilog_comment_tokens(
+                            &mut tokens,
+                            &chars,
+                            i,
+                            end,
+                            TokenKind::Comment,
+                            inactive,
+                            comment_words,
+                        );
                         i = end;
                     }
                     None => {
-                        push_verilog_token(&mut tokens, i, n, TokenKind::Comment, inactive);
+                        push_verilog_comment_tokens(
+                            &mut tokens,
+                            &chars,
+                            i,
+                            n,
+                            TokenKind::Comment,
+                            inactive,
+                            comment_words,
+                        );
                         in_block_comment = true;
                         i = n;
                     }
@@ -8220,12 +8404,29 @@ impl Lexer {
                     j += 1;
                 }
                 let word: String = chars[i..j].iter().collect();
-                let kind = if after_dot {
-                    TokenKind::Identifier
+                let kind = if port_styling && matches!(word.as_str(), "input" | "output" | "inout")
+                {
+                    after_dot = false;
+                    let (style, kind) = match word.as_str() {
+                        "input" => (VerilogPortStyle::Input, TokenKind::PortInput),
+                        "output" => (VerilogPortStyle::Output, TokenKind::PortOutput),
+                        _ => (VerilogPortStyle::Inout, TokenKind::PortInout),
+                    };
+                    port_style = style;
+                    kind
+                } else if port_styling && port_style != VerilogPortStyle::Other {
+                    after_dot = false;
+                    verilog_port_style_kind(port_style)
+                } else if after_dot {
+                    after_dot = false;
+                    if port_styling {
+                        TokenKind::PortConnect
+                    } else {
+                        TokenKind::Identifier
+                    }
                 } else {
-                    self.classify_verilog_word(&word)
+                    self.classify_verilog_word(&word, all_upper)
                 };
-                after_dot = false;
                 push_verilog_token(&mut tokens, i, j, kind, inactive);
                 i = j;
                 continue;
@@ -8248,8 +8449,10 @@ impl Lexer {
                 push_verilog_token(&mut tokens, i, i + 1, TokenKind::Operator, inactive);
                 if ch == '.' {
                     after_dot = true;
+                    port_style = VerilogPortStyle::Other;
                 } else if ch == ';' {
                     after_dot = false;
+                    port_style = VerilogPortStyle::Other;
                 }
                 i += 1;
                 continue;
@@ -8267,31 +8470,27 @@ impl Lexer {
             false
         };
         state.verilog_pp_state = pp;
+        state.verilog_port_style = port_style;
         (tokens, state)
     }
 
-    /// Classify a Verilog word against the language keyword classes.
-    fn classify_verilog_word(&self, word: &str) -> TokenKind {
+    /// Classify a Verilog word against the upstream `LexVerilog` word lists.
+    ///
+    /// `instre1` (`keywords`) -> `SCE_V_WORD`, `instre2` (`keywords2`) ->
+    /// `SCE_V_WORD2`, `type1` (`keywords3`) -> `SCE_V_WORD3`, `type2`
+    /// (`keywords4`) -> `SCE_V_USER`, and optionally all-uppercase
+    /// identifiers (`lexer.verilog.allupperkeywords`) -> `SCE_V_USER`.
+    /// `type3` (`keywords5`) is only matched inside comments and `type4`
+    /// (`ppDefinitions`) supplies initial preprocessor definitions.
+    fn classify_verilog_word(&self, word: &str, all_upper: bool) -> TokenKind {
         if self.keywords.contains(word) {
             TokenKind::Keyword
         } else if self.keywords2.contains(word) {
             TokenKind::Keyword2
         } else if self.types.contains(word) {
             TokenKind::Type
-        } else if self.types2.contains(word) {
+        } else if self.types2.contains(word) || (all_upper && is_verilog_all_upper(word)) {
             TokenKind::Type2
-        } else if self.types3.contains(word) {
-            TokenKind::Type3
-        } else if self.types4.contains(word) {
-            TokenKind::Type4
-        } else if self.types5.contains(word) {
-            TokenKind::Type5
-        } else if self.types6.contains(word) {
-            TokenKind::Type6
-        } else if self.types7.contains(word) {
-            TokenKind::Type7
-        } else if self.types8.contains(word) {
-            TokenKind::Type8
         } else {
             TokenKind::Identifier
         }
@@ -11694,6 +11893,90 @@ fn push_verilog_token(
             if inactive { TokenKind::Inactive } else { kind },
         ));
     }
+}
+
+/// Token kind for an active Verilog port declaration.
+fn verilog_port_style_kind(style: VerilogPortStyle) -> TokenKind {
+    match style {
+        VerilogPortStyle::Input => TokenKind::PortInput,
+        VerilogPortStyle::Output => TokenKind::PortOutput,
+        VerilogPortStyle::Inout => TokenKind::PortInout,
+        VerilogPortStyle::Other => TokenKind::Identifier,
+    }
+}
+
+/// Whether `word` has no ASCII lowercase letters (upstream `AllUpperCase`).
+fn is_verilog_all_upper(word: &str) -> bool {
+    !word.chars().any(|ch| ch.is_ascii_lowercase())
+}
+
+/// Parse initial preprocessor definitions from wordlist 5 (`ppDefinitions`,
+/// keyword class `type4`). Each word is `NAME=VALUE`, `NAME(args)=VALUE`, or
+/// a bare `NAME` whose value becomes `"1"`, matching `LexerVerilog::WordListSet`.
+fn verilog_initial_definitions(
+    words: &HashSet<String>,
+) -> BTreeMap<String, VerilogMacroDefinition> {
+    let mut definitions = BTreeMap::new();
+    for word in words {
+        let (name, value, arguments) = if let Some((name_part, value)) = word.split_once('=') {
+            match (name_part.find('('), name_part.find(')')) {
+                (Some(open), Some(close)) if open < close => (
+                    &name_part[..open],
+                    value.to_string(),
+                    Some(name_part[open + 1..close].to_string()),
+                ),
+                _ => (name_part, value.to_string(), None),
+            }
+        } else {
+            (word.as_str(), "1".to_string(), None)
+        };
+        if !name.is_empty() {
+            definitions.insert(
+                name.to_string(),
+                VerilogMacroDefinition { value, arguments },
+            );
+        }
+    }
+    definitions
+}
+
+/// Push a Verilog comment, splitting out documentation keywords from
+/// wordlist 4 (`keywords5`, keyword class `type3`, upstream
+/// `SCE_V_COMMENT_WORD`). Only words (`IsAWordStart` .. `IsAWordChar`) are
+/// matched; the comment delimiter and other text stay in `kind`.
+fn push_verilog_comment_tokens(
+    tokens: &mut Vec<Token>,
+    chars: &[char],
+    start: usize,
+    end: usize,
+    kind: TokenKind,
+    inactive: bool,
+    comment_words: &HashSet<String>,
+) {
+    if inactive || comment_words.is_empty() {
+        push_verilog_token(tokens, start, end, kind, inactive);
+        return;
+    }
+    let mut segment_start = start;
+    let mut i = start;
+    while i < end {
+        if is_verilog_word_start(chars[i]) {
+            let word_start = i;
+            i += 1;
+            while i < end && is_verilog_word_char(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[word_start..i].iter().collect();
+            if comment_words.contains(&word) {
+                push_verilog_token(tokens, segment_start, word_start, kind, false);
+                push_verilog_token(tokens, word_start, i, TokenKind::CommentDocKeyword, false);
+                segment_start = i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    push_verilog_token(tokens, segment_start, end, kind, false);
 }
 
 /// Find the start of a `//` or `/*` comment on a Verilog line (upstream
@@ -22399,6 +22682,10 @@ mod tests {
             json5_mode: false,
             fixed_form: false,
             matlab_octave: false,
+            verilog_track_preprocessor: false,
+            verilog_update_preprocessor: false,
+            verilog_port_styling: false,
+            verilog_allupper_keywords: false,
         };
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
@@ -32112,11 +32399,295 @@ mod tests {
             assert_eq!(resolved.name, name, "{kind:?}");
             assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
         }
+        // Keywords3 (`type1`) resolves to KEYWORD through its keywordClass,
+        // keywords4 / allupper (`type2` -> upstream USER) and comment
+        // keywords (`keywords5` -> COMMENT WORD) fall back to existing styles.
+        assert_eq!(
+            verilog.style_for_kind(TokenKind::Type2).unwrap().name,
+            "USER"
+        );
+        assert_eq!(
+            verilog
+                .style_for_kind(TokenKind::CommentDocKeyword)
+                .unwrap()
+                .name,
+            "COMMENT"
+        );
+        // The bundled table has no INPUT / OUTPUT / INOUT / PORT CONNECT
+        // styles; port styling falls back to INSTRUCTION WORD / IDENTIFIER.
+        assert_eq!(
+            verilog.style_for_kind(TokenKind::PortInput).unwrap().name,
+            "INSTRUCTION WORD"
+        );
+        assert_eq!(
+            verilog.style_for_kind(TokenKind::PortOutput).unwrap().name,
+            "INSTRUCTION WORD"
+        );
+        assert_eq!(
+            verilog.style_for_kind(TokenKind::PortInout).unwrap().name,
+            "INSTRUCTION WORD"
+        );
+        assert_eq!(
+            verilog.style_for_kind(TokenKind::PortConnect).unwrap().name,
+            "IDENTIFIER"
+        );
         // The bundled verilog table has no STRING EOL, ATTRIBUTE or INACTIVE
         // style.
         assert!(verilog.style_for_kind(TokenKind::StringEol).is_none());
         assert!(verilog.style_for_kind(TokenKind::Attribute).is_none());
         assert!(verilog.style_for_kind(TokenKind::Inactive).is_none());
+    }
+
+    #[test]
+    fn verilog_keywords3_to_5_and_allupper_docs() {
+        let mut verilog = lexer("verilog");
+        assert!(verilog.verilog_track_preprocessor);
+        assert!(verilog.verilog_update_preprocessor);
+        assert!(!verilog.verilog_port_styling);
+        assert!(!verilog.verilog_allupper_keywords);
+
+        // `type1` -> keywords3 (`SCE_V_WORD3`), `type2` -> keywords4
+        // (`SCE_V_USER`), `type3` -> keywords5 (comment words only).
+        verilog.types.insert("MYWORD3".to_string());
+        verilog.types2.insert("MYWORD4".to_string());
+        verilog.types3.insert("TODO".to_string());
+        assert_eq!(
+            tokens_of(&verilog, "MYWORD3 MYWORD4 TODO"),
+            vec![
+                (TokenKind::Type, "MYWORD3".to_string()),
+                (TokenKind::Type2, "MYWORD4".to_string()),
+                (TokenKind::Identifier, "TODO".to_string()),
+            ]
+        );
+        // keywords5 is matched only inside comments; unmatched comment text
+        // stays one comment token.
+        assert_eq!(
+            tokens_of(&verilog, "// TODO done"),
+            vec![
+                (TokenKind::CommentLine, "// ".to_string()),
+                (TokenKind::CommentDocKeyword, "TODO".to_string()),
+                (TokenKind::CommentLine, " done".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "/* TODO */"),
+            vec![
+                (TokenKind::Comment, "/* ".to_string()),
+                (TokenKind::CommentDocKeyword, "TODO".to_string()),
+                (TokenKind::Comment, " */".to_string()),
+            ]
+        );
+        let (tokens, state) = verilog.tokenize_line("/* TODO", LexState::default());
+        assert_eq!(
+            token_texts("/* TODO", &tokens),
+            vec![
+                (TokenKind::Comment, "/* ".to_string()),
+                (TokenKind::CommentDocKeyword, "TODO".to_string()),
+            ]
+        );
+        assert!(state.in_block_comment);
+        let (tokens, state) = verilog.tokenize_line("TODO done */", state);
+        assert_eq!(
+            token_texts("TODO done */", &tokens),
+            vec![
+                (TokenKind::CommentDocKeyword, "TODO".to_string()),
+                (TokenKind::Comment, " done */".to_string()),
+            ]
+        );
+        assert!(!state.in_block_comment);
+        assert_eq!(
+            tokens_of(&verilog, "// nothing"),
+            vec![(TokenKind::CommentLine, "// nothing".to_string())]
+        );
+
+        let mut allupper = lexer("verilog");
+        allupper.verilog_allupper_keywords = true;
+        assert_eq!(
+            tokens_of(&allupper, "ABC wire Abc $FOO"),
+            vec![
+                (TokenKind::Type2, "ABC".to_string()),
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "Abc".to_string()),
+                (TokenKind::Type2, "$FOO".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verilog_port_styling_switch() {
+        let default = lexer("verilog");
+        assert_eq!(
+            tokens_of(&default, "input wire a;"),
+            vec![
+                (TokenKind::Keyword, "input".to_string()),
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&default, "top.u"),
+            vec![
+                (TokenKind::Identifier, "top".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Identifier, "u".to_string()),
+            ]
+        );
+
+        let mut styled = lexer("verilog");
+        styled.verilog_port_styling = true;
+        assert_eq!(
+            tokens_of(&styled, "input wire a;"),
+            vec![
+                (TokenKind::PortInput, "input".to_string()),
+                (TokenKind::PortInput, "wire".to_string()),
+                (TokenKind::PortInput, "a".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&styled, "output b;"),
+            vec![
+                (TokenKind::PortOutput, "output".to_string()),
+                (TokenKind::PortOutput, "b".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&styled, "inout c;"),
+            vec![
+                (TokenKind::PortInout, "inout".to_string()),
+                (TokenKind::PortInout, "c".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&styled, "top.u"),
+            vec![
+                (TokenKind::Identifier, "top".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::PortConnect, "u".to_string()),
+            ]
+        );
+
+        // The active port declaration persists across lines until `;` or `.`.
+        let (_, state) = styled.tokenize_line("input", LexState::default());
+        assert_eq!(state.verilog_port_style, VerilogPortStyle::Input);
+        let (tokens, state) = styled.tokenize_line("wire a", state);
+        assert_eq!(
+            token_texts("wire a", &tokens),
+            vec![
+                (TokenKind::PortInput, "wire".to_string()),
+                (TokenKind::PortInput, "a".to_string()),
+            ]
+        );
+        assert_eq!(state.verilog_port_style, VerilogPortStyle::Input);
+        let (tokens, state) = styled.tokenize_line("; x", state);
+        assert_eq!(
+            token_texts("; x", &tokens),
+            vec![
+                (TokenKind::Operator, ";".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.verilog_port_style, VerilogPortStyle::Other);
+
+        let (tokens, state) = styled.tokenize_line("top.", LexState::default());
+        assert!(state.verilog_after_dot);
+        assert_eq!(
+            token_texts("top.", &tokens),
+            vec![
+                (TokenKind::Identifier, "top".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        let (_, mut state) = styled.tokenize_line("input", LexState::default());
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_preprocessor_property_switches_and_initial_definitions() {
+        let mut untracked = lexer("verilog");
+        untracked.verilog_track_preprocessor = false;
+        let line = "`ifdef MISSING";
+        let (tokens, state) = untracked.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`ifdef".to_string()),
+                (TokenKind::Identifier, "MISSING".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+        let (tokens, _) = untracked.tokenize_line("wire x;", state);
+        assert_eq!(
+            token_texts("wire x;", &tokens),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        let (_, state) = untracked.tokenize_line("`define FOO 1", LexState::default());
+        assert_eq!(state, LexState::default());
+
+        let mut no_update = lexer("verilog");
+        no_update.verilog_update_preprocessor = false;
+        let (_, state) = no_update.tokenize_line("`define FOO 1", LexState::default());
+        assert!(!state.verilog_pp_state.is_macro_defined("FOO"));
+        let (_, state) = no_update.tokenize_line("`ifdef FOO", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = no_update.tokenize_line("`undef FOO", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, _) = no_update.tokenize_line("`endif", state);
+
+        // Wordlist 5 (`type4`) supplies initial definitions even when updates
+        // are disabled (`lexer.verilog.update.preprocessor = 0`).
+        let mut predef = lexer("verilog");
+        predef.verilog_update_preprocessor = false;
+        predef.types4.insert("PREDEF".to_string());
+        predef.types4.insert("VAL=3".to_string());
+        predef.types4.insert("MAX(a,b)=1".to_string());
+        let (_, state) = predef.tokenize_line("`ifdef PREDEF", LexState::default());
+        assert!(!state.verilog_pp_state.is_inactive());
+        assert_eq!(
+            state
+                .verilog_pp_state
+                .macro_definition("PREDEF")
+                .expect("PREDEF")
+                .value,
+            "1"
+        );
+        assert_eq!(
+            state
+                .verilog_pp_state
+                .macro_definition("VAL")
+                .expect("VAL")
+                .value,
+            "3"
+        );
+        let max = state.verilog_pp_state.macro_definition("MAX").expect("MAX");
+        assert_eq!(max.arguments.as_deref(), Some("a,b"));
+        assert_eq!(max.value, "1");
+        let (_, state) = predef.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
+        let (_, state) = predef.tokenize_line("`undef PREDEF", state);
+        let (_, state) = predef.tokenize_line("`ifdef PREDEF", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, state) = predef.tokenize_line("`endif", state);
+        let (_, state) = predef.tokenize_line("`ifdef VAL", state);
+        assert!(!state.verilog_pp_state.is_inactive());
+        let (_, _) = predef.tokenize_line("`endif", state);
+
+        // With updates enabled, `undef` removes an initial definition.
+        let mut predef_update = lexer("verilog");
+        predef_update.types4.insert("PREDEF".to_string());
+        let (_, state) = predef_update.tokenize_line("`undef PREDEF", LexState::default());
+        let (_, state) = predef_update.tokenize_line("`ifdef PREDEF", state);
+        assert!(state.verilog_pp_state.is_inactive());
+        let (_, state) = predef_update.tokenize_line("`endif", state);
+        assert_eq!(state.verilog_pp_state.nesting_depth(), 0);
     }
 
     #[test]

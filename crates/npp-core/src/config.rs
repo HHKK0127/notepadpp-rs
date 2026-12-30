@@ -632,6 +632,24 @@ pub struct Config {
     /// (`lexer.vb.strings.multiline`, upstream default off).
     #[serde(default)]
     pub vb_multiline_strings: bool,
+    /// Verilog: track `` `ifdef `` / `` `else `` / `` `endif `` conditional
+    /// compilation (`lexer.verilog.track.preprocessor`). Defaults to true to
+    /// preserve the port's previous always-on tracking.
+    #[serde(default = "default_true")]
+    pub verilog_track_preprocessor: bool,
+    /// Verilog: update macro definitions on `` `define `` / `` `undef `` /
+    /// `` `undefineall `` (`lexer.verilog.update.preprocessor`). Defaults to
+    /// true to preserve the port's previous always-on tracking.
+    #[serde(default = "default_true")]
+    pub verilog_update_preprocessor: bool,
+    /// Verilog: style `input` / `output` / `inout` ports separately
+    /// (`lexer.verilog.portstyling`).
+    #[serde(default)]
+    pub verilog_port_styling: bool,
+    /// Verilog: style all-uppercase identifiers as documentation keywords
+    /// (`lexer.verilog.allupperkeywords`).
+    #[serde(default)]
+    pub verilog_allupper_keywords: bool,
     /// Periodically back up unsaved documents for crash recovery.
     pub auto_save: bool,
     /// Keep a `<file>.bak` copy of the previous file contents on save.
@@ -919,6 +937,10 @@ impl Default for Config {
             backslash_escape_sql: true,
             matlab_octave_mode: false,
             vb_multiline_strings: false,
+            verilog_track_preprocessor: true,
+            verilog_update_preprocessor: true,
+            verilog_port_styling: false,
+            verilog_allupper_keywords: false,
             auto_save: true,
             backup_on_save: false,
             backup_verbose: false,
@@ -1723,10 +1745,14 @@ impl Config {
             xml_escape(&self.uri_customized_schemes)
         ));
         out.push_str(&format!(
-            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" vbMultilineStrings=\"{}\" />\n",
+            "        <GUIConfig name=\"MISC\" backSlashIsEscapeCharacterForSql=\"{}\" matlabOctaveMode=\"{}\" vbMultilineStrings=\"{}\" verilogTrackPreprocessor=\"{}\" verilogUpdatePreprocessor=\"{}\" verilogPortStyling=\"{}\" verilogAllUpperKeywords=\"{}\" />\n",
             yesno(self.backslash_escape_sql),
             yesno(self.matlab_octave_mode),
-            yesno(self.vb_multiline_strings)
+            yesno(self.vb_multiline_strings),
+            yesno(self.verilog_track_preprocessor),
+            yesno(self.verilog_update_preprocessor),
+            yesno(self.verilog_port_styling),
+            yesno(self.verilog_allupper_keywords)
         ));
         out.push_str(&format!(
             "        <GUIConfig name=\"MaintainIndent\">{}</GUIConfig>\n",
@@ -2138,6 +2164,18 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
             }
             if let Some(v) = xml_bool(e, b"vbMultilineStrings") {
                 config.vb_multiline_strings = v;
+            }
+            if let Some(v) = xml_bool(e, b"verilogTrackPreprocessor") {
+                config.verilog_track_preprocessor = v;
+            }
+            if let Some(v) = xml_bool(e, b"verilogUpdatePreprocessor") {
+                config.verilog_update_preprocessor = v;
+            }
+            if let Some(v) = xml_bool(e, b"verilogPortStyling") {
+                config.verilog_port_styling = v;
+            }
+            if let Some(v) = xml_bool(e, b"verilogAllUpperKeywords") {
+                config.verilog_allupper_keywords = v;
             }
         }
         "FinderConfig" => {
@@ -3072,6 +3110,45 @@ mod tests {
         let xml = disabled.to_xml();
         assert!(xml.contains("matlabOctaveMode=\"no\""));
         assert!(!Config::from_xml(&xml).matlab_octave_mode);
+    }
+
+    #[test]
+    fn verilog_lexer_options_roundtrip_json_and_xml() {
+        let c = Config::default();
+        assert!(c.verilog_track_preprocessor);
+        assert!(c.verilog_update_preprocessor);
+        assert!(!c.verilog_port_styling);
+        assert!(!c.verilog_allupper_keywords);
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(missing.verilog_track_preprocessor);
+        assert!(missing.verilog_update_preprocessor);
+        assert!(!missing.verilog_port_styling);
+        assert!(!missing.verilog_allupper_keywords);
+
+        let c = Config {
+            verilog_track_preprocessor: false,
+            verilog_update_preprocessor: false,
+            verilog_port_styling: true,
+            verilog_allupper_keywords: true,
+            ..Config::default()
+        };
+        let json = serde_json::to_string(&c).unwrap();
+        let round: Config = serde_json::from_str(&json).unwrap();
+        assert!(!round.verilog_track_preprocessor);
+        assert!(!round.verilog_update_preprocessor);
+        assert!(round.verilog_port_styling);
+        assert!(round.verilog_allupper_keywords);
+
+        let xml = c.to_xml();
+        assert!(xml.contains("verilogTrackPreprocessor=\"no\""));
+        assert!(xml.contains("verilogUpdatePreprocessor=\"no\""));
+        assert!(xml.contains("verilogPortStyling=\"yes\""));
+        assert!(xml.contains("verilogAllUpperKeywords=\"yes\""));
+        let parsed = Config::from_xml(&xml);
+        assert!(!parsed.verilog_track_preprocessor);
+        assert!(!parsed.verilog_update_preprocessor);
+        assert!(parsed.verilog_port_styling);
+        assert!(parsed.verilog_allupper_keywords);
     }
 
     #[test]

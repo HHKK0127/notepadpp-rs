@@ -111,6 +111,10 @@ impl NotepadApp {
         let backslash_escape_sql = self.settings_draft.backslash_escape_sql;
         let matlab_octave_mode = self.settings_draft.matlab_octave_mode;
         let vb_multiline_strings = self.settings_draft.vb_multiline_strings;
+        let verilog_track_preprocessor = self.settings_draft.verilog_track_preprocessor;
+        let verilog_update_preprocessor = self.settings_draft.verilog_update_preprocessor;
+        let verilog_port_styling = self.settings_draft.verilog_port_styling;
+        let verilog_allupper_keywords = self.settings_draft.verilog_allupper_keywords;
         let date_time_reverse = self.settings_draft.date_time_reverse_order;
         let date_time_format = self.settings_draft.date_time_format.clone();
         let delimiter_word_chars_default = self.settings_draft.delimiter_word_chars_default;
@@ -1163,6 +1167,54 @@ impl NotepadApp {
                                     cx.listener(|this, _: &ClickEvent, _w, cx| {
                                         this.settings_draft.vb_multiline_strings =
                                             !this.settings_draft.vb_multiline_strings;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.verilog_track_preprocessor"),
+                                toggle_switch(
+                                    "set-verilog-track-pp",
+                                    verilog_track_preprocessor,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.verilog_track_preprocessor =
+                                            !this.settings_draft.verilog_track_preprocessor;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.verilog_update_preprocessor"),
+                                toggle_switch(
+                                    "set-verilog-update-pp",
+                                    verilog_update_preprocessor,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.verilog_update_preprocessor =
+                                            !this.settings_draft.verilog_update_preprocessor;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.verilog_port_styling"),
+                                toggle_switch(
+                                    "set-verilog-port-styling",
+                                    verilog_port_styling,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.verilog_port_styling =
+                                            !this.settings_draft.verilog_port_styling;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ))
+                            .child(settings_row(
+                                self.loc.get("settings.verilog_allupper_keywords"),
+                                toggle_switch(
+                                    "set-verilog-allupper",
+                                    verilog_allupper_keywords,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.settings_draft.verilog_allupper_keywords =
+                                            !this.settings_draft.verilog_allupper_keywords;
                                         cx.notify();
                                     }),
                                 ),
