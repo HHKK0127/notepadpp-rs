@@ -871,11 +871,18 @@
   node@host ノード名（NODE NAME）、Var / _ 変数（VARIABLE）、?MACRO マクロ
   （MACRO）と ?'...' 引用マクロ（MACRO QUOTED）、#rec レコード（RECORD）と #'...'
   引用レコード（RECORD QUOTED）、数値（NUMBER、16#FF / 2#1010 / 36#Z の基数付き、
-  小数、指数、符号付き数値）、instre1 の予約語（RESERVED WORDS）と instre2 の BIF
+  小数、指数、符号付き数値。指数は上流 NUMERAL_EXPONENT の符号スキップを再現し、
+  符号と直後の 1 桁を exponent_digits に数えないため 1.0e-3 は Error、1e-34 は
+  Number）、instre1 の予約語（RESERVED WORDS）と instre2 の BIF
   （BUILT-IN FUNCTIONS）、type1 のプリプロセッサ（PREPROCESSOR）と type2 の
   モジュール属性（MODULE ATTRIBUTES）、foo( / foo/1 の関数名（FUNCTION NAME）、
   mod: のモジュール名（MODULE NAME）、演算子（OPERATORS、.* / ./ / .\ / .^ / .'
-  のドット結合を含む）を色分けする。不正な基数・基数直後の不正桁・桁のない基数表記
+  のドット結合を含む。単独の + / - は上流同様に既定色、-word は type1/type2 に
+  一致すれば Type/Type2、不一致なら既定色）を色分けする。%% / %%% コメントの
+  @... 検出は上流の Forward によるスキップ（%%@author / %%%@author は検出せず、
+  %%%%@author は検出）とドキュメント語終端の非英数字文字を次のトリガにしない
+  走査を再現し、{@macro} は type4 一致時のみ } または行末までを Type4 とする。
+  不正な基数・基数直後の不正桁・桁のない基数表記
   （2# 等）・不完全な指数・
   後にマクロ/レコードが続かない ? / # は Error（UNKNOWN: ERROR）にする。
   複数行の文字列・引用アトム・引用マクロ・引用レコードは LexState::erlang_quote
@@ -885,11 +892,9 @@
   style_names() を erlang の実スタイル名へ解決させる。Comment の style_names() 末尾に
   DEFAULT COMMENT、Error の末尾に UNKNOWN: ERROR を追加する。npp-ui::markdown_preview
   のフォールバック色にも新規トークンを追加する。
-  残差: 上流の折りたたみ（fold）は対象外。単独の + / - は上流が演算子スタイルにしない
-  箇所も本移植では Operator とし、1.0e-3 のような符号付き 1 桁指数は上流の指数符号
-  スキップの癖を再現せず数値として扱う。%%/%%% コメントの @... 検出と {@macro}
-  の } までの範囲は上流の文字走査の癖を単純化し、@ 含む引用アトムの複数 @ や先行
-  @ の切り詰め、foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする。
+  残差: 上流の折りたたみ（fold）は対象外。@ を複数含む引用アトムやノード名
+  （'a@b@c' / a@b@c の途中切り詰め）や foo: bar の UNKNOWN 化等の異常系は
+  通常トークンへフォールバックする。
   未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
   字句スタイルで出力し erlang_quote を持ち越す
 - VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs.rs の KIND_OVERRIDES
@@ -1047,8 +1052,9 @@
   MATLAB は折りたたみを未対応とし、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
-  Erlang は折りたたみを未対応とし、単独の + / -、符号付き指数、@... 検出の一部の
-  上流の癖を単純化している。
+  Erlang は折りたたみを未対応とし、@ を複数含む引用アトムやノード名、
+  foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする（単独の
+  + / -、符号付き指数、コメントの @... 検出は上流の挙動を再現済み）。
   VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。

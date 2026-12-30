@@ -7230,16 +7230,17 @@ impl Lexer {
                     let word: String = chars[i..j].iter().collect();
                     if self.types.contains(&word) {
                         tokens.push(Token::new(i, j, TokenKind::Type));
-                        i = j;
-                        continue;
-                    }
-                    if self.types2.contains(&word) {
+                    } else if self.types2.contains(&word) {
                         tokens.push(Token::new(i, j, TokenKind::Type2));
-                        i = j;
-                        continue;
                     }
+                    // Upstream starts a PREPROCESSOR candidate on `-` when
+                    // the next character is not a digit and leaves unmatched
+                    // candidates (including a standalone `-`) in DEFAULT.
+                    i = j;
+                    continue;
                 }
-                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                // A standalone `+` (not followed by a digit) stays DEFAULT
+                // upstream, not an operator.
                 i += 1;
                 continue;
             }
@@ -7707,10 +7708,18 @@ impl Lexer {
     /// Emit an Erlang `%` comment token (with `%%` / `%%%` header levels) and
     /// split `type3` (documentation helper) and `type4` (documentation macro)
     /// words inside function/module comments.
+    ///
+    /// The scan reproduces `LexErlang`'s comment state flow: a doc keyword is
+    /// only started when the current character's next character is `@` inside
+    /// a `%%` / `%%%` comment, and the `@` position immediately following the
+    /// percent run can be skipped by upstream's internal `Forward()` calls.
+    /// The terminating non-alphanumeric character of a doc word is likewise
+    /// not reconsidered as a doc trigger.
     fn emit_erlang_comment(&self, chars: &[char], start: usize, tokens: &mut Vec<Token>) {
-        let n = chars.len();
+        let line = &chars[start..];
+        let n = line.len();
         let mut prefix_len = 0usize;
-        while start + prefix_len < n && chars[start + prefix_len] == '%' {
+        while prefix_len < n && line[prefix_len] == '%' {
             prefix_len += 1;
         }
         let kind = match prefix_len {
@@ -7719,39 +7728,77 @@ impl Lexer {
             _ => TokenKind::CommentModule,
         };
         if prefix_len < 2 {
-            tokens.push(Token::new(start, n, kind));
+            tokens.push(Token::new(start, chars.len(), kind));
             return;
         }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CommentState {
+            Function,
+            Module,
+            Doc,
+            DocMacro,
+        }
+
         let mut spans: Vec<(usize, usize, TokenKind)> = Vec::new();
-        let mut pos = start + prefix_len;
-        while pos < n {
-            if chars[pos] == '@' {
-                let mut end = pos + 1;
-                while end < n && chars[end].is_ascii_alphanumeric() {
-                    end += 1;
-                }
-                let word: String = chars[pos..end].iter().collect();
-                let macro_context = pos > start && chars[pos - 1] == '{';
-                if macro_context && self.types4.contains(&word) {
-                    let mut span_end = end;
-                    while span_end < n && chars[span_end] != '}' {
-                        span_end += 1;
+        let mut parse_state = if prefix_len == 2 {
+            CommentState::Function
+        } else {
+            CommentState::Module
+        };
+        let mut old_parse_state = parse_state;
+        let mut doc_start = 0usize;
+        // Upstream consumes the first two `%` characters (and a third when
+        // promoting to MODULE) with `Forward()` before checking `chNext == '@'`.
+        let mut p = if prefix_len == 2 { 2 } else { 3 };
+        // `p == n` models the line-end character processed by Lexilla.
+        while p <= n {
+            let ch = if p < n { line[p] } else { '\n' };
+            match parse_state {
+                CommentState::Function | CommentState::Module => {
+                    if p + 1 < n && line[p + 1] == '@' {
+                        old_parse_state = parse_state;
+                        parse_state = if ch == '{' {
+                            CommentState::DocMacro
+                        } else {
+                            CommentState::Doc
+                        };
+                        doc_start = p + 1;
+                        // ForwardSetState moves to `@`; the loop's Forward
+                        // then continues at `p + 2`.
+                        p = doc_start + 1;
+                        continue;
                     }
-                    spans.push((pos, span_end, TokenKind::Type4));
-                    pos = span_end;
-                    if pos < n && chars[pos] == '}' {
-                        pos += 1;
+                    if p == n {
+                        break;
                     }
-                    continue;
+                    p += 1;
                 }
-                if self.types3.contains(&word) {
-                    spans.push((pos, end, TokenKind::Type3));
-                    pos = end;
-                    continue;
+                CommentState::Doc | CommentState::DocMacro => {
+                    if !ch.is_ascii_alphanumeric() {
+                        let word: String = line[doc_start..p].iter().collect();
+                        if parse_state == CommentState::DocMacro && self.types4.contains(&word) {
+                            let mut end = p;
+                            while end < n && line[end] != '}' {
+                                end += 1;
+                            }
+                            spans.push((start + doc_start, start + end, TokenKind::Type4));
+                            p = end;
+                        } else if self.types3.contains(&word) {
+                            spans.push((start + doc_start, start + p, TokenKind::Type3));
+                        }
+                        parse_state = old_parse_state;
+                        if p == n {
+                            break;
+                        }
+                        p += 1;
+                    } else {
+                        p += 1;
+                    }
                 }
             }
-            pos += 1;
         }
+
         let mut cursor = start;
         for (span_start, span_end, span_kind) in spans {
             if span_start > cursor {
@@ -7762,8 +7809,8 @@ impl Lexer {
             }
             cursor = span_end.max(cursor);
         }
-        if cursor < n {
-            tokens.push(Token::new(cursor, n, kind));
+        if cursor < chars.len() {
+            tokens.push(Token::new(cursor, chars.len(), kind));
         }
     }
 
@@ -11461,6 +11508,11 @@ fn scan_erlang_quoted(
 /// a digit). Supports decimals, floats, exponents and `base#digits` forms.
 /// Invalid digits or an incomplete exponent produce a `TokenKind::Error` span
 /// ending where normal tokenization resumes.
+///
+/// The exponent scanner follows upstream's `NUMERAL_EXPONENT`: a `+` / `-`
+/// directly before a digit consumes both the sign and that first digit
+/// without incrementing `exponent_digits`, so `1e3` and `1e-34` are numbers
+/// while `1e-3` remains `UNKNOWN: ERROR` upstream.
 fn scan_erlang_number(chars: &[char], start: usize) -> (usize, TokenKind) {
     let n = chars.len();
     let mut j = start;
@@ -11499,20 +11551,36 @@ fn scan_erlang_number(chars: &[char], start: usize) -> (usize, TokenKind) {
         }
     }
     if j < n && matches!(chars[j], 'e' | 'E') {
-        let exp_end = j + 1;
-        let mut k = exp_end;
-        if k < n && matches!(chars[k], '+' | '-') {
-            k += 1;
-        }
-        if k < n && chars[k].is_ascii_digit() {
-            k += 1;
-            while k < n && chars[k].is_ascii_digit() {
-                k += 1;
+        j += 1;
+        let mut exponent_digits = 0usize;
+        while j < n {
+            let ch = chars[j];
+            if matches!(ch, '+' | '-') && j + 1 < n && chars[j + 1].is_ascii_digit() {
+                // Upstream calls Forward() on the sign and the loop's Forward()
+                // skips the following digit without counting it.
+                j += 2;
+            } else if !ch.is_ascii_digit() {
+                return (
+                    j,
+                    if exponent_digits > 0 {
+                        TokenKind::Number
+                    } else {
+                        TokenKind::Error
+                    },
+                );
+            } else {
+                exponent_digits += 1;
+                j += 1;
             }
-            j = k;
-        } else {
-            return (exp_end, TokenKind::Error);
         }
+        return (
+            j,
+            if exponent_digits > 0 {
+                TokenKind::Number
+            } else {
+                TokenKind::Error
+            },
+        );
     }
     (j, TokenKind::Number)
 }
@@ -30349,6 +30417,75 @@ mod tests {
             tokens_of(&erlang, "%% @bogus"),
             vec![(TokenKind::CommentFunction, "%% @bogus".to_string())]
         );
+        // Upstream skips the character right after the `%%` / `%%%` prefix
+        // when looking ahead for `@`, so `%%@author` is not a doc keyword.
+        assert_eq!(
+            tokens_of(&erlang, "%%@author name"),
+            vec![(TokenKind::CommentFunction, "%%@author name".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%%% @author"),
+            vec![
+                (TokenKind::CommentModule, "%%% ".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%%%{@link foo}"),
+            vec![
+                (TokenKind::CommentModule, "%%%{".to_string()),
+                (TokenKind::Type4, "@link foo".to_string()),
+                (TokenKind::CommentModule, "}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%%%%@author"),
+            vec![
+                (TokenKind::CommentModule, "%%%%".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+            ]
+        );
+        // A doc word's terminating non-alphanumeric character is not
+        // reconsidered as the trigger for the next doc word.
+        assert_eq!(
+            tokens_of(&erlang, "%% @author @see"),
+            vec![
+                (TokenKind::CommentFunction, "%% ".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+                (TokenKind::CommentFunction, " @see".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%% @author  @see"),
+            vec![
+                (TokenKind::CommentFunction, "%% ".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+                (TokenKind::CommentFunction, "  ".to_string()),
+                (TokenKind::Type3, "@see".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "%% @bogus @author"),
+            vec![(TokenKind::CommentFunction, "%% @bogus @author".to_string())]
+        );
+        // In a `{@...}` macro context only `type4` spans to `}`; a `type3`
+        // word is still styled as a documentation helper word.
+        assert_eq!(
+            tokens_of(&erlang, "%% {@author foo}"),
+            vec![
+                (TokenKind::CommentFunction, "%% {".to_string()),
+                (TokenKind::Type3, "@author".to_string()),
+                (TokenKind::CommentFunction, " foo}".to_string()),
+            ]
+        );
+        // An unclosed `{@link ...}` macro extends to the end of the line.
+        assert_eq!(
+            tokens_of(&erlang, "%%% {@link foo"),
+            vec![
+                (TokenKind::CommentModule, "%%% {".to_string()),
+                (TokenKind::Type4, "@link foo".to_string()),
+            ]
+        );
     }
 
     #[test]
@@ -30409,6 +30546,10 @@ mod tests {
             tokens_of(&erlang, "'node@host'"),
             vec![(TokenKind::NodeNameQuoted, "'node@host'".to_string())]
         );
+        assert_eq!(
+            tokens_of(&erlang, "'@foo'"),
+            vec![(TokenKind::NodeNameQuoted, "'@foo'".to_string())]
+        );
     }
 
     #[test]
@@ -30424,8 +30565,10 @@ mod tests {
             ("-42", "-42"),
             ("+7", "+7"),
             ("-16#FF", "-16#FF"),
-            ("1.0e-3", "1.0e-3"),
             ("1E3", "1E3"),
+            ("1e-34", "1e-34"),
+            ("1.0e-30", "1.0e-30"),
+            ("1e3-4", "1e3-4"),
         ] {
             assert_eq!(
                 tokens_of(&erlang, line),
@@ -30460,6 +30603,39 @@ mod tests {
         assert_eq!(
             tokens_of(&erlang, "1e"),
             vec![(TokenKind::Error, "1e".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "1.2e"),
+            vec![(TokenKind::Error, "1.2e".to_string())]
+        );
+        // Upstream's exponent sign handling skips the sign and the following
+        // digit without counting it, so a single signed exponent digit stays
+        // UNKNOWN: ERROR while two or more digits become NUMBER.
+        for line in ["1e-3", "1.0e-3", "1e+3", "3.14e+2"] {
+            assert_eq!(
+                tokens_of(&erlang, line),
+                vec![(TokenKind::Error, line.to_string())],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&erlang, "1e-"),
+            vec![(TokenKind::Error, "1e".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "1e-3x"),
+            vec![
+                (TokenKind::Error, "1e-3".to_string()),
+                (TokenKind::Atom, "x".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "1e-3.5"),
+            vec![
+                (TokenKind::Error, "1e-3".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Number, "5".to_string()),
+            ]
         );
         // A numeric prefix stops before an atom.
         assert_eq!(
@@ -30663,16 +30839,49 @@ mod tests {
                 (TokenKind::Operator, ".".to_string()),
             ]
         );
+        // A standalone `+` / `-` is DEFAULT upstream, not an operator; a
+        // digit immediately after the sign starts a signed number.
         assert_eq!(
             tokens_of(&erlang, "X = Y + 1."),
             vec![
                 (TokenKind::Variable, "X".to_string()),
                 (TokenKind::Operator, "=".to_string()),
                 (TokenKind::Variable, "Y".to_string()),
-                (TokenKind::Operator, "+".to_string()),
                 (TokenKind::Number, "1".to_string()),
                 (TokenKind::Operator, ".".to_string()),
             ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "a + b"),
+            vec![
+                (TokenKind::Atom, "a".to_string()),
+                (TokenKind::Atom, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "a - b"),
+            vec![
+                (TokenKind::Atom, "a".to_string()),
+                (TokenKind::Atom, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "a - -1"),
+            vec![
+                (TokenKind::Atom, "a".to_string()),
+                (TokenKind::Number, "-1".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "++1"),
+            vec![(TokenKind::Number, "+1".to_string())]
+        );
+        // `-` also introduces a preprocessor candidate; unmatched candidates
+        // stay in DEFAULT rather than splitting into operator plus atom.
+        assert!(tokens_of(&erlang, "-foo").is_empty());
+        assert_eq!(
+            tokens_of(&erlang, "- 1"),
+            vec![(TokenKind::Number, "1".to_string())]
         );
         // A leading `.` joins `*`, `/`, `\`, `^` and `'` into one operator.
         assert_eq!(
