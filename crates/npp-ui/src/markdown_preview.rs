@@ -1427,6 +1427,164 @@ fn classify_link_target(url: &str, anchors: &HashMap<String, usize>) -> LinkActi
 }
 
 // ---------------------------------------------------------------------------
+// Inline baseline layout
+// ---------------------------------------------------------------------------
+
+/// Approximate font ascent as a fraction of the text size.
+///
+/// The preview renderer runs without a `Window`, so it cannot query GPUI's
+/// platform font metrics while building the element tree. These ratios match
+/// the common UI fonts closely enough to keep the line box baseline within a
+/// pixel of the rendered text.
+const TEXT_ASCENT_RATIO: f32 = 0.9;
+/// Approximate font descent as a fraction of the text size.
+const TEXT_DESCENT_RATIO: f32 = 0.25;
+/// Preview line height for body text (20px at the 14px body size, matching
+/// the editor's line height).
+const MARKDOWN_LINE_HEIGHT_RATIO: f32 = 20.0 / 14.0;
+/// Vertical padding above and below inline preview images so they do not touch
+/// neighbouring lines while still participating in baseline alignment.
+const INLINE_IMAGE_VERTICAL_PADDING: f32 = 4.0;
+/// Maximum height of an inline preview image, matching `img().max_h(520px)`.
+const MAX_INLINE_IMAGE_HEIGHT: f32 = 520.0;
+
+fn finite_nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Line height in pixels for Markdown preview text at `font_px`.
+fn markdown_line_height_px(font_px: f32) -> f32 {
+    let font_px = finite_nonnegative(font_px);
+    if font_px <= 0.0 {
+        return 0.0;
+    }
+    (font_px * MARKDOWN_LINE_HEIGHT_RATIO).round().max(font_px)
+}
+
+/// Distance from the top of a text line box to its baseline.
+fn text_baseline_offset(font_px: f32, line_height_px: f32) -> f32 {
+    let font_px = finite_nonnegative(font_px);
+    let line_height = finite_nonnegative(line_height_px);
+    if line_height <= 0.0 {
+        return 0.0;
+    }
+    let ascent = font_px * TEXT_ASCENT_RATIO;
+    let descent = font_px * TEXT_DESCENT_RATIO;
+    let padding_top = (line_height - ascent - descent) / 2.0;
+    (padding_top + ascent).clamp(0.0, line_height)
+}
+
+/// Vertical metrics of one item in an inline Markdown row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct InlineVerticalMetrics {
+    /// Total height of the item's layout box in pixels.
+    height: f32,
+    /// Distance from the top of the box to its last text or math baseline.
+    baseline: f32,
+}
+
+impl InlineVerticalMetrics {
+    fn text(font_px: f32, line_height_px: f32) -> Self {
+        let height = finite_nonnegative(line_height_px);
+        Self {
+            height,
+            baseline: text_baseline_offset(font_px, height),
+        }
+    }
+
+    fn math(height_px: f32, baseline_px: f32) -> Self {
+        let height = finite_nonnegative(height_px);
+        Self {
+            height,
+            baseline: finite_nonnegative(baseline_px).min(height),
+        }
+    }
+
+    /// Image boxes use their bottom edge as the baseline by default.
+    fn image(height_px: f32) -> Self {
+        let height = finite_nonnegative(height_px);
+        Self {
+            height,
+            baseline: height,
+        }
+    }
+
+    /// Add equal top and bottom padding around the item box.
+    fn with_vertical_padding(self, padding_px: f32) -> Self {
+        let padding = finite_nonnegative(padding_px);
+        Self {
+            height: self.height + 2.0 * padding,
+            baseline: self.baseline + padding,
+        }
+    }
+
+    /// Distance from the last baseline to the bottom edge of the box.
+    fn descent(&self) -> f32 {
+        let height = finite_nonnegative(self.height);
+        let baseline = finite_nonnegative(self.baseline).min(height);
+        (height - baseline).max(0.0)
+    }
+}
+
+/// Result of aligning inline items on a shared baseline.
+#[derive(Clone, Debug, PartialEq)]
+struct InlineBaselineLayout {
+    /// Distance from the top of the tallest item to the shared baseline.
+    baseline_from_top: f32,
+    /// Height of the tallest item plus the deepest descent below the baseline.
+    line_height: f32,
+    /// Bottom margins that align each item's baseline when the row uses
+    /// `items_end()`.
+    bottom_margins: Vec<f32>,
+}
+
+/// Compute the bottom margins that align `descents` on a common baseline.
+///
+/// Flex rows place each item's margin box bottom at the line bottom. Giving
+/// item `i` a bottom margin of `max_descent - descent[i]` moves its content
+/// bottom up so that every item's last baseline lands on the same line, while
+/// the auto line height still reserves room for the deepest descender.
+fn inline_baseline_bottom_margins(descents: &[f32]) -> Vec<f32> {
+    let max_descent = descents
+        .iter()
+        .map(|descent| finite_nonnegative(*descent))
+        .fold(0.0, f32::max);
+    descents
+        .iter()
+        .map(|descent| (max_descent - finite_nonnegative(*descent)).max(0.0))
+        .collect()
+}
+
+/// Align a set of inline items (text, inline math, image) on one baseline.
+fn layout_inline_baseline(items: &[InlineVerticalMetrics]) -> InlineBaselineLayout {
+    if items.is_empty() {
+        return InlineBaselineLayout {
+            baseline_from_top: 0.0,
+            line_height: 0.0,
+            bottom_margins: Vec::new(),
+        };
+    }
+    let baseline_from_top = items
+        .iter()
+        .map(|item| {
+            let height = finite_nonnegative(item.height);
+            finite_nonnegative(item.baseline).min(height)
+        })
+        .fold(0.0, f32::max);
+    let descents: Vec<f32> = items.iter().map(InlineVerticalMetrics::descent).collect();
+    let max_descent = descents.iter().copied().fold(0.0, f32::max);
+    InlineBaselineLayout {
+        baseline_from_top,
+        line_height: baseline_from_top + max_descent,
+        bottom_margins: inline_baseline_bottom_margins(&descents),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
@@ -1434,26 +1592,36 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
     let fg = color(theme::text());
     let muted = color(theme::text_muted());
     match block {
-        MdBlock::Heading { level, runs, .. } => div()
-            .mt(px(12.0))
+        MdBlock::Heading { level, runs, .. } => {
+            let font_px = heading_px_value(*level) as f32;
+            div()
+                .mt(px(12.0))
+                .mb(px(6.0))
+                .text_size(heading_px(*level))
+                .line_height(px(markdown_line_height_px(font_px)))
+                .child(render_inline(
+                    env,
+                    format!("md-{index}-heading"),
+                    runs,
+                    fg,
+                    true,
+                    Some(*level),
+                    font_px,
+                ))
+        }
+        MdBlock::Paragraph(runs) => div()
             .mb(px(6.0))
-            .text_size(heading_px(*level))
+            .text_size(px(14.0))
+            .line_height(px(markdown_line_height_px(14.0)))
             .child(render_inline(
                 env,
-                format!("md-{index}-heading"),
+                format!("md-{index}-paragraph"),
                 runs,
                 fg,
-                true,
-                Some(*level),
+                false,
+                None,
+                14.0,
             )),
-        MdBlock::Paragraph(runs) => div().mb(px(6.0)).text_size(px(14.0)).child(render_inline(
-            env,
-            format!("md-{index}-paragraph"),
-            runs,
-            fg,
-            false,
-            None,
-        )),
         MdBlock::CodeBlock { lang, text } => render_code_block(env, lang.as_deref(), text, index),
         MdBlock::ListItem {
             depth,
@@ -1465,6 +1633,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
             .mb(px(2.0))
             .pl(px(8.0 + 16.0 * *depth as f32))
             .text_size(px(14.0))
+            .line_height(px(markdown_line_height_px(14.0)))
             .child(
                 div()
                     .w(px(22.0))
@@ -1479,6 +1648,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                 fg,
                 false,
                 None,
+                14.0,
             ))),
         MdBlock::Quote(paragraphs) => div()
             .flex()
@@ -1498,6 +1668,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                     .flex_1()
                     .min_w_0()
                     .text_size(px(14.0))
+                    .line_height(px(markdown_line_height_px(14.0)))
                     .children(paragraphs.iter().enumerate().map(|(p, runs)| {
                         div().mb(px(2.0)).child(render_inline(
                             env,
@@ -1506,11 +1677,17 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                             muted,
                             false,
                             None,
+                            14.0,
                         ))
                     })),
             ),
         MdBlock::Table(rows) => {
-            let mut column = div().flex().flex_col().my(px(8.0)).text_size(px(13.0));
+            let mut column = div()
+                .flex()
+                .flex_col()
+                .my(px(8.0))
+                .text_size(px(13.0))
+                .line_height(px(markdown_line_height_px(13.0)));
             for (r, row) in rows.iter().enumerate() {
                 column = column.child(div().flex().flex_row().w_full().children(
                     row.cells.iter().enumerate().map(|(c, cell)| {
@@ -1526,6 +1703,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
                                 fg,
                                 row.header,
                                 None,
+                                13.0,
                             ))
                     }),
                 ));
@@ -1549,12 +1727,14 @@ fn render_inline(
     color: Hsla,
     force_bold: bool,
     heading_level: Option<u8>,
+    font_px: f32,
 ) -> Div {
+    let line_height_px = markdown_line_height_px(font_px);
     if !runs
         .iter()
         .any(|run| run.image.is_some() || run.math.is_some())
     {
-        return div().child(linkified_text(
+        return div().line_height(px(line_height_px)).child(linkified_text(
             env,
             id_for(id_base),
             runs,
@@ -1562,10 +1742,11 @@ fn render_inline(
             force_bold,
         ));
     }
-    let mut children: Vec<AnyElement> = Vec::new();
+    let mut children: Vec<InlineRenderedChild> = Vec::new();
     let mut chunk: Vec<Run> = Vec::new();
     let mut chunk_index = 0usize;
     let mut item_index = 0usize;
+    let placeholder_metrics = InlineVerticalMetrics::text(font_px, line_height_px);
     for run in runs {
         if let Some(image) = &run.image {
             flush_text_chunk(
@@ -1575,18 +1756,22 @@ fn render_inline(
                 &mut chunk,
                 color,
                 force_bold,
+                font_px,
+                line_height_px,
                 &mut children,
             );
-            children.push(
-                render_image(
-                    env,
-                    image,
-                    run.url.as_deref(),
-                    format!("{id_base}-i{item_index}"),
-                    color,
-                )
-                .into_any_element(),
+            let (element, metrics) = render_image(
+                env,
+                image,
+                run.url.as_deref(),
+                format!("{id_base}-i{item_index}"),
+                color,
+                placeholder_metrics,
             );
+            children.push(InlineRenderedChild {
+                element: element.into_any_element(),
+                metrics,
+            });
             item_index += 1;
         } else if let Some(math) = &run.math {
             flush_text_chunk(
@@ -1596,21 +1781,24 @@ fn render_inline(
                 &mut chunk,
                 color,
                 force_bold,
+                font_px,
+                line_height_px,
                 &mut children,
             );
-            children.push(
-                render_inline_math(
-                    env,
-                    math,
-                    run.style,
-                    run.url.as_deref(),
-                    format!("{id_base}-m{item_index}"),
-                    color,
-                    force_bold,
-                    heading_level,
-                )
-                .into_any_element(),
+            let (element, metrics) = render_inline_math(
+                env,
+                math,
+                run.style,
+                run.url.as_deref(),
+                format!("{id_base}-m{item_index}"),
+                color,
+                force_bold,
+                heading_level,
             );
+            children.push(InlineRenderedChild {
+                element: element.into_any_element(),
+                metrics,
+            });
             item_index += 1;
         } else {
             chunk.push(run.clone());
@@ -1623,14 +1811,31 @@ fn render_inline(
         &mut chunk,
         color,
         force_bold,
+        font_px,
+        line_height_px,
         &mut children,
     );
+    let metrics: Vec<InlineVerticalMetrics> = children.iter().map(|child| child.metrics).collect();
+    let layout = layout_inline_baseline(&metrics);
     div()
         .flex()
         .flex_row()
         .flex_wrap()
-        .items_center()
-        .children(children)
+        .items_end()
+        .line_height(px(line_height_px))
+        .children(
+            children
+                .into_iter()
+                .zip(layout.bottom_margins)
+                .map(|(child, margin)| {
+                    div().mb(px(margin)).child(child.element).into_any_element()
+                }),
+        )
+}
+
+struct InlineRenderedChild {
+    element: AnyElement,
+    metrics: InlineVerticalMetrics,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1641,7 +1846,9 @@ fn flush_text_chunk(
     chunk: &mut Vec<Run>,
     color: Hsla,
     force_bold: bool,
-    children: &mut Vec<AnyElement>,
+    font_px: f32,
+    line_height_px: f32,
+    children: &mut Vec<InlineRenderedChild>,
 ) {
     if chunk.is_empty() {
         return;
@@ -1649,13 +1856,16 @@ fn flush_text_chunk(
     let id = id_for(format!("{id_base}-t{}", *chunk_index));
     *chunk_index += 1;
     let runs = std::mem::take(chunk);
-    children.push(
-        div()
-            .min_w_0()
-            .max_w(relative(1.0))
-            .child(linkified_text(env, id, &runs, color, force_bold))
-            .into_any_element(),
-    );
+    let element = div()
+        .min_w_0()
+        .max_w(relative(1.0))
+        .line_height(px(line_height_px))
+        .child(linkified_text(env, id, &runs, color, force_bold))
+        .into_any_element();
+    children.push(InlineRenderedChild {
+        element,
+        metrics: InlineVerticalMetrics::text(font_px, line_height_px),
+    });
 }
 
 // ---- images ---------------------------------------------------------------
@@ -2030,13 +2240,23 @@ fn image_placeholder(
     ))
 }
 
+fn preview_image_natural_height(source: &PreviewImageSource) -> Option<f32> {
+    match source {
+        PreviewImageSource::File(path) => load_image_natural_size(path).map(|(_, height)| height),
+        PreviewImageSource::Data(data) => {
+            data_uri_natural_size(&data.image).map(|(_, height)| height)
+        }
+    }
+}
+
 fn render_image(
     env: &RenderEnv<'_>,
     image: &ImageRef,
     url: Option<&str>,
     id: String,
     color: Hsla,
-) -> Div {
+    placeholder_metrics: InlineVerticalMetrics,
+) -> (Div, InlineVerticalMetrics) {
     let alt = image.alt.trim();
     let source_label = if is_data_uri(image.src.trim()) {
         data_uri_display_label(&image.src)
@@ -2052,8 +2272,15 @@ fn render_image(
         )
     };
     let Some(source) = resolve_preview_image(&image.src, env.base_dir) else {
-        return image_placeholder(env, id, &label, color, url);
+        return (
+            image_placeholder(env, id, &label, color, url),
+            placeholder_metrics,
+        );
     };
+    let natural_height = preview_image_natural_height(&source)
+        .map(finite_nonnegative)
+        .unwrap_or(0.0)
+        .min(MAX_INLINE_IMAGE_HEIGHT);
     let fallback_color = color;
     let fallback_label = label;
     let img_el = match &source {
@@ -2061,7 +2288,7 @@ fn render_image(
         PreviewImageSource::Data(data) => img(data.image.clone()),
     }
     .max_w(relative(1.0))
-    .max_h(px(520.0))
+    .max_h(px(MAX_INLINE_IMAGE_HEIGHT))
     .with_fallback(move || {
         div()
             .text_size(px(13.0))
@@ -2098,11 +2325,16 @@ fn render_image(
             }
         }
     };
-    div()
-        .my(px(4.0))
+    let element = div()
+        .py(px(INLINE_IMAGE_VERTICAL_PADDING))
         .min_w_0()
         .max_w(relative(1.0))
-        .child(image_el)
+        .child(image_el);
+    // The image bottom sits on the text baseline; the wrapper's bottom
+    // padding stays below it so alignment preserves the vertical padding.
+    let metrics = InlineVerticalMetrics::image(natural_height)
+        .with_vertical_padding(INLINE_IMAGE_VERTICAL_PADDING);
+    (element, metrics)
 }
 
 /// Render the enlarged view of a local or in-memory preview image inside its
@@ -2199,10 +2431,26 @@ pub fn render_zoomed_image(
 
 // ---- math -----------------------------------------------------------------
 
+/// Rendered inline math SVG and the vertical metrics of its layout box.
+#[derive(Clone, Debug)]
+struct RenderedMath {
+    image: Arc<Image>,
+    metrics: MathMetrics,
+}
+
+/// Pixel metrics of a rendered math SVG box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MathMetrics {
+    /// Total SVG height in CSS pixels (`pt * 96/72`).
+    height_px: f32,
+    /// Distance from the SVG top to the math baseline in CSS pixels.
+    baseline_px: f32,
+}
+
 #[derive(Default)]
 struct MathCache {
     font: Option<latex_rust::MathFont>,
-    images: HashMap<MathCacheKey, Option<Arc<Image>>>,
+    images: HashMap<MathCacheKey, Option<Arc<RenderedMath>>>,
 }
 
 /// Em size of a rendered math SVG, kept as an exact rational so the cache key
@@ -2261,14 +2509,12 @@ struct MathCacheKey {
 
 static MATH_CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
 
-fn render_math_svg(
-    font: &latex_rust::MathFont,
-    latex: &str,
+fn math_svg_options(
     display: bool,
     color_rgb: u32,
     font_size: MathFontSize,
-) -> Option<String> {
-    let options = latex_rust::SvgOptions {
+) -> latex_rust::SvgOptions {
+    latex_rust::SvgOptions {
         font_size_pt: font_size.to_dim(),
         color: latex_rust::Color::rgb(
             ((color_rgb >> 16) & 0xff) as u8,
@@ -2276,16 +2522,96 @@ fn render_math_svg(
             (color_rgb & 0xff) as u8,
         ),
         display,
-    };
-    latex_rust::latex_to_svg(latex, font, &options).ok()
+    }
 }
 
-fn math_image(
+fn dim_to_f32(dim: &latex_rust::Dim) -> Option<f32> {
+    let (numerator, denominator) = dim.as_ratio()?;
+    if denominator == 0 {
+        return None;
+    }
+    let value = numerator as f64 / denominator as f64;
+    value.is_finite().then_some(value as f32)
+}
+
+/// Convert the math layout dimensions (em units at `font_size` pt) to the
+/// pixel box that GPUI rasterizes (`1pt = 96/72px`).
+fn math_metrics_from_box(
+    tree: &latex_rust::MathBox,
+    font_size: MathFontSize,
+) -> Option<MathMetrics> {
+    let em_pt = font_size.numerator as f32 / font_size.denominator as f32;
+    let px_per_em = em_pt * 96.0 / 72.0;
+    let ascent_em = dim_to_f32(&tree.height)?;
+    let depth_em = dim_to_f32(&tree.depth)?;
+    let ascent_em = finite_nonnegative(ascent_em);
+    let depth_em = finite_nonnegative(depth_em);
+    Some(MathMetrics {
+        height_px: (ascent_em + depth_em) * px_per_em,
+        baseline_px: ascent_em * px_per_em,
+    })
+}
+
+fn layout_math_tree(
+    font: &latex_rust::MathFont,
+    latex: &str,
+    display: bool,
+    font_size: MathFontSize,
+) -> Option<latex_rust::MathBox> {
+    let ast = latex_rust::parse(latex).ok()?;
+    let style = if display {
+        latex_rust::MathStyle::Display
+    } else {
+        latex_rust::MathStyle::Text
+    };
+    latex_rust::layout_with_em_size_pt(&ast, font, style, &font_size.to_dim()).ok()
+}
+
+fn render_math_svg_tree(
+    tree: &latex_rust::MathBox,
+    font: &latex_rust::MathFont,
+    display: bool,
+    color_rgb: u32,
+    font_size: MathFontSize,
+) -> Option<String> {
+    let options = math_svg_options(display, color_rgb, font_size);
+    latex_rust::render_svg(tree, font, &options).ok()
+}
+
+#[cfg(test)]
+fn render_math_svg(
+    font: &latex_rust::MathFont,
     latex: &str,
     display: bool,
     color_rgb: u32,
     font_size: MathFontSize,
-) -> Option<Arc<Image>> {
+) -> Option<String> {
+    let tree = layout_math_tree(font, latex, display, font_size)?;
+    render_math_svg_tree(&tree, font, display, color_rgb, font_size)
+}
+
+fn render_math_image(
+    font: &latex_rust::MathFont,
+    latex: &str,
+    display: bool,
+    color_rgb: u32,
+    font_size: MathFontSize,
+) -> Option<RenderedMath> {
+    let tree = layout_math_tree(font, latex, display, font_size)?;
+    let metrics = math_metrics_from_box(&tree, font_size)?;
+    let svg = render_math_svg_tree(&tree, font, display, color_rgb, font_size)?;
+    Some(RenderedMath {
+        image: Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())),
+        metrics,
+    })
+}
+
+fn math_render(
+    latex: &str,
+    display: bool,
+    color_rgb: u32,
+    font_size: MathFontSize,
+) -> Option<Arc<RenderedMath>> {
     let key = MathCacheKey {
         latex: latex.to_string(),
         display,
@@ -2302,16 +2628,25 @@ fn math_image(
     if cache.font.is_none() {
         cache.font = latex_rust::MathFont::stix_two_math().ok();
     }
-    let image = cache
+    let rendered = cache
         .font
         .as_ref()
-        .and_then(|font| render_math_svg(font, latex, display, color_rgb, font_size))
-        .map(|svg| Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes())));
+        .and_then(|font| render_math_image(font, latex, display, color_rgb, font_size))
+        .map(Arc::new);
     if cache.images.len() >= 512 {
         cache.images.clear();
     }
-    cache.images.insert(key, image.clone());
-    image
+    cache.images.insert(key, rendered.clone());
+    rendered
+}
+
+fn math_image(
+    latex: &str,
+    display: bool,
+    color_rgb: u32,
+    font_size: MathFontSize,
+) -> Option<Arc<Image>> {
+    math_render(latex, display, color_rgb, font_size).map(|rendered| rendered.image.clone())
 }
 
 fn hsla_to_rgb_u32(color: Hsla) -> u32 {
@@ -2330,10 +2665,12 @@ fn render_inline_math(
     color: Hsla,
     force_bold: bool,
     heading_level: Option<u8>,
-) -> Div {
+) -> (Div, InlineVerticalMetrics) {
     let color_rgb = hsla_to_rgb_u32(color);
     let font_size = math_font_size(math.display, heading_level);
-    if let Some(image) = math_image(&math.latex, math.display, color_rgb, font_size) {
+    if let Some(rendered) = math_render(&math.latex, math.display, color_rgb, font_size) {
+        let math_metrics = rendered.metrics;
+        let image = rendered.image.clone();
         let label = if math.display {
             format!("$${}$$", math.latex)
         } else {
@@ -2373,17 +2710,26 @@ fn render_inline_math(
         } else {
             img_el.into_any_element()
         };
-        let container = if math.display {
-            div().w_full().flex().justify_center().my(px(6.0))
+        const DISPLAY_MATH_VERTICAL_PADDING: f32 = 6.0;
+        let (container, metrics) = if math.display {
+            (
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .py(px(DISPLAY_MATH_VERTICAL_PADDING)),
+                InlineVerticalMetrics {
+                    height: math_metrics.height_px + 2.0 * DISPLAY_MATH_VERTICAL_PADDING,
+                    baseline: math_metrics.baseline_px + DISPLAY_MATH_VERTICAL_PADDING,
+                },
+            )
         } else {
-            div()
-                .mx(px(2.0))
-                .flex()
-                .items_center()
-                .min_w_0()
-                .max_w(relative(1.0))
+            (
+                div().mx(px(2.0)).flex().min_w_0().max_w(relative(1.0)),
+                InlineVerticalMetrics::math(math_metrics.height_px, math_metrics.baseline_px),
+            )
         };
-        return container.child(image_el);
+        return (container.child(image_el), metrics);
     }
     let fallback = if math.display {
         format!("$${}$$", math.latex)
@@ -2403,13 +2749,21 @@ fn render_inline_math(
         image: None,
         math: None,
     };
-    div().min_w_0().max_w(relative(1.0)).child(linkified_text(
-        env,
-        id_for(id),
-        &[run],
-        color,
-        force_bold,
-    ))
+    let fallback_font_px = heading_level
+        .map(|level| heading_px_value(level) as f32)
+        .unwrap_or(13.0);
+    let metrics =
+        InlineVerticalMetrics::text(fallback_font_px, markdown_line_height_px(fallback_font_px));
+    (
+        div().min_w_0().max_w(relative(1.0)).child(linkified_text(
+            env,
+            id_for(id),
+            &[run],
+            color,
+            force_bold,
+        )),
+        metrics,
+    )
 }
 
 fn render_display_math(env: &RenderEnv<'_>, latex: &str, index: usize) -> Div {
@@ -4917,5 +5271,123 @@ mod tests {
         state.reset();
         assert_eq!(state.offset_y(), 0.0);
         assert!(!state.sync_document(Some(path_b), 2));
+    }
+
+    fn applied_top(
+        layout: &InlineBaselineLayout,
+        item: InlineVerticalMetrics,
+        index: usize,
+    ) -> f32 {
+        layout.line_height - layout.bottom_margins[index] - item.height
+    }
+
+    #[test]
+    fn inline_baseline_aligns_text_and_inline_math() {
+        let font_px = 14.0;
+        let line_height = markdown_line_height_px(font_px);
+        assert_eq!(line_height, 20.0);
+        let text = InlineVerticalMetrics::text(font_px, line_height);
+        assert_approx(text.height, 20.0);
+        assert!(text.baseline > 0.0 && text.baseline < text.height);
+        let text_baseline = text.baseline;
+        let text_descent = text.descent();
+        assert_approx(text_baseline + text_descent, text.height);
+
+        // A fraction is taller than a body line and has a deeper descent.
+        let math = InlineVerticalMetrics::math(25.0, 17.0);
+        let layout = layout_inline_baseline(&[text, math]);
+        assert_approx(layout.baseline_from_top, 17.0);
+        assert_approx(layout.line_height, 25.0);
+        assert_approx(layout.bottom_margins[0], 8.0 - text_descent);
+        assert_approx(layout.bottom_margins[1], 0.0);
+
+        let text_top = applied_top(&layout, text, 0);
+        let math_top = applied_top(&layout, math, 1);
+        assert_approx(text_top + text.baseline, math_top + math.baseline);
+        assert_approx(text_top + text.baseline, layout.baseline_from_top);
+    }
+
+    #[test]
+    fn inline_baseline_aligns_image_only_and_mixed_size_images() {
+        let single = InlineVerticalMetrics::image(40.0);
+        let layout = layout_inline_baseline(&[single]);
+        assert_eq!(layout.baseline_from_top, 40.0);
+        assert_eq!(layout.line_height, 40.0);
+        assert_eq!(layout.bottom_margins, vec![0.0]);
+
+        let small = InlineVerticalMetrics::image(16.0);
+        let large = InlineVerticalMetrics::image(48.0);
+        let layout = layout_inline_baseline(&[small, large]);
+        assert_eq!(layout.baseline_from_top, 48.0);
+        assert_eq!(layout.line_height, 48.0);
+        assert_eq!(layout.bottom_margins, vec![0.0, 0.0]);
+        // With items_end, both image bottoms land on the same line.
+        assert_approx(applied_top(&layout, small, 0), 32.0);
+        assert_approx(applied_top(&layout, large, 1), 0.0);
+
+        // A small inline image aligns its bottom with the text baseline while
+        // keeping its 4px bottom padding below it.
+        let text = InlineVerticalMetrics::text(14.0, markdown_line_height_px(14.0));
+        let image =
+            InlineVerticalMetrics::image(16.0).with_vertical_padding(INLINE_IMAGE_VERTICAL_PADDING);
+        assert_approx(image.descent(), INLINE_IMAGE_VERTICAL_PADDING);
+        let layout = layout_inline_baseline(&[text, image]);
+        let text_top = applied_top(&layout, text, 0);
+        let image_top = applied_top(&layout, image, 1);
+        let image_bottom = image_top + image.height - INLINE_IMAGE_VERTICAL_PADDING;
+        assert_approx(text_top + text.baseline, image_bottom);
+    }
+
+    #[test]
+    fn inline_baseline_heading_math_tracks_heading_text() {
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
+        let body_size = math_font_size(false, None);
+        let h1_size = math_font_size(false, Some(1));
+        let body_tree =
+            layout_math_tree(&font, r"x^2+\frac{1}{2}", false, body_size).expect("body tree");
+        let h1_tree = layout_math_tree(&font, r"x^2+\frac{1}{2}", false, h1_size).expect("h1 tree");
+        let body_math = math_metrics_from_box(&body_tree, body_size).expect("body metrics");
+        let h1_math = math_metrics_from_box(&h1_tree, h1_size).expect("h1 metrics");
+        assert!(body_math.height_px > body_math.baseline_px);
+        assert!(body_math.baseline_px > 0.0);
+        assert!(h1_math.height_px > body_math.height_px);
+        assert_approx(h1_math.baseline_px / body_math.baseline_px, 24.0 / 14.0);
+        assert_approx(h1_math.height_px / body_math.height_px, 24.0 / 14.0);
+        assert!(layout_math_tree(&font, r"\frac{1}{", false, body_size).is_none());
+
+        let h1_text = InlineVerticalMetrics::text(24.0, markdown_line_height_px(24.0));
+        let h1_inline_math = InlineVerticalMetrics::math(h1_math.height_px, h1_math.baseline_px);
+        let layout = layout_inline_baseline(&[h1_text, h1_inline_math]);
+        let text_top = applied_top(&layout, h1_text, 0);
+        let math_top = applied_top(&layout, h1_inline_math, 1);
+        assert_approx(
+            text_top + h1_text.baseline,
+            math_top + h1_inline_math.baseline,
+        );
+    }
+
+    #[test]
+    fn inline_baseline_handles_empty_and_invalid_metrics() {
+        let empty = layout_inline_baseline(&[]);
+        assert_eq!(empty.baseline_from_top, 0.0);
+        assert_eq!(empty.line_height, 0.0);
+        assert!(empty.bottom_margins.is_empty());
+        assert!(inline_baseline_bottom_margins(&[]).is_empty());
+        assert_eq!(markdown_line_height_px(0.0), 0.0);
+        assert_eq!(text_baseline_offset(0.0, 0.0), 0.0);
+        assert_eq!(text_baseline_offset(14.0, f32::NAN), 0.0);
+
+        let invalid = layout_inline_baseline(&[InlineVerticalMetrics {
+            height: f32::NAN,
+            baseline: f32::INFINITY,
+        }]);
+        assert_eq!(invalid.line_height, 0.0);
+        assert_eq!(invalid.bottom_margins, vec![0.0]);
+
+        // Empty text chunks are not emitted as layout items; zero-height
+        // metrics must still produce valid, non-negative alignment values.
+        let zero = layout_inline_baseline(&[InlineVerticalMetrics::text(14.0, 0.0)]);
+        assert_eq!(zero.line_height, 0.0);
+        assert_eq!(zero.bottom_margins, vec![0.0]);
     }
 }
