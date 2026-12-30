@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 482aa3ff6c3da331b1177b09aac6fa25cc31d3cb -->
+<!-- hash: 63b07f9d6e0d2a7efdffc68e674708dd29750667 -->
 
 ## todo
 
@@ -16,9 +16,9 @@
 - [ ] `  #114.044` FTPS の暗黙的 TLS（implicit FTPS、既定ポート 990）に対応
 - [ ] `  #114.045` SFTP の SSH 証明書認証を可能な範囲で対応
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.050` VB レクサーの複数行文字列オプション対応
 - [ ] `#115.1.052` Verilog レクサーの keywords3〜5・レクサープロパティ・wordlist 5 対応
-- [ ] `#115.1.053` Erlang レクサー残差（単独 +/-・符号付き指数・@ 検出）改善
+- [ ] `#115.1.054` Tcl レクサー残差（WORD IN QUOTE・subParen 行またぎ）改善
+- [ ] `#115.1.055` VHDL レクサー残差（符号付き1桁指数の数値分割）改善
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -632,8 +632,12 @@
   > SQL の SQL*Plus・Doxygen コメント・# コメント・ドット付き識別子対応を main へ統合 commit: b726aed
 - [x] `#115.1.049` MATLAB レクサーの Octave モード対応
   > MATLAB レクサーの Octave モード対応を main へ統合 commit: 8ee2d47
+- [x] `#115.1.050` VB レクサーの複数行文字列オプション対応
+  > VB 複数行文字列オプションを main へ統合 commit: b20a0e3
 - [x] `#115.1.051` YAML レクサーの入れ子ブロック・フローシーケンス残差を改善
   > YAML レクサーの入れ子ブロック・フローシーケンス残差改善を main へ統合 commit: ab0bbdf
+- [x] `#115.1.053` Erlang レクサー残差（単独 +/-・符号付き指数・@ 検出）改善
+  > Erlang レクサー残差改善を main へ統合 commit: 1c2109f
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
