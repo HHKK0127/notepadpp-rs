@@ -51,6 +51,15 @@ pub enum MacroStep {
     Paste(String),
 }
 
+/// Snapshot of the primary caret position and virtual columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrimaryCaret {
+    anchor: usize,
+    head: usize,
+    anchor_virtual: usize,
+    head_virtual: usize,
+}
+
 #[derive(Debug, Clone)]
 struct Edit {
     /// Character index where the edit starts.
@@ -64,6 +73,9 @@ struct Edit {
     /// Changed lines at the time of the edit, so undo/redo restores the
     /// change-history marks correctly.
     changed_lines: BTreeSet<usize>,
+    /// Primary caret before and after the edit.
+    caret_before: PrimaryCaret,
+    caret_after: PrimaryCaret,
     /// Extra carets before and after the edit.
     extra_carets_before: Vec<usize>,
     extra_carets_after: Vec<usize>,
@@ -321,6 +333,18 @@ impl EditorState {
                 removed_endings: old_endings,
                 inserted_endings: new_endings.clone(),
                 changed_lines: self.changed_lines.clone(),
+                caret_before: PrimaryCaret {
+                    anchor: self.anchor,
+                    head: self.head,
+                    anchor_virtual: self.anchor_virtual,
+                    head_virtual: self.head_virtual,
+                },
+                caret_after: PrimaryCaret {
+                    anchor: self.anchor,
+                    head: self.head,
+                    anchor_virtual: self.anchor_virtual,
+                    head_virtual: self.head_virtual,
+                },
                 extra_carets_before: self.extra_carets.clone(),
                 extra_carets_after: self.extra_carets.clone(),
                 extra_caret_virtuals_before: self.extra_caret_virtuals.clone(),
@@ -951,6 +975,12 @@ impl EditorState {
                     last.inserted.push_str(&insertion);
                     self.head += insertion.chars().count();
                     self.anchor = self.head;
+                    last.caret_after = PrimaryCaret {
+                        anchor: self.head,
+                        head: self.head,
+                        anchor_virtual: 0,
+                        head_virtual: 0,
+                    };
                     self.redo_stack.clear();
                     self.dirty = true;
                     self.preferred_col = None;
@@ -1125,6 +1155,12 @@ impl EditorState {
         if self.read_only {
             return start.min(self.char_len());
         }
+        let caret_before = PrimaryCaret {
+            anchor: self.anchor,
+            head: self.head,
+            anchor_virtual: self.anchor_virtual,
+            head_virtual: self.head_virtual,
+        };
         let len = self.char_len();
         let start = start.min(len);
         let end = end.min(len).max(start);
@@ -1208,6 +1244,13 @@ impl EditorState {
             .filter(|&(position, virtual_space)| !(position == result_pos && virtual_space == 0))
             .collect();
         self.set_extra_carets(kept);
+        let result_pos = start + inserted_chars;
+        let caret_after = PrimaryCaret {
+            anchor: result_pos,
+            head: result_pos,
+            anchor_virtual: 0,
+            head_virtual: 0,
+        };
         let edit = Edit {
             start,
             removed,
@@ -1215,6 +1258,8 @@ impl EditorState {
             removed_endings,
             inserted_endings,
             changed_lines: self.changed_lines.clone(),
+            caret_before,
+            caret_after,
             extra_carets_before,
             extra_carets_after: self.extra_carets.clone(),
             extra_caret_virtuals_before,
@@ -2200,6 +2245,7 @@ impl EditorState {
             self.head_virtual = 0;
             self.preferred_col = None;
             self.clear_extra_carets();
+            self.update_last_batch_after_carets();
             return;
         };
         positions.pop();
@@ -2209,6 +2255,49 @@ impl EditorState {
         self.head_virtual = head_virtual;
         self.preferred_col = None;
         self.set_extra_carets(positions);
+        self.update_last_batch_after_carets();
+    }
+
+    /// Restore primary and secondary caret positions/virtual columns.
+    fn restore_caret_snapshot(
+        &mut self,
+        primary: PrimaryCaret,
+        extra_carets: &[usize],
+        extra_virtuals: &[usize],
+    ) {
+        let len = self.char_len();
+        self.anchor = primary.anchor.min(len);
+        self.head = primary.head.min(len);
+        self.anchor_virtual = self.clamp_virtual(self.anchor, primary.anchor_virtual);
+        self.head_virtual = self.clamp_virtual(self.head, primary.head_virtual);
+        let mut pairs = Vec::with_capacity(extra_carets.len());
+        for (index, &position) in extra_carets.iter().enumerate() {
+            let position = position.min(len);
+            let virtual_space = extra_virtuals.get(index).copied().unwrap_or(0);
+            pairs.push((position, self.clamp_virtual(position, virtual_space)));
+        }
+        self.set_extra_carets(pairs);
+        self.preferred_col = None;
+    }
+
+    /// Update the last batch edit's after-caret snapshot once
+    /// `finish_multi_virtual` has installed the final multi-caret positions.
+    fn update_last_batch_after_carets(&mut self) {
+        let caret_after = PrimaryCaret {
+            anchor: self.anchor,
+            head: self.head,
+            anchor_virtual: self.anchor_virtual,
+            head_virtual: self.head_virtual,
+        };
+        let extra_carets_after = self.extra_carets.clone();
+        let extra_caret_virtuals_after = self.extra_caret_virtuals.clone();
+        if let Some(HistoryEntry::Batch(edits)) = self.undo_stack.last_mut()
+            && let Some(last) = edits.last_mut()
+        {
+            last.caret_after = caret_after;
+            last.extra_carets_after = extra_carets_after;
+            last.extra_caret_virtuals_after = extra_caret_virtuals_after;
+        }
     }
 
     /// Bookmarked line numbers, ascending.
@@ -2569,10 +2658,24 @@ impl EditorState {
             return false;
         };
         match &entry {
-            HistoryEntry::Single(edit) => self.apply_undo_edit(edit),
+            HistoryEntry::Single(edit) => {
+                self.apply_undo_edit(edit);
+                self.restore_caret_snapshot(
+                    edit.caret_before,
+                    &edit.extra_carets_before,
+                    &edit.extra_caret_virtuals_before,
+                );
+            }
             HistoryEntry::Batch(edits) => {
                 for edit in edits.iter().rev() {
                     self.apply_undo_edit(edit);
+                }
+                if let Some(first) = edits.first() {
+                    self.restore_caret_snapshot(
+                        first.caret_before,
+                        &first.extra_carets_before,
+                        &first.extra_caret_virtuals_before,
+                    );
                 }
             }
         }
@@ -2622,10 +2725,24 @@ impl EditorState {
             return false;
         };
         match &entry {
-            HistoryEntry::Single(edit) => self.apply_redo_edit(edit),
+            HistoryEntry::Single(edit) => {
+                self.apply_redo_edit(edit);
+                self.restore_caret_snapshot(
+                    edit.caret_after,
+                    &edit.extra_carets_after,
+                    &edit.extra_caret_virtuals_after,
+                );
+            }
             HistoryEntry::Batch(edits) => {
                 for edit in edits {
                     self.apply_redo_edit(edit);
+                }
+                if let Some(last) = edits.last() {
+                    self.restore_caret_snapshot(
+                        last.caret_after,
+                        &last.extra_carets_after,
+                        &last.extra_caret_virtuals_after,
+                    );
                 }
             }
         }
@@ -3879,6 +3996,14 @@ mod tests {
         assert_eq!(ed.extra_caret_virtuals(), &[0]);
         assert!(ed.undo());
         assert_eq!(ed.text(), "ab\nc\ndef");
+        assert_eq!((ed.head(), ed.head_virtual()), (2, 2));
+        assert_eq!(ed.extra_carets(), &[4]);
+        assert_eq!(ed.extra_caret_virtuals(), &[3]);
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "ab  X\nc   X\ndef");
+        assert_eq!((ed.head(), ed.head_virtual()), (11, 0));
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
     }
 
     #[test]
@@ -3894,6 +4019,14 @@ mod tests {
         assert_eq!(ed.extra_caret_virtuals(), &[0]);
         assert!(ed.undo());
         assert_eq!(ed.text(), "ab\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (2, 2));
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[3]);
+        assert!(ed.redo());
+        assert_eq!(ed.text(), "ab  \ncd   ");
+        assert_eq!((ed.head(), ed.head_virtual()), (10, 0));
+        assert_eq!(ed.extra_carets(), &[4]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
 
         // A non-virtual caret still deletes its following character while a
         // virtual caret realizes spaces independently.
@@ -3921,6 +4054,11 @@ mod tests {
         assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
         assert_eq!(ed.extra_caret_virtuals(), &[0]);
         ed.backspace_multi();
+        assert_eq!(ed.text(), "a\nc");
+        // The real deletion is recorded; undo/redo restore virtual columns.
+        ed.undo();
+        assert_eq!(ed.text(), "ab\ncd");
+        ed.redo();
         assert_eq!(ed.text(), "a\nc");
     }
 

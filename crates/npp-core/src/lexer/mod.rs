@@ -886,6 +886,10 @@ pub struct LexState {
     pub bash_expansion: BashExpansionState,
     /// bash: open backtick substitution nested in an interpolated literal.
     bash_backtick_outer: BashBacktickOuter,
+    /// bash: quote character currently open inside a backtick substitution.
+    bash_backtick_quote: Option<char>,
+    /// bash: whether `bash_backtick_quote` is an ANSI-C `$'...'` / `$"..."` quote.
+    bash_backtick_ansi_quote: bool,
     /// Embedded language active in markup.
     pub embedded: Embedded,
     /// Lua long bracket level: 0 = none, `N` = `[` + (N-1) `=` + `[`.
@@ -990,6 +994,8 @@ impl LexState {
         self.bash_arith_depth = 0;
         self.bash_expansion = BashExpansionState::default();
         self.bash_backtick_outer = BashBacktickOuter::None;
+        self.bash_backtick_quote = None;
+        self.bash_backtick_ansi_quote = false;
         self.in_long_bracket = 0;
         self.in_verbatim = false;
         self.raw_hashes = None;
@@ -1816,7 +1822,13 @@ impl Lexer {
                     continue;
                 }
                 if self.bash_mode && quote == '`' && !state.in_triple {
-                    let scan = scan_bash_backtick(&chars, i, n);
+                    let scan = scan_bash_backtick(
+                        &chars,
+                        i,
+                        n,
+                        &mut state.bash_backtick_quote,
+                        &mut state.bash_backtick_ansi_quote,
+                    );
                     if let Some(comment_start) = scan.comment_start {
                         push_bash_token(&mut tokens, i, comment_start, TokenKind::Backtick);
                         push_bash_token(&mut tokens, comment_start, n, TokenKind::CommentLine);
@@ -2329,7 +2341,13 @@ impl Lexer {
                     continue;
                 }
                 if self.bash_mode && c == '`' {
-                    let scan = scan_bash_backtick(&chars, i + 1, n);
+                    let scan = scan_bash_backtick(
+                        &chars,
+                        i + 1,
+                        n,
+                        &mut state.bash_backtick_quote,
+                        &mut state.bash_backtick_ansi_quote,
+                    );
                     if let Some(comment_start) = scan.comment_start {
                         push_bash_token(&mut tokens, i, comment_start, TokenKind::Backtick);
                         push_bash_token(&mut tokens, comment_start, n, TokenKind::CommentLine);
@@ -6964,9 +6982,22 @@ fn bash_arithmetic_depth_after_offset(
 /// LexBash treats `#` at column 0 or after a shell metacharacter / whitespace
 /// as a comment, matching `setMetaCharacter` (`|&;()<>` plus whitespace).
 fn bash_comment_starts_at(chars: &[char], i: usize) -> bool {
-    i == 0
-        || chars[i - 1].is_whitespace()
-        || matches!(chars[i - 1], ';' | '&' | '|' | '(' | ')' | '<' | '>')
+    if i == 0 {
+        return true;
+    }
+    let prev = chars[i - 1];
+    if !(prev.is_whitespace() || matches!(prev, ';' | '&' | '|' | '(' | ')' | '<' | '>')) {
+        return false;
+    }
+    // An odd run of backslashes before the boundary escapes it (`a\ #b`),
+    // so the following `#` is part of the same word, not a comment.
+    let mut backslashes = 0usize;
+    let mut k = i - 1;
+    while k > 0 && chars[k - 1] == '\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 0
 }
 
 /// End index of a bash scalar parameter (`$var`, `$1`, `$?`, `$@`, ...) at
@@ -7035,33 +7066,43 @@ struct BashBacktickScan {
 /// start, after whitespace/metacharacters, or right after the opening
 /// backtick). When a comment starts, the substitution stays open because the
 /// comment hides the closing backtick on this line.
-fn scan_bash_backtick(chars: &[char], start: usize, limit: usize) -> BashBacktickScan {
+fn scan_bash_backtick(
+    chars: &[char],
+    start: usize,
+    limit: usize,
+    quote: &mut Option<char>,
+    ansi_quote: &mut bool,
+) -> BashBacktickScan {
     let limit = limit.min(chars.len());
     let mut j = start.min(limit);
-    let mut quote: Option<char> = None;
-    let mut ansi_quote = false;
+    // A `#` starts a comment only at a word boundary, tracked while scanning
+    // so escaped whitespace/metacharacters do not look like separators.
+    let mut word_start = quote.is_none();
     while j < limit {
         let ch = chars[j];
-        if ch == '\\' && (quote != Some('\'') || ansi_quote) {
+        if ch == '\\' && (*quote != Some('\'') || *ansi_quote) {
             j = (j + 2).min(limit);
+            word_start = false;
             continue;
         }
         if ch == '`' {
+            *quote = None;
+            *ansi_quote = false;
             return BashBacktickScan {
                 end: j + 1,
                 closed: true,
                 comment_start: None,
             };
         }
-        if let Some(q) = quote {
+        if let Some(q) = *quote {
             if ch == q {
-                quote = None;
-                ansi_quote = false;
+                *quote = None;
+                *ansi_quote = false;
             }
             j += 1;
             continue;
         }
-        if ch == '#' && bash_backtick_comment_starts_at(chars, j) {
+        if ch == '#' && word_start && bash_backtick_comment_starts_at(chars, j) {
             return BashBacktickScan {
                 end: limit,
                 closed: false,
@@ -7069,17 +7110,20 @@ fn scan_bash_backtick(chars: &[char], start: usize, limit: usize) -> BashBacktic
             };
         }
         if ch == '$' && matches!(chars.get(j + 1), Some('\'') | Some('"')) {
-            quote = chars.get(j + 1).copied();
-            ansi_quote = true;
+            *quote = chars.get(j + 1).copied();
+            *ansi_quote = true;
+            word_start = false;
             j += 2;
             continue;
         }
         if matches!(ch, '\'' | '"') {
-            quote = Some(ch);
-            ansi_quote = false;
+            *quote = Some(ch);
+            *ansi_quote = false;
+            word_start = false;
             j += 1;
             continue;
         }
+        word_start = ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '(' | ')' | '<' | '>');
         j += 1;
     }
     BashBacktickScan {
@@ -7133,7 +7177,13 @@ fn scan_bash_interpolated(
     // Continue a backtick substitution that started inside the literal on a
     // previous line.
     if state.bash_backtick_outer == backtick_outer {
-        let scan = scan_bash_backtick(chars, i, limit);
+        let scan = scan_bash_backtick(
+            chars,
+            i,
+            limit,
+            &mut state.bash_backtick_quote,
+            &mut state.bash_backtick_ansi_quote,
+        );
         if let Some(comment_start) = scan.comment_start {
             push_bash_token(tokens, token_start, comment_start, TokenKind::Backtick);
             push_bash_token(tokens, comment_start, limit, TokenKind::CommentLine);
@@ -7163,7 +7213,13 @@ fn scan_bash_interpolated(
             continue;
         }
         if ch == '`' {
-            let scan = scan_bash_backtick(chars, i + 1, limit);
+            let scan = scan_bash_backtick(
+                chars,
+                i + 1,
+                limit,
+                &mut state.bash_backtick_quote,
+                &mut state.bash_backtick_ansi_quote,
+            );
             push_bash_token(tokens, literal_start, i, literal_kind);
             if let Some(comment_start) = scan.comment_start {
                 push_bash_token(tokens, i, comment_start, TokenKind::Backtick);
@@ -15455,7 +15511,78 @@ mod tests {
     }
 
     #[test]
-    fn bash_outside_expansion_backtick_comments_split_into_comment_line() {
+    fn bash_backtick_escaped_boundaries_and_multiline_quotes() {
+        let bash = lexer("bash");
+        // An escaped space before `#` keeps it in the same word (no comment).
+        let line = "x=`echo a\\ #b`";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let kinds = token_texts(line, &tokens);
+        assert!(
+            kinds
+                .iter()
+                .all(|(kind, _)| *kind != TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+        assert_eq!(state.in_string, None);
+        assert!(
+            kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::Backtick && text.contains("a\\ #b`")),
+            "{kinds:?}"
+        );
+
+        // The same escaped-boundary rule applies inside `$()`.
+        let line = "x=$(echo a\\ #b)";
+        let (tokens, state) = bash.tokenize_line(line, LexState::default());
+        let kinds = token_texts(line, &tokens);
+        assert!(
+            kinds
+                .iter()
+                .all(|(kind, _)| *kind != TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+        assert!(
+            state.bash_expansion.is_empty(),
+            "{:?}",
+            state.bash_expansion
+        );
+
+        // A multi-line quoted string inside backticks carries its quote state
+        // to the following lines, so `#` inside the string stays string text.
+        let (_tokens, state) = bash.tokenize_line("x=`echo \"line1", LexState::default());
+        assert_eq!(state.in_string, Some('`'));
+        assert_eq!(state.bash_backtick_quote, Some('"'));
+        let (tokens, state) = bash.tokenize_line("#not comment", state);
+        let kinds = token_texts("#not comment", &tokens);
+        assert!(
+            kinds
+                .iter()
+                .all(|(kind, _)| *kind != TokenKind::CommentLine),
+            "{kinds:?}"
+        );
+        assert_eq!(state.bash_backtick_quote, Some('"'));
+        let (tokens, state) = bash.tokenize_line("\" # real comment", state);
+        let kinds = token_texts("\" # real comment", &tokens);
+        assert!(
+            kinds
+                .iter()
+                .any(|(kind, text)| *kind == TokenKind::CommentLine && text == "# real comment"),
+            "{kinds:?}"
+        );
+        assert_eq!(state.in_string, Some('`'));
+        assert_eq!(state.bash_backtick_quote, None);
+        let (tokens, state) = bash.tokenize_line("`", state);
+        let kinds = token_texts("`", &tokens);
+        assert!(
+            kinds.iter().any(|(kind, _)| *kind == TokenKind::Backtick),
+            "{kinds:?}"
+        );
+        assert_eq!(state.in_string, None);
+        assert_eq!(state.bash_backtick_quote, None);
+    }
+
+    #[test]
+    fn bash_inside_expansion_comment_split() {
         let bash = lexer("bash");
 
         // Top-level backtick: a `#` at the start of the substituted command is

@@ -134,6 +134,11 @@ fn plan_project_dirty_choice(
     }
 }
 
+/// Whether the dirty-workspace prompt may accept Yes / No / Cancel right now.
+fn project_dirty_prompt_accepts_input(inflight: bool) -> bool {
+    !inflight
+}
+
 /// Node kind used to pick the Edit dropdown menu (upstream `getMenuHandler`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ProjectNodeKind {
@@ -695,21 +700,21 @@ impl NotepadApp {
         }
     }
 
-    pub(super) fn project_panel_new(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn project_panel_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active_project_panel;
         self.ensure_project_panel_loaded(index, cx);
         if self.project_panels[index].dirty {
-            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::New, cx);
+            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::New, window, cx);
             return;
         }
         self.reset_project_panel(index, cx);
     }
 
-    pub(super) fn project_panel_open(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn project_panel_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let index = self.active_project_panel;
         self.ensure_project_panel_loaded(index, cx);
         if self.project_panels[index].dirty {
-            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::Open, cx);
+            self.open_project_dirty_prompt(index, ProjectWorkspaceAction::Open, window, cx);
             return;
         }
         self.pick_project_panel_file(index, false, cx);
@@ -734,10 +739,14 @@ impl NotepadApp {
         &mut self,
         panel: usize,
         action: ProjectWorkspaceAction,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.project_menu = None;
         self.project_dirty_prompt = Some(ProjectDirtyPrompt { panel, action });
+        // Move keyboard focus away from the editor so typing cannot edit the
+        // document behind the modal dirty-workspace prompt.
+        window.focus(&self.project_panel_focus, cx);
         cx.notify();
     }
 
@@ -1634,8 +1643,8 @@ impl NotepadApp {
     ) {
         self.project_menu = None;
         match action {
-            ProjectMenuAction::NewWorkspace => self.project_panel_new(cx),
-            ProjectMenuAction::OpenWorkspace => self.project_panel_open(cx),
+            ProjectMenuAction::NewWorkspace => self.project_panel_new(window, cx),
+            ProjectMenuAction::OpenWorkspace => self.project_panel_open(window, cx),
             ProjectMenuAction::ReloadWorkspace => self.project_panel_reload(cx),
             ProjectMenuAction::SaveWorkspace => self.project_panel_save(cx),
             ProjectMenuAction::SaveAsWorkspace => self.project_panel_save_as(cx),
@@ -1824,8 +1833,12 @@ impl NotepadApp {
     pub(super) fn resolve_project_dirty_choice(
         &mut self,
         choice: ProjectDirtyChoice,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !project_dirty_prompt_accepts_input(self.project_dirty_save_inflight) {
+            return;
+        }
         let Some(prompt) = self.project_dirty_prompt else {
             return;
         };
@@ -1840,20 +1853,26 @@ impl NotepadApp {
                     self.project_panels[prompt.panel].status = status;
                 }
                 self.project_dirty_prompt = None;
+                self.focus_active(window, cx);
                 cx.notify();
             }
             ProjectDirtyStep::Run { action, discard } => {
                 self.project_dirty_prompt = None;
+                self.focus_active(window, cx);
                 self.run_project_workspace_action(prompt.panel, action, discard, cx);
             }
             ProjectDirtyStep::SaveExisting(action) => {
                 let Some(path) = self.project_panels[prompt.panel].path.clone() else {
                     self.project_dirty_prompt = None;
+                    self.focus_active(window, cx);
                     cx.notify();
                     return;
                 };
                 self.save_project_panel_to(prompt.panel, path, cx);
                 self.finish_project_dirty_save(prompt, action, cx);
+                if self.project_dirty_prompt.is_none() {
+                    self.focus_active(window, cx);
+                }
             }
             ProjectDirtyStep::SaveAs(action) => {
                 self.start_project_dirty_save_as(prompt, action, cx);
@@ -1903,19 +1922,32 @@ impl NotepadApp {
                 }
                 let Some(path) = path else {
                     this.project_dirty_prompt = None;
+                    this.project_dirty_restore_focus = true;
                     cx.notify();
                     return;
                 };
                 this.save_project_panel_to(index, path, cx);
                 this.finish_project_dirty_save(prompt, action, cx);
+                if this.project_dirty_prompt.is_none() {
+                    this.project_dirty_restore_focus = true;
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
-    pub(super) fn cancel_project_dirty_prompt(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_project_dirty_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !project_dirty_prompt_accepts_input(self.project_dirty_save_inflight) {
+            return;
+        }
         if self.project_dirty_prompt.is_some() {
             self.project_dirty_prompt = None;
+            self.focus_active(window, cx);
             cx.notify();
         }
     }
@@ -1962,16 +1994,21 @@ impl NotepadApp {
                             .child(dialog_button(
                                 self.loc.get("button.yes").to_string(),
                                 "project-dirty-yes",
-                                cx.listener(|this, _: &ClickEvent, _window, cx| {
-                                    this.resolve_project_dirty_choice(ProjectDirtyChoice::Save, cx);
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.resolve_project_dirty_choice(
+                                        ProjectDirtyChoice::Save,
+                                        window,
+                                        cx,
+                                    );
                                 }),
                             ))
                             .child(dialog_button(
                                 self.loc.get("button.no").to_string(),
                                 "project-dirty-no",
-                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.resolve_project_dirty_choice(
                                         ProjectDirtyChoice::Discard,
+                                        window,
                                         cx,
                                     );
                                 }),
@@ -1979,9 +2016,10 @@ impl NotepadApp {
                             .child(dialog_button(
                                 self.loc.get("button.cancel").to_string(),
                                 "project-dirty-cancel",
-                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
                                     this.resolve_project_dirty_choice(
                                         ProjectDirtyChoice::Cancel,
+                                        window,
                                         cx,
                                     );
                                 }),
@@ -2662,5 +2700,7 @@ mod tests {
             assert_eq!(plan_project_dirty_choice(action, Save, true, true), Abort);
             assert_eq!(plan_project_dirty_choice(action, Save, false, true), Abort);
         }
+        assert!(project_dirty_prompt_accepts_input(false));
+        assert!(!project_dirty_prompt_accepts_input(true));
     }
 }
