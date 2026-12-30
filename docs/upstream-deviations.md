@@ -469,8 +469,15 @@
   括弧デリミタのネスト深度・バックスラッシュエスケープ・補間有無を引き継ぎ、1部目が
   行末で閉じて2部目が次行に続くケース（s{...} の2部目デリミタが次行、s/.../ の
   置換部が次行）や両部が複数行にまたがるケース、閉じデリミタ後の同じ行のコードも扱う
-  （reset_embedded_code_state でクリア）。括弧デリミタの1部目と2部目の間にコメントを
-  挟む構文と、同一行に複数ヒアドキュメントを重ねる Perl 構文は未対応
+  （reset_embedded_code_state でクリア）。括弧デリミタの1部目と2部目の間は空白・改行・
+  # コメントを挟め、コメントは CommentLine として色分けしつつ AwaitingSecondDelimiter
+  状態を次行へ引き継ぐ（空白を伴わない # は上流同様2部目のデリミタ、非括弧デリミタの
+  s/.../ では # を含む後続を置換部として扱う）。上流 LexPerl は括弧デリミタ間の空白を
+  扱うが # コメントの後は2部目へ復帰しないため、コメント後も2部目を継続する点は本移植の
+  拡張。同一行の複数ヒアドキュメント（print <<A, <<B;）は LexState::perl_heredoc_queue
+  （HeredocQueue）に開始順で積み、終端行で次のヒアドキュメントへ切り替える（補間/非補間・
+  バッククォート種別は各要素が保持し、reset_embedded_code_state でクリア）。上流 LexPerl は
+  HereDoc を単一状態で持ち FIFO 化が TODO のため、この処理は本移植の拡張
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
@@ -608,8 +615,8 @@
   R のバッククォート識別子は Backtick（BACKTICKS））
 
 残差（未実装）
-- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like は対応済みだが、
-  2部構成リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントなど Perl 固有の細部、
+- Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
+  リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。

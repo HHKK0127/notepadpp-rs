@@ -755,18 +755,21 @@ impl BashExpansionState {
     }
 }
 
-/// Pending bash heredocs queued behind the active [`LexState::heredoc`].
+/// Pending heredocs queued behind the active [`LexState::heredoc`].
 ///
-/// bash reads heredoc bodies in the order their openers appear on the command
-/// line (`cat <<A <<B`). The first opener drives `LexState::heredoc` and later
-/// openers wait here until the active terminator is reached. The default state
-/// has no queued heredocs.
+/// bash and Perl read heredoc bodies in the order their openers appear on the
+/// same line (`cat <<A <<B` / `print <<A, <<B`). The first opener drives
+/// `LexState::heredoc` and later openers wait here until the active terminator
+/// is reached. The default state has no queued heredocs.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct BashHeredocQueue {
+pub struct HeredocQueue {
     pending: Vec<HeredocState>,
 }
 
-impl BashHeredocQueue {
+/// Backwards-compatible name for the bash heredoc queue type.
+pub type BashHeredocQueue = HeredocQueue;
+
+impl HeredocQueue {
     /// Whether no heredoc is waiting behind the active one.
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
@@ -872,7 +875,10 @@ pub struct LexState {
     pub heredoc: HeredocState,
     /// bash: additional heredoc openers on the same command line queued
     /// behind the active [`Self::heredoc`].
-    pub bash_heredoc_queue: BashHeredocQueue,
+    pub bash_heredoc_queue: HeredocQueue,
+    /// Perl: additional heredoc openers on the same line queued behind the
+    /// active [`Self::heredoc`].
+    pub perl_heredoc_queue: HeredocQueue,
     /// bash: parenthesis depth of an unclosed `$((...))` / `((...))`
     /// arithmetic expansion carried across lines.
     pub bash_arith_depth: usize,
@@ -979,7 +985,8 @@ impl LexState {
         self.in_triple = false;
         self.in_f_string = false;
         self.heredoc = HeredocState::default();
-        self.bash_heredoc_queue = BashHeredocQueue::default();
+        self.bash_heredoc_queue = HeredocQueue::default();
+        self.perl_heredoc_queue = HeredocQueue::default();
         self.bash_arith_depth = 0;
         self.bash_expansion = BashExpansionState::default();
         self.bash_backtick_outer = BashBacktickOuter::None;
@@ -1518,6 +1525,8 @@ impl Lexer {
                     }
                     state.heredoc = if self.bash_mode {
                         state.bash_heredoc_queue.pop_next().unwrap_or_default()
+                    } else if self.perl_mode {
+                        state.perl_heredoc_queue.pop_next().unwrap_or_default()
                     } else {
                         HeredocState::default()
                     };
@@ -2865,6 +2874,8 @@ impl Lexer {
                 tokens.push(Token::new(i, end, kind));
                 if self.bash_mode && state.heredoc.is_active() {
                     state.bash_heredoc_queue.push(heredoc);
+                } else if self.perl_mode && state.heredoc.is_active() {
+                    state.perl_heredoc_queue.push(heredoc);
                 } else {
                     state.heredoc = heredoc;
                 }
@@ -3010,6 +3021,11 @@ impl Lexer {
                 let mut j = i + 1;
                 while j < n && is_operator(chars[j]) {
                     if self.perl_mode && scan_perl_variable(&chars, j, false).is_some() {
+                        break;
+                    }
+                    // Keep a Perl heredoc opener (`(<<A`, `,<<B`) separate from
+                    // a preceding operator run so it starts its own token.
+                    if self.perl_mode && chars[j] == '<' && chars.get(j + 1) == Some(&'<') {
                         break;
                     }
                     if self.bash_mode && bash_dollar_token_starts_at(&chars, j) {
@@ -8537,6 +8553,37 @@ fn emit_perl_delimited_region(
     (limit, false, depth)
 }
 
+/// What follows the first part of a bracketed two-part Perl literal after
+/// skipping whitespace/comments before its second delimiter.
+enum PerlBetweenParts {
+    /// Index of the second part's opening delimiter.
+    Delimiter(usize),
+    /// A `#` comment starts at this index and runs to the end of the line.
+    Comment(usize),
+    /// Only whitespace remains on this line.
+    EndOfLine,
+}
+
+/// Skip whitespace between the first and second parts of a Perl two-part
+/// literal and detect a `#` comment. Perl allows whitespace, newlines, and
+/// comments between the bracketed parts (`s{foo} # note` on one line followed
+/// by `{bar}`), but a `#` without preceding whitespace is the second delimiter
+/// (`s{foo}#bar#`).
+fn skip_perl_between_parts(chars: &[char], start: usize) -> PerlBetweenParts {
+    let n = chars.len();
+    let mut k = start.min(n);
+    while k < n && chars[k].is_whitespace() {
+        k += 1;
+    }
+    if k >= n {
+        return PerlBetweenParts::EndOfLine;
+    }
+    if chars[k] == '#' && (k == 0 || chars[k - 1].is_whitespace()) {
+        return PerlBetweenParts::Comment(k);
+    }
+    PerlBetweenParts::Delimiter(k)
+}
+
 /// Emit tokens for an active Perl quote-like literal, advancing through the
 /// first and (for `s`/`tr`/`y`) second part on `chars`. `literal_start` is the
 /// start of the token span on this line and `content_start` is where scanning
@@ -8552,13 +8599,14 @@ fn emit_perl_quote_like(
     let n = chars.len();
     loop {
         if state.phase == PerlQuotePhase::AwaitingSecondDelimiter {
-            let mut k = content_start.min(n);
-            while k < n && chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k >= n {
-                return (n, false);
-            }
+            let k = match skip_perl_between_parts(chars, content_start) {
+                PerlBetweenParts::EndOfLine => return (n, false),
+                PerlBetweenParts::Comment(start) => {
+                    tokens.push(Token::new(start, n, TokenKind::CommentLine));
+                    return (n, false);
+                }
+                PerlBetweenParts::Delimiter(k) => k,
+            };
             let second_open = chars[k];
             let (open_nest, close) = perl_delimiter_pair(second_open);
             state.open = second_open;
@@ -8596,17 +8644,22 @@ fn emit_perl_quote_like(
         }
 
         // The first part closed. For bracketed delimiters (`s{...}`) the
-        // second delimiter is the next non-whitespace character; for other
-        // delimiters it is the same delimiter with no intervening character.
+        // second delimiter is the next non-whitespace character, skipping
+        // comments and line breaks; for other delimiters it is the same
+        // delimiter with no intervening character.
         if state.open_nest.is_some() {
-            let mut k = end;
-            while k < n && chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k >= n {
-                state.phase = PerlQuotePhase::AwaitingSecondDelimiter;
-                return (n, false);
-            }
+            let k = match skip_perl_between_parts(chars, end) {
+                PerlBetweenParts::EndOfLine => {
+                    state.phase = PerlQuotePhase::AwaitingSecondDelimiter;
+                    return (n, false);
+                }
+                PerlBetweenParts::Comment(start) => {
+                    tokens.push(Token::new(start, n, TokenKind::CommentLine));
+                    state.phase = PerlQuotePhase::AwaitingSecondDelimiter;
+                    return (n, false);
+                }
+                PerlBetweenParts::Delimiter(k) => k,
+            };
             let second_open = chars[k];
             let (open_nest, close) = perl_delimiter_pair(second_open);
             state.open = second_open;
@@ -13474,6 +13527,254 @@ mod tests {
                 "{op}: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn perl_two_part_literal_comments_between_delimiters() {
+        let perl = lexer("perl");
+        for op in ["s", "tr", "y"] {
+            // Same-line comment after the first part; second part on next line.
+            let line1 = format!("$x =~ {op}{{foo}} # note");
+            let (tokens, state) = perl.tokenize_line(&line1, LexState::default());
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            let texts = token_texts(&line1, &tokens);
+            assert!(
+                texts.contains(&(TokenKind::String, format!("{op}{{foo}}"))),
+                "{op}: {texts:?}"
+            );
+            assert!(
+                texts.contains(&(TokenKind::CommentLine, "# note".to_string())),
+                "{op}: {texts:?}"
+            );
+            let line2 = "{bar};";
+            let (tokens, state) = perl.tokenize_line(line2, state);
+            assert!(state.perl_quote.is_none(), "{op}: {state:?}");
+            let texts = token_texts(line2, &tokens);
+            assert!(
+                texts.contains(&(TokenKind::String, "{bar}".to_string())),
+                "{op}: {texts:?}"
+            );
+            assert!(
+                texts.contains(&(TokenKind::Operator, ";".to_string())),
+                "{op}: {texts:?}"
+            );
+
+            // Comment-only and blank lines between the two parts stay in the
+            // awaiting-second-delimiter state.
+            let line1 = format!("{op}{{foo}}");
+            let (_, state) = perl.tokenize_line(&line1, LexState::default());
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            let comment1 = "# first comment";
+            let (tokens, state) = perl.tokenize_line(comment1, state);
+            assert_eq!(
+                token_texts(comment1, &tokens),
+                vec![(TokenKind::CommentLine, comment1.to_string())],
+                "{op}"
+            );
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            let (tokens, state) = perl.tokenize_line("   ", state);
+            assert!(tokens.is_empty(), "{op}: {tokens:?}");
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            let comment2 = "  # second comment";
+            let (tokens, state) = perl.tokenize_line(comment2, state);
+            assert_eq!(
+                token_texts(comment2, &tokens),
+                vec![(TokenKind::CommentLine, "# second comment".to_string())],
+                "{op}"
+            );
+            assert!(state.perl_quote.is_some(), "{op}: {state:?}");
+            let line2 = "{bar}";
+            let (tokens, state) = perl.tokenize_line(line2, state);
+            assert!(state.perl_quote.is_none(), "{op}: {state:?}");
+            assert_eq!(
+                token_texts(line2, &tokens),
+                vec![(TokenKind::String, "{bar}".to_string())],
+                "{op}"
+            );
+        }
+
+        // Comments between multiline parts preserve interpolation in the
+        // second part.
+        let line1 = "my $x = s{first";
+        let (_, state) = perl.tokenize_line(line1, LexState::default());
+        assert!(state.perl_quote.is_some());
+        let line2 = "part} # comment";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_some());
+        assert_eq!(
+            token_texts(line2, &tokens),
+            vec![
+                (TokenKind::String, "part}".to_string()),
+                (TokenKind::CommentLine, "# comment".to_string()),
+            ]
+        );
+        let line3 = "{$replacement}";
+        let (tokens, state) = perl.tokenize_line(line3, state);
+        assert!(state.perl_quote.is_none());
+        assert_eq!(
+            token_texts(line3, &tokens),
+            vec![
+                (TokenKind::String, "{".to_string()),
+                (
+                    TokenKind::PerlVarInRegexSubstitution,
+                    "$replacement".to_string()
+                ),
+                (TokenKind::String, "}".to_string()),
+            ]
+        );
+
+        // `#` without preceding whitespace is the second delimiter, matching
+        // Perl and upstream LexPerl (`s{foo}#bar#`).
+        let line = "s{foo}#bar#";
+        let (tokens, state) = perl.tokenize_line(line, LexState::default());
+        assert!(state.perl_quote.is_none());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::String, "s{foo}#bar#".to_string())]
+        );
+
+        // With an unpaired delimiter, `#` after the first part is replacement
+        // text, not a comment (`s/foo/ # note` continues as the replacement).
+        let line1 = "s/foo/ # note";
+        let (tokens, state) = perl.tokenize_line(line1, LexState::default());
+        assert!(state.perl_quote.is_some());
+        assert_eq!(
+            token_texts(line1, &tokens),
+            vec![(TokenKind::String, "s/foo/ # note".to_string())]
+        );
+        let line2 = "bar/;";
+        let (tokens, state) = perl.tokenize_line(line2, state);
+        assert!(state.perl_quote.is_none());
+        assert!(
+            token_texts(line2, &tokens).contains(&(TokenKind::String, "bar/".to_string())),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn perl_multiple_heredocs_on_same_line_process_in_order() {
+        let perl = lexer("perl");
+        let line = "my ($a, $b) = (<<A, <<B);";
+        let (tokens, state) = perl.tokenize_line(line, LexState::default());
+        let texts = token_texts(line, &tokens);
+        for opener in ["<<A", "<<B"] {
+            assert!(
+                texts.contains(&(TokenKind::Operator, opener.to_string())),
+                "{opener}: {texts:?}"
+            );
+        }
+        assert!(state.heredoc.is_active());
+        assert!(!state.perl_heredoc_queue.is_empty());
+        assert!(state.bash_heredoc_queue.is_empty());
+
+        let body_a = "first $x";
+        let (tokens, state) = perl.tokenize_line(body_a, state);
+        assert_eq!(
+            token_texts(body_a, &tokens),
+            vec![
+                (TokenKind::String, "first ".to_string()),
+                (TokenKind::PerlVarInHeredocDoubleQuote, "$x".to_string()),
+            ]
+        );
+        assert!(state.heredoc.is_active());
+        assert!(!state.perl_heredoc_queue.is_empty());
+
+        let (tokens, state) = perl.tokenize_line("A", state);
+        assert_eq!(
+            token_texts("A", &tokens),
+            vec![(TokenKind::String, "A".to_string())]
+        );
+        assert!(state.heredoc.is_active(), "B is promoted");
+        assert!(state.perl_heredoc_queue.is_empty());
+
+        let body_b = "second $y";
+        let (tokens, state) = perl.tokenize_line(body_b, state);
+        assert_eq!(
+            token_texts(body_b, &tokens),
+            vec![
+                (TokenKind::String, "second ".to_string()),
+                (TokenKind::PerlVarInHeredocDoubleQuote, "$y".to_string()),
+            ]
+        );
+        let (tokens, state) = perl.tokenize_line("B", state);
+        assert_eq!(
+            token_texts("B", &tokens),
+            vec![(TokenKind::String, "B".to_string())]
+        );
+        assert!(!state.heredoc.is_active());
+        assert!(state.perl_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
+
+        // Quoted and backtick styles are preserved per queued heredoc.
+        let line = r#"print <<A, <<'B', <<`C`;"#;
+        let (_, state) = perl.tokenize_line(line, LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(!state.perl_heredoc_queue.is_empty());
+        let body_a = "alpha $a";
+        let (tokens, state) = perl.tokenize_line(body_a, state);
+        assert_eq!(
+            token_texts(body_a, &tokens),
+            vec![
+                (TokenKind::String, "alpha ".to_string()),
+                (TokenKind::PerlVarInHeredocDoubleQuote, "$a".to_string()),
+            ]
+        );
+        let (_, state) = perl.tokenize_line("A", state);
+        assert!(state.heredoc.is_active(), "single-quoted B is promoted");
+        assert!(!state.perl_heredoc_queue.is_empty());
+
+        let body_b = "beta $b";
+        let (tokens, state) = perl.tokenize_line(body_b, state);
+        assert_eq!(
+            token_texts(body_b, &tokens),
+            vec![(TokenKind::String, body_b.to_string())]
+        );
+        assert!(
+            tokens
+                .iter()
+                .all(|token| !matches!(token.kind, TokenKind::PerlVarInHeredocDoubleQuote)),
+            "{tokens:?}"
+        );
+        let (_, state) = perl.tokenize_line("B", state);
+        assert!(state.heredoc.is_active(), "backtick C is promoted");
+        assert!(state.perl_heredoc_queue.is_empty());
+
+        let body_c = "gamma $c";
+        let (tokens, state) = perl.tokenize_line(body_c, state);
+        assert_eq!(
+            token_texts(body_c, &tokens),
+            vec![
+                (TokenKind::String, "gamma ".to_string()),
+                (TokenKind::PerlVarInHeredocBacktick, "$c".to_string()),
+            ]
+        );
+        let (tokens, state) = perl.tokenize_line("C", state);
+        assert_eq!(
+            token_texts("C", &tokens),
+            vec![(TokenKind::String, "C".to_string())]
+        );
+        assert!(!state.heredoc.is_active());
+        assert!(state.perl_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
+
+        // A single heredoc still uses the active state without queueing.
+        let (_, state) = perl.tokenize_line("my $x = <<'EOF';", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(state.perl_heredoc_queue.is_empty());
+        let (_, state) = perl.tokenize_line("EOF", state);
+        assert!(!state.heredoc.is_active());
+        assert!(state.perl_heredoc_queue.is_empty());
+
+        // Resetting embedded state clears any queued Perl heredocs.
+        let (_, state) = perl.tokenize_line("print <<A, <<B;", LexState::default());
+        assert!(state.heredoc.is_active());
+        assert!(!state.perl_heredoc_queue.is_empty());
+        let (_, mut state) = perl.tokenize_line("body A", state);
+        assert!(!state.perl_heredoc_queue.is_empty());
+        state.reset_embedded_code_state();
+        assert!(!state.heredoc.is_active());
+        assert!(state.perl_heredoc_queue.is_empty());
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
