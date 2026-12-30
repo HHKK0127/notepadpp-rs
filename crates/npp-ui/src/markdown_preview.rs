@@ -9,6 +9,8 @@ use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_PAD_INDIFFERENT;
 use gpui::{
     AnyElement, App, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
     ImageFormat, InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels,
@@ -23,7 +25,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use crate::syntax::SyntaxStyles;
 use crate::theme;
 
-/// Callback invoked when a clickable local preview image is activated.
+/// Callback invoked when a clickable preview image is activated.
 pub type PreviewImageClickHandler = Arc<dyn Fn(ZoomedImage, &mut Window, &mut App) + 'static>;
 
 /// Render a Markdown document into a GPUI element tree.
@@ -32,8 +34,8 @@ pub type PreviewImageClickHandler = Arc<dyn Fn(ZoomedImage, &mut Window, &mut Ap
 /// same glyph coverage (including the CJK fallback chain). Relative images
 /// resolve against `base_dir` (the current document's directory), and code
 /// fences use the editor style table plus any user style overrides.
-/// `on_image_click` receives clicks on local images that are not wrapped in a
-/// safe link, so the caller can toggle the enlarged image overlay.
+/// `on_image_click` receives clicks on local and `data:` URI images that are not
+/// wrapped in a safe link, so the caller can toggle the enlarged image overlay.
 pub fn render_markdown(
     text: &str,
     font_family: &str,
@@ -91,11 +93,28 @@ struct ImageRef {
     alt: String,
 }
 
-/// A local preview image currently opened in the enlarged overlay.
+/// A decoded `data:` URI preview image kept in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DataUriImage {
+    /// Trimmed original data URI, used for toggle identity and fallbacks.
+    source: String,
+    /// Format and bytes handed to GPUI's in-memory image asset pipeline.
+    image: Arc<Image>,
+}
+
+/// Where a rendered preview image comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreviewImageSource {
+    /// Canonical path verified to live under the document directory.
+    File(PathBuf),
+    /// In-memory image decoded from a `data:` URI.
+    Data(Arc<DataUriImage>),
+}
+
+/// A preview image currently opened in the enlarged overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoomedImage {
-    /// Canonical path verified to live under the document directory.
-    pub path: PathBuf,
+    source: PreviewImageSource,
     /// Markdown alt text, used when the enlarged image fails to load.
     pub alt: String,
 }
@@ -193,6 +212,26 @@ fn clamp_image_pan(
     let max_x = ((base_w * zoom - viewport.0) / 2.0).max(0.0);
     let max_y = ((base_h * zoom - viewport.1) / 2.0).max(0.0);
     (pan.0.clamp(-max_x, max_x), pan.1.clamp(-max_y, max_y))
+}
+
+impl ZoomedImage {
+    fn new(source: PreviewImageSource, alt: String) -> Self {
+        Self { source, alt }
+    }
+
+    fn source_label(&self) -> String {
+        match &self.source {
+            PreviewImageSource::File(path) => path.to_string_lossy().into_owned(),
+            PreviewImageSource::Data(data) => data.source.clone(),
+        }
+    }
+
+    fn natural_size(&self) -> Option<(f32, f32)> {
+        match &self.source {
+            PreviewImageSource::File(path) => load_image_natural_size(path),
+            PreviewImageSource::Data(data) => data_uri_natural_size(&data.image),
+        }
+    }
 }
 
 fn load_image_natural_size(path: &Path) -> Option<(f32, f32)> {
@@ -326,7 +365,7 @@ impl ImageViewerState {
         if self.zoomed.as_ref() == Some(&image) {
             self.close();
         } else {
-            self.natural_size = load_image_natural_size(&image.path);
+            self.natural_size = image.natural_size();
             self.zoomed = Some(image);
             self.reset_view();
         }
@@ -1292,6 +1331,162 @@ const IMAGE_EXTENSIONS: &[&str] = &[
     "exr", "pbm", "pam", "ppm", "pgm", "ff", "farbfeld", "qoi", "svg",
 ];
 
+/// Maximum decoded size of an in-memory `data:` URI preview image.
+///
+/// Payloads that decode to more than 8 MiB, or whose encoded form would exceed
+/// the equivalent base64 length, are rejected before decoding and fall back to
+/// the `[image: alt] src` placeholder so a document cannot force unbounded
+/// allocations in the preview.
+pub const MAX_DATA_URI_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn is_data_uri(src: &str) -> bool {
+    src.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode `input` into bytes, rejecting malformed escapes and output
+/// larger than `limit`.
+fn percent_decode_bytes_bounded(input: &str, limit: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(limit));
+    let mut i = 0;
+    while i < bytes.len() {
+        let value = if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_value(bytes[i + 1])?;
+            let lo = hex_value(bytes[i + 2])?;
+            i += 3;
+            hi * 16 + lo
+        } else {
+            let value = bytes[i];
+            i += 1;
+            value
+        };
+        if out.len() >= limit {
+            return None;
+        }
+        out.push(value);
+    }
+    Some(out)
+}
+
+fn decode_data_uri_base64(payload: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
+    let groups = max_decoded_bytes / 3 + usize::from(max_decoded_bytes % 3 != 0);
+    let max_encoded = groups.checked_mul(4)?;
+    // Base64 in the wild may be percent-escaped (for example `%2B` / `%2F`),
+    // so decode escapes with the encoded-length bound before base64 decoding.
+    let percent_decoded = percent_decode_bytes_bounded(payload, max_encoded)?;
+    let cleaned: Vec<u8> = percent_decoded
+        .into_iter()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let decoded = STANDARD_PAD_INDIFFERENT.decode(&cleaned).ok()?;
+    if decoded.is_empty() || decoded.len() > max_decoded_bytes {
+        return None;
+    }
+    Some(decoded)
+}
+
+/// Decode a `data:` URI image into memory, or return `None` for malformed
+/// URIs, non-image/unsupported MIME types, empty or oversized payloads, and
+/// invalid base64/percent escapes.
+fn data_uri_image_format(mime: &str) -> Option<ImageFormat> {
+    match mime {
+        // GPUI calls ICO `image/ico`; accept the standard IANA aliases too.
+        "image/x-icon" | "image/vnd.microsoft.icon" => Some(ImageFormat::Ico),
+        _ => ImageFormat::from_mime_type(mime),
+    }
+}
+
+fn parse_data_uri_image_with_limit(src: &str, max_bytes: usize) -> Option<DataUriImage> {
+    let src = src.trim();
+    if !is_data_uri(src) {
+        return None;
+    }
+    let rest = &src[5..];
+    let (metadata, payload) = rest.split_once(',')?;
+    let mut parts = metadata.split(';');
+    let mime = parts.next()?.trim().to_ascii_lowercase();
+    if !mime.starts_with("image/") {
+        return None;
+    }
+    let format = data_uri_image_format(&mime)?;
+    let is_base64 = parts.any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if is_base64 {
+        decode_data_uri_base64(payload, max_bytes)?
+    } else {
+        percent_decode_bytes_bounded(payload, max_bytes)?
+    };
+    if bytes.is_empty() || bytes.len() > max_bytes {
+        return None;
+    }
+    Some(DataUriImage {
+        source: src.to_string(),
+        image: Arc::new(Image::from_bytes(format, bytes)),
+    })
+}
+
+fn parse_data_uri_image(src: &str) -> Option<DataUriImage> {
+    parse_data_uri_image_with_limit(src, MAX_DATA_URI_IMAGE_BYTES)
+}
+
+/// Resolve a Markdown image source to an in-memory data image or a canonical
+/// local file under `base_dir`. Other URI schemes and remote URLs stay
+/// rejected (the preview performs no network requests).
+fn resolve_preview_image(src: &str, base_dir: Option<&Path>) -> Option<PreviewImageSource> {
+    let src = src.trim();
+    if is_data_uri(src) {
+        parse_data_uri_image(src).map(|data| PreviewImageSource::Data(Arc::new(data)))
+    } else {
+        resolve_image_path(src, base_dir).map(PreviewImageSource::File)
+    }
+}
+
+fn data_uri_crate_format(format: ImageFormat) -> Option<image::ImageFormat> {
+    match format {
+        ImageFormat::Png => Some(image::ImageFormat::Png),
+        ImageFormat::Jpeg => Some(image::ImageFormat::Jpeg),
+        ImageFormat::Webp => Some(image::ImageFormat::WebP),
+        ImageFormat::Gif => Some(image::ImageFormat::Gif),
+        ImageFormat::Bmp => Some(image::ImageFormat::Bmp),
+        ImageFormat::Tiff => Some(image::ImageFormat::Tiff),
+        ImageFormat::Ico => Some(image::ImageFormat::Ico),
+        ImageFormat::Pnm => Some(image::ImageFormat::Pnm),
+        ImageFormat::Svg => None,
+    }
+}
+
+fn data_uri_natural_size(image: &Image) -> Option<(f32, f32)> {
+    if image.format == ImageFormat::Svg {
+        let head = &image.bytes[..image.bytes.len().min(16 * 1024)];
+        let text = String::from_utf8_lossy(head);
+        return svg_dimensions_from_text(&text);
+    }
+    let format = data_uri_crate_format(image.format)?;
+    let reader =
+        image::ImageReader::with_format(std::io::Cursor::new(image.bytes.as_slice()), format);
+    let (width, height) = reader.into_dimensions().ok()?;
+    if width > 0 && height > 0 {
+        Some((width as f32, height as f32))
+    } else {
+        None
+    }
+}
+
 fn percent_decode_path(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1443,22 +1638,25 @@ fn render_image(
             &[alt, &image.src],
         )
     };
-    let Some(path) = resolve_image_path(&image.src, env.base_dir) else {
+    let Some(source) = resolve_preview_image(&image.src, env.base_dir) else {
         return image_placeholder(env, id, &label, color, url);
     };
     let fallback_color = color;
     let fallback_label = label;
-    let img_el = img(path.clone())
-        .max_w(relative(1.0))
-        .max_h(px(520.0))
-        .with_fallback(move || {
-            div()
-                .text_size(px(13.0))
-                .text_color(fallback_color)
-                .child(fallback_label.clone())
-                .into_any_element()
-        })
-        .id(id_for(format!("{id}-img")));
+    let img_el = match &source {
+        PreviewImageSource::File(path) => img(path.clone()),
+        PreviewImageSource::Data(data) => img(data.image.clone()),
+    }
+    .max_w(relative(1.0))
+    .max_h(px(520.0))
+    .with_fallback(move || {
+        div()
+            .text_size(px(13.0))
+            .text_color(fallback_color)
+            .child(fallback_label.clone())
+            .into_any_element()
+    })
+    .id(id_for(format!("{id}-img")));
     let image_el: AnyElement = match image_click_action(url) {
         ImageClickAction::OpenLink => {
             let url = url.unwrap_or_default().to_string();
@@ -1468,10 +1666,7 @@ fn render_image(
         }
         ImageClickAction::Zoom => {
             if let Some(handler) = env.on_image_click.clone() {
-                let zoomed = ZoomedImage {
-                    path,
-                    alt: image.alt.clone(),
-                };
+                let zoomed = ZoomedImage::new(source.clone(), image.alt.clone());
                 img_el
                     .on_click(move |_, window, cx| handler(zoomed.clone(), window, cx))
                     .into_any_element()
@@ -1487,11 +1682,12 @@ fn render_image(
         .child(image_el)
 }
 
-/// Render the enlarged view of a local preview image inside its modal overlay.
+/// Render the enlarged view of a local or in-memory preview image inside its
+/// modal overlay.
 ///
 /// The caller supplies the occluding backdrop, viewport size, zoom/pan state
 /// and handlers; this only builds the pannable/zoomable image with a fallback
-/// label for undecodable files. When the natural size is unknown (for example
+/// label for undecodable content. When the natural size is unknown (for example
 /// an unsupported header or a non-raster SVG), it falls back to the centered
 /// fit at 1x.
 pub fn render_zoomed_image(
@@ -1502,14 +1698,14 @@ pub fn render_zoomed_image(
     pan: (f32, f32),
     natural_size: Option<(f32, f32)>,
 ) -> Div {
-    let path_label = zoomed.path.to_string_lossy();
+    let source_label = zoomed.source_label();
     let alt = zoomed.alt.trim();
     let label = if alt.is_empty() {
-        crate::app::loc_format(loc.get("markdown.image_placeholder"), &[&path_label])
+        crate::app::loc_format(loc.get("markdown.image_placeholder"), &[&source_label])
     } else {
         crate::app::loc_format(
             loc.get("markdown.image_placeholder_alt"),
-            &[alt, &path_label],
+            &[alt, &source_label],
         )
     };
     let fallback_color = color(theme::text());
@@ -1525,20 +1721,23 @@ pub fn render_zoomed_image(
         let left = (viewport.0 - display_w) / 2.0 + pan.0;
         let top = (viewport.1 - display_h) / 2.0 + pan.1;
         let fallback_label = label.clone();
-        let img_el = img(zoomed.path.clone())
-            .size_full()
-            .with_fallback(move || {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size_full()
-                    .text_size(px(14.0))
-                    .text_color(fallback_color)
-                    .child(fallback_label.clone())
-                    .into_any_element()
-            })
-            .id(id_for("markdown-image-zoom-img".to_string()));
+        let img_el = match &zoomed.source {
+            PreviewImageSource::File(path) => img(path.clone()),
+            PreviewImageSource::Data(data) => img(data.image.clone()),
+        }
+        .size_full()
+        .with_fallback(move || {
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .text_size(px(14.0))
+                .text_color(fallback_color)
+                .child(fallback_label.clone())
+                .into_any_element()
+        })
+        .id(id_for("markdown-image-zoom-img".to_string()));
         return div().relative().size_full().overflow_hidden().child(
             div()
                 .absolute()
@@ -1549,21 +1748,24 @@ pub fn render_zoomed_image(
                 .child(img_el),
         );
     }
-    let img_el = img(zoomed.path.clone())
-        .max_w(relative(IMAGE_VIEWER_FIT_FRACTION))
-        .max_h(relative(IMAGE_VIEWER_FIT_FRACTION))
-        .with_fallback(move || {
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .text_size(px(14.0))
-                .text_color(fallback_color)
-                .child(label.clone())
-                .into_any_element()
-        })
-        .id(id_for("markdown-image-zoom-img".to_string()));
+    let img_el = match &zoomed.source {
+        PreviewImageSource::File(path) => img(path.clone()),
+        PreviewImageSource::Data(data) => img(data.image.clone()),
+    }
+    .max_w(relative(IMAGE_VIEWER_FIT_FRACTION))
+    .max_h(relative(IMAGE_VIEWER_FIT_FRACTION))
+    .with_fallback(move || {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size_full()
+            .text_size(px(14.0))
+            .text_color(fallback_color)
+            .child(label.clone())
+            .into_any_element()
+    })
+    .id(id_for("markdown-image-zoom-img".to_string()));
     div()
         .flex()
         .items_center()
@@ -2576,6 +2778,239 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const TEST_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn test_png_data_uri() -> String {
+        format!("data:image/png;base64,{TEST_PNG_BASE64}")
+    }
+
+    #[test]
+    fn decodes_base64_data_uri_images_for_supported_mime_types() {
+        use base64::Engine as _;
+
+        let png_uri = test_png_data_uri();
+        let png = parse_data_uri_image(&png_uri).expect("base64 PNG");
+        assert_eq!(png.source, png_uri);
+        assert_eq!(png.image.format, ImageFormat::Png);
+        assert_eq!(
+            png.image.bytes,
+            base64::engine::general_purpose::STANDARD
+                .decode(TEST_PNG_BASE64)
+                .unwrap()
+        );
+        assert_eq!(data_uri_natural_size(&png.image), Some((1.0, 1.0)));
+
+        let jpeg_bytes = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        let jpeg_uri = format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes)
+        );
+        let jpeg = parse_data_uri_image(&jpeg_uri).expect("base64 JPEG");
+        assert_eq!(jpeg.image.format, ImageFormat::Jpeg);
+        assert_eq!(jpeg.image.bytes, jpeg_bytes);
+
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="20"></svg>"#;
+        let svg_uri = format!(
+            "data:image/svg+xml;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        );
+        let svg_image = parse_data_uri_image(&svg_uri).expect("base64 SVG");
+        assert_eq!(svg_image.image.format, ImageFormat::Svg);
+        assert_eq!(svg_image.image.bytes.as_slice(), svg.as_bytes());
+        assert_eq!(data_uri_natural_size(&svg_image.image), Some((10.0, 20.0)));
+
+        // Data URIs are case-insensitive for the scheme, MIME type and `base64`
+        // marker, and accept optional MIME parameters such as charset.
+        let upper_uri = format!("DATA:IMAGE/PNG;BASE64,{TEST_PNG_BASE64}");
+        let upper = parse_data_uri_image(&upper_uri).expect("uppercase data URI");
+        assert_eq!(upper.image.format, ImageFormat::Png);
+        let param_uri = format!(
+            "data:IMAGE/SVG+XML;charset=utf-8;Base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(svg)
+        );
+        let with_params = parse_data_uri_image(&param_uri).expect("MIME parameters");
+        assert_eq!(with_params.image.format, ImageFormat::Svg);
+        assert_eq!(with_params.image.bytes.as_slice(), svg.as_bytes());
+
+        // Unpadded base64 and embedded whitespace are tolerated.
+        let unpadded = format!(
+            "data:image/png;base64,{}",
+            TEST_PNG_BASE64.trim_end_matches('=')
+        );
+        assert_eq!(
+            parse_data_uri_image(&unpadded)
+                .expect("unpadded base64")
+                .image
+                .bytes,
+            png.image.bytes
+        );
+        let wrapped = format!(
+            "data:image/png;base64,{}\n{}",
+            &TEST_PNG_BASE64[..12],
+            &TEST_PNG_BASE64[12..]
+        );
+        assert_eq!(
+            parse_data_uri_image(&wrapped)
+                .expect("whitespace in base64")
+                .image
+                .bytes,
+            png.image.bytes
+        );
+
+        // Other GPUI-supported formats map to their format directly.
+        for (mime, format) in [
+            ("image/gif", ImageFormat::Gif),
+            ("image/webp", ImageFormat::Webp),
+            ("image/bmp", ImageFormat::Bmp),
+            ("image/tiff", ImageFormat::Tiff),
+            ("image/x-icon", ImageFormat::Ico),
+            ("image/x-portable-anymap", ImageFormat::Pnm),
+        ] {
+            let uri = format!("data:{mime};base64,AAEC");
+            let decoded = parse_data_uri_image(&uri).unwrap_or_else(|| panic!("{mime}"));
+            assert_eq!(decoded.image.format, format);
+            assert_eq!(decoded.image.bytes, vec![0, 1, 2]);
+        }
+    }
+
+    #[test]
+    fn decodes_percent_encoded_data_uri_images() {
+        let svg_uri = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2016%22%3E%3C%2Fsvg%3E";
+        let svg = parse_data_uri_image(svg_uri).expect("percent SVG");
+        assert_eq!(svg.image.format, ImageFormat::Svg);
+        assert_eq!(
+            String::from_utf8(svg.image.bytes.clone()).unwrap(),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 16"></svg>"#
+        );
+        assert_eq!(data_uri_natural_size(&svg.image), Some((32.0, 16.0)));
+
+        // `+` remains a literal plus in data URIs, and high-bit bytes decode.
+        let png_uri = "data:image/png,%89PNG%0D%0A%1A%0A+";
+        let png = parse_data_uri_image(png_uri).expect("percent PNG header");
+        assert_eq!(png.image.format, ImageFormat::Png);
+        assert_eq!(
+            png.image.bytes,
+            vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, b'+']
+        );
+
+        // Percent-escaped base64 characters also decode before base64 decoding.
+        let escaped_base64 = format!("data:image/png;base64,{TEST_PNG_BASE64}").replace('+', "%2B");
+        let image = parse_data_uri_image(&escaped_base64).expect("percent-escaped base64");
+        assert_eq!(image.image.bytes[0], 0x89);
+    }
+
+    #[test]
+    fn rejects_invalid_unknown_empty_and_oversized_data_uri_images() {
+        assert_eq!(MAX_DATA_URI_IMAGE_BYTES, 8 * 1024 * 1024);
+        for invalid in [
+            "data:",
+            "data:image/png",
+            "data:image/png;base64",
+            "data:image/png;base64,",
+            "data:image/svg+xml,",
+            "data:;base64,AAAA",
+            "data:text/plain;base64,AAAA",
+            "data:image/unknown;base64,AAAA",
+            "data:image/avif;base64,AAAA",
+            "data:image/png;base64,***",
+            "data:image/png;base64,A",
+            "data:image/svg+xml,%ZZ",
+            "data:image/svg+xml,%A",
+            "data:image/svg+xml,%",
+            "image/png;base64,AAAA",
+        ] {
+            assert!(
+                parse_data_uri_image(invalid).is_none(),
+                "should reject {invalid:?}"
+            );
+            assert_eq!(resolve_preview_image(invalid, None), None);
+        }
+        assert!(parse_data_uri_image("data:image/svg+xml,%3Csvg%3E%3C%2Fsvg%3E").is_some());
+        assert!(resolve_preview_image("https://example.com/a.png", None).is_none());
+
+        let uri = "data:image/png;base64,AAECAwQFBgc=";
+        assert!(parse_data_uri_image_with_limit(uri, 8).is_some());
+        assert!(parse_data_uri_image_with_limit(uri, 7).is_none());
+        // A payload whose encoded length exceeds the equivalent base64 cap is
+        // rejected even before decoding.
+        let padded = format!("data:image/png;base64,{TEST_PNG_BASE64}");
+        assert!(parse_data_uri_image_with_limit(&padded, 10).is_none());
+    }
+
+    #[test]
+    fn parses_data_uri_images_and_keeps_link_priority() {
+        let uri = test_png_data_uri();
+        let markdown = format!("![dot]({uri})\n\n[![linked]({uri})](https://example.com)\n");
+        let blocks = parse_markdown(&markdown);
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph, got {:?}", blocks[0]);
+        };
+        let image = runs[0].image.as_ref().expect("data URI image");
+        assert_eq!(image.src, uri);
+        assert_eq!(image.alt, "dot");
+
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let linked = runs
+            .iter()
+            .find_map(|run| run.image.as_ref().map(|image| (image, run)))
+            .expect("linked data URI image");
+        assert_eq!(linked.0.src, uri);
+        assert_eq!(linked.1.url.as_deref(), Some("https://example.com"));
+        assert!(linked.1.style.link);
+        assert_eq!(
+            image_click_action(linked.1.url.as_deref()),
+            ImageClickAction::OpenLink
+        );
+    }
+
+    #[test]
+    fn image_viewer_integrates_data_uri_images_with_natural_size_and_reset() {
+        let svg_uri = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%222000%22%20height%3D%221000%22%3E%3C%2Fsvg%3E";
+        let data = parse_data_uri_image(svg_uri).expect("data URI SVG");
+        let zoomed = ZoomedImage::new(
+            PreviewImageSource::Data(Arc::new(data)),
+            "chart".to_string(),
+        );
+        assert_eq!(zoomed.source_label(), svg_uri);
+        assert_eq!(zoomed.natural_size(), Some((2000.0, 1000.0)));
+
+        let viewport = (1000.0, 800.0);
+        let mut viewer = ImageViewerState::default();
+        viewer.sync_document(Some(Path::new("/doc/note.md")), 1);
+        viewer.toggle_image(zoomed.clone());
+        assert!(viewer.is_open());
+        assert_eq!(viewer.zoomed(), Some(&zoomed));
+        assert_eq!(viewer.natural_size(), Some((2000.0, 1000.0)));
+
+        assert!(viewer.apply_scroll_zoom(2.0, None, viewport));
+        assert!(viewer.zoom() > 1.0);
+        viewer.begin_pan(100.0, 100.0);
+        assert!(viewer.drag_pan(180.0, 140.0, viewport));
+        viewer.end_pan();
+        assert_ne!(viewer.pan(), (0.0, 0.0));
+        assert!(viewer.reset_view());
+        assert_eq!(viewer.zoom(), 1.0);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+
+        // A freshly decoded copy of the same data URI still toggles closed.
+        let same_uri = parse_data_uri_image(svg_uri).expect("data URI SVG again");
+        let same = ZoomedImage::new(
+            PreviewImageSource::Data(Arc::new(same_uri)),
+            "chart".to_string(),
+        );
+        viewer.toggle_image(same);
+        assert!(!viewer.is_open());
+
+        // Document changes and re-renders reset an open data URI overlay too.
+        viewer.toggle_image(zoomed);
+        assert!(!viewer.sync_document(Some(Path::new("/doc/note.md")), 1));
+        assert!(viewer.is_open());
+        assert!(viewer.sync_document(Some(Path::new("/doc/note.md")), 2));
+        assert!(!viewer.is_open());
+    }
+
     #[test]
     fn image_alt_captures_inline_markup_and_links_survive() {
         let blocks = parse_markdown("![a `b` $x$ c\nd](img.png)\n");
@@ -2622,10 +3057,10 @@ mod tests {
     }
 
     fn zoomed_image(path: &str, alt: &str) -> ZoomedImage {
-        ZoomedImage {
-            path: PathBuf::from(path),
-            alt: alt.to_string(),
-        }
+        ZoomedImage::new(
+            PreviewImageSource::File(PathBuf::from(path)),
+            alt.to_string(),
+        )
     }
 
     #[test]
