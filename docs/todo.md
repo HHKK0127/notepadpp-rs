@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 520c92775dd0f6f6dd94e9605b7674c5c5273290 -->
+<!-- hash: 909bb082bd8d51d4982d8fbed6a1848c715cb0ad -->
 
 ## todo
 
@@ -10,6 +10,7 @@
   > 並行 4 タスクを main へ統合: #114.15 Project Panel 未知子要素の相対順序保持 (f5750a9)、#114.16 パラメータヒントの ▲/▼ クリックによるオーバーロード切替 (6acbf4a)、#114.17 SFTP クイック接続のカスタムポート・remote_dir 入力 (4b90531)、#114.18 Markdown プレビューの画像クリック拡大（モーダル、再クリック/背景/Escで解除） (aca49ec)。第三者レビュー中1件・nit修正 (b8635da): 画像拡大表示中のキーボード編集遮断、既存プロファイルの不正 remote_dir 検証、日本語「不正」メッセージの Error 分類、README 同期。zbus/zvariant の RustSec 脆弱性対応として 418d582 で依存更新。717 passed、fmt/clippy/deny/audit clean、CI run 52638770197 全ジョブ success。残差: Project Panel の Workspace/Edit ボタンと dirty 確認 UI、SFTP 鍵認証/FTPS/TLS/TOFU/実サーバー試験、Markdown 画像パン/ホイールズームと data:/リモート画像、Boost.Regex 完全互換等。タスク #114 は継続中。
   > 並行 2 タスクを main へ統合: #114.19 Project Panel Workspace/Edit ドロップダウンメニュー・dirty 確認 Yes/No/Cancel モーダル (a37dfcb)、#114.20 仮想空白マルチキャレット独立列・仮想位置 Delete/Backspace 実体化 (1a741c7)。第三者レビュー中2件・nit修正 (7ea3c49): dirty モーダル表示中のフォーカス移動/復帰と SaveAs inflight ガード、仮想列付きマルチキャレット Undo/Redo の主・副キャレット位置/仮想列スナップショット復元、README 同期。732 passed、fmt/clippy/deny/audit clean、CI run 52655136952 全ジョブ success。残差: SFTP 鍵ファイル/ssh-agent 認証・FTPS/TLS・TOFU・実サーバー試験、Markdown 画像のパン/ホイールズーム・data:/リモート画像、横スクロール最大量の平均文字幅近似、Cloud Link 同期、Boost.Regex 完全互換等。タスク #114 は継続中。
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
+  > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -50,6 +51,7 @@
   > 並行 4 タスクを main へ統合: #115.1.23 Perl 複数行 quote-like (c72e689)、#115.1.24 bash ダブルクォート文字列・補間 heredoc 内展開 (b5e83a7)、#115.1.25 bash 展開内バッククォート内コメントの CommentLine 分割 (f37ab12)、#115.1.26 YAML 複合キー・複数行明示キー・数字インデント/chomping 検証 (50a14d9)。統合修正 2c07ab8。第三者レビュー中2件・nit修正 (d2e7fa0): Perl quote-like の ' デリミタと旧式パッケージ区切りの競合解消、YAML 単独明示キー ? [a, b] の KeySequence 化、ブロックスカーヘッダ不正後続テキストで状態に入らない、README/docs 同期。717 passed、fmt/clippy/deny/audit clean、CI run 52638770197 全ジョブ success。残差: Perl 2部構成リテラルのデリミタ間コメント・同一行複数ヒアドキュメント、bash の $()/${} 展開外バッククォート内コメント分割、YAML の複数行フロー複合キー内部昇格・複数行ブロックノード明示キー、Diff styles 7〜11/fold、その他専用レクサー状態、印刷 PDF 等幅グリッド近似。タスク #115.1 は継続中。
   > 並行 2 タスクを main へ統合: #115.1.27 bash 展開外（トップレベル・文字列・補間 heredoc 内）のバッククォート内コメント分割 (f5624c3)、#115.1.28 Perl 2部構成リテラル間コメント・同一行複数ヒアドキュメント (fada1c5)。第三者レビュー nit 修正 (7ea3c49): bash バッククォート内の複数行引用符状態保持とエスケープ済み境界の # 判定、README 同期。732 passed、fmt/clippy/deny/audit clean、CI run 52655136952 全ジョブ success。残差: YAML 複数行フロー複合キー内部昇格・複数行ブロックノード明示キー、Diff styles 7〜11/fold、その他専用レクサー状態、印刷 PDF 等幅グリッド近似。タスク #115.1 は継続中。
   > 並行 3 タスクを main へ統合: #115.1.29 YAML 複数行フロー複合キー・複数行ブロック明示キー (3176276)、#115.1.30 LaTeX 専用レクサー (ad94b68)、#115.1.31 VB 専用レクサー (3514298)。第三者レビュー指摘対応 (c3973cf, 9fd7791): LaTeX の複数行任意引数で継続行の特殊文字を検査して通常解析へ復帰、不正タグのエラー範囲を不正位置までに限定して残りを継続解析、区切り文字のない行末 `\verb` と `\verb*` の扱いを上流に合わせて明記、VB の Identifier 解決が他言語表の IDENTIFIER を変えない回帰テスト追加、テスト属性重複除去、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: YAML 明示キー本体の値継続行インデント追跡・ブロック行頭の複数行フローシーケンス値のキー候補ヒューリスティック、LaTeX の fold・コマンド行末越しの任意引数先読み・継続行不成立時の開始行トークンロールバック、VB の複数行文字列オプション・fold・STRING EOL 専用 WordsStyle。
+  > 並行 4 タスクを main へ統合: #115.1.32 MATLAB 専用レクサー (eee9798)、#115.1.33 Fortran 専用レクサー (ef69017)、#115.1.34 Lua 専用レクサー (a9eeef3)、#115.1.35 Erlang 専用レクサー (a9d03ba)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): Fortran 自由形式の `& ! comment` 継続・空行/コメント行を挟む継続・固定形式列 73 の指令を修正し、文字列内の `!` は内容として扱うよう回帰修正。Erlang の終端引用符を連続バックスラッシュの偶数/奇数で判定し `2#`/`16#` の桁なしを Error に修正。README/docs の専用レクサー一覧・残差を更新。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: YAML 明示キー本体の値継続行インデント追跡、LaTeX の fold・任意引数先読み、MATLAB の fold・Octave モード、Fortran の fold、Lua の fold・STRING EOL 専用 WordsStyle、Erlang の fold と一部上流癖の簡略化、VB の複数行文字列・fold。
 
 ## done
 
@@ -472,6 +474,14 @@
   > Markdown 拡大画像ビューアのパン・ホイールズームを main へ統合 commit: 805c567
 - [x] `  #114.023` SFTP で OpenSSH 秘密鍵ファイルを使った公開鍵認証を実装する
   > SFTP 秘密鍵認証と FTP 鍵パス拒否・RSA SHA-2 限定を main へ統合 commit: e3876a9 commit: c3973cf
+- [x] `  #114.024` 印刷 PDF の折り返しを単語境界優先にし、lineGap を行送りへ反映する
+  > 印刷 PDF の単語境界折り返し・lineGap 行送りを main へ統合 commit: ca57fa7 commit: 6f1c67c
+- [x] `  #114.025` Markdown プレビューで data: URI 画像（base64/パーセントエンコード）を表示する
+  > Markdown data URI 画像・キャッシュ・短縮ラベルを main へ統合 commit: 853ff9e commit: 6f1c67c commit: 3d83d15
+- [x] `  #114.026` SFTP で ssh-agent による公開鍵認証を使えるようにする
+  > SFTP ssh-agent 認証を main へ統合 commit: 42d845d
+- [x] `  #114.027` Markdown プレビューで文書内アンカーリンクをクリックして該当見出しへスクロールする
+  > Markdown 文書内アンカースクロールと編集時位置保持を main へ統合 commit: cce279b commit: 3d83d15
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -548,6 +558,14 @@
   > LaTeX 専用レクサーと複数行任意引数・タグエラー検証を main へ統合 commit: ad94b68 commit: 9fd7791
 - [x] `#115.1.031` VB 専用レクサー（LexVB 準拠）を実装する
   > VB 専用レクサーとスタイル回帰テストを main へ統合 commit: 3514298 commit: 9fd7791
+- [x] `#115.1.032` MATLAB 専用レクサー（LexMatlab 準拠）を実装する
+  > MATLAB 専用レクサーを main へ統合 commit: eee9798 commit: 6f1c67c
+- [x] `#115.1.033` Fortran 専用レクサー（LexFortran 準拠）を実装する
+  > Fortran 専用レクサーと継続・文字列回帰修正を main へ統合 commit: ef69017 commit: 6f1c67c commit: 3d83d15
+- [x] `#115.1.034` Lua 専用レクサー（LexLua 準拠）を実装する
+  > Lua 専用レクサーを main へ統合 commit: a9eeef3 commit: 3d83d15
+- [x] `#115.1.035` Erlang 専用レクサー（LexErlang 準拠）を実装する
+  > Erlang 専用レクサーとエスケープ・基数修正を main へ統合 commit: a9d03ba commit: 3d83d15
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
