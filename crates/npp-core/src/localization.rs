@@ -1008,6 +1008,31 @@ impl Localization {
             ("remote.saved_connection", "Saved connection '{}'"),
             ("remote.dir_label", "[dir] {}"),
             ("remote.file_size_label", "{}  ({} B)"),
+            ("remote.host_key_title", "Unknown SFTP Host Key"),
+            (
+                "remote.host_key_summary",
+                "The host {}:{} is not listed in known_hosts.",
+            ),
+            ("remote.host_key_details", "Key: {} {}"),
+            ("remote.host_key_known_hosts", "known_hosts: {}"),
+            (
+                "remote.host_key_warning",
+                "Verify the fingerprint before trusting it. A changed key for an existing host is always rejected.",
+            ),
+            ("remote.host_key_trust", "Trust and Connect"),
+            ("remote.host_key_reject", "Reject"),
+            (
+                "remote.host_key_waiting",
+                "Confirm the host key for {}:{} to continue",
+            ),
+            (
+                "remote.host_key_rejected",
+                "Cancelled: the host key for {}:{} was not trusted",
+            ),
+            (
+                "remote.host_key_trust_failed",
+                "Could not save host key to known_hosts: {}",
+            ),
             ("find.history_tooltip", "Find history"),
             ("find.replace_history_tooltip", "Replace history"),
             ("status.print_failed", "Print failed: {}"),

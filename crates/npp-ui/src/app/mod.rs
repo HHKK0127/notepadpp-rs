@@ -312,6 +312,8 @@ pub struct NotepadApp {
     remote_use_ssh_agent: bool,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
+    /// Pending unknown SFTP host key awaiting explicit TOFU confirmation.
+    remote_host_key_prompt: Option<remote_panel::RemoteHostKeyPrompt>,
     /// Quick-connect form inputs.
     remote_host_input: gpui::Entity<TextInput>,
     remote_user_input: gpui::Entity<TextInput>,
@@ -544,6 +546,7 @@ impl NotepadApp {
             remote_use_ssh_agent: false,
             remote_files: Vec::new(),
             remote_status: String::new(),
+            remote_host_key_prompt: None,
             remote_host_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_host").to_string(), cx)),
             remote_user_input: cx
@@ -1591,7 +1594,9 @@ impl NotepadApp {
     }
 
     fn on_close_panel(&mut self, _: &ClosePanel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_menu.is_some() {
+        if self.remote_host_key_prompt.is_some() {
+            self.remote_reject_host_key(cx);
+        } else if self.project_menu.is_some() {
             self.project_menu = None;
             cx.notify();
         } else if self.project_dialog.is_some() {
@@ -1962,6 +1967,12 @@ impl Render for NotepadApp {
         let fif_panel = self.fif_open.then(|| self.render_fif_panel(cx));
         let style_dialog = self.style_dialog_open.then(|| self.render_style_dialog(cx));
         let remote_dialog = self.remote_open.then(|| self.render_remote_panel(cx));
+        let remote_host_key_info = self
+            .remote_host_key_prompt
+            .as_ref()
+            .map(|prompt| prompt.challenge.info().clone());
+        let remote_host_key_dialog =
+            remote_host_key_info.map(|info| self.render_remote_host_key_confirm(info, cx));
         let char_dialog = self.char_panel_open.then(|| self.render_char_panel(cx));
         let folder_panel = (self.folder_open && self.folder_root.is_some() && !self.zen_mode)
             .then(|| self.render_folder_panel(cx));
@@ -2111,6 +2122,7 @@ impl Render for NotepadApp {
             .children(about_dialog)
             .children(style_dialog)
             .children(remote_dialog)
+            .children(remote_host_key_dialog)
             .children(char_dialog)
             .children(dialog)
             .children(reload_dialog)

@@ -34,6 +34,12 @@ fn local_download_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(local)
 }
 
+/// A connection waiting for the user to confirm an unknown SFTP host key.
+pub(super) struct RemoteHostKeyPrompt {
+    pub(super) connection: npp_core::remote::RemoteConnection,
+    pub(super) challenge: npp_core::remote::HostKeyChallenge,
+}
+
 /// Quick-connect form values extracted from the dialog inputs.
 struct QuickConnectForm {
     name: String,
@@ -84,34 +90,33 @@ impl QuickConnectForm {
 }
 
 impl NotepadApp {
-    #[allow(dead_code)]
-    /// Connect to `conn` and refresh the listing.
+    /// Connect interactively: an unknown SFTP host key pauses for explicit
+    /// TOFU confirmation instead of connecting.
     pub(super) fn remote_connect(
         &mut self,
         conn: &npp_core::remote::RemoteConnection,
         cx: &mut Context<Self>,
     ) {
+        self.remote_host_key_prompt = None;
         self.remote_status = loc_format(self.loc.get("remote.connecting"), &[&conn.host]);
         if let Some(mut previous) = self.remote_session.take() {
             previous.quit();
         }
-        match npp_core::remote::RemoteSession::connect(conn) {
-            Ok(mut session) => {
-                match session.list() {
-                    Ok(files) => {
-                        self.remote_status = loc_format(
-                            self.loc.get("remote.connected_entries"),
-                            &[&files.len().to_string()],
-                        );
-                        self.remote_files = files;
-                    }
-                    Err(e) => {
-                        self.remote_status =
-                            loc_format(self.loc.get("remote.list_failed"), &[&e.to_string()]);
-                        self.remote_files.clear();
-                    }
-                }
-                self.remote_session = Some(session);
+        match npp_core::remote::RemoteSession::connect_interactive(conn) {
+            Ok(npp_core::remote::RemoteConnectOutcome::Connected(session)) => {
+                self.finish_remote_connect(session);
+            }
+            Ok(npp_core::remote::RemoteConnectOutcome::UnknownHostKey(challenge)) => {
+                let info = challenge.info();
+                self.remote_status = loc_format(
+                    self.loc.get("remote.host_key_waiting"),
+                    &[&info.host, &info.port.to_string()],
+                );
+                self.remote_host_key_prompt = Some(RemoteHostKeyPrompt {
+                    connection: conn.clone(),
+                    challenge,
+                });
+                self.remote_files.clear();
             }
             Err(e) => {
                 self.remote_status =
@@ -119,6 +124,67 @@ impl NotepadApp {
                 self.remote_files.clear();
             }
         }
+        cx.notify();
+    }
+
+    /// List the remote directory and store `session` after a successful connect.
+    fn finish_remote_connect(&mut self, mut session: npp_core::remote::RemoteSession) {
+        match session.list() {
+            Ok(files) => {
+                self.remote_status = loc_format(
+                    self.loc.get("remote.connected_entries"),
+                    &[&files.len().to_string()],
+                );
+                self.remote_files = files;
+            }
+            Err(e) => {
+                self.remote_status =
+                    loc_format(self.loc.get("remote.list_failed"), &[&e.to_string()]);
+                self.remote_files.clear();
+            }
+        }
+        self.remote_session = Some(session);
+    }
+
+    /// User approved the unknown host key: append it to known_hosts, then
+    /// connect with strict verification. Any write or connect failure leaves
+    /// no session and reports the error.
+    pub(super) fn remote_confirm_host_key(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.remote_host_key_prompt.take() else {
+            return;
+        };
+        match prompt.challenge.trust() {
+            Ok(()) => match npp_core::remote::RemoteSession::connect(&prompt.connection) {
+                Ok(session) => self.finish_remote_connect(session),
+                Err(e) => {
+                    self.remote_status =
+                        loc_format(self.loc.get("remote.connection_error"), &[&e.to_string()]);
+                    self.remote_files.clear();
+                }
+            },
+            Err(e) => {
+                self.remote_status = loc_format(
+                    self.loc.get("remote.host_key_trust_failed"),
+                    &[&e.to_string()],
+                );
+                self.remote_files.clear();
+            }
+        }
+        cx.notify();
+    }
+
+    /// User rejected or cancelled the unknown host key: do not connect and do
+    /// not modify known_hosts.
+    pub(super) fn remote_reject_host_key(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.remote_host_key_prompt.take() else {
+            return;
+        };
+        let info = prompt.challenge.info();
+        self.remote_status = loc_format(
+            self.loc.get("remote.host_key_rejected"),
+            &[&info.host, &info.port.to_string()],
+        );
+        self.remote_files.clear();
         cx.notify();
     }
 
@@ -462,6 +528,7 @@ impl NotepadApp {
             .occlude()
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.remote_open = false;
+                this.remote_host_key_prompt = None;
                 cx.notify();
             }))
             .child(
@@ -703,8 +770,90 @@ impl NotepadApp {
                                     }
                                     this.remote_session = None;
                                     this.remote_files.clear();
+                                    this.remote_host_key_prompt = None;
                                     this.remote_open = false;
                                     cx.notify();
+                                }),
+                            )),
+                    ),
+            )
+    }
+
+    /// Confirmation dialog for an unknown SFTP host key (TOFU). Rejecting,
+    /// clicking the backdrop or pressing Escape drops the pending connection
+    /// without modifying known_hosts.
+    pub(super) fn render_remote_host_key_confirm(
+        &mut self,
+        info: npp_core::remote::HostKeyInfo,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("remote-host-key-backdrop")
+            .key_context("RemoteHostKeyConfirm")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                this.remote_reject_host_key(cx);
+            }))
+            .child(
+                div()
+                    .id("remote-host-key-dialog")
+                    .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
+                        cx.stop_propagation();
+                    }))
+                    .w(px(520.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(16.0))
+                    .rounded_md()
+                    .bg(rgb(theme::surface()))
+                    .border_1()
+                    .border_color(rgb(theme::chrome_border()))
+                    .text_sm()
+                    .text_color(rgb(theme::text()))
+                    .child(
+                        div()
+                            .text_base()
+                            .child(self.loc.get("remote.host_key_title").to_string()),
+                    )
+                    .child(loc_format(
+                        self.loc.get("remote.host_key_summary"),
+                        &[&info.host, &info.port.to_string()],
+                    ))
+                    .child(loc_format(
+                        self.loc.get("remote.host_key_details"),
+                        &[&info.key_type, &info.fingerprint_sha256],
+                    ))
+                    .child(loc_format(
+                        self.loc.get("remote.host_key_known_hosts"),
+                        &[&info.known_hosts_path.display().to_string()],
+                    ))
+                    .child(self.loc.get("remote.host_key_warning").to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(dialog_button(
+                                self.loc.get("remote.host_key_reject").to_string(),
+                                "remote-host-key-reject",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.remote_reject_host_key(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("remote.host_key_trust").to_string(),
+                                "remote-host-key-trust",
+                                cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                    this.remote_confirm_host_key(cx);
                                 }),
                             )),
                     ),

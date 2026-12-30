@@ -154,6 +154,9 @@ impl NotepadApp {
             MenuCommand::ToggleProjectPanel(index) => self.toggle_project_panel(index, cx),
             MenuCommand::RemotePanel => {
                 self.remote_open = !self.remote_open;
+                if !self.remote_open {
+                    self.remote_host_key_prompt = None;
+                }
                 cx.notify();
             }
             MenuCommand::UdlManager => {

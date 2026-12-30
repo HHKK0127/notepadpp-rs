@@ -4,7 +4,10 @@
 //! directories, and uploading/downloading/deleting files. SFTP uses
 //! password, private key (OpenSSH, PEM, or PKCS#8, optionally
 //! passphrase-protected), or ssh-agent authentication and verifies the server
-//! host key against `~/.ssh/known_hosts` before authenticating.
+//! host key against `~/.ssh/known_hosts` before authenticating. Strict connect
+//! rejects unknown host keys; interactive connect returns a challenge so the
+//! caller can show the fingerprint and trust it (TOFU) only on explicit user
+//! confirmation.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -18,7 +21,7 @@ use crate::config::Config;
 
 mod sftp;
 mod sftp_key;
-pub use sftp::SftpSession;
+pub use sftp::{HostKeyChallenge, HostKeyInfo, SftpConnectOutcome, SftpSession};
 
 /// Maximum length of one FTP control response line.
 const MAX_FTP_LINE: usize = 8 * 1024;
@@ -785,28 +788,69 @@ pub enum RemoteSession {
     Sftp(SftpSession),
 }
 
+/// Result of an interactive remote connection attempt.
+///
+/// FTP connections always return `Connected`. SFTP returns `UnknownHostKey`
+/// when the server key is not in `known_hosts`, so the UI can show the
+/// fingerprint and ask the user before appending it (TOFU).
+pub enum RemoteConnectOutcome {
+    /// The connection is ready for listing and transfers.
+    Connected(RemoteSession),
+    /// The SFTP server host key is unknown and awaits user approval.
+    UnknownHostKey(HostKeyChallenge),
+}
+
+/// Validate a profile's protocol and SFTP-only credentials before network I/O.
+fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, String> {
+    let key_path = normalize_key_path(&conn.key_path)?;
+    let protocol = conn.protocol_kind()?;
+    if protocol == RemoteProtocol::Ftp {
+        if !key_path.is_empty() {
+            return Err("Key file authentication is only supported for SFTP".to_string());
+        }
+        if !conn.key_passphrase.is_empty() {
+            return Err("Key passphrase is only supported for SFTP".to_string());
+        }
+        if conn.use_ssh_agent {
+            return Err("SSH agent authentication is only supported for SFTP".to_string());
+        }
+    }
+    Ok(protocol)
+}
+
 impl RemoteSession {
     /// Connect using the profile's protocol ("ftp" or "sftp").
     ///
     /// Key file paths are validated on every connection path; FTP profiles
     /// with a key path, key passphrase or ssh-agent authentication are rejected
-    /// before any network I/O.
+    /// before any network I/O. SFTP host keys use strict verification: unknown
+    /// keys are rejected and never learned automatically.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
-        let key_path = normalize_key_path(&conn.key_path)?;
-        match conn.protocol_kind()? {
-            RemoteProtocol::Ftp => {
-                if !key_path.is_empty() {
-                    return Err("Key file authentication is only supported for SFTP".to_string());
-                }
-                if !conn.key_passphrase.is_empty() {
-                    return Err("Key passphrase is only supported for SFTP".to_string());
-                }
-                if conn.use_ssh_agent {
-                    return Err("SSH agent authentication is only supported for SFTP".to_string());
-                }
-                FtpSession::connect(conn).map(Self::Ftp)
-            }
+        match validate_remote_profile(conn)? {
+            RemoteProtocol::Ftp => FtpSession::connect(conn).map(Self::Ftp),
             RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
+        }
+    }
+
+    /// Connect for interactive use (the UI confirmation flow).
+    ///
+    /// Unlike [`Self::connect`], an unknown SFTP host key is returned as
+    /// [`RemoteConnectOutcome::UnknownHostKey`] with its SHA256 fingerprint and
+    /// key type so the user can approve or reject it. Changed keys, unreadable
+    /// or malformed `known_hosts` files and all FTP profiles behave exactly
+    /// like [`Self::connect`].
+    pub fn connect_interactive(conn: &RemoteConnection) -> Result<RemoteConnectOutcome, String> {
+        match validate_remote_profile(conn)? {
+            RemoteProtocol::Ftp => FtpSession::connect(conn)
+                .map(|session| RemoteConnectOutcome::Connected(Self::Ftp(session))),
+            RemoteProtocol::Sftp => match SftpSession::connect_interactive(conn)? {
+                SftpConnectOutcome::Connected(session) => {
+                    Ok(RemoteConnectOutcome::Connected(Self::Sftp(session)))
+                }
+                SftpConnectOutcome::UnknownHostKey(challenge) => {
+                    Ok(RemoteConnectOutcome::UnknownHostKey(challenge))
+                }
+            },
         }
     }
 

@@ -18,15 +18,20 @@
 //! otherwise password authentication is used.
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
-//! hashed hostnames when the `hash-sha1` feature is enabled). Unknown host
-//! keys are rejected instead of being silently trusted; the user must add
-//! the host key to `known_hosts` before the first connection.
+//! hashed hostnames because the `hash-sha1` feature is enabled). Changed host
+//! keys and unreadable `known_hosts` files are always rejected. `connect`
+//! keeps strict verification (unknown host keys are rejected and must be
+//! added manually), while `connect_interactive` returns an unknown host key as
+//! a [`HostKeyChallenge`] so the UI can show its SHA256 fingerprint and key
+//! type and only append it to `known_hosts` after explicit user approval.
 
 use std::borrow::Cow;
+use std::fs::OpenOptions;
 use std::future::Future;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use russh::client::{Config as SshConfig, Handle, Handler};
@@ -135,12 +140,35 @@ pub struct SftpSession {
     pub pwd: String,
 }
 
+/// Result of an SFTP connection attempt that may need explicit host-key
+/// approval for an unknown server key (TOFU).
+pub enum SftpConnectOutcome {
+    /// The host key verified and the SFTP session is ready.
+    Connected(SftpSession),
+    /// The server key is not in `known_hosts`. No known_hosts entry was
+    /// written; inspect [`HostKeyChallenge::info`] and call
+    /// [`HostKeyChallenge::trust`] only after explicit user approval.
+    UnknownHostKey(HostKeyChallenge),
+}
+
 impl SftpSession {
-    /// Connect, verify the server host key, authenticate with the configured
-    /// private key (preferred when `key_path` is non-empty), ssh-agent (when
-    /// `use_ssh_agent` is set and `key_path` is empty), or password, and start
-    /// the SFTP subsystem.
+    /// Connect with strict host-key verification: unknown server host keys
+    /// are rejected (never learned automatically).
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
+        match Self::connect_interactive(conn)? {
+            SftpConnectOutcome::Connected(session) => Ok(session),
+            SftpConnectOutcome::UnknownHostKey(challenge) => {
+                Err(unknown_host_key_message(challenge.info()))
+            }
+        }
+    }
+
+    /// Connect and report an unknown server host key as a challenge instead of
+    /// failing, so the caller can show its fingerprint and obtain explicit
+    /// approval before trusting it. Changed keys and unreadable known_hosts
+    /// files are still rejected as errors. The caller must not call
+    /// [`HostKeyChallenge::trust`] without user confirmation.
+    pub fn connect_interactive(conn: &RemoteConnection) -> Result<SftpConnectOutcome, String> {
         let key_path = normalize_key_path(&conn.key_path)?;
         let passphrase = (!conn.key_passphrase.is_empty()).then_some(conn.key_passphrase.as_str());
         let auth = match select_sftp_auth_method(&key_path, conn.use_ssh_agent) {
@@ -155,10 +183,13 @@ impl SftpSession {
             .build()
             .map_err(|e| format!("Failed to start SFTP runtime: {e}"))?;
         let known_hosts = known_hosts_path()?;
+        let challenge_slot: Arc<Mutex<Option<HostKeyChallenge>>> = Arc::new(Mutex::new(None));
         let handler = KnownHostsHandler {
             host: conn.host.clone(),
             port: conn.port,
             known_hosts_path: known_hosts,
+            allow_unknown_challenge: true,
+            challenge: Arc::clone(&challenge_slot),
         };
         let mut ssh_config = SshConfig::default();
         // Do not advertise legacy ssh-rsa (SHA-1) host key signatures.
@@ -177,7 +208,7 @@ impl SftpSession {
         let username = conn.username.clone();
         let remote_dir = conn.remote_dir.clone();
 
-        let (ssh, sftp, pwd) = runtime.block_on(async move {
+        let result = runtime.block_on(async move {
             tokio::time::timeout(CONNECT_TOTAL_TIMEOUT, async move {
                 // Connect to the local agent before any network I/O so a
                 // missing SSH_AUTH_SOCK or agent fails fast.
@@ -296,14 +327,25 @@ impl SftpSession {
             })
             .await
             .map_err(|_| "SFTP connection setup timed out".to_string())?
-        })?;
-
-        Ok(Self {
-            sftp,
-            ssh,
-            runtime,
-            pwd,
-        })
+        });
+        match result {
+            Ok((ssh, sftp, pwd)) => Ok(SftpConnectOutcome::Connected(Self {
+                sftp,
+                ssh,
+                runtime,
+                pwd,
+            })),
+            Err(error) => {
+                let challenge = challenge_slot
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                match challenge {
+                    Some(challenge) => Ok(SftpConnectOutcome::UnknownHostKey(challenge)),
+                    None => Err(error),
+                }
+            }
+        }
     }
 
     /// Change the current remote directory.
@@ -905,11 +947,107 @@ fn known_hosts_path() -> Result<PathBuf, String> {
     Ok(home.join(".ssh").join("known_hosts"))
 }
 
+/// Details of an SFTP server host key presented for TOFU approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyInfo {
+    /// Server host as configured in the connection profile.
+    pub host: String,
+    /// Server port as configured in the connection profile.
+    pub port: u16,
+    /// SSH public key algorithm (for example `ssh-ed25519`).
+    pub key_type: String,
+    /// OpenSSH-style SHA256 fingerprint (`SHA256:...`, no trailing `=`).
+    pub fingerprint_sha256: String,
+    /// Path of the `known_hosts` file that was checked.
+    pub known_hosts_path: PathBuf,
+}
+
+/// An unknown server host key awaiting explicit user approval (TOFU).
+///
+/// Created by [`SftpSession::connect_interactive`] only when the host is
+/// absent from `known_hosts`. Changed keys never produce a challenge.
+pub struct HostKeyChallenge {
+    info: HostKeyInfo,
+    public_key: PublicKey,
+}
+
+impl std::fmt::Debug for HostKeyChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostKeyChallenge")
+            .field("info", &self.info)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HostKeyChallenge {
+    /// Display information for the confirmation dialog.
+    pub fn info(&self) -> &HostKeyInfo {
+        &self.info
+    }
+
+    /// Append this exact host key to `known_hosts` after the user explicitly
+    /// approved the displayed fingerprint.
+    ///
+    /// The write is idempotent when the key is already recorded, rejects a
+    /// changed key for the host, validates the host name, creates a missing
+    /// parent directory with owner-only permissions (on Unix), locks the file
+    /// while appending and avoids corrupting an existing entry lacking a
+    /// trailing newline. On any failure nothing is appended and the error is
+    /// returned so the caller must not continue connecting.
+    pub fn trust(&self) -> Result<(), String> {
+        append_known_host_entry(
+            &self.info.host,
+            self.info.port,
+            &self.public_key,
+            &self.info.known_hosts_path,
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// Build display details for a server host key.
+fn host_key_info(host: &str, port: u16, key: &PublicKey, known_hosts_path: &Path) -> HostKeyInfo {
+    HostKeyInfo {
+        host: host.to_string(),
+        port,
+        key_type: key.algorithm().to_string(),
+        fingerprint_sha256: key.fingerprint(HashAlg::Sha256).to_string(),
+        known_hosts_path: known_hosts_path.to_path_buf(),
+    }
+}
+
+fn host_key_label(info: &HostKeyInfo) -> String {
+    format!("{} {}", info.key_type, info.fingerprint_sha256)
+}
+
+fn unknown_host_key_message(info: &HostKeyInfo) -> String {
+    format!(
+        "Host key verification failed: unknown server key {} for {}:{}. \
+         Add it to {} (for example with ssh-keyscan) before connecting.",
+        host_key_label(info),
+        info.host,
+        info.port,
+        info.known_hosts_path.display()
+    )
+}
+
+fn changed_host_key_message(info: &HostKeyInfo, line: usize) -> String {
+    format!(
+        "Host key verification failed: server key {} for {}:{} differs from {} line {line}",
+        host_key_label(info),
+        info.host,
+        info.port,
+        info.known_hosts_path.display()
+    )
+}
+
 /// Client handler that verifies the server host key against `known_hosts`.
 struct KnownHostsHandler {
     host: String,
     port: u16,
     known_hosts_path: PathBuf,
+    allow_unknown_challenge: bool,
+    challenge: Arc<Mutex<Option<HostKeyChallenge>>>,
 }
 
 impl Handler for KnownHostsHandler {
@@ -920,8 +1058,25 @@ impl Handler for KnownHostsHandler {
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let key = server_public_key.public_key();
-        verify_known_host_key(&self.host, self.port, &key, &self.known_hosts_path)?;
-        Ok(true)
+        let info = host_key_info(&self.host, self.port, &key, &self.known_hosts_path);
+        match classify_known_host_key(&self.host, self.port, &key, &self.known_hosts_path)? {
+            KnownHostKeyStatus::Match => Ok(true),
+            KnownHostKeyStatus::Unknown if self.allow_unknown_challenge => {
+                let mut slot = self
+                    .challenge
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(HostKeyChallenge {
+                    info,
+                    public_key: key,
+                });
+                Ok(false)
+            }
+            KnownHostKeyStatus::Unknown => Err(SftpClientError(unknown_host_key_message(&info))),
+            KnownHostKeyStatus::Changed { line } => {
+                Err(SftpClientError(changed_host_key_message(&info, line)))
+            }
+        }
     }
 }
 
@@ -943,17 +1098,24 @@ impl From<russh::Error> for SftpClientError {
     }
 }
 
-/// Verify that `key` matches an entry for `host:port` in `known_hosts_path`.
+/// Outcome of checking a server host key against `known_hosts`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownHostKeyStatus {
+    Match,
+    Unknown,
+    Changed { line: usize },
+}
+
+/// Classify `key` against the entries for `host:port` in `known_hosts_path`.
 ///
-/// Unknown hosts and changed keys are both rejected. The caller must record a
-/// new host key in `known_hosts` (for example with `ssh-keyscan`) before the
-/// first connection.
-fn verify_known_host_key(
+/// Unreadable files, non-file paths and malformed known_hosts entries remain
+/// errors with the same wording as the original strict verifier.
+fn classify_known_host_key(
     host: &str,
     port: u16,
     key: &PublicKey,
     known_hosts_path: &Path,
-) -> Result<(), SftpClientError> {
+) -> Result<KnownHostKeyStatus, SftpClientError> {
     match std::fs::metadata(known_hosts_path) {
         Ok(metadata) if metadata.is_file() => {
             if let Err(error) = std::fs::File::open(known_hosts_path) {
@@ -977,22 +1139,250 @@ fn verify_known_host_key(
             )));
         }
     }
-    let fingerprint = key.fingerprint(HashAlg::Sha256);
     match check_known_hosts_path(host, port, key, known_hosts_path) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(SftpClientError(format!(
-            "Host key verification failed: unknown server key {fingerprint} for {host}:{port}. \
-             Add it to {} (for example with ssh-keyscan) before connecting.",
-            known_hosts_path.display()
+        Ok(true) => Ok(KnownHostKeyStatus::Match),
+        Ok(false) => Ok(KnownHostKeyStatus::Unknown),
+        Err(russh::keys::Error::KeyChanged { line }) => Ok(KnownHostKeyStatus::Changed { line }),
+        Err(error) => {
+            let info = host_key_info(host, port, key, known_hosts_path);
+            Err(SftpClientError(format!(
+                "Host key verification failed for {host}:{port} ({}): {error}",
+                host_key_label(&info)
+            )))
+        }
+    }
+}
+
+/// Verify that `key` matches an entry for `host:port` in `known_hosts_path`.
+///
+/// Unknown hosts and changed keys are both rejected in strict mode. Use
+/// [`HostKeyChallenge::trust`] only after explicit user approval.
+#[cfg(test)]
+fn verify_known_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    known_hosts_path: &Path,
+) -> Result<(), SftpClientError> {
+    let info = host_key_info(host, port, key, known_hosts_path);
+    match classify_known_host_key(host, port, key, known_hosts_path)? {
+        KnownHostKeyStatus::Match => Ok(()),
+        KnownHostKeyStatus::Unknown => Err(SftpClientError(unknown_host_key_message(&info))),
+        KnownHostKeyStatus::Changed { line } => {
+            Err(SftpClientError(changed_host_key_message(&info, line)))
+        }
+    }
+}
+
+/// Format and validate the host field written to `known_hosts`.
+///
+/// Non-default ports use the OpenSSH `[host]:port` form, matching the lookup
+/// performed by `russh`. Unsafe characters are rejected so a profile cannot
+/// inject extra fields or lines into the file.
+fn format_known_hosts_pattern(host: &str, port: u16) -> Result<String, SftpClientError> {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, ',' | '#' | '|' | '@'))
+    {
+        return Err(SftpClientError(format!(
+            "Invalid host name for known_hosts: {host:?}"
+        )));
+    }
+    if port == 22 {
+        Ok(host.to_string())
+    } else {
+        Ok(format!("[{host}]:{port}"))
+    }
+}
+
+/// Create the `known_hosts` parent directory when missing, with owner-only
+/// permissions on Unix, and reject a non-directory parent.
+fn ensure_known_hosts_parent(known_hosts_path: &Path) -> Result<(), SftpClientError> {
+    let Some(parent) = known_hosts_path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::metadata(parent) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(SftpClientError(format!(
+            "Cannot create known_hosts directory {}: path is not a directory",
+            parent.display()
         ))),
-        Err(russh::keys::Error::KeyChanged { line }) => Err(SftpClientError(format!(
-            "Host key verification failed: server key {fingerprint} for {host}:{port} differs from {} line {line}",
-            known_hosts_path.display()
-        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|error| {
+                        SftpClientError(format!(
+                            "Cannot create known_hosts directory {}: {error}",
+                            parent.display()
+                        ))
+                    })
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    SftpClientError(format!(
+                        "Cannot create known_hosts directory {}: {error}",
+                        parent.display()
+                    ))
+                })
+            }
+        }
         Err(error) => Err(SftpClientError(format!(
-            "Host key verification failed for {host}:{port} ({fingerprint}): {error}"
+            "Cannot access known_hosts directory {}: {error}",
+            parent.display()
         ))),
     }
+}
+
+/// Scan plain (unhashed) known_hosts lines for the target host while holding
+/// the file lock. Returns `Ok(true)` when the same key is already recorded,
+/// `Err` for a different key of the same algorithm (changed key), and
+/// `Ok(false)` when no plain entry conflicts. Hashed entries were already
+/// checked by [`classify_known_host_key`] before taking the lock.
+fn scan_plain_known_hosts_entries(
+    contents: &str,
+    host_pattern: &str,
+    key: &PublicKey,
+    info: &HostKeyInfo,
+) -> Result<bool, SftpClientError> {
+    for (index, raw_line) in contents.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let Some(hosts_field) = fields.next() else {
+            continue;
+        };
+        if !hosts_field
+            .split(',')
+            .any(|pattern| pattern == host_pattern)
+        {
+            continue;
+        }
+        let Some(_key_type) = fields.next() else {
+            continue;
+        };
+        let Some(key_base64) = fields.next() else {
+            continue;
+        };
+        let recorded = russh::keys::parse_public_key_base64(key_base64).map_err(|error| {
+            SftpClientError(format!(
+                "Host key verification failed for {}:{} ({}): {error}",
+                info.host,
+                info.port,
+                host_key_label(info)
+            ))
+        })?;
+        if recorded == *key {
+            return Ok(true);
+        }
+        if recorded.algorithm() == key.algorithm() {
+            return Err(SftpClientError(changed_host_key_message(info, index + 1)));
+        }
+    }
+    Ok(false)
+}
+
+/// Append a host key entry to `known_hosts_path` under an advisory lock.
+///
+/// The pre-lock classification handles hashed entries and malformed files;
+/// the locked scan catches concurrent plain-entry writes. Existing content is
+/// preserved byte-for-byte apart from a missing trailing newline.
+fn append_known_host_entry(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    known_hosts_path: &Path,
+) -> Result<(), SftpClientError> {
+    let info = host_key_info(host, port, key, known_hosts_path);
+    let host_pattern = format_known_hosts_pattern(host, port)?;
+    let openssh = key.to_openssh().map_err(|error| {
+        SftpClientError(format!(
+            "Cannot encode server host key {} for {host}:{port}: {error}",
+            host_key_label(&info)
+        ))
+    })?;
+    if openssh.contains(['\n', '\r']) {
+        return Err(SftpClientError(
+            "Cannot encode server host key: unexpected line break".to_string(),
+        ));
+    }
+    match classify_known_host_key(host, port, key, known_hosts_path)? {
+        KnownHostKeyStatus::Match => return Ok(()),
+        KnownHostKeyStatus::Changed { line } => {
+            return Err(SftpClientError(changed_host_key_message(&info, line)));
+        }
+        KnownHostKeyStatus::Unknown => {}
+    }
+    ensure_known_hosts_parent(known_hosts_path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(known_hosts_path).map_err(|error| {
+        SftpClientError(format!(
+            "Cannot open known_hosts file {} for writing: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    file.lock().map_err(|error| {
+        SftpClientError(format!(
+            "Cannot lock known_hosts file {}: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        SftpClientError(format!(
+            "Cannot read known_hosts file {}: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents).map_err(|error| {
+        SftpClientError(format!(
+            "Cannot read known_hosts file {}: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    let text = String::from_utf8_lossy(&contents);
+    if scan_plain_known_hosts_entries(&text, &host_pattern, key, &info)? {
+        return Ok(());
+    }
+    let needs_newline = contents.last().is_some_and(|byte| *byte != b'\n');
+    if needs_newline {
+        file.write_all(b"\n").map_err(|error| {
+            SftpClientError(format!(
+                "Cannot write known_hosts file {}: {error}",
+                known_hosts_path.display()
+            ))
+        })?;
+    }
+    writeln!(file, "{host_pattern} {openssh}").map_err(|error| {
+        SftpClientError(format!(
+            "Cannot write known_hosts file {}: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    file.flush().map_err(|error| {
+        SftpClientError(format!(
+            "Cannot write known_hosts file {}: {error}",
+            known_hosts_path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1051,6 +1441,235 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("differs from"), "{message}");
         assert!(message.contains("SHA256:"), "{message}");
+        assert!(message.contains("ssh-ed25519"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn make_challenge(host: &str, port: u16, encoded_key: &str, path: &Path) -> HostKeyChallenge {
+        let key = parse_key(encoded_key);
+        HostKeyChallenge {
+            info: host_key_info(host, port, &key, path),
+            public_key: key,
+        }
+    }
+
+    #[test]
+    fn formats_unknown_host_key_details_with_key_type_and_fingerprint() {
+        let path = temp_known_hosts("details", "");
+        let key = parse_key(ED25519_KEY_A);
+        let info = host_key_info("example.test", 2222, &key, &path);
+        assert_eq!(info.host, "example.test");
+        assert_eq!(info.port, 2222);
+        assert_eq!(info.key_type, "ssh-ed25519");
+        assert!(info.fingerprint_sha256.starts_with("SHA256:"));
+        assert_eq!(
+            info.fingerprint_sha256,
+            key.fingerprint(HashAlg::Sha256).to_string()
+        );
+        assert_eq!(info.known_hosts_path, path);
+
+        let message = verify_known_host_key("example.test", 2222, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("unknown server key"), "{message}");
+        assert!(message.contains("ssh-ed25519"), "{message}");
+        assert!(message.contains(&info.fingerprint_sha256), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_appends_unknown_host_key_and_verifies_again() {
+        let path = temp_known_hosts("trust", "");
+        let key = parse_key(ED25519_KEY_A);
+        assert!(verify_known_host_key("example.test", 2222, &key, &path).is_err());
+        let challenge = make_challenge("example.test", 2222, ED25519_KEY_A, &path);
+        challenge.trust().expect("approve unknown host key");
+
+        let expected = format!("[example.test]:2222 ssh-ed25519 {ED25519_KEY_A}\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(verify_known_host_key("example.test", 2222, &key, &path).is_ok());
+        assert_eq!(
+            classify_known_host_key("example.test", 2222, &key, &path).unwrap(),
+            KnownHostKeyStatus::Match
+        );
+
+        // Trusting again is idempotent and never duplicates the entry.
+        challenge.trust().expect("duplicate trust");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_preserves_existing_entries_and_handles_missing_trailing_newline() {
+        let path = temp_known_hosts(
+            "append",
+            &format!("[other.test]:2222 ssh-ed25519 {ED25519_KEY_A}"),
+        );
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_B, &path);
+        challenge.trust().expect("approve host key");
+
+        let expected = format!(
+            "[other.test]:2222 ssh-ed25519 {ED25519_KEY_A}\n\
+             example.test ssh-ed25519 {ED25519_KEY_B}\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        assert!(
+            verify_known_host_key("other.test", 2222, &parse_key(ED25519_KEY_A), &path).is_ok()
+        );
+        assert!(
+            verify_known_host_key("example.test", 22, &parse_key(ED25519_KEY_B), &path).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn tofu_rejection_does_not_modify_known_hosts() {
+        let path = temp_known_hosts("reject", "");
+        let key = parse_key(ED25519_KEY_A);
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        let info = challenge.info().clone();
+        // Rejecting means dropping the challenge without calling trust().
+        drop(challenge);
+
+        assert_eq!(info.host, "example.test");
+        assert_eq!(info.port, 22);
+        assert!(info.fingerprint_sha256.starts_with("SHA256:"));
+        assert!(std::fs::read_to_string(&path).unwrap().is_empty());
+        assert!(verify_known_host_key("example.test", 22, &key, &path).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_rejects_changed_host_key_without_appending() {
+        let original = format!("example.test ssh-ed25519 {ED25519_KEY_A}\n");
+        let path = temp_known_hosts("changed-trust", &original);
+        let changed = parse_key(ED25519_KEY_B);
+        assert_eq!(
+            classify_known_host_key("example.test", 22, &changed, &path).unwrap(),
+            KnownHostKeyStatus::Changed { line: 1 }
+        );
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_B, &path);
+        let error = challenge.trust().unwrap_err();
+        assert!(error.contains("differs from"), "{error}");
+        assert!(error.contains("SHA256:"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_failure_returns_error_and_does_not_write() {
+        let dir =
+            std::env::temp_dir().join(format!("npp-sftp-known-hosts-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts");
+        std::fs::create_dir_all(&path).unwrap();
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        let error = challenge.trust().unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(path.is_dir());
+
+        // A parent path that is a regular file also fails cleanly.
+        let blocked_parent = dir.join("blocked");
+        std::fs::write(&blocked_parent, "not a directory").unwrap();
+        let nested = blocked_parent.join("known_hosts");
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &nested);
+        assert!(challenge.trust().is_err());
+        assert_eq!(
+            std::fs::read_to_string(&blocked_parent).unwrap(),
+            "not a directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trust_creates_missing_ssh_directory_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "npp-sftp-known-hosts-newdir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(".ssh").join("known_hosts");
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        challenge.trust().expect("create known_hosts");
+
+        let expected = format!("example.test ssh-ed25519 {ED25519_KEY_A}\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hashed_known_hosts_entries_remain_verified_and_preserved() {
+        const HASHED_LINE: &str = "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF\n";
+        const HASHED_KEY: &str =
+            "AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+        let path = temp_known_hosts("hashed", HASHED_LINE);
+        let hashed = parse_key(HASHED_KEY);
+        assert!(verify_known_host_key("example.com", 22, &hashed, &path).is_ok());
+
+        let challenge = make_challenge("other.test", 22, ED25519_KEY_A, &path);
+        challenge.trust().expect("append plain entry");
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.starts_with(HASHED_LINE), "{content}");
+        assert!(
+            content.ends_with(&format!("other.test ssh-ed25519 {ED25519_KEY_A}\n")),
+            "{content}"
+        );
+        assert!(verify_known_host_key("example.com", 22, &hashed, &path).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn malformed_known_hosts_is_rejected_without_writing() {
+        let original = "example.test ssh-ed25519 !!!not-base64!!!\n";
+        let path = temp_known_hosts("malformed", original);
+        let key = parse_key(ED25519_KEY_A);
+        assert!(verify_known_host_key("example.test", 22, &key, &path).is_err());
+        let challenge = make_challenge("example.test", 22, ED25519_KEY_A, &path);
+        assert!(challenge.trust().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn trust_rejects_unsafe_host_names_and_port_format_matches_openssh() {
+        assert_eq!(
+            format_known_hosts_pattern("example.test", 22).unwrap(),
+            "example.test"
+        );
+        assert_eq!(
+            format_known_hosts_pattern("example.test", 2222).unwrap(),
+            "[example.test]:2222"
+        );
+        let path = temp_known_hosts("unsafe", "");
+        for bad in [
+            "",
+            "bad host",
+            "bad\nhost",
+            "bad\thost",
+            "a,b",
+            "host#x",
+            "|1|abc",
+            "@cert-authority",
+        ] {
+            let challenge = make_challenge(bad, 22, ED25519_KEY_A, &path);
+            assert!(challenge.trust().is_err(), "{bad:?}");
+        }
+        assert!(std::fs::read_to_string(&path).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

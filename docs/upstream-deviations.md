@@ -1029,7 +1029,7 @@
   コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
 ```
 
-## リモートファイル（FTP / SFTP）（照合済み: 2026-12-30）
+## リモートファイル（FTP / SFTP）（照合済み: 2026-12-31）
 
 ```text
 実装内容
@@ -1108,11 +1108,19 @@
   （非 RSA identity があれば試行）。SSH_AUTH_SOCK 未設定/空・ソケット不在・
   identity なし・証明書 identity のみ・署名失敗・認証拒否は分かりやすいエラーで
   拒否し、パスワードはエラー/ログに含めない。Pageant は未対応
-- ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応）と照合し、一致した
-  鍵のみ許可する。未知のホスト鍵・変更された鍵・読み取り不能な known_hosts は
-  接続を拒否し、エラーに SHA256 フィンガープリントと known_hosts パスを表示する。
-  初回接続前に ssh-keyscan 等で known_hosts へ登録する必要がある（自動学習/TOFU
-  なし）。レガシー ssh-rsa（SHA-1 署名）は preferred key から除外する
+- ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応、russh の hash-sha1
+  フィーチャー有効）と照合し、一致した鍵のみ許可する。変更された鍵・読み取り不能/
+  破損した known_hosts は常に接続を拒否し、エラーに鍵種別・SHA256 フィンガー
+  プリント・known_hosts パスを表示する。未知のホスト鍵は自動学習せず、UI の確認
+  ダイアログで鍵種別・SHA256 フィンガープリント・known_hosts パスを提示し、
+  ユーザーが明示的に承認した場合のみ known_hosts に追記して接続する（TOFU）。
+  拒否・キャンセル・背景クリック・Esc では接続せず known_hosts を変更しない。
+  追記は既存エントリを保持し末尾改行を補完、重複エントリを書かず、ファイルロック
+  で同時追記を直列化し、新規 parent ディレクトリを Unix 0700・ファイルを 0600 で
+  作成し、危険なホスト名・変更鍵・書き込み失敗時は接続しない。追記は平文ホスト名
+  形式で、既存のハッシュ化エントリも保持・照合する。既定の自動接続 API
+  （RemoteSession::connect / SftpSession::connect）は厳格検証のままで未知鍵を拒否
+  する。レガシー ssh-rsa（SHA-1 署名）は preferred key から除外する
 - ダウンロードしたファイルは <config_dir>/remote-cache/（Unix 0700）へ 0600 で
   書き出し、シンボリックリンクへの上書きとパストラバーサルを拒否する
 
@@ -1121,8 +1129,8 @@
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
   暗号化鍵の復号を含む）・ssh-agent 認証に対応。RC2/単 DES/PBES1/PKCS#12 PBE の
   暗号化鍵に対応済みだが、PBES1 の MD2 系・PKCS#12 の RC4 系・その他の未知暗号は
-  未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant、ホスト鍵の
-  対話的信頼（TOFU）は未対応。ダウンロードは 64 MiB まで
+  未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant は未対応。
+  ダウンロードは 64 MiB まで
 - FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テストとローカルソケットのモック agent のみ
@@ -1135,7 +1143,10 @@
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・
-  SFTP 属性/時刻変換・known_hosts の一致/未知/変更）。`cargo test -p npp-core remote::`
+  SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
+  フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
+  変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険
+  ホスト名拒否、Unix パーミッション））。`cargo test -p npp-core remote::`
   で実行。実 SFTP サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
 ```
 
