@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 1bcdef7925b6835e9f136541cd8ac4557e0ce8ef -->
+<!-- hash: e9902dfb3f7bfad971d0127d6a5b5d47a512fd16 -->
 
 ## todo
 
@@ -14,10 +14,11 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.038` FTP over TLS (FTPS) に対応
 - [ ] `  #114.039` エディタ幅計測で太字・斜体・カーニングを反映
-- [ ] `  #114.041` SFTP 未知ホスト鍵の確認付き TOFU 信頼を実装
-- [ ] `  #114.042` SFTP 秘密鍵の PBES1 MD2・PKCS#12 RC4 対応
+- [ ] `  #114.043` エディタのタブ描画・計測を言語別タブ幅設定に追従
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.1.049` MATLAB レクサーの Octave モード対応
+- [ ] `#115.1.050` VB レクサーの複数行文字列オプション対応
+- [ ] `#115.1.051` YAML レクサーの入れ子ブロック・フローシーケンス残差を改善
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -511,6 +512,10 @@
   > エディタの行番号ガター幅・エッジ線位置を実測幅化して main へ統合 commit: 3253aea
 - [x] `  #114.040` エディタ折り返しキャッシュを変更行差分更新にする
   > エディタ折り返しキャッシュの変更行差分更新を main へ統合 commit: d82b8f1
+- [x] `  #114.041` SFTP 未知ホスト鍵の確認付き TOFU 信頼を実装
+  > SFTP 未知ホスト鍵の確認付き TOFU 信頼を main へ統合 commit: 391176f
+- [x] `  #114.042` SFTP 秘密鍵の PBES1 MD2・PKCS#12 RC4 対応
+  > SFTP 秘密鍵の PBES1 MD2・PKCS#12 RC4 対応を main へ統合 commit: 85db32e
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
