@@ -8,7 +8,7 @@ use crate::lexer::LexerKind;
 /// Languages that use `#`-style line comments but should be treated as CLike
 /// for numeric/string tokenization (they share the CLike tokenizer
 /// behaviour).
-const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "mssql", "sql"];
+const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "mssql"];
 
 /// Languages that have no comment syntax but should still get basic
 /// highlighting (strings, numbers, identifiers).
@@ -42,6 +42,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("vhdl", LexerKind::Vhdl),
     ("tcl", LexerKind::Tcl),
     ("verilog", LexerKind::Verilog),
+    ("sql", LexerKind::Sql),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -84,10 +85,11 @@ mod tests {
 
     #[test]
     fn cl_like_overrides_include_major_languages() {
-        for name in ["ada", "haskell", "sql"] {
+        for name in ["ada", "haskell"] {
             assert!(is_cl_like_override(name), "{name} should be CLike override");
         }
         assert!(!is_cl_like_override("lua"));
+        assert!(!is_cl_like_override("sql"));
     }
 
     #[test]
@@ -122,6 +124,7 @@ mod tests {
         assert_eq!(explicit_kind("vhdl"), Some(LexerKind::Vhdl));
         assert_eq!(explicit_kind("tcl"), Some(LexerKind::Tcl));
         assert_eq!(explicit_kind("verilog"), Some(LexerKind::Verilog));
+        assert_eq!(explicit_kind("sql"), Some(LexerKind::Sql));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

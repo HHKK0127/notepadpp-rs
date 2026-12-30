@@ -45,8 +45,10 @@ pub enum TokenKind {
     String,
     /// A long-bracket string literal (Lua `[[…]]` / `[=[…]=]`, `LITERAL STRING`).
     LiteralString,
-    /// A secondary string style (Fortran double-quoted `STRING2`).
+    /// A secondary string style (Fortran/SQL single-quoted `STRING2`).
     String2,
+    /// A quoted identifier (SQL backtick/bracket, `QUOTED IDENTIFIER`).
+    QuotedIdentifier,
     /// A JSON/JSON5 property name string (`"key"` followed by `:`).
     PropertyName,
     /// An escape sequence inside a JSON string (`\"`, `\n`, `\uXXXX`).
@@ -75,6 +77,8 @@ pub enum TokenKind {
     Char,
     /// An operator or delimiter.
     Operator,
+    /// An Oracle SQL `q'…'` quote operator literal (`Q OPERATOR`).
+    QOperator,
     /// A Fortran dot operator (`.and.`, `.or.`, `.eq.`, `OPERATOR2`).
     Operator2,
     /// A Fortran continuation marker (`&` or fixed-form column 6).
@@ -485,6 +489,7 @@ impl TokenKind {
             ],
             TokenKind::LiteralString => &["LITERAL STRING", "STRING", "DOUBLE STRING"],
             TokenKind::String2 => &["STRING2", "STRING"],
+            TokenKind::QuotedIdentifier => &["QUOTED IDENTIFIER", "IDENTIFIER"],
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
             TokenKind::StringEol => &["STRING EOL"],
@@ -499,6 +504,7 @@ impl TokenKind {
             TokenKind::EscapeChar => &["ESCAPE CHAR"],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
+            TokenKind::QOperator => &["Q OPERATOR", "OPERATOR"],
             TokenKind::Operator2 => &["OPERATOR2", "OPERATOR"],
             TokenKind::Continuation => &["CONTINUATION"],
             TokenKind::Comment => &[
@@ -992,6 +998,30 @@ pub enum TclLineState {
     CommentBox,
 }
 
+/// SQL multi-line state carried across lines (LexSQL `SCE_SQL_*` states).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SqlLineState {
+    /// Normal code line.
+    #[default]
+    Default,
+    /// Inside a `/* ... */` block comment (`COMMENT`, not nested).
+    BlockComment,
+    /// Inside a `/** ... */` or `/*! ... */` block comment (`COMMENT DOC`).
+    BlockCommentDoc,
+    /// Inside a single-quoted string (`STRING2`).
+    SingleQuote,
+    /// Inside a double-quoted string (`STRING`).
+    DoubleQuote,
+    /// Inside a backtick-quoted identifier (`QUOTED IDENTIFIER`).
+    Backtick,
+    /// Inside a bracket-quoted identifier (`QUOTED IDENTIFIER`).
+    Bracket,
+    /// Inside an Oracle `q'...'` quote operator; holds the closing delimiter.
+    QOperator(char),
+    /// Inside a dollar-quoted string (`STRING`); holds `$$` or `$tag$`.
+    DollarQuote(String),
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1161,6 +1191,9 @@ pub struct LexState {
     /// Verilog: the next identifier follows a `.` operator (upstream `kwDot`),
     /// so it must not be classified as a keyword.
     pub verilog_after_dot: bool,
+    /// SQL: multi-line comment/string/quoted-identifier state carried across
+    /// lines (`LexSQL`).
+    pub sql_line_state: SqlLineState,
 }
 
 impl LexState {
@@ -1228,6 +1261,7 @@ impl LexState {
         self.verilog_attribute = false;
         self.verilog_protected = false;
         self.verilog_after_dot = false;
+        self.sql_line_state = SqlLineState::Default;
     }
 }
 
@@ -1289,6 +1323,9 @@ pub enum LexerKind {
     /// Verilog: `//` / `//!` / `/* */` comments, strings, based numbers,
     /// keywords/system tasks, compiler directives, attributes and operators.
     Verilog,
+    /// SQL: `--` / `/* */` comments, quoted strings/identifiers, `q'...'`
+    /// and dollar-quoted strings, numbers, keyword classes and operators.
+    Sql,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1414,7 +1451,7 @@ impl Lexer {
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
         let case_ignored = matches!(
             language.name(),
-            "php" | "batch" | "vb" | "fortran" | "fortran77" | "vhdl"
+            "php" | "batch" | "vb" | "fortran" | "fortran77" | "vhdl" | "sql"
         );
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
@@ -1669,6 +1706,7 @@ impl Lexer {
             LexerKind::Vhdl => self.tokenize_vhdl(line, state),
             LexerKind::Tcl => self.tokenize_tcl(line, state),
             LexerKind::Verilog => self.tokenize_verilog(line, state),
+            LexerKind::Sql => self.tokenize_sql(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -7569,6 +7607,285 @@ impl Lexer {
         }
     }
 
+    /// Tokenize one line of SQL following Lexilla's `LexSQL`.
+    ///
+    /// Handles `--` line comments (`COMMENT LINE`), `/* ... */` block comments
+    /// (`COMMENT`, not nested) and `/**` / `/*!` doc comments (`COMMENT DOC`),
+    /// single-quoted strings (`STRING2`, `''` escape, optional backslash
+    /// escape, multi-line), double-quoted strings (`STRING`, `""` escape,
+    /// multi-line), backtick/bracket quoted identifiers (`QUOTED IDENTIFIER`,
+    /// doubled closing delimiter, multi-line), Oracle `q'...'` quote
+    /// operators (`Q OPERATOR`, multi-line), dollar-quoted strings
+    /// (`STRING`, multi-line), numbers (decimal/fraction/exponent plus
+    /// `0x`/`0b` prefixes), case-insensitive keyword classes (`instre1` /
+    /// `instre2` / `type*`), identifiers and one-character operators.
+    fn tokenize_sql(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        let mut sql_state = state.sql_line_state.clone();
+
+        while i < n {
+            match sql_state.clone() {
+                SqlLineState::Default => {}
+                SqlLineState::BlockComment => {
+                    match find_sql_pair_close(&chars, i, '*', '/') {
+                        Some(end) => {
+                            tokens.push(Token::new(i, end, TokenKind::Comment));
+                            sql_state = SqlLineState::Default;
+                            i = end;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::Comment));
+                            i = n;
+                        }
+                    }
+                    continue;
+                }
+                SqlLineState::BlockCommentDoc => {
+                    match find_sql_pair_close(&chars, i, '*', '/') {
+                        Some(end) => {
+                            tokens.push(Token::new(i, end, TokenKind::CommentDoc));
+                            sql_state = SqlLineState::Default;
+                            i = end;
+                        }
+                        None => {
+                            tokens.push(Token::new(i, n, TokenKind::CommentDoc));
+                            i = n;
+                        }
+                    }
+                    continue;
+                }
+                SqlLineState::SingleQuote => {
+                    let (end, closed) = scan_sql_string(&chars, i, '\'', self.sql_backslash_escape);
+                    tokens.push(Token::new(i, end, TokenKind::String2));
+                    i = end;
+                    if closed {
+                        sql_state = SqlLineState::Default;
+                    }
+                    continue;
+                }
+                SqlLineState::DoubleQuote => {
+                    let (end, closed) = scan_sql_string(&chars, i, '"', self.sql_backslash_escape);
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                    if closed {
+                        sql_state = SqlLineState::Default;
+                    }
+                    continue;
+                }
+                SqlLineState::Backtick => {
+                    let (end, closed) = scan_sql_delimited_quote(&chars, i, '`');
+                    tokens.push(Token::new(i, end, TokenKind::QuotedIdentifier));
+                    i = end;
+                    if closed {
+                        sql_state = SqlLineState::Default;
+                    }
+                    continue;
+                }
+                SqlLineState::Bracket => {
+                    let (end, closed) = scan_sql_delimited_quote(&chars, i, ']');
+                    tokens.push(Token::new(i, end, TokenKind::QuotedIdentifier));
+                    i = end;
+                    if closed {
+                        sql_state = SqlLineState::Default;
+                    }
+                    continue;
+                }
+                SqlLineState::QOperator(complement) => {
+                    if let Some(end) = find_sql_q_operator_close(&chars, i, complement) {
+                        tokens.push(Token::new(i, end, TokenKind::QOperator));
+                        sql_state = SqlLineState::Default;
+                        i = end;
+                    } else {
+                        tokens.push(Token::new(i, n, TokenKind::QOperator));
+                        i = n;
+                    }
+                    continue;
+                }
+                SqlLineState::DollarQuote(tag) => {
+                    if let Some(pos) = find_seq(&chars, i, &tag) {
+                        let end = pos + tag.chars().count();
+                        tokens.push(Token::new(i, end, TokenKind::String));
+                        sql_state = SqlLineState::Default;
+                        i = end;
+                    } else {
+                        tokens.push(Token::new(i, n, TokenKind::String));
+                        i = n;
+                    }
+                    continue;
+                }
+            }
+
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+            // `--` line comment.
+            if ch == '-' && chars.get(i + 1) == Some(&'-') {
+                tokens.push(Token::new(i, n, TokenKind::CommentLine));
+                i = n;
+                continue;
+            }
+            // `/* ... */` block comment (`/**` / `/*!` are doc comments).
+            if ch == '/' && chars.get(i + 1) == Some(&'*') {
+                let kind = if matches!(chars.get(i + 2).copied(), Some('*' | '!')) {
+                    TokenKind::CommentDoc
+                } else {
+                    TokenKind::Comment
+                };
+                match find_sql_pair_close(&chars, i + 2, '*', '/') {
+                    Some(end) => {
+                        tokens.push(Token::new(i, end, kind));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, kind));
+                        sql_state = if kind == TokenKind::CommentDoc {
+                            SqlLineState::BlockCommentDoc
+                        } else {
+                            SqlLineState::BlockComment
+                        };
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            // Oracle quote operator `q'[...]'` / `Q'(...)'`.
+            if matches!(ch, 'q' | 'Q')
+                && chars.get(i + 1) == Some(&'\'')
+                && let Some(delimiter) = chars.get(i + 2).copied()
+            {
+                let complement = sql_quote_complement(delimiter);
+                if let Some(end) = find_sql_q_operator_close(&chars, i + 3, complement) {
+                    tokens.push(Token::new(i, end, TokenKind::QOperator));
+                    i = end;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::QOperator));
+                    sql_state = SqlLineState::QOperator(complement);
+                    i = n;
+                }
+                continue;
+            }
+            // Single-quoted string (`STRING2`, `''` escape).
+            if ch == '\'' {
+                let (end, closed) = scan_sql_string(&chars, i + 1, '\'', self.sql_backslash_escape);
+                tokens.push(Token::new(i, end, TokenKind::String2));
+                if !closed {
+                    sql_state = SqlLineState::SingleQuote;
+                }
+                i = end;
+                continue;
+            }
+            // Double-quoted string (`STRING`, `""` escape).
+            if ch == '"' {
+                let (end, closed) = scan_sql_string(&chars, i + 1, '"', self.sql_backslash_escape);
+                tokens.push(Token::new(i, end, TokenKind::String));
+                if !closed {
+                    sql_state = SqlLineState::DoubleQuote;
+                }
+                i = end;
+                continue;
+            }
+            // Backtick-quoted identifier (` `` ` escape).
+            if ch == '`' {
+                let (end, closed) = scan_sql_delimited_quote(&chars, i + 1, '`');
+                tokens.push(Token::new(i, end, TokenKind::QuotedIdentifier));
+                if !closed {
+                    sql_state = SqlLineState::Backtick;
+                }
+                i = end;
+                continue;
+            }
+            // Bracket-quoted identifier (`]]` escape).
+            if ch == '[' {
+                let (end, closed) = scan_sql_delimited_quote(&chars, i + 1, ']');
+                tokens.push(Token::new(i, end, TokenKind::QuotedIdentifier));
+                if !closed {
+                    sql_state = SqlLineState::Bracket;
+                }
+                i = end;
+                continue;
+            }
+            // Dollar-quoted string (`$$...$$` / `$tag$...$tag$`).
+            if ch == '$'
+                && self.sql_dollar
+                && let Some(tag) = scan_sql_dollar_open(&chars, i)
+            {
+                let tag_len = tag.chars().count();
+                if let Some(pos) = find_seq(&chars, i + tag_len, &tag) {
+                    let end = pos + tag_len;
+                    tokens.push(Token::new(i, end, TokenKind::String));
+                    i = end;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::String));
+                    sql_state = SqlLineState::DollarQuote(tag);
+                    i = n;
+                }
+                continue;
+            }
+            if is_sql_number_start(&chars, i) {
+                let end = scan_sql_number(&chars, i);
+                tokens.push(Token::new(i, end, TokenKind::Number));
+                i = end;
+                continue;
+            }
+            if is_sql_word_start(ch) {
+                let start = i;
+                i += 1;
+                while i < n && is_sql_word_char(chars[i]) {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let kind = self.classify_sql_word(&word);
+                tokens.push(Token::new(start, i, kind));
+                continue;
+            }
+            if is_sql_operator(ch) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+
+        state.sql_line_state = sql_state;
+        (tokens, state)
+    }
+
+    /// Classify an SQL word case-insensitively against the keyword classes.
+    fn classify_sql_word(&self, word: &str) -> TokenKind {
+        let word = word.to_ascii_lowercase();
+        if self.keywords.contains(&word) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(&word) {
+            TokenKind::Keyword2
+        } else if self.types.contains(&word) {
+            TokenKind::Type
+        } else if self.types2.contains(&word) {
+            TokenKind::Type2
+        } else if self.types3.contains(&word) {
+            TokenKind::Type3
+        } else if self.types4.contains(&word) {
+            TokenKind::Type4
+        } else if self.types5.contains(&word) {
+            TokenKind::Type5
+        } else if self.types6.contains(&word) {
+            TokenKind::Type6
+        } else if self.types7.contains(&word) {
+            TokenKind::Type7
+        } else if self.types8.contains(&word) {
+            TokenKind::Type8
+        } else {
+            TokenKind::Identifier
+        }
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -10527,6 +10844,218 @@ fn scan_verilog_string(chars: &[char], content_start: usize) -> (usize, bool) {
         }
     }
     (n, false)
+}
+
+/// Whether `ch` starts an SQL word (upstream `IsAWordStart`: ASCII letter or
+/// `_`).
+fn is_sql_word_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+/// Whether `ch` continues an SQL word (upstream `IsAWordChar`: ASCII
+/// alphanumeric or `_`, dotted words disabled by default).
+fn is_sql_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Whether `ch` is an SQL operator (Lexilla `isoperator`).
+fn is_sql_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+    )
+}
+
+/// Whether an SQL number starts at `i` (upstream entry condition plus
+/// `0x`/`0b` prefixed literals).
+fn is_sql_number_start(chars: &[char], i: usize) -> bool {
+    let ch = chars[i];
+    if ch.is_ascii_digit() {
+        return true;
+    }
+    if ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    if matches!(ch, '+' | '-') {
+        let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+        return !prev_is_digit && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// Scan an SQL number starting at `start`. Supports decimal, fraction,
+/// exponent (including signed exponent), `0x` hex and `0b` binary prefixes.
+fn scan_sql_number(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let mut j = start;
+    if matches!(chars[j], '+' | '-') {
+        j += 1;
+    }
+    if j >= n {
+        return j;
+    }
+    if chars[j] == '0'
+        && matches!(chars.get(j + 1).copied(), Some('x' | 'X'))
+        && chars.get(j + 2).is_some_and(|c| c.is_ascii_hexdigit())
+    {
+        j += 2;
+        while j < n && (chars[j].is_ascii_hexdigit() || chars[j] == '_') {
+            j += 1;
+        }
+        return j;
+    }
+    if chars[j] == '0'
+        && matches!(chars.get(j + 1).copied(), Some('b' | 'B'))
+        && chars.get(j + 2).is_some_and(|c| matches!(*c, '0' | '1'))
+    {
+        j += 2;
+        while j < n && matches!(chars[j], '0' | '1' | '_') {
+            j += 1;
+        }
+        return j;
+    }
+    while j < n {
+        let c = chars[j];
+        let prev = if j == 0 { '\0' } else { chars[j - 1] };
+        if c.is_ascii_digit()
+            || c == '.'
+            || matches!(c, 'e' | 'E')
+            || (matches!(c, '+' | '-') && matches!(prev, 'e' | 'E'))
+        {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// Scan a quoted SQL string body starting at `content_start`. A doubled quote
+/// is an escaped quote; when `backslash_escape` is set `\` skips the next
+/// character. Returns the end index (including the closing quote) and whether
+/// the literal closed on this line.
+fn scan_sql_string(
+    chars: &[char],
+    content_start: usize,
+    quote: char,
+    backslash_escape: bool,
+) -> (usize, bool) {
+    let n = chars.len();
+    let mut j = content_start;
+    while j < n {
+        let c = chars[j];
+        if backslash_escape && c == '\\' {
+            j = (j + 2).min(n);
+            continue;
+        }
+        if c == quote {
+            if chars.get(j + 1) == Some(&quote) {
+                j += 2;
+                continue;
+            }
+            return (j + 1, true);
+        }
+        j += 1;
+    }
+    (n, false)
+}
+
+/// Scan a SQL quoted identifier body starting at `content_start` with closing
+/// delimiter `close` (backtick or `]`). A doubled `close` is an escaped
+/// delimiter. Returns the end index and whether it closed on this line.
+fn scan_sql_delimited_quote(chars: &[char], content_start: usize, close: char) -> (usize, bool) {
+    let n = chars.len();
+    let mut j = content_start;
+    while j < n {
+        if chars[j] == close {
+            if chars.get(j + 1) == Some(&close) {
+                j += 2;
+                continue;
+            }
+            return (j + 1, true);
+        }
+        j += 1;
+    }
+    (n, false)
+}
+
+/// Parse a dollar-quote opening tag (`$$` or `$tag$`) at `start`, returning
+/// the delimiter string including both `$` characters.
+fn scan_sql_dollar_open(chars: &[char], start: usize) -> Option<String> {
+    if chars.get(start) != Some(&'$') {
+        return None;
+    }
+    let n = chars.len();
+    let mut j = start + 1;
+    while j < n && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+        j += 1;
+    }
+    if j >= n || chars[j] != '$' {
+        return None;
+    }
+    Some(chars[start..=j].iter().collect())
+}
+
+/// Find the first `first` + `second` pair at or after `from`, returning the
+/// index just past it.
+fn find_sql_pair_close(chars: &[char], from: usize, first: char, second: char) -> Option<usize> {
+    let n = chars.len();
+    let mut j = from;
+    while j + 1 < n {
+        if chars[j] == first && chars[j + 1] == second {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Oracle quote-operator closing delimiter for an opening delimiter char
+/// (upstream `GetQuoteComplement`).
+fn sql_quote_complement(ch: char) -> char {
+    match ch {
+        '<' => '>',
+        '(' => ')',
+        '{' => '}',
+        '[' => ']',
+        c => c,
+    }
+}
+
+/// Find the `complement` + `'` sequence closing an Oracle `q'...'` operator
+/// starting at `from`, returning the index just past it.
+fn find_sql_q_operator_close(chars: &[char], from: usize, complement: char) -> Option<usize> {
+    let n = chars.len();
+    let mut j = from;
+    while j + 1 < n {
+        if chars[j] == complement && chars[j + 1] == '\'' {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -28099,6 +28628,315 @@ mod tests {
             }
             state.reset_embedded_code_state();
             assert_eq!(state, LexState::default());
+        }
+    }
+
+    #[test]
+    fn sql_comments_strings_and_keywords() {
+        let sql = lexer("sql");
+        assert_eq!(lexer_kind(Language::from_name("sql")), Some(LexerKind::Sql));
+        assert_eq!(
+            tokens_of(&sql, "SELECT 1 -- note"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::CommentLine, "-- note".to_string()),
+            ]
+        );
+        // Block comments do not nest; `/**` and `/*!` are doc comments.
+        assert_eq!(
+            tokens_of(&sql, "a /* b */ c"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Comment, "/* b */".to_string()),
+                (TokenKind::Identifier, "c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/* a /* b */ c"),
+            vec![
+                (TokenKind::Comment, "/* a /* b */".to_string()),
+                (TokenKind::Identifier, "c".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/** doc */"),
+            vec![(TokenKind::CommentDoc, "/** doc */".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "/*! doc */"),
+            vec![(TokenKind::CommentDoc, "/*! doc */".to_string())]
+        );
+
+        // Single-quoted strings use STRING2 and accept '' and \' escapes.
+        assert_eq!(
+            tokens_of(&sql, "SELECT 'it''s'"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::String2, "'it''s'".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, r"SELECT 'a\'b'"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::String2, r"'a\'b'".to_string()),
+            ]
+        );
+        // Double-quoted strings use STRING with "" escapes (upstream
+        // SCE_SQL_STRING, not a quoted identifier style).
+        assert_eq!(
+            tokens_of(&sql, r#""a""b""#),
+            vec![(TokenKind::String, r#""a""b""#.to_string())]
+        );
+        // Backtick and bracket identifiers are quoted identifiers.
+        assert_eq!(
+            tokens_of(&sql, "`my``col`"),
+            vec![(TokenKind::QuotedIdentifier, "`my``col`".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "[my]]col]"),
+            vec![(TokenKind::QuotedIdentifier, "[my]]col]".to_string())]
+        );
+        // Oracle q'...' quote operator.
+        assert_eq!(
+            tokens_of(&sql, "SELECT q'[It's]'"),
+            vec![
+                (TokenKind::Keyword, "SELECT".to_string()),
+                (TokenKind::QOperator, "q'[It's]'".to_string()),
+            ]
+        );
+
+        // Numbers: integer, fraction, leading dot, exponent, signed, hex/bin.
+        assert_eq!(
+            tokens_of(&sql, "42 3.14 .5 1.5e-3 -42 0xFF 0b1010"),
+            vec![
+                (TokenKind::Number, "42".to_string()),
+                (TokenKind::Number, "3.14".to_string()),
+                (TokenKind::Number, ".5".to_string()),
+                (TokenKind::Number, "1.5e-3".to_string()),
+                (TokenKind::Number, "-42".to_string()),
+                (TokenKind::Number, "0xFF".to_string()),
+                (TokenKind::Number, "0b1010".to_string()),
+            ]
+        );
+
+        // Keyword matching is case-insensitive; instre1 -> Keyword and
+        // type3 -> Type3 (KEYWORD2 style). instre2 is empty in the shipped
+        // table, so inject one word to verify Keyword2 classification.
+        assert_eq!(
+            tokens_of(&sql, "select SeLeCt VARCHAR"),
+            vec![
+                (TokenKind::Keyword, "select".to_string()),
+                (TokenKind::Keyword, "SeLeCt".to_string()),
+                (TokenKind::Type3, "VARCHAR".to_string()),
+            ]
+        );
+        let mut custom = lexer("sql");
+        custom.keywords2.insert("myfunc".to_string());
+        assert_eq!(
+            tokens_of(&custom, "MYFUNC"),
+            vec![(TokenKind::Keyword2, "MYFUNC".to_string())]
+        );
+
+        // Operators are emitted one character at a time (upstream state
+        // resets after every operator character).
+        assert_eq!(
+            tokens_of(&sql, "a<=b;"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+
+        // Upstream LexSQL has no @var/:var variable styles: ':' is an
+        // operator and @ is left unstyled. Dollar quotes are supported as
+        // STRING; `$1` is not a quoted string.
+        assert_eq!(
+            tokens_of(&sql, ":param"),
+            vec![
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Identifier, "param".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&sql, "@myvar"),
+            vec![(TokenKind::Identifier, "myvar".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "$1"),
+            vec![(TokenKind::Number, "1".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&sql, "$$body$$"),
+            vec![(TokenKind::String, "$$body$$".to_string())]
+        );
+    }
+
+    #[test]
+    fn sql_multiline_and_unterminated_state() {
+        let sql = lexer("sql");
+
+        // Block comment across lines (unterminated on first line).
+        let (tokens, state) = sql.tokenize_line("a /* open", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::Comment);
+        assert_eq!(state.sql_line_state, SqlLineState::BlockComment);
+        let (tokens, state) = sql.tokenize_line("still */ b", state);
+        assert_eq!(
+            token_texts("still */ b", &tokens),
+            vec![
+                (TokenKind::Comment, "still */".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Doc block comment continuation keeps COMMENT DOC.
+        let (_, state) = sql.tokenize_line("/** open", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::BlockCommentDoc);
+        let (tokens, state) = sql.tokenize_line("line */", state);
+        assert_eq!(
+            token_texts("line */", &tokens),
+            vec![(TokenKind::CommentDoc, "line */".to_string())]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Single-quoted string spanning lines with an escaped quote.
+        let (tokens, state) = sql.tokenize_line("SELECT 'open", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::String2);
+        assert_eq!(state.sql_line_state, SqlLineState::SingleQuote);
+        let (tokens, state) = sql.tokenize_line("more'' text' FROM", state);
+        assert_eq!(
+            token_texts("more'' text' FROM", &tokens),
+            vec![
+                (TokenKind::String2, "more'' text'".to_string()),
+                (TokenKind::Keyword, "FROM".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Double-quoted string continuation.
+        let (_, state) = sql.tokenize_line("\"open", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::DoubleQuote);
+        let (tokens, state) = sql.tokenize_line("close\" x", state);
+        assert_eq!(
+            token_texts("close\" x", &tokens),
+            vec![
+                (TokenKind::String, "close\"".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Backtick and bracket quoted identifiers span lines.
+        let (_, state) = sql.tokenize_line("`my", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::Backtick);
+        let (tokens, state) = sql.tokenize_line("col` x", state);
+        assert_eq!(
+            token_texts("col` x", &tokens),
+            vec![
+                (TokenKind::QuotedIdentifier, "col`".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        let (_, state) = sql.tokenize_line("[my", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::Bracket);
+        let (tokens, state) = sql.tokenize_line("col] x", state);
+        assert_eq!(
+            token_texts("col] x", &tokens),
+            vec![
+                (TokenKind::QuotedIdentifier, "col]".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Oracle q'...' operator spans lines until complement + quote.
+        let (_, state) = sql.tokenize_line("q'[open", LexState::default());
+        assert_eq!(state.sql_line_state, SqlLineState::QOperator(']'));
+        let (tokens, state) = sql.tokenize_line("close]' x", state);
+        assert_eq!(
+            token_texts("close]' x", &tokens),
+            vec![
+                (TokenKind::QOperator, "close]'".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Dollar-quoted string spans lines.
+        let (tokens, state) = sql.tokenize_line("SELECT $$line1", LexState::default());
+        assert_eq!(tokens.last().unwrap().kind, TokenKind::String);
+        assert_eq!(
+            state.sql_line_state,
+            SqlLineState::DollarQuote("$$".to_string())
+        );
+        let (tokens, state) = sql.tokenize_line("line2$$ x", state);
+        assert_eq!(
+            token_texts("line2$$ x", &tokens),
+            vec![
+                (TokenKind::String, "line2$$".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::Default);
+
+        // Unterminated block comment at end of input keeps its state.
+        let (tokens, state) = sql.tokenize_line("/* forever", LexState::default());
+        assert_eq!(
+            token_texts("/* forever", &tokens),
+            vec![(TokenKind::Comment, "/* forever".to_string())]
+        );
+        assert_eq!(state.sql_line_state, SqlLineState::BlockComment);
+    }
+
+    #[test]
+    fn sql_style_resolution() {
+        let table = crate::style::StyleTable::embedded();
+        let sql = table.lexer("sql").expect("sql styles");
+        for (kind, name) in [
+            (TokenKind::Keyword, "KEYWORD"),
+            (TokenKind::Keyword2, "USER1"),
+            (TokenKind::Type3, "KEYWORD2"),
+            (TokenKind::Number, "NUMBER"),
+            (TokenKind::String, "STRING"),
+            (TokenKind::String2, "STRING2"),
+            (TokenKind::Operator, "OPERATOR"),
+            (TokenKind::Comment, "COMMENT"),
+            (TokenKind::CommentLine, "COMMENT LINE"),
+            (TokenKind::CommentDoc, "COMMENT DOC"),
+            (TokenKind::QOperator, "Q OPERATOR"),
+        ] {
+            assert_eq!(
+                sql.style_for_kind(kind).map(|s| s.name.as_str()),
+                Some(name),
+                "{kind:?}"
+            );
+        }
+        // The bundled sql table has no QUOTED IDENTIFIER style, so it falls
+        // back to the default foreground colour.
+        assert!(sql.style_for_kind(TokenKind::QuotedIdentifier).is_none());
+    }
+
+    #[test]
+    fn sql_state_resets_for_embedded_markup() {
+        let sql = lexer("sql");
+        for line in [
+            "/* open", "/** open", "'open", "\"open", "`open", "[open", "q'[open", "$$open",
+        ] {
+            let (_, mut state) = sql.tokenize_line(line, LexState::default());
+            assert_ne!(
+                state.sql_line_state,
+                SqlLineState::Default,
+                "{line} should leave a multi-line state"
+            );
+            state.reset_embedded_code_state();
+            assert_eq!(state, LexState::default(), "{line}");
         }
     }
 

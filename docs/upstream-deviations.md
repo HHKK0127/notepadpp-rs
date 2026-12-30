@@ -822,6 +822,31 @@
   属性内文字列の *) では閉じない。演算子は上流同様に 1 文字ずつトークン化する。
   数値は小数・指数（符号付き指数を含む）を上流（'.' や符号で NUMBER が終了）と異なり
   1 つの NUMBER に統合する
+- SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs.rs の KIND_OVERRIDES で
+  割り当て、CL_LIKE_OVERRIDES から sql を除外する。上流 LexSQL に従い、-- 行コメント
+  （COMMENT LINE）、/* ... */ ブロックコメント（COMMENT、上流同様に非ネスト）、
+  /** / /*! ドキュメントコメント（COMMENT DOC）、単一引用符文字列（STRING2、'' エスケープ、
+  sql_backslash_escape 設定に従うバックスラッシュエスケープ、複数行）、二重引用符文字列
+  （STRING、上流 SCE_SQL_STRING と同じ "" エスケープ・複数行）、バッククォート/角括弧の
+  引用識別子（QuotedIdentifier、二重デリミタエスケープ・複数行。上流既定の
+  lexer.sql.backticks.identifier は無効だが本移植では常に有効、角括弧は上流に無い拡張）、
+  Oracle q'...' クォート演算子（QOperator / Q OPERATOR、[ -> ] / ( -> ) / { -> } / < -> >
+  と任意文字の閉じデリミタ、複数行）、ドル引用文字列（STRING、$$...$$ / $tag$...$tag$、
+  複数行）、数値（NUMBER、整数・小数・指数・符号・先頭ドット。0x / 0b は上流拡張）、
+  大文字小文字を無視した instre1 / instre2 / type3 キーワード（Keyword -> KEYWORD、
+  Keyword2 -> USER1、Type3 -> KEYWORD2）、識別子（Identifier、. で分割）、1 文字ずつの
+  演算子（OPERATOR）を色分けする。複数行状態は LexState::sql_line_state
+  （SqlLineState: Default / BlockComment / BlockCommentDoc / SingleQuote / DoubleQuote /
+  Backtick / Bracket / QOperator(char) / DollarQuote(String)）に保持し、
+  reset_embedded_code_state でクリアする。TokenKind に QOperator / QuotedIdentifier を
+  追加し、style_names() を Q OPERATOR / QUOTED IDENTIFIER へ解決させる
+  （npp-ui::markdown_preview のフォールバック色にも追加）。上流 LexSQL には @var / :var の
+  変数ルールが無いため : は演算子、@ は既定色のまま（$ はドル引用文字列のみ）とする。
+  残差: 上流の折りたたみ（fold）、SQL*Plus キーワード（SQLPLUS / SQLPLUS PROMPT /
+  SQLPLUS COMMENT）、Doxygen コメント内キーワード（COMMENTDOCKEYWORD / ERROR）、
+  # コメントオプション（lexer.sql.numbersign.comment）、ドット付きキーワード
+  （lexer.sql.allow.dotted.word）は未対応。同梱 sql 表に QUOTED IDENTIFIER の
+  WordsStyle が無いため引用識別子は既定色へフォールバックする
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -852,7 +877,7 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
@@ -867,6 +892,9 @@
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
   Verilog は折りたたみとプリプロセッサ追跡を未対応とし、STRING EOL / ATTRIBUTE の
   専用 WordsStyle が同梱表に無いため既定色へフォールバックする。
+  SQL は折りたたみ、SQL*Plus キーワード、Doxygen コメント内キーワード、# コメント、
+  ドット付きキーワードを未対応とし、QUOTED IDENTIFIER の専用 WordsStyle が同梱表に
+  無いため引用識別子は既定色へフォールバックする。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
