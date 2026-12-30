@@ -75,19 +75,420 @@ impl fmt::Display for FindError {
 
 impl std::error::Error for FindError {}
 
+fn is_regex_meta_char(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '.'
+            | '+'
+            | '*'
+            | '?'
+            | '('
+            | ')'
+            | '|'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '^'
+            | '$'
+            | '#'
+            | '&'
+            | '-'
+            | '~'
+    )
+}
+
+/// Escape literal text so it matches exactly in both normal and `(?x)` mode.
+fn push_quoted_literal(literal: &str, out: &mut String) {
+    for c in literal.chars() {
+        if is_regex_meta_char(c) {
+            out.push('\\');
+            out.push(c);
+        } else if c.is_whitespace() {
+            out.push_str(&format!("\\x{{{:X}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// Expand a Boost.Regex character class name (`\h`, `\p{digit}`, ...) into
+/// syntax understood by `fancy-regex`. Returns `None` for unknown names.
+fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let (positive, negative) = match lower.as_str() {
+        "d" | "digit" => (r"\p{digit}", r"\P{digit}"),
+        "s" | "space" => (r"\p{space}", r"\P{space}"),
+        "l" | "lower" => (r"\p{lower}", r"\P{lower}"),
+        "u" | "upper" => (r"\p{upper}", r"\P{upper}"),
+        "w" | "word" => (r"\p{word}", r"\P{word}"),
+        "alnum" => (r"\p{alnum}", r"\P{alnum}"),
+        "graph" => (r"\p{graph}", r"\P{graph}"),
+        "print" => (r"\p{print}", r"\P{print}"),
+        "punct" => (r"\p{punct}", r"\P{punct}"),
+        "cntrl" => (r"\p{cntrl}", r"\P{cntrl}"),
+        "blank" => (r"\p{blank}", r"\P{blank}"),
+        "xdigit" => (r"[0-9A-Fa-f]", r"[^0-9A-Fa-f]"),
+        "h" => (r"[\x20\t]", r"[^\x20\t]"),
+        "v" => (
+            r"[\n\x0B\f\r\x{85}\x{2028}\x{2029}]",
+            r"[^\n\x0B\f\r\x{85}\x{2028}\x{2029}]",
+        ),
+        "unicode" => (r"[\x{100}-\x{10FFFF}]", r"[^\x{100}-\x{10FFFF}]"),
+        _ => return None,
+    };
+    Some(if negated { negative } else { positive })
+}
+
+/// Rewrite a Boost.Regex group extension that `fancy-regex` either rejects or
+/// interprets differently into the equivalent `fancy-regex` form. Only
+/// absolute recursion forms are translated; relative recursion and branch
+/// reset stay untouched.
+fn normalize_boost_group(pattern: &str, start: usize) -> Option<(usize, String)> {
+    let rest = &pattern[start + 2..];
+    if rest.starts_with("R)") {
+        return Some((start + 4, "(?P>0)".to_string()));
+    }
+    let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b')') {
+        let digits = &rest[..digits_len];
+        return Some((start + 2 + digits_len + 1, format!("(?P>{digits})")));
+    }
+    if let Some(after) = rest.strip_prefix('&')
+        && let Some(close) = after.find(')')
+    {
+        let name = &after[..close];
+        if !name.is_empty() && !name.contains('(') {
+            return Some((start + 2 + 1 + close + 1, format!("(?P>{name})")));
+        }
+    }
+    None
+}
+
+/// Normalize the Boost.Regex ECMAScript syntax that Notepad++ accepts but
+/// `fancy-regex` rejects or interprets with a different meaning. Constructs
+/// already supported with the same semantics are passed through unchanged.
+fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
+    if !pattern.contains('\\') && !pattern.contains("(?") {
+        return Ok(pattern.to_owned());
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0usize;
+    let mut class_depth = 0usize;
+    let mut class_first = false;
+
+    while i < pattern.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if class_depth > 0 {
+                class_first = false;
+            }
+            if i + 1 >= pattern.len() {
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            let esc = bytes[i + 1];
+            if !esc.is_ascii() {
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            match esc {
+                b'Q' => {
+                    if class_depth > 0 {
+                        // Boost treats \Q inside a character class as a literal Q.
+                        out.push('Q');
+                        i += 2;
+                        continue;
+                    }
+                    let mut j = i + 2;
+                    let mut literal = String::new();
+                    loop {
+                        if j >= pattern.len() {
+                            break;
+                        }
+                        let ch = pattern[j..].chars().next().unwrap();
+                        if ch == '\\' {
+                            let k = j + 1;
+                            if k >= pattern.len() {
+                                return Err(FindError::InvalidRegex(
+                                    "Unterminated \\Q...\\E sequence.".to_string(),
+                                ));
+                            }
+                            let next = pattern[k..].chars().next().unwrap();
+                            if next == 'E' {
+                                j = k + 1;
+                                break;
+                            }
+                            literal.push('\\');
+                            j = k;
+                        } else {
+                            literal.push(ch);
+                            j += ch.len_utf8();
+                        }
+                    }
+                    push_quoted_literal(&literal, &mut out);
+                    i = j;
+                    continue;
+                }
+                b'E' => {
+                    // Outside \Q...\E, Boost also treats \E as a literal E.
+                    out.push('E');
+                    i += 2;
+                    continue;
+                }
+                b'C' => {
+                    if class_depth > 0 {
+                        out.push('C');
+                    } else {
+                        out.push('.');
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'h' | b'H' | b'v' | b'V' | b'l' | b'L' | b'u' | b'U' => {
+                    let name = (esc | 32) as char;
+                    let name = name.to_string();
+                    let negated = esc.is_ascii_uppercase();
+                    out.push_str(boost_class_expansion(&name, negated).unwrap());
+                    i += 2;
+                    continue;
+                }
+                b'p' | b'P' => {
+                    let negated = esc == b'P';
+                    if i + 2 < pattern.len() && bytes[i + 2] == b'{' {
+                        if let Some(rel_close) = pattern[i + 3..].find('}') {
+                            let close = i + 3 + rel_close;
+                            let name = &pattern[i + 3..close];
+                            let lower = name.to_ascii_lowercase();
+                            if matches!(lower.as_str(), "xdigit" | "unicode" | "h" | "v")
+                                && let Some(expanded) = boost_class_expansion(name, negated)
+                            {
+                                out.push_str(expanded);
+                                i = close + 1;
+                                continue;
+                            }
+                            out.push('\\');
+                            out.push(esc as char);
+                            out.push('{');
+                            out.push_str(name);
+                            out.push('}');
+                            i = close + 1;
+                            continue;
+                        }
+                        out.push('\\');
+                        out.push(esc as char);
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < pattern.len() {
+                        let ch = pattern[i + 2..].chars().next().unwrap();
+                        if ch.is_ascii()
+                            && let Some(expanded) = boost_class_expansion(&ch.to_string(), negated)
+                        {
+                            out.push_str(expanded);
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    out.push(esc as char);
+                    i += 2;
+                    continue;
+                }
+                b'0' => {
+                    let mut j = i + 2;
+                    let mut value = 0u32;
+                    let mut count = 0usize;
+                    while j < pattern.len() && count < 3 {
+                        let d = bytes[j];
+                        if (b'0'..=b'7').contains(&d) {
+                            value = value * 8 + u32::from(d - b'0');
+                            j += 1;
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    out.push_str(&format!("\\x{{{value:X}}}"));
+                    i = j;
+                    continue;
+                }
+                b'c' => {
+                    if i + 2 < pattern.len() && bytes[i + 2].is_ascii() {
+                        let control = bytes[i + 2] % 32;
+                        out.push_str(&format!("\\x{{{control:02X}}}"));
+                        i += 3;
+                    } else {
+                        out.push('\\');
+                        out.push('c');
+                        i += 2;
+                    }
+                    continue;
+                }
+                b'N' => {
+                    if i + 2 < pattern.len() && bytes[i + 2] == b'{' {
+                        return Err(FindError::InvalidRegex(
+                            "\\N{...} named character escapes are not supported".to_string(),
+                        ));
+                    }
+                    out.push('\\');
+                    out.push('N');
+                    i += 2;
+                    continue;
+                }
+                b'g' => {
+                    if class_depth > 0 {
+                        out.push('g');
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < pattern.len() && bytes[i + 2].is_ascii_digit() {
+                        let mut j = i + 2;
+                        while j < pattern.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        out.push('\\');
+                        out.push_str(&pattern[i + 2..j]);
+                        i = j;
+                        continue;
+                    }
+                    if i + 2 < pattern.len() && matches!(bytes[i + 2], b'{' | b'<' | b'\'') {
+                        let open = bytes[i + 2];
+                        let close = match open {
+                            b'{' => b'}',
+                            b'<' => b'>',
+                            _ => b'\'',
+                        };
+                        if let Some(rel) = pattern[i + 3..].find(close as char) {
+                            let close_idx = i + 3 + rel;
+                            let content = &pattern[i + 3..close_idx];
+                            let numeric =
+                                !content.is_empty() && content.bytes().all(|b| b.is_ascii_digit());
+                            let relative = content.len() > 1
+                                && content.starts_with('-')
+                                && content[1..].bytes().all(|b| b.is_ascii_digit());
+                            if numeric {
+                                out.push('\\');
+                                out.push_str(content);
+                                i = close_idx + 1;
+                                continue;
+                            }
+                            if !content.is_empty()
+                                && !relative
+                                && !content.contains('>')
+                                && !content.contains('\'')
+                            {
+                                if open == b'\'' {
+                                    out.push_str("\\k'");
+                                    out.push_str(content);
+                                    out.push('\'');
+                                } else {
+                                    out.push_str("\\k<");
+                                    out.push_str(content);
+                                    out.push('>');
+                                }
+                                i = close_idx + 1;
+                                continue;
+                            }
+                            out.push_str(&pattern[i..=close_idx]);
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                    out.push('\\');
+                    out.push('g');
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    out.push(esc as char);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        if b == b'[' {
+            class_depth += 1;
+            class_first = true;
+            out.push('[');
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if class_depth > 0 {
+                if class_first {
+                    out.push(']');
+                    class_first = false;
+                } else {
+                    class_depth -= 1;
+                    out.push(']');
+                }
+            } else {
+                out.push(']');
+            }
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if class_first && b == b'^' {
+                out.push('^');
+                i += 1;
+                continue;
+            }
+            class_first = false;
+            let ch = pattern[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'(' && i + 1 < pattern.len() && bytes[i + 1] == b'?' {
+            if pattern[i..].starts_with("(?#") {
+                let mut j = i + 3;
+                while j < pattern.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(pattern.len());
+                    } else if bytes[j] == b')' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                out.push_str(&pattern[i..j]);
+                i = j;
+                continue;
+            }
+            if let Some((next, replacement)) = normalize_boost_group(pattern, i) {
+                out.push_str(&replacement);
+                i = next;
+                continue;
+            }
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
 fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> {
     if pattern.is_empty() {
         return Err(FindError::EmptyPattern);
     }
     let body = if opts.regex {
-        pattern.to_owned()
+        normalize_boost_regex(pattern)?
     } else {
         regex::escape(pattern)
     };
     // `fancy-regex` delegates plain patterns to its `regex-automata` fast
     // path and switches to a backtracking engine for look-around,
     // backreferences and `\K`, matching the Boost.Regex features Notepad++
-    // exposes.
+    // exposes. Boost-only spellings such as `\Q...\E` and `\g{name}` are
+    // normalized to equivalent syntax first (see [`normalize_boost_regex`]).
     // Note: whole-word is NOT applied here via regex wrapping.  `\b` uses
     // Unicode word boundaries that don't match between CJK characters (they
     // are all word characters).  Instead, [`is_whole_word_match`] is applied
@@ -1299,6 +1700,220 @@ mod tests {
             replace_all("abc", "(", "x", &o, None),
             Err(FindError::InvalidRegex(_))
         ));
+    }
+
+    #[test]
+    fn boost_quote_escape_matches_literal_meta_characters() {
+        let mut o = opts();
+        o.regex = true;
+        let text = "a+b [x] *+ aaa *+";
+        let m = find_all(text, r"\Qa+b [x] *+\E", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "a+b [x] *+");
+
+        let text = "*+a *+aaa *+b";
+        let m = find_all(text, r"\Q*+\Ea+", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &text[m.start..m.end]).collect();
+        assert_eq!(found, vec!["*+a", "*+aaa"]);
+
+        let text = "(123) 123";
+        let m = find_all(text, r"\Q(\E\d+\Q)\E", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "(123)");
+
+        assert_eq!(normalize_boost_regex(r"\Q\E").unwrap(), "");
+        let mut o = opts();
+        o.regex = true;
+        assert!(find_all("ab", r"\Q\E", &o, None).is_ok());
+
+        // Boost quotes to the end of the pattern when \E is missing.
+        assert_eq!(normalize_boost_regex(r"\Qa+b").unwrap(), r"a\+b");
+        let m = find_all("a+b", r"\Qa+b", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        // A trailing backslash in an unterminated quote is still invalid.
+        let err = find_all("abc", "\\Qabc\\", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)), "{err:?}");
+        // Escaped backslashes before a closing \E remain literal.
+        assert_eq!(normalize_boost_regex(r"\Qa\\E").unwrap(), r"a\\");
+    }
+
+    #[test]
+    fn boost_quote_escape_handles_classes_and_verbose_mode() {
+        let mut o = opts();
+        o.regex = true;
+        // Boost treats \Q inside a character class as a literal Q.
+        let m = find_all("Q x", r"[\Q]", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 1));
+
+        // Whitespace and # inside \Q stay literal even under (?x).
+        let text = "a b#c x";
+        let m = find_all(text, r"(?x)\Qa b#c\E", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "a b#c");
+    }
+
+    #[test]
+    fn boost_quote_escape_does_not_change_replacement_expansion() {
+        let mut o = opts();
+        o.regex = true;
+        let (out, n) = replace_all("ab", r"(b)", r"\Q$1\E", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), (r"a\Qb\E", 1));
+        let (out, n) = replace_all("ab", r"(b)", r"$1\Q\E", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), (r"ab\Q\E", 1));
+    }
+
+    #[test]
+    fn boost_g_backrefs_normalize_to_standard_backrefs() {
+        let mut o = opts();
+        o.regex = true;
+        assert_eq!(
+            normalize_boost_regex(r"(?<w>\w+) \g{w}").unwrap(),
+            r"(?<w>\w+) \k<w>"
+        );
+        assert_eq!(normalize_boost_regex(r"(a)\g{1}").unwrap(), r"(a)\1");
+        assert_eq!(normalize_boost_regex(r"(a)\g1").unwrap(), r"(a)\1");
+        assert_eq!(
+            normalize_boost_regex(r"(?<w>\w+) \g'w'").unwrap(),
+            r"(?<w>\w+) \k'w'"
+        );
+
+        let m = find_all("ab ab cd", r"(?<w>\w+) \g{w}", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&"ab ab cd"[m[0].start..m[0].end], "ab ab");
+        let (out, n) = replace_all("aa bb", r"(\w)\g{1}", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // Relative backrefs are left for the residual error path.
+        assert_eq!(normalize_boost_regex(r"(a)\g{-1}").unwrap(), r"(a)\g{-1}");
+    }
+
+    #[test]
+    fn boost_class_escapes_use_boost_semantics() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        // fancy-regex treats \h as a hex digit; Boost treats it as
+        // horizontal whitespace.
+        let text = "a \tA";
+        let m = find_all(text, r"\h+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], " \t");
+        let m = find_all("a \tA", r"[\h]+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&"a \tA"[m[0].start..m[0].end], " \t");
+
+        // fancy-regex treats \v as a literal VT; Boost treats it as vertical
+        // whitespace.
+        let text = "a\n\x0b\x0cb";
+        let m = find_all(text, r"\v+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "\n\x0b\x0c");
+
+        let text = "axb ab";
+        let m = find_all(text, r"a\Cb", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "axb");
+
+        // \u is uppercase in Boost (not a \uXXXX hex escape).
+        let text = "abcABCD";
+        let m = find_all(text, r"\u+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "ABCD");
+        assert_eq!(m[0].start, 3);
+        let m = find_all(text, r"\l+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "abc");
+        assert_eq!(
+            normalize_boost_regex(r"\u\l+").unwrap(),
+            r"\p{upper}\p{lower}+"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\L\U").unwrap(),
+            r"\P{lower}\P{upper}"
+        );
+
+        let m = find_all("8 9 F G", r"\p{xdigit}", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &"8 9 F G"[m.start..m.end]).collect();
+        assert_eq!(found, vec!["8", "9", "F"]);
+        assert_eq!(normalize_boost_regex(r"\pd+").unwrap(), r"\p{digit}+");
+        assert_eq!(normalize_boost_regex(r"\Pw").unwrap(), r"\P{word}");
+
+        // \0ddd octal escapes are supported by Boost.
+        let m = find_all("A", r"\0101", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 1));
+        // \cX ASCII control escapes.
+        let m = find_all("x\x01y", r"\cA", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (1, 2));
+    }
+
+    #[test]
+    fn boost_recursion_and_unsupported_escapes() {
+        let mut o = opts();
+        o.regex = true;
+        assert_eq!(normalize_boost_regex(r"a(?R)?b").unwrap(), r"a(?P>0)?b");
+        let m = find_all("aabb", r"a(?R)?b", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+        assert_eq!(
+            normalize_boost_regex(r"(?<x>a(?&x)?b)").unwrap(),
+            r"(?<x>a(?P>x)?b)"
+        );
+        let m = find_all("aabb", r"(?<x>a(?&x)?b)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+
+        // \N{...} cannot be ported without Boost's collating-name table;
+        // report it instead of letting fancy-regex misparse it.
+        let err = find_all("a", r"\N{LATIN SMALL LETTER A}", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)), "{err:?}");
+        // Existing look-around/backreference patterns pass through unchanged.
+        for pattern in [
+            r"(?<=foo )\w+",
+            r"(?<!foo )ba\w",
+            r"\d+(?=px)",
+            r"(\w+) \1",
+            r"(?<w>\w+) \k<w>",
+            r"\w+\K=",
+            r"(?# comment)a",
+        ] {
+            assert_eq!(
+                normalize_boost_regex(pattern).unwrap(),
+                pattern,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn find_and_replace_in_files_support_boost_quote_escape() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-boost-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "a+b\nplain\n").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            ..SearchOptions::default()
+        };
+        let found = find_in_files(&dir, r"\Qa+b\E", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 0);
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"\Qa+b\E",
+            "X",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X\nplain\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -231,6 +231,34 @@
   高速経路を使う。範囲検索は `haystack[..hi]` に `RegexInput::range(lo..hi)`
   を適用し、後読みは範囲開始前を参照でき、先読みは Scintilla/Boost と
   同じく範囲終端までに制限（optimizer の有無に依存しない）
+- Boost.Regex 構文の正規化（`npp-core::find::normalize_boost_regex`）:
+  上流の ECMAScript モード（Boost.Regex の normal / Perl 構文）で使われる
+  次の構文を、意味を保ったまま `fancy-regex` が解釈できる形へ変換する。
+  - `\Q...\E` のリテラル引用（文字クラス外）。Boost 同様に未終端の `\Q` は
+    パターン末尾まで引用し、`\Q\E` は空、`\Q` 内の `\E` 以外の `\` は
+    リテラルとして扱う。`(?x)` の空白・`#` も引用内ではリテラル。
+    文字クラス内の `\Q` / `\E` は Boost 同様にリテラル `Q` / `E`。
+  - `\C`（`.` 相当）、`\h` / `\H`（水平空白 `[\x20\t]` とその否定）、
+    `\v` / `\V`（垂直空白 `\n\x0B\f\r\x{85}\x{2028}\x{2029}` とその否定）。
+    `fancy-regex` の `\h`（16進数字）・`\v`（VT リテラル）とは意味が異なる
+    ため Boost 定義へ合わせる。
+  - `\l` / `\L` / `\u` / `\U`（Boost の小文字/大文字クラスとその否定。
+    `fancy-regex` の `\uXXXX` hex 解釈と衝突するため `\p{lower}` / `\P{lower}` /
+    `\p{upper}` / `\P{upper}` へ変換）。
+  - 単一英字の `\pX` / `\PX`（Boost の `d`/`h`/`l`/`s`/`u`/`v`/`w` クラス、
+    大文字・小文字を同一視）と、`fancy-regex` が知らない `\p{xdigit}` /
+    `\p{unicode}`（U+0100 以上）。ブレース付きの一般的な Unicode プロパティ
+    （`\p{Lu}` / `\p{Greek}` 等）は `fancy-regex` へそのまま渡す。
+  - `\0ddd` 8進エスケープ、`\cX` ASCII 制御文字。
+  - `\g1` / `\g{1}` / `\g{name}` / `\g<name>` / `\g'name'` の後方参照を
+    `\1` / `\k<name>` / `\k'name'` へ変換（`fancy-regex` の `\g` は
+    サブルーチン呼び出しなので意味が異なる）。
+  - 絶対再帰 `(?R)` / `(?0)` / `(?N)` と有名再帰 `(?&name)` を
+    `(?P>0)` / `(?P>N)` / `(?P>name)` へ変換（`fancy-regex` は `(?R)` を
+    CRLF フラグと解釈するため）。
+  - 置換文字列側の `$1` / `${name}` / `$$` 展開と `\Q...\E` のリテラル扱いは
+    従来どおり変更しない。Find / Replace in Files も同じ `build_regex` を
+    通るため正規化・エラー表示が一貫する。
 - Find in Files のフィルタ（Common.cpp:1085-1123 の matchInList /
   matchInExcludeDirList 相当）: 空白区切りのファイル名ワイルドカード、
   ! で除外、!\dir で第1階層ディレクトリ除外、!+\dir で全階層の
@@ -274,8 +302,26 @@
 ### 残差（未実装）
 
 ```text
-- Boost.Regex 固有構文の完全互換（`fancy-regex` が未対応の構文は不正な正規表現、
-  バックトラック上限超過は Find/Replace in Files を含む全経路でエラー表示する）
+- Boost.Regex 固有構文の完全互換は未達。上記の正規化で対応しない構文は次のとおり。
+  - `\N{name}`（Boost の名前付き文字）: 照合名テーブルを持たないため未対応。
+    `fancy-regex` が `\N` + リテラル `{...}` と誤解釈しないよう、`\N{...}` は
+    `FindError::InvalidRegex` としてエラー表示する。
+  - `\X`（結合文字列）は `fancy-regex` が未対応のため不正な正規表現。
+  - `\g-1` / `\g{-1}` などの相対後方参照、相対再帰 `(?+N)` / `(?-N)`、
+    条件付き再帰 `(?(R)...)`、branch reset `(?|...)` は未対応。
+    `fancy-regex` の相対 `\k<-N>` は Boost と一致しない場合があるため変換しない。
+    多くは不正な正規表現としてエラー表示される。
+  - `\p{InGreek}` など `fancy-regex` / `regex-syntax` が知らないプロパティ名は
+    不正な正規表現。逆に `\p{IsGreek}` / `\p{Greek}` / `\p{Lu}` などは
+    `fancy-regex` の拡張として Boost 既定より広く受け付ける。
+  - Boost は未知の英字エスケープをリテラル扱いする（記号エスケープ `\@`
+    等は両者ともリテラル）が、`fancy-regex` は将来の構文用に予約して
+    不正な正規表現にする。
+  - `\N`（ブレースなし）は Boost ではエラーだが `fancy-regex` は改行以外の
+    任意文字として解釈する。
+  - バックトラック上限超過は従来どおり `FindError::RegexRuntime` として
+    Find/Replace in Files を含む全経路でエラー表示し、Replace in Files は
+    事前検証でディスクを部分更新しない。
 ```
 
 ## Project Panel / プロジェクト検索（照合済み: 2026-12-30）
