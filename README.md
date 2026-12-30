@@ -137,7 +137,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - `stylers.model.xml` の `fontName` / `fontSize` を適用（空の場合は設定のグローバルフォント。行の高さもフォントサイズに追従）
   - User Defined Language（UDL）: `~/.config/notepadpp-rs/userDefineLang.xml` と `~/.config/notepadpp-rs/udl/*.xml` を読み込み、拡張子が一致する文書に UDL のキーワード・コメント・スタイルを適用（`npp-core::udl`）
   - 残差（持ち越し）
-    - Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS/HTML/XML・YAML/JSON/TOML/Makefile/Props/INI/Batch/CMake/PowerShell/Diff 専用レクサー・bash 文字列/heredoc 内補間・Perl 複数行 quote-like 等を拡充済み。YAML の複数行フロー複合キー内部昇格・明示キー複数行ブロックノード、Diff の折りたたみ（`fold`）と styles 7〜11 の専用色分けは未対応、または既存スタイルへフォールバックする。言語別の演算子・型の細かな色分け等は上流に劣る）
+    - Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS/HTML/XML・YAML/JSON/TOML/Makefile/Props/INI/Batch/CMake/PowerShell/Diff 専用レクサー・bash 文字列/heredoc 内補間・Perl 複数行 quote-like 等を拡充済み。YAML の明示キー本体内の値継続行インデント追跡・ブロック行頭の複数行フローシーケンス値のキー候補ヒューリスティック、Diff の折りたたみ（`fold`）と styles 7〜11 の専用色分けは未対応、または既存スタイルへフォールバックする。言語別の演算子・型の細かな色分け等は上流に劣る）
 
 - エディタ UI 拡張（M5〜M7）
   - 設定ダイアログ（`preferenceDlg.cpp` 相当、Ctrl+, / メニュー「Settings」）
