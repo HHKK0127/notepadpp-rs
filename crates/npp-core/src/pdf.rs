@@ -501,7 +501,8 @@ struct EmbeddedFont {
     italic_angle: f32,
     bbox: [i32; 4],
     flags: u32,
-    glyphs: HashMap<char, Option<u16>>,
+    /// Cached mapping of char -> (glyph ID, advance width in 1/1000 em).
+    glyphs: HashMap<char, Option<(u16, u16)>>,
     usage: EmbeddedFontUsage,
 }
 
@@ -1394,33 +1395,99 @@ impl PrintFonts {
         format!("F{}", 4 + index)
     }
 
-    /// Map `ch` to a glyph ID, recording its width and Unicode mapping for
-    /// `/W` and `/ToUnicode`. Returns `None` when the font has no glyph.
-    fn glyph(&mut self, index: usize, ch: char) -> Option<u16> {
+    /// Resolve `ch` to its glyph ID and advance width in 1/1000 em without
+    /// recording PDF font usage, so layout measurement does not leak glyphs
+    /// from unselected pages into `/FontFile2` subsets.
+    fn glyph_metrics(&mut self, index: usize, ch: char) -> Option<(u16, u16)> {
         let font = &mut self.embedded[index];
         if let Some(cached) = font.glyphs.get(&ch) {
             return *cached;
         }
+        let units_per_em = font.units_per_em;
         let parsed = match SfntFace::parse(&font.data) {
             Some(face) => face.glyph_index(ch).and_then(|glyph_id| {
                 if glyph_id == 0 {
                     return None;
                 }
                 let advance = face.glyph_hor_advance(glyph_id).unwrap_or(0);
-                Some((glyph_id, advance))
+                let width = ((advance as f32 * 1000.0) / units_per_em)
+                    .round()
+                    .clamp(0.0, 65535.0) as u16;
+                Some((glyph_id, width))
             }),
             None => None,
         };
-        let result = parsed.map(|(glyph_id, _)| glyph_id);
-        font.glyphs.insert(ch, result);
-        if let Some((glyph_id, advance)) = parsed {
-            let width = ((advance as f32 * 1000.0) / font.units_per_em)
-                .round()
-                .clamp(0.0, 65535.0) as u16;
-            font.usage.widths.entry(glyph_id).or_insert(width);
-            font.usage.unicode.entry(glyph_id).or_insert(ch);
+        font.glyphs.insert(ch, parsed);
+        parsed
+    }
+
+    /// Map `ch` to a glyph ID, recording its width and Unicode mapping for
+    /// `/W` and `/ToUnicode`. Returns `None` when the font has no glyph.
+    fn glyph(&mut self, index: usize, ch: char) -> Option<u16> {
+        let (glyph_id, width) = self.glyph_metrics(index, ch)?;
+        let font = &mut self.embedded[index];
+        font.usage.widths.entry(glyph_id).or_insert(width);
+        font.usage.unicode.entry(glyph_id).or_insert(ch);
+        Some(glyph_id)
+    }
+
+    /// Measure one character with the embedded font when it covers `ch`, then
+    /// the standard Type1 font, then the CJK Type0 fallback approximation.
+    fn measure_char(
+        &mut self,
+        embedded: Option<usize>,
+        standard: Option<StandardFont>,
+        ch: char,
+        size: f32,
+    ) -> f32 {
+        if let Some(slot) = embedded
+            && let Some((_, width)) = self.glyph_metrics(slot, ch)
+        {
+            return width as f32 / 1000.0 * size;
         }
-        result
+        if let Some(font) = standard
+            && is_standard_encodable(ch)
+        {
+            return font.width_1000(ch) as f32 / 1000.0 * size;
+        }
+        if ch.is_ascii() { size * 0.6 } else { size }
+    }
+
+    fn measure_text(
+        &mut self,
+        text: &str,
+        size: f32,
+        standard: Option<StandardFont>,
+        embedded: Option<usize>,
+    ) -> f32 {
+        let mut width = 0.0;
+        for ch in text.chars() {
+            width += self.measure_char(embedded, standard, ch, size);
+        }
+        width
+    }
+
+    /// Vertical font metrics (ascent, descent) as fractions of the em square
+    /// for the embedded body font, when available.
+    fn body_vertical_metrics(&self) -> Option<(f32, f32)> {
+        let slot = self.body?;
+        let font = &self.embedded[slot];
+        let ascent = font.ascent.max(0) as f32;
+        let descent = (-font.descent).max(0) as f32;
+        if ascent + descent <= 0.0 {
+            return None;
+        }
+        Some((ascent / 1000.0, descent / 1000.0))
+    }
+
+    fn measure_body_char(&mut self, ch: char, size: f32) -> f32 {
+        let slot = self.body;
+        self.measure_char(slot, None, ch, size)
+    }
+
+    fn measure_body_text(&mut self, text: &str, size: f32) -> f32 {
+        let slot = self.body;
+        self.measure_text(text, size, None, slot)
     }
 }
 
@@ -1781,33 +1848,7 @@ fn measure_text_width(
     embedded: Option<usize>,
     fonts: &mut PrintFonts,
 ) -> f32 {
-    let mut width = 0.0;
-    for ch in text.chars() {
-        if let Some(slot) = embedded
-            && let Some(glyph_id) = fonts.glyph(slot, ch)
-        {
-            let advance = fonts.embedded[slot]
-                .usage
-                .widths
-                .get(&glyph_id)
-                .copied()
-                .unwrap_or(1000);
-            width += advance as f32 / 1000.0 * size as f32;
-            continue;
-        }
-        if let Some(font) = standard
-            && is_standard_encodable(ch)
-        {
-            width += font.width_1000(ch) as f32 / 1000.0 * size as f32;
-            continue;
-        }
-        width += if ch.is_ascii() {
-            size as f32 * 0.6
-        } else {
-            size as f32
-        };
-    }
-    width
+    fonts.measure_text(text, size as f32, standard, embedded)
 }
 
 /// PDF document builder with dynamically assigned object numbers.
@@ -1986,9 +2027,12 @@ struct PageGeometry {
     content_top: f32,
     content_bottom: f32,
     leading: f32,
+    body_ascent: f32,
+    body_descent: f32,
+    content_width: f32,
     lines_per_page: usize,
-    chars_per_line: usize,
     gutter_width: usize,
+    gutter_advance: f32,
     header_present: bool,
     footer_present: bool,
     header_fs: i32,
@@ -1998,10 +2042,13 @@ struct PageGeometry {
 }
 
 impl PageGeometry {
-    fn new(settings: &PrintSettings, source_line_count: usize) -> Self {
+    fn new_with_fonts(
+        settings: &PrintSettings,
+        source_line_count: usize,
+        mut fonts: Option<&mut PrintFonts>,
+    ) -> Self {
         let (pw, ph) = settings.paper.dimensions();
         let fs = settings.font_size.max(1);
-        let leading = ((fs as f32 * 1.2).round() as i32).max(1) as f32;
         let header_present = settings.has_header();
         let footer_present = settings.has_footer();
         let header_fs = if settings.header_font_size > 0 {
@@ -2015,35 +2062,55 @@ impl PageGeometry {
             9
         };
         let body_fs = fs as f32;
+        let (body_ascent, body_descent, leading) = match fonts
+            .as_deref_mut()
+            .and_then(|fonts| fonts.body_vertical_metrics())
+        {
+            Some((ascent, descent)) => {
+                let ascent = body_fs * ascent;
+                let descent = body_fs * descent;
+                let leading = (((ascent + descent) * 10.0).round() / 10.0).max(1.0);
+                (ascent, descent, leading)
+            }
+            None => (
+                body_fs * 0.8,
+                body_fs * 0.2,
+                ((body_fs * 1.2).round() as i32).max(1) as f32,
+            ),
+        };
         let header_top_margin = (ph - settings.margin_top) as f32;
         let footer_bottom_margin = settings.margin_bottom as f32;
         let header_baseline = (ph as f32) - 4.0 - header_fs as f32 * 0.8;
         let header_bottom = header_baseline - header_fs as f32 * 0.2;
         let content_top = if header_present {
-            header_top_margin.min(header_bottom - body_fs * 0.8 - 4.0)
+            header_top_margin.min(header_bottom - body_ascent - 4.0)
         } else {
             header_top_margin
         };
         let footer_baseline = 4.0 + footer_fs as f32 * 0.2;
         let footer_top = footer_baseline + footer_fs as f32 * 0.8;
         let content_bottom = if footer_present {
-            footer_bottom_margin.max(footer_top + body_fs * 0.2 + 4.0)
+            footer_bottom_margin.max(footer_top + body_descent + 4.0)
         } else {
             footer_bottom_margin
         };
         let available = (content_top - content_bottom).max(leading);
         let lines_per_page = ((available / leading).floor() as usize).max(1);
-        let char_w = (fs as f32 * 0.6).max(1.0);
-        let total_cols = (((pw - settings.margin_left - settings.margin_right).max(1) as f32)
-            / char_w)
-            .floor()
-            .max(1.0) as usize;
+        let content_width = ((pw - settings.margin_left - settings.margin_right).max(1)) as f32;
         let gutter_width = if settings.line_numbers {
             source_line_count.max(1).to_string().len() + 1
         } else {
             0
         };
-        let chars_per_line = total_cols.saturating_sub(gutter_width).max(1);
+        let gutter_advance = if gutter_width == 0 {
+            0.0
+        } else if let Some(fonts) = fonts {
+            let digits = gutter_width - 1;
+            let prefix = format!("{:>digits$} ", source_line_count.max(1));
+            fonts.measure_body_text(&prefix, body_fs)
+        } else {
+            gutter_width as f32 * body_fs * 0.6
+        };
         let header_y = header_baseline;
         let footer_y = footer_baseline;
         Self {
@@ -2052,9 +2119,12 @@ impl PageGeometry {
             content_top,
             content_bottom,
             leading,
+            body_ascent,
+            body_descent,
+            content_width,
             lines_per_page,
-            chars_per_line,
             gutter_width,
+            gutter_advance,
             header_present,
             footer_present,
             header_fs,
@@ -2091,8 +2161,9 @@ pub fn text_to_pdf_with_context_range(
 ) -> Vec<u8> {
     let s = settings.cloned().unwrap_or_default().sanitized();
     let source_lines = text.split('\n').count().max(1);
-    let g = PageGeometry::new(&s, source_lines);
-    let all_pages = layout_pages(text, &s, &g, context.syntax_lines);
+    let mut fonts = PrintFonts::prepare(&s, context, s.has_header(), s.has_footer());
+    let g = PageGeometry::new_with_fonts(&s, source_lines, Some(&mut fonts));
+    let all_pages = layout_pages(text, &s, &g, &mut fonts, context.syntax_lines);
     let total_pages = all_pages.len().max(1);
     let selected = range
         .map(|range| range.select(total_pages))
@@ -2105,7 +2176,6 @@ pub fn text_to_pdf_with_context_range(
     };
     let n_pages = selected.len();
 
-    let mut fonts = PrintFonts::prepare(&s, context, g.header_present, g.footer_present);
     let mut content_streams: Vec<Vec<u8>> = Vec::with_capacity(n_pages);
     for (i, &page_index) in selected.iter().enumerate() {
         // Original page numbers are preserved for $(CURRENT_PRINTING_PAGE),
@@ -2205,8 +2275,9 @@ pub fn preview_first_page(
 ) -> PrintPreview {
     let s = settings.clone().sanitized();
     let source_lines = text.split('\n').count().max(1);
-    let g = PageGeometry::new(&s, source_lines);
-    let pages = layout_pages(text, &s, &g, context.syntax_lines);
+    let mut fonts = PrintFonts::prepare(&s, context, s.has_header(), s.has_footer());
+    let g = PageGeometry::new_with_fonts(&s, source_lines, Some(&mut fonts));
+    let pages = layout_pages(text, &s, &g, &mut fonts, context.syntax_lines);
     let total_pages = pages.len().max(1);
     let total_lines = pages.iter().map(Vec::len).sum();
     let first: Vec<String> = pages
@@ -2397,6 +2468,7 @@ fn layout_pages(
     text: &str,
     settings: &PrintSettings,
     g: &PageGeometry,
+    fonts: &mut PrintFonts,
     syntax_lines: Option<&[Vec<PrintSpan>]>,
 ) -> Vec<Vec<StyledLine>> {
     let mut pages: Vec<Vec<StyledLine>> = Vec::new();
@@ -2457,7 +2529,14 @@ fn layout_pages(
                 pending_break = true;
                 continue;
             }
-            let chunks = wrap_styled_chunks(part, g.chars_per_line);
+            let chunks = wrap_styled_chunks(
+                part,
+                settings.font_size as f32,
+                g,
+                line_no,
+                part_index,
+                fonts,
+            );
             for (chunk_index, chunk) in chunks.into_iter().enumerate() {
                 let first_of_source_line = part_index == 0 && chunk_index == 0;
                 let chunk_text: String = chunk.iter().map(|(ch, _, _)| *ch).collect();
@@ -2501,12 +2580,56 @@ fn layout_pages(
     pages
 }
 
-fn wrap_styled_chunks(chars: &[StyledChar], cpl: usize) -> Vec<Vec<StyledChar>> {
-    let cpl = cpl.max(1);
+fn wrap_styled_chunks(
+    chars: &[StyledChar],
+    font_size: f32,
+    g: &PageGeometry,
+    line_no: usize,
+    part_index: usize,
+    fonts: &mut PrintFonts,
+) -> Vec<Vec<StyledChar>> {
     if chars.is_empty() {
         return vec![Vec::new()];
     }
-    chars.chunks(cpl).map(|chunk| chunk.to_vec()).collect()
+    let continuation_prefix = if g.gutter_width > 0 {
+        " ".repeat(g.gutter_width)
+    } else {
+        String::new()
+    };
+    let first_prefix = if g.gutter_width == 0 {
+        String::new()
+    } else if part_index == 0 {
+        let digits = g.gutter_width.saturating_sub(1);
+        format!("{line_no:>digits$} ")
+    } else {
+        continuation_prefix.clone()
+    };
+    let first_available =
+        (g.content_width - fonts.measure_body_text(&first_prefix, font_size)).max(0.0);
+    let continuation_available =
+        (g.content_width - fonts.measure_body_text(&continuation_prefix, font_size)).max(0.0);
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let available = if chunks.is_empty() {
+            first_available
+        } else {
+            continuation_available
+        };
+        let mut width = 0.0;
+        let mut end = start;
+        while end < chars.len() {
+            let char_width = fonts.measure_body_char(chars[end].0, font_size);
+            if end > start && width + char_width > available + 0.001 {
+                break;
+            }
+            width += char_width;
+            end += 1;
+        }
+        chunks.push(chars[start..end].to_vec());
+        start = end;
+    }
+    chunks
 }
 
 /// Number of text lines per page for the default layout (A4, 50pt margins, 10pt).
@@ -2564,7 +2687,7 @@ fn content_stream(
     let bg_left = settings.margin_left as f32 - 2.0;
     let bg_right = (g.pw - settings.margin_right) as f32 + 2.0;
     let bg_bottom = (g.content_bottom - 2.0).max(0.0);
-    let mut bg_top = (g.content_top + settings.font_size as f32 * 0.8 + 2.0).min(g.ph as f32);
+    let mut bg_top = (g.content_top + g.body_ascent + 2.0).min(g.ph as f32);
     if g.header_present {
         bg_top = bg_top.min((g.header_y - g.header_fs as f32 * 0.2).max(0.0));
     }
@@ -2585,9 +2708,7 @@ fn content_stream(
         // Scintilla prints the line-number margin on a white background for
         // all Notepad++ print options (0..=3).
         if g.gutter_width > 0 {
-            let gutter_right =
-                (bg_left + 2.0 + g.gutter_width as f32 * settings.font_size as f32 * 0.6)
-                    .min(bg_right);
+            let gutter_right = (bg_left + 2.0 + g.gutter_advance).min(bg_right);
             if gutter_right > bg_left {
                 buf.extend_from_slice(
                     format!(
@@ -2606,27 +2727,37 @@ fn content_stream(
     let syntax_enabled = matches!(settings.print_option, 0 | 3) && context.syntax_lines.is_some();
     if settings.print_option == 0 && syntax_enabled {
         // Explicit syntax backgrounds sit behind the body text. Draw one
-        // rectangle per contiguous run using the same character grid as
-        // wrapping, tab expansion and the line-number gutter; the baseline of
-        // line `i` follows the `T*` leading steps used by the text block.
-        let char_w = (settings.font_size as f32 * 0.6).max(1.0);
+        // rectangle per contiguous run using the same measured glyph advances
+        // as wrapping, tab expansion and the line-number gutter; the baseline
+        // of line `i` follows the `T*` leading steps used by the text block.
         let font_size = settings.font_size as f32;
         for (i, line) in lines.iter().enumerate() {
             let baseline = g.content_top - i as f32 * g.leading;
-            let top = baseline + font_size * 0.8;
-            let bottom = baseline - font_size * 0.2;
+            let top = baseline + g.body_ascent;
+            let bottom = baseline - g.body_descent;
+            let mut positions = Vec::with_capacity(line.text.chars().count() + 1);
+            positions.push(0.0);
+            let mut advance = 0.0;
+            for ch in line.text.chars() {
+                advance += fonts.measure_body_char(ch, font_size);
+                positions.push(advance);
+            }
+            let limit = line
+                .backgrounds
+                .len()
+                .min(positions.len().saturating_sub(1));
             let mut start = 0usize;
-            while start < line.backgrounds.len() {
+            while start < limit {
                 let Some(background) = line.backgrounds[start] else {
                     start += 1;
                     continue;
                 };
                 let mut end = start + 1;
-                while end < line.backgrounds.len() && line.backgrounds[end] == Some(background) {
+                while end < limit && line.backgrounds[end] == Some(background) {
                     end += 1;
                 }
-                let x = settings.margin_left as f32 + start as f32 * char_w;
-                let width = (end - start) as f32 * char_w;
+                let x = settings.margin_left as f32 + positions[start];
+                let width = positions[end] - positions[start];
                 buf.extend_from_slice(
                     format!(
                         "{} {:.2} {:.2} {:.2} {:.2} re f\n",
@@ -2972,7 +3103,7 @@ mod tests {
             footer_left: "F".to_string(),
             ..PrintSettings::default()
         };
-        let g = PageGeometry::new(&settings, 1);
+        let g = PageGeometry::new_with_fonts(&settings, 1, None);
         let ph = g.ph as f32;
         assert!(g.header_y + 72.0 * 0.8 <= ph);
         assert!(g.footer_y - 72.0 * 0.2 >= 0.0);
@@ -2996,17 +3127,19 @@ mod tests {
             ..PrintSettings::default()
         };
         let source_lines = text.split('\n').count().max(1);
-        let g = PageGeometry::new(&settings, source_lines);
+        let g = PageGeometry::new_with_fonts(&settings, source_lines, None);
         assert_eq!(g.gutter_width, 3);
-        let pages = layout_pages(&text, &settings, &g, None);
+        let mut fonts = PrintFonts::default();
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
         assert_eq!(pages.len(), 2, "{pages:?}");
         assert_eq!(pages[0][9].text, "10 l10");
         assert!(pages[1][0].text.starts_with("   "));
         assert_eq!(pages[1][0].text.trim_start(), "tail");
+        let max_cols = (g.content_width / (settings.font_size as f32 * 0.6)).floor() as usize;
         for page in &pages {
             for line in page {
                 assert!(
-                    line.text.chars().count() <= g.chars_per_line + g.gutter_width,
+                    line.text.chars().count() <= max_cols,
                     "line too wide: {:?}",
                     line.text
                 );
@@ -3384,7 +3517,7 @@ mod tests {
             print_option: 0,
             ..PrintSettings::default()
         };
-        let g = PageGeometry::new(&settings, 1);
+        let g = PageGeometry::new_with_fonts(&settings, 1, None);
         assert_eq!(g.gutter_width, 2);
         let char_w = (settings.font_size as f32 * 0.6).max(1.0);
         let x = settings.margin_left as f32 + g.gutter_width as f32 * char_w;
@@ -3422,6 +3555,153 @@ mod tests {
         let s = String::from_utf8_lossy(&pdf);
         assert!(s.contains(&rgb_fill(0xFF0000)), "{s}");
         assert!(s.contains(&hex_text("    X")), "{s}");
+    }
+
+    fn synthetic_layout_fonts(
+        glyph_widths: &[(char, u16)],
+        ascent: i32,
+        descent: i32,
+    ) -> PrintFonts {
+        let mut glyphs = HashMap::new();
+        for (index, &(ch, width)) in glyph_widths.iter().enumerate() {
+            let gid = index as u16 + 1;
+            glyphs.insert(ch, Some((gid, width)));
+        }
+        let font = EmbeddedFont {
+            base_name: "SyntheticProportional".to_string(),
+            data: Vec::new(),
+            units_per_em: 1000.0,
+            ascent,
+            descent,
+            cap_height: 700,
+            italic_angle: 0.0,
+            bbox: [0, descent, 1000, ascent],
+            flags: 4,
+            glyphs,
+            usage: EmbeddedFontUsage::default(),
+        };
+        PrintFonts {
+            embedded: vec![font],
+            body: Some(0),
+            header: None,
+            footer: None,
+        }
+    }
+
+    #[test]
+    fn proportional_font_wrapping_uses_measured_glyph_widths() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(&[('W', 900), ('i', 250)], 700, -300);
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        assert_eq!(g.content_width, 295.0);
+        let text = "W".repeat(33);
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text.chars().count(), 32);
+        assert_eq!(pages[0][1].text, "W");
+
+        // Narrow glyphs fit many more characters on one line than wide ones.
+        let narrow = "i".repeat(33);
+        let pages = layout_pages(&narrow, &settings, &g, &mut fonts, None);
+        assert_eq!(pages[0].len(), 1);
+        assert_eq!(pages[0][0].text.chars().count(), 33);
+    }
+
+    #[test]
+    fn proportional_font_line_leading_and_page_count_follow_font_metrics() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let mut fonts = synthetic_layout_fonts(&[('x', 500)], 700, -300);
+        let g = PageGeometry::new_with_fonts(&settings, 130, Some(&mut fonts));
+        assert_eq!(g.leading, 10.0);
+        assert_eq!(g.body_ascent, 7.0);
+        assert_eq!(g.body_descent, 3.0);
+        assert_eq!(g.lines_per_page, 74);
+        let text = vec!["x"; 130].join("\n");
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].len(), 74);
+        assert_eq!(pages[1].len(), 56);
+
+        let fallback_g = PageGeometry::new_with_fonts(&settings, 130, None);
+        assert_eq!(fallback_g.leading, 12.0);
+        assert_eq!(fallback_g.lines_per_page, 61);
+        let mut fallback_fonts = PrintFonts::default();
+        let fallback_pages = layout_pages(&text, &settings, &fallback_g, &mut fallback_fonts, None);
+        assert_eq!(fallback_pages.len(), 3);
+    }
+
+    #[test]
+    fn proportional_syntax_background_rectangles_use_measured_advances() {
+        let background = 0xCFE2F7;
+        let spans = vec![vec![PrintSpan {
+            chars: 2,
+            color: Some(0x000000),
+            background: Some(background),
+        }]];
+        let context = PrintContext {
+            syntax_lines: Some(&spans),
+            ..PrintContext::default()
+        };
+        let settings = PrintSettings {
+            line_numbers: true,
+            print_option: 0,
+            ..PrintSettings::default()
+        };
+        let mut fonts =
+            synthetic_layout_fonts(&[('1', 500), (' ', 250), ('i', 250), ('W', 900)], 700, -300);
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        assert_eq!(g.gutter_width, 2);
+        assert_eq!(g.gutter_advance, 7.5);
+        let pages = layout_pages("iW", &settings, &g, &mut fonts, Some(&spans));
+        assert_eq!(pages[0][0].text, "1 iW");
+        assert_eq!(
+            pages[0][0].backgrounds,
+            vec![None, None, Some(background), Some(background)]
+        );
+        let content = content_stream(&pages[0], 1, "t", &context, &settings, &g, &mut fonts);
+        let s = String::from_utf8_lossy(&content);
+        let expected = format!("{} 57.50 789.00 11.50 10.00 re f\n", rgb_fill(background));
+        assert!(s.contains(&expected), "expected {expected:?} in {s}");
+    }
+
+    #[test]
+    fn fallback_font_layout_keeps_approximate_width_metrics() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            margin_left: 150,
+            margin_right: 150,
+            ..PrintSettings::default()
+        };
+        let mut fonts = PrintFonts::default();
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        assert_eq!(g.leading, 12.0);
+        let ascii = "W".repeat(50);
+        let pages = layout_pages(&ascii, &settings, &g, &mut fonts, None);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text.chars().count(), 49);
+        assert_eq!(pages[0][1].text.chars().count(), 1);
+        let cjk = "漢".repeat(30);
+        let pages = layout_pages(&cjk, &settings, &g, &mut fonts, None);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text.chars().count(), 29);
+
+        // Missing glyphs inside an embedded font use the CJK fallback width.
+        let mut mixed_fonts = synthetic_layout_fonts(&[('W', 900)], 700, -300);
+        let g_mixed = PageGeometry::new_with_fonts(&settings, 1, Some(&mut mixed_fonts));
+        let text = format!("{}漢", "W".repeat(32));
+        let pages = layout_pages(&text, &settings, &g_mixed, &mut mixed_fonts, None);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(pages[0][0].text.chars().count(), 32);
+        assert_eq!(pages[0][1].text, "漢");
     }
 
     fn find_embedding_font(required: &[char], forbidden: &[char]) -> Option<(String, Vec<u8>)> {
