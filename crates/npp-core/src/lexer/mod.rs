@@ -1152,8 +1152,9 @@ pub struct LexState {
     /// line continues in default-text mode.
     pub batch_continued_line: bool,
     /// CMake: inside a bracket comment `#[[...]]` / `#[=[...]=]`; the value
-    /// is the number of `=` characters in the opening delimiter.
-    pub cmake_bracket_comment: Option<u8>,
+    /// is the number of `=` characters in the opening delimiter (arbitrary
+    /// length; CMake brackets do not nest).
+    pub cmake_bracket_comment: Option<usize>,
     /// CMake: a `#` line comment continues on the next line because this one
     /// ended with a backslash.
     pub cmake_comment_continue: bool,
@@ -9280,16 +9281,18 @@ fn is_cmake_number(word: &str) -> bool {
     !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-/// Recognize `#[[...]]` / `#[=[...]=]` at `start` and return the delimiter
-/// level (`=` count) and the index just after the opening bracket.
-fn cmake_bracket_comment_open(chars: &[char], start: usize) -> Option<(u8, usize)> {
+/// Recognize a CMake bracket comment opener `#[[...]]` / `#[=[...]=]` at
+/// `start` and return the delimiter level (`=` count, arbitrary length) and
+/// the index just after the opening bracket. A `#` not followed by a valid
+/// bracket opener remains a line comment.
+fn cmake_bracket_comment_open(chars: &[char], start: usize) -> Option<(usize, usize)> {
     if chars.get(start) != Some(&'#') || chars.get(start + 1) != Some(&'[') {
         return None;
     }
     let mut j = start + 2;
-    let mut level = 0u8;
+    let mut level = 0usize;
     while j < chars.len() && chars[j] == '=' {
-        level = level.checked_add(1)?;
+        level += 1;
         j += 1;
     }
     if chars.get(j) == Some(&'[') {
@@ -9299,10 +9302,12 @@ fn cmake_bracket_comment_open(chars: &[char], start: usize) -> Option<(u8, usize
     }
 }
 
-/// Find the closing delimiter of a bracket comment starting at `from`.
-/// Returns the index just after the closing delimiter.
-fn find_cmake_bracket_close(chars: &[char], from: usize, level: u8) -> Option<usize> {
-    let level = usize::from(level);
+/// Find the closing delimiter of a CMake bracket comment starting at `from`.
+/// Returns the index just after the closing delimiter. CMake brackets do not
+/// nest: opening delimiters and closing delimiters with a different `=` count
+/// are comment content, and the first closing delimiter with the same level
+/// ends the comment.
+fn find_cmake_bracket_close(chars: &[char], from: usize, level: usize) -> Option<usize> {
     let mut j = from;
     while j < chars.len() {
         if chars[j] == ']' {
@@ -25179,6 +25184,150 @@ mod tests {
         assert_eq!(
             tokens_of(&cmake, "#[=[ note ]=]"),
             vec![(TokenKind::Comment, "#[=[ note ]=]".to_string())]
+        );
+    }
+
+    #[test]
+    fn cmake_bracket_comment_levels_and_nesting() {
+        let cmake = lexer("cmake");
+
+        // A closing delimiter with a different `=` count is content until the
+        // matching level closes the comment; code after it is parsed again.
+        assert_eq!(
+            tokens_of(&cmake, "#[[ a ]=] b ]] set(X)"),
+            vec![
+                (TokenKind::Comment, "#[[ a ]=] b ]]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "#[=[ a ]] b ]=] set(X)"),
+            vec![
+                (TokenKind::Comment, "#[=[ a ]] b ]=]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+
+        // CMake brackets do not nest: a nested opener is just content and the
+        // first matching closing delimiter ends the outer comment, even when
+        // it looks like the nested opener's closer.
+        assert_eq!(
+            tokens_of(&cmake, "#[[ outer #[[ inner ]] set(X)"),
+            vec![
+                (TokenKind::Comment, "#[[ outer #[[ inner ]]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "#[=[ outer #[=[ inner ]=] set(X)"),
+            vec![
+                (TokenKind::Comment, "#[=[ outer #[=[ inner ]=]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        // Nested openers of a different level do not change the outer level,
+        // and closers of other levels inside them stay content.
+        assert_eq!(
+            tokens_of(&cmake, "#[=[ outer #[[ inner ]] still ]=] set(X)"),
+            vec![
+                (
+                    TokenKind::Comment,
+                    "#[=[ outer #[[ inner ]] still ]=]".to_string()
+                ),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&cmake, "#[[ outer #[=[ inner ]=] still ]] set(X)"),
+            vec![
+                (
+                    TokenKind::Comment,
+                    "#[[ outer #[=[ inner ]=] still ]]".to_string()
+                ),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+
+        // A multi-line comment keeps its level across lines, ignores closers
+        // of other levels, and resumes normal tokenization after the match.
+        let (tokens, state) = cmake.tokenize_line("set(X) #[=[ open", LexState::default());
+        assert_eq!(
+            token_texts("set(X) #[=[ open", &tokens),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::Comment, "#[=[ open".to_string()),
+            ]
+        );
+        assert_eq!(state.cmake_bracket_comment, Some(1));
+        let (tokens, state) = cmake.tokenize_line("]] and ]==] stay", state);
+        assert_eq!(
+            token_texts("]] and ]==] stay", &tokens),
+            vec![(TokenKind::Comment, "]] and ]==] stay".to_string())]
+        );
+        assert_eq!(state.cmake_bracket_comment, Some(1));
+        let (tokens, state) = cmake.tokenize_line("close ]=] set(Y)", state);
+        assert_eq!(
+            token_texts("close ]=] set(Y)", &tokens),
+            vec![
+                (TokenKind::Comment, "close ]=]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(state.cmake_bracket_comment, None);
+
+        // An unmatched comment keeps consuming lines until a matching closer
+        // appears; the state never leaks once it closes.
+        let (tokens, state) = cmake.tokenize_line("#[[ open", LexState::default());
+        assert_eq!(
+            token_texts("#[[ open", &tokens),
+            vec![(TokenKind::Comment, "#[[ open".to_string())]
+        );
+        assert_eq!(state.cmake_bracket_comment, Some(0));
+        let mut state = state;
+        for line in ["not closed ]=]", "still open"] {
+            let (tokens, next_state) = cmake.tokenize_line(line, state);
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![(TokenKind::Comment, line.to_string())]
+            );
+            assert_eq!(next_state.cmake_bracket_comment, Some(0));
+            state = next_state;
+        }
+        let (tokens, state) = cmake.tokenize_line("finally ]] set(Z)", state);
+        assert_eq!(
+            token_texts("finally ]] set(Z)", &tokens),
+            vec![
+                (TokenKind::Comment, "finally ]]".to_string()),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+        assert_eq!(state.cmake_bracket_comment, None);
+
+        // Arbitrary delimiter levels are supported, not capped at `u8`.
+        let equals = "=".repeat(300);
+        let line = format!("#[{equals}[ note ]{equals}] set(X)");
+        let comment = format!("#[{equals}[ note ]{equals}]");
+        assert_eq!(
+            tokens_of(&cmake, &line),
+            vec![
+                (TokenKind::Comment, comment),
+                (TokenKind::Command, "set".to_string()),
+            ]
+        );
+
+        // A `#` that is not followed by a bracket opener stays a line comment,
+        // even when its text contains brackets; bracket openers inside quoted
+        // strings are not comments.
+        assert_eq!(
+            tokens_of(&cmake, "# note [[ not bracket ]]"),
+            vec![(TokenKind::Comment, "# note [[ not bracket ]]".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&cmake, r##"set(X "#[[ not comment ]]")"##),
+            vec![
+                (TokenKind::Command, "set".to_string()),
+                (TokenKind::StringD, "\"#[[ not comment ]]\"".to_string()),
+            ]
         );
     }
 

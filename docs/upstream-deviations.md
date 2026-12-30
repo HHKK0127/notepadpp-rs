@@ -625,8 +625,12 @@
   変数補間（STRING VARIABLE）、数値（NUMBER）、# 行コメントを色分けする。
   上流 LexCmake は # コメントの行末 \ 継続のみでブラケットコメント
   #[[...]] / #[=[...]=] と $ENV{...} / $<...> は未対応のため、本移植は
-  #[[...]] / #[=[...]=] を複数行コメント（LexState::cmake_bracket_comment）として拡張し、
-  $ENV{...} と $<...> を VARIABLE、文字列内は STRING VARIABLE として扱う。
+  #[[...]] / #[=[...]=] を複数行コメント（LexState::cmake_bracket_comment、任意個の = を
+  数値レベルとして保持）として拡張し、$ENV{...} と $<...> を VARIABLE、文字列内は
+  STRING VARIABLE として扱う。ブラケットコメントは CMake 仕様どおり非ネストで、異なる
+  レベルの閉じデリミタや内側の開始デリミタは内容として扱い、同じレベルの最初の閉じ
+  デリミタで終端して同一行の後続コードを通常解析へ戻す。閉じデリミタ未検出時は状態を
+  次行以降へ保持する。
   文字列は \ エスケープと行末 \ による複数行継続に対応（上流は通常の \ エスケープを
   扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue、
   継続行末の \ 自体は上流同様 COMMENT に含めず DEFAULT。未閉じの ${...} / $<...> と
@@ -925,7 +929,7 @@
   Shell のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
-  CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
+  CMake は折りたたみを未対応（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
   LaTeX は折りたたみのみ未対応（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
   MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
