@@ -83,7 +83,7 @@ pub enum TokenKind {
     Comment,
     /// A line comment.
     CommentLine,
-    /// A VHDL `--!` line comment (`COMMENT LINE BANG`).
+    /// A Verilog `//!` / VHDL `--!` line comment (`COMMENT LINE BANG`).
     CommentLineBang,
     /// A documentation comment.
     CommentDoc,
@@ -508,7 +508,7 @@ impl TokenKind {
                 "DEFAULT COMMENT",
             ],
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
-            TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT"],
+            TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT LINE", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
@@ -1154,6 +1154,13 @@ pub struct LexState {
     pub tcl_sub_brace: bool,
     /// Tcl: command position is expected (`LS_COMMAND_EXPECTED`).
     pub tcl_command_expected: bool,
+    /// Verilog: inside a multi-line `(* ... *)` attribute.
+    pub verilog_attribute: bool,
+    /// Verilog: inside a `` `protected `` ... `` `endprotected `` region.
+    pub verilog_protected: bool,
+    /// Verilog: the next identifier follows a `.` operator (upstream `kwDot`),
+    /// so it must not be classified as a keyword.
+    pub verilog_after_dot: bool,
 }
 
 impl LexState {
@@ -1218,6 +1225,9 @@ impl LexState {
         self.tcl_line_state = TclLineState::Default;
         self.tcl_sub_brace = false;
         self.tcl_command_expected = false;
+        self.verilog_attribute = false;
+        self.verilog_protected = false;
+        self.verilog_after_dot = false;
     }
 }
 
@@ -1276,6 +1286,9 @@ pub enum LexerKind {
     /// Tcl: `#` comments, command-position keywords, variables, substitutions,
     /// braces, quoted strings, numbers and modifiers.
     Tcl,
+    /// Verilog: `//` / `//!` / `/* */` comments, strings, based numbers,
+    /// keywords/system tasks, compiler directives, attributes and operators.
+    Verilog,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1655,6 +1668,7 @@ impl Lexer {
             LexerKind::Erlang => self.tokenize_erlang(line, state),
             LexerKind::Vhdl => self.tokenize_vhdl(line, state),
             LexerKind::Tcl => self.tokenize_tcl(line, state),
+            LexerKind::Verilog => self.tokenize_verilog(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -7332,6 +7346,229 @@ impl Lexer {
         }
     }
 
+    /// Tokenize one line of Verilog following Lexilla's `LexVerilog`.
+    ///
+    /// `//` line comments (`//!` uses `COMMENT LINE BANG`), multi-line
+    /// `/* ... */` block comments, `"..."` strings with `\"` / `\'` / `\\`
+    /// escapes (an unterminated string is `STRING EOL` and does not continue),
+    /// based/decimal/exponent numbers, `instre1` / `instre2` / `type*`
+    /// keywords, `$system` tasks, backtick compiler directives, escaped
+    /// identifiers, multi-line `(* ... *)` attributes, `` `protected ``
+    /// regions, identifiers and operators.
+    fn tokenize_verilog(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let mut chars: Vec<char> = line.chars().collect();
+        while chars.last().is_some_and(|ch| matches!(*ch, '\r' | '\n')) {
+            chars.pop();
+        }
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        let mut in_block_comment = state.in_block_comment;
+        let mut in_attribute = state.verilog_attribute;
+        let mut protected = state.verilog_protected;
+        let mut after_dot = state.verilog_after_dot;
+
+        while i < n {
+            if in_block_comment {
+                match find_verilog_pair_close(&chars, i, '*', '/') {
+                    Some(end) => {
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        in_block_comment = false;
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if in_attribute {
+                match find_verilog_pair_close(&chars, i, '*', ')') {
+                    Some(end) => {
+                        tokens.push(Token::new(i, end, TokenKind::Attribute));
+                        in_attribute = false;
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Attribute));
+                        i = n;
+                    }
+                }
+                continue;
+            }
+
+            let ch = chars[i];
+            if ch.is_whitespace() {
+                i += 1;
+                continue;
+            }
+
+            // Backtick compiler directive. Upstream styles the backtick, any
+            // spaces after it and the directive word as one PREPROCESSOR run.
+            if ch == '`' {
+                let start = i;
+                let mut j = i + 1;
+                while j < n && matches!(chars[j], ' ' | '\t') {
+                    j += 1;
+                }
+                let word_start = j;
+                while j < n && is_verilog_word_char(chars[j]) {
+                    j += 1;
+                }
+                let word: String = chars[word_start..j].iter().collect();
+                tokens.push(Token::new(start, j, TokenKind::Preprocessor));
+                if word == "protected" {
+                    protected = true;
+                } else if word == "endprotected" {
+                    protected = false;
+                }
+                i = j;
+                continue;
+            }
+
+            // Inside `` `protected `` ... `` `endprotected `` upstream leaves
+            // the text in the default style and recognises only directives.
+            if protected {
+                i += 1;
+                continue;
+            }
+
+            if ch == '/' && chars.get(i + 1) == Some(&'/') {
+                let kind = if chars.get(i + 2) == Some(&'!') {
+                    TokenKind::CommentLineBang
+                } else {
+                    TokenKind::CommentLine
+                };
+                tokens.push(Token::new(i, n, kind));
+                i = n;
+                continue;
+            }
+            if ch == '/' && chars.get(i + 1) == Some(&'*') {
+                match find_verilog_pair_close(&chars, i + 2, '*', '/') {
+                    Some(end) => {
+                        tokens.push(Token::new(i, end, TokenKind::Comment));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Comment));
+                        in_block_comment = true;
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if ch == '"' {
+                let (end, closed) = scan_verilog_string(&chars, i + 1);
+                let kind = if closed {
+                    TokenKind::String
+                } else {
+                    TokenKind::StringEol
+                };
+                tokens.push(Token::new(i, end, kind));
+                i = end;
+                continue;
+            }
+            if ch == '\\' {
+                if i + 1 < n {
+                    // Escaped identifier: everything up to whitespace.
+                    let mut j = i + 1;
+                    while j < n && !chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    tokens.push(Token::new(i, j, TokenKind::Identifier));
+                    after_dot = false;
+                    i = j;
+                } else {
+                    // A trailing backslash is a line continuation upstream and
+                    // stays in the default style.
+                    i += 1;
+                }
+                continue;
+            }
+            if is_verilog_number_start(&chars, i) {
+                let end = scan_verilog_number(&chars, i);
+                tokens.push(Token::new(i, end, TokenKind::Number));
+                i = end;
+                continue;
+            }
+            if is_verilog_word_start(ch) {
+                let mut j = i + 1;
+                while j < n && is_verilog_word_char(chars[j]) && chars[j] != '.' {
+                    j += 1;
+                }
+                let word: String = chars[i..j].iter().collect();
+                let kind = if after_dot {
+                    TokenKind::Identifier
+                } else {
+                    self.classify_verilog_word(&word)
+                };
+                after_dot = false;
+                tokens.push(Token::new(i, j, kind));
+                i = j;
+                continue;
+            }
+            if ch == '(' && chars.get(i + 1) == Some(&'*') {
+                match find_verilog_pair_close(&chars, i + 2, '*', ')') {
+                    Some(end) => {
+                        tokens.push(Token::new(i, end, TokenKind::Attribute));
+                        i = end;
+                    }
+                    None => {
+                        tokens.push(Token::new(i, n, TokenKind::Attribute));
+                        in_attribute = true;
+                        i = n;
+                    }
+                }
+                continue;
+            }
+            if is_verilog_operator(ch) {
+                tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+                if ch == '.' {
+                    after_dot = true;
+                } else if ch == ';' {
+                    after_dot = false;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+
+        state.in_block_comment = in_block_comment;
+        state.verilog_attribute = in_attribute;
+        state.verilog_protected = protected;
+        state.verilog_after_dot = after_dot;
+        (tokens, state)
+    }
+
+    /// Classify a Verilog word against the language keyword classes.
+    fn classify_verilog_word(&self, word: &str) -> TokenKind {
+        if self.keywords.contains(word) {
+            TokenKind::Keyword
+        } else if self.keywords2.contains(word) {
+            TokenKind::Keyword2
+        } else if self.types.contains(word) {
+            TokenKind::Type
+        } else if self.types2.contains(word) {
+            TokenKind::Type2
+        } else if self.types3.contains(word) {
+            TokenKind::Type3
+        } else if self.types4.contains(word) {
+            TokenKind::Type4
+        } else if self.types5.contains(word) {
+            TokenKind::Type5
+        } else if self.types6.contains(word) {
+            TokenKind::Type6
+        } else if self.types7.contains(word) {
+            TokenKind::Type7
+        } else if self.types8.contains(word) {
+            TokenKind::Type8
+        } else {
+            TokenKind::Identifier
+        }
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -10090,6 +10327,155 @@ fn find_vhdl_block_comment_end(chars: &[char], start: usize) -> Option<usize> {
         j += 1;
     }
     None
+}
+
+/// Whether `ch` starts a Verilog word (upstream `IsAWordStart`: alphanumeric,
+/// `_` or `$`).
+fn is_verilog_word_start(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// Whether `ch` continues a Verilog word (upstream `IsAWordChar`: alphanumeric,
+/// `_`, `'` or `$`).
+fn is_verilog_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '\'' | '$')
+}
+
+/// Lexilla `isoperator()` plus Verilog `@` and `#`.
+fn is_verilog_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '%' | '^'
+            | '&'
+            | '*'
+            | '('
+            | ')'
+            | '-'
+            | '+'
+            | '='
+            | '|'
+            | '{'
+            | '}'
+            | '['
+            | ']'
+            | ':'
+            | ';'
+            | '<'
+            | '>'
+            | ','
+            | '/'
+            | '?'
+            | '!'
+            | '.'
+            | '~'
+            | '@'
+            | '#'
+    )
+}
+
+/// Whether a number starts at `i`: a digit, `'` (unsized based literal), or
+/// `.` followed by a digit (upstream `SCE_V_NUMBER` entry condition).
+fn is_verilog_number_start(chars: &[char], i: usize) -> bool {
+    let ch = chars[i];
+    ch.is_ascii_digit()
+        || ch == '\''
+        || (ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// Scan a Verilog number starting at `start`. Supports based literals
+/// (`8'hFF`, `4'b1010`, `'d10`, `?` digits), decimals, fractions and
+/// exponents, matching upstream's broad word-character continuation.
+fn scan_verilog_number(chars: &[char], start: usize) -> usize {
+    let n = chars.len();
+    let mut j = start;
+    if chars[j] == '\'' {
+        j += 1;
+        while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
+            j += 1;
+        }
+        return j;
+    }
+    if chars[j] == '.' {
+        j += 1;
+        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            j += 1;
+        }
+    } else {
+        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            j += 1;
+        }
+    }
+    if j < n && chars[j] == '\'' {
+        j += 1;
+        while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
+            j += 1;
+        }
+        return j;
+    }
+    if j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+        j += 1;
+        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+            j += 1;
+        }
+    }
+    if j < n && matches!(chars[j], 'e' | 'E') {
+        let mut k = j + 1;
+        if k < n && matches!(chars[k], '+' | '-') {
+            k += 1;
+        }
+        if k < n && chars[k].is_ascii_digit() {
+            k += 1;
+            while k < n && (chars[k].is_ascii_digit() || chars[k] == '_') {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
+        j += 1;
+    }
+    j
+}
+
+/// Find the first `first` + `second` pair at or after `from`, returning the
+/// index just past it.
+fn find_verilog_pair_close(
+    chars: &[char],
+    from: usize,
+    first: char,
+    second: char,
+) -> Option<usize> {
+    let n = chars.len();
+    let mut j = from;
+    while j + 1 < n {
+        if chars[j] == first && chars[j + 1] == second {
+            return Some(j + 2);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Scan a Verilog double-quoted string starting at `content_start` (just after
+/// the opening `"`). `\"`, `\'` and `\\` skip the escaped character. Returns
+/// the end index and whether the closing quote was found on this line.
+fn scan_verilog_string(chars: &[char], content_start: usize) -> (usize, bool) {
+    let n = chars.len();
+    let mut j = content_start;
+    while j < n {
+        match chars[j] {
+            '\\' => {
+                if j + 1 < n && matches!(chars[j + 1], '"' | '\'' | '\\') {
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            '"' => return (j + 1, true),
+            _ => j += 1,
+        }
+    }
+    (n, false)
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -27288,6 +27674,348 @@ mod tests {
         assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
         state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_comments_strings_and_escapes() {
+        let verilog = lexer("verilog");
+        assert_eq!(
+            lexer_kind(Language::from_name("verilog")),
+            Some(LexerKind::Verilog)
+        );
+        assert_eq!(
+            tokens_of(&verilog, "// note"),
+            vec![(TokenKind::CommentLine, "// note".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "//! doc"),
+            vec![(TokenKind::CommentLineBang, "//! doc".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "a /* c */ b"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Comment, "/* c */".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, r#""hi""#),
+            vec![(TokenKind::String, r#""hi""#.to_string())]
+        );
+        for string in [r#""a\"b""#, r#""a\'b""#, r#""a\\b""#] {
+            assert_eq!(
+                tokens_of(&verilog, string),
+                vec![(TokenKind::String, string.to_string())],
+                "{string}"
+            );
+        }
+        // Unterminated strings use STRING EOL and do not carry across lines.
+        let (tokens, state) = verilog.tokenize_line("x = \"open", LexState::default());
+        assert_eq!(
+            token_texts("x = \"open", &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::StringEol, "\"open".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_multiline_block_comment() {
+        let verilog = lexer("verilog");
+        let (tokens, state) = verilog.tokenize_line("/* open", LexState::default());
+        assert_eq!(
+            token_texts("/* open", &tokens),
+            vec![(TokenKind::Comment, "/* open".to_string())]
+        );
+        assert!(state.in_block_comment);
+
+        let line = "still comment";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Comment, line.to_string())]
+        );
+        assert!(state.in_block_comment);
+
+        let line = "close */ x = 1";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Comment, "close */".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+            ]
+        );
+        assert!(!state.in_block_comment);
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_numbers_based_decimal_and_exponent() {
+        let verilog = lexer("verilog");
+        for (line, text) in [
+            ("42", "42"),
+            ("3.14", "3.14"),
+            (".5", ".5"),
+            ("1e3", "1e3"),
+            ("1.5e-3", "1.5e-3"),
+            ("8'hFF", "8'hFF"),
+            ("4'b1010", "4'b1010"),
+            ("'d10", "'d10"),
+            ("32'sh_FF", "32'sh_FF"),
+            ("4'b10x?", "4'b10x?"),
+        ] {
+            assert_eq!(
+                tokens_of(&verilog, line),
+                vec![(TokenKind::Number, text.to_string())],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            tokens_of(&verilog, "assign x = 8'hFF;"),
+            vec![
+                (TokenKind::Keyword, "assign".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "8'hFF".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        // Unary signs stay operators, as upstream.
+        assert_eq!(
+            tokens_of(&verilog, "-3"),
+            vec![
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Number, "3".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verilog_keywords_system_tasks_and_identifiers() {
+        let verilog = lexer("verilog");
+        assert_eq!(
+            tokens_of(&verilog, "wire [7:0] data;"),
+            vec![
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Operator, "[".to_string()),
+                (TokenKind::Number, "7".to_string()),
+                (TokenKind::Operator, ":".to_string()),
+                (TokenKind::Number, "0".to_string()),
+                (TokenKind::Operator, "]".to_string()),
+                (TokenKind::Identifier, "data".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "$display(\"hi\");"),
+            vec![
+                (TokenKind::Keyword2, "$display".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::String, "\"hi\"".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "$async$and$array"),
+            vec![(TokenKind::Keyword2, "$async$and$array".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "$unknown"),
+            vec![(TokenKind::Identifier, "$unknown".to_string())]
+        );
+        // Dots split identifiers and suppress keyword lookup for the segment
+        // after the dot (upstream `kwDot` line state).
+        assert_eq!(
+            tokens_of(&verilog, "foo.end"),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+                (TokenKind::Identifier, "end".to_string()),
+            ]
+        );
+        let (tokens, state) = verilog.tokenize_line("foo.", LexState::default());
+        assert_eq!(
+            token_texts("foo.", &tokens),
+            vec![
+                (TokenKind::Identifier, "foo".to_string()),
+                (TokenKind::Operator, ".".to_string()),
+            ]
+        );
+        assert!(state.verilog_after_dot);
+        let (tokens, state) = verilog.tokenize_line("end", state);
+        assert_eq!(
+            token_texts("end", &tokens),
+            vec![(TokenKind::Identifier, "end".to_string())]
+        );
+        assert_eq!(state, LexState::default());
+
+        let mut custom = lexer("verilog");
+        custom.types.insert("mytype".to_string());
+        custom.types2.insert("mytype2".to_string());
+        assert_eq!(
+            tokens_of(&custom, "mytype mytype2"),
+            vec![
+                (TokenKind::Type, "mytype".to_string()),
+                (TokenKind::Type2, "mytype2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verilog_directives_attributes_and_operators() {
+        let verilog = lexer("verilog");
+        assert_eq!(
+            tokens_of(&verilog, "`define WIDTH 8"),
+            vec![
+                (TokenKind::Preprocessor, "`define".to_string()),
+                (TokenKind::Identifier, "WIDTH".to_string()),
+                (TokenKind::Number, "8".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "`ifdef SIM"),
+            vec![
+                (TokenKind::Preprocessor, "`ifdef".to_string()),
+                (TokenKind::Identifier, "SIM".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "` define X"),
+            vec![
+                (TokenKind::Preprocessor, "` define".to_string()),
+                (TokenKind::Identifier, "X".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "(* keep = \"true\" *)"),
+            vec![(TokenKind::Attribute, "(* keep = \"true\" *)".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&verilog, "a <= b && c @ d # f;"),
+            vec![
+                (TokenKind::Identifier, "a".to_string()),
+                (TokenKind::Operator, "<".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::Operator, "&".to_string()),
+                (TokenKind::Operator, "&".to_string()),
+                (TokenKind::Identifier, "c".to_string()),
+                (TokenKind::Operator, "@".to_string()),
+                (TokenKind::Identifier, "d".to_string()),
+                (TokenKind::Operator, "#".to_string()),
+                (TokenKind::Identifier, "f".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        // Escaped identifiers run up to whitespace.
+        assert_eq!(
+            tokens_of(&verilog, "\\foo.bar x"),
+            vec![
+                (TokenKind::Identifier, "\\foo.bar".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn verilog_multiline_attributes_and_protected_regions() {
+        let verilog = lexer("verilog");
+        let line = "(* keep";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Attribute, "(* keep".to_string())]
+        );
+        assert!(state.verilog_attribute);
+        let line = "*) wire x;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Attribute, "*)".to_string()),
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        let line = "`protected secret // hidden";
+        let (tokens, state) = verilog.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Preprocessor, "`protected".to_string())]
+        );
+        assert!(state.verilog_protected);
+        let line = "`endprotected wire x;";
+        let (tokens, state) = verilog.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Preprocessor, "`endprotected".to_string()),
+                (TokenKind::Keyword, "wire".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, ";".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn verilog_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let verilog = table.lexer("verilog").expect("verilog styles");
+        for (kind, name, color) in [
+            (TokenKind::Comment, "COMMENT", 0x008000),
+            (TokenKind::CommentLine, "COMMENT LINE", 0x008000),
+            (TokenKind::CommentLineBang, "COMMENT LINE BANG", 0x008080),
+            (TokenKind::Keyword, "INSTRUCTION WORD", 0x0000FF),
+            (TokenKind::Keyword2, "KEYWORD", 0x8000FF),
+            (TokenKind::Type, "KEYWORD", 0x8000FF),
+            (TokenKind::Number, "NUMBER", 0xFF8000),
+            (TokenKind::String, "STRING", 0x808080),
+            (TokenKind::Preprocessor, "PREPROCESSOR", 0x804000),
+            (TokenKind::Operator, "OPERATOR", 0x000080),
+            (TokenKind::Identifier, "IDENTIFIER", 0x000000),
+        ] {
+            let resolved = verilog
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+        // The bundled verilog table has no STRING EOL or ATTRIBUTE style.
+        assert!(verilog.style_for_kind(TokenKind::StringEol).is_none());
+        assert!(verilog.style_for_kind(TokenKind::Attribute).is_none());
+    }
+
+    #[test]
+    fn verilog_state_resets_for_embedded_markup() {
+        let verilog = lexer("verilog");
+        for (line, check) in [
+            ("/* open", 0),
+            ("(* attr", 1),
+            ("`protected", 2),
+            ("foo.", 3),
+        ] {
+            let (_, mut state) = verilog.tokenize_line(line, LexState::default());
+            match check {
+                0 => assert!(state.in_block_comment),
+                1 => assert!(state.verilog_attribute),
+                2 => assert!(state.verilog_protected),
+                _ => assert!(state.verilog_after_dot),
+            }
+            state.reset_embedded_code_state();
+            assert_eq!(state, LexState::default());
+        }
     }
 
     #[test]

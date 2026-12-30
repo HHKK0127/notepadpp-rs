@@ -798,6 +798,26 @@
   条件が IN_QUOTE と一致せず到達しないため出力しない。subParen は行内ローカルで
   行をまたいで保持しない。{...} のネストは上流同様に折りたたみ専用で行をまたぐ
   状態としては保持しない（引用符と ${...} のみが行をまたぐ）
+- Verilog: LexerKind::Verilog / tokenize_verilog を追加し、verilog を langs.rs の
+  KIND_OVERRIDES で割り当てる。上流 LexVerilog に従い、// 行コメント（COMMENT LINE）、
+  //! バングコメント（VHDL と共通の COMMENT LINE BANG）、/* ... */ ブロックコメント
+  （COMMENT、複数行継続）、"..." 文字列（STRING、\" / \' / \\ エスケープ）と
+  未終端文字列（STRING EOL、上流同様に次行へ継続しない）、基数付き（8'hFF / 4'b1010 /
+  'd10 / 32'sh_FF / ? 桁）・小数・指数の数値（NUMBER）、instre1 キーワード
+  （INSTRUCTION WORD）、instre2 の $display 等（KEYWORD フォールバック）と
+  type1〜type8 クラス、識別子（IDENTIFIER、. で分割しドット直後の語はキーワード判定を
+  抑止、\escaped は空白まで）、演算子（OPERATOR、1 文字ずつ）、バックチックの
+  コンパイラ指令（`define / `ifdef 等を PREPROCESSOR、直後の空白も取り込む）、
+  `protected〜`endprotected 区間（既定色）、複数行 (* ... *) 属性（Attribute）を色分けする。
+  複数行状態は LexState の in_block_comment / verilog_attribute / verilog_protected /
+  verilog_after_dot に保持し、reset_embedded_code_state でクリアする。
+  TokenKind::CommentLineBang は VHDL と共有し style_names() を COMMENT LINE BANG へ
+  解決させる（npp-ui::markdown_preview のフォールバック色も共有）。
+  残差: 上流の折りたたみ（fold）とプリプロセッサ追跡（trackPreprocessor /
+  updatePreprocessor）、keywords3〜keywords5（WORD3 / USER / COMMENT WORD）は未対応。
+  同梱 verilog 表に STRING EOL / ATTRIBUTE の WordsStyle が無いため既定色へフォールバックする。
+  属性は上流 LexVerilog では特別扱いされないが、本移植では複数行対応の Attribute として
+  トークン化する。演算子は上流同様に 1 文字ずつトークン化する
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -828,7 +848,7 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
@@ -841,6 +861,8 @@
   VHDL は折りたたみを未対応とし、1.0e-3 のような符号付き 1 桁指数を数値に含める。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
   subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
+  Verilog は折りたたみとプリプロセッサ追跡を未対応とし、STRING EOL / ATTRIBUTE の
+  専用 WordsStyle が同梱表に無いため既定色へフォールバックする。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界

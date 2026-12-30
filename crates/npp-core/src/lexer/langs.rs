@@ -41,6 +41,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("erlang", LexerKind::Erlang),
     ("vhdl", LexerKind::Vhdl),
     ("tcl", LexerKind::Tcl),
+    ("verilog", LexerKind::Verilog),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -120,6 +121,7 @@ mod tests {
         assert_eq!(explicit_kind("erlang"), Some(LexerKind::Erlang));
         assert_eq!(explicit_kind("vhdl"), Some(LexerKind::Vhdl));
         assert_eq!(explicit_kind("tcl"), Some(LexerKind::Tcl));
+        assert_eq!(explicit_kind("verilog"), Some(LexerKind::Verilog));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }
