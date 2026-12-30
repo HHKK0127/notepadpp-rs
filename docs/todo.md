@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 9374d194441baeeebdc5e0632b020f05f0afac40 -->
+<!-- hash: 67c8a5c7456f5b6951da45374b3439ba69c0ee8a -->
 
 ## todo
 
@@ -16,8 +16,8 @@
 - [ ] `  #114.051` FTPS クライアント認証で OpenSSH 秘密鍵形式に対応
 - [ ] `  #114.052` PDF 印刷で TTC/CFF/可変フォントの対応範囲を拡張
 - [ ] `  #114.053` 検索正規表現の Boost.Regex 残差（相対後方参照・相対再帰・\N{name}）を改善
-- [ ] `  #114.054` UDL マネージャの既存 UDL 編集・インポート/エクスポート対応
 - [ ] `  #114.055` エディタの太字・斜体ラン内のタブ・スペース幅計測を改善
+- [ ] `  #114.056` リモートのダウンロードをストリーミング化し 64 MiB 上限を緩和
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -534,6 +534,8 @@
   > known_hosts @revoked 対応を main へ統合 commit: 3ee744e
 - [x] `  #114.050` エディタ計測のラン境界を描画と一致させる
   > エディタ計測と描画のラン境界一致を main へ統合 commit: 4d60a95
+- [x] `  #114.054` UDL マネージャの既存 UDL 編集・インポート/エクスポート対応
+  > UDL マネージャ編集・インポート/エクスポート対応を main へ統合 commit: 0536b34
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
