@@ -59,6 +59,91 @@ impl From<std::io::Error> for UdlError {
     }
 }
 
+/// One preserved XML attribute (decoded value; re-escaped on write).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UdlXmlAttr {
+    name: String,
+    value: String,
+}
+
+/// Attributes carried by a named element (keyword class, style).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UdlNamedAttrs {
+    name: String,
+    attrs: Vec<UdlXmlAttr>,
+}
+
+/// How a token in `<Keywords name="Comments">` maps to the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlCommentMarker {
+    /// `00<comment_line>` (edited via `UdlDef::comment_line`).
+    Line,
+    /// `02<comment_start>` (edited via `UdlDef::comment_start`).
+    BlockStart,
+    /// `03<comment_end>` (edited via `UdlDef::comment_end`).
+    BlockEnd,
+    /// Any other marker such as `01` or `04-->`, kept verbatim.
+    Raw(String),
+}
+
+/// Child order/layout of `<UserLang>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlUserLangChild {
+    Settings,
+    KeywordLists,
+    Styles,
+    Raw(String),
+}
+
+/// Child order/layout of `<Settings>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlSettingsChild {
+    Global,
+    Raw(String),
+}
+
+/// Entry order/layout of `<KeywordLists>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlKeywordListsChild {
+    Comments,
+    Class(String),
+    Raw(String),
+}
+
+/// Child order/layout of `<Styles>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlStylesChild {
+    Style(String),
+    Raw(String),
+}
+
+/// Unmodeled XML retained while editing and re-writing a UDL definition.
+///
+/// Unknown attributes on modeled elements, unknown child elements (for
+/// example `<Prefix>` in `<Settings>` or `<Keywords name="Operators">` /
+/// `"Numbers"` / `"Delimiters"`), unmodeled comment markers (`01`, `04` …)
+/// and unknown direct children of `<UserLang>` are preserved in document
+/// order. Modeled fields (`name`, `ext`, keywords, comments, styles,
+/// `caseIgnored`) are still written from [`UdlDef`], so edits update those
+/// values without discarding the rest of the XML.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UdlXmlExtras {
+    userlang_attrs: Vec<UdlXmlAttr>,
+    userlang_children: Vec<UdlUserLangChild>,
+    settings_attrs: Vec<UdlXmlAttr>,
+    settings_children: Vec<UdlSettingsChild>,
+    global_attrs: Vec<UdlXmlAttr>,
+    global_children: Vec<String>,
+    keyword_lists_attrs: Vec<UdlXmlAttr>,
+    keyword_lists_children: Vec<UdlKeywordListsChild>,
+    keyword_attrs: Vec<UdlNamedAttrs>,
+    comments_attrs: Vec<UdlXmlAttr>,
+    comments_markers: Vec<UdlCommentMarker>,
+    styles_attrs: Vec<UdlXmlAttr>,
+    styles_children: Vec<UdlStylesChild>,
+    style_attrs: Vec<UdlNamedAttrs>,
+}
+
 /// One `<UserLang>` definition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UdlDef {
@@ -76,6 +161,8 @@ pub struct UdlDef {
     pub styles: Vec<StyleDef>,
     /// `caseIgnored="yes"` in `<Global>`.
     pub case_ignored: bool,
+    /// Unmodeled XML attributes/elements preserved across edits.
+    pub preserved_xml: UdlXmlExtras,
 }
 
 impl UdlDef {
@@ -148,83 +235,419 @@ impl UdlDef {
     /// can be written back and re-parsed (round-trip).
     pub fn to_xml(&self) -> String {
         let mut out = String::from("<NotepadPlus>\n");
-        out.push_str(&self.to_userlang_xml());
+        out.push_str(&self.render_userlang("  "));
+        out.push('\n');
         out.push_str("</NotepadPlus>\n");
         out
     }
 
     /// Serialize just the `<UserLang>` element (no `<NotepadPlus>` wrapper).
-    fn to_userlang_xml(&self) -> String {
+    fn render_userlang(&self, indent: &str) -> String {
+        let child_indent = format!("{indent}  ");
         let ext = self.extensions.join(" ");
         let mut out = String::new();
+        out.push_str(indent);
         out.push_str(&format!(
-            "  <UserLang name=\"{}\" ext=\"{}\" udlVersion=\"2.1\">\n",
+            "<UserLang name=\"{}\" ext=\"{}\"",
             xml_escape(&self.name),
             xml_escape(&ext)
         ));
-        // Comments: `00<line> 01<end> 02<blockstart> 03<blockend>`.
-        let mut comments = String::new();
-        if let Some(line) = &self.comment_line {
-            comments.push_str(&format!("00{line}"));
-        }
-        if let Some(start) = &self.comment_start {
-            comments.push_str(&format!(" 02{start}"));
-        }
-        if let Some(end) = &self.comment_end {
-            comments.push_str(&format!(" 03{end}"));
-        }
-        out.push_str(&format!(
-            "    <Settings>\n      <Global caseIgnored=\"{}\" />\n",
-            if self.case_ignored { "yes" } else { "no" }
-        ));
-        out.push_str(&format!(
-            "      <Keywords name=\"Comments\">{}</Keywords>\n    </Settings>\n",
-            xml_escape(&comments)
-        ));
-        out.push_str("    <KeywordLists>\n");
-        for (class, words) in &self.keywords {
-            out.push_str(&format!(
-                "      <Keywords name=\"{}\">{}</Keywords>\n",
-                xml_escape(class),
-                xml_escape(words)
-            ));
-        }
-        out.push_str("    </KeywordLists>\n");
-        if self.styles.is_empty() {
-            out.push_str("    <Styles />\n");
-        } else {
-            out.push_str("    <Styles>\n");
-            for style in &self.styles {
-                out.push_str("      <WordsStyle name=\"");
-                out.push_str(&xml_escape(&style.name));
-                out.push('"');
-                if let Some(fg) = style.fg_color {
-                    out.push_str(&format!(" fgColor=\"{:06X}\"", fg & 0xFFFFFF));
-                }
-                if let Some(bg) = style.bg_color {
-                    out.push_str(&format!(" bgColor=\"{:06X}\"", bg & 0xFFFFFF));
-                }
-                if let Some(font) = &style.font_name {
-                    out.push_str(&format!(" fontName=\"{}\"", xml_escape(font)));
-                }
-                out.push_str(&format!(" fontStyle=\"{}\"", style.font_style));
-                if let Some(size) = style.font_size {
-                    out.push_str(&format!(" fontSize=\"{size}\""));
-                }
-                out.push_str(" />\n");
+        let mut has_udl_version = false;
+        for attr in &self.preserved_xml.userlang_attrs {
+            if attr.name == "name" || attr.name == "ext" {
+                continue;
             }
-            out.push_str("    </Styles>\n");
+            if attr.name == "udlVersion" {
+                has_udl_version = true;
+            }
+            push_attr(&mut out, attr);
         }
-        out.push_str("  </UserLang>\n");
+        if !has_udl_version {
+            out.push_str(" udlVersion=\"2.1\"");
+        }
+        out.push_str(">\n");
+
+        let mut emit_settings = false;
+        let mut emit_keyword_lists = false;
+        let mut emit_styles = false;
+        if self.preserved_xml.userlang_children.is_empty() {
+            emit_settings = true;
+            emit_keyword_lists = true;
+            emit_styles = true;
+        } else {
+            for child in &self.preserved_xml.userlang_children {
+                match child {
+                    UdlUserLangChild::Settings => {
+                        self.render_settings(&mut out, &child_indent);
+                        emit_settings = true;
+                    }
+                    UdlUserLangChild::KeywordLists => {
+                        self.render_keyword_lists(&mut out, &child_indent);
+                        emit_keyword_lists = true;
+                    }
+                    UdlUserLangChild::Styles => {
+                        self.render_styles(&mut out, &child_indent);
+                        emit_styles = true;
+                    }
+                    UdlUserLangChild::Raw(raw) => push_raw_child(&mut out, &child_indent, raw),
+                }
+            }
+        }
+        if !emit_settings {
+            self.render_settings(&mut out, &child_indent);
+        }
+        if !emit_keyword_lists {
+            self.render_keyword_lists(&mut out, &child_indent);
+        }
+        if !emit_styles {
+            self.render_styles(&mut out, &child_indent);
+        }
+        out.push_str(indent);
+        out.push_str("</UserLang>");
         out
     }
+
+    fn render_settings(&self, out: &mut String, indent: &str) {
+        let child_indent = format!("{indent}  ");
+        out.push_str(indent);
+        out.push_str("<Settings");
+        for attr in &self.preserved_xml.settings_attrs {
+            push_attr(out, attr);
+        }
+        out.push_str(">\n");
+        let mut emitted_global = false;
+        if self.preserved_xml.settings_children.is_empty() {
+            self.render_global(out, &child_indent);
+            emitted_global = true;
+        } else {
+            for child in &self.preserved_xml.settings_children {
+                match child {
+                    UdlSettingsChild::Global => {
+                        self.render_global(out, &child_indent);
+                        emitted_global = true;
+                    }
+                    UdlSettingsChild::Raw(raw) => push_raw_child(out, &child_indent, raw),
+                }
+            }
+        }
+        if !emitted_global {
+            self.render_global(out, &child_indent);
+        }
+        out.push_str(indent);
+        out.push_str("</Settings>\n");
+    }
+
+    fn render_global(&self, out: &mut String, indent: &str) {
+        out.push_str(indent);
+        out.push_str(&format!(
+            "<Global caseIgnored=\"{}\"",
+            if self.case_ignored { "yes" } else { "no" }
+        ));
+        for attr in &self.preserved_xml.global_attrs {
+            if attr.name == "caseIgnored" {
+                continue;
+            }
+            push_attr(out, attr);
+        }
+        if self.preserved_xml.global_children.is_empty() {
+            out.push_str(" />\n");
+        } else {
+            let child_indent = format!("{indent}  ");
+            out.push_str(">\n");
+            for raw in &self.preserved_xml.global_children {
+                push_raw_child(out, &child_indent, raw);
+            }
+            out.push_str(indent);
+            out.push_str("</Global>\n");
+        }
+    }
+
+    fn render_keyword_lists(&self, out: &mut String, indent: &str) {
+        let child_indent = format!("{indent}  ");
+        out.push_str(indent);
+        out.push_str("<KeywordLists");
+        for attr in &self.preserved_xml.keyword_lists_attrs {
+            push_attr(out, attr);
+        }
+        out.push_str(">\n");
+
+        let mut used_keywords = vec![false; self.keywords.len()];
+        let mut used_attrs = vec![false; self.preserved_xml.keyword_attrs.len()];
+        let layout = &self.preserved_xml.keyword_lists_children;
+        if layout.is_empty() {
+            self.render_comments_keyword(out, &child_indent);
+            for (class, words) in &self.keywords {
+                self.render_keyword_class(out, &child_indent, class, words, &mut used_attrs);
+            }
+        } else {
+            for child in layout {
+                match child {
+                    UdlKeywordListsChild::Comments => {
+                        self.render_comments_keyword(out, &child_indent);
+                    }
+                    UdlKeywordListsChild::Class(name) => {
+                        if let Some((index, (class, words))) = self
+                            .keywords
+                            .iter()
+                            .enumerate()
+                            .find(|(i, (class, _))| !used_keywords[*i] && class == name)
+                        {
+                            used_keywords[index] = true;
+                            self.render_keyword_class(
+                                out,
+                                &child_indent,
+                                class,
+                                words,
+                                &mut used_attrs,
+                            );
+                        } else if let Some((index, (class, words))) =
+                            self.keywords.iter().enumerate().find(|(i, (class, _))| {
+                                !used_keywords[*i] && class.eq_ignore_ascii_case(name)
+                            })
+                        {
+                            used_keywords[index] = true;
+                            self.render_keyword_class(
+                                out,
+                                &child_indent,
+                                class,
+                                words,
+                                &mut used_attrs,
+                            );
+                        }
+                    }
+                    UdlKeywordListsChild::Raw(raw) => push_raw_child(out, &child_indent, raw),
+                }
+            }
+            // Comments may be absent from a minimal layout; keep the canonical slot.
+            if !layout
+                .iter()
+                .any(|child| matches!(child, UdlKeywordListsChild::Comments))
+            {
+                self.render_comments_keyword(out, &child_indent);
+            }
+            for (index, (class, words)) in self.keywords.iter().enumerate() {
+                if !used_keywords[index] {
+                    used_keywords[index] = true;
+                    self.render_keyword_class(out, &child_indent, class, words, &mut used_attrs);
+                }
+            }
+        }
+        out.push_str(indent);
+        out.push_str("</KeywordLists>\n");
+    }
+
+    fn render_comments_keyword(&self, out: &mut String, indent: &str) {
+        out.push_str(indent);
+        out.push_str("<Keywords name=\"Comments\"");
+        for attr in &self.preserved_xml.comments_attrs {
+            if attr.name == "name" {
+                continue;
+            }
+            push_attr(out, attr);
+        }
+        out.push('>');
+        out.push_str(&xml_escape(&self.comments_text()));
+        out.push_str("</Keywords>\n");
+    }
+
+    fn comments_text(&self) -> String {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut has_line = false;
+        let mut has_block_start = false;
+        let mut has_block_end = false;
+        for marker in &self.preserved_xml.comments_markers {
+            match marker {
+                UdlCommentMarker::Line => {
+                    has_line = true;
+                    if let Some(line) = &self.comment_line {
+                        tokens.push(format!("00{line}"));
+                    }
+                }
+                UdlCommentMarker::BlockStart => {
+                    has_block_start = true;
+                    if let Some(start) = &self.comment_start {
+                        tokens.push(format!("02{start}"));
+                    }
+                }
+                UdlCommentMarker::BlockEnd => {
+                    has_block_end = true;
+                    if let Some(end) = &self.comment_end {
+                        tokens.push(format!("03{end}"));
+                    }
+                }
+                UdlCommentMarker::Raw(raw) => tokens.push(raw.clone()),
+            }
+        }
+        if !has_line && let Some(line) = &self.comment_line {
+            tokens.push(format!("00{line}"));
+        }
+        if !has_block_start && let Some(start) = &self.comment_start {
+            tokens.push(format!("02{start}"));
+        }
+        if !has_block_end && let Some(end) = &self.comment_end {
+            tokens.push(format!("03{end}"));
+        }
+        tokens.join(" ")
+    }
+
+    fn render_keyword_class(
+        &self,
+        out: &mut String,
+        indent: &str,
+        class: &str,
+        words: &str,
+        used_attrs: &mut [bool],
+    ) {
+        out.push_str(indent);
+        out.push_str("<Keywords name=\"");
+        out.push_str(&xml_escape(class));
+        out.push('"');
+        if let Some(index) = self
+            .preserved_xml
+            .keyword_attrs
+            .iter()
+            .enumerate()
+            .find(|(i, entry)| !used_attrs[*i] && entry.name == class)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.preserved_xml
+                    .keyword_attrs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, entry)| !used_attrs[*i] && entry.name.eq_ignore_ascii_case(class))
+                    .map(|(i, _)| i)
+            })
+        {
+            used_attrs[index] = true;
+            for attr in &self.preserved_xml.keyword_attrs[index].attrs {
+                if attr.name == "name" {
+                    continue;
+                }
+                push_attr(out, attr);
+            }
+        }
+        out.push('>');
+        out.push_str(&xml_escape(words));
+        out.push_str("</Keywords>\n");
+    }
+
+    fn render_styles(&self, out: &mut String, indent: &str) {
+        let child_indent = format!("{indent}  ");
+        out.push_str(indent);
+        out.push_str("<Styles");
+        for attr in &self.preserved_xml.styles_attrs {
+            push_attr(out, attr);
+        }
+        let layout = &self.preserved_xml.styles_children;
+        let has_raw_children = layout
+            .iter()
+            .any(|child| matches!(child, UdlStylesChild::Raw(_)));
+        if self.styles.is_empty() && !has_raw_children {
+            out.push_str(" />\n");
+            return;
+        }
+        out.push_str(">\n");
+
+        let mut used_styles = vec![false; self.styles.len()];
+        let mut used_attrs = vec![false; self.preserved_xml.style_attrs.len()];
+        if layout.is_empty() {
+            for (index, style) in self.styles.iter().enumerate() {
+                used_styles[index] = true;
+                self.render_words_style(out, &child_indent, style, &mut used_attrs);
+            }
+        } else {
+            for child in layout {
+                match child {
+                    UdlStylesChild::Style(name) => {
+                        if let Some((index, style)) = self
+                            .styles
+                            .iter()
+                            .enumerate()
+                            .find(|(i, style)| !used_styles[*i] && style.name == *name)
+                        {
+                            used_styles[index] = true;
+                            self.render_words_style(out, &child_indent, style, &mut used_attrs);
+                        }
+                    }
+                    UdlStylesChild::Raw(raw) => push_raw_child(out, &child_indent, raw),
+                }
+            }
+            for (index, style) in self.styles.iter().enumerate() {
+                if !used_styles[index] {
+                    used_styles[index] = true;
+                    self.render_words_style(out, &child_indent, style, &mut used_attrs);
+                }
+            }
+        }
+        out.push_str(indent);
+        out.push_str("</Styles>\n");
+    }
+
+    fn render_words_style(
+        &self,
+        out: &mut String,
+        indent: &str,
+        style: &StyleDef,
+        used_attrs: &mut [bool],
+    ) {
+        out.push_str(indent);
+        out.push_str(&format!("<WordsStyle name=\"{}\"", xml_escape(&style.name)));
+        if let Some(fg) = style.fg_color {
+            out.push_str(&format!(" fgColor=\"{:06X}\"", fg & 0xFFFFFF));
+        }
+        if let Some(bg) = style.bg_color {
+            out.push_str(&format!(" bgColor=\"{:06X}\"", bg & 0xFFFFFF));
+        }
+        if let Some(font) = &style.font_name {
+            out.push_str(&format!(" fontName=\"{}\"", xml_escape(font)));
+        }
+        out.push_str(&format!(" fontStyle=\"{}\"", style.font_style));
+        if let Some(size) = style.font_size {
+            out.push_str(&format!(" fontSize=\"{size}\""));
+        }
+        if let Some(index) = self
+            .preserved_xml
+            .style_attrs
+            .iter()
+            .enumerate()
+            .find(|(i, entry)| !used_attrs[*i] && entry.name == style.name)
+            .map(|(i, _)| i)
+        {
+            used_attrs[index] = true;
+            for attr in &self.preserved_xml.style_attrs[index].attrs {
+                if matches!(
+                    attr.name.as_str(),
+                    "name" | "fgColor" | "bgColor" | "fontName" | "fontStyle" | "fontSize"
+                ) {
+                    continue;
+                }
+                push_attr(out, attr);
+            }
+        }
+        out.push_str(" />\n");
+    }
+}
+
+fn push_attr(out: &mut String, attr: &UdlXmlAttr) {
+    out.push(' ');
+    out.push_str(&attr.name);
+    out.push_str("=\"");
+    out.push_str(&xml_escape(&attr.value));
+    out.push('"');
+}
+
+fn push_raw_child(out: &mut String, indent: &str, raw: &str) {
+    out.push_str(indent);
+    out.push_str(raw);
+    out.push('\n');
 }
 
 /// Serialize several definitions into one valid `userDefineLang.xml` document.
 pub fn defs_to_xml(defs: &[UdlDef]) -> String {
     let mut out = String::from("<NotepadPlus>\n");
     for def in defs {
-        out.push_str(&def.to_userlang_xml());
+        out.push_str(&def.render_userlang("  "));
+        out.push('\n');
     }
     out.push_str("</NotepadPlus>\n");
     out
@@ -335,15 +758,13 @@ impl UdlTable {
 
     fn update_udl_in_dir(dir: &Path, old_name: &str, def: &UdlDef) -> Result<PathBuf, UdlError> {
         def.validate()?;
-        let sources = read_udl_sources(dir);
-        if !sources
-            .iter()
-            .any(|(_, defs)| defs.iter().any(|d| d.name == old_name))
-        {
+        let mut docs = read_udl_documents(dir);
+        let Some(primary_index) = docs.iter().position(|(_, doc)| doc.has_name(old_name)) else {
             return Err(UdlError::NotFound(old_name.to_string()));
-        }
-        for (_, defs) in &sources {
-            if defs
+        };
+        for (_, doc) in &docs {
+            if doc
+                .defs()
                 .iter()
                 .any(|d| d.name == def.name && d.name != old_name)
             {
@@ -351,42 +772,50 @@ impl UdlTable {
             }
         }
         let main_path = dir.join("userDefineLang.xml");
-        let primary_is_main = sources
-            .iter()
-            .find(|(_, defs)| defs.iter().any(|d| d.name == old_name))
-            .is_some_and(|(path, _)| path == &main_path);
+        let primary_is_main = docs[primary_index].0 == main_path;
         if old_name == def.name || primary_is_main {
-            return replace_udl_in_sources(&sources, &main_path, old_name, def);
+            let primary_path = docs[primary_index].0.clone();
+            docs[primary_index].1.replace_named_dedup(old_name, def);
+            write_udl_document(&primary_path, &docs[primary_index].1, primary_is_main)?;
+            for (index, (path, doc)) in docs.iter_mut().enumerate() {
+                if index == primary_index {
+                    continue;
+                }
+                if doc.remove_named(old_name) > 0 {
+                    write_udl_document(path, doc, *path == main_path)?;
+                }
+            }
+            return Ok(primary_path);
         }
 
         // Rename inside `udl/`: write the renamed definition to a safe
         // canonical path (unique suffix if an unrelated file is in the way),
         // then drop the old definition from its source files.
-        let old_paths: Vec<PathBuf> = sources
+        let old_paths: Vec<PathBuf> = docs
             .iter()
-            .filter(|(_, defs)| defs.iter().any(|d| d.name == old_name))
+            .filter(|(_, doc)| doc.has_name(old_name))
             .map(|(path, _)| path.clone())
             .collect();
         let target = unique_udl_path(dir, &def.name, &old_paths);
-        let mut target_defs = Vec::new();
-        for (path, defs) in &sources {
-            if path == &target {
-                target_defs.extend(defs.iter().filter(|d| d.name != old_name).cloned());
-            }
-        }
-        target_defs.push(def.clone());
+        let mut target_doc = docs
+            .iter()
+            .find(|(path, _)| path == &target)
+            .map(|(_, doc)| {
+                let mut existing = doc.clone();
+                existing.remove_named(old_name);
+                existing
+            })
+            .unwrap_or_else(|| docs[primary_index].1.clone_without_defs());
+        target_doc.push_def(def.clone());
         std::fs::create_dir_all(dir.join("udl"))?;
-        write_udl_source(&target, &target_defs, false)?;
-        for (path, defs) in &sources {
-            if path == &target || !defs.iter().any(|d| d.name == old_name) {
+        write_udl_document(&target, &target_doc, false)?;
+        for (path, doc) in docs.iter_mut() {
+            if path == &target {
                 continue;
             }
-            let remaining: Vec<UdlDef> = defs
-                .iter()
-                .filter(|d| d.name != old_name)
-                .cloned()
-                .collect();
-            write_udl_source(path, &remaining, path == &main_path)?;
+            if doc.remove_named(old_name) > 0 {
+                write_udl_document(path, doc, *path == main_path)?;
+            }
         }
         Ok(target)
     }
@@ -405,13 +834,18 @@ impl UdlTable {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let defs = UdlDef::parse(&text);
-            let total = defs.len();
-            let remaining: Vec<UdlDef> = defs.into_iter().filter(|d| d.name != name).collect();
-            if remaining.len() == total {
+            let Ok(mut doc) = parse_udl_document(&text, false) else {
+                continue;
+            };
+            if doc.remove_named(name) == 0 {
                 continue;
             }
-            write_udl_source(&path, &remaining, path == dir.join("userDefineLang.xml"))?;
+            let is_main = path == dir.join("userDefineLang.xml");
+            if !is_main && doc.defs().is_empty() {
+                std::fs::remove_file(&path)?;
+            } else {
+                crate::atomic::atomic_write_private_str(&path, &doc.render())?;
+            }
             changed += 1;
         }
         Ok(changed)
@@ -490,76 +924,30 @@ fn udl_source_paths(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Read existing UDL source files, skipping unreadable or definition-less
-/// files.
-fn read_udl_sources(dir: &Path) -> Vec<(PathBuf, Vec<UdlDef>)> {
+/// Read existing UDL source files as documents so root-level metadata and
+/// foreign siblings survive rewriting.
+fn read_udl_documents(dir: &Path) -> Vec<(PathBuf, UdlDocument)> {
     let mut sources = Vec::new();
     for path in udl_source_paths(dir) {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let defs = UdlDef::parse(&text);
-        if !defs.is_empty() {
-            sources.push((path, defs));
-        }
+        let Ok(doc) = parse_udl_document(&text, false) else {
+            continue;
+        };
+        sources.push((path, doc));
     }
     sources
 }
 
-/// Write `defs` to one source file; an empty individual file is removed and
-/// an empty `userDefineLang.xml` keeps an empty root document.
-fn write_udl_source(path: &Path, defs: &[UdlDef], is_main: bool) -> std::io::Result<()> {
-    if defs.is_empty() {
-        if is_main {
-            crate::atomic::atomic_write_private_str(path, "<NotepadPlus>\n</NotepadPlus>\n")
-        } else {
-            std::fs::remove_file(path)
-        }
-    } else if !is_main && defs.len() == 1 {
-        crate::atomic::atomic_write_private_str(path, &defs[0].to_xml())
+/// Write one source document; an empty individual file is removed and an
+/// empty `userDefineLang.xml` keeps its root (and any preserved foreign XML).
+fn write_udl_document(path: &Path, doc: &UdlDocument, is_main: bool) -> std::io::Result<()> {
+    if doc.defs().is_empty() && !is_main {
+        std::fs::remove_file(path)
     } else {
-        crate::atomic::atomic_write_private_str(path, &defs_to_xml(defs))
+        crate::atomic::atomic_write_private_str(path, &doc.render())
     }
-}
-
-/// Replace `old_name` in the first source containing it (dropping duplicates
-/// from later sources) without moving the primary file.
-fn replace_udl_in_sources(
-    sources: &[(PathBuf, Vec<UdlDef>)],
-    main_path: &Path,
-    old_name: &str,
-    def: &UdlDef,
-) -> Result<PathBuf, UdlError> {
-    let mut primary: Option<PathBuf> = None;
-    for (path, defs) in sources {
-        if !defs.iter().any(|d| d.name == old_name) {
-            continue;
-        }
-        if primary.is_none() {
-            let mut replaced = false;
-            let mut updated = Vec::with_capacity(defs.len());
-            for d in defs {
-                if d.name == old_name {
-                    if !replaced {
-                        updated.push(def.clone());
-                        replaced = true;
-                    }
-                } else {
-                    updated.push(d.clone());
-                }
-            }
-            write_udl_source(path, &updated, path == main_path)?;
-            primary = Some(path.clone());
-        } else {
-            let remaining: Vec<UdlDef> = defs
-                .iter()
-                .filter(|d| d.name != old_name)
-                .cloned()
-                .collect();
-            write_udl_source(path, &remaining, path == main_path)?;
-        }
-    }
-    Ok(primary.expect("caller verified old_name exists"))
 }
 
 /// Pick `<dir>/udl/<sanitized name>.xml`, appending `-2`, `-3`, … when an
@@ -603,155 +991,631 @@ fn sanitize_file_name(name: &str) -> String {
     }
 }
 
-fn parse_udl_xml(xml: &str, strict: bool) -> Result<Vec<UdlDef>, UdlError> {
-    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut defs: Vec<UdlDef> = Vec::new();
-    let mut current: Option<UdlDef> = None;
-    let mut keyword_name: Option<String> = None;
-    let mut keyword_text = String::new();
-    let mut saw_root = false;
-    let mut root_closed = false;
-    let mut depth = 0usize;
+/// One parsed UDL XML document, retaining root-level metadata (XML
+/// declaration/comments, `<NotepadPlus>` attributes and foreign siblings such
+/// as `<LexerType>`) so in-place updates do not discard them.
+#[derive(Debug, Clone, Default)]
+struct UdlDocument {
+    had_bom: bool,
+    prefix: String,
+    root_attrs: Vec<UdlXmlAttr>,
+    items: Vec<UdlDocItem>,
+    suffix: String,
+    root_started: bool,
+}
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if strict {
-                    if !saw_root {
-                        if e.local_name().as_ref() != b"NotepadPlus" {
-                            return Err(UdlError::InvalidXml(
-                                "root element must be <NotepadPlus>".to_string(),
-                            ));
-                        }
-                        saw_root = true;
-                    } else if root_closed {
-                        return Err(UdlError::InvalidXml(
-                            "unexpected element after </NotepadPlus>".to_string(),
-                        ));
-                    }
-                    depth += 1;
-                }
-                match e.local_name().as_ref() {
-                    b"UserLang" => current = Some(udl_from_element(&e)),
-                    b"Global" => {
-                        if let Some(def) = current.as_mut() {
-                            def.case_ignored =
-                                xml_attr(&e, b"caseIgnored").eq_ignore_ascii_case("yes");
-                        }
-                    }
-                    b"Keywords" => {
-                        keyword_name = Some(xml_attr(&e, b"name"));
-                        keyword_text.clear();
-                    }
-                    _ => {}
-                }
+#[derive(Debug, Clone)]
+enum UdlDocItem {
+    Def(Box<UdlDef>),
+    Raw(String),
+}
+
+impl UdlDocument {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn defs(&self) -> Vec<&UdlDef> {
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                UdlDocItem::Def(def) => Some(def.as_ref()),
+                UdlDocItem::Raw(_) => None,
+            })
+            .collect()
+    }
+
+    fn into_defs(self) -> Vec<UdlDef> {
+        self.items
+            .into_iter()
+            .filter_map(|item| match item {
+                UdlDocItem::Def(def) => Some(*def),
+                UdlDocItem::Raw(_) => None,
+            })
+            .collect()
+    }
+
+    fn has_name(&self, name: &str) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, UdlDocItem::Def(def) if def.name == name))
+    }
+
+    fn push_def(&mut self, def: UdlDef) {
+        self.items.push(UdlDocItem::Def(Box::new(def)));
+    }
+
+    /// Root-level metadata/foreign siblings to reuse when a single-definition
+    /// file is renamed to a new path.
+    fn clone_without_defs(&self) -> Self {
+        if self.defs().len() != 1 {
+            return Self::new();
+        }
+        let mut items = Vec::new();
+        for item in &self.items {
+            if let UdlDocItem::Raw(raw) = item {
+                items.push(UdlDocItem::Raw(raw.clone()));
             }
-            Ok(Event::Empty(e)) => {
-                if strict {
-                    if !saw_root {
-                        if e.local_name().as_ref() != b"NotepadPlus" {
-                            return Err(UdlError::InvalidXml(
-                                "root element must be <NotepadPlus>".to_string(),
-                            ));
-                        }
-                        saw_root = true;
-                        root_closed = true;
-                    } else if root_closed {
-                        return Err(UdlError::InvalidXml(
-                            "unexpected element after </NotepadPlus>".to_string(),
-                        ));
-                    }
-                }
-                match e.local_name().as_ref() {
-                    b"UserLang" => defs.push(udl_from_element(&e)),
-                    b"WordsStyle" => {
-                        if let Some(def) = current.as_mut() {
-                            def.styles.push(parse_style(&e));
-                        }
-                    }
-                    b"Global" => {
-                        if let Some(def) = current.as_mut() {
-                            def.case_ignored =
-                                xml_attr(&e, b"caseIgnored").eq_ignore_ascii_case("yes");
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Text(e)) => {
-                if keyword_name.is_some() {
-                    let raw = e.decode().unwrap_or_default();
-                    keyword_text.push_str(&raw);
-                }
-            }
-            Ok(Event::GeneralRef(e)) => {
-                if keyword_name.is_some() {
-                    keyword_text.push_str(&resolve_general_ref(&e));
-                }
-            }
-            Ok(Event::CData(e)) => {
-                if keyword_name.is_some() {
-                    let raw = e.decode().unwrap_or_default();
-                    keyword_text.push_str(&raw);
-                }
-            }
-            Ok(Event::End(e)) => {
-                if strict {
-                    if depth == 0 {
-                        return Err(UdlError::InvalidXml(
-                            "unexpected closing element".to_string(),
-                        ));
-                    }
-                    depth -= 1;
-                    if depth == 0 {
-                        root_closed = true;
-                    }
-                }
-                match e.local_name().as_ref() {
-                    b"Keywords" => {
-                        if let (Some(def), Some(name)) = (current.as_mut(), keyword_name.take()) {
-                            apply_keyword_text(def, &name, keyword_text.trim());
-                        }
-                        keyword_text.clear();
-                    }
-                    b"UserLang" => {
-                        if let Some(def) = current.take() {
-                            defs.push(def);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                if strict {
-                    return Err(UdlError::InvalidXml(e.to_string()));
-                }
-                break;
-            }
-            _ => {}
+        }
+        Self {
+            had_bom: self.had_bom,
+            prefix: self.prefix.clone(),
+            root_attrs: self.root_attrs.clone(),
+            items,
+            suffix: self.suffix.clone(),
+            root_started: self.root_started,
         }
     }
-    if strict {
-        if !saw_root {
-            return Err(UdlError::InvalidXml(
-                "missing <NotepadPlus> root element".to_string(),
-            ));
+
+    fn remove_named(&mut self, name: &str) -> usize {
+        let before = self
+            .items
+            .iter()
+            .filter(|item| matches!(item, UdlDocItem::Def(def) if def.name == name))
+            .count();
+        self.items
+            .retain(|item| !matches!(item, UdlDocItem::Def(def) if def.name == name));
+        before
+    }
+
+    /// Replace the first definition named `old_name` with `def` and drop any
+    /// duplicate definitions of `old_name` in this document.
+    fn replace_named_dedup(&mut self, old_name: &str, def: &UdlDef) -> bool {
+        let mut replaced = false;
+        let mut new_items = Vec::with_capacity(self.items.len());
+        for item in self.items.drain(..) {
+            match item {
+                UdlDocItem::Def(existing) if existing.name == old_name => {
+                    if !replaced {
+                        new_items.push(UdlDocItem::Def(Box::new(def.clone())));
+                        replaced = true;
+                    }
+                }
+                other => new_items.push(other),
+            }
         }
-        if !root_closed || depth != 0 {
-            return Err(UdlError::InvalidXml(
-                "unclosed element in <NotepadPlus>".to_string(),
-            ));
+        self.items = new_items;
+        replaced
+    }
+
+    fn render(&self) -> String {
+        let mut out = String::new();
+        if self.had_bom {
+            out.push('\u{feff}');
+        }
+        out.push_str(&self.prefix);
+        out.push_str("<NotepadPlus");
+        for attr in &self.root_attrs {
+            push_attr(&mut out, attr);
+        }
+        out.push_str(">\n");
+        for item in &self.items {
+            match item {
+                UdlDocItem::Def(def) => {
+                    out.push_str(&def.render_userlang("    "));
+                    out.push('\n');
+                }
+                UdlDocItem::Raw(raw) => push_raw_child(&mut out, "    ", raw),
+            }
+        }
+        out.push_str("</NotepadPlus>");
+        if self.suffix.is_empty() {
+            out.push('\n');
+        } else {
+            out.push_str(&self.suffix);
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+enum UdlParseCtx {
+    Root,
+    UserLang,
+    Settings,
+    Global,
+    KeywordLists,
+    Keywords {
+        name: String,
+        attrs: Vec<UdlXmlAttr>,
+        text: String,
+        start: usize,
+    },
+    Styles,
+    WordsStyle,
+    Raw {
+        start: usize,
+        depth: usize,
+    },
+}
+
+struct UdlParser<'a> {
+    xml: &'a str,
+    strict: bool,
+    doc: UdlDocument,
+    current: Option<UdlDef>,
+    stack: Vec<UdlParseCtx>,
+    saw_root: bool,
+    root_closed: bool,
+    root_ended: bool,
+    depth: usize,
+}
+
+impl<'a> UdlParser<'a> {
+    fn parse(mut self) -> Result<UdlDocument, UdlError> {
+        let mut reader = Reader::from_str(self.xml);
+        reader.config_mut().trim_text(false);
+        let mut last_end = 0usize;
+        loop {
+            let event_start = last_end;
+            let event = reader.read_event();
+            let event_end = reader.buffer_position() as usize;
+            last_end = event_end;
+            match event {
+                Ok(Event::Start(e)) => {
+                    if self.strict {
+                        if !self.saw_root {
+                            if e.local_name().as_ref() != b"NotepadPlus" {
+                                return Err(UdlError::InvalidXml(
+                                    "root element must be <NotepadPlus>".to_string(),
+                                ));
+                            }
+                            self.saw_root = true;
+                        } else if self.root_closed {
+                            return Err(UdlError::InvalidXml(
+                                "unexpected element after </NotepadPlus>".to_string(),
+                            ));
+                        }
+                        self.depth += 1;
+                    }
+                    self.handle_start(&e, event_start);
+                }
+                Ok(Event::Empty(e)) => {
+                    if self.strict {
+                        if !self.saw_root {
+                            if e.local_name().as_ref() != b"NotepadPlus" {
+                                return Err(UdlError::InvalidXml(
+                                    "root element must be <NotepadPlus>".to_string(),
+                                ));
+                            }
+                            self.saw_root = true;
+                            self.root_closed = true;
+                        } else if self.root_closed {
+                            return Err(UdlError::InvalidXml(
+                                "unexpected element after </NotepadPlus>".to_string(),
+                            ));
+                        }
+                    }
+                    self.handle_empty(&e, event_start, event_end);
+                }
+                Ok(Event::Text(e)) => {
+                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
+                        let raw = e.decode().unwrap_or_default();
+                        text.push_str(&raw);
+                    } else if self.stack.is_empty() && self.root_ended {
+                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                    } else if matches!(self.stack.last(), Some(UdlParseCtx::Root)) {
+                        let raw = &self.xml[event_start..event_end];
+                        if !raw.trim().is_empty() {
+                            self.attach_raw(raw.to_string());
+                        }
+                    }
+                }
+                Ok(Event::GeneralRef(e)) => {
+                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
+                        text.push_str(&resolve_general_ref(&e));
+                    } else if self.stack.is_empty() && self.root_ended {
+                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
+                        let raw = e.decode().unwrap_or_default();
+                        text.push_str(&raw);
+                    } else if self.stack.is_empty() && self.root_ended {
+                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                    } else if !matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
+                        self.attach_raw(self.xml[event_start..event_end].to_string());
+                    }
+                }
+                Ok(Event::Comment(_))
+                | Ok(Event::Decl(_))
+                | Ok(Event::PI(_))
+                | Ok(Event::DocType(_)) => {
+                    if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
+                        // Included in the enclosing raw element slice.
+                    } else if self.stack.is_empty() && self.root_ended {
+                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                    } else if self.stack.is_empty() {
+                        // Part of the document prefix captured at root start.
+                    } else {
+                        self.attach_raw(self.xml[event_start..event_end].to_string());
+                    }
+                }
+                Ok(Event::End(_)) => {
+                    if self.strict {
+                        if self.depth == 0 {
+                            return Err(UdlError::InvalidXml(
+                                "unexpected closing element".to_string(),
+                            ));
+                        }
+                        self.depth -= 1;
+                        if self.depth == 0 {
+                            self.root_closed = true;
+                        }
+                    }
+                    self.handle_end(event_end);
+                }
+                Ok(Event::Eof) => break,
+                Err(e) => {
+                    if self.strict {
+                        return Err(UdlError::InvalidXml(e.to_string()));
+                    }
+                    break;
+                }
+            }
+        }
+        if self.strict {
+            if !self.saw_root {
+                return Err(UdlError::InvalidXml(
+                    "missing <NotepadPlus> root element".to_string(),
+                ));
+            }
+            if !self.root_closed || self.depth != 0 {
+                return Err(UdlError::InvalidXml(
+                    "unclosed element in <NotepadPlus>".to_string(),
+                ));
+            }
+        }
+        Ok(self.doc)
+    }
+
+    fn handle_start(&mut self, e: &quick_xml::events::BytesStart<'_>, start: usize) {
+        if let Some(UdlParseCtx::Raw { depth, .. }) = self.stack.last_mut() {
+            *depth += 1;
+            return;
+        }
+        let name = e.local_name();
+        let local = name.as_ref();
+        if local == b"NotepadPlus" && self.stack.is_empty() && !self.doc.root_started {
+            self.doc.root_started = true;
+            self.doc.prefix = self.xml[..start].to_string();
+            self.doc.root_attrs = raw_attrs(e, &[]);
+            self.stack.push(UdlParseCtx::Root);
+            return;
+        }
+        match local {
+            b"UserLang" if matches!(self.stack.last(), Some(UdlParseCtx::Root) | None) => {
+                self.current = Some(udl_from_element(e));
+                self.stack.push(UdlParseCtx::UserLang);
+            }
+            b"Settings" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.settings_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::Settings);
+                }
+                self.stack.push(UdlParseCtx::Settings);
+            }
+            b"Global" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.case_ignored = xml_attr(e, b"caseIgnored").eq_ignore_ascii_case("yes");
+                    def.preserved_xml.global_attrs = raw_attrs(e, &["caseIgnored"]);
+                    def.preserved_xml
+                        .settings_children
+                        .push(UdlSettingsChild::Global);
+                }
+                self.stack.push(UdlParseCtx::Global);
+            }
+            b"KeywordLists" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.keyword_lists_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::KeywordLists);
+                }
+                self.stack.push(UdlParseCtx::KeywordLists);
+            }
+            b"Keywords" if matches!(self.stack.last(), Some(UdlParseCtx::KeywordLists)) => {
+                let name = xml_attr(e, b"name");
+                let attrs = raw_attrs(e, &["name"]);
+                self.stack.push(UdlParseCtx::Keywords {
+                    name,
+                    attrs,
+                    text: String::new(),
+                    start,
+                });
+            }
+            b"Styles" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.styles_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::Styles);
+                }
+                self.stack.push(UdlParseCtx::Styles);
+            }
+            b"WordsStyle" if matches!(self.stack.last(), Some(UdlParseCtx::Styles)) => {
+                if let Some(def) = self.current.as_mut() {
+                    let (style, attrs) = parse_style_with_attrs(e);
+                    def.preserved_xml
+                        .styles_children
+                        .push(UdlStylesChild::Style(style.name.clone()));
+                    def.preserved_xml.style_attrs.push(UdlNamedAttrs {
+                        name: style.name.clone(),
+                        attrs,
+                    });
+                    def.styles.push(style);
+                }
+                self.stack.push(UdlParseCtx::WordsStyle);
+            }
+            _ => {
+                self.stack.push(UdlParseCtx::Raw { start, depth: 0 });
+            }
         }
     }
-    Ok(defs)
+
+    fn handle_empty(&mut self, e: &quick_xml::events::BytesStart<'_>, start: usize, end: usize) {
+        if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
+            return;
+        }
+        let name = e.local_name();
+        let local = name.as_ref();
+        if local == b"NotepadPlus" && self.stack.is_empty() && !self.doc.root_started {
+            self.doc.root_started = true;
+            self.doc.prefix = self.xml[..start].to_string();
+            self.doc.root_attrs = raw_attrs(e, &[]);
+            self.root_ended = true;
+            return;
+        }
+        match local {
+            b"UserLang" if matches!(self.stack.last(), Some(UdlParseCtx::Root) | None) => {
+                let def = udl_from_element(e);
+                self.doc.items.push(UdlDocItem::Def(Box::new(def)));
+            }
+            b"Settings" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.settings_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::Settings);
+                }
+            }
+            b"Global" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.case_ignored = xml_attr(e, b"caseIgnored").eq_ignore_ascii_case("yes");
+                    def.preserved_xml.global_attrs = raw_attrs(e, &["caseIgnored"]);
+                    def.preserved_xml
+                        .settings_children
+                        .push(UdlSettingsChild::Global);
+                }
+            }
+            b"KeywordLists" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.keyword_lists_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::KeywordLists);
+                }
+            }
+            b"Keywords" if matches!(self.stack.last(), Some(UdlParseCtx::KeywordLists)) => {
+                let name = xml_attr(e, b"name");
+                let attrs = raw_attrs(e, &["name"]);
+                let raw = self.xml[start..end].to_string();
+                self.finish_keywords(name, attrs, String::new(), raw);
+            }
+            b"Styles" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.styles_attrs = raw_attrs(e, &[]);
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::Styles);
+                }
+            }
+            b"WordsStyle" if matches!(self.stack.last(), Some(UdlParseCtx::Styles)) => {
+                if let Some(def) = self.current.as_mut() {
+                    let (style, attrs) = parse_style_with_attrs(e);
+                    def.preserved_xml
+                        .styles_children
+                        .push(UdlStylesChild::Style(style.name.clone()));
+                    def.preserved_xml.style_attrs.push(UdlNamedAttrs {
+                        name: style.name.clone(),
+                        attrs,
+                    });
+                    def.styles.push(style);
+                }
+            }
+            _ => {
+                self.attach_raw(self.xml[start..end].to_string());
+            }
+        }
+    }
+
+    fn handle_end(&mut self, end: usize) {
+        if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
+            let close_outer = if let Some(UdlParseCtx::Raw { depth, .. }) = self.stack.last_mut() {
+                if *depth > 0 {
+                    *depth -= 1;
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if close_outer && let Some(UdlParseCtx::Raw { start, .. }) = self.stack.pop() {
+                let raw = self.xml[start..end].to_string();
+                self.attach_raw(raw);
+            }
+            return;
+        }
+        match self.stack.pop() {
+            Some(UdlParseCtx::Keywords {
+                name,
+                attrs,
+                text,
+                start,
+            }) => {
+                let raw = self.xml[start..end].to_string();
+                self.finish_keywords(name, attrs, text, raw);
+            }
+            Some(UdlParseCtx::UserLang) => {
+                if let Some(def) = self.current.take() {
+                    self.doc.items.push(UdlDocItem::Def(Box::new(def)));
+                }
+            }
+            Some(UdlParseCtx::Root) => {
+                self.root_ended = true;
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    fn finish_keywords(&mut self, name: String, attrs: Vec<UdlXmlAttr>, text: String, raw: String) {
+        let Some(def) = self.current.as_mut() else {
+            return;
+        };
+        let trimmed = text.trim();
+        match name.as_str() {
+            "Comments" => {
+                def.preserved_xml.comments_attrs = attrs;
+                def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
+                def.preserved_xml
+                    .keyword_lists_children
+                    .push(UdlKeywordListsChild::Comments);
+            }
+            "Operators" | "Numbers" | "Delimiters" => {
+                def.preserved_xml
+                    .keyword_lists_children
+                    .push(UdlKeywordListsChild::Raw(raw));
+            }
+            _ => {
+                def.preserved_xml
+                    .keyword_lists_children
+                    .push(UdlKeywordListsChild::Class(name.clone()));
+                def.preserved_xml.keyword_attrs.push(UdlNamedAttrs {
+                    name: name.clone(),
+                    attrs,
+                });
+                def.keywords.push((name, trimmed.to_string()));
+            }
+        }
+    }
+
+    fn attach_raw(&mut self, raw: String) {
+        match self.stack.last() {
+            Some(UdlParseCtx::Root) => self.doc.items.push(UdlDocItem::Raw(raw)),
+            Some(UdlParseCtx::UserLang) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml
+                        .userlang_children
+                        .push(UdlUserLangChild::Raw(raw));
+                }
+            }
+            Some(UdlParseCtx::Settings) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml
+                        .settings_children
+                        .push(UdlSettingsChild::Raw(raw));
+                }
+            }
+            Some(UdlParseCtx::Global) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml.global_children.push(raw);
+                }
+            }
+            Some(UdlParseCtx::KeywordLists) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml
+                        .keyword_lists_children
+                        .push(UdlKeywordListsChild::Raw(raw));
+                }
+            }
+            Some(UdlParseCtx::Styles) => {
+                if let Some(def) = self.current.as_mut() {
+                    def.preserved_xml
+                        .styles_children
+                        .push(UdlStylesChild::Raw(raw));
+                }
+            }
+            Some(_) | None => {}
+        }
+    }
+}
+
+fn parse_udl_document(xml: &str, strict: bool) -> Result<UdlDocument, UdlError> {
+    let (had_bom, xml) = match xml.strip_prefix('\u{feff}') {
+        Some(rest) => (true, rest),
+        None => (false, xml),
+    };
+    let parser = UdlParser {
+        xml,
+        strict,
+        doc: UdlDocument {
+            had_bom,
+            ..UdlDocument::default()
+        },
+        current: None,
+        stack: Vec::new(),
+        saw_root: false,
+        root_closed: false,
+        root_ended: false,
+        depth: 0,
+    };
+    parser.parse()
+}
+
+fn parse_udl_xml(xml: &str, strict: bool) -> Result<Vec<UdlDef>, UdlError> {
+    Ok(parse_udl_document(xml, strict)?.into_defs())
+}
+
+fn raw_attrs(e: &quick_xml::events::BytesStart<'_>, skip: &[&str]) -> Vec<UdlXmlAttr> {
+    e.attributes()
+        .flatten()
+        .filter_map(|attr| {
+            let name = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+            if skip.contains(&name.as_str()) {
+                return None;
+            }
+            Some(UdlXmlAttr {
+                name,
+                value: attr_string(&attr),
+            })
+        })
+        .collect()
 }
 
 fn udl_from_element(e: &quick_xml::events::BytesStart<'_>) -> UdlDef {
     let name = xml_attr(e, b"name");
     let ext = xml_attr(e, b"ext");
+    let mut attrs = raw_attrs(e, &["name", "ext"]);
+    if !attrs.iter().any(|attr| attr.name == "udlVersion") {
+        attrs.push(UdlXmlAttr {
+            name: "udlVersion".to_string(),
+            value: "2.1".to_string(),
+        });
+    }
     UdlDef {
         name,
         extensions: parse_extensions(&ext),
@@ -761,6 +1625,10 @@ fn udl_from_element(e: &quick_xml::events::BytesStart<'_>) -> UdlDef {
         comment_end: None,
         styles: Vec::new(),
         case_ignored: false,
+        preserved_xml: UdlXmlExtras {
+            userlang_attrs: attrs,
+            ..UdlXmlExtras::default()
+        },
     }
 }
 
@@ -792,24 +1660,15 @@ pub fn parse_extensions(raw: &str) -> Vec<String> {
     out
 }
 
-/// Interpret one `<Keywords name="…">text</Keywords>` entry.
-fn apply_keyword_text(def: &mut UdlDef, name: &str, text: &str) {
-    match name {
-        "Comments" => parse_comments(def, text),
-        "Operators" | "Numbers" | "Delimiters" => {}
-        _ => {
-            // Keywords1..8 (and any custom class) become highlight words.
-            def.keywords.push((name.to_string(), text.to_string()));
-        }
-    }
-}
-
 /// Parse the `Comments` list: `00<line> 01<end> 02<block-start> 03<block-end>`.
-fn parse_comments(def: &mut UdlDef, text: &str) {
+/// Returns the token layout so unmodeled codes (`01`, `04` …) are preserved.
+fn parse_comments_into(def: &mut UdlDef, text: &str) -> Vec<UdlCommentMarker> {
+    let mut markers = Vec::new();
     for entry in text.split_whitespace() {
-        // The code is two ASCII characters; skip entries whose second byte is
-        // not a character boundary (e.g. a stray multibyte token).
+        // The code is two ASCII characters; preserve entries whose second byte
+        // is not a character boundary (e.g. a stray multibyte token) verbatim.
         if !entry.is_char_boundary(2) {
+            markers.push(UdlCommentMarker::Raw(entry.to_string()));
             continue;
         }
         let (code, marker) = entry.split_at(2);
@@ -817,19 +1676,23 @@ fn parse_comments(def: &mut UdlDef, text: &str) {
         match code {
             "00" if !marker.is_empty() => {
                 def.comment_line = Some(marker.to_string());
+                markers.push(UdlCommentMarker::Line);
             }
             "02" if !marker.is_empty() => {
                 def.comment_start = Some(marker.to_string());
+                markers.push(UdlCommentMarker::BlockStart);
             }
             "03" if !marker.is_empty() => {
                 def.comment_end = Some(marker.to_string());
+                markers.push(UdlCommentMarker::BlockEnd);
             }
-            _ => {}
+            _ => markers.push(UdlCommentMarker::Raw(entry.to_string())),
         }
     }
+    markers
 }
 
-fn parse_style(e: &quick_xml::events::BytesStart<'_>) -> StyleDef {
+fn parse_style_with_attrs(e: &quick_xml::events::BytesStart<'_>) -> (StyleDef, Vec<UdlXmlAttr>) {
     let mut style = StyleDef::empty("", 0);
     for attr in e.attributes().flatten() {
         let value = attr_string(&attr);
@@ -847,7 +1710,18 @@ fn parse_style(e: &quick_xml::events::BytesStart<'_>) -> StyleDef {
             _ => {}
         }
     }
-    style
+    let attrs = raw_attrs(
+        e,
+        &[
+            "name",
+            "fgColor",
+            "bgColor",
+            "fontName",
+            "fontStyle",
+            "fontSize",
+        ],
+    );
+    (style, attrs)
 }
 
 fn parse_color(value: &str) -> Option<u32> {
@@ -1395,5 +2269,346 @@ mod tests {
         assert_eq!(table.by_extension("pri").unwrap().name, "MainVersion");
         assert_eq!(table.all().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const EXTENDED: &str = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<!-- leading comment -->
+<NotepadPlus customRoot="root-value">
+    <UserLang name="Extended" ext="ext1 ext2" darkModeTheme="yes" udlVersion="2.1" customLang="lang-value">
+        <!-- inside userlang -->
+        <Settings customSettings="settings-value">
+            <Global caseIgnored="yes" allowFoldOfComments="yes" foldCompact="no" forcePureLC="2" decimalSeparator="0" customGlobal="global-value" />
+            <Prefix Keywords1="yes" Keywords2="no" />
+        </Settings>
+        <KeywordLists customKeywordLists="kl-value">
+            <Keywords name="Comments" customComments="comments-value">00# 01 02/* 03*/ 04--&gt;</Keywords>
+            <Keywords name="Numbers, prefix1">0x</Keywords>
+            <Keywords name="Operators" customOperators="operators-value">&lt; &gt; + -</Keywords>
+            <Keywords name="Numbers">0 1 2</Keywords>
+            <Keywords name="Delimiters">00[ 00[ 01] 02] 03`</Keywords>
+            <Keywords name="Keywords1" customKeywords="keywords-value">alpha beta</Keywords>
+            <Keywords name="Keywords2"><![CDATA[gamma < delta]]></Keywords>
+        </KeywordLists>
+        <Styles customStyles="styles-value">
+            <WordsStyle name="DEFAULT" fgColor="111111" bgColor="FFFFFF" colorStyle="1" fontName="" fontStyle="0" nesting="0" customStyle="style-value" />
+            <CustomStyle name="X" foo="bar" />
+        </Styles>
+        <UnknownChild attr="unknown-value"><Nested /></UnknownChild>
+    </UserLang>
+    <LexerType name="cpp" desc="C++">
+        <WordsStyle name="DEFAULT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" />
+    </LexerType>
+</NotepadPlus>
+"#;
+
+    fn assert_extended_markers(xml: &str) {
+        for marker in [
+            "<!-- leading comment -->",
+            "customRoot=\"root-value\"",
+            "<LexerType name=\"cpp\" desc=\"C++\">",
+        ] {
+            assert!(
+                xml.contains(marker),
+                "missing preserved marker {marker:?} in:\n{xml}"
+            );
+        }
+        assert_extended_userlang_markers(xml);
+    }
+
+    fn assert_extended_userlang_markers(xml: &str) {
+        for marker in [
+            "darkModeTheme=\"yes\"",
+            "customLang=\"lang-value\"",
+            "<!-- inside userlang -->",
+            "customSettings=\"settings-value\"",
+            "allowFoldOfComments=\"yes\"",
+            "foldCompact=\"no\"",
+            "forcePureLC=\"2\"",
+            "decimalSeparator=\"0\"",
+            "customGlobal=\"global-value\"",
+            "<Prefix Keywords1=\"yes\" Keywords2=\"no\" />",
+            "customKeywordLists=\"kl-value\"",
+            "customComments=\"comments-value\"",
+            " 01 ",
+            "04--&gt;",
+            "name=\"Numbers, prefix1\">0x</Keywords>",
+            "customOperators=\"operators-value\"",
+            "&lt; &gt; + -",
+            "name=\"Numbers\">0 1 2</Keywords>",
+            "name=\"Delimiters\">00[ 00[ 01] 02] 03`</Keywords>",
+            "customKeywords=\"keywords-value\"",
+            "customStyles=\"styles-value\"",
+            "colorStyle=\"1\"",
+            "nesting=\"0\"",
+            "customStyle=\"style-value\"",
+            "<CustomStyle name=\"X\" foo=\"bar\" />",
+            "<UnknownChild attr=\"unknown-value\"><Nested /></UnknownChild>",
+        ] {
+            assert!(
+                xml.contains(marker),
+                "missing preserved marker {marker:?} in:\n{xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_preserves_unmodeled_xml_elements_and_attributes() {
+        let dir = temp_dir("preserve-edit");
+        let main_path = dir.join("userDefineLang.xml");
+        std::fs::write(&main_path, EXTENDED).unwrap();
+        let mut edited = UdlDef::parse_strict(EXTENDED).unwrap()[0].clone();
+        assert_eq!(
+            edited.keyword_class("Keywords2"),
+            Some("gamma < delta"),
+            "CDATA keyword text must decode"
+        );
+        edited.extensions = vec!["ext1".to_string(), "ext3".to_string()];
+        edited.comment_line = Some("#".to_string());
+        edited.comment_start = Some("<#".to_string());
+        edited.comment_end = Some("#>".to_string());
+        edited.case_ignored = false;
+        edited.set_keyword_class("Keywords1", "omega");
+        let saved = UdlTable::update_udl_in_dir(&dir, "Extended", &edited).unwrap();
+        assert_eq!(saved, main_path);
+        let saved_text = std::fs::read_to_string(&main_path).unwrap();
+        assert_extended_markers(&saved_text);
+        assert!(saved_text.contains("ext=\"ext1 ext3\""));
+        assert!(saved_text.contains("caseIgnored=\"no\""));
+        assert!(saved_text.contains("00# 01 02&lt;# 03#&gt; 04--&gt;"));
+        assert!(saved_text.contains(">omega</Keywords>"));
+        assert!(!saved_text.contains(">alpha beta</Keywords>"));
+
+        let table = UdlTable::load_from_dir(&dir);
+        let reloaded = table.all().iter().find(|d| d.name == "Extended").unwrap();
+        assert_eq!(reloaded.extensions, vec!["ext1", "ext3"]);
+        assert!(!reloaded.case_ignored);
+        assert_eq!(reloaded.comment_line.as_deref(), Some("#"));
+        assert_eq!(reloaded.comment_start.as_deref(), Some("<#"));
+        assert_eq!(reloaded.comment_end.as_deref(), Some("#>"));
+        assert_eq!(reloaded.keyword_class("Keywords1"), Some("omega"));
+        assert_eq!(reloaded.keyword_class("Keywords2"), Some("gamma < delta"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_export_roundtrip_preserves_unmodeled_xml() {
+        let dir = temp_dir("preserve-import");
+        let src_dir = temp_dir("preserve-import-src");
+        let src = src_dir.join("extended.xml");
+        let with_bom = format!("\u{feff}{EXTENDED}");
+        std::fs::write(&src, with_bom).unwrap();
+        let imported = UdlTable::import_udl_file_in_dir(&dir, &src).unwrap();
+        assert_eq!(imported.len(), 1);
+        let imported_text = std::fs::read_to_string(&imported[0].path).unwrap();
+        assert_extended_userlang_markers(&imported_text);
+
+        let table = UdlTable::load_from_dir(&dir);
+        let def = table
+            .all()
+            .iter()
+            .find(|d| d.name == "Extended")
+            .unwrap()
+            .clone();
+        let exported = src_dir.join("exported.xml");
+        UdlTable::export_udl(&def, &exported).unwrap();
+        let exported_text = std::fs::read_to_string(&exported).unwrap();
+        assert_extended_userlang_markers(&exported_text);
+        let reparsed = UdlDef::parse_strict(&exported_text).unwrap();
+        assert_eq!(reparsed, vec![def.clone()]);
+
+        std::fs::remove_dir_all(dir.join("udl")).unwrap();
+        let reimported = UdlTable::import_udl_file_in_dir(&dir, &exported).unwrap();
+        assert_eq!(reimported.len(), 1);
+        let reimported_text = std::fs::read_to_string(&reimported[0].path).unwrap();
+        assert_extended_userlang_markers(&reimported_text);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn update_main_preserves_other_definitions_and_foreign_siblings() {
+        let dir = temp_dir("preserve-main");
+        let main_path = dir.join("userDefineLang.xml");
+        let main_xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<!-- main header -->
+<NotepadPlus customRoot="keep-root">
+    <UserLang name="First" ext="fst" udlVersion="2.1" customFirst="one">
+        <Settings>
+            <Global caseIgnored="no" customGlobal="first-g" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+            <Keywords name="Operators">+ -</Keywords>
+            <Keywords name="Keywords1">one</Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" fgColor="000000" bgColor="FFFFFF" fontStyle="0" colorStyle="1" />
+        </Styles>
+    </UserLang>
+    <!-- between defs -->
+    <UserLang name="Second" ext="snd" udlVersion="2.1" customSecond="two">
+        <Settings>
+            <Global caseIgnored="yes" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00; 04--&gt;</Keywords>
+            <Keywords name="Delimiters">00[ 01]</Keywords>
+            <Keywords name="Keywords1">two</Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" fgColor="111111" bgColor="FFFFFF" fontStyle="0" />
+        </Styles>
+    </UserLang>
+    <LexerType name="rust" desc="Rust">
+        <WordsStyle name="DEFAULT" />
+    </LexerType>
+</NotepadPlus>
+"#;
+        std::fs::write(&main_path, main_xml).unwrap();
+        let mut edited = UdlTable::load_from_dir(&dir)
+            .all()
+            .iter()
+            .find(|d| d.name == "First")
+            .unwrap()
+            .clone();
+        edited.extensions = vec!["fst".to_string(), "fst2".to_string()];
+        edited.set_keyword_class("Keywords1", "updated");
+        edited.comment_line = Some("//!".to_string());
+
+        let saved = UdlTable::update_udl_in_dir(&dir, "First", &edited).unwrap();
+        assert_eq!(saved, main_path);
+        let text = std::fs::read_to_string(&main_path).unwrap();
+        for marker in [
+            "<!-- main header -->",
+            "customRoot=\"keep-root\"",
+            "customFirst=\"one\"",
+            "customGlobal=\"first-g\"",
+            "name=\"Operators\">+ -</Keywords>",
+            "colorStyle=\"1\"",
+            "<!-- between defs -->",
+            "customSecond=\"two\"",
+            "name=\"Comments\">00; 04--&gt;</Keywords>",
+            "name=\"Delimiters\">00[ 01]</Keywords>",
+            ">two</Keywords>",
+            "<LexerType name=\"rust\" desc=\"Rust\">",
+            "<WordsStyle name=\"DEFAULT\" />",
+        ] {
+            assert!(
+                text.contains(marker),
+                "missing marker {marker:?} in:\n{text}"
+            );
+        }
+        assert!(text.contains("ext=\"fst fst2\""));
+        assert!(text.contains(">updated</Keywords>"));
+        assert!(text.contains("00//! 01 02/* 03*/"));
+
+        let table = UdlTable::load_from_dir(&dir);
+        assert_eq!(table.all().len(), 2);
+        let first = table.all().iter().find(|d| d.name == "First").unwrap();
+        assert_eq!(first.keyword_class("Keywords1"), Some("updated"));
+        let second = table.all().iter().find(|d| d.name == "Second").unwrap();
+        assert_eq!(second.keyword_class("Keywords1"), Some("two"));
+        assert_eq!(second.comment_line.as_deref(), Some(";"));
+
+        assert_eq!(UdlTable::delete_udl_in_dir(&dir, "Second").unwrap(), 1);
+        let after_delete = std::fs::read_to_string(&main_path).unwrap();
+        assert!(after_delete.contains("customRoot=\"keep-root\""));
+        assert!(after_delete.contains("<!-- between defs -->"));
+        assert!(after_delete.contains("<LexerType name=\"rust\" desc=\"Rust\">"));
+        assert!(after_delete.contains("customFirst=\"one\""));
+        assert!(after_delete.contains(">updated</Keywords>"));
+        assert!(!after_delete.contains("customSecond=\"two\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_preserves_unmodeled_xml_and_file_metadata() {
+        let dir = temp_dir("preserve-rename");
+        let udl_dir = dir.join("udl");
+        std::fs::create_dir_all(&udl_dir).unwrap();
+        let old_path = udl_dir.join("Old.xml");
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<!-- rename header -->
+<NotepadPlus customRoot="rename-root">
+    <UserLang name="Old" ext="old" darkModeTheme="yes" customLang="lang">
+        <Settings>
+            <Global caseIgnored="yes" allowFoldOfComments="yes" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00# 01</Keywords>
+            <Keywords name="Operators">+</Keywords>
+            <Keywords name="Keywords1">old</Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" colorStyle="1" />
+        </Styles>
+    </UserLang>
+</NotepadPlus>
+"#;
+        std::fs::write(&old_path, xml).unwrap();
+        let mut renamed = UdlTable::load_from_dir(&dir)
+            .all()
+            .iter()
+            .find(|d| d.name == "Old")
+            .unwrap()
+            .clone();
+        renamed.name = "New Name".to_string();
+        renamed.extensions = vec!["new".to_string()];
+        renamed.set_keyword_class("Keywords1", "new words");
+        let target = UdlTable::update_udl_in_dir(&dir, "Old", &renamed).unwrap();
+        assert_eq!(target, udl_dir.join("New_Name.xml"));
+        assert!(!old_path.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        for marker in [
+            "<!-- rename header -->",
+            "customRoot=\"rename-root\"",
+            "name=\"New Name\" ext=\"new\"",
+            "darkModeTheme=\"yes\"",
+            "customLang=\"lang\"",
+            "allowFoldOfComments=\"yes\"",
+            "name=\"Comments\">00# 01</Keywords>",
+            "name=\"Operators\">+</Keywords>",
+            "colorStyle=\"1\"",
+            ">new words</Keywords>",
+        ] {
+            assert!(
+                text.contains(marker),
+                "missing marker {marker:?} in:\n{text}"
+            );
+        }
+        let table = UdlTable::load_from_dir(&dir);
+        assert_eq!(table.all().len(), 1);
+        assert_eq!(table.all()[0].name, "New Name");
+        assert_eq!(table.all()[0].keyword_class("Keywords1"), Some("new words"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entities_and_cdata_survive_roundtrip() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Entities" ext="ent">
+        <Settings>
+            <Global caseIgnored="no" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00// 02&lt;&lt; 03&gt;&gt;</Keywords>
+            <Keywords name="Keywords1">a &lt; b &amp; c</Keywords>
+            <Keywords name="Keywords2"><![CDATA[x < y & z]]></Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" />
+        </Styles>
+    </UserLang>
+</NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_start.as_deref(), Some("<<"));
+        assert_eq!(def.comment_end.as_deref(), Some(">>"));
+        assert_eq!(def.keyword_class("Keywords1"), Some("a < b & c"));
+        assert_eq!(def.keyword_class("Keywords2"), Some("x < y & z"));
+        let serialized = def.to_xml();
+        assert!(serialized.contains("00// 02&lt;&lt; 03&gt;&gt;"));
+        assert!(serialized.contains("a &lt; b &amp; c"));
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap();
+        assert_eq!(reparsed, vec![def]);
     }
 }

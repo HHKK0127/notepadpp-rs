@@ -1239,20 +1239,39 @@
 - エクスポート: 選択中 UDL を `<NotepadPlus>` XML（`UdlDef::to_xml`）として保存し、
   保存先拡張子が無い場合は `.xml` を補完する。パスはファイル名をサニタイズするため
   `../` 等のディレクトリトラバーサルは `udl/` 内の安全なファイル名になる。
-- 空の `udl/*.xml` は削除し、空の `userDefineLang.xml` は空ルート文書を残す。
+- 未モデル XML の保持: `UdlXmlExtras` が `<UserLang>` 全体の未知属性（`darkModeTheme`・
+  `udlVersion` 等）、`<Settings>` の未知属性と `<Prefix>` 等の子要素、`<Global>` の未知属性、
+  `<KeywordLists>` / `<Keywords name="Comments">` の未知属性と 01/04 等の未使用コメント
+  マーカー、Operators/Numbers/Delimiters 等の未モデル `<Keywords>`、キーワードクラスと
+  `<WordsStyle>` の未知属性、`<Styles>` / `<UserLang>` 直下の未知要素・コメントを保持する。
+  既知フィールド（Name/Ext/Keywords/Comments/大文字小文字/スタイル色）は編集値で更新する。
+- モデル化された要素内の未知属性や未知要素はそのまま書き戻し、破壊的変更を避ける。
+  ルート `<NotepadPlus>` の属性・XML 宣言/先頭コメント・ルート直下の外部要素
+  （例: `<LexerType>`）・末尾は、ソースファイルのその場更新/削除/リネームで保持する
+  （BOM 付き入力も読み込み・書き戻しで互換）。複数 `<UserLang>` を含む
+  `userDefineLang.xml` では対象定義だけを置き換え、他定義の未モデル部分も保持する。
+  エクスポート/インポートは各 UDL の `<UserLang>` 内（未モデル要素・属性・CDATA/エンティティ
+  由来の文字列を含む）をラウンドトリップで保持する。外部のルート兄弟要素は単一 UDL の
+  エクスポートには持ち込まない。
+- 空の `udl/*.xml` は削除し、空の `userDefineLang.xml` はルート文書（外部要素があれば保持）を残す。
 - テスト: `cargo test -p npp-core udl::`（既存の解析・適用・削除・round-trip 回帰、
   編集保存、リネーム/名前衝突/ファイル衝突、`userDefineLang.xml` 内更新、
   インポート/エクスポート round-trip、不正 XML/拡張子なし/重複名拒否、トラバーサル防止、
-  読み込み優先順位）。UI バインディング（ダイアログ表示・ファイルピッカー・タブ反映）は
-  既存の GPUI アプリ側で、ロジックを `npp-core` に切り出して単体テストしている。
+  読み込み優先順位、未知要素/属性/コメントマーカー保持の編集保存、BOM・CDATA・エンティティ
+  のラウンドトリップ、複数定義とルート外部要素の保持、リネーム時の保持）。UI バインディング
+  （ダイアログ表示・ファイルピッカー・タブ反映）は既存の GPUI アプリ側で、ロジックを
+  `npp-core` に切り出して単体テストしている。
 
 残差（未実装）
 - 上流 `UserDefineDialog` の全タブ（フォルダー/演算子/区切り/数値/スタイル色設定・
   「Save As」複製・テーマ連動の darkModeTheme 等）は再現せず、独自 GPUI UI の
   サブセット（名前・拡張子・Keywords1・コメント・大文字小文字無視）。
-- XML のモデル化は既存どおり `Keywords`（Comments の 00/01/02/03 のうち 00/02/03）と
-  `<WordsStyle>` のみで、Operators/Numbers/Delimiters、01 等の未使用コメントマーカー、
-  未知属性は保存・書き戻し時に保持されない（編集/削除で書き戻すファイルに限る）。
+- 未モデル XML は保持のみで、Operators/Numbers/Delimiters・折りたたみ・`<Prefix>` 等を
+  レクサーや UI へ反映する解釈は行わない。モデル化した `<Keywords>` / `<WordsStyle>` の
+  直下にネストした未知子要素は保持対象外（未知属性は保持する）。
+- ルート直下の外部要素・XML 宣言/先頭コメントの保持はソースファイルのその場更新・削除・
+  リネームに限り、単一 UDL のエクスポートや `udl/*.xml` への分割インポートでは
+  `<NotepadPlus>` と `<UserLang>` のみを書き出す。
 - インポートは上流のように `userDefineLang.xml` へ追記せず各 UDL を `udl/*.xml` へ
   分割保存する。上流の 20 言語上限や `<NotepadPlus>` 1 言語前提のダイアログ挙動は
   採用しない。ファイルピッカー/保存ダイアログの見た目は OS ネイティブ（rfd）依存。

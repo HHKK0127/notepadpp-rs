@@ -92,6 +92,7 @@ impl NotepadApp {
                 comment_end: None,
                 styles: Vec::new(),
                 case_ignored: true,
+                preserved_xml: Default::default(),
             });
         def.name = name;
         def.extensions = extensions;
