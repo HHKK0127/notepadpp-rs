@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 3c8ff20728c3e1f88f3cb11f68974a26cc88b6a9 -->
+<!-- hash: 884e7f6b671e5bfefc4cc81b6d73761a77338393 -->
 
 ## todo
 
@@ -18,7 +18,7 @@
 - [ ] `  #114.047` 検索・置換の Boost.Regex 互換残差（\Q...\E 等）を改善
 - [ ] `  #114.048` FTP/FTPS のアクティブモード（PORT/EPRT）対応
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.054` Tcl レクサー残差（WORD IN QUOTE・subParen 行またぎ）改善
+- [ ] `#115.1.056` VB レクサーの keywords2〜4 対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -642,6 +642,8 @@
   > Verilog keywords3〜5・レクサープロパティ・wordlist 5 対応を main へ統合 commit: 8df506f
 - [x] `#115.1.053` Erlang レクサー残差（単独 +/-・符号付き指数・@ 検出）改善
   > Erlang レクサー残差改善を main へ統合 commit: 1c2109f
+- [x] `#115.1.054` Tcl レクサー残差（WORD IN QUOTE・subParen 行またぎ）改善
+  > Tcl レクサー残差改善を main へ統合 commit: 1bc4765
 - [x] `#115.1.055` VHDL レクサー残差（符号付き1桁指数の数値分割）改善
   > VHDL 符号付き指数分割を main へ統合 commit: e6c5e62
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
