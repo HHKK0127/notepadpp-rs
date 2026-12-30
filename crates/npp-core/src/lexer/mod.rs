@@ -198,6 +198,8 @@ pub enum TokenKind {
     PerlHash,
     /// A Perl symbol table / typeglob (`*glob`, `*STDOUT`).
     PerlSymbolTable,
+    /// A Perl data section (`__DATA__` / `__END__` marker and following lines).
+    PerlDataSection,
     /// A YAML document marker (`---`, `...`).
     Document,
     /// A YAML anchor or alias (`&name`, `*name`).
@@ -591,6 +593,7 @@ impl TokenKind {
             TokenKind::PerlArray => &["ARRAY"],
             TokenKind::PerlHash => &["HASH"],
             TokenKind::PerlSymbolTable => &["SYMBOL TABLE"],
+            TokenKind::PerlDataSection => &["DATA SECTION"],
             TokenKind::Document => &["DOCUMENT"],
             TokenKind::Reference => &["REFERENCE"],
             TokenKind::Text => &["TEXT"],
@@ -1159,6 +1162,8 @@ pub struct LexState {
     pub powershell_here_quote: Option<char>,
     /// Perl: active multi-line quote-like literal, if any.
     pub perl_quote: Option<PerlQuoteState>,
+    /// Perl: inside a `__DATA__` / `__END__` data section.
+    pub perl_data_section: bool,
     /// LaTeX: persistent math mode (`0` = none, `1` = inline `$...$` /
     /// `\(...\)`, `2` = display `$$...$$` / `\[...\]` / math environments).
     pub latex_math_mode: u8,
@@ -1262,6 +1267,7 @@ impl LexState {
         self.cmake_comment_continue = false;
         self.powershell_here_quote = None;
         self.perl_quote = None;
+        self.perl_data_section = false;
         self.latex_math_mode = 0;
         self.latex_block_comment = false;
         self.latex_verbatim_env = false;
@@ -1790,6 +1796,14 @@ impl Lexer {
         // same-line trailing code (`cat <<EOF > out`) is tokenized normally.
         let mut heredoc_at_line_start = state.heredoc.is_active();
 
+        // Every line after a Perl data-section marker is opaque data.
+        if self.perl_mode && state.perl_data_section {
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::PerlDataSection));
+            }
+            return (tokens, state);
+        }
+
         // Continue a Ruby `=begin … =end` / Perl POD (`=pod … =cut`) block:
         // every line is a comment until the terminator line.
         if state.in_doc_comment {
@@ -1820,6 +1834,20 @@ impl Lexer {
         // Shebang line (`#!/usr/bin/env python`) at the very first line.
         if i == 0 && n >= 2 && chars[0] == '#' && chars[1] == '!' {
             tokens.push(Token::new(0, n, TokenKind::CommentLine));
+            return (tokens, state);
+        }
+
+        // Perl data section (`__DATA__` / `__END__`) as the first token on a
+        // line. Continuation states (string, heredoc, quote-like literal)
+        // take precedence so markers inside them are not treated as data.
+        if self.perl_mode
+            && state.in_string.is_none()
+            && !state.heredoc.is_active()
+            && state.perl_quote.is_none()
+            && let Some(start) = perl_data_section_marker(&chars)
+        {
+            tokens.push(Token::new(start, n, TokenKind::PerlDataSection));
+            state.perl_data_section = true;
             return (tokens, state);
         }
 
@@ -13691,6 +13719,19 @@ fn is_pod_start(chars: &[char]) -> bool {
     chars.first() == Some(&'=') && chars.get(1).is_some_and(|c| c.is_ascii_alphabetic())
 }
 
+/// Whether a line begins with a Perl data-section marker (`__DATA__` or
+/// `__END__`) as its first token. Returns the marker's starting column.
+/// Leading whitespace is ignored; a word character directly after the marker
+/// keeps it an ordinary identifier.
+fn perl_data_section_marker(chars: &[char]) -> Option<usize> {
+    let start = chars.iter().position(|c| !c.is_whitespace())?;
+    ["__DATA__", "__END__"].into_iter().find_map(|marker| {
+        let end = start + marker.chars().count();
+        (starts_with(chars, start, marker) && chars.get(end).is_none_or(|c| !is_ident_continue(*c)))
+            .then_some(start)
+    })
+}
+
 /// Scan a nested block comment body from `start` with `depth` open levels.
 /// Returns `(end_after_close, remaining_depth)`; `end_after_close` is `None`
 /// when the comment is still open at the end of the line.
@@ -17462,6 +17503,167 @@ mod tests {
         // `=` in the middle of a line does not open POD.
         let (_, state) = lexer.tokenize_line("my $x = 1;", LexState::default());
         assert!(!state.in_doc_comment);
+    }
+
+    #[test]
+    fn perl_data_section_after_marker_is_data() {
+        let perl = lexer("perl");
+        let (tokens, state) = perl.tokenize_line("my $x = 1;", LexState::default());
+        assert!(!state.perl_data_section);
+        assert!(tokens.iter().any(|t| t.kind == TokenKind::PerlScalar));
+
+        let (tokens, state) = perl.tokenize_line("__DATA__", state);
+        assert_eq!(
+            token_texts("__DATA__", &tokens),
+            vec![(TokenKind::PerlDataSection, "__DATA__".to_string())]
+        );
+        assert!(state.perl_data_section);
+
+        let line = "my $y = 2; $z # not code";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::PerlDataSection, line.to_string())]
+        );
+        assert!(state.perl_data_section);
+
+        // Blank lines keep the data-section state; non-ASCII data too.
+        let (tokens, state) = perl.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.perl_data_section);
+        let line = "pod =cut 日本語";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::PerlDataSection, line.to_string())]
+        );
+        assert!(state.perl_data_section);
+    }
+
+    #[test]
+    fn perl_end_marker_and_leading_or_trailing_text() {
+        let perl = lexer("perl");
+        let (tokens, state) = perl.tokenize_line("  __END__  ", LexState::default());
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].kind, TokenKind::PerlDataSection);
+        assert_eq!(tokens[0].start, 2);
+        assert_eq!(tokens[0].end, 11);
+        assert!(state.perl_data_section);
+        let (tokens, _) = perl.tokenize_line("tail", state);
+        assert_eq!(
+            token_texts("tail", &tokens),
+            vec![(TokenKind::PerlDataSection, "tail".to_string())]
+        );
+
+        // Trailing content on the marker line is data too.
+        let line = "__DATA__ my $x = 1;";
+        let (tokens, state) = perl.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::PerlDataSection, line.to_string())]
+        );
+        assert!(state.perl_data_section);
+    }
+
+    #[test]
+    fn perl_data_section_marker_requires_line_start_and_token_boundary() {
+        let perl = lexer("perl");
+        for line in [
+            "my $x = __DATA__;",
+            "my $x = __END__;",
+            "1; __DATA__",
+            "__DATA__foo",
+            "__END__bar",
+            "foo__DATA__",
+            "Foo::__DATA__",
+        ] {
+            let (_, state) = perl.tokenize_line(line, LexState::default());
+            assert!(!state.perl_data_section, "{line}");
+        }
+    }
+
+    #[test]
+    fn perl_data_section_marker_ignored_in_strings_comments_heredocs_pod_and_quotes() {
+        let perl = lexer("perl");
+
+        // Multi-line double-quoted string.
+        let (_, state) = perl.tokenize_line(r#"my $s = "open"#, LexState::default());
+        assert_eq!(state.in_string, Some('"'));
+        let (tokens, state) = perl.tokenize_line("__DATA__", state);
+        assert!(!state.perl_data_section);
+        assert_eq!(state.in_string, Some('"'));
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+
+        // Comment line.
+        let (tokens, state) = perl.tokenize_line("# __DATA__", LexState::default());
+        assert!(!state.perl_data_section);
+        assert_eq!(tokens[0].kind, TokenKind::CommentLine);
+
+        // Heredoc body.
+        let (_, state) = perl.tokenize_line("my $x = <<'EOF';", LexState::default());
+        assert!(state.heredoc.is_active());
+        let (tokens, state) = perl.tokenize_line("__DATA__", state);
+        assert!(!state.perl_data_section);
+        assert!(state.heredoc.is_active());
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+
+        // POD block.
+        let (_, state) = perl.tokenize_line("=pod", LexState::default());
+        assert!(state.in_doc_comment);
+        let (tokens, state) = perl.tokenize_line("__DATA__", state);
+        assert!(!state.perl_data_section);
+        assert!(state.in_doc_comment);
+        assert_eq!(tokens[0].kind, TokenKind::Comment);
+
+        // Multi-line quote-like literal.
+        let (_, state) = perl.tokenize_line("my $q = q{open", LexState::default());
+        assert!(state.perl_quote.is_some());
+        let (tokens, state) = perl.tokenize_line("__DATA__", state);
+        assert!(!state.perl_data_section);
+        assert!(state.perl_quote.is_some());
+        assert!(tokens.iter().all(|t| t.kind == TokenKind::String));
+    }
+
+    #[test]
+    fn perl_data_section_state_resets_for_embedded_markup() {
+        let perl = lexer("perl");
+        let (_, mut state) = perl.tokenize_line("__DATA__", LexState::default());
+        assert!(state.perl_data_section);
+        state.reset_embedded_code_state();
+        assert!(!state.perl_data_section);
+        assert_eq!(state, LexState::default());
+
+        let line = "my $x = 1;";
+        let (tokens, state) = perl.tokenize_line(line, state);
+        assert!(!state.perl_data_section);
+        let texts = token_texts(line, &tokens);
+        assert!(
+            texts.iter().any(|(kind, _)| *kind == TokenKind::PerlScalar),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::PerlDataSection),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn perl_data_section_style_matches_upstream_name() {
+        let table = crate::style::StyleTable::embedded();
+        let perl_styles = table.lexer("perl").expect("perl styles");
+        let style = perl_styles
+            .style_for_kind(TokenKind::PerlDataSection)
+            .expect("perl data section style");
+        assert_eq!(style.name, "DATA SECTION");
+        assert_eq!(style.fg_color, Some(0x808080));
+        assert_eq!(
+            perl_styles
+                .first_of(TokenKind::PerlDataSection.style_names())
+                .map(|style| style.name.as_str()),
+            Some("DATA SECTION")
+        );
     }
 
     #[test]

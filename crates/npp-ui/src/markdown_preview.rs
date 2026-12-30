@@ -2981,6 +2981,7 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::PerlArray => 0xCF34CF,
         TokenKind::PerlHash => 0x8080C0,
         TokenKind::PerlSymbolTable => 0xFF0000,
+        TokenKind::PerlDataSection => 0x808080,
         TokenKind::Document => 0x0000FF,
         TokenKind::Reference => 0x804000,
         TokenKind::Text => 0x808080,
@@ -4588,6 +4589,10 @@ mod tests {
         assert_eq!(
             fallback_token_color(TokenKind::PerlSymbolTable, 0),
             0xFF0000
+        );
+        assert_eq!(
+            fallback_token_color(TokenKind::PerlDataSection, 0),
+            0x808080
         );
         assert_eq!(
             fallback_token_color(TokenKind::PerlVarInString, 0),

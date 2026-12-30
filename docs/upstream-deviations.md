@@ -513,7 +513,14 @@
   拡張。同一行の複数ヒアドキュメント（print <<A, <<B;）は LexState::perl_heredoc_queue
   （HeredocQueue）に開始順で積み、終端行で次のヒアドキュメントへ切り替える（補間/非補間・
   バッククォート種別は各要素が保持し、reset_embedded_code_state でクリア）。上流 LexPerl は
-  HereDoc を単一状態で持ち FIFO 化が TODO のため、この処理は本移植の拡張
+  HereDoc を単一状態で持ち FIFO 化が TODO のため、この処理は本移植の拡張。
+  行頭（先頭の非空白）かつ語境界の `__DATA__` / `__END__` を検出すると、マーカー行の
+  マーカー以降と次行以降をすべて PerlDataSection（DATA SECTION、808080）とし、
+  LexState::perl_data_section に保持して reset_embedded_code_state でクリアする。
+  文字列・heredoc・POD・複数行 quote-like・コメント内では開始しない。上流 LexPerl は
+  SCE_PL_WORD の `__DATA__` / `__END__` 終了時に SCE_PL_DATASECTION へ切り替える
+  （コード上は行頭を検査せず語境界のみ。スタイル説明は "at beginning of line"）ため、
+  行頭条件を明示する点は本移植の差分。^D / ^Z によるデータセクション開始は未対応。
 - YAML: LexerKind::Yaml / tokenize_yaml を追加し、キー（IDENTIFIER）、# コメント
   （クォート外の行頭/空白後、a#b はプレーンスカラー）、クォート文字列、数値、
   true/false/yes/no/null/on/off/~（INSTRUCTION WORD）、&anchor / *alias とタグ
@@ -913,8 +920,9 @@
 
 残差（未実装）
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
-  リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
-  Shell/Perl のデータセクション等の言語固有トークン、
+  リテラルのデリミタ間コメント・同一行の複数ヒアドキュメント・`__DATA__` / `__END__`
+  データセクションは対応済み（^D / ^Z 開始は未対応）だが、
+  Shell のデータセクション等の言語固有トークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
