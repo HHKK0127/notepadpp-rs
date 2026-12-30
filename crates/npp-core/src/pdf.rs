@@ -18,7 +18,12 @@
 //! font name/style to PDF standard Type1 fonts (Helvetica/Times/Courier
 //! families with Bold and Italic variants) whenever it is ASCII/Latin-1.
 //! Characters missing from an embedded font fall back to the CJK Type0 font
-//! per run, so mixed-script documents remain readable.
+//! per run, so mixed-script documents remain readable. Layout for missing
+//! glyphs and for the Type0 fallback body uses deterministic width classes
+//! (Times-Roman AFM proportional ASCII/Latin-1, 1 em full-width CJK/Hangul/Kana,
+//! 0.5 em half-width kana, zero-width combining/format marks) and Type0
+//! standard vertical metrics (ascent 0.88, descent 0.12, line gap 0.2) or
+//! readable SFNT metrics from the configured non-embeddable body font.
 //!
 //! `print_option` follows Scintilla's print colour modes (`EditView.cxx`):
 //! 0 = current screen colours, 1 = InvertLight (invert light component),
@@ -417,6 +422,106 @@ fn is_standard_encodable(ch: char) -> bool {
     code <= 0x7F || (0xA0..=0xFF).contains(&code)
 }
 
+/// Combining marks, format controls, and variation selectors that occupy no
+/// advance width in the CJK Type0 fallback font.
+fn is_zero_width_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00AD
+            | 0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+            | 0xE0100..=0xE01EF
+    )
+}
+
+/// Full-width CJK / Hangul / Kana / ideograph ranges (1 em in the Type0
+/// fallback font).
+fn is_fullwidth_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1B000..=0x1B2FF
+            | 0x1F200..=0x1F2FF
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// Half-width katakana and symbol ranges (0.5 em in the Type0 fallback font).
+fn is_halfwidth_cjk_char(ch: char) -> bool {
+    matches!(ch as u32, 0xFF61..=0xFFDC | 0xFFE8..=0xFFEE)
+}
+
+/// Deterministic advance width (in 1/1000 em) for the standard CJK Type0
+/// fallback (`/HeiseiMin-W3`, Adobe-Japan1) when no embedded glyph exists.
+///
+/// ASCII and Latin-1 use the standard Times-Roman AFM widths used as a
+/// proportional serif approximation, full-width CJK/Hangul/Kana use 1 em,
+/// half-width kana use 0.5 em, and zero-width marks use 0. The result is
+/// always within `0..=1000`.
+fn cjk_fallback_width_1000(ch: char) -> u16 {
+    let code = ch as u32;
+    if code == 0 || ch.is_control() || is_zero_width_char(ch) {
+        return 0;
+    }
+    if (0x20..=0x7E).contains(&code) {
+        return TIMES_ROMAN_WIDTHS[(code - 0x20) as usize];
+    }
+    if (0xA0..=0xFF).contains(&code) {
+        return StandardFont {
+            family: FontFamily::Times,
+            bold: false,
+            italic: false,
+        }
+        .width_1000(ch)
+        .min(1000);
+    }
+    if is_halfwidth_cjk_char(ch) {
+        return 500;
+    }
+    if is_fullwidth_cjk_char(ch) {
+        return 1000;
+    }
+    if (0x0100..=0x024F).contains(&code) {
+        // Latin Extended-A/B: between narrow and full-width glyphs.
+        return 600;
+    }
+    1000
+}
+
 /// Encode text for a standard PDF font's WinAnsiEncoding. Returns `None` for
 /// characters outside ASCII/Latin-1 so the caller can fall back to the CJK
 /// Type0 font.
@@ -495,6 +600,28 @@ struct EmbeddedFontUsage {
 /// keeps page layout and line counts sane.
 const MAX_LINE_GAP_PER_MILLE: i32 = 1000;
 
+/// Standard Adobe-Japan1 `/HeiseiMin-W3` vertical metrics as em fractions:
+/// ascent 0.88, descent 0.12, plus 0.2 line gap (a 1.2 em line advance) so
+/// full-width glyph boxes do not touch between lines.
+const TYPE0_FALLBACK_ASCENT: f32 = 0.88;
+const TYPE0_FALLBACK_DESCENT: f32 = 0.12;
+const TYPE0_FALLBACK_LINE_GAP: f32 = 0.2;
+
+/// Scale an SFNT face's hhea/OS-2 vertical metrics to 1/1000 em, clamping the
+/// line gap to `0..=MAX_LINE_GAP_PER_MILLE`. Returns `None` only when the em
+/// size is invalid.
+fn scaled_font_vertical_metrics(face: &SfntFace<'_>) -> Option<(i32, i32, i32)> {
+    let units_per_em = face.units_per_em() as f32;
+    if !units_per_em.is_finite() || units_per_em <= 0.0 {
+        return None;
+    }
+    let scale = |value: i32| (value as f32 * 1000.0 / units_per_em).round() as i32;
+    let ascent = scale(face.ascender() as i32);
+    let descent = scale(face.descender() as i32);
+    let line_gap = scale(face.line_gap() as i32).clamp(0, MAX_LINE_GAP_PER_MILLE);
+    Some((ascent, descent, line_gap))
+}
+
 /// A validated, embedded TrueType font program.
 struct EmbeddedFont {
     base_name: String,
@@ -544,9 +671,7 @@ impl EmbeddedFont {
         if face.is_italic() {
             flags |= 64; // Italic.
         }
-        let ascent = scale(face.ascender() as i32);
-        let descent = scale(face.descender() as i32);
-        let line_gap = scale(face.line_gap() as i32).clamp(0, MAX_LINE_GAP_PER_MILLE);
+        let (ascent, descent, line_gap) = scaled_font_vertical_metrics(&face)?;
         let cap_height = scale(cap_height as i32);
         let italic_angle = face.italic_angle();
         let bbox = [
@@ -1347,6 +1472,11 @@ struct PrintFonts {
     body: Option<usize>,
     header: Option<usize>,
     footer: Option<usize>,
+    /// Vertical metrics (ascent, descent, line gap as em fractions) parsed
+    /// from the configured body font when it could not be embedded. The
+    /// fallback body still renders with the Type0 font, but keeps the
+    /// configured font's line spacing when it is readable.
+    body_fallback_metrics: Option<(f32, f32, f32)>,
 }
 
 impl PrintFonts {
@@ -1359,50 +1489,73 @@ impl PrintFonts {
         let mut fonts = Self::default();
         let db = system_font_database();
         let mut by_id: HashMap<fontdb::ID, usize> = HashMap::new();
-        let mut resolve = |name: Option<&str>, style: i32, slot: &mut Option<usize>| {
-            let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
-                return;
-            };
-            for id in resolve_font_candidates(db, name, style) {
-                if let Some(&index) = by_id.get(&id) {
+        let mut resolve =
+            |name: Option<&str>, style: i32, slot: &mut Option<usize>, is_body: bool| {
+                let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+                    return;
+                };
+                for id in resolve_font_candidates(db, name, style) {
+                    if let Some(&index) = by_id.get(&id) {
+                        *slot = Some(index);
+                        return;
+                    }
+                    let Some(info) = db.face(id) else {
+                        continue;
+                    };
+                    let needs_bold = style & 1 != 0;
+                    let needs_italic = style & 2 != 0;
+                    if (needs_bold && info.weight.0 < 600)
+                        || (needs_italic && info.style == fontdb::Style::Normal)
+                    {
+                        continue;
+                    }
+                    let postscript = info.post_script_name.clone();
+                    let Some(Some(data)) = db.with_face_data(id, |data, face_index| {
+                        if face_index != 0 || data.starts_with(b"ttcf") {
+                            return None;
+                        }
+                        Some(data.to_vec())
+                    }) else {
+                        continue;
+                    };
+                    let fallback_metrics =
+                        if is_body && slot.is_none() && fonts.body_fallback_metrics.is_none() {
+                            SfntFace::parse(&data).and_then(|face| {
+                                let (ascent, descent, line_gap) =
+                                    scaled_font_vertical_metrics(&face)?;
+                                let ascent = ascent.max(0) as f32 / 1000.0;
+                                let descent = (-descent).max(0) as f32 / 1000.0;
+                                if ascent + descent <= 0.0 {
+                                    return None;
+                                }
+                                Some((ascent, descent, line_gap as f32 / 1000.0))
+                            })
+                        } else {
+                            None
+                        };
+                    let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
+                        if let Some(metrics) = fallback_metrics {
+                            fonts.body_fallback_metrics = Some(metrics);
+                        }
+                        continue;
+                    };
+                    let index = fonts.embedded.len();
+                    fonts.embedded.push(font);
+                    by_id.insert(id, index);
+                    if is_body {
+                        fonts.body_fallback_metrics = None;
+                    }
                     *slot = Some(index);
                     return;
                 }
-                let Some(info) = db.face(id) else {
-                    continue;
-                };
-                let needs_bold = style & 1 != 0;
-                let needs_italic = style & 2 != 0;
-                if (needs_bold && info.weight.0 < 600)
-                    || (needs_italic && info.style == fontdb::Style::Normal)
-                {
-                    continue;
-                }
-                let postscript = info.post_script_name.clone();
-                let Some(Some(data)) = db.with_face_data(id, |data, face_index| {
-                    if face_index != 0 || data.starts_with(b"ttcf") {
-                        return None;
-                    }
-                    Some(data.to_vec())
-                }) else {
-                    continue;
-                };
-                let Some(font) = EmbeddedFont::from_bytes(data, &postscript) else {
-                    continue;
-                };
-                let index = fonts.embedded.len();
-                fonts.embedded.push(font);
-                by_id.insert(id, index);
-                *slot = Some(index);
-                return;
-            }
-        };
-        resolve(context.font_family, 0, &mut fonts.body);
+            };
+        resolve(context.font_family, 0, &mut fonts.body, true);
         if header_present {
             resolve(
                 Some(&settings.header_font_name),
                 settings.header_font_style,
                 &mut fonts.header,
+                false,
             );
         }
         if footer_present {
@@ -1410,6 +1563,7 @@ impl PrintFonts {
                 Some(&settings.footer_font_name),
                 settings.footer_font_style,
                 &mut fonts.footer,
+                false,
             );
         }
         fonts
@@ -1456,7 +1610,7 @@ impl PrintFonts {
     }
 
     /// Measure one character with the embedded font when it covers `ch`, then
-    /// the standard Type1 font, then the CJK Type0 fallback approximation.
+    /// the standard Type1 font, then the CJK Type0 fallback metrics.
     fn measure_char(
         &mut self,
         embedded: Option<usize>,
@@ -1464,6 +1618,7 @@ impl PrintFonts {
         ch: char,
         size: f32,
     ) -> f32 {
+        let size = if size.is_finite() { size.max(0.0) } else { 0.0 };
         if let Some(slot) = embedded
             && let Some((_, width)) = self.glyph_metrics(slot, ch)
         {
@@ -1474,7 +1629,7 @@ impl PrintFonts {
         {
             return font.width_1000(ch) as f32 / 1000.0 * size;
         }
-        if ch.is_ascii() { size * 0.6 } else { size }
+        cjk_fallback_width_1000(ch) as f32 / 1000.0 * size
     }
 
     fn measure_text(
@@ -1492,17 +1647,36 @@ impl PrintFonts {
     }
 
     /// Vertical font metrics (ascent, descent, line gap) as fractions of the
-    /// em square for the embedded body font, when available.
-    fn body_vertical_metrics(&self) -> Option<(f32, f32, f32)> {
-        let slot = self.body?;
-        let font = &self.embedded[slot];
-        let ascent = font.ascent.max(0) as f32;
-        let descent = (-font.descent).max(0) as f32;
-        if ascent + descent <= 0.0 {
-            return None;
+    /// em square for the body font. Prefers the embedded body font, then
+    /// readable metrics from the configured (but non-embeddable) font, then
+    /// the standard CJK Type0 fallback metrics.
+    fn body_vertical_metrics(&self) -> (f32, f32, f32) {
+        if let Some(slot) = self.body {
+            let font = &self.embedded[slot];
+            let ascent = font.ascent.max(0) as f32;
+            let descent = (-font.descent).max(0) as f32;
+            if ascent + descent > 0.0 {
+                let line_gap = font.line_gap.clamp(0, MAX_LINE_GAP_PER_MILLE) as f32;
+                return (ascent / 1000.0, descent / 1000.0, line_gap / 1000.0);
+            }
         }
-        let line_gap = font.line_gap.clamp(0, MAX_LINE_GAP_PER_MILLE) as f32;
-        Some((ascent / 1000.0, descent / 1000.0, line_gap / 1000.0))
+        if let Some((ascent, descent, line_gap)) = self.body_fallback_metrics
+            && ascent.is_finite()
+            && descent.is_finite()
+            && line_gap.is_finite()
+            && ascent >= 0.0
+            && descent >= 0.0
+            && line_gap >= 0.0
+            && ascent + descent > 0.0
+        {
+            let max_gap = MAX_LINE_GAP_PER_MILLE as f32 / 1000.0;
+            return (ascent, descent, line_gap.min(max_gap));
+        }
+        (
+            TYPE0_FALLBACK_ASCENT,
+            TYPE0_FALLBACK_DESCENT,
+            TYPE0_FALLBACK_LINE_GAP,
+        )
     }
 
     fn measure_body_char(&mut self, ch: char, size: f32) -> f32 {
@@ -2095,23 +2269,25 @@ impl PageGeometry {
             9
         };
         let body_fs = fs as f32;
-        let (body_ascent, body_descent, leading) = match fonts
-            .as_deref_mut()
-            .and_then(|fonts| fonts.body_vertical_metrics())
-        {
-            Some((ascent, descent, line_gap)) => {
-                let ascent = body_fs * ascent;
-                let descent = body_fs * descent;
-                let line_gap = body_fs * line_gap;
-                let leading = (((ascent + descent + line_gap) * 10.0).round() / 10.0).max(1.0);
-                (ascent, descent, leading)
-            }
+        let (ascent_em, descent_em, line_gap_em) = match fonts.as_deref_mut() {
+            Some(fonts) => fonts.body_vertical_metrics(),
             None => (
-                body_fs * 0.8,
-                body_fs * 0.2,
-                ((body_fs * 1.2).round() as i32).max(1) as f32,
+                TYPE0_FALLBACK_ASCENT,
+                TYPE0_FALLBACK_DESCENT,
+                TYPE0_FALLBACK_LINE_GAP,
             ),
         };
+        let sanitize = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let body_ascent = body_fs * sanitize(ascent_em);
+        let body_descent = body_fs * sanitize(descent_em);
+        let line_gap = body_fs * sanitize(line_gap_em);
+        let leading = (((body_ascent + body_descent + line_gap) * 10.0).round() / 10.0).max(1.0);
         let header_top_margin = (ph - settings.margin_top) as f32;
         let footer_bottom_margin = settings.margin_bottom as f32;
         let header_baseline = (ph as f32) - 4.0 - header_fs as f32 * 0.8;
@@ -2146,8 +2322,13 @@ impl PageGeometry {
                 .fold(0.0_f32, f32::max);
             (digits as f32 * max_digit + space, space)
         } else {
-            let space = body_fs * 0.6;
-            (gutter_width as f32 * space, space)
+            let digits = gutter_width - 1;
+            let unit = body_fs / 1000.0;
+            let space = cjk_fallback_width_1000(' ') as f32 * unit;
+            let max_digit = ('0'..='9')
+                .map(|digit| cjk_fallback_width_1000(digit) as f32 * unit)
+                .fold(0.0_f32, f32::max);
+            (digits as f32 * max_digit + space, space)
         };
         let header_y = header_baseline;
         let footer_y = footer_baseline;
@@ -3153,14 +3334,13 @@ mod tests {
         assert_eq!(pages[0][9].text, "l10");
         assert_eq!(pages[1][0].gutter, None);
         assert_eq!(pages[1][0].text, "tail");
-        let max_body_cols = ((g.content_width - g.gutter_advance)
-            / (settings.font_size as f32 * 0.6))
-            .floor() as usize;
+        let available = (g.content_width - g.gutter_advance).max(0.0);
         for page in &pages {
             for line in page {
+                let width = fonts.measure_body_text(&line.text, settings.font_size as f32);
                 assert!(
-                    line.text.chars().count() <= max_body_cols,
-                    "line too wide: {:?}",
+                    width <= available + 0.001,
+                    "line too wide ({width} > {available}): {:?}",
                     line.text
                 );
             }
@@ -3539,17 +3719,23 @@ mod tests {
         };
         let g = PageGeometry::new_with_fonts(&settings, 1, None);
         assert_eq!(g.gutter_width, 2);
-        let char_w = (settings.font_size as f32 * 0.6).max(1.0);
-        assert_eq!(g.gutter_advance, g.gutter_width as f32 * char_w);
+        // Gutter uses the Type0 fallback font's digit and space advances:
+        // one digit (0.5 em) plus one space (0.25 em) at 10pt = 7.5pt.
+        assert_eq!(g.gutter_advance, 7.5);
+        assert_eq!(g.gutter_space_advance, 2.5);
         let x = settings.margin_left as f32 + g.gutter_advance;
-        let bottom = g.content_top - settings.font_size as f32 * 0.2;
+        let bottom = g.content_top - g.body_descent;
+        assert!((g.body_ascent - 8.8).abs() < 0.001);
+        assert!((g.body_descent - 1.2).abs() < 0.001);
+        // Four expanded tab spaces (4 * 250) plus 'X' (722) in 1/1000 em.
+        let width = (4.0 * 250.0 + 722.0) / 1000.0 * settings.font_size as f32;
         let expected = format!(
             "{} {:.2} {:.2} {:.2} {:.2} re f\n",
             rgb_fill(background),
             x,
             bottom,
-            5.0 * char_w,
-            settings.font_size as f32
+            width,
+            g.body_ascent + g.body_descent
         );
         let pdf = text_to_pdf_with_context("\tX", "t", &context, Some(&settings));
         let s = String::from_utf8_lossy(&pdf);
@@ -3607,6 +3793,7 @@ mod tests {
             body: Some(0),
             header: None,
             footer: None,
+            body_fallback_metrics: None,
         }
     }
 
@@ -3655,6 +3842,8 @@ mod tests {
 
         let fallback_g = PageGeometry::new_with_fonts(&settings, 130, None);
         assert_eq!(fallback_g.leading, 12.0);
+        assert!((fallback_g.body_ascent - 8.8).abs() < 0.001);
+        assert!((fallback_g.body_descent - 1.2).abs() < 0.001);
         assert_eq!(fallback_g.lines_per_page, 61);
         let mut fallback_fonts = PrintFonts::default();
         let fallback_pages = layout_pages(&text, &settings, &fallback_g, &mut fallback_fonts, None);
@@ -4041,7 +4230,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_font_layout_keeps_approximate_width_metrics() {
+    fn fallback_font_layout_uses_type0_and_standard_width_metrics() {
         let settings = PrintSettings {
             line_numbers: false,
             margin_left: 150,
@@ -4051,17 +4240,48 @@ mod tests {
         let mut fonts = PrintFonts::default();
         let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
         assert_eq!(g.leading, 12.0);
+        assert!((g.body_ascent - 8.8).abs() < 0.001);
+        assert!((g.body_descent - 1.2).abs() < 0.001);
+        // 295pt line: 'W' is 9.44pt (Times AFM), so 31 fit (292.64pt).
         let ascii = "W".repeat(50);
         let pages = layout_pages(&ascii, &settings, &g, &mut fonts, None);
         assert_eq!(pages[0].len(), 2);
-        assert_eq!(pages[0][0].text.chars().count(), 49);
-        assert_eq!(pages[0][1].text.chars().count(), 1);
+        assert_eq!(pages[0][0].text.chars().count(), 31);
+        assert_eq!(pages[0][1].text.chars().count(), 19);
+        // CJK full-width characters are 10pt each, so 29 fit.
         let cjk = "漢".repeat(30);
         let pages = layout_pages(&cjk, &settings, &g, &mut fonts, None);
         assert_eq!(pages[0].len(), 2);
         assert_eq!(pages[0][0].text.chars().count(), 29);
 
-        // Missing glyphs inside an embedded font use the CJK fallback width.
+        // Mixed ASCII/Latin-1/CJK: 40*i (2.78pt) + 20*é (4.44pt) + 9*漢
+        // (10pt) = 290pt fits; the 10th CJK character wraps.
+        let mixed = format!("{}{}{}", "i".repeat(40), "é".repeat(20), "漢".repeat(10));
+        let pages = layout_pages(&mixed, &settings, &g, &mut fonts, None);
+        assert_eq!(pages[0].len(), 2);
+        assert_eq!(
+            pages[0][0].text,
+            format!("{}{}{}", "i".repeat(40), "é".repeat(20), "漢".repeat(9))
+        );
+        assert_eq!(pages[0][1].text, "漢");
+        let content = content_stream(
+            &pages[0],
+            1,
+            "t",
+            &PrintContext::default(),
+            &settings,
+            &g,
+            &mut fonts,
+        );
+        let s = String::from_utf8_lossy(&content);
+        assert!(s.contains(&hex_text(&pages[0][0].text)), "{s}");
+        // First line starts at the top; the wrapped line is one leading below.
+        assert!(s.contains("1 0 0 1 150.00 792.00 Tm\n"), "{s}");
+        assert!(s.contains("1 0 0 1 150.00 780.00 Tm\n"), "{s}");
+
+        // Missing glyphs inside an embedded font use the same fallback
+        // metrics: 'W' is embedded (900), 'i' falls back to Times (278), and
+        // '漢' to 1 em.
         let mut mixed_fonts = synthetic_layout_fonts(&[('W', 900)], 700, -300);
         let g_mixed = PageGeometry::new_with_fonts(&settings, 1, Some(&mut mixed_fonts));
         let text = format!("{}漢", "W".repeat(32));
@@ -4069,6 +4289,118 @@ mod tests {
         assert_eq!(pages[0].len(), 2);
         assert_eq!(pages[0][0].text.chars().count(), 32);
         assert_eq!(pages[0][1].text, "漢");
+        assert!((mixed_fonts.measure_body_char('W', 10.0) - 9.0).abs() < 0.001);
+        assert!((mixed_fonts.measure_body_char('i', 10.0) - 2.78).abs() < 0.001);
+        assert!((mixed_fonts.measure_body_char('漢', 10.0) - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn fallback_width_metrics_cover_unicode_classes_safely() {
+        assert_eq!(cjk_fallback_width_1000(' '), 250);
+        assert_eq!(cjk_fallback_width_1000('i'), 278);
+        assert_eq!(cjk_fallback_width_1000('W'), 944);
+        assert_eq!(cjk_fallback_width_1000('é'), cjk_fallback_width_1000('e'));
+        assert_eq!(cjk_fallback_width_1000('漢'), 1000);
+        assert_eq!(cjk_fallback_width_1000('あ'), 1000);
+        assert_eq!(cjk_fallback_width_1000('Ａ'), 1000);
+        assert_eq!(cjk_fallback_width_1000('ｱ'), 500);
+        assert_eq!(cjk_fallback_width_1000('\u{0301}'), 0);
+        assert_eq!(cjk_fallback_width_1000('\u{200D}'), 0);
+        assert_eq!(cjk_fallback_width_1000('\u{0001}'), 0);
+        for ch in [
+            '\0', '\u{0001}', ' ', 'i', 'W', 'é', '漢', 'ｱ', '\u{0301}', '😀',
+        ] {
+            let width = cjk_fallback_width_1000(ch);
+            assert!(width <= 1000, "{ch:?}: {width}");
+        }
+        let mut fonts = PrintFonts::default();
+        for ch in ['W', 'i', 'é', '漢', 'ｱ', '\u{0301}'] {
+            let expected = cjk_fallback_width_1000(ch) as f32 / 1000.0 * 10.0;
+            assert!((fonts.measure_body_char(ch, 10.0) - expected).abs() < 0.001);
+            assert_eq!(fonts.measure_body_char(ch, -5.0), 0.0);
+            assert_eq!(fonts.measure_body_char(ch, f32::NAN), 0.0);
+            assert_eq!(fonts.measure_body_char(ch, f32::INFINITY), 0.0);
+        }
+    }
+
+    #[test]
+    fn fallback_type0_line_metrics_and_page_count() {
+        let settings = PrintSettings {
+            line_numbers: false,
+            font_size: 11,
+            ..PrintSettings::default()
+        };
+        let mut fonts = PrintFonts::default();
+        let g = PageGeometry::new_with_fonts(&settings, 113, Some(&mut fonts));
+        assert!((g.body_ascent - 9.68).abs() < 0.001);
+        assert!((g.body_descent - 1.32).abs() < 0.001);
+        // Type0 metrics: 11pt * (0.88 + 0.12 + 0.2) = 13.2pt leading.
+        assert!((g.leading - 13.2).abs() < 0.001);
+        assert_eq!(g.lines_per_page, 56);
+        let text = vec!["x"; 113].join("\n");
+        let pages = layout_pages(&text, &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].len(), 56);
+        assert_eq!(pages[1].len(), 56);
+        assert_eq!(pages[2].len(), 1);
+        let pdf = text_to_pdf(&text, "fallback-pages", Some(&settings));
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.contains("/Count 3"), "{s}");
+        assert!(s.contains("/MediaBox [0 0 595 842]"), "{s}");
+        assert!(s.contains(&hex_text("x")), "{s}");
+        assert_valid_xref(&pdf);
+    }
+
+    #[test]
+    fn fallback_body_metrics_prefer_readable_configured_font_metrics() {
+        // A CFF-flavored font cannot be embedded as /FontFile2, but its SFNT
+        // vertical metrics remain readable for layout.
+        let base = test_sfnt_with_hhea_gap(100);
+        let (version, tables) = parse_sfnt_tables(&base).expect("sfnt tables");
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        tables.push((*b"cff ", vec![0u8; 4]));
+        tables.sort_by_key(|(tag, _)| *tag);
+        let cff_font = build_sfnt(version, tables).expect("cff sfnt");
+        assert!(EmbeddedFont::from_bytes(cff_font.clone(), "CffFont").is_none());
+        let face = SfntFace::parse(&cff_font).expect("face");
+        assert_eq!(scaled_font_vertical_metrics(&face), Some((800, -200, 100)));
+
+        let mut fonts = PrintFonts {
+            body_fallback_metrics: Some((0.8, 0.2, 0.1)),
+            ..PrintFonts::default()
+        };
+        assert_eq!(fonts.body_vertical_metrics(), (0.8, 0.2, 0.1));
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        assert_eq!(g.body_ascent, 8.0);
+        assert_eq!(g.body_descent, 2.0);
+        assert_eq!(g.leading, 11.0);
+
+        // Invalid fallback metrics are ignored in favor of Type0 standard
+        // metrics; an oversized line gap is clamped to 1 em.
+        let mut invalid = PrintFonts {
+            body_fallback_metrics: Some((f32::NAN, 0.2, 0.1)),
+            ..PrintFonts::default()
+        };
+        assert_eq!(
+            invalid.body_vertical_metrics(),
+            (
+                TYPE0_FALLBACK_ASCENT,
+                TYPE0_FALLBACK_DESCENT,
+                TYPE0_FALLBACK_LINE_GAP
+            )
+        );
+        invalid.body_fallback_metrics = Some((0.8, 0.2, 5.0));
+        let (ascent, descent, gap) = invalid.body_vertical_metrics();
+        assert_eq!(ascent, 0.8);
+        assert_eq!(descent, 0.2);
+        assert_eq!(gap, 1.0);
     }
 
     fn find_embedding_font(required: &[char], forbidden: &[char]) -> Option<(String, Vec<u8>)> {

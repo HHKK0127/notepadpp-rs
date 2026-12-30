@@ -62,10 +62,17 @@
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
   ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
-  その他を CJK Type0 で描画する。`/FontFile2` は使用グリフ（`.notdef`・複合グリフの
-  構成要素を含む）だけを残した TrueType サブセット（グリフ ID 維持、`post` 形式3、
-  可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を埋め込み、失敗時・非縮小時は
-  フォント全体へフォールバックする。printOption 0..3 は
+  その他を CJK Type0 で描画する。埋め込みフォントに無いグリフとフォールバック
+  本文の幅は、埋め込み実測幅 → 標準 Type1（Latin-1）の AFM 幅 → CJK Type0 の
+  決定的な幅クラス（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
+  全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
+  非 ASCII は 1em、0..=1000 にクランプ）の順で測る。フォールバック本文の行送りは
+  Type0 標準メトリクス（ascent 0.88em / descent 0.12em / line gap 0.2em）を使い、
+  埋め込めない設定フォントから SFNT の垂直メトリクスを読める場合はその
+  ascent/descent/lineGap（負値 0・1em 上限）を優先する。`/FontFile2` は使用グリフ
+  （`.notdef`・複合グリフの構成要素を含む）だけを残した TrueType サブセット（グリフ
+  ID 維持、`post` 形式3、可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を
+  埋め込み、失敗時・非縮小時はフォント全体へフォールバックする。printOption 0..3 は
   Scintilla EditView.cxx と同じ意味（画面色 / InvertLight / 黒白 / 前景色白背景）で
   PDF のページ背景・本文・行番号色へ反映し、ヘッダー/フッターは常に黒
 - config.xml の Backup / auto-completion / openSaveDir / History /
@@ -161,11 +168,18 @@
   1em 超は 1em に丸めて算出する。背景矩形の高さは ascent/descent から算出し、
   行番号ガター幅・構文背景矩形の x/幅も同じ実測送り幅で揃える。本文折り返しは
   空白境界を優先し（連続空白はまとめて語境界、Scintilla の word wrap と同じく
-  空白の直後で改行）、語が 1 行幅を超える場合は文字単位で強制分割する。残差は
-  埋め込みフォントに未収録のグリフの幅計測、および埋め込み本文フォント自体が
-  使えない場合（TTC/CFF/可変フォント/埋め込み制限/未検出 → CJK Type0）の
-  幅計測が従来の近似幅（ASCII 0.6em・非 ASCII 1em）のままで、後者は既定行送り
-  （1.2 倍）のままであること
+  空白の直後で改行）、語が 1 行幅を超える場合は文字単位で強制分割する。
+  埋め込みフォントに未収録のグリフは、標準 Type1 フォント（Latin-1）または
+  CJK Type0 の幅（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
+  全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
+  非 ASCII は 1em、0..=1000 クランプ）で計測し、埋め込み本文フォント自体が
+  使えない場合（TTC/CFF/可変フォント/埋め込み制限/未検出 → CJK Type0）も同じ
+  幅モデルを使う。フォールバック本文の行送りは、読み取り可能な設定フォントの
+  SFNT メトリクス（ascent/descent/lineGap、負値 0・1em 上限）を優先し、読めない
+  場合は Type0 標準メトリクス（ascent 0.88em / descent 0.12em / line gap 0.2em）
+  を使う。残差は、実際の Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅では
+  なく決定的な近似幅であること、TTC/未検出などメトリクスを読めないフォントでは
+  行送りが Type0 標準メトリクスになること
 ```
 
 ## 検索 / Find in Files
