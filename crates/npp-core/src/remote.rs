@@ -977,9 +977,7 @@ impl RemoteSession {
     /// keys are rejected and never learned automatically.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         match validate_remote_profile(conn)? {
-            RemoteProtocol::Ftp | RemoteProtocol::Ftps => {
-                FtpSession::connect(conn).map(Self::Ftp)
-            }
+            RemoteProtocol::Ftp | RemoteProtocol::Ftps => FtpSession::connect(conn).map(Self::Ftp),
             RemoteProtocol::Sftp => SftpSession::connect(conn).map(Self::Sftp),
         }
     }
