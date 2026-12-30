@@ -357,6 +357,18 @@ impl WrapKey {
             fold_rev,
         }
     }
+
+    /// Whether both keys describe the same layout inputs, ignoring the
+    /// document version. Used to decide if visual rows can be updated
+    /// incrementally for a single edit.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.width_bits == other.width_bits
+            && self.font_family == other.font_family
+            && self.font_size_bits == other.font_size_bits
+            && self.tab_width == other.tab_width
+            && self.word_wrap == other.word_wrap
+            && self.fold_rev == other.fold_rev
+    }
 }
 
 /// Whether `cached` still describes the layout required by `current`.
@@ -825,5 +837,17 @@ mod tests {
         let unwrapped = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, false, 0);
         let resized = WrapKey::new(1, 300.0, "TestFont", 14.0, 4, false, 0);
         assert!(wrap_cache_is_current(Some(&unwrapped), &resized));
+    }
+
+    #[test]
+    fn wrap_key_same_layout_ignores_only_document_version() {
+        let base = WrapKey::new(1, 200.0, "TestFont", 14.0, 4, true, 0);
+        assert!(base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 250.0, "TestFont", 14.0, 4, true, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "OtherFont", 14.0, 4, true, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 16.0, 4, true, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 8, true, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, false, 0)));
+        assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 1)));
     }
 }

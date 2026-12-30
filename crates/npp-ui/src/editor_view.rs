@@ -4,7 +4,7 @@
 //! painted), vertical/horizontal scrolling with a custom scrollbar, caret
 //! auto-scroll, line operations, tab/space indentation and auto-indent.
 
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -420,6 +420,11 @@ struct WrapCache {
 }
 
 impl WrapCache {
+    /// Number of document lines covered by `line_start`.
+    fn line_count(&self) -> usize {
+        self.line_start.len().saturating_sub(1)
+    }
+
     /// Visual row range belonging to document line `line`.
     fn line_rows(&self, line: usize) -> Range<usize> {
         let start = self.line_start.get(line).copied().unwrap_or(line);
@@ -447,6 +452,106 @@ impl WrapCache {
             })
             .or_else(|| Some(rows.end - 1))
     }
+
+    /// Rebuild rows for the inclusive `changed` line range from
+    /// `rows_for_line`, keeping the cached rows of earlier and later lines
+    /// and shifting later `line_start` entries by the row-count delta.
+    ///
+    /// Returns false without modifying the cache when `changed` is outside the
+    /// cached document, so the caller can fall back to a full rebuild.
+    fn update_lines(
+        &mut self,
+        key: WrapKey,
+        changed: RangeInclusive<usize>,
+        mut rows_for_line: impl FnMut(usize) -> Vec<(usize, usize)>,
+    ) -> bool {
+        let start = *changed.start();
+        let end = *changed.end();
+        let line_count = self.line_count();
+        if line_count == 0 || start > end || end >= line_count {
+            return false;
+        }
+        let row_start = self.line_start[start];
+        let row_end = self.line_start[end + 1];
+        if row_start > row_end || row_end > self.rows.len() {
+            return false;
+        }
+        let mut replacement = Vec::new();
+        let mut rebuilt_starts = Vec::with_capacity(end - start + 1);
+        for line in start..=end {
+            for (start_char, end_char) in rows_for_line(line) {
+                replacement.push((line, start_char, end_char));
+            }
+            rebuilt_starts.push(row_start + replacement.len());
+        }
+        let new_end = row_start + replacement.len();
+        let mut rows =
+            Vec::with_capacity(self.rows.len() - (row_end - row_start) + replacement.len());
+        rows.extend_from_slice(&self.rows[..row_start]);
+        rows.extend_from_slice(&replacement);
+        rows.extend_from_slice(&self.rows[row_end..]);
+        for line in start + 1..=end + 1 {
+            self.line_start[line] = rebuilt_starts[line - start - 1];
+        }
+        for line_start in &mut self.line_start[end + 2..] {
+            let offset = *line_start - row_end;
+            *line_start = new_end + offset;
+        }
+        self.rows = rows;
+        self.key = key;
+        true
+    }
+}
+
+/// Inclusive document-line range changed by the latest edit, or `None` when
+/// the range is malformed or outside the current document.
+fn wrap_change_line_range(
+    change_line: usize,
+    change_end_line: usize,
+    line_count: usize,
+) -> Option<RangeInclusive<usize>> {
+    if line_count == 0 || change_line > change_end_line || change_end_line >= line_count {
+        return None;
+    }
+    Some(change_line..=change_end_line)
+}
+
+/// Whether `cache` can be updated incrementally for `key` and `changed`.
+///
+/// Reuse requires the cache to be exactly one document version behind (a
+/// single edit), the same document line count, and identical layout inputs
+/// other than the document version (available width, font family / effective
+/// size, tab width, wrap mode and fold revision). Version jumps from macro
+/// playback or batched edits and layout/fold/line-count changes fall back to a
+/// full rebuild, matching [`can_incrementally_update_line_widths`].
+fn can_incrementally_update_wrap_cache(
+    cache: &WrapCache,
+    key: &WrapKey,
+    line_count: usize,
+    changed: &RangeInclusive<usize>,
+) -> bool {
+    let start = *changed.start();
+    let end = *changed.end();
+    cache.line_start.len() == line_count + 1
+        && cache.line_count() == line_count
+        && cache.key.same_layout(key)
+        && cache.key.version.wrapping_add(1) == key.version
+        && start <= end
+        && end < line_count
+        && cache.line_start[start] <= cache.line_start[end + 1]
+        && cache.line_start[end + 1] <= cache.rows.len()
+}
+
+/// Changed line range to update incrementally, or `None` for a full rebuild.
+fn incremental_wrap_change_range(
+    cache: &WrapCache,
+    key: &WrapKey,
+    line_count: usize,
+    change_line: usize,
+    change_end_line: usize,
+) -> Option<RangeInclusive<usize>> {
+    let changed = wrap_change_line_range(change_line, change_end_line, line_count)?;
+    can_incrementally_update_wrap_cache(cache, key, line_count, &changed).then_some(changed)
 }
 
 /// Line-start lexer states for the current document version.
@@ -2236,12 +2341,15 @@ impl EditorView {
 
     /// Rebuild the visual-row cache when its layout key changed.
     ///
-    /// Wrapped line splitting uses measured grapheme advances, so an edit can
-    /// change row counts anywhere in the document and folds can hide or reveal
-    /// rows across lines. When the key changes (document version, available
-    /// width, font family/size/zoom, tab setting, wrap mode or fold revision)
-    /// every visible line is re-split, reusing the cached per-grapheme advances
-    /// in `TextMetrics`. Unchanged frames hit the key check and do no work.
+    /// A single edit whose document line count and layout inputs did not change
+    /// (version is exactly one ahead of the cached key) only re-splits the
+    /// changed line range and shifts later `line_start` offsets, reusing rows
+    /// of all other lines. Layout changes (available width, font
+    /// family/size/zoom, tab setting, wrap mode, fold revision), line-count
+    /// changes and version jumps (macro playback, batched undo/redo, multiple
+    /// edits) rebuild every visible line. Cached per-grapheme advances in
+    /// `TextMetrics` are reused in both cases, and unchanged frames hit the key
+    /// check and do no work.
     fn ensure_wrap(&mut self) {
         let key = self.wrap_key();
         if wrap_cache_is_current(self.wrap_cache.as_ref().map(|cache| &cache.key), &key) {
@@ -2252,22 +2360,40 @@ impl EditorView {
         let hidden = self.hidden_lines(line_count);
         let available_width = self.wrap_available_width();
         let word_wrap = self.word_wrap;
+        let incremental = self.wrap_cache.as_ref().and_then(|cache| {
+            incremental_wrap_change_range(
+                cache,
+                &key,
+                line_count,
+                self.state.change_line(),
+                self.state.change_end_line(),
+            )
+        });
         let state = &self.state;
         let metrics = &mut self.text_metrics;
         let source = &mut self.width_source;
-        let mut rows = Vec::new();
-        let mut line_start = Vec::with_capacity(line_count + 1);
-        for (ln, is_hidden) in hidden.iter().enumerate() {
-            line_start.push(rows.len());
-            if *is_hidden {
-                continue;
+        let mut rows_for_line = |ln: usize| -> Vec<(usize, usize)> {
+            if hidden.get(ln).copied().unwrap_or(true) {
+                return Vec::new();
             }
             if !word_wrap {
-                rows.push((ln, 0, usize::MAX));
-                continue;
+                return vec![(0, usize::MAX)];
             }
             let text = state.line(ln).unwrap_or_default();
-            for (start, end) in metrics.wrap_line(&text, available_width, source) {
+            metrics.wrap_line(&text, available_width, source)
+        };
+        if let Some(changed) = incremental
+            && let Some(mut cache) = self.wrap_cache.take()
+            && cache.update_lines(key.clone(), changed, &mut rows_for_line)
+        {
+            self.wrap_cache = Some(cache);
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut line_start = Vec::with_capacity(line_count + 1);
+        for ln in 0..line_count {
+            line_start.push(rows.len());
+            for (start, end) in rows_for_line(ln) {
                 rows.push((ln, start, end));
             }
         }
@@ -2636,10 +2762,13 @@ impl EditorView {
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
-        // Line-shifting edits invalidate fold start indices.
-        self.collapsed.clear();
-        self.fold_rev += 1;
-        self.wrap_cache = None;
+        // Line-shifting edits invalidate fold start indices. Keeping
+        // `fold_rev` unchanged when nothing is collapsed lets a single edit
+        // update the visual-row cache incrementally.
+        if !self.collapsed.is_empty() {
+            self.collapsed.clear();
+            self.fold_rev += 1;
+        }
         self.wrap_preferred_x = None;
         self.after_edit(window, cx);
     }
@@ -2650,9 +2779,10 @@ impl EditorView {
         self.search_matches.clear();
         self.search_current = None;
         self.mark_matches.clear();
-        self.collapsed.clear();
-        self.fold_rev += 1;
-        self.wrap_cache = None;
+        if !self.collapsed.is_empty() {
+            self.collapsed.clear();
+            self.fold_rev += 1;
+        }
         self.wrap_preferred_x = None;
         self.after_edit_with_hint(window, cx, false);
     }
@@ -6896,5 +7026,225 @@ mod tests {
         assert_eq!(folded.line_rows(0), 0..0);
         assert_eq!(folded.row_for_col(0, 1), None);
         assert_eq!(folded.line_rows(1), 0..1);
+    }
+
+    fn cache_with_line_rows(key: WrapKey, line_rows: &[&[(usize, usize)]]) -> WrapCache {
+        let mut rows = Vec::new();
+        let mut line_start = Vec::with_capacity(line_rows.len() + 1);
+        for (line, ranges) in line_rows.iter().enumerate() {
+            line_start.push(rows.len());
+            for &(start, end) in *ranges {
+                rows.push((line, start, end));
+            }
+        }
+        line_start.push(rows.len());
+        WrapCache {
+            key,
+            rows,
+            line_start,
+        }
+    }
+
+    #[test]
+    fn incremental_wrap_update_requires_single_same_layout_edit() {
+        let key = WrapKey::new(5, 80.0, "TestFont", 14.0, 4, true, 0);
+        let cache = cache_with_line_rows(key, &[&[(0, 4), (4, 8)], &[(0, 2)], &[(0, usize::MAX)]]);
+        let next = WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 0);
+        assert_eq!(
+            incremental_wrap_change_range(&cache, &next, 3, 1, 1),
+            Some(1..=1)
+        );
+        assert_eq!(
+            incremental_wrap_change_range(&cache, &next, 3, 0, 2),
+            Some(0..=2)
+        );
+        // Malformed or out-of-bounds change ranges fall back.
+        assert_eq!(incremental_wrap_change_range(&cache, &next, 3, 2, 1), None);
+        assert_eq!(incremental_wrap_change_range(&cache, &next, 3, 1, 3), None);
+        assert_eq!(incremental_wrap_change_range(&cache, &next, 0, 0, 0), None);
+        // Version jumps (macro playback, batched undo/redo) fall back.
+        assert_eq!(
+            incremental_wrap_change_range(
+                &cache,
+                &WrapKey::new(7, 80.0, "TestFont", 14.0, 4, true, 0),
+                3,
+                1,
+                1,
+            ),
+            None
+        );
+        // Layout changes fall back: width, font, size/zoom, tab, wrap, fold.
+        for layout_key in [
+            WrapKey::new(6, 90.0, "TestFont", 14.0, 4, true, 0),
+            WrapKey::new(6, 80.0, "OtherFont", 14.0, 4, true, 0),
+            WrapKey::new(6, 80.0, "TestFont", 16.0, 4, true, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 8, true, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, false, 0),
+            WrapKey::new(6, 80.0, "TestFont", 14.0, 4, true, 1),
+        ] {
+            assert_eq!(
+                incremental_wrap_change_range(&cache, &layout_key, 3, 1, 1),
+                None,
+                "{layout_key:?}"
+            );
+        }
+        // Line-count changes fall back.
+        assert_eq!(incremental_wrap_change_range(&cache, &next, 4, 1, 1), None);
+        assert_eq!(incremental_wrap_change_range(&cache, &next, 2, 1, 1), None);
+    }
+
+    #[test]
+    fn wrap_cache_update_lines_reuses_unchanged_rows_and_shifts_mapping() {
+        let key = WrapKey::new(1, 80.0, "TestFont", 14.0, 4, true, 0);
+        let mut cache = cache_with_line_rows(
+            key,
+            &[
+                &[(0, 4), (4, 8)],
+                &[(0, 5)],
+                &[(0, 2), (2, 4), (4, 6)],
+                &[(0, usize::MAX)],
+            ],
+        );
+        let mut requested = Vec::new();
+        let next_key = WrapKey::new(2, 80.0, "TestFont", 14.0, 4, true, 0);
+        assert!(cache.update_lines(next_key.clone(), 1..=2, |line| {
+            requested.push(line);
+            if line == 1 {
+                vec![(0, 3), (3, 6)]
+            } else {
+                vec![(0, 7)]
+            }
+        }));
+        assert_eq!(requested, vec![1, 2]);
+        assert_eq!(cache.key, next_key);
+        assert_eq!(
+            cache.rows,
+            vec![
+                (0, 0, 4),
+                (0, 4, 8),
+                (1, 0, 3),
+                (1, 3, 6),
+                (2, 0, 7),
+                (3, 0, usize::MAX),
+            ]
+        );
+        assert_eq!(cache.line_start, vec![0, 2, 4, 5, 6]);
+        assert_eq!(cache.line_count(), 4);
+        assert_eq!(cache.line_rows(0), 0..2);
+        assert_eq!(cache.line_rows(1), 2..4);
+        assert_eq!(cache.line_rows(2), 4..5);
+        assert_eq!(cache.line_rows(3), 5..6);
+        assert_eq!(cache.row_for_col(1, 4), Some(3));
+        assert_eq!(cache.row_for_col(2, 6), Some(4));
+
+        // Out-of-range updates leave the cache untouched.
+        let before = (
+            cache.rows.clone(),
+            cache.line_start.clone(),
+            cache.key.clone(),
+        );
+        assert!(!cache.update_lines(
+            WrapKey::new(3, 80.0, "TestFont", 14.0, 4, true, 0),
+            3..=4,
+            |_| panic!("out of range"),
+        ));
+        assert_eq!(
+            (
+                cache.rows.clone(),
+                cache.line_start.clone(),
+                cache.key.clone()
+            ),
+            before
+        );
+    }
+
+    #[test]
+    fn wrap_cache_reuses_rows_across_single_edit_and_undo_redo() {
+        let mut state = EditorState::from_document(npp_core::Document::from_text(
+            "alpha\nbravo\ncharlie\ndelta",
+        ));
+        let make_key = |version: u64| WrapKey::new(version, 80.0, "TestFont", 14.0, 4, true, 0);
+        let line_rows = [[(0, usize::MAX)]; 4];
+        let line_rows: Vec<&[(usize, usize)]> = line_rows.iter().map(|r| r.as_slice()).collect();
+        let mut cache = cache_with_line_rows(make_key(state.version()), &line_rows);
+
+        // Single edit on line 2 keeps the line count and only re-wraps line 2.
+        state.set_cursor(13, false);
+        state.insert_str("XY");
+        assert_eq!(state.version(), 1);
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let key = make_key(state.version());
+        assert_eq!(
+            incremental_wrap_change_range(
+                &cache,
+                &key,
+                state.line_count(),
+                state.change_line(),
+                state.change_end_line(),
+            ),
+            Some(2..=2)
+        );
+        let changed = wrap_change_line_range(
+            state.change_line(),
+            state.change_end_line(),
+            state.line_count(),
+        )
+        .expect("valid changed range");
+        let mut requested = Vec::new();
+        assert!(cache.update_lines(key, changed, |line| {
+            requested.push(line);
+            vec![(0, 4), (4, 6)]
+        }));
+        assert_eq!(requested, vec![2]);
+        assert_eq!(cache.line_rows(0), 0..1);
+        assert_eq!(cache.line_rows(1), 1..2);
+        assert_eq!(cache.line_rows(2), 2..4);
+        assert_eq!(cache.line_rows(3), 4..5);
+
+        // Single undo/redo stay exactly one version step with reliable ranges.
+        assert!(state.undo());
+        assert_eq!(state.version(), 2);
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let undo_key = make_key(state.version());
+        assert_eq!(
+            incremental_wrap_change_range(
+                &cache,
+                &undo_key,
+                state.line_count(),
+                state.change_line(),
+                state.change_end_line(),
+            ),
+            Some(2..=2)
+        );
+        assert!(cache.update_lines(undo_key, 2..=2, |_| vec![(0, usize::MAX)]));
+        assert!(state.redo());
+        assert_eq!(state.version(), 3);
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let redo_key = make_key(state.version());
+        assert_eq!(
+            incremental_wrap_change_range(
+                &cache,
+                &redo_key,
+                state.line_count(),
+                state.change_line(),
+                state.change_end_line(),
+            ),
+            Some(2..=2)
+        );
+
+        // Two edits without an intermediate cache refresh are a version jump.
+        state.insert_str("Z");
+        state.insert_str("W");
+        assert_eq!(state.version(), 5);
+        assert_eq!(
+            incremental_wrap_change_range(
+                &cache,
+                &make_key(state.version()),
+                state.line_count(),
+                state.change_line(),
+                state.change_end_line(),
+            ),
+            None
+        );
     }
 }
