@@ -429,6 +429,25 @@ struct LexCache {
     /// `states[k]` is the lexer state at the **end** of line `k` (equivalently,
     /// the start of line `k + 1`). Line 0 starts from [`LexState::default`].
     states: Vec<LexState>,
+    /// `(line, last_line)` pairs for cached lines whose tokenization consulted
+    /// later lines (LaTeX command optional-argument lookahead).
+    lookahead_deps: Vec<(usize, usize)>,
+}
+
+/// First line that must be re-tokenized after a change at `change_line`,
+/// including lines whose lookahead decision reached into the changed line.
+fn lex_cache_keep_line(
+    states_len: usize,
+    change_line: usize,
+    lookahead_deps: &[(usize, usize)],
+) -> usize {
+    let mut keep = change_line.min(states_len);
+    for &(line, end) in lookahead_deps {
+        if end >= change_line && line < keep {
+            keep = line;
+        }
+    }
+    keep
 }
 
 /// Candidate words for autocomplete, cached per document version and language.
@@ -586,6 +605,7 @@ impl Default for LexCache {
             change_line: 0,
             lexer: None,
             states: Vec::new(),
+            lookahead_deps: Vec::new(),
         }
     }
 }
@@ -904,6 +924,7 @@ impl EditorView {
         self.lex_cache.version = u64::MAX;
         self.lex_cache.udl_rev = u64::MAX;
         self.lex_cache.states.clear();
+        self.lex_cache.lookahead_deps.clear();
         cx.notify();
     }
 
@@ -1789,6 +1810,7 @@ impl EditorView {
         self.lex_cache.version = u64::MAX;
         self.lex_cache.udl_rev = u64::MAX;
         self.lex_cache.states.clear();
+        self.lex_cache.lookahead_deps.clear();
         self.word_cache = None;
         self.call_tip = None;
         self.signature_cache = None;
@@ -2216,6 +2238,7 @@ impl EditorView {
             self.lex_cache.udl_rev = udl_rev;
             self.lex_cache.version = u64::MAX;
             self.lex_cache.states.clear();
+            self.lex_cache.lookahead_deps.clear();
         }
         if self.lex_cache.version != version {
             self.lex_cache.version = version;
@@ -2226,12 +2249,26 @@ impl EditorView {
                 .map(Lexer::for_udl)
                 .or_else(|| Lexer::for_language(language));
             // `states[k]` is the state at the end of line k, so the state for
-            // the changed line itself is no longer valid.
-            let keep = change_line.min(self.lex_cache.states.len());
+            // the changed line itself is no longer valid. A line whose
+            // lookahead reached the changed line must be re-tokenized too.
+            let keep = lex_cache_keep_line(
+                self.lex_cache.states.len(),
+                change_line,
+                &self.lex_cache.lookahead_deps,
+            );
             self.lex_cache.states.truncate(keep);
+            self.lex_cache
+                .lookahead_deps
+                .retain(|&(line, _)| line < keep);
         }
 
-        let LexCache { lexer, states, .. } = &mut self.lex_cache;
+        let editor_state = &self.state;
+        let LexCache {
+            lexer,
+            states,
+            lookahead_deps,
+            ..
+        } = &mut self.lex_cache;
         let Some(lexer) = lexer.as_ref() else {
             return vec![Vec::new(); last.saturating_sub(first) + 1];
         };
@@ -2240,9 +2277,14 @@ impl EditorView {
         let mut fresh: Vec<Option<Vec<Token>>> = vec![None; last.saturating_sub(first) + 1];
         while states.len() <= last {
             let line_idx = states.len();
-            let line = self.state.line(line_idx).unwrap_or_default();
+            let line = editor_state.line(line_idx).unwrap_or_default();
             let state = states.last().cloned().unwrap_or_default();
-            let (tokens, next) = lexer.tokenize_line(&line, state);
+            let (tokens, next) = lexer.tokenize_line_with_lookahead(&line, state, |offset| {
+                editor_state.line(line_idx + 1 + offset)
+            });
+            if next.latex_lookahead_span > 0 {
+                lookahead_deps.push((line_idx, line_idx + next.latex_lookahead_span as usize));
+            }
             if line_idx >= first {
                 fresh[line_idx - first] = Some(tokens);
             }
@@ -2254,14 +2296,18 @@ impl EditorView {
             .map(|(offset, cached)| {
                 let i = first + offset;
                 cached.unwrap_or_else(|| {
-                    let line = self.state.line(i).unwrap_or_default();
+                    let line = editor_state.line(i).unwrap_or_default();
                     // `states[k]` is the state at the *end* of line k, i.e. the
                     // start of line k+1, so line i starts from `states[i-1]`.
                     let state = match i.checked_sub(1) {
                         Some(prev) => states.get(prev).cloned().unwrap_or_default(),
                         None => LexState::default(),
                     };
-                    lexer.tokenize_line(&line, state).0
+                    lexer
+                        .tokenize_line_with_lookahead(&line, state, |offset| {
+                            editor_state.line(i + 1 + offset)
+                        })
+                        .0
                 })
             })
             .collect()
@@ -5716,12 +5762,19 @@ fn build_print_syntax_lines(
     styles: &SyntaxStyles<'_>,
     print_option: u8,
 ) -> Vec<Vec<npp_core::pdf::PrintSpan>> {
+    let source_lines: Vec<&str> = text
+        .split('\n')
+        .map(|raw| raw.strip_suffix('\r').unwrap_or(raw))
+        .collect();
     let mut state = LexState::default();
     let mut lines = Vec::new();
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for (index, line) in source_lines.iter().copied().enumerate() {
         let n = line.chars().count();
-        let (tokens, next) = lexer.tokenize_line(line, state);
+        let (tokens, next) = lexer.tokenize_line_with_lookahead(line, state, |offset| {
+            source_lines
+                .get(index + 1 + offset)
+                .map(|next| (*next).to_string())
+        });
         state = next;
         let mut colors: Vec<Option<u32>> = vec![None; n];
         let mut backgrounds: Vec<Option<u32>> = vec![None; n];
@@ -6546,6 +6599,46 @@ mod tests {
         assert_eq!(span0.background, Some(expected_bg));
         assert_eq!(span0.color, Some(expected_on_bg));
         theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn print_syntax_lines_use_latex_optional_argument_lookahead() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        let lexer = Lexer::for_language(Language::from_name("latex")).expect("latex lexer");
+        let style = StyleTable::embedded().lexer("latex");
+        let styles = SyntaxStyles::new(style, None);
+        let optional_color = style
+            .and_then(|style| style.style_by_name("COMMAND OPTIONAL ARGUMENT"))
+            .and_then(|style| style.fg_color)
+            .map(theme::adapt_syntax_color)
+            .expect("latex optional argument color");
+        let lines = build_print_syntax_lines("\\cmd\n[opt]", &lexer, &styles, 0);
+        assert!(
+            lines[1]
+                .iter()
+                .any(|span| span.color == Some(optional_color)),
+            "{:?}",
+            lines[1]
+        );
+        let lines = build_print_syntax_lines("\\cmd[\nbad#]", &lexer, &styles, 0);
+        assert!(
+            lines
+                .iter()
+                .flatten()
+                .all(|span| span.color != Some(optional_color)),
+            "{lines:?}"
+        );
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+    }
+
+    #[test]
+    fn lex_cache_rewinds_lookahead_dependents() {
+        assert_eq!(lex_cache_keep_line(5, 3, &[]), 3);
+        assert_eq!(lex_cache_keep_line(2, 5, &[]), 2);
+        assert_eq!(lex_cache_keep_line(5, 4, &[(2, 4), (0, 1)]), 2);
+        assert_eq!(lex_cache_keep_line(5, 4, &[(2, 3), (0, 1)]), 4);
+        assert_eq!(lex_cache_keep_line(5, 4, &[(1, 4), (2, 4)]), 1);
     }
 
     #[test]

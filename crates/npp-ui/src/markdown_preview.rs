@@ -2527,7 +2527,11 @@ fn highlight_code_segments(
     let lines: Vec<&str> = text.split('\n').collect();
     for (index, line) in lines.iter().enumerate() {
         let lex_line = line.strip_suffix('\r').unwrap_or(line);
-        let (tokens, next) = lexer.tokenize_line(lex_line, state);
+        let (tokens, next) = lexer.tokenize_line_with_lookahead(lex_line, state, |offset| {
+            lines
+                .get(index + 1 + offset)
+                .map(|next| next.strip_suffix('\r').unwrap_or(next).to_string())
+        });
         state = next;
         for token in tokens {
             out.push((
@@ -4016,6 +4020,24 @@ mod tests {
         );
         let anchors = build_anchor_map(&blocks);
         assert_eq!(anchors.get("area-pi-r2-and-a2b2-end"), Some(&0));
+    }
+
+    #[test]
+    fn latex_code_fence_uses_command_optional_argument_lookahead() {
+        let segments = highlight_code_segments(Some("latex"), "\\cmd\n[opt]");
+        assert!(
+            segments.iter().any(|(start, end, kind, _)| {
+                *kind == TokenKind::CommandOptionalArgument && *start == 5 && *end == 10
+            }),
+            "{segments:?}"
+        );
+        let invalid = highlight_code_segments(Some("latex"), "\\cmd[\nbad#]");
+        assert!(
+            !invalid
+                .iter()
+                .any(|(_, _, kind, _)| *kind == TokenKind::CommandOptionalArgument),
+            "{invalid:?}"
+        );
     }
 
     #[test]

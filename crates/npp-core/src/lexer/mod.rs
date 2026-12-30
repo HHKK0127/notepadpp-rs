@@ -1168,6 +1168,11 @@ pub struct LexState {
     pub latex_verbatim_env: bool,
     /// LaTeX: inside a multi-line command optional argument (`[...]`).
     pub latex_cmdopt: bool,
+    /// LaTeX: number of following lines that [`Lexer::tokenize_line_with_lookahead`]
+    /// inspected when deciding this line's tokens and state (0 when the line
+    /// was tokenized from its own text only). Incremental caches can use this
+    /// to rewind to the originating line when one of those lines changes.
+    pub latex_lookahead_span: u32,
     /// MATLAB: nesting depth of `%{ ... %}` block comments (0 outside).
     pub matlab_comment_depth: u32,
     /// MATLAB: open bracket/brace/parenthesis depth for classifying `end`
@@ -1261,6 +1266,7 @@ impl LexState {
         self.latex_block_comment = false;
         self.latex_verbatim_env = false;
         self.latex_cmdopt = false;
+        self.latex_lookahead_span = 0;
         self.matlab_comment_depth = 0;
         self.matlab_allow_end_op = 0;
         self.matlab_fold_level = 0;
@@ -1714,7 +1720,7 @@ impl Lexer {
             LexerKind::PowerShell => self.tokenize_powershell(line, state),
             LexerKind::Diff => self.tokenize_diff(line, state),
             LexerKind::Vb => self.tokenize_vb(line, state),
-            LexerKind::Latex => self.tokenize_latex(line, state),
+            LexerKind::Latex => self.tokenize_latex(line, state, None),
             LexerKind::Matlab => self.tokenize_matlab(line, state),
             LexerKind::Fortran => self.tokenize_fortran(line, state),
             LexerKind::Lua => self.tokenize_lua(line, state),
@@ -1724,6 +1730,31 @@ impl Lexer {
             LexerKind::Verilog => self.tokenize_verilog(line, state),
             LexerKind::Sql => self.tokenize_sql(line, state),
             _ => self.tokenize_code(line, state),
+        }
+    }
+
+    /// Tokenize one line while consulting following lines for constructs
+    /// whose styling depends on future text (currently LaTeX command
+    /// optional arguments, mirroring Lexilla's document-wide `latexIsCmdOpt`).
+    ///
+    /// `lookahead(offset)` returns the text of the `offset`-th line after
+    /// `line` (0 is the next line), without line terminators, or `None` when
+    /// that line does not exist. For non-LaTeX lexers this is identical to
+    /// [`Self::tokenize_line`]. The returned [`LexState::latex_lookahead_span`]
+    /// records how many following lines influenced the result.
+    pub fn tokenize_line_with_lookahead<F>(
+        &self,
+        line: &str,
+        state: LexState,
+        mut lookahead: F,
+    ) -> (Vec<Token>, LexState)
+    where
+        F: FnMut(usize) -> Option<String>,
+    {
+        if matches!(self.kind, LexerKind::Latex) {
+            self.tokenize_latex(line, state, Some(&mut lookahead))
+        } else {
+            self.tokenize_line(line, state)
         }
     }
 
@@ -5326,7 +5357,19 @@ impl Lexer {
     /// and inline `\verb<delim>...<delim>` bodies are `VERBATIM SEGMENT`.
     /// Invalid tags and unterminated `\verb` segments or trailing
     /// backslashes are `Error` (`SYNTAX ERROR`).
-    fn tokenize_latex(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+    ///
+    /// When `lookahead` is provided, optional-argument decisions scan following
+    /// lines like Lexilla's `latexIsCmdOpt`, so a command at line end can open
+    /// an optional argument on a later line and an invalid continuation is
+    /// never emitted on the start line. Without it, `tokenize_line` keeps its
+    /// line-local behavior and can only continue an optional argument whose
+    /// `[` opened on the same line.
+    fn tokenize_latex(
+        &self,
+        line: &str,
+        mut state: LexState,
+        mut lookahead: Option<&mut dyn FnMut(usize) -> Option<String>>,
+    ) -> (Vec<Token>, LexState) {
         let chars: Vec<char> = {
             let all: Vec<char> = line.chars().collect();
             let end = all
@@ -5338,6 +5381,8 @@ impl Lexer {
         let n = chars.len();
         let mut tokens = Vec::new();
         let mut mode = state.latex_math_mode.min(2);
+        let mut lookahead_span = 0u32;
+        state.latex_lookahead_span = 0;
         let mut i = 0usize;
 
         // Continue a `\begin{comment}` block from a previous line.
@@ -5452,24 +5497,57 @@ impl Lexer {
                     }
                     tokens.push(Token::new(start, end, TokenKind::Command));
                     i = end;
-                    match latex_scan_cmdopt(&chars, i) {
-                        LatexCmdOpt::Complete(close) => {
-                            tokens.push(Token::new(
-                                i,
-                                close + 1,
-                                TokenKind::CommandOptionalArgument,
-                            ));
-                            i = close + 1;
-                            continue;
-                        }
-                        LatexCmdOpt::Open => {
-                            if i < n {
-                                tokens.push(Token::new(i, n, TokenKind::CommandOptionalArgument));
+                    match lookahead.as_deref_mut() {
+                        Some(cb) => match latex_scan_cmdopt_with_lookahead(&chars, i, cb) {
+                            LatexCmdOptLookahead::Complete { close, span } => {
+                                lookahead_span = lookahead_span.max(span);
+                                tokens.push(Token::new(
+                                    i,
+                                    close + 1,
+                                    TokenKind::CommandOptionalArgument,
+                                ));
+                                i = close + 1;
+                                continue;
                             }
-                            state.latex_cmdopt = true;
-                            break;
-                        }
-                        LatexCmdOpt::None => {}
+                            LatexCmdOptLookahead::MultiLine { span } => {
+                                lookahead_span = lookahead_span.max(span);
+                                if i < n {
+                                    tokens.push(Token::new(
+                                        i,
+                                        n,
+                                        TokenKind::CommandOptionalArgument,
+                                    ));
+                                }
+                                state.latex_cmdopt = true;
+                                break;
+                            }
+                            LatexCmdOptLookahead::None { span } => {
+                                lookahead_span = lookahead_span.max(span);
+                            }
+                        },
+                        None => match latex_scan_cmdopt(&chars, i) {
+                            LatexCmdOpt::Complete(close) => {
+                                tokens.push(Token::new(
+                                    i,
+                                    close + 1,
+                                    TokenKind::CommandOptionalArgument,
+                                ));
+                                i = close + 1;
+                                continue;
+                            }
+                            LatexCmdOpt::Open => {
+                                if i < n {
+                                    tokens.push(Token::new(
+                                        i,
+                                        n,
+                                        TokenKind::CommandOptionalArgument,
+                                    ));
+                                }
+                                state.latex_cmdopt = true;
+                                break;
+                            }
+                            LatexCmdOpt::None => {}
+                        },
                     }
                     if latex_command_is(&chars, start, end, "begin") {
                         match latex_tag_match(&chars, i) {
@@ -5611,6 +5689,7 @@ impl Lexer {
             }
         }
         state.latex_math_mode = mode;
+        state.latex_lookahead_span = lookahead_span;
         (tokens, state)
     }
 
@@ -10130,6 +10209,75 @@ fn latex_scan_cmdopt(chars: &[char], start: usize) -> LatexCmdOpt {
         LatexCmdOpt::None
     } else {
         LatexCmdOpt::Open
+    }
+}
+
+/// Result of [`latex_scan_cmdopt_with_lookahead`].
+enum LatexCmdOptLookahead {
+    /// No valid optional argument (including EOF before `]`).
+    None { span: u32 },
+    /// Closed on the current line at this `]` index (inclusive).
+    Complete { close: usize, span: u32 },
+    /// Valid optional argument closes on a following line; `span` is that
+    /// line's offset (1 = next line).
+    MultiLine { span: u32 },
+}
+
+/// Document-wide variant of [`latex_scan_cmdopt`] matching Lexilla's
+/// `latexIsCmdOpt`: spaces, tabs, `*`, and newlines may precede `[`, and the
+/// optional body continues across lines until `]` or a special character.
+/// `span` reports how many following lines were inspected so incremental
+/// caches know which line a decision depends on (EOF counts as one more line
+/// that could change the result).
+fn latex_scan_cmdopt_with_lookahead(
+    chars: &[char],
+    start: usize,
+    lookahead: &mut dyn FnMut(usize) -> Option<String>,
+) -> LatexCmdOptLookahead {
+    let mut before = true;
+    let mut depth = 0usize;
+    let mut span = 0u32;
+    let mut idx = start;
+    let mut next_chars: Vec<char> = Vec::new();
+    loop {
+        let current: &[char] = if depth == 0 { chars } else { &next_chars };
+        while idx < current.len() {
+            let ch = current[idx];
+            if before {
+                if ch == '[' {
+                    before = false;
+                } else if !matches!(ch, ' ' | '\t') && ch != '*' {
+                    return LatexCmdOptLookahead::None { span };
+                }
+            } else if ch == ']' {
+                return if depth == 0 {
+                    LatexCmdOptLookahead::Complete { close: idx, span }
+                } else {
+                    LatexCmdOptLookahead::MultiLine { span }
+                };
+            } else if ch > ' ' && latex_is_special(ch) {
+                return LatexCmdOptLookahead::None { span };
+            }
+            idx += 1;
+        }
+        depth += 1;
+        let offset = depth - 1;
+        match lookahead(offset) {
+            Some(text) => {
+                span = span.max(depth as u32);
+                next_chars = text.chars().collect();
+                let end = next_chars
+                    .iter()
+                    .rposition(|ch| !matches!(ch, '\r' | '\n'))
+                    .map_or(0, |pos| pos + 1);
+                next_chars.truncate(end);
+                idx = 0;
+            }
+            None => {
+                span = span.max(depth as u32);
+                return LatexCmdOptLookahead::None { span };
+            }
+        }
     }
 }
 
@@ -25893,6 +26041,130 @@ mod tests {
     }
 
     #[test]
+    fn latex_optional_argument_lookahead_and_rollback() {
+        let latex = lexer("latex");
+        let lex_lines = |lines: &[&str]| -> Vec<(Vec<(TokenKind, String)>, LexState)> {
+            let mut state = LexState::default();
+            let mut out = Vec::new();
+            for (index, line) in lines.iter().enumerate() {
+                let (tokens, next) = latex.tokenize_line_with_lookahead(line, state, |offset| {
+                    lines.get(index + 1 + offset).map(|s| (*s).to_string())
+                });
+                let texts = tokens
+                    .iter()
+                    .map(|token| {
+                        (
+                            token.kind,
+                            line.chars()
+                                .skip(token.start)
+                                .take(token.end - token.start)
+                                .collect::<String>(),
+                        )
+                    })
+                    .collect();
+                out.push((texts, next.clone()));
+                state = next;
+            }
+            out
+        };
+
+        // Command at end of line: optional argument starts on the next line.
+        let result = lex_lines(&["\\cmd", "[opt]"]);
+        assert_eq!(result[0].0, vec![(TokenKind::Command, "\\cmd".to_string())]);
+        assert!(result[0].1.latex_cmdopt);
+        assert_eq!(result[0].1.latex_lookahead_span, 1);
+        assert_eq!(
+            result[1].0,
+            vec![(TokenKind::CommandOptionalArgument, "[opt]".to_string())]
+        );
+        assert!(!result[1].1.latex_cmdopt);
+        assert_eq!(result[1].1.latex_lookahead_span, 0);
+
+        // Blanks, `*`, and a blank line before `[` are allowed, and the
+        // closing `]` may be several lines later.
+        let result = lex_lines(&["\\cmd", "  * [foo", "bar", "baz]"]);
+        assert_eq!(result[0].1.latex_lookahead_span, 3);
+        assert!(result[0].1.latex_cmdopt);
+        assert_eq!(
+            result[1].0,
+            vec![(TokenKind::CommandOptionalArgument, "  * [foo".to_string())]
+        );
+        assert_eq!(
+            result[2].0,
+            vec![(TokenKind::CommandOptionalArgument, "bar".to_string())]
+        );
+        assert_eq!(
+            result[3].0,
+            vec![(TokenKind::CommandOptionalArgument, "baz]".to_string())]
+        );
+        assert!(!result[3].1.latex_cmdopt);
+
+        let result = lex_lines(&["\\cmd", "", "[opt]"]);
+        assert_eq!(result[0].1.latex_lookahead_span, 2);
+        assert!(result[0].1.latex_cmdopt);
+        assert!(result[1].0.is_empty());
+        assert!(result[1].1.latex_cmdopt);
+        assert_eq!(
+            result[2].0,
+            vec![(TokenKind::CommandOptionalArgument, "[opt]".to_string())]
+        );
+
+        // A special character before `]` invalidates the whole optional
+        // argument, so the start line keeps only its Command token (rollback
+        // happens before emission) and the continuation line is lexed
+        // normally.
+        let result = lex_lines(&["\\usepackage[", "a#b]"]);
+        assert_eq!(
+            result[0].0,
+            vec![(TokenKind::Command, "\\usepackage".to_string())]
+        );
+        assert!(!result[0].1.latex_cmdopt);
+        assert_eq!(result[0].1.latex_lookahead_span, 1);
+
+        let result = lex_lines(&["\\usepackage[", "% note"]);
+        assert_eq!(
+            result[0].0,
+            vec![(TokenKind::Command, "\\usepackage".to_string())]
+        );
+        assert!(!result[0].1.latex_cmdopt);
+        assert_eq!(
+            result[1].0,
+            vec![(TokenKind::Comment, "% note".to_string())]
+        );
+
+        let result = lex_lines(&["\\cmd[", "$x$"]);
+        assert_eq!(result[0].0, vec![(TokenKind::Command, "\\cmd".to_string())]);
+        assert!(!result[0].1.latex_cmdopt);
+        assert_eq!(
+            result[1].0,
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::MathInline, "x".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
+        );
+
+        // No closing `]` by EOF: upstream `latexIsCmdOpt` returns false, so
+        // the start line is not styled as an optional argument.
+        let result = lex_lines(&["\\cmd[", "abc"]);
+        assert_eq!(result[0].0, vec![(TokenKind::Command, "\\cmd".to_string())]);
+        assert!(!result[0].1.latex_cmdopt);
+        assert_eq!(result[0].1.latex_lookahead_span, 2);
+
+        // `tokenize_line` without lookahead keeps its line-local behavior.
+        let (tokens, state) = latex.tokenize_line("\\usepackage[", LexState::default());
+        assert_eq!(
+            token_texts("\\usepackage[", &tokens),
+            vec![
+                (TokenKind::Command, "\\usepackage".to_string()),
+                (TokenKind::CommandOptionalArgument, "[".to_string()),
+            ]
+        );
+        assert!(state.latex_cmdopt);
+        assert_eq!(state.latex_lookahead_span, 0);
+    }
+
+    #[test]
     fn latex_inline_and_block_math() {
         let latex = lexer("latex");
         assert_eq!(
@@ -26168,6 +26440,7 @@ mod tests {
             latex_block_comment: true,
             latex_verbatim_env: true,
             latex_cmdopt: true,
+            latex_lookahead_span: 3,
             ..LexState::default()
         };
         state.reset_embedded_code_state();
@@ -26175,6 +26448,7 @@ mod tests {
         assert!(!state.latex_block_comment);
         assert!(!state.latex_verbatim_env);
         assert!(!state.latex_cmdopt);
+        assert_eq!(state.latex_lookahead_span, 0);
         assert_eq!(LexState::default().latex_math_mode, 0);
     }
 

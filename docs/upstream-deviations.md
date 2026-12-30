@@ -674,16 +674,25 @@
   CHAR）、不正なタグ（不正位置まで ERROR、残りは継続解析）・閉じ区切りのない
   \verb（区切り文字を欠く行末の \verb と \verb* / \verb  は上流同様に Command
   のみ）・行末の単一 \ の構文エラー（SYNTAX ERROR）を
-  色分けする。複数行状態は LexState の latex_math_mode / latex_block_comment /
-  latex_verbatim_env / latex_cmdopt に持ち、reset_embedded_code_state でクリアする。
+  色分けする。任意引数は Lexer::tokenize_line_with_lookahead（エディタの LexCache・
+  Markdown プレビュー・印刷が利用）で上流 latexIsCmdOpt と同様に文書全体を先読みし、
+  コマンド行末の直後から次行以降の [ を空白・*・空行越しに許し、] が複数行後でも
+  継続する。先読み中に ] より前の特殊文字（# $ % & _ { } や %）や文書末までの未閉 [
+  を見つけた場合は開始行の時点で任意引数とせず通常解析するため、継続行不成立時に
+  開始行で出力済みの COMMAND OPTIONAL ARGUMENT を取り消す必要がない。
+  tokenize_line_with_lookahead は先読みで参照した後続行数を
+  LexState::latex_lookahead_span に記録し、LexCache は変更行に先読みが届いた行まで
+  巻き戻して再レキシングする。行単位の tokenize_line（先読みなし）は従来どおり同一行で
+  [ が開いて次行へ続く場合のみ latex_cmdopt で継続し、継続行で ] より前に特殊文字が
+  見つかればその行から通常解析へ戻す。複数行状態は LexState の latex_math_mode /
+  latex_block_comment / latex_verbatim_env / latex_cmdopt / latex_lookahead_span に持ち、
+  reset_embedded_code_state でクリアする。
   TokenKind に TagOpening / TagClosing / MathInline / MathBlock / CommentBlock /
   VerbatimSegment / ShortCommand / SpecialChar / CommandOptionalArgument を追加し、
   Error の style_names() に SYNTAX ERROR を追加して latex の実スタイル名へ解決させる。
-  残差: 上流の折りたたみ（fold）は対象外。latexIsCmdOpt は文書全体を先読みするため、
-  コマンド行末の直後から次行以降で始まる任意引数は本移植では扱わず、同一行で [ が
-  開いて次行へ続く場合のみ latex_cmdopt で継続する。継続行で ] より前に特殊文字
-  （# $ % & _ { } や %）が見つかればその行から通常解析へ戻すが、開始行で出力済みの
-  COMMAND OPTIONAL ARGUMENT トークンは取り消せない。
+  残差: 上流の折りたたみ（fold）は対象外。先読みを渡さない行単位 tokenize_line を
+  直接使う呼び出し（ベンチマーク・単体テスト等）では、コマンド行末越しの任意引数先読みと
+  継続行不成立時の開始行ロールバックは行われない。
   \verb* は上流同様に verbatim として扱わない
 - MATLAB: LexerKind::Matlab / tokenize_matlab を追加し、上流 LexMatlab に従い % 行コメント
   （COMMENT）、行頭（先頭非空白）で末尾が空白のみの %{ / %} によるネスト可能なブロック
@@ -910,7 +919,7 @@
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
-  LaTeX は折りたたみとコマンド行末越しの任意引数先読み・継続行で不成立になった場合の開始行トークンのロールバックを未対応。
+  LaTeX は折りたたみのみ未対応（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
   MATLAB は折りたたみと Octave モードを未対応とし、上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
   Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
