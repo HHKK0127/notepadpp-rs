@@ -734,6 +734,8 @@ enum MdBlock {
     Heading {
         level: u8,
         runs: Vec<Run>,
+        /// Explicit trailing `{#id}` attribute (trimmed), when present.
+        explicit_id: Option<String>,
     },
     Paragraph(Vec<Run>),
     CodeBlock {
@@ -796,6 +798,8 @@ struct RenderCtx {
     inline: Vec<Run>,
     style: InlineStyle,
     heading_level: Option<u8>,
+    /// Explicit `{#id}` attribute of the heading currently being parsed.
+    heading_id: Option<String>,
     list_stack: Vec<ListState>,
     item_marker: Option<String>,
     in_code_block: bool,
@@ -938,9 +942,10 @@ impl RenderCtx {
                     self.push_inline(&format!("[^{label}]: "), self.style);
                 }
             }
-            Tag::Heading { level, .. } => {
+            Tag::Heading { level, id, .. } => {
                 self.flush_inline();
                 self.heading_level = Some(heading_level(level));
+                self.heading_id = id.as_deref().and_then(normalize_explicit_heading_id);
             }
             Tag::BlockQuote(_) => {
                 self.flush_inline();
@@ -1033,6 +1038,7 @@ impl RenderCtx {
             TagEnd::Heading(_) => {
                 self.flush_inline();
                 self.heading_level = None;
+                self.heading_id = None;
             }
             TagEnd::BlockQuote(_) => {
                 self.flush_inline();
@@ -1159,7 +1165,13 @@ impl RenderCtx {
             return;
         }
         if let Some(level) = self.heading_level {
-            self.blocks.push(MdBlock::Heading { level, runs });
+            let mut runs = runs;
+            trim_heading_runs(&mut runs);
+            self.blocks.push(MdBlock::Heading {
+                level,
+                runs,
+                explicit_id: self.heading_id.take(),
+            });
             return;
         }
         if self.in_blockquote {
@@ -1212,6 +1224,38 @@ fn heading_level(level: HeadingLevel) -> u8 {
 // ---------------------------------------------------------------------------
 // Heading anchors
 // ---------------------------------------------------------------------------
+
+/// Validate an explicit `{#id}` heading attribute.
+///
+/// The parser strips the attribute block from the displayed heading text and
+/// hands us its raw ID. Empty or control-character-only IDs are rejected so
+/// malformed markers like `{#}` or `{# }` fall back to the auto-generated slug.
+fn normalize_explicit_heading_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Drop trailing whitespace left behind when a trailing `{#id}` attribute is
+/// separated from the heading text by spaces.
+fn trim_heading_runs(runs: &mut Vec<Run>) {
+    while let Some(last) = runs.last_mut() {
+        if last.image.is_some() || last.math.is_some() {
+            break;
+        }
+        let trimmed_len = last.text.trim_end().len();
+        if trimmed_len != last.text.len() {
+            last.text.truncate(trimmed_len);
+        }
+        if last.text.is_empty() && last.url.is_none() {
+            runs.pop();
+        } else {
+            break;
+        }
+    }
+}
 
 /// Plain text of a heading's inline runs, used for slug generation.
 fn heading_plain_text(runs: &[Run]) -> String {
@@ -1273,14 +1317,46 @@ fn unique_heading_slug(base: String, occurrences: &mut HashMap<String, usize>) -
     }
 }
 
-/// Map every heading's anchor slug to its top-level block index.
+/// Map every heading's anchor key to its top-level block index.
+///
+/// Explicit `{#id}` attributes are normalized the same way as link fragments
+/// (percent-decode, trim, lowercase, whitespace to `-`) and reserved first so
+/// auto-generated slugs never steal them. The first heading claiming an
+/// explicit ID wins even if a later heading requests the same ID; duplicate
+/// explicit IDs fall back to the heading's auto-generated slug. Auto slugs are
+/// deduplicated against both earlier auto slugs and reserved explicit IDs.
 fn build_anchor_map(blocks: &[MdBlock]) -> HashMap<String, usize> {
     let mut occurrences = HashMap::new();
+    let mut claimed: Vec<Option<String>> = vec![None; blocks.len()];
+    for (index, block) in blocks.iter().enumerate() {
+        let MdBlock::Heading {
+            explicit_id: Some(raw),
+            ..
+        } = block
+        else {
+            continue;
+        };
+        let key = normalize_anchor_target(raw);
+        if key.is_empty() {
+            continue;
+        }
+        match occurrences.entry(key.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(0);
+                claimed[index] = Some(key);
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
     let mut anchors = HashMap::new();
     for (index, block) in blocks.iter().enumerate() {
         let MdBlock::Heading { runs, .. } = block else {
             continue;
         };
+        if let Some(key) = claimed[index].as_ref() {
+            anchors.insert(key.clone(), index);
+            continue;
+        }
         let base = slugify_heading(&heading_plain_text(runs));
         if base.is_empty() {
             continue;
@@ -1358,7 +1434,7 @@ fn render_block(block: &MdBlock, index: usize, env: &RenderEnv<'_>) -> Div {
     let fg = color(theme::text());
     let muted = color(theme::text_muted());
     match block {
-        MdBlock::Heading { level, runs } => div()
+        MdBlock::Heading { level, runs, .. } => div()
             .mt(px(12.0))
             .mb(px(6.0))
             .text_size(heading_px(*level))
@@ -2985,7 +3061,7 @@ mod tests {
 
     fn heading_level_of(block: &MdBlock) -> Option<(u8, String)> {
         match block {
-            MdBlock::Heading { level, runs } => {
+            MdBlock::Heading { level, runs, .. } => {
                 Some((*level, runs.iter().map(|r| r.text.as_str()).collect()))
             }
             _ => None,
@@ -3915,7 +3991,7 @@ mod tests {
     #[test]
     fn heading_with_multiple_inline_math_keeps_runs_and_anchor() {
         let blocks = parse_markdown("## Area $\\pi r^2$ and $a^2+b^2$ end\n");
-        let MdBlock::Heading { level, runs } = &blocks[0] else {
+        let MdBlock::Heading { level, runs, .. } = &blocks[0] else {
             panic!("expected heading, got {blocks:?}");
         };
         assert_eq!(*level, 2);
@@ -4404,6 +4480,231 @@ mod tests {
         assert_eq!(slugify_heading("Über Café"), "über-café");
         assert_eq!(slugify_heading("!!!"), "");
         assert_eq!(slugify_heading("!!! 😀"), "-");
+    }
+
+    #[test]
+    fn explicit_heading_ids_override_display_and_anchor_map() {
+        let blocks = parse_markdown(
+            "# Hello {#greeting}\n\n## 日本語 見出し {#日本語-id}\n\n### Spaced{#tight}   \n",
+        );
+        let MdBlock::Heading {
+            level,
+            runs,
+            explicit_id,
+        } = &blocks[0]
+        else {
+            panic!("expected heading, got {:?}", blocks[0]);
+        };
+        assert_eq!(*level, 1);
+        assert_eq!(heading_plain_text(runs), "Hello");
+        assert_eq!(explicit_id.as_deref(), Some("greeting"));
+        let MdBlock::Heading {
+            runs, explicit_id, ..
+        } = &blocks[1]
+        else {
+            panic!("expected heading, got {:?}", blocks[1]);
+        };
+        assert_eq!(heading_plain_text(runs), "日本語 見出し");
+        assert_eq!(explicit_id.as_deref(), Some("日本語-id"));
+        let MdBlock::Heading {
+            runs, explicit_id, ..
+        } = &blocks[2]
+        else {
+            panic!("expected heading, got {:?}", blocks[2]);
+        };
+        assert_eq!(heading_plain_text(runs), "Spaced");
+        assert_eq!(explicit_id.as_deref(), Some("tight"));
+
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(anchors.get("greeting"), Some(&0));
+        assert_eq!(anchors.get("hello"), None, "explicit ID replaces auto slug");
+        assert_eq!(anchors.get("日本語-id"), Some(&1));
+        assert_eq!(resolve_anchor_url("#greeting", &anchors), Some(0));
+        assert_eq!(resolve_anchor_url("#GREETING", &anchors), Some(0));
+        assert_eq!(resolve_anchor_url("#日本語-id", &anchors), Some(1));
+        assert_eq!(
+            resolve_anchor_url("#%E6%97%A5%E6%9C%AC%E8%AA%9E-id", &anchors),
+            Some(1)
+        );
+        assert_eq!(resolve_anchor_url("#tight", &anchors), Some(2));
+        assert_eq!(resolve_anchor_url("#spaced", &anchors), None);
+    }
+
+    #[test]
+    fn explicit_heading_id_collisions_and_duplicates_are_deterministic() {
+        let blocks = parse_markdown(
+            "# Intro\n\
+             # Details {#intro}\n\
+             # First {#dup}\n\
+             # Second {#dup}\n\
+             # Same Normalized {#DUP}\n\
+             # C++ & Rust {#C++_v2!}\n\
+             # Foo\n\
+             # Foo\n\
+             # Reserved Suffix {#foo-1}\n",
+        );
+        let anchor_index = |predicate: &str| {
+            blocks
+                .iter()
+                .position(|block| {
+                    matches!(
+                        block,
+                        MdBlock::Heading { runs, .. }
+                            if heading_plain_text(runs) == predicate
+                    )
+                })
+                .unwrap_or_else(|| panic!("missing heading {predicate}"))
+        };
+        let anchors = build_anchor_map(&blocks);
+        // Explicit IDs are reserved before auto slugs, so the explicit heading
+        // wins `#intro` and the earlier auto heading moves to `#intro-1`.
+        assert_eq!(anchors.get("intro"), Some(&anchor_index("Details")));
+        assert_eq!(anchors.get("intro-1"), Some(&anchor_index("Intro")));
+        // Duplicate explicit IDs: the first wins, later ones fall back to their
+        // own auto slug (including normalization collisions like `DUP`).
+        assert_eq!(anchors.get("dup"), Some(&anchor_index("First")));
+        assert_eq!(anchors.get("dup-1"), None);
+        assert_eq!(anchors.get("second"), Some(&anchor_index("Second")));
+        assert_eq!(
+            anchors.get("same-normalized"),
+            Some(&anchor_index("Same Normalized"))
+        );
+        // Symbols and case in explicit IDs are preserved after normalization.
+        assert_eq!(anchors.get("c++_v2!"), Some(&anchor_index("C++ & Rust")));
+        assert_eq!(
+            resolve_anchor_url("#c%2B%2B_v2%21", &anchors),
+            Some(anchor_index("C++ & Rust"))
+        );
+        // Reserved explicit suffix forces auto duplicates past it.
+        assert_eq!(anchors.get("foo"), Some(&anchor_index("Foo")));
+        let foo_indices: Vec<usize> = blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| match block {
+                MdBlock::Heading { runs, .. } if heading_plain_text(runs) == "Foo" => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(foo_indices.len(), 2);
+        assert_eq!(anchors.get("foo-2"), Some(&foo_indices[1]));
+        assert_eq!(anchors.get("foo-1"), Some(&anchor_index("Reserved Suffix")));
+    }
+
+    #[test]
+    fn empty_or_invalid_explicit_heading_ids_fall_back_to_auto_slugs() {
+        assert_eq!(normalize_explicit_heading_id(""), None);
+        assert_eq!(normalize_explicit_heading_id("   "), None);
+        assert_eq!(normalize_explicit_heading_id("bad\nid"), None);
+        assert_eq!(
+            normalize_explicit_heading_id("  Custom-ID  ").as_deref(),
+            Some("Custom-ID")
+        );
+
+        let blocks =
+            parse_markdown("# Empty {#}\n\n# Blank {#   }\n\n# Invalid {# id}\n\n# Valid {#ok}\n");
+        for (index, expected) in [(0, "Empty"), (1, "Blank"), (2, "Invalid")] {
+            let MdBlock::Heading {
+                runs, explicit_id, ..
+            } = &blocks[index]
+            else {
+                panic!("expected heading at {index}");
+            };
+            assert_eq!(heading_plain_text(runs), expected);
+            assert_eq!(explicit_id, &None, "malformed ID at {index} is ignored");
+        }
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(anchors.get("empty"), Some(&0));
+        assert_eq!(anchors.get("blank"), Some(&1));
+        assert_eq!(anchors.get("invalid"), Some(&2));
+        assert_eq!(anchors.get("ok"), Some(&3));
+        assert_eq!(anchors.get("valid"), None);
+    }
+
+    #[test]
+    fn heading_explicit_ids_coexist_with_containers_math_links_and_images() {
+        let blocks = parse_markdown(
+            "> # Quoted {#quoted}\n\
+             - # List {#listed}\n\
+             ## Area $\\pi r^2$ and [Docs](https://example.com) {#formula}\n\
+             ### ![logo](img.png) {#logo}\n",
+        );
+        let heading = |needle: &str| {
+            blocks
+                .iter()
+                .position(|block| {
+                    matches!(
+                        block,
+                        MdBlock::Heading { runs, .. }
+                            if heading_plain_text(runs) == needle
+                    )
+                })
+                .unwrap_or_else(|| panic!("missing heading {needle}: {blocks:?}"))
+        };
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(anchors.get("quoted"), Some(&heading("Quoted")));
+        assert_eq!(anchors.get("listed"), Some(&heading("List")));
+        assert_eq!(
+            anchors.get("formula"),
+            Some(&heading("Area \\pi r^2 and Docs"))
+        );
+        assert_eq!(anchors.get("logo"), Some(&heading("logo")));
+
+        let formula = heading("Area \\pi r^2 and Docs");
+        let MdBlock::Heading { runs, .. } = &blocks[formula] else {
+            panic!("expected formula heading");
+        };
+        assert!(runs.iter().any(|run| {
+            run.math
+                .as_ref()
+                .is_some_and(|math| math.latex == r"\pi r^2")
+        }));
+        assert!(
+            runs.iter()
+                .any(|run| run.url.as_deref() == Some("https://example.com") && run.text == "Docs")
+        );
+
+        let logo = heading("logo");
+        let MdBlock::Heading { runs, .. } = &blocks[logo] else {
+            panic!("expected logo heading");
+        };
+        assert!(runs.iter().any(|run| {
+            run.image
+                .as_ref()
+                .is_some_and(|image| image.alt == "logo" && image.src == "img.png")
+        }));
+    }
+
+    #[test]
+    fn explicit_heading_id_links_resolve_to_scroll_target_blocks() {
+        let blocks = parse_markdown(
+            "[go](#custom-id) [enc](#%E6%97%A5%E6%9C%AC%E8%AA%9E) [image](#custom-id)\n\n\
+             # One\n\n## Two {#custom-id}\n\n### 日本語 {#日本語}\n",
+        );
+        let anchors = build_anchor_map(&blocks);
+        assert_eq!(resolve_anchor_url("#custom-id", &anchors), Some(2));
+        assert_eq!(resolve_anchor_url("#CUSTOM-ID", &anchors), Some(2));
+        assert_eq!(resolve_anchor_url("#日本語", &anchors), Some(3));
+        assert_eq!(
+            classify_link_target("#custom-id", &anchors),
+            LinkAction::Anchor(2)
+        );
+        assert_eq!(
+            classify_link_target("#%E6%97%A5%E6%9C%AC%E8%AA%9E", &anchors),
+            LinkAction::Anchor(3)
+        );
+        assert_eq!(
+            image_click_action(Some("#custom-id"), &anchors),
+            ImageClickAction::Anchor(2)
+        );
+        let MdBlock::Paragraph(runs) = &blocks[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            runs.iter()
+                .find(|run| run.text == "go")
+                .and_then(|run| run.url.as_deref()),
+            Some("#custom-id")
+        );
     }
 
     #[test]
