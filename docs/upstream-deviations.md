@@ -923,8 +923,11 @@
   引用符文字列（IN QUOTE、バックスラッシュエスケープ、複数行継続、引用符内の
   [ / ] / $ は OPERATOR に分割）、{ } [ ] ( ) の演算子と ;（; は既定色）、
   $var / $arr(idx) 変数（SUBSTITUTION、添字内の ( ) , は OPERATOR でカンマ後の
-  引用符などは通常解析へ復帰）、${...} 波括弧置換（$ と { は OPERATOR、中身は
-  SUB BRACE、複数行継続）、数値（NUMBER、16進文字を含む上流の広い継続文字集合、
+  引用符などは通常解析へ復帰。上流の ( は ForwardSetState + Forward で直後の 1 文字を
+  スキップし、( が行末のときは行末処理ごとスキップして SUBSTITUTION と subParen を
+  次行へ引き継ぐ。\# 直後の数値文字による NUMBER 切替も再現）、${...} 波括弧置換
+  （$ と { は OPERATOR、中身は SUB BRACE、複数行継続。直後が } の ${} は上流同様に
+  } を SUB BRACE のまま閉じない）、数値（NUMBER、16進文字を含む上流の広い継続文字集合、
   -数字と空白/演算子後の #FF 形式）、先頭 - の修飾子（MODIFIER）、バックスラッシュ
   による次文字スキップ、演算子（OPERATOR）を色分けする。TokenKind に CommentBox /
   Substitution / SubBrace / Modifier / InQuote を追加し、style_names() を
@@ -932,11 +935,14 @@
   CommentBlock の style_names() に BLOCK COMMENT を追加する。npp-ui::markdown_preview
   のフォールバック色にも追加する。複数行状態は LexState の tcl_line_state
   （TclLineState: Default / OpenComment / OpenDoubleQuote / CommentBox）、
-  tcl_sub_brace、tcl_command_expected に保持し、reset_embedded_code_state で
-  クリアする。残差: 上流の折りたたみ（fold）は対象外。上流の WORD IN QUOTE は分類
-  条件が IN_QUOTE と一致せず到達しないため出力しない。subParen は行内ローカルで
-  行をまたいで保持しない。{...} のネストは上流同様に折りたたみ専用で行をまたぐ
-  状態としては保持しない（引用符と ${...} のみが行をまたぐ）
+  tcl_sub_brace、tcl_command_expected、tcl_in_substitution、tcl_sub_paren に保持し、
+  reset_embedded_code_state でクリアする。テスト: subParen の行またぎ・( 後の 1 文字
+  スキップ・${}・\# 数値切替、引用符内キーワードが WORD IN QUOTE にならないことを含む。
+  残差: 上流の折りたたみ（fold）は対象外。上流の WORD IN QUOTE は分類条件が状態を
+  IDENTIFIER / MODIFIER に限定するため IN_QUOTE と一致せず到達しないため出力しない。
+  コメント行内の \#<数値文字> 以降を NUMBER にする上流の prevSlash 挙動はコメント行では
+  再現しない。{...} のネストは上流同様に折りたたみ専用で行をまたぐ状態としては保持
+  しない（引用符・${...}・行末 ( の置換が行をまたぐ）
 - Verilog: LexerKind::Verilog / tokenize_verilog を追加し、verilog を langs.rs の
   KIND_OVERRIDES で割り当てる。上流 LexVerilog に従い、// 行コメント（COMMENT LINE）、
   //! バングコメント（VHDL と共通の COMMENT LINE BANG）、/* ... */ ブロックコメント
@@ -1077,8 +1083,10 @@
   foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする（単独の
   + / -、符号付き指数、コメントの @... 検出は上流の挙動を再現済み）。
   VHDL は折りたたみを未対応とする（符号付き指数は上流同様に数値・演算子・数値へ分割）。
-  Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力せず、
-  subParen を行またいで保持しない。波括弧 {...} 自体は行をまたぐ状態として保持しない。
+  Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力しない。
+  subParen は ( が行末のとき次行へ引き継ぐ（上流の ( 二重フォワードを再現）。
+  コメント行内の \#<数値文字> 以降の NUMBER 切替は再現しない。波括弧 {...} 自体は
+  行をまたぐ状態として保持しない。
   Verilog は折りたたみと折りたたみ用プロパティを未対応とし、STRING EOL / ATTRIBUTE /
   INACTIVE / INPUT / OUTPUT / INOUT / PORT CONNECT / COMMENT WORD の専用 WordsStyle が
   同梱表に無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新の

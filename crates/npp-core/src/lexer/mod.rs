@@ -1387,6 +1387,11 @@ pub struct LexState {
     pub tcl_sub_brace: bool,
     /// Tcl: command position is expected (`LS_COMMAND_EXPECTED`).
     pub tcl_command_expected: bool,
+    /// Tcl: a `$...(...)` substitution continues on this line because
+    /// LexTCL's `(` handler skipped the line-end character.
+    pub tcl_in_substitution: bool,
+    /// Tcl: `subParen` flag for a `$arr(idx)` substitution.
+    pub tcl_sub_paren: bool,
     /// Verilog: inside a multi-line `(* ... *)` attribute.
     pub verilog_attribute: bool,
     /// Verilog: inside a `` `protected `` ... `` `endprotected `` region.
@@ -1483,6 +1488,8 @@ impl LexState {
         self.tcl_line_state = TclLineState::Default;
         self.tcl_sub_brace = false;
         self.tcl_command_expected = false;
+        self.tcl_in_substitution = false;
+        self.tcl_sub_paren = false;
         self.verilog_attribute = false;
         self.verilog_protected = false;
         self.verilog_after_dot = false;
@@ -7468,9 +7475,10 @@ impl Lexer {
     /// `type1`, `type2`, `{expand}` from `type3`, and `type4`..`type7`),
     /// `"..."` strings (`IN QUOTE`), brace and bracket operators, `$var` /
     /// `$arr(idx)` substitutions, `${...}` sub-braces, numbers, `-modifier`
-    /// tokens, operators and backslash escapes. Only the upstream line-state
+    /// tokens, operators and backslash escapes. The upstream line-state
     /// behaviours (continued comments, open double quotes, comment boxes,
-    /// `${...}` braces and the expected-command flag) carry across lines;
+    /// `${...}` braces and the expected-command flag) carry across lines,
+    /// as does a substitution whose `(` handler skipped the line end;
     /// brace nesting is used for style only (upstream folding is not ported).
     fn tokenize_tcl(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -7489,6 +7497,8 @@ impl Lexer {
         let mut line_state = state.tcl_line_state;
         let mut sub_brace = state.tcl_sub_brace;
         let mut expected = state.tcl_command_expected;
+        let in_substitution = state.tcl_in_substitution;
+        let sub_paren = state.tcl_sub_paren;
 
         // A comment line continued with a trailing backslash stays COMMENT LINE.
         if line_state == TclLineState::OpenComment {
@@ -7505,6 +7515,8 @@ impl Lexer {
             state.tcl_line_state = line_state;
             state.tcl_sub_brace = sub_brace;
             state.tcl_command_expected = expected;
+            state.tcl_in_substitution = false;
+            state.tcl_sub_paren = false;
             return (tokens, state);
         }
 
@@ -7522,6 +7534,8 @@ impl Lexer {
             state.tcl_line_state = line_state;
             state.tcl_sub_brace = sub_brace;
             state.tcl_command_expected = expected;
+            state.tcl_in_substitution = false;
+            state.tcl_sub_paren = false;
             return (tokens, state);
         }
 
@@ -7539,6 +7553,8 @@ impl Lexer {
             state.tcl_line_state = line_state;
             state.tcl_sub_brace = sub_brace;
             state.tcl_command_expected = expected;
+            state.tcl_in_substitution = false;
+            state.tcl_sub_paren = false;
             return (tokens, state);
         }
 
@@ -7549,13 +7565,37 @@ impl Lexer {
         } else {
             Mode::Normal
         };
-        if mode == Mode::Normal {
-            expected = is_tcl_word_start(chars[0]) || is_tcl_space(chars[0]);
-        }
         let mut visible_chars = false;
         let mut quote_run_start = 0usize;
         let mut comment_kind: Option<TokenKind> = None;
+        let mut carry_substitution = false;
+        let mut reset_expected_on_start = mode == Mode::Normal;
         let mut i = 0usize;
+
+        if mode == Mode::Normal && in_substitution {
+            // LexTCL's `(` handler forwards twice, so when `(` ends a line
+            // the line-end update is skipped and SUBSTITUTION plus subParen
+            // carry into the next line. Word characters and other non-word
+            // characters fall through to the normal line-start reset; `$`,
+            // `(`, `)` and `,` are handled by the SUBSTITUTION branch before
+            // that reset.
+            if matches!(chars[0], '$' | '(' | ')' | ',') {
+                visible_chars = true;
+                reset_expected_on_start = false;
+                match scan_tcl_substitution(&chars, 0, 0, sub_paren, &mut tokens) {
+                    TclSubstitutionOutcome::Next(next) => {
+                        i = next;
+                    }
+                    TclSubstitutionOutcome::CarryLine => {
+                        carry_substitution = true;
+                        i = n;
+                    }
+                }
+            }
+        }
+        if mode == Mode::Normal && reset_expected_on_start {
+            expected = is_tcl_word_start(chars[0]) || is_tcl_space(chars[0]);
+        }
 
         while i < n {
             match mode {
@@ -7580,6 +7620,34 @@ impl Lexer {
                     while j < n {
                         let ch = chars[j];
                         if ch == '\\' {
+                            if chars.get(j + 1) == Some(&'#')
+                                && chars.get(j + 2).is_some_and(|&c| is_tcl_number_char(c))
+                            {
+                                // LexTCL's prevSlash branch runs before the
+                                // quote state switch: an escaped `#` followed
+                                // by a number character switches to NUMBER
+                                // and ends the quote run.
+                                let quote_end = j + 2;
+                                if quote_end > quote_run_start {
+                                    tokens.push(Token::new(
+                                        quote_run_start,
+                                        quote_end,
+                                        TokenKind::InQuote,
+                                    ));
+                                }
+                                let start = quote_end;
+                                let mut k = start + 1;
+                                while k < n && is_tcl_number_char(chars[k]) {
+                                    k += 1;
+                                }
+                                tokens.push(Token::new(start, k, TokenKind::Number));
+                                visible_chars = true;
+                                i = k;
+                                quote_run_start = k;
+                                mode = Mode::Normal;
+                                closed = true;
+                                break;
+                            }
                             j += if j + 1 < n { 2 } else { 1 };
                             continue;
                         }
@@ -7626,7 +7694,21 @@ impl Lexer {
 
                     if ch == '\\' {
                         visible_chars = true;
-                        i += if i + 1 < n { 2 } else { 1 };
+                        if chars.get(i + 1) == Some(&'#')
+                            && chars.get(i + 2).is_some_and(|&c| is_tcl_number_char(c))
+                        {
+                            // LexTCL's prevSlash branch switches to NUMBER
+                            // when an escaped `#` is followed by a number char.
+                            let start = i + 2;
+                            let mut j = start + 1;
+                            while j < n && is_tcl_number_char(chars[j]) {
+                                j += 1;
+                            }
+                            tokens.push(Token::new(start, j, TokenKind::Number));
+                            i = j;
+                        } else {
+                            i += if i + 1 < n { 2 } else { 1 };
+                        }
                         continue;
                     }
                     if ch == '#' {
@@ -7679,8 +7761,34 @@ impl Lexer {
                             sub_brace = true;
                             i += 2;
                             mode = Mode::SubBrace;
+                            // LexTCL's `$` handler forwards to the character
+                            // after `{` and the loop's Forward skips it before
+                            // the subBrace branch runs, so a `}` right after
+                            // `${` is styled SUB BRACE and does not close the
+                            // substitution.
+                            if i < n && chars[i] == '}' {
+                                if let Some(offset) =
+                                    chars[i + 1..].iter().position(|&ch| ch == '}')
+                                {
+                                    let close = i + 1 + offset;
+                                    tokens.push(Token::new(i, close, TokenKind::SubBrace));
+                                    tokens.push(Token::new(close, close + 1, TokenKind::Operator));
+                                    sub_brace = false;
+                                    i = close + 1;
+                                    mode = Mode::Normal;
+                                } else {
+                                    tokens.push(Token::new(i, n, TokenKind::SubBrace));
+                                    i = n;
+                                }
+                            }
                         } else {
-                            i = scan_tcl_substitution(&chars, i, &mut tokens);
+                            match scan_tcl_substitution(&chars, i, i + 1, false, &mut tokens) {
+                                TclSubstitutionOutcome::Next(next) => i = next,
+                                TclSubstitutionOutcome::CarryLine => {
+                                    carry_substitution = true;
+                                    i = n;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7739,8 +7847,11 @@ impl Lexer {
                             j += 1;
                         }
                         let word: String = chars[start..j].iter().collect();
-                        let prev = if start > 0 {
-                            Some(chars[start - 1])
+                        let leading_colons =
+                            chars[start..j].iter().take_while(|&&c| c == ':').count();
+                        let trimmed_start = start + leading_colons;
+                        let prev = if trimmed_start > 0 {
+                            Some(chars[trimmed_start - 1])
                         } else {
                             None
                         };
@@ -7785,6 +7896,8 @@ impl Lexer {
         state.tcl_line_state = next_line_state;
         state.tcl_sub_brace = sub_brace;
         state.tcl_command_expected = expected;
+        state.tcl_in_substitution = carry_substitution;
+        state.tcl_sub_paren = carry_substitution;
         (tokens, state)
     }
 
@@ -11546,23 +11659,39 @@ fn tcl_ends_with_odd_backslash(chars: &[char]) -> bool {
     count % 2 == 1
 }
 
-/// Scan a Tcl `$var` / `$arr(idx)` substitution starting at `start` (`$`).
+/// Outcome of scanning one line in Tcl `SUBSTITUTION` state.
+enum TclSubstitutionOutcome {
+    /// Continue normal lexing at this character index on the same line.
+    Next(usize),
+    /// LexTCL's `(` handler skipped the line-end character, so the
+    /// substitution state and `subParen` carry to the next line.
+    CarryLine,
+}
+
+/// Scan a Tcl `$var` / `$arr(idx)` substitution in `SUBSTITUTION` state.
 ///
-/// Returns the next character index to process. Operators inside `$arr(...)`
-/// split the substitution run; a non-word character ends the substitution and
-/// is left for normal lexing.
-fn scan_tcl_substitution(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> usize {
+/// `run_start` is the start of the current substitution token run and
+/// `scan_from` is the next character to interpret; both may be zero when a
+/// carried substitution continues at the start of a line. Operators inside
+/// `$arr(...)` split the substitution run, and a non-word character ends the
+/// substitution and is left for normal lexing. The `(` case mirrors
+/// LexTCL's `ForwardSetState` followed by the loop's `Forward`, which skips
+/// the character after `(` (styled `SUBSTITUTION` without being interpreted)
+/// and, when `(` ends the line, skips the line-end handling as well.
+fn scan_tcl_substitution(
+    chars: &[char],
+    mut run_start: usize,
+    mut j: usize,
+    mut sub_paren: bool,
+    tokens: &mut Vec<Token>,
+) -> TclSubstitutionOutcome {
     let n = chars.len();
-    let mut cur_start = start;
-    let mut j = start + 1;
-    let mut sub_paren = false;
-    loop {
-        if j >= n {
-            if j > cur_start {
-                tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
-            }
-            return n;
+    let flush = |tokens: &mut Vec<Token>, run_start: usize, end: usize| {
+        if end > run_start {
+            tokens.push(Token::new(run_start, end, TokenKind::Substitution));
         }
+    };
+    while j < n {
         let ch = chars[j];
         if is_tcl_word_char(ch) || ch == '$' {
             j += 1;
@@ -11570,41 +11699,43 @@ fn scan_tcl_substitution(chars: &[char], start: usize, tokens: &mut Vec<Token>) 
         }
         match ch {
             '(' => {
-                if j > cur_start {
-                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
-                }
+                flush(tokens, run_start, j);
                 tokens.push(Token::new(j, j + 1, TokenKind::Operator));
                 sub_paren = true;
-                j += 1;
-                cur_start = j;
+                let skipped = j + 1;
+                if skipped >= n {
+                    return TclSubstitutionOutcome::CarryLine;
+                }
+                run_start = skipped;
+                j = skipped + 1;
             }
             ')' => {
-                if j > cur_start {
-                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
-                }
+                flush(tokens, run_start, j);
                 tokens.push(Token::new(j, j + 1, TokenKind::Operator));
-                return j + 1;
+                return TclSubstitutionOutcome::Next(j + 1);
             }
             ',' => {
-                if j > cur_start {
-                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
-                }
+                flush(tokens, run_start, j);
                 tokens.push(Token::new(j, j + 1, TokenKind::Operator));
-                j += 1;
                 if sub_paren {
-                    cur_start = j;
+                    let next = j + 1;
+                    if next >= n {
+                        return TclSubstitutionOutcome::Next(n);
+                    }
+                    run_start = next;
+                    j = next;
                 } else {
-                    return j;
+                    return TclSubstitutionOutcome::Next(j + 1);
                 }
             }
             _ => {
-                if j > cur_start {
-                    tokens.push(Token::new(cur_start, j, TokenKind::Substitution));
-                }
-                return j;
+                flush(tokens, run_start, j);
+                return TclSubstitutionOutcome::Next(j);
             }
         }
     }
+    flush(tokens, run_start, n);
+    TclSubstitutionOutcome::Next(n)
 }
 
 fn is_erlang_word_char(ch: char) -> bool {
@@ -31993,6 +32124,191 @@ mod tests {
     }
 
     #[test]
+    fn tcl_word_in_quote_is_not_emitted() {
+        let tcl = lexer("tcl");
+        assert_eq!(
+            tokens_of(&tcl, r#"set x "set proc socket""#),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::InQuote, r#""set proc socket""#.to_string()),
+            ]
+        );
+        // LexTCL's keyword lookup in its quote branch requires state to be
+        // IDENTIFIER/MODIFIER, so SCE_TCL_WORD_IN_QUOTE is unreachable and
+        // keywords inside quotes stay IN_QUOTE, including across lines.
+        let (tokens, state) = tcl.tokenize_line(r#"set x "proc"#, LexState::default());
+        assert_eq!(
+            token_texts(r#"set x "proc"#, &tokens),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::InQuote, r#""proc"#.to_string()),
+            ]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::OpenDoubleQuote);
+        let (tokens, state) = tcl.tokenize_line(r#"set" y"#, state);
+        assert_eq!(
+            token_texts(r#"set" y"#, &tokens),
+            vec![
+                (TokenKind::InQuote, r#"set""#.to_string()),
+                (TokenKind::Identifier, "y".to_string()),
+            ]
+        );
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+    }
+
+    #[test]
+    fn tcl_substitution_carries_paren_state_across_lines() {
+        let tcl = lexer("tcl");
+        let (tokens, state) = tcl.tokenize_line("$arr(", LexState::default());
+        assert_eq!(
+            token_texts("$arr(", &tokens),
+            vec![
+                (TokenKind::Substitution, "$arr".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+            ]
+        );
+        assert!(state.tcl_in_substitution);
+        assert!(state.tcl_sub_paren);
+        assert_eq!(state.tcl_line_state, TclLineState::Default);
+
+        // `(` forwards twice in LexTCL, so `subParen` carries into the next
+        // line and a later comma keeps the following word in SUBSTITUTION.
+        let (tokens, state) = tcl.tokenize_line("$i,j)", state);
+        assert_eq!(
+            token_texts("$i,j)", &tokens),
+            vec![
+                (TokenKind::Substitution, "$i".to_string()),
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Substitution, "j".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert!(!state.tcl_in_substitution);
+        assert!(!state.tcl_sub_paren);
+
+        // A non-word first character falls through to the normal line start.
+        let (_, state) = tcl.tokenize_line("$arr(", LexState::default());
+        let (tokens, state) = tcl.tokenize_line("#comment)", state);
+        assert_eq!(
+            token_texts("#comment)", &tokens),
+            vec![(TokenKind::CommentLine, "#comment)".to_string())]
+        );
+        assert!(!state.tcl_in_substitution);
+        assert!(!state.tcl_sub_paren);
+
+        // Leading `,` and `)` use the carried substitution state before the
+        // line-start reset.
+        let (_, state) = tcl.tokenize_line("$arr(", LexState::default());
+        let (tokens, state) = tcl.tokenize_line(",j)", state);
+        assert_eq!(
+            token_texts(",j)", &tokens),
+            vec![
+                (TokenKind::Operator, ",".to_string()),
+                (TokenKind::Substitution, "j".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert!(!state.tcl_in_substitution);
+        let (_, state) = tcl.tokenize_line("$arr(", LexState::default());
+        let (tokens, state) = tcl.tokenize_line(")#c", state);
+        assert_eq!(
+            token_texts(")#c", &tokens),
+            vec![
+                (TokenKind::Operator, ")".to_string()),
+                (TokenKind::Number, "#c".to_string()),
+            ]
+        );
+        assert!(!state.tcl_in_substitution);
+
+        // Another `(` at the end of the carried line keeps the state going.
+        let (_, state) = tcl.tokenize_line("$arr(", LexState::default());
+        let (tokens, state) = tcl.tokenize_line("(", state);
+        assert_eq!(
+            token_texts("(", &tokens),
+            vec![(TokenKind::Operator, "(".to_string())]
+        );
+        assert!(state.tcl_in_substitution);
+        assert!(state.tcl_sub_paren);
+        let (tokens, state) = tcl.tokenize_line("j)", state);
+        assert_eq!(
+            token_texts("j)", &tokens),
+            vec![
+                (TokenKind::Identifier, "j".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        assert!(!state.tcl_in_substitution);
+    }
+
+    #[test]
+    fn tcl_substitution_paren_skip_and_empty_sub_brace() {
+        let tcl = lexer("tcl");
+        assert_eq!(
+            tokens_of(&tcl, "$a(\"n\")"),
+            vec![
+                (TokenKind::Substitution, "$a".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Substitution, "\"n".to_string()),
+                (TokenKind::InQuote, "\")".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "$a(,$b)"),
+            vec![
+                (TokenKind::Substitution, "$a".to_string()),
+                (TokenKind::Operator, "(".to_string()),
+                (TokenKind::Substitution, ",$b".to_string()),
+                (TokenKind::Operator, ")".to_string()),
+            ]
+        );
+        // LexTCL skips the character right after `${` before its subBrace
+        // branch, so `${}` leaves the subBrace open and styles the `}` as
+        // SUB BRACE.
+        let (tokens, state) = tcl.tokenize_line("set x ${} y", LexState::default());
+        assert_eq!(
+            token_texts("set x ${} y", &tokens),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "$".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::SubBrace, "} y".to_string()),
+            ]
+        );
+        assert!(state.tcl_sub_brace);
+        let (tokens, state) = tcl.tokenize_line("z} rest", state);
+        assert_eq!(
+            token_texts("z} rest", &tokens),
+            vec![
+                (TokenKind::SubBrace, "z".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Identifier, "rest".to_string()),
+            ]
+        );
+        assert!(!state.tcl_sub_brace);
+    }
+
+    #[test]
+    fn tcl_escaped_hash_number_quirks() {
+        let tcl = lexer("tcl");
+        assert_eq!(
+            tokens_of(&tcl, r"\#FF"),
+            vec![(TokenKind::Number, "FF".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&tcl, r#""a\#F b" c"#),
+            vec![
+                (TokenKind::InQuote, r#""a\#"#.to_string()),
+                (TokenKind::Number, "F".to_string()),
+                (TokenKind::Identifier, "b".to_string()),
+                (TokenKind::InQuote, r#"" c"#.to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn tcl_styles_resolve() {
         let table = crate::style::StyleTable::embedded();
         let tcl = table.lexer("tcl").expect("tcl styles");
@@ -32046,6 +32362,12 @@ mod tests {
 
         let (_, mut state) = tcl.tokenize_line("## box", LexState::default());
         assert_eq!(state.tcl_line_state, TclLineState::CommentBox);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+
+        let (_, mut state) = tcl.tokenize_line("$arr(", LexState::default());
+        assert!(state.tcl_in_substitution);
+        assert!(state.tcl_sub_paren);
         state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
     }
