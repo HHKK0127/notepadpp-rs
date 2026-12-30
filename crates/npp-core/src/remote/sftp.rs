@@ -1,9 +1,15 @@
-//! SFTP session over SSH (password authentication).
+//! SFTP session over SSH (password or private key authentication).
 //!
 //! The UI calls these methods synchronously, so the session owns a
 //! single-threaded Tokio runtime and drives each asynchronous request with
 //! `Runtime::block_on` under a fixed timeout. This matches the synchronous
 //! FTP session but keeps per-operation network waits bounded.
+//!
+//! When `RemoteConnection::key_path` is set, an unencrypted OpenSSH/PEM
+//! private key is loaded with `russh::keys::load_secret_key` and public key
+//! authentication is attempted instead of password authentication. Keys that
+//! need a passphrase are rejected because the `key-encryption` feature is not
+//! enabled.
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
 //! hashed hostnames when the `hash-sha1` feature is enabled). Unknown host
@@ -18,7 +24,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use russh::client::{Config as SshConfig, Handle, Handler};
-use russh::keys::{Algorithm, HashAlg, PublicKey, PublicKeyOrCertificate, check_known_hosts_path};
+use russh::keys::{
+    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
+    check_known_hosts_path, load_secret_key,
+};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
@@ -26,7 +35,7 @@ use tokio::runtime::Runtime;
 
 use super::{
     MAX_DOWNLOAD_BYTES, MAX_LIST_LINES, RemoteConnection, RemoteFile, join_remote_path,
-    validate_remote_name, validate_remote_path,
+    normalize_key_path, validate_remote_name, validate_remote_path,
 };
 
 /// Network timeout for the TCP + SSH handshake.
@@ -46,6 +55,12 @@ const IO_CHUNK: u32 = 32 * 1024;
 
 static NEXT_UPLOAD_TEMP: AtomicU64 = AtomicU64::new(0);
 
+/// Authentication method selected for one SFTP connection.
+enum SftpAuth {
+    Password(String),
+    PrivateKey(Arc<PrivateKey>),
+}
+
 /// An active SFTP session over SSH.
 pub struct SftpSession {
     // Keep `sftp` and `ssh` ahead of `runtime` so the channel and SSH handle
@@ -58,9 +73,16 @@ pub struct SftpSession {
 }
 
 impl SftpSession {
-    /// Connect, verify the server host key, authenticate with a password, and
+    /// Connect, verify the server host key, authenticate with the configured
+    /// private key (preferred when `key_path` is non-empty) or password, and
     /// start the SFTP subsystem.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
+        let key_path = normalize_key_path(&conn.key_path)?;
+        let auth = if key_path.is_empty() {
+            SftpAuth::Password(conn.password.clone())
+        } else {
+            SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path)?))
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -86,7 +108,6 @@ impl SftpSession {
         let host = conn.host.clone();
         let port = conn.port;
         let username = conn.username.clone();
-        let password = conn.password.clone();
         let remote_dir = conn.remote_dir.clone();
 
         let (ssh, sftp, pwd) = runtime.block_on(async move {
@@ -97,14 +118,41 @@ impl SftpSession {
                     .map_err(|_| "Connection timed out".to_string())?
                     .map_err(|e| e.to_string())?;
 
-                let auth = ssh.authenticate_password(username, password);
-                let auth = tokio::time::timeout(AUTH_TIMEOUT, auth)
-                    .await
-                    .map_err(|_| "Authentication timed out".to_string())?
-                    .map_err(|e| format!("Authentication failed: {e}"))?;
-                if !auth.success() {
-                    return Err("Login failed: password authentication rejected".to_string());
-                }
+                tokio::time::timeout(AUTH_TIMEOUT, async {
+                    match auth {
+                        SftpAuth::Password(password) => {
+                            let result = ssh
+                                .authenticate_password(username, password)
+                                .await
+                                .map_err(|e| format!("Authentication failed: {e}"))?;
+                            if !result.success() {
+                                return Err(
+                                    "Login failed: password authentication rejected".to_string()
+                                );
+                            }
+                        }
+                        SftpAuth::PrivateKey(key) => {
+                            let hash_alg = match ssh.best_supported_rsa_hash().await {
+                                Ok(Some(alg)) => alg,
+                                Ok(None) => Some(HashAlg::Sha256),
+                                Err(e) => return Err(format!("Authentication failed: {e}")),
+                            };
+                            let key = PrivateKeyWithHashAlg::new(key, hash_alg);
+                            let result = ssh
+                                .authenticate_publickey(username, key)
+                                .await
+                                .map_err(|e| format!("Authentication failed: {e}"))?;
+                            if !result.success() {
+                                return Err(format!(
+                                    "Login failed: public key authentication rejected (key file: {key_path})"
+                                ));
+                            }
+                        }
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|_| "Authentication timed out".to_string())??;
 
                 let channel = tokio::time::timeout(OPERATION_TIMEOUT, ssh.channel_open_session())
                     .await
@@ -464,20 +512,84 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-/// Resolve the user's OpenSSH `known_hosts` path without relying on
-/// platform-specific home-directory crates.
-fn known_hosts_path() -> Result<PathBuf, String> {
+/// Load and validate a local private key file for SFTP public key
+/// authentication. Error messages never include key contents or passwords.
+fn load_client_key(key_path: &str) -> Result<PrivateKey, String> {
+    let normalized = normalize_key_path(key_path)?;
+    if normalized.is_empty() {
+        return Err("Key file path is empty".to_string());
+    }
+    let path = expand_key_path(&normalized)?;
+    let metadata = std::fs::metadata(&path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => format!("Key file not found: {}", path.display()),
+        _ => format!("Cannot access key file {}: {error}", path.display()),
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Key file is not a regular file: {}",
+            path.display()
+        ));
+    }
+    match load_secret_key(&path, None) {
+        Ok(key) => Ok(key),
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(format!(
+            "Key file is passphrase-protected (passphrase-protected keys are not supported): {}",
+            path.display()
+        )),
+        Err(russh::keys::Error::IO(error)) => {
+            Err(format!("Cannot read key file {}: {error}", path.display()))
+        }
+        Err(error) => Err(format!(
+            "Failed to load key file {}: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// Expand a leading `~` in a key file path using the current home directory.
+fn expand_key_path(path: &str) -> Result<PathBuf, String> {
+    expand_tilde_path(path, home_directory().as_deref())
+}
+
+fn expand_tilde_path(path: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    if path == "~" {
+        let home = home.ok_or_else(|| {
+            "Cannot expand '~' in key file path: home directory is not available".to_string()
+        })?;
+        return Ok(home.to_path_buf());
+    }
+    #[cfg(windows)]
+    let rest = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\"));
+    #[cfg(not(windows))]
+    let rest = path.strip_prefix("~/");
+    if let Some(rest) = rest {
+        let home = home.ok_or_else(|| {
+            "Cannot expand '~' in key file path: home directory is not available".to_string()
+        })?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// Locate the user's home directory without platform-specific crates.
+fn home_directory() -> Option<PathBuf> {
     #[cfg(windows)]
     let preferred = ["USERPROFILE", "HOME"];
     #[cfg(not(windows))]
     let preferred = ["HOME", "USERPROFILE"];
-    let home = preferred
+    preferred
         .iter()
         .find_map(|name| std::env::var_os(name).filter(|value| !value.is_empty()))
-        .ok_or_else(|| {
-            "Cannot locate home directory for ~/.ssh/known_hosts; set HOME/USERPROFILE".to_string()
-        })?;
-    Ok(PathBuf::from(home).join(".ssh").join("known_hosts"))
+        .map(PathBuf::from)
+}
+
+/// Resolve the user's OpenSSH `known_hosts` path without relying on
+/// platform-specific home-directory crates.
+fn known_hosts_path() -> Result<PathBuf, String> {
+    let home = home_directory().ok_or_else(|| {
+        "Cannot locate home directory for ~/.ssh/known_hosts; set HOME/USERPROFILE".to_string()
+    })?;
+    Ok(home.join(".ssh").join("known_hosts"))
 }
 
 /// Client handler that verifies the server host key against `known_hosts`.
@@ -673,5 +785,179 @@ mod tests {
         assert!(validate_remote_path("/a/../b").is_err());
         let long = format!("/{}", "a".repeat(4096));
         assert!(validate_remote_path(&long).is_err());
+    }
+
+    // Test-only keys generated for the key loader tests. Never use them on a
+    // real system.
+    const TEST_ED25519_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACDLm47kQ/o2Yr9GLCBwx3L2XQIy7i7vTRNFwXVSojpEKwAAAJgwrVfBMK1X
+wQAAAAtzc2gtZWQyNTUxOQAAACDLm47kQ/o2Yr9GLCBwx3L2XQIy7i7vTRNFwXVSojpEKw
+AAAEBbtHLwWVZ/lD0+ZzBFBB+/xrby2N882WkpqVwdnij6NMubjuRD+jZiv0YsIHDHcvZd
+AjLuLu9NE0XBdVKiOkQrAAAAFW5vdGVwYWRwcC1ycyB0ZXN0IGtleQ==
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
+    const TEST_ECDSA_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS
+1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQTvYKkokXwNWsPo5ZbPRHjkO3LXY/kK
+lhnDGi1t0RAZTVhaplkGfAAvG5fpjS9bP219DXtp8OwePNENgnL+xCIzAAAAsHfB5zB3we
+cwAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBO9gqSiRfA1aw+jl
+ls9EeOQ7ctdj+QqWGcMaLW3REBlNWFqmWQZ8AC8bl+mNL1s/bX0Ne2nw7B480Q2Ccv7EIj
+MAAAAgaLw+gQoG844j3ATMgI5Q8U2031bwW8Dnk2zc7jOD4EcAAAAVbm90ZXBhZHBwLXJz
+IHRlc3Qga2V5AQID
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
+    const TEST_RSA_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEAh+ScM5osViOrvM2NbZQcOeWDmsrxyJzTEFCYrct0tBBYDG2DyJoV
+Zu+OQkjjGK/hCIU2LCVZv5sjMjG2DJ0j5hgPcDNT2Ph+KOapFP4FxEbQMuHrQbpMx0j1TF
+0forG3N5a5IbEAuSciYPFZMsFBLLISYF8H7GasKGi8CPWBcpd2Le4wwYPSn9zz+g/peGI/
+Eg0uuaPLpRL/0Bs7veO45AHhXR/eIdBdzpuLBQu/H9CRdC715r/bY0qxk+C4327El1EhR5
+kxb9PfPGn9TNG/Mem+inzDOvUz/GuLnBaWDyoE9VR4cdxz5pM0bv8jCPB0DhaIyeKpqoqj
+uU4DcnbKYQAAA9COS4X0jkuF9AAAAAdzc2gtcnNhAAABAQCH5JwzmixWI6u8zY1tlBw55Y
+OayvHInNMQUJity3S0EFgMbYPImhVm745CSOMYr+EIhTYsJVm/myMyMbYMnSPmGA9wM1PY
++H4o5qkU/gXERtAy4etBukzHSPVMXR+isbc3lrkhsQC5JyJg8VkywUEsshJgXwfsZqwoaL
+wI9YFyl3Yt7jDBg9Kf3PP6D+l4Yj8SDS65o8ulEv/QGzu947jkAeFdH94h0F3Om4sFC78f
+0JF0LvXmv9tjSrGT4LjfbsSXUSFHmTFv0988af1M0b8x6b6KfMM69TP8a4ucFpYPKgT1VH
+hx3HPmkzRu/yMI8HQOFojJ4qmqiqO5TgNydsphAAAAAwEAAQAAAQASuVckbQvK2qNhIllo
+Tc4N1Cfr/iaOY71ZNCG1YKE15kKbg8NysnhcdIl/bJeN4T36dJBgSM0y72dMFTlmR4iYvZ
+vy87+L18FaVV3avJ2Cy9cIC8Tki4zksJLL8NDZE++Qwz3C/KaC3HeKL/cAXUxjoi2SBcYL
+tqHl93hhK6KobS6/CqsEtmVyDhzHqXsChvhWW/wF0Vh8/WtbTfiLW2nfbmpCJ2ZPpg3w1o
+r0eei7aSN3zE+HXZTyiefJYOwuFPGRZNbJkM1O+7zkeltqGHrHJNObKK0eD1yuALvCu2ja
+m2gGctMWLqN5fUpMv6AHmwN+X0r3G7+qgaRagfifuf0ZAAAAgARZ/uG2sRoomBbdFq4EfV
+rKoV0W35bfQaeNI5bsGkYBY6zmTONy1CUrxcDJuWMix1jch7MmiBJLlMgb7ZhFOPoUkEYm
+oYK4gA2OT3ko5ptpg9W0w/jSMQkZ4WF/+Bb9OgsksgpQQZcoto8c83NseoSzDLOHHgs5I7
+qcXSDiV1Q1AAAAgQC7ezH8Rt/0K7/tvxSmA9Tq0/t8BOG7sqA3CE5obFs3On22BPYZcHg/
+kWjLME3fBJ7fxz103MP/svgCKlizTVIk2JcEFnTYfXkzwLvRpwUwy5Df65tbBT1yguZmK0
+gMi4AX4dLR/dyvpDWG0txgb7HI+Bwv2g3jKs8Rlsxkbl2r9wAAAIEAuY7N1kLrtAd9Keap
+UCfk9mxTvhu+MrHQKMC7TzoPh+ANrOMzc2l+vgz9WAqVBGnXLRWsof2mAXKNeUi9GvmOqE
+wRe8GC9GyDRT9CcZo8OvK/ThfQOBuCREyhY7ZYKNcs4oi826pwU1269JjZbNVfsXQiVvDj
+Ycrvtdn6XB5jtmcAAAAVbm90ZXBhZHBwLXJzIHRlc3Qga2V5AQIDBAUG
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
+    // Test-only key encrypted with the passphrase "testpass".
+    const TEST_ENCRYPTED_KEY: &str = r#"-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABC8nb/c94
+0HRWRvSLbQU529AAAAGAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIK1KosTy7SO3qrb5
+ujAajP+gPvISzoFAnw1xn39oXGKcAAAAoIIyEHA1Vbqy5CHvCnMFnb1qf9evvQq1FqyY2H
+dmuD0rN5l4cMjTxCoGczWP0IjZe7YsSY8J6Q2QRlrWqBDeo0iZXPwFJDWjX0C6hCawgZ/d
+XLfAtXE/z5i670zge4Ql/E3PmT7mBwtOmqhDUVucV79Y9pylZZgqVtPBgkx2l8RpKR1/Ao
+UvYP6Ob5bwT7BKe9/l3MqMtqIHyIHDfTsXCPc=
+-----END OPENSSH PRIVATE KEY-----
+"#;
+
+    fn temp_key_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("npp-sftp-key-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_temp_key(dir: &Path, name: &str, contents: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn loads_unencrypted_openssh_private_keys() {
+        let dir = temp_key_dir("unencrypted");
+        let ed25519 = write_temp_key(&dir, "id_ed25519", TEST_ED25519_KEY);
+        let ecdsa = write_temp_key(&dir, "id_ecdsa", TEST_ECDSA_KEY);
+        let rsa = write_temp_key(&dir, "id_rsa", TEST_RSA_KEY);
+
+        let key = load_client_key(ed25519.to_str().unwrap()).unwrap();
+        assert_eq!(key.algorithm(), Algorithm::Ed25519);
+
+        let key = load_client_key(ecdsa.to_str().unwrap()).unwrap();
+        assert!(matches!(
+            key.algorithm(),
+            Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256
+            }
+        ));
+
+        let key = load_client_key(rsa.to_str().unwrap()).unwrap();
+        assert!(key.algorithm().is_rsa());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_encrypted_private_keys_with_a_clear_error() {
+        let dir = temp_key_dir("encrypted");
+        let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
+        let error = load_client_key(encrypted.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_missing_directory_and_invalid_key_files() {
+        let dir = temp_key_dir("invalid");
+        let missing = dir.join("missing_key");
+        let error = load_client_key(missing.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("Key file not found"), "{error}");
+
+        let error = load_client_key(dir.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+
+        let invalid = write_temp_key(&dir, "not_a_key", "not a private key\n");
+        let error = load_client_key(invalid.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("Failed to load key file"), "{error}");
+
+        for bad in ["", "  ", "/tmp/key\0", "/tmp/key\nname", "/tmp/keys/"] {
+            let error = load_client_key(bad).unwrap_err();
+            assert!(!error.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expands_tilde_in_key_paths() {
+        let home = Path::new("home-root");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            expand_tilde_path(&format!("~{sep}.ssh{sep}id_ed25519"), Some(home)).unwrap(),
+            home.join(".ssh").join("id_ed25519")
+        );
+        assert_eq!(expand_tilde_path("~", Some(home)).unwrap(), home);
+        assert!(expand_tilde_path("~/.ssh/id_ed25519", None).is_err());
+        assert_eq!(
+            expand_tilde_path("/abs/id_ed25519", None).unwrap(),
+            PathBuf::from("/abs/id_ed25519")
+        );
+        assert_eq!(
+            expand_tilde_path("relative/id_ed25519", None).unwrap(),
+            PathBuf::from("relative/id_ed25519")
+        );
+    }
+
+    #[test]
+    fn connect_rejects_invalid_key_before_network_without_leaking_password() {
+        let dir = temp_key_dir("connect");
+        let missing = dir.join("missing_key");
+        let conn = RemoteConnection {
+            name: "bad-key".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: "alice".to_string(),
+            password: "super-secret-password".to_string(),
+            remote_dir: "/".to_string(),
+            protocol: "sftp".to_string(),
+            key_path: missing.to_str().unwrap().to_string(),
+        };
+        let error = match SftpSession::connect(&conn) {
+            Ok(_) => panic!("connect must fail before opening a network connection"),
+            Err(error) => error,
+        };
+        assert!(error.contains("Key file not found"), "{error}");
+        assert!(!error.contains("super-secret-password"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

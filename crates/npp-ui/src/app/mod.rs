@@ -315,6 +315,7 @@ pub struct NotepadApp {
     remote_host_input: gpui::Entity<TextInput>,
     remote_user_input: gpui::Entity<TextInput>,
     remote_pass_input: gpui::Entity<TextInput>,
+    remote_key_input: gpui::Entity<TextInput>,
     remote_name_input: gpui::Entity<TextInput>,
     remote_port_input: gpui::Entity<TextInput>,
     remote_dir_input: gpui::Entity<TextInput>,
@@ -546,6 +547,8 @@ impl NotepadApp {
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_user").to_string(), cx)),
             remote_pass_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_pass").to_string(), cx)),
+            remote_key_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_key").to_string(), cx)),
             remote_name_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_name").to_string(), cx)),
             remote_port_input: cx.new(|cx| {
@@ -858,6 +861,7 @@ impl NotepadApp {
             (&self.remote_dir_input, "placeholder.remote_dir"),
             (&self.remote_user_input, "placeholder.remote_user"),
             (&self.remote_pass_input, "placeholder.remote_pass"),
+            (&self.remote_key_input, "placeholder.remote_key"),
             (&self.remote_name_input, "placeholder.remote_name"),
             (&self.fif_pattern_input, "placeholder.find_what"),
             (&self.fif_replace_input, "placeholder.replace_with"),

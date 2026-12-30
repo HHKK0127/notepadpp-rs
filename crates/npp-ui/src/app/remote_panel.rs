@@ -43,11 +43,13 @@ struct QuickConnectForm {
     protocol: npp_core::remote::RemoteProtocol,
     port_text: String,
     remote_dir_text: String,
+    key_path_text: String,
 }
 
 impl QuickConnectForm {
     /// Build a connection profile, keeping `existing` profile values for
-    /// empty port/remote_dir fields. The caller validates `name` and `host`.
+    /// empty port/remote_dir fields. An empty key path always selects password
+    /// authentication. The caller validates `name` and `host`.
     fn to_connection(
         &self,
         existing: Option<&npp_core::remote::RemoteConnection>,
@@ -56,6 +58,7 @@ impl QuickConnectForm {
             self.protocol,
             &self.port_text,
             &self.remote_dir_text,
+            &self.key_path_text,
             existing,
         )?;
         Ok(npp_core::remote::RemoteConnection {
@@ -66,6 +69,7 @@ impl QuickConnectForm {
             password: self.password.clone(),
             remote_dir: settings.remote_dir,
             protocol: self.protocol.as_str().to_string(),
+            key_path: settings.key_path,
         })
     }
 }
@@ -298,6 +302,7 @@ impl NotepadApp {
             protocol: self.remote_protocol,
             port_text: self.remote_port_input.read(cx).value().to_string(),
             remote_dir_text: self.remote_dir_input.read(cx).value().to_string(),
+            key_path_text: self.remote_key_input.read(cx).value().to_string(),
         };
         let mut conns = npp_core::remote::load_connections();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -318,6 +323,9 @@ impl NotepadApp {
                 let remote_dir = conn.remote_dir.clone();
                 self.remote_dir_input
                     .update(cx, |input, cx| input.set_value(remote_dir, cx));
+                let key_path = conn.key_path.clone();
+                self.remote_key_input
+                    .update(cx, |input, cx| input.set_value(key_path, cx));
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -558,6 +566,18 @@ impl NotepadApp {
                             .child(
                                 div()
                                     .w(px(60.0))
+                                    .child(self.loc.get("remote.key").to_string()),
+                            )
+                            .child(input_box(self.remote_key_input.clone(), "rkey")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
                                     .child(self.loc.get("remote.port").to_string()),
                             )
                             .child(input_box(self.remote_port_input.clone(), "rport"))
@@ -670,7 +690,7 @@ mod tests {
         }
     }
 
-    fn sftp_form(port_text: &str, remote_dir_text: &str) -> QuickConnectForm {
+    fn sftp_form(port_text: &str, remote_dir_text: &str, key_path_text: &str) -> QuickConnectForm {
         QuickConnectForm {
             name: "dev".to_string(),
             host: "example.com".to_string(),
@@ -679,12 +699,13 @@ mod tests {
             protocol: npp_core::remote::RemoteProtocol::Sftp,
             port_text: port_text.to_string(),
             remote_dir_text: remote_dir_text.to_string(),
+            key_path_text: key_path_text.to_string(),
         }
     }
 
     #[test]
     fn quick_connect_form_builds_connection_with_custom_port_and_dir() {
-        let conn = sftp_form(" 2222 ", " /srv/app ")
+        let conn = sftp_form(" 2222 ", " /srv/app ", "")
             .to_connection(None)
             .expect("valid form");
         assert_eq!(conn.name, "dev");
@@ -698,13 +719,29 @@ mod tests {
         );
         assert_eq!(conn.port, 2222);
         assert_eq!(conn.remote_dir, "/srv/app");
+        assert_eq!(conn.key_path, "");
+    }
+
+    #[test]
+    fn quick_connect_form_stores_trimmed_key_path_and_empty_clears_it() {
+        let conn = sftp_form("", "", " /home/alice/.ssh/id_ed25519 ")
+            .to_connection(None)
+            .expect("key path");
+        assert_eq!(conn.key_path, "/home/alice/.ssh/id_ed25519");
+        assert_eq!(conn.password, "secret");
+
+        let password_conn = sftp_form("", "", "   ")
+            .to_connection(None)
+            .expect("password auth");
+        assert_eq!(password_conn.key_path, "");
     }
 
     #[test]
     fn quick_connect_form_defaults_and_existing_profile_preservation() {
-        let defaults = sftp_form("", "").to_connection(None).expect("defaults");
+        let defaults = sftp_form("", "", "").to_connection(None).expect("defaults");
         assert_eq!(defaults.port, 22);
         assert_eq!(defaults.remote_dir, "/");
+        assert_eq!(defaults.key_path, "");
 
         let existing = npp_core::remote::RemoteConnection {
             name: "dev".to_string(),
@@ -714,25 +751,46 @@ mod tests {
             password: String::new(),
             remote_dir: "/srv/data".to_string(),
             protocol: "sftp".to_string(),
+            key_path: "/home/old/.ssh/id_rsa".to_string(),
         };
-        let kept = sftp_form("", "")
+        let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
             .expect("kept");
         assert_eq!(kept.port, 2200);
         assert_eq!(kept.remote_dir, "/srv/data");
         assert_eq!(kept.host, "example.com");
+        // An empty key field always selects password authentication.
+        assert_eq!(kept.key_path, "");
 
-        let overridden = sftp_form("2022", "/opt/app")
+        let overridden = sftp_form("2022", "/opt/app", "/home/dev/.ssh/id_ed25519")
             .to_connection(Some(&existing))
             .expect("override");
         assert_eq!(overridden.port, 2022);
         assert_eq!(overridden.remote_dir, "/opt/app");
+        assert_eq!(overridden.key_path, "/home/dev/.ssh/id_ed25519");
     }
 
     #[test]
     fn quick_connect_form_rejects_invalid_port_and_remote_dir() {
-        assert!(sftp_form("0", "").to_connection(None).is_err());
-        assert!(sftp_form("not-a-port", "").to_connection(None).is_err());
-        assert!(sftp_form("22", "../escape").to_connection(None).is_err());
+        assert!(sftp_form("0", "", "").to_connection(None).is_err());
+        assert!(sftp_form("not-a-port", "", "").to_connection(None).is_err());
+        assert!(
+            sftp_form("22", "../escape", "")
+                .to_connection(None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn quick_connect_form_rejects_invalid_key_path_and_ftp_keys() {
+        for bad in ["/home/alice/key\0", "/home/alice/key\n", "/home/alice/"] {
+            assert!(
+                sftp_form("22", "/", bad).to_connection(None).is_err(),
+                "{bad:?}"
+            );
+        }
+        let mut ftp_form = sftp_form("21", "/", "/home/alice/.ssh/id_ed25519");
+        ftp_form.protocol = npp_core::remote::RemoteProtocol::Ftp;
+        assert!(ftp_form.to_connection(None).is_err());
     }
 }

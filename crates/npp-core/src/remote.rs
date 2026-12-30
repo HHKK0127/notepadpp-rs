@@ -2,8 +2,8 @@
 //!
 //! Supports connecting to FTP servers and SFTP (SSH) servers, listing
 //! directories, and uploading/downloading/deleting files. SFTP uses
-//! password authentication and verifies the server host key against
-//! `~/.ssh/known_hosts` before authenticating.
+//! password or unencrypted OpenSSH private key authentication and verifies
+//! the server host key against `~/.ssh/known_hosts` before authenticating.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -33,7 +33,7 @@ pub enum RemoteProtocol {
     /// Plain FTP (not FTPS).
     #[default]
     Ftp,
-    /// SFTP over SSH (password authentication).
+    /// SFTP over SSH (password or private key authentication).
     Sftp,
 }
 
@@ -86,6 +86,9 @@ pub struct RemoteConnection {
     pub remote_dir: String,
     /// Protocol: "ftp" or "sftp".
     pub protocol: String,
+    /// Optional local OpenSSH private key file path for SFTP public key
+    /// authentication. Empty selects password authentication.
+    pub key_path: String,
 }
 
 impl RemoteConnection {
@@ -108,6 +111,7 @@ impl std::fmt::Debug for RemoteConnection {
             )
             .field("remote_dir", &self.remote_dir)
             .field("protocol", &self.protocol)
+            .field("key_path", &self.key_path)
             .finish()
     }
 }
@@ -139,6 +143,7 @@ impl Default for RemoteConnection {
             password: String::new(),
             remote_dir: "/".to_string(),
             protocol: "ftp".to_string(),
+            key_path: String::new(),
         }
     }
 }
@@ -582,13 +587,15 @@ pub fn validate_remote_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Port and initial remote directory resolved from the quick-connect form.
+/// Port, initial remote directory and key file resolved from the quick-connect form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickConnectSettings {
     /// TCP port used for the connection.
     pub port: u16,
     /// Initial remote directory; empty input resolves to `/`.
     pub remote_dir: String,
+    /// Normalized key file path; empty selects password authentication.
+    pub key_path: String,
 }
 
 /// Parse quick-connect port text. Empty text means the protocol's default
@@ -618,6 +625,27 @@ pub fn normalize_remote_dir(value: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Normalize quick-connect key file path text. Empty text means password
+/// authentication (`""`). Non-empty text is trimmed and checked for control
+/// characters, excessive length and a trailing directory separator.
+/// File existence is checked only when connecting.
+pub fn normalize_key_path(value: &str) -> Result<String, String> {
+    if value.chars().any(|ch| ch == '\0' || ch.is_control()) {
+        return Err("Invalid key file path: contains a forbidden character".to_string());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 4096 {
+        return Err("Invalid key file path: path too long".to_string());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("Invalid key file path: must name a file, not a directory".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Port field text after switching the quick-connect protocol.
 ///
 /// Empty fields and the previous protocol's default port follow the new
@@ -635,16 +663,21 @@ pub fn port_text_after_protocol_switch(
     }
 }
 
-/// Resolve the quick-connect port and remote directory fields.
+/// Resolve the quick-connect port, remote directory and key file fields.
 ///
-/// Empty fields keep the matching existing profile's values (same name and
-/// protocol) and otherwise fall back to protocol defaults (port 21/22,
-/// remote directory `/`). Non-empty fields are validated and override any
-/// existing profile value.
+/// Empty port/remote_dir fields keep the matching existing profile's values
+/// (same name and protocol) and otherwise fall back to protocol defaults
+/// (port 21/22, remote directory `/`). Non-empty fields are validated and
+/// override any existing profile value.
+///
+/// The key file field is a credential like the password: empty text always
+/// selects password authentication (it does not fall back to an existing
+/// profile's key path). A non-empty key path is only accepted for SFTP.
 pub fn resolve_quick_connect_settings(
     protocol: RemoteProtocol,
     port_text: &str,
     remote_dir_text: &str,
+    key_path_text: &str,
     existing: Option<&RemoteConnection>,
 ) -> Result<QuickConnectSettings, String> {
     let matching = existing.filter(|old| {
@@ -667,7 +700,15 @@ pub fn resolve_quick_connect_settings(
     } else {
         normalize_remote_dir(remote_dir_text)?
     };
-    Ok(QuickConnectSettings { port, remote_dir })
+    let key_path = normalize_key_path(key_path_text)?;
+    if !key_path.is_empty() && protocol != RemoteProtocol::Sftp {
+        return Err("Key file authentication is only supported for SFTP".to_string());
+    }
+    Ok(QuickConnectSettings {
+        port,
+        remote_dir,
+        key_path,
+    })
 }
 
 /// Parent directory of a remote POSIX path, clamped at `/`.
@@ -1050,13 +1091,15 @@ mod tests {
         assert_eq!(legacy.protocol, "ftp");
         assert_eq!(legacy.port, 21);
         assert_eq!(legacy.remote_dir, "/");
+        assert_eq!(legacy.key_path, "");
 
         let sftp: RemoteConnection = serde_json::from_str(
-            r#"{"name":"ssh","host":"example.com","port":2222,"username":"u","password":"p","remote_dir":"/srv","protocol":"sftp"}"#,
+            r#"{"name":"ssh","host":"example.com","port":2222,"username":"u","password":"p","remote_dir":"/srv","protocol":"sftp","key_path":"/home/u/.ssh/id_ed25519"}"#,
         )
         .unwrap();
         assert_eq!(sftp.protocol_kind().unwrap(), RemoteProtocol::Sftp);
         assert_eq!(sftp.port, 2222);
+        assert_eq!(sftp.key_path, "/home/u/.ssh/id_ed25519");
         let roundtrip = serde_json::to_string(&sftp).unwrap();
         assert_eq!(
             serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
@@ -1082,11 +1125,13 @@ mod tests {
                 host: "h".to_string(),
                 username: "u".to_string(),
                 password: "secret".to_string(),
+                key_path: "/home/u/.ssh/id_ed25519".to_string(),
                 ..RemoteConnection::default()
             }
         );
         assert!(!debug.contains("secret"), "{debug}");
         assert!(debug.contains("***"), "{debug}");
+        assert!(debug.contains("/home/u/.ssh/id_ed25519"), "{debug}");
     }
 
     #[test]
@@ -1124,40 +1169,72 @@ mod tests {
     fn quick_connect_resolves_custom_and_default_settings() {
         use RemoteProtocol::{Ftp, Sftp};
         assert_eq!(
-            resolve_quick_connect_settings(Sftp, "", "", None).unwrap(),
+            resolve_quick_connect_settings(Sftp, "", "", "", None).unwrap(),
             QuickConnectSettings {
                 port: 22,
                 remote_dir: "/".to_string(),
+                key_path: String::new(),
             }
         );
         assert_eq!(
-            resolve_quick_connect_settings(Ftp, "  ", " ", None).unwrap(),
+            resolve_quick_connect_settings(Ftp, "  ", " ", "  ", None).unwrap(),
             QuickConnectSettings {
                 port: 21,
                 remote_dir: "/".to_string(),
+                key_path: String::new(),
             }
         );
 
-        let custom = resolve_quick_connect_settings(Sftp, " 2222 ", " /srv/app ", None).unwrap();
+        let custom = resolve_quick_connect_settings(
+            Sftp,
+            " 2222 ",
+            " /srv/app ",
+            " /home/u/.ssh/id_ed25519 ",
+            None,
+        )
+        .unwrap();
         assert_eq!(custom.port, 2222);
         assert_eq!(custom.remote_dir, "/srv/app");
+        assert_eq!(custom.key_path, "/home/u/.ssh/id_ed25519");
         assert_eq!(parse_remote_port(Sftp, "").unwrap(), 22);
         assert_eq!(parse_remote_port(Ftp, "2121").unwrap(), 2121);
         assert_eq!(normalize_remote_dir("").unwrap(), "/");
         assert_eq!(normalize_remote_dir("/home/user").unwrap(), "/home/user");
+        assert_eq!(normalize_key_path("").unwrap(), "");
+        assert_eq!(normalize_key_path("  ").unwrap(), "");
+        assert_eq!(
+            normalize_key_path(" ~/.ssh/id_ed25519 ").unwrap(),
+            "~/.ssh/id_ed25519"
+        );
 
         for bad in ["0", "65536", "abc", "-1", "22x", "22 22"] {
             assert!(
-                resolve_quick_connect_settings(Sftp, bad, "", None).is_err(),
+                resolve_quick_connect_settings(Sftp, bad, "", "", None).is_err(),
                 "port {bad:?}"
             );
         }
         for bad in ["../secret", "/a/../b", "/a\\b", "/a\0b", "/a\nb"] {
             assert!(
-                resolve_quick_connect_settings(Sftp, "22", bad, None).is_err(),
+                resolve_quick_connect_settings(Sftp, "22", bad, "", None).is_err(),
                 "dir {bad:?}"
             );
         }
+        for bad in [
+            "/home/u/\0key",
+            "/home/u/\nkey",
+            "/home/u/key\n",
+            "/home/u/",
+            "/home/u\\",
+        ] {
+            assert!(
+                resolve_quick_connect_settings(Sftp, "22", "/", bad, None).is_err(),
+                "key {bad:?}"
+            );
+        }
+        let long_key = format!("/home/u/{}", "a".repeat(4096));
+        assert!(resolve_quick_connect_settings(Sftp, "22", "/", &long_key, None).is_err());
+        // Key file authentication is SFTP-only.
+        assert!(resolve_quick_connect_settings(Ftp, "21", "/", "/home/u/id", None).is_err());
     }
 
     #[test]
@@ -1171,29 +1248,39 @@ mod tests {
             password: "p".to_string(),
             remote_dir: "/srv/data".to_string(),
             protocol: "sftp".to_string(),
+            key_path: "/home/u/.ssh/id_ed25519".to_string(),
         };
-        let kept = resolve_quick_connect_settings(Sftp, "", "", Some(&existing)).unwrap();
+        let kept = resolve_quick_connect_settings(Sftp, "", "", "", Some(&existing)).unwrap();
         assert_eq!(
             kept,
             QuickConnectSettings {
                 port: 2222,
                 remote_dir: "/srv/data".to_string(),
+                key_path: String::new(),
             }
         );
 
         // Explicit form values override the existing profile.
-        let overridden =
-            resolve_quick_connect_settings(Sftp, "2200", "/home/u", Some(&existing)).unwrap();
+        let overridden = resolve_quick_connect_settings(
+            Sftp,
+            "2200",
+            "/home/u",
+            "/home/u/.ssh/id_rsa",
+            Some(&existing),
+        )
+        .unwrap();
         assert_eq!(overridden.port, 2200);
         assert_eq!(overridden.remote_dir, "/home/u");
+        assert_eq!(overridden.key_path, "/home/u/.ssh/id_rsa");
 
         // A profile for another protocol is not reused.
-        let other = resolve_quick_connect_settings(Ftp, "", "", Some(&existing)).unwrap();
+        let other = resolve_quick_connect_settings(Ftp, "", "", "", Some(&existing)).unwrap();
         assert_eq!(
             other,
             QuickConnectSettings {
                 port: 21,
                 remote_dir: "/".to_string(),
+                key_path: String::new(),
             }
         );
 
@@ -1205,9 +1292,10 @@ mod tests {
             remote_dir: String::new(),
             ..RemoteConnection::default()
         };
-        let fallback = resolve_quick_connect_settings(Ftp, "", "", Some(&legacy)).unwrap();
+        let fallback = resolve_quick_connect_settings(Ftp, "", "", "", Some(&legacy)).unwrap();
         assert_eq!(fallback.port, 21);
         assert_eq!(fallback.remote_dir, "/");
+        assert_eq!(fallback.key_path, "");
 
         // Invalid values carried by an existing profile are rejected rather
         // than passed through when the form fields are left empty.
@@ -1219,12 +1307,12 @@ mod tests {
             protocol: "sftp".to_string(),
             ..RemoteConnection::default()
         };
-        assert!(resolve_quick_connect_settings(Sftp, "", "", Some(&corrupted)).is_err());
+        assert!(resolve_quick_connect_settings(Sftp, "", "", "", Some(&corrupted)).is_err());
         let bad_dir = RemoteConnection {
             remote_dir: "/a\\b".to_string(),
             ..corrupted
         };
-        assert!(resolve_quick_connect_settings(Sftp, "", "", Some(&bad_dir)).is_err());
+        assert!(resolve_quick_connect_settings(Sftp, "", "", "", Some(&bad_dir)).is_err());
     }
 
     #[test]
@@ -1243,6 +1331,7 @@ mod tests {
                 password: "pass".to_string(),
                 remote_dir: "/pub".to_string(),
                 protocol: "ftp".to_string(),
+                key_path: String::new(),
             },
             RemoteConnection {
                 name: "ssh-server".to_string(),
@@ -1252,6 +1341,7 @@ mod tests {
                 password: "pass".to_string(),
                 remote_dir: "/srv".to_string(),
                 protocol: "sftp".to_string(),
+                key_path: String::new(),
             },
             RemoteConnection {
                 name: "custom-sftp".to_string(),
@@ -1261,6 +1351,7 @@ mod tests {
                 password: "pass".to_string(),
                 remote_dir: "/srv/app".to_string(),
                 protocol: "sftp".to_string(),
+                key_path: "/home/user/.ssh/id_ed25519".to_string(),
             },
         ];
         save_connections(&conns).unwrap();
