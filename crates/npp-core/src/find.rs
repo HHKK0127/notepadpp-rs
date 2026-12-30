@@ -140,29 +140,277 @@ fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
     Some(if negated { negative } else { positive })
 }
 
+/// Boost.Regex's default collating element names (`lookup_default_collate_name`
+/// in `regex_traits_defaults.hpp`), indexed by character code 0..=127.
+const BOOST_COLLATING_NAMES: [&str; 128] = [
+    "NUL",
+    "SOH",
+    "STX",
+    "ETX",
+    "EOT",
+    "ENQ",
+    "ACK",
+    "alert",
+    "backspace",
+    "tab",
+    "newline",
+    "vertical-tab",
+    "form-feed",
+    "carriage-return",
+    "SO",
+    "SI",
+    "DLE",
+    "DC1",
+    "DC2",
+    "DC3",
+    "DC4",
+    "NAK",
+    "SYN",
+    "ETB",
+    "CAN",
+    "EM",
+    "SUB",
+    "ESC",
+    "IS4",
+    "IS3",
+    "IS2",
+    "IS1",
+    "space",
+    "exclamation-mark",
+    "quotation-mark",
+    "number-sign",
+    "dollar-sign",
+    "percent-sign",
+    "ampersand",
+    "apostrophe",
+    "left-parenthesis",
+    "right-parenthesis",
+    "asterisk",
+    "plus-sign",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less-than-sign",
+    "equals-sign",
+    "greater-than-sign",
+    "question-mark",
+    "commercial-at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "left-square-bracket",
+    "backslash",
+    "right-square-bracket",
+    "circumflex",
+    "underscore",
+    "grave-accent",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "left-curly-bracket",
+    "vertical-line",
+    "right-curly-bracket",
+    "tilde",
+    "DEL",
+];
+
+/// Combining character ranges that Boost.Regex's `\X` uses
+/// (`is_combining_implementation` in `regex_traits_defaults.hpp`).
+const BOOST_COMBINING_RANGES: &str = concat!(
+    r"\x{0300}-\x{0361}",
+    r"\x{0483}-\x{0486}",
+    r"\x{0903}",
+    r"\x{093E}-\x{0940}",
+    r"\x{0949}-\x{094C}",
+    r"\x{0982}-\x{0983}",
+    r"\x{09BE}-\x{09C0}",
+    r"\x{09C7}-\x{09CC}",
+    r"\x{09D7}",
+    r"\x{0A3E}-\x{0A40}",
+    r"\x{0A83}",
+    r"\x{0ABE}-\x{0AC0}",
+    r"\x{0AC9}-\x{0ACC}",
+    r"\x{0B02}-\x{0B03}",
+    r"\x{0B3E}",
+    r"\x{0B40}",
+    r"\x{0B47}-\x{0B4C}",
+    r"\x{0B57}",
+    r"\x{0B83}",
+    r"\x{0BBE}-\x{0BBF}",
+    r"\x{0BC1}-\x{0BCC}",
+    r"\x{0BD7}",
+    r"\x{0C01}-\x{0C03}",
+    r"\x{0C41}-\x{0C44}",
+    r"\x{0C82}-\x{0C83}",
+    r"\x{0CBE}",
+    r"\x{0CC0}-\x{0CC4}",
+    r"\x{0CC7}-\x{0CCB}",
+    r"\x{0CD5}-\x{0CD6}",
+    r"\x{0D02}-\x{0D03}",
+    r"\x{0D3E}-\x{0D40}",
+    r"\x{0D46}-\x{0D4C}",
+    r"\x{0D57}",
+    r"\x{0F7F}",
+    r"\x{20D0}-\x{20E1}",
+    r"\x{3099}-\x{309A}",
+    r"\x{FE20}-\x{FE23}",
+);
+
+/// Resolve a Boost.Regex `\N{name}` collating name to a single character.
+/// Multi-character collating elements (such as `ch`) are rejected by Boost's
+/// `\N{...}` parser too, so they are reported as unknown here.
+fn boost_collating_char(name: &str) -> Option<char> {
+    if let Some(index) = BOOST_COLLATING_NAMES
+        .iter()
+        .position(|entry| *entry == name)
+    {
+        return char::from_u32(index as u32);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch),
+        _ => None,
+    }
+}
+
+/// Resolve `\g{-N}` / `\g- N` relative backreference offsets against the
+/// number of capture groups opened before the reference, matching Boost's
+/// `1 + (m_mark_count - N)` formula.
+fn boost_relative_backref_target(group_count: usize, offset: usize) -> Result<usize, FindError> {
+    let target = group_count as i128 + 1 - offset as i128;
+    usize::try_from(target).ok().filter(|t| *t > 0).ok_or_else(|| {
+        FindError::InvalidRegex(format!(
+            "relative backreference offset -{offset} refers to a group before the start of the pattern"
+        ))
+    })
+}
+
 /// Rewrite a Boost.Regex group extension that `fancy-regex` either rejects or
-/// interprets differently into the equivalent `fancy-regex` form. Only
-/// absolute recursion forms are translated; relative recursion and branch
-/// reset stay untouched.
-fn normalize_boost_group(pattern: &str, start: usize) -> Option<(usize, String)> {
+/// interprets differently into the equivalent `fancy-regex` form. Relative
+/// recursion is resolved against `group_count` (the number of capture groups
+/// opened before the extension); branch reset is rejected separately.
+fn normalize_boost_group(
+    pattern: &str,
+    start: usize,
+    group_count: usize,
+) -> Result<Option<(usize, String)>, FindError> {
     let rest = &pattern[start + 2..];
     if rest.starts_with("R)") {
-        return Some((start + 4, "(?P>0)".to_string()));
+        return Ok(Some((start + 4, "(?P>0)".to_string())));
+    }
+    if let Some(after) = rest.strip_prefix('+') {
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 && after.as_bytes().get(digits_len) == Some(&b')') {
+            let digits = &after[..digits_len];
+            let offset = digits.parse::<usize>().map_err(|_| {
+                FindError::InvalidRegex(format!("relative recursion (?+{digits}) is out of range"))
+            })?;
+            if offset == 0 {
+                return Err(FindError::InvalidRegex(
+                    "relative recursion offset must be positive".to_string(),
+                ));
+            }
+            let target = group_count.checked_add(offset).ok_or_else(|| {
+                FindError::InvalidRegex(format!("relative recursion (?+{digits}) is out of range"))
+            })?;
+            let next = start + 2 + 1 + digits_len + 1;
+            return Ok(Some((next, format!("(?P>{target})"))));
+        }
+    }
+    if let Some(after) = rest.strip_prefix('-') {
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 && after.as_bytes().get(digits_len) == Some(&b')') {
+            let digits = &after[..digits_len];
+            let offset = digits.parse::<usize>().map_err(|_| {
+                FindError::InvalidRegex(format!("relative recursion (?-{digits}) is out of range"))
+            })?;
+            if offset > 0 {
+                let target = group_count as i128 + 1 - offset as i128;
+                if target <= 0 {
+                    return Err(FindError::InvalidRegex(format!(
+                        "relative recursion (?-{digits}) refers to a group before the start of the pattern"
+                    )));
+                }
+                let next = start + 2 + 1 + digits_len + 1;
+                return Ok(Some((next, format!("(?P>{target})"))));
+            }
+            // `(?-0)` is not relative recursion in Boost; let fancy-regex
+            // reject it as an invalid flag group.
+        }
     }
     let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
     if digits_len > 0 && rest.as_bytes().get(digits_len) == Some(&b')') {
         let digits = &rest[..digits_len];
-        return Some((start + 2 + digits_len + 1, format!("(?P>{digits})")));
+        return Ok(Some((start + 2 + digits_len + 1, format!("(?P>{digits})"))));
     }
     if let Some(after) = rest.strip_prefix('&')
         && let Some(close) = after.find(')')
     {
         let name = &after[..close];
         if !name.is_empty() && !name.contains('(') {
-            return Some((start + 2 + 1 + close + 1, format!("(?P>{name})")));
+            return Ok(Some((start + 2 + 1 + close + 1, format!("(?P>{name})"))));
         }
     }
-    None
+    Ok(None)
 }
 
 /// Normalize the Boost.Regex ECMAScript syntax that Notepad++ accepts but
@@ -177,6 +425,9 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
     let mut i = 0usize;
     let mut class_depth = 0usize;
     let mut class_first = false;
+    // Number of capture groups opened so far, used to resolve Boost's
+    // relative backreferences and relative recursion.
+    let mut group_count = 0usize;
 
     while i < pattern.len() {
         let b = bytes[i];
@@ -244,6 +495,22 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
                         out.push('C');
                     } else {
                         out.push('.');
+                    }
+                    i += 2;
+                    continue;
+                }
+                b'X' => {
+                    if class_depth > 0 {
+                        // Boost's character class parser treats \X as a literal X.
+                        out.push('X');
+                    } else {
+                        // Boost matches one non-combining character followed by
+                        // any number of combining characters.
+                        out.push_str("(?:[^");
+                        out.push_str(BOOST_COMBINING_RANGES);
+                        out.push_str("][");
+                        out.push_str(BOOST_COMBINING_RANGES);
+                        out.push_str("]*)");
                     }
                     i += 2;
                     continue;
@@ -330,14 +597,26 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
                 }
                 b'N' => {
                     if i + 2 < pattern.len() && bytes[i + 2] == b'{' {
-                        return Err(FindError::InvalidRegex(
-                            "\\N{...} named character escapes are not supported".to_string(),
-                        ));
+                        let Some(rel_close) = pattern[i + 3..].find('}') else {
+                            return Err(FindError::InvalidRegex(
+                                "unterminated \\N{...} named character escape".to_string(),
+                            ));
+                        };
+                        let close = i + 3 + rel_close;
+                        let name = &pattern[i + 3..close];
+                        if let Some(ch) = boost_collating_char(name) {
+                            out.push_str(&format!("\\x{{{:X}}}", ch as u32));
+                            i = close + 1;
+                            continue;
+                        }
+                        return Err(FindError::InvalidRegex(format!(
+                            "unknown \\N{{{name}}} named character escape"
+                        )));
                     }
-                    out.push('\\');
-                    out.push('N');
-                    i += 2;
-                    continue;
+                    // Boost rejects \N without a {name} list.
+                    return Err(FindError::InvalidRegex(
+                        "\\N must be followed by {name}".to_string(),
+                    ));
                 }
                 b'g' => {
                     if class_depth > 0 {
@@ -354,6 +633,24 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
                         out.push_str(&pattern[i + 2..j]);
                         i = j;
                         continue;
+                    }
+                    if i + 2 < pattern.len() && bytes[i + 2] == b'-' {
+                        let mut j = i + 3;
+                        while j < pattern.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > i + 3 {
+                            let digits = &pattern[i + 3..j];
+                            let offset = digits.parse::<usize>().map_err(|_| {
+                                FindError::InvalidRegex(format!(
+                                    "relative backreference offset -{digits} is out of range"
+                                ))
+                            })?;
+                            let target = boost_relative_backref_target(group_count, offset)?;
+                            out.push_str(&format!("\\k<{target}>"));
+                            i = j;
+                            continue;
+                        }
                     }
                     if i + 2 < pattern.len() && matches!(bytes[i + 2], b'{' | b'<' | b'\'') {
                         let open = bytes[i + 2];
@@ -376,8 +673,19 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
                                 i = close_idx + 1;
                                 continue;
                             }
+                            if relative {
+                                let digits = &content[1..];
+                                let offset = digits.parse::<usize>().map_err(|_| {
+                                    FindError::InvalidRegex(format!(
+                                        "relative backreference offset -{digits} is out of range"
+                                    ))
+                                })?;
+                                let target = boost_relative_backref_target(group_count, offset)?;
+                                out.push_str(&format!("\\k<{target}>"));
+                                i = close_idx + 1;
+                                continue;
+                            }
                             if !content.is_empty()
-                                && !relative
                                 && !content.contains('>')
                                 && !content.contains('\'')
                             {
@@ -403,9 +711,115 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
                     i += 2;
                     continue;
                 }
-                _ => {
+                b'k' => {
+                    if class_depth > 0 {
+                        out.push('k');
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < pattern.len() && bytes[i + 2] == b'-' {
+                        let mut j = i + 3;
+                        while j < pattern.len() && bytes[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if j > i + 3 {
+                            let digits = &pattern[i + 3..j];
+                            let offset = digits.parse::<usize>().map_err(|_| {
+                                FindError::InvalidRegex(format!(
+                                    "relative backreference offset -{digits} is out of range"
+                                ))
+                            })?;
+                            let target = boost_relative_backref_target(group_count, offset)?;
+                            out.push_str(&format!("\\k<{target}>"));
+                            i = j;
+                            continue;
+                        }
+                    }
+                    if i + 2 < pattern.len() && matches!(bytes[i + 2], b'<' | b'\'' | b'{') {
+                        let open = bytes[i + 2];
+                        let close = match open {
+                            b'{' => b'}',
+                            b'<' => b'>',
+                            _ => b'\'',
+                        };
+                        if let Some(rel) = pattern[i + 3..].find(close as char) {
+                            let close_idx = i + 3 + rel;
+                            let content = &pattern[i + 3..close_idx];
+                            let relative = content.len() > 1
+                                && content.starts_with('-')
+                                && content[1..].bytes().all(|b| b.is_ascii_digit());
+                            if relative {
+                                let digits = &content[1..];
+                                let offset = digits.parse::<usize>().map_err(|_| {
+                                    FindError::InvalidRegex(format!(
+                                        "relative backreference offset -{digits} is out of range"
+                                    ))
+                                })?;
+                                let target = boost_relative_backref_target(group_count, offset)?;
+                                out.push_str(&format!("\\k<{target}>"));
+                                i = close_idx + 1;
+                                continue;
+                            }
+                            if open == b'{' {
+                                out.push_str("\\k<");
+                                out.push_str(content);
+                                out.push('>');
+                                i = close_idx + 1;
+                                continue;
+                            }
+                        }
+                    }
                     out.push('\\');
-                    out.push(esc as char);
+                    out.push('k');
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    if class_depth > 0 {
+                        if esc.is_ascii_alphabetic()
+                            && !matches!(
+                                esc,
+                                b'a' | b'b'
+                                    | b'd'
+                                    | b'D'
+                                    | b'e'
+                                    | b'f'
+                                    | b'n'
+                                    | b'r'
+                                    | b's'
+                                    | b'S'
+                                    | b't'
+                                    | b'w'
+                                    | b'W'
+                                    | b'x'
+                            )
+                        {
+                            out.push(esc as char);
+                        } else {
+                            out.push('\\');
+                            out.push(esc as char);
+                        }
+                    } else if matches!(
+                        esc,
+                        b'F' | b'I'
+                            | b'J'
+                            | b'M'
+                            | b'O'
+                            | b'T'
+                            | b'Y'
+                            | b'i'
+                            | b'j'
+                            | b'm'
+                            | b'o'
+                            | b'q'
+                            | b'y'
+                    ) {
+                        // Boost treats these escapes as literal characters.
+                        out.push(esc as char);
+                    } else {
+                        out.push('\\');
+                        out.push(esc as char);
+                    }
                     i += 2;
                     continue;
                 }
@@ -445,27 +859,53 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
             i += ch.len_utf8();
             continue;
         }
-        if b == b'(' && i + 1 < pattern.len() && bytes[i + 1] == b'?' {
-            if pattern[i..].starts_with("(?#") {
-                let mut j = i + 3;
-                while j < pattern.len() {
-                    if bytes[j] == b'\\' {
-                        j = (j + 2).min(pattern.len());
-                    } else if bytes[j] == b')' {
-                        j += 1;
-                        break;
-                    } else {
-                        j += 1;
+        if b == b'(' {
+            if i + 1 < pattern.len() && bytes[i + 1] == b'?' {
+                if pattern[i..].starts_with("(?#") {
+                    let mut j = i + 3;
+                    while j < pattern.len() {
+                        if bytes[j] == b'\\' {
+                            j = (j + 2).min(pattern.len());
+                        } else if bytes[j] == b')' {
+                            j += 1;
+                            break;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    out.push_str(&pattern[i..j]);
+                    i = j;
+                    continue;
+                }
+                if pattern[i..].starts_with("(?|") {
+                    return Err(FindError::InvalidRegex(
+                        "branch reset groups (?|...) are not supported".to_string(),
+                    ));
+                }
+                if pattern[i..].starts_with("(?(R") {
+                    let next = bytes.get(i + 4).copied();
+                    if matches!(next, Some(b')' | b'&')) || next.is_some_and(|b| b.is_ascii_digit())
+                    {
+                        return Err(FindError::InvalidRegex(
+                            "recursive conditions (?(R...)) are not supported".to_string(),
+                        ));
                     }
                 }
-                out.push_str(&pattern[i..j]);
-                i = j;
-                continue;
-            }
-            if let Some((next, replacement)) = normalize_boost_group(pattern, i) {
-                out.push_str(&replacement);
-                i = next;
-                continue;
+                if let Some((next, replacement)) = normalize_boost_group(pattern, i, group_count)? {
+                    out.push_str(&replacement);
+                    i = next;
+                    continue;
+                }
+                let is_named_capture = pattern[i..].starts_with("(?P<")
+                    || pattern[i..].starts_with("(?'")
+                    || (pattern[i..].starts_with("(?<")
+                        && !pattern[i..].starts_with("(?<=")
+                        && !pattern[i..].starts_with("(?<!"));
+                if is_named_capture {
+                    group_count += 1;
+                }
+            } else {
+                group_count += 1;
             }
         }
         let ch = pattern[i..].chars().next().unwrap();
@@ -1783,8 +2223,206 @@ mod tests {
         assert_eq!(&"ab ab cd"[m[0].start..m[0].end], "ab ab");
         let (out, n) = replace_all("aa bb", r"(\w)\g{1}", "$1", &o, None).unwrap();
         assert_eq!((out.as_str(), n), ("a b", 2));
-        // Relative backrefs are left for the residual error path.
-        assert_eq!(normalize_boost_regex(r"(a)\g{-1}").unwrap(), r"(a)\g{-1}");
+        // Relative backrefs resolve against the groups opened so far.
+        assert_eq!(normalize_boost_regex(r"(a)\g{-1}").unwrap(), r"(a)\k<1>");
+    }
+
+    #[test]
+    fn boost_relative_backrefs_resolve_to_absolute_groups() {
+        let mut o = opts();
+        o.regex = true;
+        assert_eq!(normalize_boost_regex(r"(a)\g{-1}").unwrap(), r"(a)\k<1>");
+        assert_eq!(
+            normalize_boost_regex(r"(a)(b)\g{-2}\g{-1}").unwrap(),
+            r"(a)(b)\k<1>\k<2>"
+        );
+        assert_eq!(normalize_boost_regex(r"(a)\g-1").unwrap(), r"(a)\k<1>");
+        assert_eq!(
+            normalize_boost_regex(r"(a)(b)\g'-1'").unwrap(),
+            r"(a)(b)\k<2>"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"(a)(b)\k{-2}").unwrap(),
+            r"(a)(b)\k<1>"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"(a)(b)\k<-1>").unwrap(),
+            r"(a)(b)\k<2>"
+        );
+        // Groups are counted as they open, including an enclosing group.
+        assert_eq!(
+            normalize_boost_regex(r"((a)\g{-2})").unwrap(),
+            r"((a)\k<1>)"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"(?<w>a\g{-1})").unwrap(),
+            r"(?<w>a\k<1>)"
+        );
+
+        let text = "ab ab cd cd";
+        let m = find_all(text, r"(\w+)\s\g{-1}", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &text[m.start..m.end]).collect();
+        assert_eq!(found, vec!["ab ab", "cd cd"]);
+        let m = find_all("abab", r"(a)(b)\g{-2}\g{-1}", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        let m = find_all("aa bb", r"(\w)\g-1", &o, None).unwrap();
+        assert_eq!(m.len(), 2);
+        let (out, n) = replace_all("aa bb", r"(\w)\g{-1}", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        let (out, n) = replace_all("ab ab", r"(?<w>ab) \g{-1}", "${w}", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("ab", 1));
+
+        // Out-of-range relative backrefs fail as invalid regex.
+        for pattern in [r"\g{-1}", r"(a)\g{-2}", r"\g-1", r"(a)\k<-2>"] {
+            let err = find_all("a", pattern, &o, None).unwrap_err();
+            assert!(
+                matches!(err, FindError::InvalidRegex(_)),
+                "{pattern}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn boost_relative_recursion_resolves_to_absolute_groups() {
+        let mut o = opts();
+        o.regex = true;
+        assert_eq!(
+            normalize_boost_regex(r"(a(?-1)?b)").unwrap(),
+            r"(a(?P>1)?b)"
+        );
+        let m = find_all("aabb", r"(a(?-1)?b)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+
+        assert_eq!(
+            normalize_boost_regex(r"(?<x>a(?-1)?b)").unwrap(),
+            r"(?<x>a(?P>1)?b)"
+        );
+        let m = find_all("aabb", r"(?<x>a(?-1)?b)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+
+        assert_eq!(
+            normalize_boost_regex(r"(a)(b(?-2)?c)").unwrap(),
+            r"(a)(b(?P>1)?c)"
+        );
+        let m = find_all("abac", r"(a)(b(?-2)?c)", &o, None).unwrap();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+
+        assert_eq!(normalize_boost_regex(r"(?+1)(a)").unwrap(), r"(?P>1)(a)");
+        let m = find_all("aa", r"(?+1)(a)", &o, None).unwrap();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].start, m[0].end), (0, 2));
+
+        assert_eq!(
+            normalize_boost_regex(r"(?+2)(a)(b)").unwrap(),
+            r"(?P>2)(a)(b)"
+        );
+        let m = find_all("bab", r"(?+2)(a)(b)", &o, None).unwrap();
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!((m[0].start, m[0].end), (0, 3));
+
+        for pattern in [r"(?-1)(a)", r"(?+0)(a)"] {
+            let err = find_all("a", pattern, &o, None).unwrap_err();
+            assert!(
+                matches!(err, FindError::InvalidRegex(_)),
+                "{pattern}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn boost_named_char_and_unknown_escapes() {
+        let mut o = opts();
+        o.regex = true;
+        assert_eq!(normalize_boost_regex(r"\N{newline}").unwrap(), r"\x{A}");
+        assert_eq!(normalize_boost_regex(r"\N{space}").unwrap(), r"\x{20}");
+        assert_eq!(normalize_boost_regex(r"\N{zero}").unwrap(), r"\x{30}");
+        assert_eq!(normalize_boost_regex(r"\N{*}").unwrap(), r"\x{2A}");
+        assert_eq!(normalize_boost_regex(r"\N{A}").unwrap(), r"\x{41}");
+
+        let m = find_all("a\nb", r"\N{newline}", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (1, 2));
+        let m = find_all("a.b", r"\N{period}", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (1, 2));
+        let m = find_all(".", r"[\N{period}]", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+
+        for pattern in [
+            r"\N",
+            r"a\Nb",
+            r"\N{}",
+            r"\N{LATIN SMALL LETTER A}",
+            r"\N{ch}",
+        ] {
+            let err = find_all("a", pattern, &o, None).unwrap_err();
+            assert!(
+                matches!(err, FindError::InvalidRegex(_)),
+                "{pattern}: {err:?}"
+            );
+        }
+
+        // Unknown alphabetic escapes are literals in Boost.
+        assert_eq!(normalize_boost_regex(r"\q\O\F\y").unwrap(), "qOFy");
+        let m = find_all("qOFy", r"\q\O\F\y", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, 4));
+        let m = find_all("X", r"[\X]", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        let m = find_all("q", r"[\q]", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        // Known escapes keep their semantics.
+        assert_eq!(normalize_boost_regex(r"\d\w\s\q").unwrap(), r"\d\w\sq");
+    }
+
+    #[test]
+    fn boost_combining_sequence_escape_matches_like_boost() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        let text = "e\u{0301}x";
+        let m = find_all(text, r"\X", &o, None).unwrap();
+        let found: Vec<&str> = m.iter().map(|m| &text[m.start..m.end]).collect();
+        assert_eq!(found, vec!["e\u{0301}", "x"]);
+        // Quantifier applies to the whole expansion.
+        let m = find_all(text, r"\X+", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].start, m[0].end), (0, text.len()));
+        // A leading combining mark is not part of a cluster.
+        let text = "\u{0301}a";
+        let m = find_all(text, r"\X", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(&text[m[0].start..m[0].end], "a");
+        let (out, n) = replace_all("e\u{0301}x", r"\X", "-", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("--", 2));
+        // Inside a character class \X is literal X in Boost.
+        assert_eq!(normalize_boost_regex(r"[\X]").unwrap(), r"[X]");
+    }
+
+    #[test]
+    fn boost_unsupported_group_forms_are_explicit_errors() {
+        let mut o = opts();
+        o.regex = true;
+        for pattern in [
+            r"(a)(?(R)b|c)",
+            r"(a)(?(R1)b|c)",
+            r"(a)(?(R&a)b|c)",
+            r"(?|a)(b)",
+        ] {
+            let err = find_all("ab", pattern, &o, None).unwrap_err();
+            assert!(
+                matches!(err, FindError::InvalidRegex(_)),
+                "{pattern}: {err:?}"
+            );
+        }
+        // Known conditional groups and ordinary alternatives still work.
+        let m = find_all("ab", r"(a)(?(1)b|c)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        let m = find_all("ab", r"(a)(?:b|c)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
     }
 
     #[test]
@@ -1913,6 +2551,70 @@ mod tests {
         .unwrap();
         assert_eq!(result.total, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "X\nplain\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_and_replace_in_files_support_boost_relative_and_named_escapes() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-boost-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "aa\nrr\n").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            match_case: true,
+            ..SearchOptions::default()
+        };
+        let found = find_in_files(&dir, r"(\w)\g{-1}", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"(\w)\g{-1}",
+            "$1",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nr\n");
+
+        std::fs::write(&path, "a.b\n").unwrap();
+        let found = find_in_files(&dir, r"\N{period}", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"\N{period}",
+            "!",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a!b\n");
+
+        std::fs::write(&path, "e\u{0301}x").unwrap();
+        let found = find_in_files(&dir, r"\X", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"\X",
+            "-",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "--");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
