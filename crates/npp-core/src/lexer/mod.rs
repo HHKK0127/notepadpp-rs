@@ -5855,20 +5855,6 @@ impl Lexer {
                             tokens.push(Token::new(i, scan_end, kind));
                         }
                         tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
-                        if free_form {
-                            let mut k = scan_end + 1;
-                            while k < end && is_fortran_blank(chars[k]) {
-                                k += 1;
-                            }
-                            if k < end && chars[k] == '!' {
-                                let kind = if fortran_preprocessor_at(&chars, k) {
-                                    TokenKind::Preprocessor
-                                } else {
-                                    TokenKind::Comment
-                                };
-                                tokens.push(Token::new(k, end, kind));
-                            }
-                        }
                         state.fortran_string = Some(quote);
                         state.fortran_continued_line = true;
                         return (tokens, state);
@@ -5965,20 +5951,6 @@ impl Lexer {
                             tokens.push(Token::new(i, scan_end, kind));
                         }
                         tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
-                        if free_form {
-                            let mut k = scan_end + 1;
-                            while k < end && is_fortran_blank(chars[k]) {
-                                k += 1;
-                            }
-                            if k < end && chars[k] == '!' {
-                                let kind = if fortran_preprocessor_at(&chars, k) {
-                                    TokenKind::Preprocessor
-                                } else {
-                                    TokenKind::Comment
-                                };
-                                tokens.push(Token::new(k, end, kind));
-                            }
-                        }
                         state.fortran_string = Some(quote);
                         state.fortran_continued_line = true;
                         return (tokens, state);
@@ -9127,16 +9099,6 @@ fn fortran_preprocessor_at(chars: &[char], pos: usize) -> bool {
         || chars.get(pos + 1) == Some(&'$')
 }
 
-/// Whether the rest of a free-form line after `&` is only blanks or a
-/// trailing `!` comment, which makes the `&` a continuation marker.
-fn fortran_tail_is_continuation(chars: &[char], from: usize, line_end: usize) -> bool {
-    let mut k = from;
-    while k < line_end && is_fortran_blank(chars[k]) {
-        k += 1;
-    }
-    k >= line_end || chars[k] == '!'
-}
-
 /// Scan a Fortran string body from `scan_from` up to `limit`.
 ///
 /// `scan_from` is just after the opening quote for a fresh string, or the
@@ -9153,7 +9115,7 @@ fn scan_fortran_string(
     let mut j = scan_from;
     while j < limit {
         let ch = chars[j];
-        if free_form && ch == '&' && fortran_tail_is_continuation(chars, j + 1, line_end) {
+        if free_form && ch == '&' && (j + 1..line_end).all(|index| is_fortran_blank(chars[index])) {
             return (j, FortranStringOutcome::Continued);
         }
         if ch == quote {
@@ -9235,10 +9197,10 @@ fn erlang_quote_token_kind(quote_state: ErlangQuoteState) -> TokenKind {
 /// Scan an Erlang quoted literal starting at `content_start` (just after the
 /// opening quote for a fresh literal, or `0` when resuming on a later line).
 ///
-/// Closing quotes use the upstream immediate-previous-character check
-/// (`chPrev != '\\'`). A quoted atom switches to a quoted node name when it
-/// contains `@`. Returns the token end index, whether it closed on this line,
-/// and the effective literal state.
+/// A closing quote is escaped only when preceded by an odd number of
+/// consecutive backslashes (e.g. `"C:\\"` closes correctly). A quoted atom
+/// switches to a quoted node name when it contains `@`. Returns the token end
+/// index, whether it closed on this line, and the effective literal state.
 fn scan_erlang_quoted(
     chars: &[char],
     content_start: usize,
@@ -9250,21 +9212,21 @@ fn scan_erlang_quoted(
     } else {
         '\''
     };
-    let mut prev = if content_start > 0 {
-        chars[content_start - 1]
-    } else {
-        '\n'
-    };
+    let mut backslashes = 0usize;
     let mut j = content_start;
     while j < n {
         let ch = chars[j];
-        if ch == quote && prev != '\\' {
+        if ch == quote && backslashes % 2 == 0 {
             return (j + 1, true, quote_state);
         }
         if quote_state == ErlangQuoteState::Atom && ch == '@' {
             quote_state = ErlangQuoteState::NodeName;
         }
-        prev = ch;
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
         j += 1;
     }
     (n, false, quote_state)
@@ -9293,8 +9255,12 @@ fn scan_erlang_number(chars: &[char], start: usize) -> (usize, TokenKind) {
         }
         let base = radix;
         j += 1;
+        let digits_start = j;
         while j < n && is_erlang_radix_digit(chars[j], base) {
             j += 1;
+        }
+        if j == digits_start {
+            return (j, TokenKind::Error);
         }
         if j < n && chars[j].is_ascii_alphanumeric() {
             return (j, TokenKind::Error);
@@ -24652,8 +24618,16 @@ mod tests {
         );
         assert_eq!(state, LexState::default());
 
-        // A string continued with `&` plus a trailing comment keeps the
-        // string state across the comment and the next continuation.
+        // A `!` inside a string literal is literal text, not a comment, so
+        // `& !` inside a closed string does not continue onto the next line.
+        assert_eq!(
+            tokens_of(&fortran, "s = 'rock & ! roll'"),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'rock & ! roll'".to_string()),
+            ]
+        );
         let line = "s = 'abc& ! note";
         let (tokens, state) = fortran.tokenize_line(line, LexState::default());
         assert_eq!(
@@ -24661,23 +24635,11 @@ mod tests {
             vec![
                 (TokenKind::Identifier, "s".to_string()),
                 (TokenKind::Operator, "=".to_string()),
-                (TokenKind::String, "'abc".to_string()),
-                (TokenKind::Continuation, "&".to_string()),
-                (TokenKind::Comment, "! note".to_string()),
+                (TokenKind::StringEol, "'abc& ! note".to_string()),
             ]
         );
-        assert_eq!(state.fortran_string, Some('\''));
-        assert!(state.fortran_continued_line);
-        let line = "&def'";
-        let (tokens, state) = fortran.tokenize_line(line, state);
-        assert_eq!(
-            token_texts(line, &tokens),
-            vec![
-                (TokenKind::Continuation, "&".to_string()),
-                (TokenKind::String, "def'".to_string()),
-            ]
-        );
-        assert_eq!(state, LexState::default());
+        assert_eq!(state.fortran_string, None);
+        assert!(!state.fortran_continued_line);
     }
 
     #[test]
@@ -25334,6 +25296,19 @@ mod tests {
             tokens_of(&erlang, r#""a\"b""#),
             vec![(TokenKind::String, r#""a\"b""#.to_string())]
         );
+        // A doubled backslash before the closing quote is an escaped
+        // backslash, not an escaped quote.
+        let closed = r#""C:\\""#;
+        let (tokens, state) = erlang.tokenize_line(closed, LexState::default());
+        assert_eq!(
+            token_texts(closed, &tokens),
+            vec![(TokenKind::String, closed.to_string())]
+        );
+        assert_eq!(state.erlang_quote, None);
+        assert_eq!(
+            tokens_of(&erlang, r#"'C:\\'"#),
+            vec![(TokenKind::AtomQuoted, r#"'C:\\'"#.to_string())]
+        );
         // `$c`, `$\n` and `$\\` include the escaped character.
         assert_eq!(
             tokens_of(&erlang, "$a"),
@@ -25407,6 +25382,14 @@ mod tests {
                 (TokenKind::Error, "1".to_string()),
                 (TokenKind::Error, "#".to_string()),
             ]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "2#"),
+            vec![(TokenKind::Error, "2#".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&erlang, "16#"),
+            vec![(TokenKind::Error, "16#".to_string())]
         );
         assert_eq!(
             tokens_of(&erlang, "1e"),

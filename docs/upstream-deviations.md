@@ -680,8 +680,9 @@
   固定形式では列 1 の C / c / * と列 1〜6 の ! をコメント/指令、列 1〜5 の数字を
   LABEL、列 6 の非空白文字を CONTINUATION（文字列継続の再開は非 0 のみ）、列 7〜72 を
   コード、列 73 以降を COMMENT（列 73 が ! 指令なら PREPROCESSOR）とする。自由形式の
-  継続中の空行・コメント行は継続状態を保持し、文字列内の & は後続が空白と ! コメント
-  でも継続する。文字列は無閉なら STRING EOL とし、自由形式は行末 &、固定形式は
+  継続中の空行・コメント行は継続状態を保持する。文字列内の ! は文字列内容であり、
+  文字列の継続は行末 & の後ろが空白のみのときに限る。文字列は無閉なら STRING EOL とし、
+  自由形式は行末 &、固定形式は
   列 6 継続マーカーで次行へ状態を持ち越す（LexState の fortran_continued_line /
   fortran_string、reset_embedded_code_state でクリア）。TokenKind に String2 /
   Operator2 / Continuation を追加し、style_names() を STRING2 / OPERATOR2 /
@@ -722,8 +723,8 @@
   KIND_OVERRIDES で割り当てる。上流 LexErlang に従い、% コメント（DEFAULT COMMENT）、
   %% 関数コメント（FUNCTION COMMENT）・%%% モジュールコメント（MODULE COMMENT）、
   type3 / type4 のドキュメントヘルパー/マクロ語（DOCUMENTATION HELPER IN COMMENT /
-  DOCUMENTATION MACRO IN COMMENT）、"..." 文字列（STRING、バックスラッシュ直前に
-  よるエスケープ判定）、$c / $\n / $\\ 等の文字（CHARACTER）、'...' 引用アトム
+  DOCUMENTATION MACRO IN COMMENT）、"..." 文字列（STRING、連続バックスラッシュの
+  偶数/奇数による終端判定）、$c / $\n / $\\ 等の文字（CHARACTER）、'...' 引用アトム
   （ATOM QUOTED）と @ を含む引用ノード名（NODE NAME QUOTED）、abc アトム（ATOM）、
   node@host ノード名（NODE NAME）、Var / _ 変数（VARIABLE）、?MACRO マクロ
   （MACRO）と ?'...' 引用マクロ（MACRO QUOTED）、#rec レコード（RECORD）と #'...'
@@ -732,7 +733,8 @@
   （BUILT-IN FUNCTIONS）、type1 のプリプロセッサ（PREPROCESSOR）と type2 の
   モジュール属性（MODULE ATTRIBUTES）、foo( / foo/1 の関数名（FUNCTION NAME）、
   mod: のモジュール名（MODULE NAME）、演算子（OPERATORS、.* / ./ / .\ / .^ / .'
-  のドット結合を含む）を色分けする。不正な基数・基数直後の不正桁・不完全な指数・
+  のドット結合を含む）を色分けする。不正な基数・基数直後の不正桁・桁のない基数表記
+  （2# 等）・不完全な指数・
   後にマクロ/レコードが続かない ? / # は Error（UNKNOWN: ERROR）にする。
   複数行の文字列・引用アトム・引用マクロ・引用レコードは LexState::erlang_quote
   （ErlangQuoteState）で次行へ持ち越し、reset_embedded_code_state でクリアする。
@@ -892,8 +894,9 @@
 - Markdown プレビューは独自機能で、画像は文書ディレクトリ配下のローカル
   ファイルと `data:` URI 画像（base64 / パーセントエンコード、MIME パラメータ
   許容、デコード後 8 MiB 上限、GPUI が扱える PNG/JPEG/GIF/WebP/SVG/BMP/TIFF/
-  ICO/PNM。一時ファイルは作らずメモリから描画し、デコード結果は 16 MiB 上限の
-  メモリキャッシュで再利用する。SVG は既存の画像扱いでスクリプトを実行せず、
+  ICO/PNM。一時ファイルは作らずメモリから描画し、デコード結果は保持データ量
+  16 MiB 上限（キー/URI/デコード済みバイトを計上）のメモリキャッシュで再利用する。
+  SVG は既存の画像扱いでスクリプトを実行せず、
   フォールバック表示は URI 全文を出さず先頭 64 文字と文字数の短縮ラベルにする。
   未知 MIME・不正/空/過大データは代替表示）を
   表示する（`../`・絶対パスでの外参照と http/https 等のリモートは
@@ -904,7 +907,8 @@
   渡さず、GitHub 互換に近いスラッグ（小文字化・記号除去・空白→`-`、重複は
   `-1` / `-2`、URL エンコード対応）で該当見出しへプレビュー内をスクロールする
   （引用・リスト内の見出しも対象、見出し先頭を可視領域上部へ寄せ、文書切替・
-  再読込・内容編集の再レンダリング・プレビュー OFF/ON で位置と文書キーをリセット）。
+  再読込・プレビュー OFF/ON で位置と文書キーをリセット。同一文書内の編集による
+  再レンダリングでは位置を保持）。
   `#` の無い相対リンクや `javascript:` / `file:` 等は開かず、http/https/mailto/ftp
   のみ OS で開く。拡大ビューアでは
   ドラッグでパン、ホイールでカーソル基準のズーム（Ctrl+= / Ctrl+- は中央基準、

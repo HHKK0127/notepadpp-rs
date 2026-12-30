@@ -147,9 +147,9 @@ struct DocumentKey {
 /// Scroll state and document identity for the Markdown preview pane.
 ///
 /// The handle is tracked by the scrollable preview root, whose direct children
-/// are the parsed top-level blocks. Document switches, source reloads/re-renders
-/// and preview toggles reset the scroll offset so a stale position never carries
-/// over to another document.
+/// are the parsed top-level blocks. Document switches, explicit reloads and
+/// preview toggles reset the scroll offset so a stale position never carries
+/// over to another document, while edits in the same document keep it.
 #[derive(Clone, Debug)]
 pub struct MarkdownScrollState {
     scroll: ScrollHandle,
@@ -188,18 +188,25 @@ impl MarkdownScrollState {
 
     /// Synchronize with the rendered document.
     ///
-    /// Returns `true` when a non-zero scroll offset was reset because the
-    /// document path or buffer version changed.
+    /// Scroll position resets only when the document path changes; buffer
+    /// version bumps from editing keep the current offset so typing does not
+    /// jump the preview back to the top.
     pub fn sync_document(&mut self, path: Option<&Path>, version: u64) -> bool {
-        let key = DocumentKey {
-            path: path.map(Path::to_path_buf),
-            version,
-        };
-        if self.document.as_ref() != Some(&key) {
-            self.document = Some(key);
+        let path_changed = self
+            .document
+            .as_ref()
+            .is_none_or(|previous| previous.path.as_deref() != path);
+        if path_changed {
+            self.document = Some(DocumentKey {
+                path: path.map(Path::to_path_buf),
+                version,
+            });
             let changed = self.offset_y() != 0.0 || self.scroll.offset().x != px(0.0);
             self.scroll.set_offset(point(px(0.0), px(0.0)));
             return changed;
+        }
+        if let Some(document) = self.document.as_mut() {
+            document.version = version;
         }
         false
     }
@@ -1677,7 +1684,7 @@ fn data_uri_display_label(src: &str) -> String {
     } else {
         ""
     };
-    format!("{head}{ellipsis} ({} chars)", payload.len())
+    format!("{head}{ellipsis} ({} chars)", payload.chars().count())
 }
 
 /// Decode a `data:` URI image into memory, or return `None` for malformed
@@ -1743,15 +1750,21 @@ fn parse_data_uri_image(src: &str) -> Option<Arc<DataUriImage>> {
         trimmed,
         MAX_DATA_URI_IMAGE_BYTES,
     )?);
+    // Account for the duplicated URI strings (map key + DataUriImage.source)
+    // and the decoded image bytes when enforcing the cache memory budget.
+    let cost = trimmed
+        .len()
+        .saturating_mul(2)
+        .saturating_add(decoded.image.bytes.len());
     let mut cache = cache
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.bytes + trimmed.len() > DATA_URI_CACHE_MAX_BYTES {
-        cache.entries.clear();
-        cache.bytes = 0;
-    }
-    if trimmed.len() <= DATA_URI_CACHE_MAX_BYTES {
-        cache.bytes += trimmed.len();
+    if cost <= DATA_URI_CACHE_MAX_BYTES {
+        if cache.bytes + cost > DATA_URI_CACHE_MAX_BYTES {
+            cache.entries.clear();
+            cache.bytes = 0;
+        }
+        cache.bytes += cost;
         cache.entries.insert(trimmed.to_string(), decoded.clone());
     }
     Some(decoded)
@@ -4375,7 +4388,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_scroll_state_resets_on_document_change_and_rerender() {
+    fn preview_scroll_state_keeps_position_on_edits_and_resets_on_document_change() {
         let path_a = Path::new("/doc/a.md");
         let path_b = Path::new("/doc/b.md");
         let mut state = MarkdownScrollState::default();
@@ -4388,11 +4401,11 @@ mod tests {
         assert!(!state.sync_document(Some(path_a), 1));
         assert_eq!(state.offset_y(), -120.0);
 
-        // Editing/re-rendering bumps the buffer version and resets scroll.
-        assert!(state.sync_document(Some(path_a), 2));
-        assert_eq!(state.offset_y(), 0.0);
+        // Editing bumps the buffer version but keeps the scroll offset.
+        assert!(!state.sync_document(Some(path_a), 2));
+        assert_eq!(state.offset_y(), -120.0);
 
-        // Switching documents resets scroll as well.
+        // Switching documents resets scroll.
         state.handle().set_offset(point(px(0.0), px(-80.0)));
         assert!(state.sync_document(Some(path_b), 2));
         assert_eq!(state.offset_y(), 0.0);
