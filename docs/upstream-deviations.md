@@ -1032,8 +1032,8 @@
   key-encryption は PPK 用 argon2 ^0.6 が安定版で解決できないため有効にせず、
   ssh-key/encryption と pkcs8/encryption 系のみ追加して Cargo.lock に
   bcrypt-pbkdf・blowfish・pkcs5・scrypt・salsa20 を追加。RSA/ECDSA/Ed25519 の
-  鍵材料変換のため rsa・ed25519-dalek・p256/p384/p521、従来 PEM 復号のため
-  aes・cbc・des・md-5、PEM 解析のため base64・zeroize を直接依存に追加）。
+  鍵材料変換のため rsa・ed25519-dalek・p256/p384/p521、従来 PEM/PBES1 復号のため
+  aes・cbc・des・rc2・md-5・sha1、PEM 解析のため base64・zeroize を直接依存に追加）。
   専用シングルスレッドランタイムを
   セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
   初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
@@ -1045,9 +1045,17 @@
   読み込む。パスフレーズ付きの暗号化鍵は RemoteConnection::key_passphrase
   （serde default で空文字）を使い、OpenSSH 鍵は ssh-key の PrivateKey::decrypt、
   従来 PEM（Proc-Type: 4,ENCRYPTED / DEK-Info）は EVP_BytesToKey（MD5、IV 先頭
-  8 バイトを salt）+ CBC（AES-128/192/256-CBC・DES-EDE3-CBC）、PKCS#8 の
-  ENCRYPTED PRIVATE KEY は pkcs8/pkcs5 の PBES2（PBKDF2 HMAC-SHA1/SHA-2・scrypt、
-  AES-128/192/256-CBC・3DES-CBC）で復号する（RC2・単 DES・PBES1 は未対応）。
+  8 バイトを salt）+ CBC（AES-128/192/256-CBC・DES-EDE3-CBC・DES-CBC・
+  RC2-CBC・RC2-40-CBC・RC2-64-CBC）、PKCS#8 の ENCRYPTED PRIVATE KEY は
+  pkcs8/pkcs5 の PBES2（PBKDF2 HMAC-SHA1/SHA-2・scrypt、AES-128/192/256-CBC・
+  3DES-CBC）に加え、PBES1（PBKDF1 MD5/SHA-1、DES-CBC・RC2-CBC）と PKCS#12 PBE
+  （SHA-1 KDF、3-key/2-key 3DES-CBC・128-bit/40-bit RC2-CBC）で復号する。
+  RC2 の effective key bits は OpenSSL 互換の既定に従い、従来 PEM の RC2-CBC は
+  16 バイト鍵・128bit（RC2-40-CBC は 5 バイト鍵・40bit、RC2-64-CBC は 8 バイト鍵・
+  64bit）、PBES1 の RC2-CBC は 8 バイト鍵・64bit（RFC 8018）、PKCS#12 は OID 名の
+  128bit/40bit を使う（PEM の DEK-Info に effective key bits は明記されないため
+  暗号名から OpenSSL 既定を適用）。PBES1 の MD2 系と PKCS#12 の RC4 系、その他の
+  未知アルゴリズムは明確なエラーで拒否する。
   鍵ファイルの不在・ディレクトリ指定・不正パス・読み込み失敗・パスフレーズ未指定・
   誤ったパスフレーズ・不正/非対応 PEM・非対応暗号方式は分かりやすいエラーで拒否し、
   パスワードと鍵パスフレーズはエラー/ログに含めない（RemoteConnection の Debug
@@ -1075,8 +1083,9 @@
 制約・差分
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
-  暗号化鍵の復号を含む）・ssh-agent 認証に対応。RC2・単 DES・PBES1 の暗号化鍵、
-  SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant、ホスト鍵の
+  暗号化鍵の復号を含む）・ssh-agent 認証に対応。RC2/単 DES/PBES1/PKCS#12 PBE の
+  暗号化鍵に対応済みだが、PBES1 の MD2 系・PKCS#12 の RC4 系・その他の未知暗号は
+  未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant、ホスト鍵の
   対話的信頼（TOFU）は未対応。ダウンロードは 64 MiB まで
 - FTP は平文のみ（FTPS/TLS 非対応）。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
@@ -1084,8 +1093,9 @@
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   鍵パス検証・鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容、
-  暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵の復号成功・パスフレーズ未指定・
-  誤パスフレーズ・不正/非対応 PEM）・認証方法の優先順位・
+  暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵（PBES2/PBES1/PKCS#12、DES-CBC・RC2(-40/-64)-CBC・
+  PBES1 MD5/SHA-1 + DES/RC2・PKCS#12 3DES/2DES/RC2 含む）の復号成功・パスフレーズ未指定・
+  誤パスフレーズ・不正/非対応 PEM/非対応 PBES1(MD2)）・認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・パス処理・FTP 一覧パース・

@@ -1217,6 +1217,46 @@ gYL3CN51BdAy7Q1p0FwtNa6phCGzy3un
 -----END EC PRIVATE KEY-----
 "#;
 
+    const TEST_EC_PEM_ENCRYPTED_DES: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-CBC,6D3585B9258A4F85
+
+iicwUKkoCSBboYC4fPP2l0VDxg28CMUSio95qEW/uyXnia7V+8ibB7DMnhpZGcsv
+vzpyy+oWXX6JSUHgHBqXw1N2jV18q6GcbcSnnyLbk0Hi7AYe8SVGRYa8WahGuZz8
+3XMFgW3+RjhGwo1Nd5umIHhYDyYHfW8Mjt3P/6nrB8w=
+-----END EC PRIVATE KEY-----
+"#;
+
+    const TEST_EC_PEM_ENCRYPTED_RC2: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: RC2-CBC,1CC74FE4F460E395
+
+x+5PHIu/XslGamLBJz12gnxJnbKqRYyuY5XeTeCN2lxsWpWqUZE6mo9OJryNUVtb
+VBJ393td+MyAskhoOgE9xA8e5s2X9860n7mw8qn9vS2uBsHdR6FFfF147Pmk0xRm
+FhhlaDytkvvURr7i/Izq3OiXU2Op3wzN7hkcnxvHuPs=
+-----END EC PRIVATE KEY-----
+"#;
+
+    const TEST_EC_PEM_ENCRYPTED_RC2_40: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: RC2-40-CBC,B7FB3F3F33C6358B
+
+RIGqn8idmPA+p8blFntUaHJrU0a4MUuhWPRy9zydt9wVHDy65qoBu9cviX2GMCcC
+Xv96yYRxZ4RmK5IHG+UAEpFFRLlzT6S2gAv6fv3izxPVFK+TYZ9JzwqWyOR5zF3x
+Nh625RlAA41xEDqSy6lrm3Tq6dnpb9V7FirZ93/rtyo=
+-----END EC PRIVATE KEY-----
+"#;
+
+    const TEST_EC_PEM_ENCRYPTED_RC2_64: &str = r#"-----BEGIN EC PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: RC2-64-CBC,A9593AB5F4CAE83A
+
+Tg0o0R3EP1VgoTrr4c7MIYdN5pDpn0SX3b7lhaKCX+BDnSIOt2PLquzOefOf+Tcu
+nkIJacy2iR3pMOIMoRc5dAG6a7Y8zCrWMzXWvHJTffB1d6WK61lNhpOsGyMlIcjP
+9ONWNpraENbdvR7aoMkWsj6WRx1k5o853HvCIUWeZDA=
+-----END EC PRIVATE KEY-----
+"#;
+
     const TEST_ED25519_PKCS8_ENCRYPTED: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
 MIGbMFcGCSqGSIb3DQEFDTBKMCkGCSqGSIb3DQEFDDAcBAhGBnH3uT43wAICCAAw
 DAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEECYMNyNKRwze3RpNxnhP/aEEQH0A
@@ -1237,6 +1277,54 @@ MIGTME8GCSqGSIb3DQEFDTBCMCEGCSsGAQQB2kcECzAUBAgS1uVptth4twICQAAC
 AQgCAQEwHQYJYIZIAWUDBAEqBBAc6y+C030BkyTJDA7p2FR4BED4zcUQAxpZUJHs
 iEHfCjC0h+ODIRBjm1lNMEKDc+Ocwe2yeXH1vestoES8boMEx3Kx7Hp8wyMl+F9+
 l70pSmJZ
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUDMA4ECDRlQKK8EsldAgIIAAQ4u2wc8f7p0qSYCt3bjlWH
+qvrtDnQ7IcOkHqKks7JsFkGQkcXjPGcMS0S+VF9iDrTbHtwpqgyPZNU=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUKMA4ECBZRJlRvyvpnAgIIAAQ4FU60nQsy3XMTNFyqoYJ4
+SnikQjYb+xMqpqCYswOJieAX5MqwRD6Ar1eHdPIidX8AfvGm+b8N9bY=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_RC2: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUGMA4ECMVUPWTQq/j7AgIIAAQ43C9RoeBrwgLkXGzRwzpr
+YH5Q4Y//SKAKB12nqrH1fSqWNazcBb9UxGiC4xsWyIDY2Udlmvu6IMY=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQULMA4ECNCh7nL5fHF7AgIIAAQ4QxgJg4bXruaKjLN/Mhf5
+0FYECDbs45LlR3MLY11Bx6JZjI/xquHcj4vgjNAQUM062ObRUFr/aFw=
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFgwHAYKKoZIhvcNAQwBAzAOBAi0uj9H9s6BbAICCAAEOLUx321kv3sZpvs3HspX
+FXzDZwo8zFx0RCKI8ReFjabsmovD3bUhiRtwEDTLLryBYZUoBga+j3bW
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_2DES: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFgwHAYKKoZIhvcNAQwBBDAOBAgoqyHswidVlgICCAAEOAmlQ4/qR4Qhb+w9RMaL
+pZAzkCVmTtMPFQEEkl1q/M3JcOf8uJVXhTpC3rJofAXYINLAXXKF7b4h
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_128: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFgwHAYKKoZIhvcNAQwBBTAOBAhJ6i1Y/nFybwICCAAEOIZbtPU6XEuqyue66YTI
+kA0PxAqQhH/q9GCvd9E6oJ0ypGYkzrLhTEB1TQwim3RpTKknUFzhIVlE
+-----END ENCRYPTED PRIVATE KEY-----
+"#;
+
+    const TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_40: &str = r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFgwHAYKKoZIhvcNAQwBBjAOBAjAaDnVwGWVJgICCAAEOAX6PEq/z5MTml/RiCPc
+qCfqONZkStByt7G9wzE0WPRKSKfYCCHby87pafRzHJYYHZBtpX2+b4Nr
 -----END ENCRYPTED PRIVATE KEY-----
 "#;
 
@@ -1389,6 +1477,31 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
     }
 
     #[test]
+    fn decrypts_legacy_des_and_rc2_pem_private_keys() {
+        let dir = temp_key_dir("legacy-pem-des-rc2");
+        let fixtures = [
+            ("ec_des.pem", TEST_EC_PEM_ENCRYPTED_DES),
+            ("ec_rc2.pem", TEST_EC_PEM_ENCRYPTED_RC2),
+            ("ec_rc2_40.pem", TEST_EC_PEM_ENCRYPTED_RC2_40),
+            ("ec_rc2_64.pem", TEST_EC_PEM_ENCRYPTED_RC2_64),
+        ];
+        for (name, fixture) in fixtures {
+            let path = write_temp_key(&dir, name, fixture);
+            let key = load_client_key(path.to_str().unwrap(), Some("testpass")).unwrap();
+            assert!(
+                matches!(
+                    key.algorithm(),
+                    Algorithm::Ecdsa {
+                        curve: russh::keys::EcdsaCurve::NistP256
+                    }
+                ),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn decrypts_encrypted_pkcs8_pem_private_keys() {
         let dir = temp_key_dir("pkcs8-encrypted");
         let fixtures = [
@@ -1400,6 +1513,40 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
             let path = write_temp_key(&dir, name, fixture);
             let key = load_client_key(path.to_str().unwrap(), Some("testpass")).unwrap();
             assert_eq!(key.algorithm(), Algorithm::Ed25519);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decrypts_pbes1_and_pkcs12_encrypted_pkcs8_private_keys() {
+        let dir = temp_key_dir("pkcs8-pbes1");
+        let pbes1 = [
+            ("md5_des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES),
+            ("sha1_des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_DES),
+            ("md5_rc2.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_RC2),
+            ("sha1_rc2.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2),
+        ];
+        for (name, fixture) in pbes1 {
+            let path = write_temp_key(&dir, name, fixture);
+            let key = load_client_key(path.to_str().unwrap(), Some("testpass")).unwrap();
+            assert_eq!(key.algorithm(), Algorithm::Ed25519, "{name}");
+        }
+        let pkcs12 = [
+            ("sha1_3des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES),
+            ("sha1_2des.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_2DES),
+            (
+                "sha1_rc2_128.pem",
+                TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_128,
+            ),
+            (
+                "sha1_rc2_40.pem",
+                TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_RC2_40,
+            ),
+        ];
+        for (name, fixture) in pkcs12 {
+            let path = write_temp_key(&dir, name, fixture);
+            let key = load_client_key(path.to_str().unwrap(), Some("testpass")).unwrap();
+            assert_eq!(key.algorithm(), Algorithm::Ed25519, "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1457,8 +1604,16 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
     fn requires_passphrase_for_encrypted_pem_keys_without_leaking_it() {
         let dir = temp_key_dir("pem-missing-passphrase");
         let legacy = write_temp_key(&dir, "rsa.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let legacy_des = write_temp_key(&dir, "des.pem", TEST_EC_PEM_ENCRYPTED_DES);
+        let legacy_rc2 = write_temp_key(&dir, "rc2.pem", TEST_EC_PEM_ENCRYPTED_RC2);
         let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
-        for path in [&legacy, &pkcs8] {
+        let pbes1 = write_temp_key(&dir, "pbes1.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES);
+        let pkcs12 = write_temp_key(
+            &dir,
+            "pkcs12.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES,
+        );
+        for path in [&legacy, &legacy_des, &legacy_rc2, &pkcs8, &pbes1, &pkcs12] {
             for passphrase in [None, Some("")] {
                 let error = load_client_key(path.to_str().unwrap(), passphrase).unwrap_err();
                 assert!(error.contains("passphrase-protected"), "{error}");
@@ -1474,8 +1629,16 @@ KDI6K54qI+3X05qKm36P2YME6yQK3zCI7/HrNq6+7ZiJPoWBJfEpKLNZ
     fn rejects_wrong_passphrase_for_encrypted_pem_without_leaking_it() {
         let dir = temp_key_dir("pem-wrong-passphrase");
         let legacy = write_temp_key(&dir, "rsa.pem", TEST_RSA_PEM_ENCRYPTED_AES256);
+        let legacy_des = write_temp_key(&dir, "des.pem", TEST_EC_PEM_ENCRYPTED_DES);
+        let legacy_rc2 = write_temp_key(&dir, "rc2.pem", TEST_EC_PEM_ENCRYPTED_RC2);
         let pkcs8 = write_temp_key(&dir, "ed.pem", TEST_ED25519_PKCS8_ENCRYPTED);
-        for path in [&legacy, &pkcs8] {
+        let pbes1 = write_temp_key(&dir, "pbes1.pem", TEST_ED25519_PKCS8_ENCRYPTED_PBE_MD5_DES);
+        let pkcs12 = write_temp_key(
+            &dir,
+            "pkcs12.pem",
+            TEST_ED25519_PKCS8_ENCRYPTED_PBE_SHA1_3DES,
+        );
+        for path in [&legacy, &legacy_des, &legacy_rc2, &pkcs8, &pbes1, &pkcs12] {
             let error =
                 load_client_key(path.to_str().unwrap(), Some("wrong-secret-phrase")).unwrap_err();
             assert!(error.contains("Failed to decrypt key file"), "{error}");
@@ -1504,7 +1667,7 @@ AAAA
                 "unsupported_cipher.pem",
                 r#"-----BEGIN RSA PRIVATE KEY-----
 Proc-Type: 4,ENCRYPTED
-DEK-Info: DES-CBC,0011223344556677
+DEK-Info: CAMELLIA-128-CBC,0011223344556677
 
 AAAA
 -----END RSA PRIVATE KEY-----
@@ -1563,6 +1726,15 @@ AAAA
 -----END ENCRYPTED PRIVATE KEY-----
 "#,
                 "invalid encrypted PKCS#8 private key",
+            ),
+            (
+                "unsupported_pbes1_md2.pem",
+                r#"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MFcwGwYJKoZIhvcNAQUBMA4ECDRlQKK8EsldAgIIAAQ4u2wc8f7p0qSYCt3bjlWH
+qvrtDnQ7IcOkHqKks7JsFkGQkcXjPGcMS0S+VF9iDrTbHtwpqgyPZNU=
+-----END ENCRYPTED PRIVATE KEY-----
+"#,
+                "unsupported encrypted PKCS#8 algorithm (PBES1 with MD2)",
             ),
             (
                 "invalid_pkcs8.pem",
