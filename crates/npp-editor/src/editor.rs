@@ -67,6 +67,9 @@ struct Edit {
     /// Extra carets before and after the edit.
     extra_carets_before: Vec<usize>,
     extra_carets_after: Vec<usize>,
+    /// Virtual spaces of the extra carets before and after the edit.
+    extra_caret_virtuals_before: Vec<usize>,
+    extra_caret_virtuals_after: Vec<usize>,
     /// Bookmarked lines before and after the edit.
     bookmarks_before: BTreeSet<usize>,
     bookmarks_after: BTreeSet<usize>,
@@ -119,6 +122,9 @@ pub struct EditorState {
     rectangular: bool,
     /// Secondary caret positions (character indices), sorted ascending.
     extra_carets: Vec<usize>,
+    /// Virtual spaces beyond the line end for each secondary caret (parallel
+    /// to `extra_carets`).
+    extra_caret_virtuals: Vec<usize>,
     /// Bookmarked line numbers.
     bookmarks: BTreeSet<usize>,
     /// Lines changed since the last save (change-history marks).
@@ -159,6 +165,7 @@ impl EditorState {
             change_line: 0,
             rectangular: false,
             extra_carets: Vec::new(),
+            extra_caret_virtuals: Vec::new(),
             bookmarks: BTreeSet::new(),
             changed_lines: BTreeSet::new(),
             file_variables: FileVariables::default(),
@@ -316,6 +323,8 @@ impl EditorState {
                 changed_lines: self.changed_lines.clone(),
                 extra_carets_before: self.extra_carets.clone(),
                 extra_carets_after: self.extra_carets.clone(),
+                extra_caret_virtuals_before: self.extra_caret_virtuals.clone(),
+                extra_caret_virtuals_after: self.extra_caret_virtuals.clone(),
                 bookmarks_before: self.bookmarks.clone(),
                 bookmarks_after: self.bookmarks.clone(),
                 eol_before: self.eol,
@@ -563,11 +572,18 @@ impl EditorState {
         self.head_virtual > 0 || self.anchor_virtual > 0
     }
 
-    /// Remove virtual spaces from both endpoints (e.g. when the preference is
-    /// disabled or before a non-virtual operation).
+    /// Remove virtual spaces from the endpoints and every secondary caret
+    /// (e.g. when the preference is disabled or before a non-virtual
+    /// operation).
     pub fn clear_virtual_space(&mut self) {
         self.head_virtual = 0;
         self.anchor_virtual = 0;
+        let pairs = self
+            .extra_caret_pairs()
+            .into_iter()
+            .map(|(position, _)| (position, 0))
+            .collect();
+        self.set_extra_carets(pairs);
     }
 
     /// Ordered selection endpoints with their virtual spaces.
@@ -716,7 +732,7 @@ impl EditorState {
         self.head_virtual = 0;
         self.preferred_col = None;
         self.rectangular = false;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     /// Set a selection with explicit virtual spaces at either endpoint.
@@ -734,7 +750,7 @@ impl EditorState {
         self.head_virtual = self.clamp_virtual(self.head, head_virtual);
         self.preferred_col = None;
         self.rectangular = false;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     /// Set a rectangular (column-mode) selection from `anchor` to `head`.
@@ -757,7 +773,7 @@ impl EditorState {
         self.head_virtual = self.clamp_virtual(self.head, head_virtual);
         self.preferred_col = None;
         self.rectangular = true;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     /// Whether the selection is rectangular (column mode).
@@ -838,7 +854,7 @@ impl EditorState {
             self.rectangular = false;
         }
         self.preferred_col = None;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     /// Move the cursor to `char_idx` plus virtual spaces beyond a line end.
@@ -854,7 +870,7 @@ impl EditorState {
             self.rectangular = false;
         }
         self.preferred_col = None;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     pub fn select_all(&mut self) {
@@ -864,7 +880,7 @@ impl EditorState {
         self.head_virtual = 0;
         self.preferred_col = None;
         self.rectangular = false;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
     }
 
     /// Insert `text` at the cursor, replacing the selection.
@@ -1049,11 +1065,33 @@ impl EditorState {
         self.bookmarks = shifted;
     }
 
-    /// Clamp secondary caret positions to the current document length.
-    fn clamp_extra_carets(&mut self) {
+    /// Pairs of `(position, virtual_space)` for every secondary caret.
+    fn extra_caret_pairs(&self) -> Vec<(usize, usize)> {
+        self.extra_carets
+            .iter()
+            .copied()
+            .zip(self.extra_caret_virtuals.iter().copied())
+            .collect()
+    }
+
+    /// Replace the secondary carets from `(position, virtual_space)` pairs,
+    /// clamping both to the current document and keeping them sorted.
+    fn set_extra_carets(&mut self, mut pairs: Vec<(usize, usize)>) {
         let len = self.char_len();
-        self.extra_carets.retain(|&c| c <= len);
-        self.extra_carets.dedup();
+        for pair in &mut pairs {
+            pair.0 = pair.0.min(len);
+            pair.1 = self.clamp_virtual(pair.0, pair.1);
+        }
+        pairs.sort_unstable();
+        pairs.dedup();
+        self.extra_carets = pairs.iter().map(|pair| pair.0).collect();
+        self.extra_caret_virtuals = pairs.iter().map(|pair| pair.1).collect();
+    }
+
+    /// Clamp secondary caret positions and virtual spaces to the current text.
+    fn clamp_extra_carets(&mut self) {
+        let pairs = self.extra_caret_pairs();
+        self.set_extra_carets(pairs);
     }
 
     /// Run `f`, grouping every edit it performs into one undo step.
@@ -1134,24 +1172,42 @@ impl EditorState {
         let bookmarks_after = self.bookmarks.clone();
         let inserted_chars = inserted.chars().count();
         let extra_carets_before = self.extra_carets.clone();
+        let extra_caret_virtuals_before = self.extra_caret_virtuals.clone();
         let delta = inserted_chars as isize - (end - start) as isize;
-        let mut mapped_carets: Vec<usize> = self
+        let mapped_pairs: Vec<(usize, usize)> = self
             .extra_carets
             .iter()
-            .map(|&c| {
-                if c <= start {
-                    c
-                } else if c >= end {
-                    (c as isize + delta).max(0) as usize
+            .copied()
+            .zip(self.extra_caret_virtuals.iter().copied())
+            .map(|(caret, virtual_space)| {
+                if start == end {
+                    if caret == start && inserted_chars > 0 {
+                        let consumed = virtual_space.min(inserted_chars);
+                        (caret + consumed, virtual_space - consumed)
+                    } else if caret > start {
+                        (caret + inserted_chars, virtual_space)
+                    } else {
+                        (caret, virtual_space)
+                    }
+                } else if caret < start {
+                    (caret, virtual_space)
+                } else if caret >= end {
+                    ((caret as isize + delta).max(0) as usize, virtual_space)
+                } else if caret > start {
+                    (start + inserted_chars, 0)
                 } else {
-                    start + inserted_chars
+                    (caret, 0)
                 }
             })
             .collect();
-        mapped_carets.sort_unstable();
-        mapped_carets.dedup();
-        mapped_carets.retain(|&c| c <= self.char_len() && c != start + inserted_chars);
-        self.extra_carets = mapped_carets;
+        self.set_extra_carets(mapped_pairs);
+        let result_pos = start + inserted_chars;
+        let kept: Vec<(usize, usize)> = self
+            .extra_caret_pairs()
+            .into_iter()
+            .filter(|&(position, virtual_space)| !(position == result_pos && virtual_space == 0))
+            .collect();
+        self.set_extra_carets(kept);
         let edit = Edit {
             start,
             removed,
@@ -1161,6 +1217,8 @@ impl EditorState {
             changed_lines: self.changed_lines.clone(),
             extra_carets_before,
             extra_carets_after: self.extra_carets.clone(),
+            extra_caret_virtuals_before,
+            extra_caret_virtuals_after: self.extra_caret_virtuals.clone(),
             bookmarks_before,
             bookmarks_after,
             eol_before: self.eol,
@@ -1209,17 +1267,6 @@ impl EditorState {
         self.head_virtual = 0;
         self.preferred_col = None;
         " ".repeat(v)
-    }
-
-    /// Realize leading virtual spaces immediately (used by multi-caret paths).
-    fn prepare_virtual_for_insert(&mut self) {
-        let spaces = self.take_virtual_insert_spaces();
-        if !spaces.is_empty() {
-            let new_pos = self.replace_range_internal(self.head, self.head, &spaces);
-            self.anchor = new_pos;
-            self.head = new_pos;
-            self.preferred_col = None;
-        }
     }
 
     pub fn backspace(&mut self) {
@@ -1316,6 +1363,18 @@ impl EditorState {
                 return;
             }
             if !self.has_selection() && self.head_virtual > 0 {
+                // Scintilla `Editor::Clear`: realize the virtual spaces, then
+                // delete the following character (or just realize them at the
+                // end of the document).
+                let pos = self.head;
+                let spaces = " ".repeat(self.head_virtual);
+                let delete_end = (pos + 1).min(self.char_len());
+                let new_head = self.replace_range_internal(pos, delete_end, &spaces);
+                self.anchor = new_head;
+                self.head = new_head;
+                self.anchor_virtual = 0;
+                self.head_virtual = 0;
+                self.preferred_col = None;
                 return;
             }
             self.anchor_virtual = 0;
@@ -1919,25 +1978,44 @@ impl EditorState {
         &self.extra_carets
     }
 
+    /// Virtual spaces beyond the line end for each secondary caret (parallel
+    /// to [`Self::extra_carets`]).
+    pub fn extra_caret_virtuals(&self) -> &[usize] {
+        &self.extra_caret_virtuals
+    }
+
+    /// Secondary carets as `(position, virtual_space)` pairs.
+    pub fn extra_carets_with_virtual(&self) -> Vec<(usize, usize)> {
+        self.extra_caret_pairs()
+    }
+
     /// Whether any secondary caret exists.
     pub fn has_extra_carets(&self) -> bool {
         !self.extra_carets.is_empty()
     }
 
-    /// All caret positions (primary head plus secondary), sorted and deduped.
-    fn all_carets(&self) -> Vec<usize> {
-        let mut v = self.extra_carets.clone();
-        v.push(self.head);
-        v.sort_unstable();
-        v.dedup();
-        v
+    /// All carets as `(position, virtual_space)` pairs (primary head plus
+    /// secondary), sorted and deduped.
+    fn all_carets(&self) -> Vec<(usize, usize)> {
+        let mut carets = self.extra_caret_pairs();
+        carets.push((self.head, self.head_virtual));
+        carets.sort_unstable();
+        carets.dedup();
+        carets
     }
 
     /// Add a caret on the line below (`below = true`) or above the outermost
-    /// caret, keeping the column. Returns whether one was added.
+    /// caret, keeping the visual column (including virtual space). Returns
+    /// whether one was added.
     pub fn add_caret(&mut self, below: bool) -> bool {
+        self.add_caret_virtual(below, true)
+    }
+
+    /// Add a caret above/below, optionally creating virtual space when the
+    /// target line is shorter than the desired visual column.
+    pub fn add_caret_virtual(&mut self, below: bool, virtual_space: bool) -> bool {
         let all = self.all_carets();
-        let base = if below { *all.last().unwrap() } else { all[0] };
+        let &(base, base_virtual) = if below { all.last().unwrap() } else { &all[0] };
         let (line, col) = self.line_col_for_char(base);
         let target = if below {
             line + 1
@@ -1950,24 +2028,65 @@ impl EditorState {
         let Some((ls, le)) = self.line_char_range(target) else {
             return false;
         };
-        let idx = ls + col.min(le - ls);
-        self.add_caret_at(idx)
+        let target_len = le - ls;
+        let desired_col = col + base_virtual;
+        let (idx, caret_virtual) = if !virtual_space {
+            (ls + col.min(target_len), 0)
+        } else if desired_col <= target_len {
+            (ls + desired_col, 0)
+        } else {
+            (le, desired_col - target_len)
+        };
+        self.add_caret_at_virtual(idx, caret_virtual)
     }
 
     /// Add a secondary caret at `idx`. Returns whether it was added.
     pub fn add_caret_at(&mut self, idx: usize) -> bool {
+        self.add_caret_at_virtual(idx, 0)
+    }
+
+    /// Add a secondary caret at `idx` plus `virtual_space` beyond a line end.
+    /// Returns whether it was added.
+    pub fn add_caret_at_virtual(&mut self, idx: usize, virtual_space: usize) -> bool {
         let idx = idx.min(self.char_len());
-        if idx == self.head || self.extra_carets.contains(&idx) {
+        let virtual_space = self.clamp_virtual(idx, virtual_space);
+        let caret = (idx, virtual_space);
+        if caret == (self.head, self.head_virtual) || self.extra_caret_pairs().contains(&caret) {
             return false;
         }
-        self.extra_carets.push(idx);
-        self.extra_carets.sort_unstable();
+        let mut pairs = self.extra_caret_pairs();
+        pairs.push(caret);
+        self.set_extra_carets(pairs);
         true
     }
 
     /// Remove all secondary carets.
     pub fn clear_extra_carets(&mut self) {
         self.extra_carets.clear();
+        self.extra_caret_virtuals.clear();
+    }
+
+    /// Insert `normalized` at every caret, realizing each caret's own virtual
+    /// spaces first (multi-cursor typing).
+    fn insert_at_all_carets(&mut self, normalized: &str) {
+        let added = normalized.chars().count();
+        let carets = self.all_carets();
+        let mut shift = 0isize;
+        let mut positions = Vec::with_capacity(carets.len());
+        self.run_batch(|ed| {
+            for (pos, virtual_space) in carets {
+                let cur = (pos as isize + shift).max(0) as usize;
+                let insertion = if virtual_space > 0 {
+                    format!("{}{normalized}", " ".repeat(virtual_space))
+                } else {
+                    normalized.to_owned()
+                };
+                let new_head = ed.replace_range_internal(cur, cur, &insertion);
+                shift += (virtual_space + added) as isize;
+                positions.push((new_head, 0));
+            }
+        });
+        self.finish_multi_virtual(positions);
     }
 
     /// Insert `text` at every caret (multi-cursor typing).
@@ -1983,20 +2102,7 @@ impl EditorState {
             self.insert_str(text);
             return;
         }
-        self.prepare_virtual_for_insert();
-        let added = normalized.chars().count();
-        let carets = self.all_carets();
-        let mut shift = 0usize;
-        let mut positions = Vec::with_capacity(carets.len());
-        self.run_batch(|ed| {
-            for &pos in carets.iter() {
-                let cur = pos + shift;
-                ed.replace_range_internal(cur, cur, &normalized);
-                shift += added;
-                positions.push(cur + added);
-            }
-        });
-        self.finish_multi(positions);
+        self.insert_at_all_carets(&normalized);
     }
 
     /// Insert a newline with auto-indent at every caret.
@@ -2008,22 +2114,13 @@ impl EditorState {
             self.insert_newline_auto_indent();
             return;
         }
-        self.prepare_virtual_for_insert();
-        let carets = self.all_carets();
-        let mut positions = Vec::with_capacity(carets.len());
-        self.run_batch(|ed| {
-            for (i, &pos) in carets.iter().enumerate() {
-                let cur = pos + i;
-                ed.replace_range_internal(cur, cur, "\n");
-                positions.push(cur + 1);
-            }
-        });
-        self.finish_multi(positions);
+        self.insert_at_all_carets("\n");
         // Re-indent: find indent of original line for each new position.
         // (Simplified: each caret gets a basic newline.)
     }
 
-    /// Backspace at every caret (multi-cursor).
+    /// Backspace at every caret (multi-cursor). Each caret removes its own
+    /// virtual spaces first; otherwise it deletes the preceding character.
     pub fn backspace_multi(&mut self) {
         if self.read_only {
             return;
@@ -2032,29 +2129,29 @@ impl EditorState {
             self.backspace();
             return;
         }
-        if !self.has_selection() && self.head_virtual > 0 {
-            self.backspace();
-            return;
-        }
         let carets = self.all_carets();
-        let mut shift = 0usize;
+        let mut shift = 0isize;
         let mut positions = Vec::with_capacity(carets.len());
         self.run_batch(|ed| {
-            for &pos in carets.iter() {
-                let cur = pos.saturating_sub(shift);
-                if cur > 0 {
+            for (pos, virtual_space) in carets {
+                let cur = ((pos as isize + shift).max(0) as usize).min(ed.char_len());
+                if virtual_space > 0 {
+                    positions.push((cur, virtual_space - 1));
+                } else if cur > 0 {
                     ed.replace_range_internal(cur - 1, cur, "");
-                    shift += 1;
-                    positions.push(cur - 1);
+                    shift -= 1;
+                    positions.push((cur - 1, 0));
                 } else {
-                    positions.push(0);
+                    positions.push((0, 0));
                 }
             }
         });
-        self.finish_multi(positions);
+        self.finish_multi_virtual(positions);
     }
 
-    /// Delete forward at every caret (multi-cursor).
+    /// Delete forward at every caret (multi-cursor). Virtual spaces are
+    /// realized before deleting; with multiple carets line ends are kept
+    /// (matching Scintilla `Editor::Clear`).
     pub fn delete_forward_multi(&mut self) {
         if self.read_only {
             return;
@@ -2063,50 +2160,55 @@ impl EditorState {
             self.delete_forward();
             return;
         }
-        if !self.has_selection() && self.head_virtual > 0 {
-            return;
-        }
         let carets = self.all_carets();
-        let mut shift = 0usize;
+        let mut shift = 0isize;
         let mut positions = Vec::with_capacity(carets.len());
         self.run_batch(|ed| {
-            for &pos in carets.iter() {
-                let cur = pos.saturating_sub(shift);
-                if cur < ed.char_len() {
-                    ed.replace_range_internal(cur, cur + 1, "");
-                    shift += 1;
+            for (pos, virtual_space) in carets {
+                let cur = ((pos as isize + shift).max(0) as usize).min(ed.char_len());
+                let mut caret_pos = cur;
+                if virtual_space > 0 {
+                    let spaces = " ".repeat(virtual_space);
+                    caret_pos = ed.replace_range_internal(cur, cur, &spaces);
+                    shift += virtual_space as isize;
                 }
-                positions.push(cur);
+                let at_line_end = ed.line_end_at(caret_pos) == caret_pos;
+                if caret_pos < ed.char_len() && !at_line_end {
+                    ed.replace_range_internal(caret_pos, caret_pos + 1, "");
+                    shift -= 1;
+                }
+                positions.push((caret_pos, 0));
             }
         });
-        self.finish_multi(positions);
+        self.finish_multi_virtual(positions);
     }
 
-    /// Store the sorted caret `positions`, keeping the last as the primary.
-    fn finish_multi(&mut self, mut positions: Vec<usize>) {
+    /// Store the sorted caret positions with virtual spaces, keeping the last
+    /// as the primary.
+    fn finish_multi_virtual(&mut self, mut positions: Vec<(usize, usize)>) {
         let len = self.char_len();
-        positions.retain(|&p| p <= len);
+        positions.retain(|&(p, _)| p <= len);
+        for pair in &mut positions {
+            pair.1 = self.clamp_virtual(pair.0, pair.1);
+        }
         positions.sort_unstable();
         positions.dedup();
-        let Some(&head) = positions.last() else {
+        let Some(&(head, head_virtual)) = positions.last() else {
             self.head = 0;
             self.anchor = 0;
             self.anchor_virtual = 0;
             self.head_virtual = 0;
             self.preferred_col = None;
-            self.extra_carets.clear();
+            self.clear_extra_carets();
             return;
         };
+        positions.pop();
         self.head = head;
         self.anchor = head;
-        self.anchor_virtual = 0;
-        self.head_virtual = 0;
+        self.anchor_virtual = head_virtual;
+        self.head_virtual = head_virtual;
         self.preferred_col = None;
-        self.extra_carets = positions[..positions.len() - 1]
-            .iter()
-            .copied()
-            .filter(|&p| p != head)
-            .collect();
+        self.set_extra_carets(positions);
     }
 
     /// Bookmarked line numbers, ascending.
@@ -2508,6 +2610,7 @@ impl EditorState {
         self.change_line = line;
         self.changed_lines = edit.changed_lines.clone();
         self.extra_carets = edit.extra_carets_before.clone();
+        self.extra_caret_virtuals = edit.extra_caret_virtuals_before.clone();
         self.clamp_extra_carets();
     }
 
@@ -2566,6 +2669,7 @@ impl EditorState {
             self.changed_lines.insert(l);
         }
         self.extra_carets = edit.extra_carets_after.clone();
+        self.extra_caret_virtuals = edit.extra_caret_virtuals_after.clone();
         self.clamp_extra_carets();
     }
 
@@ -2592,7 +2696,7 @@ impl EditorState {
         if !extend {
             self.rectangular = false;
         }
-        self.extra_carets.clear();
+        self.clear_extra_carets();
         let had_selection = self.has_selection();
 
         // Collapse selection for horizontal movement when not extending.
@@ -3642,11 +3746,14 @@ mod tests {
         ed.backspace();
         assert_eq!(ed.head_virtual(), 1);
         assert_eq!(ed.text(), "ab\ncd");
+        // Delete at a virtual position realizes the space and removes the
+        // following newline (joining the lines).
         ed.delete_forward();
-        assert_eq!(ed.head_virtual(), 1);
-        assert_eq!(ed.text(), "ab\ncd");
+        assert_eq!(ed.head_virtual(), 0);
+        assert_eq!(ed.text(), "ab cd");
+        assert_eq!((ed.head(), ed.head_virtual()), (3, 0));
         ed.insert_str("!");
-        assert_eq!(ed.text(), "ab !\ncd");
+        assert_eq!(ed.text(), "ab !cd");
         assert_eq!((ed.head(), ed.head_virtual()), (4, 0));
 
         let mut ed = editor_with("ab\ncd");
@@ -3672,6 +3779,167 @@ mod tests {
         assert_eq!(ed.text(), "ab  a\nb\ncd");
         ed.undo();
         assert_eq!(ed.text(), "ab\ncd");
+    }
+
+    #[test]
+    fn delete_forward_at_virtual_position_realizes_and_deletes() {
+        // Virtual spaces are realized before deleting the next character.
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor_virtual(2, 2, false);
+        ed.delete_forward();
+        assert_eq!(ed.text(), "ab  cd");
+        assert_eq!((ed.head(), ed.head_virtual()), (4, 0));
+        assert!(!ed.has_virtual_space());
+        // Realization and deletion form a single undo step.
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "ab\ncd");
+
+        // At the end of the document the spaces are realized and no
+        // following character is deleted.
+        let mut ed = editor_with("ab");
+        ed.set_cursor_virtual(2, 3, false);
+        ed.delete_forward();
+        assert_eq!(ed.text(), "ab   ");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "ab");
+
+        // Read-only blocks realization.
+        let mut ed = editor_with("ab");
+        ed.set_cursor_virtual(2, 1, false);
+        ed.set_read_only(true);
+        ed.delete_forward();
+        assert_eq!(ed.text(), "ab");
+        assert_eq!(ed.head_virtual(), 1);
+    }
+
+    #[test]
+    fn multi_caret_independent_virtual_columns_are_kept() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor_virtual(2, 2, false);
+        assert!(ed.add_caret_at_virtual(5, 3));
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[3]);
+        assert_eq!(ed.extra_carets_with_virtual(), vec![(5, 3)]);
+        // Reject an identical caret but allow a different virtual column.
+        assert!(!ed.add_caret_at_virtual(5, 3));
+        assert!(ed.add_caret_at_virtual(5, 1));
+        assert_eq!(ed.extra_carets(), &[5, 5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[1, 3]);
+
+        // Clearing virtual space drops every caret's virtual column and
+        // merges carets that become identical.
+        ed.clear_virtual_space();
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+        assert_eq!(ed.head_virtual(), 0);
+
+        // Invalid virtual space (not at a line end) is clamped to zero.
+        let mut ed = editor_with("ab\ncd");
+        assert!(ed.add_caret_at_virtual(1, 4));
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+    }
+
+    #[test]
+    fn add_caret_below_keeps_virtual_desired_column() {
+        let mut ed = editor_with("abcd\nx\nabcdef");
+        ed.set_cursor_virtual(4, 2, false);
+        assert!(ed.add_caret(true));
+        // Desired column 4 + 2 = 6: "x" has length 1, so 5 virtual spaces.
+        assert_eq!(ed.extra_carets(), &[6]);
+        assert_eq!(ed.extra_caret_virtuals(), &[5]);
+        // Adding again reaches a long enough line: no virtual space.
+        assert!(ed.add_caret(true));
+        assert_eq!(ed.extra_carets(), &[6, 13]);
+        assert_eq!(ed.extra_caret_virtuals(), &[5, 0]);
+
+        // A real column beyond a shorter target line becomes virtual space.
+        let mut ed = editor_with("abcd\nx");
+        ed.set_cursor(4, false);
+        assert!(ed.add_caret(true));
+        assert_eq!(ed.extra_carets(), &[6]);
+        assert_eq!(ed.extra_caret_virtuals(), &[3]);
+        // With virtual space disabled the caret clamps to the shorter line.
+        let mut ed = editor_with("abcd\nx");
+        ed.set_cursor(4, false);
+        assert!(ed.add_caret_virtual(true, false));
+        assert_eq!(ed.extra_carets(), &[6]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+    }
+
+    #[test]
+    fn multi_caret_insert_realizes_each_virtual_column() {
+        let mut ed = editor_with("ab\nc\ndef");
+        ed.set_cursor_virtual(2, 2, false);
+        assert!(ed.add_caret_at_virtual(4, 3));
+        ed.insert_str_multi("X");
+        assert_eq!(ed.text(), "ab  X\nc   X\ndef");
+        assert_eq!((ed.head(), ed.head_virtual()), (11, 0));
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "ab\nc\ndef");
+    }
+
+    #[test]
+    fn multi_caret_delete_realizes_virtual_and_keeps_line_ends() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor_virtual(2, 2, false);
+        assert!(ed.add_caret_at_virtual(5, 3));
+        ed.delete_forward_multi();
+        // Both virtual columns are realized; neither line end is removed.
+        assert_eq!(ed.text(), "ab  \ncd   ");
+        assert_eq!((ed.head(), ed.head_virtual()), (10, 0));
+        assert_eq!(ed.extra_carets(), &[4]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+        assert!(ed.undo());
+        assert_eq!(ed.text(), "ab\ncd");
+
+        // A non-virtual caret still deletes its following character while a
+        // virtual caret realizes spaces independently.
+        let mut ed = editor_with("ab\ncd\nef");
+        ed.set_cursor(4, false);
+        assert!(ed.add_caret_at_virtual(2, 1));
+        ed.delete_forward_multi();
+        assert_eq!(ed.text(), "ab \nc\nef");
+        assert_eq!(ed.extra_carets(), &[3]);
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+    }
+
+    #[test]
+    fn multi_caret_backspace_decrements_each_virtual_column() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor_virtual(2, 2, false);
+        assert!(ed.add_caret_at_virtual(5, 2));
+        ed.backspace_multi();
+        assert_eq!(ed.text(), "ab\ncd");
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 1));
+        assert_eq!(ed.extra_carets(), &[2]);
+        assert_eq!(ed.extra_caret_virtuals(), &[1]);
+
+        ed.backspace_multi();
+        assert_eq!((ed.head(), ed.head_virtual()), (5, 0));
+        assert_eq!(ed.extra_caret_virtuals(), &[0]);
+        ed.backspace_multi();
+        assert_eq!(ed.text(), "a\nc");
+    }
+
+    #[test]
+    fn edit_mapping_updates_and_undoes_extra_caret_virtual_columns() {
+        let mut ed = editor_with("ab\ncd");
+        ed.set_cursor(0, false);
+        assert!(ed.add_caret_at_virtual(5, 2));
+        // Inserting on an earlier line shifts the virtual caret but keeps its
+        // virtual column beyond the still-terminated line end.
+        ed.replace_chars(0, 0, "XX");
+        assert_eq!(ed.extra_carets(), &[7]);
+        assert_eq!(ed.extra_caret_virtuals(), &[2]);
+        assert!(ed.undo());
+        assert_eq!(ed.extra_carets(), &[5]);
+        assert_eq!(ed.extra_caret_virtuals(), &[2]);
+        assert!(ed.redo());
+        assert_eq!(ed.extra_carets(), &[7]);
+        assert_eq!(ed.extra_caret_virtuals(), &[2]);
     }
 
     #[test]

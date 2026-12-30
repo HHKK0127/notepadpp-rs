@@ -2268,7 +2268,14 @@ impl EditorView {
                 .max()
                 .unwrap_or(0);
             let caret_col = self.state.line_col().1 + self.state.head_virtual();
-            let max_chars = max_line.max(caret_col + 1);
+            let extra_max_col = self
+                .state
+                .extra_carets_with_virtual()
+                .into_iter()
+                .map(|(index, virtual_space)| self.state.line_col_for_char(index).1 + virtual_space)
+                .max()
+                .unwrap_or(0);
+            let max_chars = max_line.max(caret_col.max(extra_max_col) + 1);
             let text_w = self.last_char_width * max_chars as f32;
             let visible_w =
                 (self.viewport_width - self.gutter_width() - px(SCROLLBAR_WIDTH)).max(px(0.0));
@@ -2711,7 +2718,7 @@ impl EditorView {
         if !self.multi_editing {
             return;
         }
-        if self.state.add_caret(true) {
+        if self.state.add_caret_virtual(true, self.virtual_space) {
             self.after_edit(window, cx);
         }
     }
@@ -2728,7 +2735,7 @@ impl EditorView {
         if !self.multi_editing {
             return;
         }
-        if self.state.add_caret(false) {
+        if self.state.add_caret_virtual(false, self.virtual_space) {
             self.after_edit(window, cx);
         }
     }
@@ -3246,8 +3253,8 @@ impl EditorView {
             }
         }
         if event.modifiers.control && !event.modifiers.alt && self.multi_editing {
-            // Ctrl+click adds a secondary caret.
-            if self.state.add_caret_at(idx) {
+            // Ctrl+click adds a secondary caret (including virtual columns).
+            if self.state.add_caret_at_virtual(idx, virtual_space) {
                 self.after_edit(window, cx);
             }
             return;
@@ -4597,11 +4604,14 @@ impl Element for EditorElement {
         let mut tag_attr_highlights = Vec::new();
         let mut spell_underlines = Vec::new();
         let mut url_marks = Vec::new();
-        let extra_caret_pos: Vec<(usize, usize)> = view
+        let extra_caret_pos: Vec<(usize, usize, usize)> = view
             .state
-            .extra_carets()
-            .iter()
-            .map(|&i| state.line_col_for_char(i))
+            .extra_carets_with_virtual()
+            .into_iter()
+            .map(|(i, virtual_space)| {
+                let (line, col) = state.line_col_for_char(i);
+                (line, col, virtual_space)
+            })
             .collect();
 
         for (k, &(line, row_start, row_end)) in rows.iter().enumerate() {
@@ -5036,12 +5046,17 @@ impl Element for EditorElement {
                 ));
             }
 
-            for &(cl, cc) in &extra_caret_pos {
+            for &(cl, cc, virtual_space) in &extra_caret_pos {
                 let in_row = (cc > start && cc <= end) || (cc == 0 && start == 0);
                 if cl == line && in_row {
                     let rel = cc.saturating_sub(start).min(row_len);
                     let byte = byte_index_of_char(&row_text, rel);
-                    let x = text_origin_x + shaped.x_for_index(byte);
+                    let virtual_offset = if at_line_end && cc == line_char_len {
+                        space_width * virtual_space as f32
+                    } else {
+                        px(0.0)
+                    };
+                    let x = text_origin_x + shaped.x_for_index(byte) + virtual_offset;
                     extra_carets.push(fill(
                         Bounds::new(point(x, row_top), size(px(2.0), line_height)),
                         rgb(theme::cursor()),
