@@ -5640,12 +5640,16 @@ impl Lexer {
         }
         let end = chars.len();
         let mut tokens = Vec::new();
+        let free_form = !self.fixed_form;
         if end == 0 {
-            state.fortran_continued_line = false;
-            state.fortran_string = None;
+            // Free-form continuations may span blank and comment lines, so
+            // keep the continuation state across a blank line.
+            if !free_form {
+                state.fortran_continued_line = false;
+                state.fortran_string = None;
+            }
             return (tokens, state);
         }
-        let free_form = !self.fixed_form;
         let line_limit = if self.fixed_form { end.min(72) } else { end };
         let mut seen_non_blank = false;
         let mut i = 0usize;
@@ -5707,7 +5711,6 @@ impl Lexer {
             i = prefix_end;
         } else {
             let continued = state.fortran_continued_line;
-            state.fortran_continued_line = false;
             let old_carry = if continued {
                 state.fortran_string.take()
             } else {
@@ -5717,9 +5720,25 @@ impl Lexer {
             if continued {
                 let first = (0..end).find(|&k| !matches!(chars[k], ' ' | '\t'));
                 let Some(first) = first else {
-                    state.fortran_string = None;
+                    // A blank line inside a continued statement keeps the
+                    // continuation active.
+                    state.fortran_continued_line = true;
+                    state.fortran_string = old_carry;
                     return (tokens, state);
                 };
+                if chars[first] == '!' {
+                    // Comment lines may appear between continuation lines.
+                    let kind = if fortran_preprocessor_at(&chars, first) {
+                        TokenKind::Preprocessor
+                    } else {
+                        TokenKind::Comment
+                    };
+                    tokens.push(Token::new(first, end, kind));
+                    state.fortran_continued_line = true;
+                    state.fortran_string = old_carry;
+                    return (tokens, state);
+                }
+                state.fortran_continued_line = false;
                 if chars[first] == '&' {
                     tokens.push(Token::new(first, first + 1, TokenKind::Continuation));
                     i = first + 1;
@@ -5763,6 +5782,20 @@ impl Lexer {
                             tokens.push(Token::new(i, scan_end, kind));
                         }
                         tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
+                        if free_form {
+                            let mut k = scan_end + 1;
+                            while k < end && is_fortran_blank(chars[k]) {
+                                k += 1;
+                            }
+                            if k < end && chars[k] == '!' {
+                                let kind = if fortran_preprocessor_at(&chars, k) {
+                                    TokenKind::Preprocessor
+                                } else {
+                                    TokenKind::Comment
+                                };
+                                tokens.push(Token::new(k, end, kind));
+                            }
+                        }
                         state.fortran_string = Some(quote);
                         state.fortran_continued_line = true;
                         return (tokens, state);
@@ -5799,6 +5832,7 @@ impl Lexer {
                     };
                     tokens.push(Token::new(k, end, kind));
                     state.fortran_string = None;
+                    state.fortran_continued_line = true;
                     return (tokens, state);
                 }
                 tokens.push(Token::new(i, i + 1, TokenKind::Operator));
@@ -5858,6 +5892,20 @@ impl Lexer {
                             tokens.push(Token::new(i, scan_end, kind));
                         }
                         tokens.push(Token::new(scan_end, scan_end + 1, TokenKind::Continuation));
+                        if free_form {
+                            let mut k = scan_end + 1;
+                            while k < end && is_fortran_blank(chars[k]) {
+                                k += 1;
+                            }
+                            if k < end && chars[k] == '!' {
+                                let kind = if fortran_preprocessor_at(&chars, k) {
+                                    TokenKind::Preprocessor
+                                } else {
+                                    TokenKind::Comment
+                                };
+                                tokens.push(Token::new(k, end, kind));
+                            }
+                        }
                         state.fortran_string = Some(quote);
                         state.fortran_continued_line = true;
                         return (tokens, state);
@@ -5927,7 +5975,14 @@ impl Lexer {
             i += 1;
         }
         if self.fixed_form && end > line_limit {
-            tokens.push(Token::new(line_limit, end, TokenKind::Comment));
+            let kind = if chars.get(line_limit) == Some(&'!')
+                && fortran_preprocessor_at(&chars, line_limit)
+            {
+                TokenKind::Preprocessor
+            } else {
+                TokenKind::Comment
+            };
+            tokens.push(Token::new(line_limit, end, kind));
         }
         state.fortran_continued_line = false;
         (tokens, state)
@@ -8269,6 +8324,16 @@ fn fortran_preprocessor_at(chars: &[char], pos: usize) -> bool {
         || chars.get(pos + 1) == Some(&'$')
 }
 
+/// Whether the rest of a free-form line after `&` is only blanks or a
+/// trailing `!` comment, which makes the `&` a continuation marker.
+fn fortran_tail_is_continuation(chars: &[char], from: usize, line_end: usize) -> bool {
+    let mut k = from;
+    while k < line_end && is_fortran_blank(chars[k]) {
+        k += 1;
+    }
+    k >= line_end || chars[k] == '!'
+}
+
 /// Scan a Fortran string body from `scan_from` up to `limit`.
 ///
 /// `scan_from` is just after the opening quote for a fresh string, or the
@@ -8285,7 +8350,7 @@ fn scan_fortran_string(
     let mut j = scan_from;
     while j < limit {
         let ch = chars[j];
-        if free_form && ch == '&' && (j + 1..line_end).all(|index| is_fortran_blank(chars[index])) {
+        if free_form && ch == '&' && fortran_tail_is_continuation(chars, j + 1, line_end) {
             return (j, FortranStringOutcome::Continued);
         }
         if ch == quote {
@@ -23489,6 +23554,85 @@ mod tests {
             ]
         );
         assert_eq!(state, LexState::default());
+
+        // `&` followed by a comment is still a continuation: the next line
+        // starts with an expression, not a statement label.
+        let line = "x = 1 + & ! comment";
+        let (tokens, state) = fortran.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::Comment, "! comment".to_string()),
+            ]
+        );
+        assert!(state.fortran_continued_line);
+        let line = "2 + 3";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Number, "2".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "3".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // Blank and comment lines may sit between continuation lines.
+        let (_, state) = fortran.tokenize_line("x = 1 + &", LexState::default());
+        assert!(state.fortran_continued_line);
+        let (tokens, state) = fortran.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.fortran_continued_line);
+        let line = "! note";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Comment, "! note".to_string())]
+        );
+        assert!(state.fortran_continued_line);
+        let line = "& 2";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
+
+        // A string continued with `&` plus a trailing comment keeps the
+        // string state across the comment and the next continuation.
+        let line = "s = 'abc& ! note";
+        let (tokens, state) = fortran.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Identifier, "s".to_string()),
+                (TokenKind::Operator, "=".to_string()),
+                (TokenKind::String, "'abc".to_string()),
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::Comment, "! note".to_string()),
+            ]
+        );
+        assert_eq!(state.fortran_string, Some('\''));
+        assert!(state.fortran_continued_line);
+        let line = "&def'";
+        let (tokens, state) = fortran.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![
+                (TokenKind::Continuation, "&".to_string()),
+                (TokenKind::String, "def'".to_string()),
+            ]
+        );
+        assert_eq!(state, LexState::default());
     }
 
     #[test]
@@ -23533,13 +23677,21 @@ mod tests {
                 (TokenKind::Number, "1".to_string()),
             ]
         );
-        // Columns 73+ are comments.
+        // Columns 73+ are comments, except compiler directives.
         let line = format!("      x{}!tail", " ".repeat(65));
         assert_eq!(
             token_texts(&line, &fixed.tokenize_line(&line, LexState::default()).0),
             vec![
                 (TokenKind::Identifier, "x".to_string()),
                 (TokenKind::Comment, "!tail".to_string()),
+            ]
+        );
+        let line = format!("      x{}!dir$ vector", " ".repeat(65));
+        assert_eq!(
+            token_texts(&line, &fixed.tokenize_line(&line, LexState::default()).0),
+            vec![
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Preprocessor, "!dir$ vector".to_string()),
             ]
         );
         // A fixed-form string carries over a column 6 continuation marker.

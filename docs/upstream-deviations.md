@@ -651,9 +651,10 @@
   （COMMENT）、行頭（先頭非空白）で末尾が空白のみの %{ / %} によるネスト可能なブロック
   コメント（COMMENT、LexState::matlab_comment_depth）、'...' 単一引用符文字列（'' エスケープ、
   STRING）、"..." 二重引用符文字列（DOUBLE QUOTE STRING、TokenKind::DoubleQuoteString を追加）、
-  識別子・数値・閉じ括弧直後の ' と .' の転置演算子（OPERATOR）、.* / ./ / .\ / .^ と
-  !（!= は除く）から行末までのコマンド（COMMAND）、... 行継続（上流同様に先頭 . を
-  OPERATOR、残りを COMMENT）、数値（NUMBER、上流の広い継続文字集合）、@ と \ を含む
+  識別子・数値・閉じ括弧直後の ' と .' の転置演算子（OPERATOR）、.* / ./ / .\ / .^ の
+  要素演算子（OPERATOR）、!（!= は除く）から行末までのコマンド（COMMAND）、... 行継続
+  （上流同様に先頭 . を OPERATOR、残りを COMMENT）、数値（NUMBER、上流の広い継続文字集合）、
+  @ と \ を含む
   演算子、instre1 の大文字小文字区別キーワード（INSTRUCTION WORD）、識別子（IDENTIFIER）、
   括弧内の end（allow_end_op により NUMBER）、arguments ブロックと classdef の
   properties / methods / events を折り返しレベル・スコープ状態で判定する。複数行状態は
@@ -677,8 +678,10 @@
   5 桁までの文ラベル（LABEL）と & 継続（CONTINUATION。& の後ろが空白のみなら
   行継続、空白後に ! なら & とコメント、それ以外は演算子）を色分けする。
   固定形式では列 1 の C / c / * と列 1〜6 の ! をコメント/指令、列 1〜5 の数字を
-  LABEL、列 6 の非空白・非 0 を CONTINUATION、列 7〜72 をコード、列 73 以降を
-  COMMENT とする。文字列は無閉なら STRING EOL とし、自由形式は行末 &、固定形式は
+  LABEL、列 6 の非空白文字を CONTINUATION（文字列継続の再開は非 0 のみ）、列 7〜72 を
+  コード、列 73 以降を COMMENT（列 73 が ! 指令なら PREPROCESSOR）とする。自由形式の
+  継続中の空行・コメント行は継続状態を保持し、文字列内の & は後続が空白と ! コメント
+  でも継続する。文字列は無閉なら STRING EOL とし、自由形式は行末 &、固定形式は
   列 6 継続マーカーで次行へ状態を持ち越す（LexState の fortran_continued_line /
   fortran_string、reset_embedded_code_state でクリア）。TokenKind に String2 /
   Operator2 / Continuation を追加し、style_names() を STRING2 / OPERATOR2 /
@@ -814,8 +817,10 @@
 - Markdown プレビューは独自機能で、画像は文書ディレクトリ配下のローカル
   ファイルと `data:` URI 画像（base64 / パーセントエンコード、MIME パラメータ
   許容、デコード後 8 MiB 上限、GPUI が扱える PNG/JPEG/GIF/WebP/SVG/BMP/TIFF/
-  ICO/PNM。一時ファイル・専用キャッシュなしでメモリから描画し、SVG は既存の
-  画像扱いでスクリプトを実行しない。未知 MIME・不正/空/過大データは代替表示）を
+  ICO/PNM。一時ファイルは作らずメモリから描画し、デコード結果は 16 MiB 上限の
+  メモリキャッシュで再利用する。SVG は既存の画像扱いでスクリプトを実行せず、
+  フォールバック表示は URI 全文を出さず先頭 64 文字と文字数の短縮ラベルにする。
+  未知 MIME・不正/空/過大データは代替表示）を
   表示する（`../`・絶対パスでの外参照と http/https 等のリモートは
   安全・プライバシー上表示しない）。ローカル画像・data URI 画像はクリックで
   モーダル拡大表示し再クリック・背景クリック・Esc で閉じる（文書切替・再読込・

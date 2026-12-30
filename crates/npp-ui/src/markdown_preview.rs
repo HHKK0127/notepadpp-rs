@@ -222,7 +222,7 @@ impl ZoomedImage {
     fn source_label(&self) -> String {
         match &self.source {
             PreviewImageSource::File(path) => path.to_string_lossy().into_owned(),
-            PreviewImageSource::Data(data) => data.source.clone(),
+            PreviewImageSource::Data(data) => data_uri_display_label(&data.source),
         }
     }
 
@@ -1384,13 +1384,34 @@ fn percent_decode_bytes_bounded(input: &str, limit: usize) -> Option<Vec<u8>> {
 fn decode_data_uri_base64(payload: &str, max_decoded_bytes: usize) -> Option<Vec<u8>> {
     let groups = max_decoded_bytes / 3 + usize::from(max_decoded_bytes % 3 != 0);
     let max_encoded = groups.checked_mul(4)?;
-    // Base64 in the wild may be percent-escaped (for example `%2B` / `%2F`),
-    // so decode escapes with the encoded-length bound before base64 decoding.
-    let percent_decoded = percent_decode_bytes_bounded(payload, max_encoded)?;
-    let cleaned: Vec<u8> = percent_decoded
-        .into_iter()
-        .filter(|byte| !byte.is_ascii_whitespace())
-        .collect();
+    // Base64 in the wild may be percent-escaped (`%2B` / `%2F`) and wrapped
+    // with arbitrary whitespace, so decode escapes and strip whitespace while
+    // enforcing the limit on the cleaned length (not on the raw payload).
+    let bytes = payload.as_bytes();
+    let mut cleaned = Vec::with_capacity(bytes.len().min(max_encoded));
+    let mut index = 0;
+    while index < bytes.len() {
+        let value = if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_value(bytes[index + 1])?;
+            let lo = hex_value(bytes[index + 2])?;
+            index += 3;
+            hi * 16 + lo
+        } else {
+            let value = bytes[index];
+            index += 1;
+            value
+        };
+        if value.is_ascii_whitespace() {
+            continue;
+        }
+        if cleaned.len() >= max_encoded {
+            return None;
+        }
+        cleaned.push(value);
+    }
     if cleaned.is_empty() {
         return None;
     }
@@ -1399,6 +1420,20 @@ fn decode_data_uri_base64(payload: &str, max_decoded_bytes: usize) -> Option<Vec
         return None;
     }
     Some(decoded)
+}
+
+/// Short display label for a `data:` URI so fallback text and overlays never
+/// embed the whole (potentially megabyte-scale) URI.
+fn data_uri_display_label(src: &str) -> String {
+    let trimmed = src.trim();
+    let (metadata, payload) = trimmed.split_once(',').unwrap_or((trimmed, ""));
+    let head: String = metadata.chars().take(64).collect();
+    let ellipsis = if metadata.chars().count() > 64 {
+        "…"
+    } else {
+        ""
+    };
+    format!("{head}{ellipsis} ({} chars)", payload.len())
 }
 
 /// Decode a `data:` URI image into memory, or return `None` for malformed
@@ -1440,8 +1475,42 @@ fn parse_data_uri_image_with_limit(src: &str, max_bytes: usize) -> Option<DataUr
     })
 }
 
-fn parse_data_uri_image(src: &str) -> Option<DataUriImage> {
-    parse_data_uri_image_with_limit(src, MAX_DATA_URI_IMAGE_BYTES)
+#[derive(Default)]
+struct DataUriCache {
+    entries: HashMap<String, Arc<DataUriImage>>,
+    bytes: usize,
+}
+
+const DATA_URI_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+static DATA_URI_CACHE: OnceLock<Mutex<DataUriCache>> = OnceLock::new();
+
+fn parse_data_uri_image(src: &str) -> Option<Arc<DataUriImage>> {
+    let trimmed = src.trim();
+    let cache = DATA_URI_CACHE.get_or_init(|| Mutex::new(DataUriCache::default()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entries
+        .get(trimmed)
+    {
+        return Some(cached.clone());
+    }
+    let decoded = Arc::new(parse_data_uri_image_with_limit(
+        trimmed,
+        MAX_DATA_URI_IMAGE_BYTES,
+    )?);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.bytes + trimmed.len() > DATA_URI_CACHE_MAX_BYTES {
+        cache.entries.clear();
+        cache.bytes = 0;
+    }
+    if trimmed.len() <= DATA_URI_CACHE_MAX_BYTES {
+        cache.bytes += trimmed.len();
+        cache.entries.insert(trimmed.to_string(), decoded.clone());
+    }
+    Some(decoded)
 }
 
 /// Resolve a Markdown image source to an in-memory data image or a canonical
@@ -1450,7 +1519,7 @@ fn parse_data_uri_image(src: &str) -> Option<DataUriImage> {
 fn resolve_preview_image(src: &str, base_dir: Option<&Path>) -> Option<PreviewImageSource> {
     let src = src.trim();
     if is_data_uri(src) {
-        parse_data_uri_image(src).map(|data| PreviewImageSource::Data(Arc::new(data)))
+        parse_data_uri_image(src).map(PreviewImageSource::Data)
     } else {
         resolve_image_path(src, base_dir).map(PreviewImageSource::File)
     }
@@ -1630,12 +1699,17 @@ fn render_image(
     color: Hsla,
 ) -> Div {
     let alt = image.alt.trim();
+    let source_label = if is_data_uri(image.src.trim()) {
+        data_uri_display_label(&image.src)
+    } else {
+        image.src.clone()
+    };
     let label = if alt.is_empty() {
-        crate::app::loc_format(env.loc.get("markdown.image_placeholder"), &[&image.src])
+        crate::app::loc_format(env.loc.get("markdown.image_placeholder"), &[&source_label])
     } else {
         crate::app::loc_format(
             env.loc.get("markdown.image_placeholder_alt"),
-            &[alt, &image.src],
+            &[alt, &source_label],
         )
     };
     let Some(source) = resolve_preview_image(&image.src, env.base_dir) else {
@@ -2903,6 +2977,33 @@ mod tests {
     }
 
     #[test]
+    fn base64_data_uri_limits_apply_after_whitespace_and_escape_decoding() {
+        // Exactly 3 input bytes (`AQID`) with whitespace and a percent escape
+        // must still be accepted at the exact maximum encoded length.
+        assert_eq!(decode_data_uri_base64("AQ\nID", 3), Some(vec![1, 2, 3]));
+        assert_eq!(decode_data_uri_base64("AQ%49D", 3), Some(vec![1, 2, 3]));
+        assert_eq!(decode_data_uri_base64("AQID\n", 3), Some(vec![1, 2, 3]));
+        assert_eq!(decode_data_uri_base64("AQIDAA==", 3), None);
+        assert_eq!(decode_data_uri_base64("AQID%", 3), None);
+    }
+
+    #[test]
+    fn data_uri_decode_cache_reuses_arc_and_labels_stay_short() {
+        let uri = test_png_data_uri();
+        let first = parse_data_uri_image(&uri).expect("first decode");
+        let second = parse_data_uri_image(&uri).expect("cached decode");
+        assert!(Arc::ptr_eq(&first, &second));
+        let label = data_uri_display_label(&uri);
+        assert!(label.starts_with("data:image/png;base64"));
+        assert!(label.contains("chars)"));
+        assert!(!label.contains(TEST_PNG_BASE64));
+
+        let huge = format!("data:image/png;base64,{}", "A".repeat(100_000));
+        let huge_label = data_uri_display_label(&huge);
+        assert!(huge_label.len() < 100);
+    }
+
+    #[test]
     fn rejects_invalid_unknown_empty_and_oversized_data_uri_images() {
         assert_eq!(MAX_DATA_URI_IMAGE_BYTES, 8 * 1024 * 1024);
         for invalid in [
@@ -2972,11 +3073,12 @@ mod tests {
     fn image_viewer_integrates_data_uri_images_with_natural_size_and_reset() {
         let svg_uri = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%222000%22%20height%3D%221000%22%3E%3C%2Fsvg%3E";
         let data = parse_data_uri_image(svg_uri).expect("data URI SVG");
-        let zoomed = ZoomedImage::new(
-            PreviewImageSource::Data(Arc::new(data)),
-            "chart".to_string(),
-        );
-        assert_eq!(zoomed.source_label(), svg_uri);
+        let zoomed = ZoomedImage::new(PreviewImageSource::Data(data), "chart".to_string());
+        let short_label = data_uri_display_label(svg_uri);
+        assert_eq!(zoomed.source_label(), short_label);
+        assert!(short_label.starts_with("data:image/svg+xml"));
+        assert!(short_label.len() < svg_uri.len());
+        assert!(!short_label.contains("svg%20xmlns"));
         assert_eq!(zoomed.natural_size(), Some((2000.0, 1000.0)));
 
         let viewport = (1000.0, 800.0);
@@ -2999,10 +3101,7 @@ mod tests {
 
         // A freshly decoded copy of the same data URI still toggles closed.
         let same_uri = parse_data_uri_image(svg_uri).expect("data URI SVG again");
-        let same = ZoomedImage::new(
-            PreviewImageSource::Data(Arc::new(same_uri)),
-            "chart".to_string(),
-        );
+        let same = ZoomedImage::new(PreviewImageSource::Data(same_uri), "chart".to_string());
         viewer.toggle_image(same);
         assert!(!viewer.is_open());
 
