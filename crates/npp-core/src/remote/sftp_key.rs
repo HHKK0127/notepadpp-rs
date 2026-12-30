@@ -135,6 +135,106 @@ impl PemCipher {
     }
 }
 
+/// DER-encoded PEM private key used for TLS client authentication (FTPS).
+///
+/// The buffers are wrapped in [`Zeroizing`] so decrypted key material is
+/// cleared on drop.
+pub(super) enum PemPrivateKeyDer {
+    Pkcs1(Zeroizing<Vec<u8>>),
+    Pkcs8(Zeroizing<Vec<u8>>),
+    Sec1(Zeroizing<Vec<u8>>),
+}
+
+/// Decode a PEM private key to DER for TLS client authentication.
+///
+/// Supports the same unencrypted and encrypted PEM/PKCS#8 formats as
+/// [`load_pem_key`] (PKCS#8, PKCS#1 RSA, SEC1 EC, legacy `Proc-Type`
+/// encryption and encrypted PKCS#8) but returns the raw DER so rustls can
+/// load it. Returns `Ok(None)` when `contents` has no PEM begin marker.
+pub(super) fn load_pem_key_der(
+    path: &Path,
+    contents: &str,
+    passphrase: Option<&str>,
+) -> Result<Option<PemPrivateKeyDer>, String> {
+    let Some(block) = parse_pem_block(contents).map_err(|detail| key_load_error(path, detail))?
+    else {
+        return Ok(None);
+    };
+
+    let passphrase = passphrase.filter(|value| !value.is_empty());
+    let key = match block.label {
+        "ENCRYPTED PRIVATE KEY" => {
+            let der = decrypt_pkcs8_der(path, &block, passphrase)?;
+            validate_pkcs8_der(path, der.as_slice(), true)?;
+            PemPrivateKeyDer::Pkcs8(der)
+        }
+        "PRIVATE KEY" => {
+            let (der, encrypted) = decrypt_maybe_legacy_der(path, &block, passphrase)?;
+            validate_pkcs8_der(path, der.as_slice(), encrypted)?;
+            PemPrivateKeyDer::Pkcs8(der)
+        }
+        "RSA PRIVATE KEY" => {
+            let (der, encrypted) = decrypt_maybe_legacy_der(path, &block, passphrase)?;
+            use rsa::pkcs1::DecodeRsaPrivateKey;
+            rsa::PrivateKey::from_pkcs1_der(der.as_slice()).map_err(|_| {
+                if encrypted {
+                    decrypt_error(path)
+                } else {
+                    key_load_error(path, "invalid private key data")
+                }
+            })?;
+            PemPrivateKeyDer::Pkcs1(der)
+        }
+        "EC PRIVATE KEY" => {
+            let (der, encrypted) = decrypt_maybe_legacy_der(path, &block, passphrase)?;
+            validate_sec1_der(path, der.as_slice(), encrypted)?;
+            PemPrivateKeyDer::Sec1(der)
+        }
+        "OPENSSH PRIVATE KEY" => {
+            return Err(key_load_error(
+                path,
+                "OpenSSH private key format is not supported for TLS client authentication; \
+                 use PEM (PKCS#8, PKCS#1 RSA or SEC1 EC)",
+            ));
+        }
+        other => {
+            return Err(key_load_error(
+                path,
+                format!(
+                    "unsupported PEM private key label '{}'",
+                    sanitize_label(other)
+                ),
+            ));
+        }
+    };
+    Ok(Some(key))
+}
+
+fn validate_pkcs8_der(path: &Path, der: &[u8], encrypted: bool) -> Result<(), String> {
+    PrivateKeyInfoRef::try_from(der)
+        .map(|_| ())
+        .map_err(|_| invalid_key_error(path, encrypted))
+}
+
+fn validate_sec1_der(path: &Path, der: &[u8], encrypted: bool) -> Result<(), String> {
+    if p256::SecretKey::from_sec1_der(der).is_ok()
+        || p384::SecretKey::from_sec1_der(der).is_ok()
+        || p521::SecretKey::from_sec1_der(der).is_ok()
+    {
+        Ok(())
+    } else {
+        Err(invalid_key_error(path, encrypted))
+    }
+}
+
+fn invalid_key_error(path: &Path, encrypted: bool) -> String {
+    if encrypted {
+        decrypt_error(path)
+    } else {
+        key_load_error(path, "invalid private key data")
+    }
+}
+
 /// Decode a PEM/PKCS#8 private key from `contents`.
 ///
 /// Returns `Ok(None)` when `contents` has no PEM begin marker so the caller
@@ -198,6 +298,19 @@ fn decode_maybe_legacy_encrypted(
     passphrase: Option<&str>,
     decode: impl FnOnce(&[u8], bool) -> Result<PrivateKey, Pkcs8DecodeError>,
 ) -> Result<PrivateKey, String> {
+    let (der, encrypted) = decrypt_maybe_legacy_der(path, block, passphrase)?;
+    decode(&der, encrypted).map_err(|error| match error {
+        Pkcs8DecodeError::DecryptFailed => decrypt_error(path),
+        Pkcs8DecodeError::Invalid => key_load_error(path, "invalid private key data"),
+        Pkcs8DecodeError::Unsupported(detail) => key_load_error(path, detail),
+    })
+}
+
+fn decrypt_maybe_legacy_der(
+    path: &Path,
+    block: &PemBlock<'_>,
+    passphrase: Option<&str>,
+) -> Result<(Zeroizing<Vec<u8>>, bool), String> {
     let legacy_encrypted =
         legacy_pem_encrypted(block).map_err(|detail| key_load_error(path, detail))?;
     let encrypted = legacy_encrypted || block.label == "ENCRYPTED PRIVATE KEY";
@@ -206,11 +319,21 @@ fn decode_maybe_legacy_encrypted(
     } else {
         Zeroizing::new(block.der.clone())
     };
-    decode(&der, encrypted).map_err(|error| match error {
-        Pkcs8DecodeError::DecryptFailed => decrypt_error(path),
-        Pkcs8DecodeError::Invalid => key_load_error(path, "invalid private key data"),
-        Pkcs8DecodeError::Unsupported(detail) => key_load_error(path, detail),
-    })
+    Ok((der, encrypted))
+}
+
+/// Decrypt an `ENCRYPTED PRIVATE KEY` (PKCS#8) block to PKCS#8 DER.
+fn decrypt_pkcs8_der(
+    path: &Path,
+    block: &PemBlock<'_>,
+    passphrase: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let Some(passphrase) = passphrase else {
+        return Err(passphrase_required_error(path));
+    };
+    let (algorithm, encrypted_data) = parse_encrypted_pkcs8(&block.der)
+        .map_err(|()| key_load_error(path, "invalid encrypted PKCS#8 private key"))?;
+    decrypt_pkcs8_data(path, algorithm, encrypted_data, passphrase.as_bytes())
 }
 
 /// Decode an `ENCRYPTED PRIVATE KEY` (PKCS#8) block.
@@ -219,12 +342,7 @@ fn decrypt_pkcs8_key(
     block: &PemBlock<'_>,
     passphrase: Option<&str>,
 ) -> Result<PrivateKey, String> {
-    let Some(passphrase) = passphrase else {
-        return Err(passphrase_required_error(path));
-    };
-    let (algorithm, encrypted_data) = parse_encrypted_pkcs8(&block.der)
-        .map_err(|()| key_load_error(path, "invalid encrypted PKCS#8 private key"))?;
-    let decrypted = decrypt_pkcs8_data(path, algorithm, encrypted_data, passphrase.as_bytes())?;
+    let decrypted = decrypt_pkcs8_der(path, block, passphrase)?;
     decode_pkcs8_der(decrypted.as_slice(), true).map_err(|error| match error {
         Pkcs8DecodeError::DecryptFailed | Pkcs8DecodeError::Invalid => decrypt_error(path),
         Pkcs8DecodeError::Unsupported(detail) => key_load_error(path, detail),

@@ -1194,9 +1194,11 @@
 - 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
   ディレクトリの ACL に従う。パスワードと鍵パスフレーズは平文で保存し、
   マスターパスワードによる暗号化はしない）に保存し、
-  protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs
+  protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs/
+  client_cert_path/client_key_path/client_key_passphrase
   が欠落した旧プロファイルは FTP/21・空の鍵パス・空のパスフレーズ・
-  use_ssh_agent=false・空の CA パス・accept_invalid_certs=false として読む。
+  use_ssh_agent=false・空の CA パス・accept_invalid_certs=false・空のクライアント
+  証明書/鍵/パスフレーズとして読む。
   壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
   ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
   維持し、それ以外は既定値（ポート 21/990/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
@@ -1205,10 +1207,14 @@
   パスフレーズは入力値を trim せずそのまま保持する。認証方法は鍵ファイルパス >
   ssh-agent トグル > パスワードの優先順位（両方指定時は鍵ファイルを優先）。
   不正なポート（1..=65535 外・数値以外）、不正な remote_dir、制御文字・
-  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス/CA 証明書パス、FTP/FTPS（明示・
-  暗黙）での鍵ファイル指定・鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
-  ca_cert_path/accept_invalid_certs 指定は保存・接続前に拒否する。鍵ファイルと
-  CA 証明書の存在・読み込み可否は接続時に確認する（プロファイル一覧からの
+  長すぎる・末尾がディレクトリ区切りの鍵ファイルパス/CA 証明書パス/クライアント
+  証明書パス/クライアント秘密鍵パス、FTP/FTPS（明示・暗黙）での鍵ファイル指定・
+  鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
+  ca_cert_path/accept_invalid_certs/client_cert_path/client_key_path/
+  client_key_passphrase 指定は保存・接続前に拒否する。FTPS のクライアント証明書認証は
+  証明書と秘密鍵の両方が必須で、片方のみ・パスフレーズのみ・制御文字を含むパス・
+  ディレクトリ指定も拒否する。鍵ファイル・CA 証明書・クライアント証明書/秘密鍵の
+  存在・読み込み可否は接続時に確認する（プロファイル一覧からの
   直接接続でも FTP/FTPS の鍵パス/パスフレーズ/agent 指定や TLS オプションの
   不正な組み合わせは接続 API が拒否する。暗黙的 TLS も TLS オプション検証の対象）
 - FTPS は明示的 TLS（RFC 4217: 平文バナー → AUTH TLS → 制御接続 TLS ハンドシェイク →
@@ -1217,7 +1223,19 @@
   AUTH TLS/PBSZ/PROT を送信せず、サーバー側の PBSZ 0/PROT P 前提に従う）に対応し、
   データ接続（LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
   フォールバックなし）。プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
-  （ftps_implicit/ftps-implicit も読込可）。クライアント証明書認証は未対応。
+  （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
+  プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
+  ~ 展開可）と client_key_path（秘密鍵 PEM、~ 展開可）、必要なら
+  client_key_passphrase（平文保存、UI はマスク表示）を制御/データ両方の TLS 接続で
+  提示する（rustls の with_client_auth_cert）。秘密鍵は PKCS#8（PRIVATE KEY /
+  ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）に
+  対応し、暗号化鍵は SFTP 鍵と同じ既存 PEM/PKCS#8 復号（従来 PEM の Proc-Type/
+  DEK-Info、PKCS#8 の PBES2/PBES1/PKCS#12）を再利用する。OPENSSH PRIVATE KEY 形式は
+  FTPS クライアント認証では非対応で明確なエラーで拒否する。秘密鍵の不在・通常ファイル
+  以外・読み込み失敗・不正 PEM・非対応形式・パスフレーズ未指定/誤り・証明書と鍵の
+  不一致・サーバー要求時にクライアント証明書未設定またはサーバーに拒否された場合は
+  区別した明確なエラーにし、秘密鍵の内容とクライアント鍵パスフレーズはエラー/ログ/
+  Debug に含めない。
   平文 FTP と FTPS は同じ FtpSession 実装・同じ一覧/転送/削除/mkdir/rmdir・
   パス検証・タイムアウト（接続 15 秒・操作 30 秒）・応答行長 8 KiB/継続行 100 行・
   一覧 10 万行・ダウンロード 64 MiB の上限を共有する。TLS は rustls 0.23
@@ -1232,8 +1250,10 @@
   期限切れ/未到来は区別した分かりやすいエラーにし、自己署名エラーには
   ca_cert_path 追加または accept_invalid_certs の注意を表示する。accept_invalid_certs=true
   は明示的な設定時のみ証明書チェーンとホスト名検証を無効化し（ハンドシェイク署名は
-  引き続き検証）、UI 入力欄で警告を表示する。パスワード等の秘密情報はエラーに
-  含めない（RemoteConnection/QuickConnectSettings の Debug でもマスク）
+  引き続き検証）、UI 入力欄で警告を表示する。クライアント証明書認証もこの検証設定の
+  まま動作し、カスタム CA と併用できる。パスワード・鍵パスフレーズ・クライアント鍵
+  パスフレーズや秘密鍵の内容はエラー/ログに含めない（RemoteConnection/
+  QuickConnectSettings の Debug でもマスク）
 - 一覧・ディレクトリ移動（enter / up）・ダウンロードしてタブで開く・アップロード・
   削除・mkdir/rmdir を FTP と SFTP の共通インターフェース（RemoteSession）で提供。
   リモートパス結合と .. 移動は FTP/SFTP で共通の POSIX ロジックを使う。パスは
@@ -1336,14 +1356,19 @@
   未対応。Pageant は未対応。ダウンロードは 64 MiB まで
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
-  のみ）。クライアント証明書認証、PROT C（平文データ）、
-  証明書失効確認（CRL/OCSP）の対話的取得は未対応。FTP は平文も引き続き選択できる。
-  クラウドは設定の Cloud settings path のみで、Cloud Link 相当の同期は未実装
+  のみ）。クライアント証明書認証（PEM 秘密鍵の PKCS#8/PKCS#1/SEC1 と暗号化 PEM/
+  PKCS#8 復号）に対応済みだが、FTPS クライアント認証での OpenSSH 秘密鍵形式、
+  PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的取得は未対応。
+  FTP は平文も引き続き選択できる。クラウドは設定の Cloud settings path のみで、
+  Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
   モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
   PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・TLS データ接続と AUTH TLS/PBSZ/
   PROT/FEAT 不送出、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
-  AUTH TLS 拒否、平文 FTP 回帰）で
+  AUTH TLS 拒否、クライアント証明書要求/検証（明示的/暗黙的 TLS の正常提示、証明書
+  なし/不受信の失敗、カスタム CA 併用、不在/不正 PEM/不一致鍵/パスフレーズ未指定・
+  誤り、暗号化 PKCS#8 と従来 PEM 鍵の復号、クライアント認証の FTP/SFTP 拒否、Debug
+  マスク）、平文 FTP 回帰）で
   （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   TLS オプション検証・
@@ -1351,6 +1376,7 @@
   暗号化 OpenSSH 鍵・従来 PEM・PKCS#8 鍵（PBES2/PBES1/PKCS#12、DES-CBC・RC2(-40/-64)-CBC・
   PBES1 MD2/MD5/SHA-1 + DES/RC2・PKCS#12 3DES/2DES/RC2/RC4 含む）の復号成功・
   パスフレーズ未指定・誤パスフレーズ・不正/非対応 PEM/非対応 PKCS#8 アルゴリズム）・
+  FTPS クライアント証明書認証のプロファイル互換/検証/復号/モック接続・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
   モック agent の証明書 identity 取得と RSA ポリシー分類・

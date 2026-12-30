@@ -322,6 +322,9 @@ pub struct NotepadApp {
     remote_key_input: gpui::Entity<TextInput>,
     remote_passphrase_input: gpui::Entity<TextInput>,
     remote_ca_cert_input: gpui::Entity<TextInput>,
+    remote_client_cert_input: gpui::Entity<TextInput>,
+    remote_client_key_input: gpui::Entity<TextInput>,
+    remote_client_key_passphrase_input: gpui::Entity<TextInput>,
     remote_name_input: gpui::Entity<TextInput>,
     remote_port_input: gpui::Entity<TextInput>,
     remote_dir_input: gpui::Entity<TextInput>,
@@ -575,6 +578,20 @@ impl NotepadApp {
             }),
             remote_ca_cert_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_ca_cert").to_string(), cx)),
+            remote_client_cert_input: cx.new(|cx| {
+                TextInput::new(loc.get("placeholder.remote_client_cert").to_string(), cx)
+            }),
+            remote_client_key_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.remote_client_key").to_string(), cx)),
+            remote_client_key_passphrase_input: cx.new(|cx| {
+                let mut input = TextInput::new(
+                    loc.get("placeholder.remote_client_key_passphrase")
+                        .to_string(),
+                    cx,
+                );
+                input.set_masked(true, cx);
+                input
+            }),
             remote_name_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_name").to_string(), cx)),
             remote_port_input: cx.new(|cx| {
@@ -893,6 +910,18 @@ impl NotepadApp {
                 "placeholder.remote_passphrase",
             ),
             (&self.remote_ca_cert_input, "placeholder.remote_ca_cert"),
+            (
+                &self.remote_client_cert_input,
+                "placeholder.remote_client_cert",
+            ),
+            (
+                &self.remote_client_key_input,
+                "placeholder.remote_client_key",
+            ),
+            (
+                &self.remote_client_key_passphrase_input,
+                "placeholder.remote_client_key_passphrase",
+            ),
             (&self.remote_name_input, "placeholder.remote_name"),
             (&self.fif_pattern_input, "placeholder.find_what"),
             (&self.fif_replace_input, "placeholder.replace_with"),

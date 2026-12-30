@@ -6,7 +6,10 @@
 //! a custom CA PEM file (`ca_cert_path`) or explicitly disable verification
 //! (`accept_invalid_certs`) for self-signed servers. The server name used for
 //! SNI and host name verification is the profile host (IP addresses are
-//! verified against IP SANs and do not send SNI).
+//! verified against IP SANs and do not send SNI). FTPS can also present a
+//! client certificate and PEM private key (`client_cert_path`,
+//! `client_key_path`, optional `client_key_passphrase`) for client certificate
+//! authentication; the same key decryption support as SFTP key files is used.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -19,11 +22,16 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{
     WebPkiSupportedAlgorithms, ring, verify_tls12_signature, verify_tls13_signature,
 };
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError, RootCertStore,
-    SignatureScheme, StreamOwned,
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    ServerName, UnixTime,
 };
+use rustls::{
+    AlertDescription, ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError,
+    InconsistentKeys, RootCertStore, SignatureScheme, StreamOwned,
+};
+
+use super::sftp_key::{PemPrivateKeyDer, load_pem_key_der};
 
 /// Per-connection TLS configuration shared by the control and data sockets.
 #[derive(Clone)]
@@ -31,6 +39,12 @@ pub(crate) struct FtpTlsContext {
     config: Arc<ClientConfig>,
     server_name: ServerName<'static>,
     host: String,
+}
+
+impl FtpTlsContext {
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
 }
 
 impl std::fmt::Debug for FtpTlsContext {
@@ -41,11 +55,19 @@ impl std::fmt::Debug for FtpTlsContext {
     }
 }
 
+/// Client certificate authentication inputs for an FTPS TLS context.
+pub(crate) struct FtpTlsClientAuth<'a> {
+    pub cert_path: &'a str,
+    pub key_path: &'a str,
+    pub key_passphrase: &'a str,
+}
+
 /// Build the TLS context for an FTPS connection.
 pub(crate) fn build_context(
     host: &str,
     ca_cert_path: &str,
     accept_invalid_certs: bool,
+    client_auth: Option<FtpTlsClientAuth<'_>>,
 ) -> Result<FtpTlsContext, String> {
     let host = host.trim();
     if host.is_empty() {
@@ -62,13 +84,8 @@ pub(crate) fn build_context(
     if !ca_cert_path.trim().is_empty() {
         let path = crate::remote::normalize_ca_cert_path(ca_cert_path)?;
         let expanded = crate::remote::expand_home_path(&path)?;
-        let pem = fs::read_to_string(&expanded).map_err(|e| {
-            format!(
-                "Failed to read CA certificate file {}: {e}",
-                expanded.display()
-            )
-        })?;
-        let certs = parse_pem_certificates(&pem)?;
+        let pem = read_pem_file(&expanded, "CA certificate")?;
+        let certs = parse_pem_certificates(&pem, "CA certificate")?;
         for cert in certs {
             roots
                 .add(cert)
@@ -76,20 +93,40 @@ pub(crate) fn build_context(
         }
     }
 
+    let client_identity = match client_auth {
+        Some(auth) => Some(load_client_identity(auth)?),
+        None => None,
+    };
+
     #[allow(deprecated)] // ring provider has no post-quantum alternative in this build
     let provider = Arc::new(ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS configuration failed: {e}"))?;
-    let config = if accept_invalid_certs {
+    let builder = if accept_invalid_certs {
         builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification::new(
                 provider.signature_verification_algorithms,
             )))
-            .with_no_client_auth()
     } else {
-        builder.with_root_certificates(roots).with_no_client_auth()
+        builder.with_root_certificates(roots)
+    };
+    let config = match client_identity {
+        Some((certs, key)) => {
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|error| match error {
+                    RustlsError::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+                        "Client certificate and private key do not match".to_string()
+                    }
+                    RustlsError::InconsistentKeys(_) => {
+                        "Client certificate and private key are inconsistent".to_string()
+                    }
+                    other => format!("Client certificate authentication setup failed: {other}"),
+                })?
+        }
+        None => builder.with_no_client_auth(),
     };
 
     Ok(FtpTlsContext {
@@ -99,8 +136,59 @@ pub(crate) fn build_context(
     })
 }
 
+fn read_pem_file(path: &std::path::Path, label: &str) -> Result<String, String> {
+    let metadata = fs::metadata(path)
+        .map_err(|e| format!("Failed to read {label} file {}: {e}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "{label} path is not a regular file: {}",
+            path.display()
+        ));
+    }
+    fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read {label} file {}: {e}", path.display()))
+}
+
+fn load_client_identity(
+    auth: FtpTlsClientAuth<'_>,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let cert_path = crate::remote::normalize_client_cert_path(auth.cert_path)?;
+    let key_path = crate::remote::normalize_client_key_path(auth.key_path)?;
+    if cert_path.is_empty() || key_path.is_empty() {
+        return Err(
+            "Client certificate and private key must both be specified for FTPS client authentication"
+                .to_string(),
+        );
+    }
+    let expanded_cert = crate::remote::expand_home_path_for(&cert_path, "client certificate")?;
+    let cert_pem = read_pem_file(&expanded_cert, "client certificate")?;
+    let certs = parse_pem_certificates(&cert_pem, "client certificate")?;
+
+    let expanded_key = crate::remote::expand_home_path_for(&key_path, "client private key")?;
+    let key_pem = read_pem_file(&expanded_key, "client private key")?;
+    let passphrase = (!auth.key_passphrase.is_empty()).then_some(auth.key_passphrase);
+    let key = load_pem_key_der(&expanded_key, &key_pem, passphrase)?.ok_or_else(|| {
+        format!(
+            "Client private key file is not a PEM private key: {}",
+            expanded_key.display()
+        )
+    })?;
+    let key_der = match key {
+        PemPrivateKeyDer::Pkcs1(bytes) => {
+            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes.as_slice().to_vec()))
+        }
+        PemPrivateKeyDer::Pkcs8(bytes) => {
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.as_slice().to_vec()))
+        }
+        PemPrivateKeyDer::Sec1(bytes) => {
+            PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes.as_slice().to_vec()))
+        }
+    };
+    Ok((certs, key_der))
+}
+
 /// Parse one or more PEM certificate blocks (`-----BEGIN CERTIFICATE-----`).
-fn parse_pem_certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+fn parse_pem_certificates(pem: &str, label: &str) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut certs = Vec::new();
     let mut lines = pem.lines();
     while let Some(line) = lines.next() {
@@ -118,18 +206,18 @@ fn parse_pem_certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>, Str
             body.push_str(trimmed);
         }
         if !found_end {
-            return Err("Invalid CA certificate file: unterminated PEM block".to_string());
+            return Err(format!("Invalid {label} file: unterminated PEM block"));
         }
         let der = STANDARD
             .decode(body.as_bytes())
-            .map_err(|_| "Invalid CA certificate file: invalid base64".to_string())?;
+            .map_err(|_| format!("Invalid {label} file: invalid base64"))?;
         if der.is_empty() {
-            return Err("Invalid CA certificate file: empty certificate".to_string());
+            return Err(format!("Invalid {label} file: empty certificate"));
         }
         certs.push(CertificateDer::from(der));
     }
     if certs.is_empty() {
-        return Err("Invalid CA certificate file: no certificates found".to_string());
+        return Err(format!("Invalid {label} file: no certificates found"));
     }
     Ok(certs)
 }
@@ -152,7 +240,7 @@ pub(crate) fn wrap_tls(
     Ok(FtpStream::Tls(Box::new(tls)))
 }
 
-fn format_tls_error(label: &str, host: &str, error: io::Error) -> String {
+pub(crate) fn format_tls_error(label: &str, host: &str, error: io::Error) -> String {
     let Some(rustls_error) = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<RustlsError>())
@@ -185,6 +273,27 @@ fn format_tls_error(label: &str, host: &str, error: io::Error) -> String {
                 }
             }
         }
+        RustlsError::NoCertificatesPresented => format!(
+            "{label} failed for {host}: server requested a client certificate but none is configured"
+        ),
+        RustlsError::AlertReceived(alert) => match alert {
+            AlertDescription::CertificateRequired => format!(
+                "{label} failed for {host}: server requires a client certificate \
+                 (configure FTPS client certificate authentication)"
+            ),
+            AlertDescription::BadCertificate
+            | AlertDescription::CertificateExpired
+            | AlertDescription::CertificateRevoked
+            | AlertDescription::CertificateUnknown
+            | AlertDescription::UnsupportedCertificate
+            | AlertDescription::UnknownCA
+            | AlertDescription::AccessDenied
+            | AlertDescription::HandshakeFailure => format!(
+                "{label} failed for {host}: server rejected the TLS client certificate \
+                 or handshake (alert: {alert:?})"
+            ),
+            other => format!("{label} failed for {host}: alert {other:?}"),
+        },
         other => format!("{label} failed for {host}: {other}"),
     }
 }

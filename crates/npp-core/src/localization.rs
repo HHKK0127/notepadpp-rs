@@ -93,6 +93,8 @@ impl Localization {
             ("remote.passphrase", "Passphrase"),
             ("remote.ssh_agent", "ssh-agent"),
             ("remote.ca_cert", "CA cert"),
+            ("remote.client_cert", "Client cert"),
+            ("remote.client_key", "Client key"),
             ("remote.insecure_tls", "Allow invalid certs"),
             (
                 "remote.insecure_tls_warning",
@@ -956,6 +958,18 @@ impl Localization {
             (
                 "placeholder.remote_ca_cert",
                 "CA cert PEM file for FTPS (empty=system roots)",
+            ),
+            (
+                "placeholder.remote_client_cert",
+                "client certificate PEM file for FTPS",
+            ),
+            (
+                "placeholder.remote_client_key",
+                "client private key PEM file for FTPS",
+            ),
+            (
+                "placeholder.remote_client_key_passphrase",
+                "client key passphrase (empty = unencrypted key)",
             ),
             ("placeholder.remote_name", "name"),
             ("placeholder.folder", "Folder"),

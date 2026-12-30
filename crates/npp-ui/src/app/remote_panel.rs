@@ -41,6 +41,7 @@ pub(super) struct RemoteHostKeyPrompt {
 }
 
 /// Quick-connect form values extracted from the dialog inputs.
+#[derive(Clone)]
 struct QuickConnectForm {
     name: String,
     host: String,
@@ -54,6 +55,9 @@ struct QuickConnectForm {
     use_ssh_agent: bool,
     ca_cert_path_text: String,
     accept_invalid_certs: bool,
+    client_cert_path_text: String,
+    client_key_path_text: String,
+    client_key_passphrase: String,
 }
 
 impl QuickConnectForm {
@@ -81,6 +85,13 @@ impl QuickConnectForm {
             self.accept_invalid_certs,
             &self.ca_cert_path_text,
         )?;
+        let (client_cert_path, client_key_path, client_key_passphrase) =
+            npp_core::remote::validate_client_auth_options(
+                self.protocol,
+                &self.client_cert_path_text,
+                &self.client_key_path_text,
+                &self.client_key_passphrase,
+            )?;
         Ok(npp_core::remote::RemoteConnection {
             name: self.name.clone(),
             host: self.host.clone(),
@@ -94,6 +105,9 @@ impl QuickConnectForm {
             use_ssh_agent: settings.use_ssh_agent,
             ca_cert_path,
             accept_invalid_certs,
+            client_cert_path,
+            client_key_path,
+            client_key_passphrase,
         })
     }
 }
@@ -392,6 +406,13 @@ impl NotepadApp {
             use_ssh_agent: self.remote_use_ssh_agent,
             ca_cert_path_text: self.remote_ca_cert_input.read(cx).value().to_string(),
             accept_invalid_certs: self.remote_accept_invalid_certs,
+            client_cert_path_text: self.remote_client_cert_input.read(cx).value().to_string(),
+            client_key_path_text: self.remote_client_key_input.read(cx).value().to_string(),
+            client_key_passphrase: self
+                .remote_client_key_passphrase_input
+                .read(cx)
+                .value()
+                .to_string(),
         };
         let mut conns = npp_core::remote::load_connections();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -420,6 +441,12 @@ impl NotepadApp {
                 self.remote_ca_cert_input
                     .update(cx, |input, cx| input.set_value(ca_cert_path, cx));
                 self.remote_accept_invalid_certs = conn.accept_invalid_certs;
+                let client_cert_path = conn.client_cert_path.clone();
+                self.remote_client_cert_input
+                    .update(cx, |input, cx| input.set_value(client_cert_path, cx));
+                let client_key_path = conn.client_key_path.clone();
+                self.remote_client_key_input
+                    .update(cx, |input, cx| input.set_value(client_key_path, cx));
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -741,6 +768,51 @@ impl NotepadApp {
                                 }),
                             )),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.client_cert").to_string()),
+                            )
+                            .child(input_box(
+                                self.remote_client_cert_input.clone(),
+                                "rclientcert",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.client_key").to_string()),
+                            )
+                            .child(input_box(
+                                self.remote_client_key_input.clone(),
+                                "rclientkey",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.passphrase").to_string()),
+                            )
+                            .child(input_box(
+                                self.remote_client_key_passphrase_input.clone(),
+                                "rclientkeypass",
+                            )),
+                    )
                     .when(self.remote_accept_invalid_certs, |d| {
                         d.child(
                             div()
@@ -965,6 +1037,9 @@ mod tests {
             use_ssh_agent: false,
             ca_cert_path_text: String::new(),
             accept_invalid_certs: false,
+            client_cert_path_text: String::new(),
+            client_key_path_text: String::new(),
+            client_key_passphrase: String::new(),
         }
     }
 
@@ -1048,6 +1123,9 @@ mod tests {
             use_ssh_agent: true,
             ca_cert_path: String::new(),
             accept_invalid_certs: false,
+            client_cert_path: String::new(),
+            client_key_path: String::new(),
+            client_key_passphrase: String::new(),
         };
         let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
@@ -1168,6 +1246,55 @@ mod tests {
         let conn = safe.to_connection(None).expect("safe FTPS defaults");
         assert_eq!(conn.ca_cert_path, "");
         assert!(!conn.accept_invalid_certs);
+    }
+
+    #[test]
+    fn quick_connect_form_builds_ftps_client_certificate_connection() {
+        let mut form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftps,
+            client_cert_path_text: " /etc/ssl/client.pem ".to_string(),
+            client_key_path_text: " /etc/ssl/client.key ".to_string(),
+            client_key_passphrase: " pass phrase ".to_string(),
+            ..sftp_form("", "/", "")
+        };
+        let conn = form.to_connection(None).expect("valid FTPS client auth");
+        assert_eq!(conn.client_cert_path, "/etc/ssl/client.pem");
+        assert_eq!(conn.client_key_path, "/etc/ssl/client.key");
+        assert_eq!(conn.client_key_passphrase, " pass phrase ");
+        assert_eq!(conn.ca_cert_path, "");
+        assert!(!conn.accept_invalid_certs);
+
+        let implicit = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftpsi,
+            ..form.clone()
+        };
+        let conn = implicit
+            .to_connection(None)
+            .expect("implicit FTPS client auth");
+        assert_eq!(conn.protocol, "ftpsi");
+        assert_eq!(conn.port, 990);
+        assert_eq!(conn.client_key_path, "/etc/ssl/client.key");
+
+        // Empty client fields clear authentication (no profile inheritance).
+        form.client_cert_path_text.clear();
+        form.client_key_path_text.clear();
+        form.client_key_passphrase.clear();
+        let cleared = form.to_connection(None).expect("cleared client auth");
+        assert_eq!(cleared.client_cert_path, "");
+        assert_eq!(cleared.client_key_path, "");
+        assert_eq!(cleared.client_key_passphrase, "");
+
+        // Certificate and key must be paired; SFTP/FTP reject client auth.
+        form.client_cert_path_text = "/etc/ssl/client.pem".to_string();
+        assert!(form.to_connection(None).is_err());
+        form.client_key_path_text = "/etc/ssl/client.key".to_string();
+        form.client_key_passphrase.clear();
+        form.protocol = npp_core::remote::RemoteProtocol::Ftp;
+        let error = form.to_connection(None).unwrap_err();
+        assert!(error.contains("only supported for FTPS"), "{error}");
+        form.protocol = npp_core::remote::RemoteProtocol::Sftp;
+        let error = form.to_connection(None).unwrap_err();
+        assert!(error.contains("only supported for FTPS"), "{error}");
     }
 
     #[test]

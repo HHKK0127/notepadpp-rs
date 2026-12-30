@@ -13,7 +13,8 @@
 //! can show the fingerprint and trust it (TOFU) only on explicit user
 //! confirmation. FTPS verifies the server certificate and host name by default
 //! (optional custom CA file or explicit verification override in the
-//! connection profile).
+//! connection profile) and can present a client certificate and PEM private
+//! key (optionally passphrase-protected) for client certificate authentication.
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -151,6 +152,19 @@ pub struct RemoteConnection {
     /// Rejected for FTP/SFTP.
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    /// Optional PEM file with the FTPS client certificate chain (leaf first)
+    /// for client certificate authentication. Must be set together with
+    /// `client_key_path`; rejected for FTP/SFTP.
+    #[serde(default)]
+    pub client_cert_path: String,
+    /// PEM private key file matching `client_cert_path` (PKCS#8, PKCS#1 RSA or
+    /// SEC1 EC; optionally encrypted). Rejected for FTP/SFTP.
+    #[serde(default)]
+    pub client_key_path: String,
+    /// Passphrase for an encrypted `client_key_path` (stored in plain text like
+    /// `password`). Empty means the key is not encrypted. Rejected for FTP/SFTP.
+    #[serde(default)]
+    pub client_key_passphrase: String,
 }
 
 impl RemoteConnection {
@@ -185,6 +199,16 @@ impl std::fmt::Debug for RemoteConnection {
             .field("use_ssh_agent", &self.use_ssh_agent)
             .field("ca_cert_path", &self.ca_cert_path)
             .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("client_cert_path", &self.client_cert_path)
+            .field("client_key_path", &self.client_key_path)
+            .field(
+                "client_key_passphrase",
+                &if self.client_key_passphrase.is_empty() {
+                    ""
+                } else {
+                    "***"
+                },
+            )
             .finish()
     }
 }
@@ -221,6 +245,9 @@ impl Default for RemoteConnection {
             use_ssh_agent: false,
             ca_cert_path: String::new(),
             accept_invalid_certs: false,
+            client_cert_path: String::new(),
+            client_key_path: String::new(),
+            client_key_passphrase: String::new(),
         }
     }
 }
@@ -291,11 +318,23 @@ impl FtpSession {
     /// FTPS modes apply TLS to every data connection.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let protocol = conn.protocol_kind()?;
+        let (client_cert_path, client_key_path, client_key_passphrase) =
+            validate_client_auth_options(
+                protocol,
+                &conn.client_cert_path,
+                &conn.client_key_path,
+                &conn.client_key_passphrase,
+            )?;
         let tls_context = if protocol.uses_tls() {
             Some(tls::build_context(
                 &conn.host,
                 &conn.ca_cert_path,
                 conn.accept_invalid_certs,
+                (!client_cert_path.is_empty()).then_some(tls::FtpTlsClientAuth {
+                    cert_path: &client_cert_path,
+                    key_path: &client_key_path,
+                    key_passphrase: &client_key_passphrase,
+                }),
             )?)
         } else {
             None
@@ -668,7 +707,10 @@ impl FtpSession {
         let n = (&mut self.reader)
             .take(MAX_FTP_LINE as u64 + 1)
             .read_until(b'\n', &mut raw)
-            .map_err(|e| format!("Read failed: {e}"))?;
+            .map_err(|e| match self.tls.as_ref() {
+                Some(context) => tls::format_tls_error("Read", context.host(), e),
+                None => format!("Read failed: {e}"),
+            })?;
         if n == 0 {
             return Err("Connection closed by server".to_string());
         }
@@ -813,27 +855,50 @@ pub fn normalize_key_path(value: &str) -> Result<String, String> {
 /// means no extra CA file (`""`). Non-empty text is trimmed and checked for
 /// control characters, excessive length and a trailing directory separator.
 pub fn normalize_ca_cert_path(value: &str) -> Result<String, String> {
+    normalize_optional_file_path(value, "CA certificate")
+}
+
+/// Normalize the optional FTPS client certificate PEM path.
+pub fn normalize_client_cert_path(value: &str) -> Result<String, String> {
+    normalize_optional_file_path(value, "client certificate")
+}
+
+/// Normalize the optional FTPS client private key PEM path.
+pub fn normalize_client_key_path(value: &str) -> Result<String, String> {
+    normalize_optional_file_path(value, "client private key")
+}
+
+fn normalize_optional_file_path(value: &str, label: &str) -> Result<String, String> {
     if value.chars().any(|ch| ch == '\0' || ch.is_control()) {
-        return Err("Invalid CA certificate path: contains a forbidden character".to_string());
+        return Err(format!(
+            "Invalid {label} path: contains a forbidden character"
+        ));
     }
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
     if trimmed.len() > 4096 {
-        return Err("Invalid CA certificate path: path too long".to_string());
+        return Err(format!("Invalid {label} path: path too long"));
     }
     if trimmed.ends_with('/') || trimmed.ends_with('\\') {
-        return Err("Invalid CA certificate path: must name a file, not a directory".to_string());
+        return Err(format!(
+            "Invalid {label} path: must name a file, not a directory"
+        ));
     }
     Ok(trimmed.to_string())
 }
 
 /// Expand a leading `~` in a local CA certificate path.
 pub(crate) fn expand_home_path(path: &str) -> Result<PathBuf, String> {
+    expand_home_path_for(path, "CA certificate")
+}
+
+/// Expand a leading `~` in a local certificate/key path with a descriptive label.
+pub(crate) fn expand_home_path_for(path: &str, label: &str) -> Result<PathBuf, String> {
     if path == "~" {
         return home_directory_path().ok_or_else(|| {
-            "Cannot expand '~' in CA certificate path: home directory is not available".to_string()
+            format!("Cannot expand '~' in {label} path: home directory is not available")
         });
     }
     #[cfg(windows)]
@@ -842,7 +907,7 @@ pub(crate) fn expand_home_path(path: &str) -> Result<PathBuf, String> {
     let rest = path.strip_prefix("~/");
     if let Some(rest) = rest {
         let home = home_directory_path().ok_or_else(|| {
-            "Cannot expand '~' in CA certificate path: home directory is not available".to_string()
+            format!("Cannot expand '~' in {label} path: home directory is not available")
         })?;
         return Ok(home.join(rest));
     }
@@ -880,6 +945,44 @@ pub fn validate_tls_options(
         }
     }
     Ok((accept_invalid_certs, ca_cert_path))
+}
+
+/// Validate FTPS client certificate authentication options.
+///
+/// Client certificate, client private key and passphrase are only accepted
+/// for FTPS. When FTPS client authentication is used, both the certificate
+/// PEM path and private key PEM path are required; the passphrase is stored
+/// verbatim (never trimmed) and is only valid together with a private key.
+/// Returns `(cert_path, key_path, passphrase)` normalized paths.
+pub fn validate_client_auth_options(
+    protocol: RemoteProtocol,
+    client_cert_path_text: &str,
+    client_key_path_text: &str,
+    client_key_passphrase: &str,
+) -> Result<(String, String, String), String> {
+    let cert_path = normalize_client_cert_path(client_cert_path_text)?;
+    let key_path = normalize_client_key_path(client_key_path_text)?;
+    if !protocol.uses_tls() {
+        if !cert_path.is_empty() || !key_path.is_empty() || !client_key_passphrase.is_empty() {
+            return Err("Client certificate authentication is only supported for FTPS".to_string());
+        }
+        return Ok((String::new(), String::new(), String::new()));
+    }
+    if cert_path.is_empty() && key_path.is_empty() {
+        if !client_key_passphrase.is_empty() {
+            return Err(
+                "Client key passphrase requires a client certificate and private key".to_string(),
+            );
+        }
+        return Ok((String::new(), String::new(), String::new()));
+    }
+    if cert_path.is_empty() || key_path.is_empty() {
+        return Err(
+            "Client certificate and private key must both be specified for FTPS client authentication"
+                .to_string(),
+        );
+    }
+    Ok((cert_path, key_path, client_key_passphrase.to_string()))
 }
 
 /// Port field text after switching the quick-connect protocol.
@@ -1003,6 +1106,12 @@ fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, St
         }
     }
     let _ = validate_tls_options(protocol, conn.accept_invalid_certs, &conn.ca_cert_path)?;
+    let _ = validate_client_auth_options(
+        protocol,
+        &conn.client_cert_path,
+        &conn.client_key_path,
+        &conn.client_key_passphrase,
+    )?;
     Ok(protocol)
 }
 
@@ -1953,6 +2062,79 @@ mod tests {
         }
         let long = format!("/etc/{}", "a".repeat(4096));
         assert!(normalize_ca_cert_path(&long).is_err());
+
+        // Client certificate authentication options are accepted for both
+        // FTPS modes (only as a cert+key pair) and rejected for FTP/SFTP.
+        assert_eq!(
+            validate_client_auth_options(Ftps, "  ", "", "").unwrap(),
+            (String::new(), String::new(), String::new())
+        );
+        assert_eq!(
+            validate_client_auth_options(
+                Ftps,
+                " /etc/ssl/client.pem ",
+                " /etc/ssl/client.key ",
+                " pass "
+            )
+            .unwrap(),
+            (
+                "/etc/ssl/client.pem".to_string(),
+                "/etc/ssl/client.key".to_string(),
+                " pass ".to_string()
+            )
+        );
+        assert_eq!(
+            validate_client_auth_options(Ftpsi, "/etc/ssl/client.pem", "/etc/ssl/client.key", "")
+                .unwrap(),
+            (
+                "/etc/ssl/client.pem".to_string(),
+                "/etc/ssl/client.key".to_string(),
+                String::new()
+            )
+        );
+        assert!(validate_client_auth_options(Ftps, "/etc/ssl/client.pem", "", "").is_err());
+        assert!(validate_client_auth_options(Ftps, "", "/etc/ssl/client.key", "").is_err());
+        assert!(validate_client_auth_options(Ftps, "", "", "secret").is_err());
+        for bad in [
+            "/etc/ssl/client\0.pem",
+            "/etc/ssl/client\n.pem",
+            "/etc/ssl/",
+        ] {
+            assert!(
+                validate_client_auth_options(Ftps, bad, "/etc/ssl/client.key", "").is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                validate_client_auth_options(Ftps, "/etc/ssl/client.pem", bad, "").is_err(),
+                "{bad:?}"
+            );
+        }
+        let error = validate_client_auth_options(
+            Ftp,
+            "/etc/ssl/client.pem",
+            "/etc/ssl/client.key",
+            "secret-passphrase",
+        )
+        .unwrap_err();
+        assert!(error.contains("only supported for FTPS"), "{error}");
+        assert!(!error.contains("secret-passphrase"), "{error}");
+        assert!(
+            validate_client_auth_options(Sftp, "/etc/ssl/client.pem", "/etc/ssl/client.key", "")
+                .is_err()
+        );
+        assert!(validate_client_auth_options(Ftp, "", "", "secret-passphrase").is_err());
+
+        // `~/` expansion applies to client certificate/key paths.
+        if let Some(home) = home_directory_path() {
+            assert_eq!(
+                expand_home_path_for("~/client.pem", "client certificate").unwrap(),
+                home.join("client.pem")
+            );
+            assert_eq!(
+                expand_home_path_for("~/client.key", "client private key").unwrap(),
+                home.join("client.key")
+            );
+        }
     }
 
     #[test]
@@ -1963,14 +2145,20 @@ mod tests {
         assert_eq!(legacy.port, 21);
         assert_eq!(legacy.ca_cert_path, "");
         assert!(!legacy.accept_invalid_certs);
+        assert_eq!(legacy.client_cert_path, "");
+        assert_eq!(legacy.client_key_path, "");
+        assert_eq!(legacy.client_key_passphrase, "");
 
         let malicious: RemoteConnection = serde_json::from_str(
-            r#"{"name":"ftps","host":"example.com","port":21,"username":"u","password":"p","remote_dir":"/","protocol":"ftps","ca_cert_path":"/etc/ssl/private-ca.pem","accept_invalid_certs":true}"#,
+            r#"{"name":"ftps","host":"example.com","port":21,"username":"u","password":"p","remote_dir":"/","protocol":"ftps","ca_cert_path":"/etc/ssl/private-ca.pem","accept_invalid_certs":true,"client_cert_path":"/etc/ssl/client.pem","client_key_path":"/etc/ssl/client.key","client_key_passphrase":"client-key-secret"}"#,
         )
         .unwrap();
         assert_eq!(malicious.protocol_kind().unwrap(), RemoteProtocol::Ftps);
         assert_eq!(malicious.ca_cert_path, "/etc/ssl/private-ca.pem");
         assert!(malicious.accept_invalid_certs);
+        assert_eq!(malicious.client_cert_path, "/etc/ssl/client.pem");
+        assert_eq!(malicious.client_key_path, "/etc/ssl/client.key");
+        assert_eq!(malicious.client_key_passphrase, "client-key-secret");
         let roundtrip = serde_json::to_string(&malicious).unwrap();
         assert_eq!(
             serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
@@ -1992,11 +2180,14 @@ mod tests {
             RemoteConnection {
                 password: "ftps-secret-password".to_string(),
                 key_passphrase: "ftps-key-secret".to_string(),
+                client_key_passphrase: "ftps-client-key-secret".to_string(),
                 ..malicious
             }
         );
         assert!(!debug.contains("ftps-secret-password"), "{debug}");
         assert!(!debug.contains("ftps-key-secret"), "{debug}");
+        assert!(!debug.contains("ftps-client-key-secret"), "{debug}");
+        assert!(debug.contains("client_key_passphrase: \"***\""), "{debug}");
         assert!(debug.contains("accept_invalid_certs: true"), "{debug}");
     }
 
@@ -2022,7 +2213,7 @@ mod tests {
 
         let ca_ftp = RemoteConnection {
             ca_cert_path: "/etc/ssl/ca.pem".to_string(),
-            ..base
+            ..base.clone()
         };
         let error = connect_error(&ca_ftp);
         assert!(error.contains("only supported for FTPS"), "{error}");
@@ -2034,6 +2225,24 @@ mod tests {
         };
         let error = connect_error(&ftps_key);
         assert!(error.contains("only supported for SFTP"), "{error}");
+
+        let client_auth_ftp = RemoteConnection {
+            protocol: "ftp".to_string(),
+            client_cert_path: "/etc/ssl/client.pem".to_string(),
+            client_key_path: "/etc/ssl/client.key".to_string(),
+            client_key_passphrase: "client-secret".to_string(),
+            ..base
+        };
+        let error = connect_error(&client_auth_ftp);
+        assert!(error.contains("only supported for FTPS"), "{error}");
+        assert!(!error.contains("client-secret"), "{error}");
+        let client_auth_sftp = RemoteConnection {
+            protocol: "sftp".to_string(),
+            ..client_auth_ftp
+        };
+        let error = connect_error(&client_auth_sftp);
+        assert!(error.contains("only supported for FTPS"), "{error}");
+        assert!(!error.contains("client-secret"), "{error}");
     }
 
     // Test CA and server certificates for 127.0.0.1/localhost (RSA 2048,
@@ -2047,6 +2256,15 @@ mod tests {
     // mismatch test).
     const FTPS_WRONG_CERT_B64: &str = "MIIDUzCCAjugAwIBAgIUU/kbB3CutStwLlOFiT5Cr4GwIiQwDQYJKoZIhvcNAQELBQAwHDEaMBgGA1UEAwwRTm90ZXBhZHBwIFRlc3QgQ0EwHhcNMjYxMjMwMTYyMzM4WhcNMzYxMjI3MTYyMzM4WjAYMRYwFAYDVQQDDA13cm9uZy5leGFtcGxlMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArcotMlHuZMPdZj0cVpQUBYhdMkOGTP1jaaML0yDGE/k10PsBUnjdRktKA4juZy2oZzyPB/4zwr5RyfhrfNiODEFNMB1C3lUV3sZB4CxkEyF1yR9gECaFBG6D74+O0o8KuEtXu9SLxd7xBA/Ug0RY54VFiAc0jF0JWR3EU3+JmQ81URDW5UYpnvxYla2kHjK3V7rL2bv3RiJ5+ZdTtG+lH+NGdzxyUJLCd60GR8VfeAP0qQVla4lhFavYyknSoyU+O/5xd4jcYpjTkZmJrDOWAR1CQfHJhqk0KTWuNbGCK/0niLX7f081/IIsTarPByqXJaFKSRjAtuq702CTZho9fwIDAQABo4GQMIGNMBgGA1UdEQQRMA+CDXdyb25nLmV4YW1wbGUwDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCBaAwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHQYDVR0OBBYEFCvDSanIeGYgyHawysyc4k8wvfaSMB8GA1UdIwQYMBaAFPngsm0vTFku/iCgOdXDD8OoThthMA0GCSqGSIb3DQEBCwUAA4IBAQAT9SG65oDcLPauYT/a5bO322WXvqE8q7XlXpif9XXRmVNF1J2vKooXkGcmw4HOlraNGuBlLgKvnxUKBnghAsjGnPnEZ3NMIsUaR0ZIizFTNLo8qNvGV0AEvpWrBCJ2JjY7sa5a13QY1WyqPrImAcKZcH9YdG7TJ5Nn81RyRC872oipcrZV5lTl6JCNAYd13sxc020EtkTMZ9j/30CyI/ZhxetjKrOTYIDWvV+gOeL3/egwuJo+FxG0VBb0Dk4ONwlZ1Xoz78KlSK9Nt+0hB0mO+P+MS7yRO42l2qSbgZFcxG6rX29f6vZHMMfYlrFLO0D2sGI4CiXtXMU8R13x0N0D";
     const FTPS_WRONG_KEY_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCtyi0yUe5kw91mPRxWlBQFiF0yQ4ZM/WNpowvTIMYT+TXQ+wFSeN1GS0oDiO5nLahnPI8H/jPCvlHJ+Gt82I4MQU0wHULeVRXexkHgLGQTIXXJH2AQJoUEboPvj47Sjwq4S1e71IvF3vEED9SDRFjnhUWIBzSMXQlZHcRTf4mZDzVRENblRime/FiVraQeMrdXusvZu/dGInn5l1O0b6Uf40Z3PHJQksJ3rQZHxV94A/SpBWVriWEVq9jKSdKjJT47/nF3iNximNORmYmsM5YBHUJB8cmGqTQpNa41sYIr/SeItft/TzX8gixNqs8HKpcloUpJGMC26rvTYJNmGj1/AgMBAAECggEAUcnziVoLwrp3KNWbz5cy8QOjMLOcsgESVzXXq84hymafkDGBBspBAQMP2ygHYuGW/rb+bXmR7JXbMh1KoN/dwiC9beZngPE0MLrHZ/QcSPCXWUb907v9H//O8eBzC98r4V379TbrbP0mGo5Eql5xJMyQ05rofSKP8rPSoKVGIZTBeMh9YuLdYIKOGcB9e1V7536YRsRK1jcYsWXK1XH644K7w/tApyvq6zZ7XiVAI5tWC8rdVfiFITilyPKowB2awrv1MYjCKkm/xSURNTfJ6Wyuyc7teqyA8y5Jr8Zv1BxkJUB6IZIbzTp4+nxlEkgutOYokombyS78zpE5ek7cUQKBgQDwfi2zWCDkxk8AMu+iDf5owPvLi0s0LPCOP3zrby9haGo6XIy8r4468xshj/0qKhHWVLfrz0S0lkXWI/xDuSIHX0iNi8lnDCp7FTfKhuM/GwjbJB+0UOR7K2a4WGulfPZ/nBo+HLCB9tHZh6fzpQEKq1Fz3aNpNM4adptly5CrZwKBgQC4/u2LuQjQYnN4zajCA0xGlFW9wNHG52lbohQhaRvoRTmfuVFXIxm14ZG23OldYOhV5bzcf8qz+EqR9mdOw7aDnEEXht5ts34S6DF0KQhEwuHg2ZiebjvyyaPs7LOmmH9peA2dLjHLZHtgEhH3gcI4i+ahQHh8IUjlFAtjaKamKQKBgQCIldEUy5ea9voFTeiFbFcyXXBkMM9caa2RzIMBH9uUAf5a+RdBTp+D4XBmRmXtXYlV5jWy6rvFqJcvQK7UM8Ac2cPWCC8xpFo4H1vZXXSQ8aS8+S48dbjeL08eobE5gthor1rELf0dQvX6Cq6blPobeiM/oABgDwqDQxuM2+llPwKBgC5en9Y05BOvibgO/KzcvMK4LaGpciuEF7GDN76EJR2cNGxnvA62WpxvVOHcD5Z7UuEs+6DdW0avBqn9dDmW7umgQeSOxrQCmKhOkQ7Hti3eF1YP1KRphxc9GZyqXAF3GgCquebbDFop7o7PGLfMS41267EhgtHCWg4pbw1Uzui5AoGBAOcKR2uOfrMboD7A/8UlLtGV8TV9pJgEju7c9WBT/XkTKoTJJaYrzS/9mW8diR6ObFOtNzn+jIE3qD+K/zDb8HHVjy3MX+LGuOFqpcLjl9JchdyCrwAMNbIN2bAe7JBVGgyV3lhPwDXgR9NNsa4L8wgTzx4KiWvuKFLXg4POY+AW";
+
+    // FTPS client authentication test fixtures (RSA 2048, generated for local
+    // TLS tests only). The client certificate is signed by the client CA and
+    // carries the clientAuth extended key usage.
+    const FTPS_CLIENT_CA_B64: &str = "MIIDNzCCAh+gAwIBAgIUOAJx74Ig2ozU0eOfQVwjrqvpksAwDQYJKoZIhvcNAQELBQAwIzEhMB8GA1UEAwwYTm90ZXBhZHBwIEZUUFMgQ2xpZW50IENBMB4XDTI2MTIzMDIwMDg0MFoXDTM2MTIyNzIwMDg0MFowIzEhMB8GA1UEAwwYTm90ZXBhZHBwIEZUUFMgQ2xpZW50IENBMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqG7/449GfYCvfbnbPoYcTjJOKmbO5BSveLT0Is9Kpc34+WRQ59nB5Goj+dSQtg62nKhKPzBbC00KC2L6IZm1r/j/0cTusyWQerW0fkuHdsQpXK318YZWPeTlGPRQa1j6IkNE3C89lHyfbnH3XnGuRh1NC80D1J+jsA0Fj7vLKuxuN8p2ronloKcV1Glq1NE8aGUWL8FWyoaxQfEDPhwQwcrIBQvBJiQplewhbeaKwyuoXztKuU+grY71RceTOXkfSXZ1xw2poVmLBLlqdzRf7rouRBigtoAb16/cs5E0+X07iKMh/2c8jMiv2bQ8sH7NKeLq+Zfxy0hbheiRj2TAfwIDAQABo2MwYTAdBgNVHQ4EFgQUDt4GW7+G5/EK6ALryoe+j8nAlmswHwYDVR0jBBgwFoAUDt4GW7+G5/EK6ALryoe+j8nAlmswDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwDQYJKoZIhvcNAQELBQADggEBAAjfg+AWq/ct92B+sE1cz3bohlyH/w1WCK09rRlDfa7CjZpDDe4CphhPTWNR4g/1rUaHmnFH7vJKOZd/RqI8alv5ydWp5hpqaWi5XzUPTxu63QGOLpVMNJRDVKuonVXuVCOCfAkXIg9P3wuIo5c2J1/eun5u6uQZzi20C0ptzosq94fcyWGG6ZfpA+UibppCBjF4zmiwcBLRfHOsBArXboaUAUn55WSLM2DAtHNSAqnPnpBZXM/+62bRxdU1LrJc3hHsM6AfqSBDpoqwxpAFITBOBwJ/tbKrHqk7B7PTzJ08pzwqJwA0wy8GIq5bTKfC6Ov1FU/d0IujLTvnzVh2Kzc=";
+    const FTPS_CLIENT_CERT_B64: &str = "MIIDQDCCAiigAwIBAgIUcnOMXE0f7q8usXlDVln7G0iaxm0wDQYJKoZIhvcNAQELBQAwIzEhMB8GA1UEAwwYTm90ZXBhZHBwIEZUUFMgQ2xpZW50IENBMB4XDTI2MTIzMDIwMDg0MloXDTM2MTIyNzIwMDg0MlowIDEeMBwGA1UEAwwVbm90ZXBhZHBwLWZ0cHMtY2xpZW50MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqbX6NRqJrVn/4AMTT10LnPWVuX3zLLTGWUk6urO90AZkHtjyns9Pgm8LoXGuNLqdb7qha0+Rc6U0WTC5uJQXqxCkJ8QAAla2/8qIdiZKuM/fV0QhVlS4QaThyECRjHZSTR7JxF527TUtiPrs48otA6AfdJmiLiinVoDRKT1i8dQ5P3cGz9m8NSeSZmyl4OqRHjrNf0ZWNeYNQE0GtLM6rnUfYRrXF3hG1Lx/vCfGkjL6ly5d1C6LtMorzUfOQlbuLKtJnELjL2yWpI9u9FcbCdxgsZZeZWRuwl2skCPBO07LBV86LdAHC1AEmvEm0Mepbf+PBwKsNQPcuyCTqO77LQIDAQABo28wbTAJBgNVHRMEAjAAMAsGA1UdDwQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDAjAdBgNVHQ4EFgQUXebnA/gVeBNksWkyPhqX6a6L4XUwHwYDVR0jBBgwFoAUDt4GW7+G5/EK6ALryoe+j8nAlmswDQYJKoZIhvcNAQELBQADggEBAH5PE27MsDO3/7fjenThM0IRAqeHql7sNy1Ei2LYvlAkBUmXVUPBZmNJl7qeDjWBDRN/NnZGcLOQg/eKv6wXuAf6oTJWi/MaN72Zn9oOC8LrJ5j19JZX5c1kHCRN4U619JjRuJin66pZn0xXs9q1MwUtROG6zpvMeHC0RvawSdnylpzQ9//glVNyRXYPC0YIvNhFwVkZArHURelv8ZNaDDBs+8AtwxdhWNZGbWUH66Hv0gxp6jA73vLV4bxrPmJ/YQkrtLnNlvtOiiswVLw89AczllsFpik9koHPciVJVapnpJOvN2R3aeU+PS2+5LVBYdJI6s62drNcHLFS9HfmOxI=";
+    const FTPS_CLIENT_KEY_B64: &str = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCptfo1GomtWf/gAxNPXQuc9ZW5ffMstMZZSTq6s73QBmQe2PKez0+Cbwuhca40up1vuqFrT5FzpTRZMLm4lBerEKQnxAACVrb/yoh2Jkq4z99XRCFWVLhBpOHIQJGMdlJNHsnEXnbtNS2I+uzjyi0DoB90maIuKKdWgNEpPWLx1Dk/dwbP2bw1J5JmbKXg6pEeOs1/RlY15g1ATQa0szqudR9hGtcXeEbUvH+8J8aSMvqXLl3ULou0yivNR85CVu4sq0mcQuMvbJakj270VxsJ3GCxll5lZG7CXayQI8E7TssFXzot0AcLUASa8SbQx6lt/48HAqw1A9y7IJOo7vstAgMBAAECggEAD91lpvo0naJ4s4nGD9i8Ya9pkD4QcgDyO92HInX0DBLU4DdasvLhVWmpFi4I4YACgLPbLCtzhvKOKrpN2k3pyoGTPu5pK87Ma6wUxqq8uHsiP0essCPaV7SgsLYshQt4lSIILZXBG1qpx5DhfUfknl6lIiLMkPEW95SyON82tTGBLUN6esN44g4hEYoQfb1tAX7scefBWqoVfpmwJ/GxAobYQjuXsF6Hwf8eT0J1TtHyOoV+dcBYcmCQgFbCBUsW7J3mz7bBxwbkxR49kod9Igkc9ku2vfraCvnsPHgB/Bo3Jfb5oMEApdjwB7kzCP68oScvqccS0F7UpBtbvnOQ8QKBgQDW/zluf00Dbqk82WD4dhFrCKDcvPzB80ofnpEKcSjvi4zf2zQ9nhSdEDpvaEw8pwSf45WFBBJpyTKEh6DX1zCGtkVk6ChreaOz5HDn3kfY6OEpLXry0PWLGNZfWIYG+NV4Zjt7a011G6WLD5KBaqCz2CtAMaEL3hzr/fRyZTwleQKBgQDKE8DVaoWB848Qbi5rwmSJGU1kPaa6v4etK25w/JLXMV8DE6o482pNQMNR+lzCFoCQy2J8CdhOWZ0XMvaR9rBPB7cLTwVdv9O3exwYnUvh7+olwsyXB2G0ePQ/uZnn9/YwVDZ2Fb3eOORKVzuDsNUt9XFTSQNqqwgTcc/aPJpaVQKBgDxmv8/XW9+W+1zpBWFIamRTrD3XqnsiyrRPbBgu6n1CC3Xos6iL/OaTZJdgCesQUTBKU/tmxXWK3PJ22C1Le4qdMqnCv3hSWDd1+nJp9G1wH7Hd4SjOo+1MMQ3gZOcYiYCl2Bg4cS5xcfS7j0Fkn3lnRd9nEgOvhxiV5FMvNdKhAoGBAKqgXT2W0R42MoGUFzxECrG8nJ1cdTDQUlaFCp76lV6AwJIPg7bMyeBrI8FPng0ABRS9tu23Pl6BymPxU0NSQfKpOASjd4t+Ut1lZQbfolgnRNUXk7qesAA79TjtlafJtqV+JfI1T3mZHiIrYARFRuukiEjjqK/jtFD+05uZeld1AoGBAIUpM/fyhw8jGKT31S/vCjQ44tVVFNsCOkGLMevijvjnnIDh8wAUO5Jf2PAzE0uwX8HGnV5n70BwRqSZI3VxzyXjxOjdS0pwU5mwvLn521Xtk8zBqD/w3wH8Rc2ngaSakHWKmr5pB/Wnne6nmIjKHvGCkpVhFjCV0MG5ADdTZ7Lm";
+    const FTPS_CLIENT_ENCRYPTED_PKCS8_B64: &str = "MIIFLTBXBgkqhkiG9w0BBQ0wSjApBgkqhkiG9w0BBQwwHAQIEwOfw2t+ORkCAggAMAwGCCqGSIb3DQIJBQAwHQYJYIZIAWUDBAEqBBBs7G1VB5EJmYI3z9iQMMnqBIIE0FTwHRqavAbQs60hGzoeFGllFqxEMRYcmYHjqXUjEPUYIZU7sy6iUu+CmLuOMEox/KuOl4pTtUCWtDYTbVRvTAJWz2CkrH2HhhCCFALMt0kkmZDORNLaUaVWqImdGOeWz9Rqteqk1/qJlDtrao7nxnQDP4491UzNMJPIvhkIkKA1rL+4Hz4Xh+axSzSll9Krx3HzYrMVXGLFuTmak5B0kl/wbWUOjDbrzyQkvdorUavqfY+QXx/fcyZ2yefjx6Kj3cmwR5rulkdMEGIpmoJeB3ZHznB0wdkm1+rVzer7Yju0Tn0r8amyoE5+r9Hkmp2Et7c2Ls8VMTIkUEPu32ypRv7GwjW1zVbaLNHlWSiZ5YMtFfbDQPptTy9telrI1GpXp0w5lWOzxgJDE4UV5pAugp2CbUu6HHAwdZQvXJj1t7mpbqwby7Z7rR9LVTLj5E5a2g2VEN/BsQS+gkyO/+zXWraTWZhgdBZdxiJM5iIqFR0kQ6d/S0o9lZB1HNcYF+WLUEN8XYTDYRE29NybHnZQ2GUjL2zFEVSkTM8rJV5bleATq00Wr7EchzwuouoxOpURgbSe/hUPT9KwK/zNrRIZrDWkIlihT/Y3zpKSdQez+px2Gwb7nmlg5akNOlwITonniwks8fCunjFgXegS37pi4b5U7xyP++Zua/X4Bb4NtO8yl7J32ANSqzdMbaCtzCCoplWUfYv7h6R1YTnMaQf3HKJhF9S6MkOkzaOfVse78Kmhp2NW71lqtL9iHGJiLR0qDJ+p9L8r2Vy0Inju1B7D80RTaxoDfjxPHJIdiIKmlzIz1asJ2cLopwWH+1dwAidQIVCOAmraLluhA5U8ftcH0B/vEJN5bWPrP5WyO7lz/vxiGxdlI3qEJuRbouFth6VsVU9izTDxgjNMyNRqJLgC9weGazGvvZ32q48nQBY8raOT/ItY0/m0hOzq4xDepCuo3603Ovrv5ziwhdb+IpaUowfhqpQUZc++wtldESh4Z2Yf1hTPdqNSFRrAsGFCkTgbCW2gMhx5ivWVAA+6f8jAkCd4s3EmBAGEvW12hJfFOkTgsWaLMD1Phn8zZnA0YGlAU+UnluAYe8/NFjfhEHuapWFPW1UeOYEXaBsHsaPiQeH//uqZQFUXwa/vAJv9yZjpnqMQV8ntNS+NWIsRxgy7t07J96JEkBIiDqpwYsykUHi3beDjwahLa7kCOKvgoRzayNLgVGFofg7GmrdkAPcShJOpcxC35a8/j6OiuuRR2XoQkUxjqKt0J2rkmsPkCRLrkT2mgtsUxp90mW3eDwyYlhY8BtQYf5Cy8lxx6SwB5j3aCX+NAmeBaEsMyRCG0/KXAdHANSr0gC3LVhVoSfeTMvS0wLIaXkKn/fspMIt/BQnZXxDBi/y+xstGVCEYA0QKba6gtJChgirBfbaMKiFX7qySuYSpenNSIU9IIz/r9REvLw/AV+DnN8+A0UTLYIscxTXCpWK7euwPnTxVyuscG7cPNEundS4yz3gfIw1356NjRPSCYUKRKin+4W2An7RG9te6HFMKuvuDdGgcHOjYABTChn/oqUojk5KFR8TIPsQ7QDKuBQY4MPXG0P0gPHjwYlCpfTprYw0floFogBAugZTTf8NUjL64F5c1wtpG9bgu";
+    const FTPS_CLIENT_ENCRYPTED_LEGACY_PEM: &str = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,9DD681D0B9DEF50BBA9B0156514D0FB2\n\nRjeYcwWpaDEK9+PR+8eLjTDKt89YjSNTAs4pqwLGOu+kECFqfzWFlTA44WQfW+F6\n+7XC9UoZh35JtLAdHnkz9mj19v7njD9Lffh7DGO537b/I/0VvforluMFFFzjw26G\nsCca23hjzIfYGoaYD4R/8Rz/DY6BS1CiNJJgb/a8/si3+Q5lQx62Px5EoOOCDy9M\nkYAqX6mtBV63FFF6WdvXuM7EVvHr/TgiBsOW4PWiGuhApfbZ52dPD6GQoJQjn+w6\nm/uJ1wXEa/bUWkibadMGBl5dGRIHN4z/2Yr0GoNNOlVwDwWN4cZxYP2c5EmbAYC9\n3g6fHoRDBlN620KkM1WLMUs54GX0IVISO+StfYfP3dHRU5TS7dK9Aezh0iCC1IkM\nGLlBTwbtETAmjpwRvjr6RZqDtXsyEhvpB/vChs5TaNEYoC18J6tOe15wTnNm768R\nLnV14XapgQdYj4K4HBBfbKuI49KjlAmjZaAveeuqoS8qTHkHioYrN4RzsSXy2LT8\nO7MP8q/kVS42xLGV7lR1gZoTHn1JEwz5cpMYvjcGukU+i7ZZR7BstrUW3oswjs+D\nUA1Wpcnva3iUQf579drn0AggvoKGrvFERNJUzs220Vm6sEERIddtD1jaL0yhaG2l\nmuWiCWh2VOkbpjIIW6tkV1NKXp9US3tVzqgZ+oAd6IAyo+pQSw6pDY/ZS0AZ7JNi\nfZffWOQ4k38SCtJjtRRrFuKnqCG2UJmyR278FPuJqC9JerQx69dp0v/65k2RodxU\nadMpQ9EUS7pznV3V/bCPQKkHwPkQIEguwvm+5RtHg8ZdnlWrzxj/PHe9ABocEMB2\nzjM78sUmNN/NKQPCLnbVp7eyDSh4Vi06dq/FnQE2mIscxJvI5/OW4FDByUKKDYFj\n9ajsHzHMP2qr6pRYvWwzxa+86PFcOKYPtFs/ceGwRYFLSq4GLGoKsLTQqV+T7lJ4\nvbbbcOpk5yLRtx8mCq73PwxvVGkNUjc6kW/MFQo6RkRD0yLxPbGhIuqVYVCATcl5\nc5CGvV9qOtORKnlkkW7V/6+nt+et6ewTuicVxfkJFupJmM6jvfUxdyQ4/+HSow4R\nDe8tpYxh+0h90lt+8FgfpaVhR9RzQ29NqWCBFxC/KgLLGaNYIeIfqmpEHzHPDpMm\nIgGCfYSramSLd/zDzoDzg+jfvcDeb4d3VjvaBB5s/E5KWHIzSqFMZT92R30xxTXr\n1MApibz7Hn15WI0MlWtW78IkZYdVt97pQSqhmPPkhFVAXI3iN3Chvnm3k4kl88iu\n39ZU+kM2fd3FujfQk58midFpTBBqcOfB82FD87K2Xgubhm5UfUzB7gNkLtMqY7Ey\n/vzPDTa5J52wllMNdgKlisOVVwRgE/GSnS3i2z1Vp5ks+Pc8wrnNCYGzBHRhTgz7\nvHg9JEXmGNRJ0KfQXJH/C3gru/bB20R8CvPI/+cCcPvUy7/ecbibzuZA7jcH70s6\nDavuKuC1Brwa+HF52e5xxVJTMu6dgyZCT8nxVHa3Fvn3mjh5TYCkP6bSUMUSsjBA\nf9GssbXNGwTNFrGEU5WQpKS0TVrYg1TUpnkfhiCjV0tdPZg+hboLNWcCbTLL42+d\n-----END RSA PRIVATE KEY-----\n";
 
     enum MockControl {
         Plain(TcpStream),
@@ -2128,14 +2346,34 @@ mod tests {
     }
 
     #[allow(deprecated)]
-    fn mock_tls_server_config(cert_b64: &str, key_b64: &str) -> rustls::ServerConfig {
+    fn mock_tls_server_config(
+        cert_b64: &str,
+        key_b64: &str,
+        client_ca_b64: Option<&str>,
+    ) -> rustls::ServerConfig {
         let cert_der = STANDARD.decode(cert_b64).unwrap();
         let key_der = STANDARD.decode(key_b64).unwrap();
         let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        rustls::ServerConfig::builder_with_provider(provider)
+        let builder = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
+            .unwrap();
+        let builder = match client_ca_b64 {
+            Some(ca_b64) => {
+                let mut roots = rustls::RootCertStore::empty();
+                roots
+                    .add(rustls::pki_types::CertificateDer::from(
+                        STANDARD.decode(ca_b64).unwrap(),
+                    ))
+                    .unwrap();
+                let verifier =
+                    rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+                        .build()
+                        .unwrap();
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
+        };
+        builder
             .with_single_cert(
                 vec![rustls::pki_types::CertificateDer::from(cert_der)],
                 rustls::pki_types::PrivateKeyDer::Pkcs8(
@@ -2167,7 +2405,13 @@ mod tests {
         key_b64: &'static str,
         reject_auth_tls: bool,
     ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
-        spawn_mock_ftp_server_with_mode(cert_b64, key_b64, reject_auth_tls, false)
+        spawn_mock_ftp_server_with_mode_and_client_ca(
+            cert_b64,
+            key_b64,
+            reject_auth_tls,
+            false,
+            None,
+        )
     }
 
     /// Like [`spawn_mock_ftp_server`], but when `implicit_tls` is true the
@@ -2180,6 +2424,25 @@ mod tests {
         reject_auth_tls: bool,
         implicit_tls: bool,
     ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
+        spawn_mock_ftp_server_with_mode_and_client_ca(
+            cert_b64,
+            key_b64,
+            reject_auth_tls,
+            implicit_tls,
+            None,
+        )
+    }
+
+    /// Like [`spawn_mock_ftp_server_with_mode`], but when `client_ca_b64` is
+    /// set the server requires a client certificate signed by that CA on both
+    /// the control and data TLS connections.
+    fn spawn_mock_ftp_server_with_mode_and_client_ca(
+        cert_b64: &'static str,
+        key_b64: &'static str,
+        reject_auth_tls: bool,
+        implicit_tls: bool,
+        client_ca_b64: Option<&'static str>,
+    ) -> (SocketAddr, std::thread::JoinHandle<Result<Vec<u8>, String>>) {
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2188,7 +2451,8 @@ mod tests {
             tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
             tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
             let data_listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-            let config = std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64));
+            let config =
+                std::sync::Arc::new(mock_tls_server_config(cert_b64, key_b64, client_ca_b64));
             let mut tls_config: Option<std::sync::Arc<rustls::ServerConfig>> = None;
             let mut protected = false;
             let mut stored = Vec::new();
@@ -2304,7 +2568,7 @@ mod tests {
         (addr, handle)
     }
 
-    fn write_cert_pem(dir: &std::path::Path, name: &str, b64: &str) -> PathBuf {
+    fn write_pem(dir: &std::path::Path, name: &str, label: &str, b64: &str) -> PathBuf {
         fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         let body: Vec<&str> = b64
@@ -2315,12 +2579,16 @@ mod tests {
         fs::write(
             &path,
             format!(
-                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
                 body.join("\n")
             ),
         )
         .unwrap();
         path
+    }
+
+    fn write_cert_pem(dir: &std::path::Path, name: &str, b64: &str) -> PathBuf {
+        write_pem(dir, name, "CERTIFICATE", b64)
     }
 
     fn ftps_temp_dir(tag: &str) -> PathBuf {
@@ -2356,6 +2624,9 @@ mod tests {
             use_ssh_agent: false,
             ca_cert_path,
             accept_invalid_certs,
+            client_cert_path: String::new(),
+            client_key_path: String::new(),
+            client_key_passphrase: String::new(),
         }
     }
 
@@ -2565,6 +2836,307 @@ mod tests {
         };
         let error = connect_error(&conn);
         assert!(error.contains("SSH agent"), "{error}");
+    }
+
+    fn ftps_profile_with_client_auth(
+        port: u16,
+        ca_cert_path: String,
+        client_cert_path: String,
+        client_key_path: String,
+        client_key_passphrase: &str,
+    ) -> RemoteConnection {
+        RemoteConnection {
+            client_cert_path,
+            client_key_path,
+            client_key_passphrase: client_key_passphrase.to_string(),
+            ..ftps_profile(port, ca_cert_path, false)
+        }
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_works_for_explicit_and_implicit_tls() {
+        let dir = ftps_temp_dir("client-explicit");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let cert = write_cert_pem(&dir, "client.pem", FTPS_CLIENT_CERT_B64);
+        let key = write_pem(&dir, "client.key", "PRIVATE KEY", FTPS_CLIENT_KEY_B64);
+        let cert_path = cert.to_string_lossy().into_owned();
+        let key_path = key.to_string_lossy().into_owned();
+
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = ftps_profile_with_client_auth(
+            addr.port(),
+            ca.to_string_lossy().into_owned(),
+            cert_path.clone(),
+            key_path.clone(),
+            "",
+        );
+        let mut session = RemoteSession::connect(&conn).expect("explicit FTPS client cert connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftps);
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.store("/stored.txt", b"uploaded-client").unwrap();
+        session.quit();
+        assert_eq!(handle.join().unwrap().unwrap(), b"uploaded-client");
+
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            true,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = RemoteConnection {
+            protocol: "ftpsi".to_string(),
+            ..ftps_profile_with_client_auth(
+                addr.port(),
+                ca.to_string_lossy().into_owned(),
+                cert_path,
+                key_path,
+                "",
+            )
+        };
+        let mut session = RemoteSession::connect(&conn).expect("implicit FTPS client cert connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftpsi);
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session.quit();
+        handle.join().unwrap().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_requires_valid_client_certificate() {
+        let dir = ftps_temp_dir("client-required");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        let error = connect_error(&conn);
+        assert!(error.contains("client certificate"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+
+        let untrusted_cert = write_cert_pem(&dir, "untrusted.pem", FTPS_TEST_CERT_B64);
+        let untrusted_key = write_pem(&dir, "untrusted.key", "PRIVATE KEY", FTPS_TEST_KEY_B64);
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = ftps_profile_with_client_auth(
+            addr.port(),
+            ca.to_string_lossy().into_owned(),
+            untrusted_cert.to_string_lossy().into_owned(),
+            untrusted_key.to_string_lossy().into_owned(),
+            "",
+        );
+        let error = connect_error(&conn);
+        assert!(error.contains("client certificate"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_reports_missing_invalid_and_mismatched_files() {
+        let dir = ftps_temp_dir("client-invalid");
+        let cert = write_cert_pem(&dir, "client.pem", FTPS_CLIENT_CERT_B64);
+        let key = write_pem(&dir, "client.key", "PRIVATE KEY", FTPS_CLIENT_KEY_B64);
+        let cert_path = cert.to_string_lossy().into_owned();
+        let key_path = key.to_string_lossy().into_owned();
+        let base = ftps_profile(1, String::new(), false);
+
+        let missing_cert = dir.join("missing-cert.pem");
+        let conn = RemoteConnection {
+            client_cert_path: missing_cert.to_string_lossy().into_owned(),
+            client_key_path: key_path.clone(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(
+            error.contains("Failed to read client certificate file"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-password"), "{error}");
+
+        let missing_key = dir.join("missing-key.pem");
+        let conn = RemoteConnection {
+            client_cert_path: cert_path.clone(),
+            client_key_path: missing_key.to_string_lossy().into_owned(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(
+            error.contains("Failed to read client private key file"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-password"), "{error}");
+
+        let bad_cert = dir.join("bad-cert.pem");
+        fs::write(&bad_cert, "not a certificate").unwrap();
+        let conn = RemoteConnection {
+            client_cert_path: bad_cert.to_string_lossy().into_owned(),
+            client_key_path: key_path.clone(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("no certificates found"), "{error}");
+
+        let bad_key = dir.join("bad-key.pem");
+        fs::write(&bad_key, "not a key").unwrap();
+        let conn = RemoteConnection {
+            client_cert_path: cert_path.clone(),
+            client_key_path: bad_key.to_string_lossy().into_owned(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("not a PEM private key"), "{error}");
+
+        let corrupt_key = write_pem(&dir, "corrupt-key.pem", "PRIVATE KEY", "AAAA");
+        let conn = RemoteConnection {
+            client_cert_path: cert_path.clone(),
+            client_key_path: corrupt_key.to_string_lossy().into_owned(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("invalid private key data"), "{error}");
+
+        let mismatched_key = write_pem(&dir, "mismatch.key", "PRIVATE KEY", FTPS_TEST_KEY_B64);
+        let conn = RemoteConnection {
+            client_cert_path: cert_path.clone(),
+            client_key_path: mismatched_key.to_string_lossy().into_owned(),
+            ..base.clone()
+        };
+        let error = connect_error(&conn);
+        assert!(error.contains("do not match"), "{error}");
+
+        let cert_only = RemoteConnection {
+            client_cert_path: cert_path.clone(),
+            ..base.clone()
+        };
+        let error = connect_error(&cert_only);
+        assert!(error.contains("both be specified"), "{error}");
+        let key_only = RemoteConnection {
+            client_key_path: key_path,
+            ..base.clone()
+        };
+        let error = connect_error(&key_only);
+        assert!(error.contains("both be specified"), "{error}");
+        let passphrase_only = RemoteConnection {
+            client_key_passphrase: "orphan-passphrase".to_string(),
+            ..base
+        };
+        let error = connect_error(&passphrase_only);
+        assert!(error.contains("requires a client certificate"), "{error}");
+        assert!(!error.contains("orphan-passphrase"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_client_cert_auth_decrypts_encrypted_pkcs8_and_legacy_pem_keys() {
+        let dir = ftps_temp_dir("client-encrypted");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let cert = write_cert_pem(&dir, "client.pem", FTPS_CLIENT_CERT_B64);
+        let enc_pkcs8 = write_pem(
+            &dir,
+            "enc-pkcs8.key",
+            "ENCRYPTED PRIVATE KEY",
+            FTPS_CLIENT_ENCRYPTED_PKCS8_B64,
+        );
+        let cert_path = cert.to_string_lossy().into_owned();
+        let enc_pkcs8_path = enc_pkcs8.to_string_lossy().into_owned();
+        let ca_path = ca.to_string_lossy().into_owned();
+
+        let no_passphrase = ftps_profile_with_client_auth(
+            1,
+            ca_path.clone(),
+            cert_path.clone(),
+            enc_pkcs8_path.clone(),
+            "",
+        );
+        let error = connect_error(&no_passphrase);
+        assert!(error.contains("passphrase-protected"), "{error}");
+        assert!(!error.contains("client-passphrase"), "{error}");
+
+        let wrong_passphrase = ftps_profile_with_client_auth(
+            1,
+            ca_path.clone(),
+            cert_path.clone(),
+            enc_pkcs8_path.clone(),
+            "wrong-client-passphrase",
+        );
+        let error = connect_error(&wrong_passphrase);
+        assert!(error.contains("Failed to decrypt"), "{error}");
+        assert!(!error.contains("wrong-client-passphrase"), "{error}");
+
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = ftps_profile_with_client_auth(
+            addr.port(),
+            ca_path.clone(),
+            cert_path.clone(),
+            enc_pkcs8_path,
+            "client-passphrase",
+        );
+        let mut session =
+            RemoteSession::connect(&conn).expect("encrypted PKCS#8 client key connect");
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        session.quit();
+        handle.join().unwrap().unwrap();
+
+        let legacy_path = dir.join("enc-legacy.key");
+        fs::write(&legacy_path, FTPS_CLIENT_ENCRYPTED_LEGACY_PEM).unwrap();
+        let legacy_path = legacy_path.to_string_lossy().into_owned();
+        let (addr, handle) = spawn_mock_ftp_server_with_mode_and_client_ca(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            false,
+            false,
+            Some(FTPS_CLIENT_CA_B64),
+        );
+        let conn = ftps_profile_with_client_auth(
+            addr.port(),
+            ca_path.clone(),
+            cert_path.clone(),
+            legacy_path.clone(),
+            "client-passphrase",
+        );
+        let mut session =
+            RemoteSession::connect(&conn).expect("legacy encrypted PEM client key connect");
+        assert_eq!(session.list().unwrap()[0].name, "hello.txt");
+        session.quit();
+        handle.join().unwrap().unwrap();
+
+        let legacy_wrong = ftps_profile_with_client_auth(
+            1,
+            ca_path,
+            cert_path,
+            legacy_path,
+            "wrong-client-passphrase",
+        );
+        let error = connect_error(&legacy_wrong);
+        assert!(error.contains("Failed to decrypt"), "{error}");
+        assert!(!error.contains("wrong-client-passphrase"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
