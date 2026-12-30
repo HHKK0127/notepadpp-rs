@@ -441,8 +441,12 @@
   残りを HereQ として保持する。エスケープ（\" / \$ / \\）とバッククォート、複数行の
   文字列・heredoc・バッククォート継続を壊さない。単一引用符 '...' と $'...'、
   クォート/エスケープ済みデリミタ（<<'EOF' / <<"EOF" / <<\EOF）は補間しない。
-  展開外（トップレベル）のバッククォート内は # をコメント分割せず Backtick のまま
-   （上流既定 styling.inside.backticks = false 相当）。
+  展開外のバッククォート（トップレベル・ダブルクォート文字列内・補間 heredoc 内）でも、
+  行頭・空白/メタ文字後・バッククォート直後の # を CommentLine に分割し、コメントが
+  閉じバッククォート（および文字列/heredoc の終端）を隠してもトップレベルは
+  in_string、文字列/heredoc は bash_backtick_outer でバッククォート継続状態を維持し、
+  次行で再開・閉じる。バッククォート内の引用符内の # やエスケープ済み # はコメントに
+  しない。
 - Perl: $scalar / @array / %hash / *glob を PerlScalar（SCALAR）/ PerlArray（ARRAY）/
   PerlHash（HASH）/ PerlSymbolTable（SYMBOL TABLE）として色分けする。特殊変数
   （$_ / @_ / %ENV / $1 / $? / $@ / $! / $$ / $& 等）、$#array、$Foo::Bar、
@@ -610,7 +614,6 @@
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
-- bash は展開内（バッククォート内を含む）の # コメントを CommentLine に分割するが、`$()` / `${}` 展開外（トップレベル・文字列内・heredoc 内）のバッククォート内コメント分割は未対応。
 - 印刷 PDF の背景矩形と折り返しは等幅グリッド基準の近似で、非等幅フォントでは実測幅と
   差が出る。Markdown プレビューはコードフェンスの背景色反映までで、通常テキストは
   トークン背景色を描画しない
