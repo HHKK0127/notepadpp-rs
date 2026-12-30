@@ -630,7 +630,9 @@
   数式環境（MATH BLOCK）、\verb|...| と verbatim / lstlisting 環境（VERBATIM
   SEGMENT、開始行の残りも verbatim）、短コマンド \( / \) / \\ / $$ 等
   （SHORT COMMAND）、特殊文字 \# / \$ / \% / \& / \_ / \{ / \} / \ 等（SPECIAL
-  CHAR）、不正なタグ・未終端の \verb・行末の \ の構文エラー（SYNTAX ERROR）を
+  CHAR）、不正なタグ（不正位置まで ERROR、残りは継続解析）・閉じ区切りのない
+  \verb（区切り文字を欠く行末の \verb と \verb* / \verb  は上流同様に Command
+  のみ）・行末の単一 \ の構文エラー（SYNTAX ERROR）を
   色分けする。複数行状態は LexState の latex_math_mode / latex_block_comment /
   latex_verbatim_env / latex_cmdopt に持ち、reset_embedded_code_state でクリアする。
   TokenKind に TagOpening / TagClosing / MathInline / MathBlock / CommentBlock /
@@ -638,8 +640,9 @@
   Error の style_names() に SYNTAX ERROR を追加して latex の実スタイル名へ解決させる。
   残差: 上流の折りたたみ（fold）は対象外。latexIsCmdOpt は文書全体を先読みするため、
   コマンド行末の直後から次行以降で始まる任意引数は本移植では扱わず、同一行で [ が
-  開いて次行へ続く場合のみ latex_cmdopt で継続する（閉じ ] が無いまま文書末尾に
-  達しても上流のように不成立へ戻さず COMMAND OPTIONAL ARGUMENT のまま）。
+  開いて次行へ続く場合のみ latex_cmdopt で継続する。継続行で ] より前に特殊文字
+  （# $ % & _ { } や %）が見つかればその行から通常解析へ戻すが、開始行で出力済みの
+  COMMAND OPTIONAL ARGUMENT トークンは取り消せない。
   \verb* は上流同様に verbatim として扱わない
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
@@ -675,7 +678,7 @@
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
-  LaTeX は折りたたみとコマンド行末越しの任意引数先読み・未閉任意引数のロールバックを未対応。
+  LaTeX は折りたたみとコマンド行末越しの任意引数先読み・継続行で不成立になった場合の開始行トークンのロールバックを未対応。
 - 印刷 PDF の背景矩形と折り返しは埋め込み TrueType 本文フォントがある場合は実測
   グリフ幅・フォントメトリクス基準だが、未収録グリフの幅計測と CJK Type0 等の
   フォールバック本文は従来の近似幅（ASCII 0.6em・非 ASCII 1em）のまま（後者は

@@ -2718,7 +2718,7 @@ fn content_stream(
         // Explicit syntax backgrounds sit behind the body text. Draw one
         // rectangle per contiguous run using the same measured glyph advances
         // as wrapping, tab expansion and the line-number gutter; the baseline
-        // of line `i` follows the `T*` leading steps used by the text block.
+        // of line `i` is set with an explicit `Tm` text matrix.
         let font_size = settings.font_size as f32;
         let body_x = settings.margin_left as f32 + g.gutter_advance;
         for (i, line) in lines.iter().enumerate() {

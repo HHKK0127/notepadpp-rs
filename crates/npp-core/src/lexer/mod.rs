@@ -5040,9 +5040,17 @@ impl Lexer {
                 }
             }
         }
-        // Continue a multi-line command optional argument until `]`.
+        // Continue a multi-line command optional argument until `]`. A
+        // special character before `]` cancels the optional argument and the
+        // line is re-tokenized normally (tokens already emitted for earlier
+        // lines cannot be reverted in a line-by-line lexer).
         if state.latex_cmdopt {
-            if let Some(pos) = (i..n).find(|&j| chars[j] == ']') {
+            let close = (i..n).find(|&j| chars[j] == ']');
+            let invalid =
+                (i..close.unwrap_or(n)).any(|j| chars[j] > ' ' && latex_is_special(chars[j]));
+            if invalid {
+                state.latex_cmdopt = false;
+            } else if let Some(pos) = close {
                 tokens.push(Token::new(i, pos + 1, TokenKind::CommandOptionalArgument));
                 state.latex_cmdopt = false;
                 i = pos + 1;
@@ -5127,7 +5135,7 @@ impl Lexer {
                     }
                     if latex_command_is(&chars, start, end, "begin") {
                         match latex_tag_match(&chars, i) {
-                            Some(tag) => {
+                            Ok(tag) => {
                                 tokens.push(Token::new(i, tag.end, TokenKind::TagOpening));
                                 i = tag.end;
                                 if tag.name == "verbatim" || tag.name == "lstlisting" {
@@ -5170,16 +5178,17 @@ impl Lexer {
                                     mode = 2;
                                 }
                             }
-                            None => {
-                                if i < n {
-                                    tokens.push(Token::new(i, n, TokenKind::Error));
+                            Err(error_end) => {
+                                if error_end > i {
+                                    tokens.push(Token::new(i, error_end, TokenKind::Error));
                                 }
-                                break;
+                                i = error_end.max(i);
+                                continue;
                             }
                         }
                     } else if latex_command_is(&chars, start, end, "end") {
                         match latex_tag_match(&chars, i) {
-                            Some(tag) => {
+                            Ok(tag) => {
                                 tokens.push(Token::new(i, tag.end, TokenKind::TagClosing));
                                 if (mode == 1 && tag.name == "math")
                                     || (mode == 2 && latex_is_math_env(&tag.name))
@@ -5188,11 +5197,12 @@ impl Lexer {
                                 }
                                 i = tag.end;
                             }
-                            None => {
-                                if i < n {
-                                    tokens.push(Token::new(i, n, TokenKind::Error));
+                            Err(error_end) => {
+                                if error_end > i {
+                                    tokens.push(Token::new(i, error_end, TokenKind::Error));
                                 }
-                                break;
+                                i = error_end.max(i);
+                                continue;
                             }
                         }
                     } else if latex_command_is(&chars, start, end, "verb")
@@ -7272,30 +7282,33 @@ struct LatexTagMatch {
 
 /// Validate a LaTeX environment tag starting at `start`, matching upstream
 /// `latexIsTagValid`: optional blanks, then `{` with letters / `*` until `}`.
-fn latex_tag_match(chars: &[char], start: usize) -> Option<LatexTagMatch> {
+///
+/// On failure returns the exclusive end of the invalid span (including the
+/// offending character, or the line end when the tag is incomplete).
+fn latex_tag_match(chars: &[char], start: usize) -> Result<LatexTagMatch, usize> {
     let n = chars.len();
     let mut j = start;
     while j < n && matches!(chars[j], ' ' | '\t') {
         j += 1;
     }
     if chars.get(j) != Some(&'{') {
-        return None;
+        return Err((j + 1).min(n));
     }
     j += 1;
     let name_start = j;
     while j < n {
         if chars[j] == '}' {
-            return Some(LatexTagMatch {
+            return Ok(LatexTagMatch {
                 end: j + 1,
                 name: chars[name_start..j].iter().collect(),
             });
         }
         if !chars[j].is_ascii_alphabetic() && chars[j] != '*' {
-            return None;
+            return Err(j + 1);
         }
         j += 1;
     }
-    None
+    Err(n)
 }
 
 /// Whether `name` is one of LexLaTeX's display-math environments, allowing
@@ -7328,7 +7341,7 @@ fn latex_find_end_tag(
             && chars[p + 1] == 'e'
             && chars[p + 2] == 'n'
             && chars[p + 3] == 'd'
-            && let Some(tag) = latex_tag_match(chars, p + 4)
+            && let Ok(tag) = latex_tag_match(chars, p + 4)
             && names.contains(&tag.name.as_str())
         {
             return Some((p, tag));
@@ -21209,7 +21222,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn vb_comments_rem_strings_and_dates() {
         let vb = lexer("vb");
         assert_eq!(
@@ -21451,9 +21463,22 @@ mod tests {
         // The bundled vb table has no STRING EOL WordsStyle.
         assert!(vb.style_for_kind(TokenKind::StringEol).is_none());
         assert_eq!(lexer_kind(Language::from_name("vb")), Some(LexerKind::Vb));
+
+        // The shared DEFAULT fallback for Identifier must not change tables
+        // that define an explicit IDENTIFIER style.
+        let table = crate::style::StyleTable::embedded();
+        for name in ["css", "yaml", "toml", "makefile", "powershell"] {
+            let lexer = table.lexer(name).unwrap_or_else(|| panic!("{name} styles"));
+            assert_eq!(
+                lexer
+                    .style_for_kind(TokenKind::Identifier)
+                    .map(|style| style.name.as_str()),
+                Some("IDENTIFIER"),
+                "{name}"
+            );
+        }
     }
 
-    #[test]
     #[test]
     fn latex_comments_commands_and_tags() {
         let latex = lexer("latex");
@@ -21560,6 +21585,29 @@ mod tests {
         assert_eq!(
             token_texts("a,b]", &tokens),
             vec![(TokenKind::CommandOptionalArgument, "a,b]".to_string())]
+        );
+        assert!(!state.latex_cmdopt);
+
+        // A special character before `]` on a continuation line cancels the
+        // optional argument; the current line is tokenized normally.
+        let (_, state) = latex.tokenize_line("\\documentclass[a4paper,", LexState::default());
+        assert!(state.latex_cmdopt);
+        let (tokens, state) = latex.tokenize_line("% note", state);
+        assert_eq!(
+            token_texts("% note", &tokens),
+            vec![(TokenKind::Comment, "% note".to_string())]
+        );
+        assert!(!state.latex_cmdopt);
+        let (_, state) = latex.tokenize_line("\\cmd[a", LexState::default());
+        assert!(state.latex_cmdopt);
+        let (tokens, state) = latex.tokenize_line("$x$", state);
+        assert_eq!(
+            token_texts("$x$", &tokens),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::MathInline, "x".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
         );
         assert!(!state.latex_cmdopt);
     }
@@ -21782,6 +21830,25 @@ mod tests {
                 (TokenKind::Error, "{env".to_string()),
             ]
         );
+        // Invalid tags stop at the invalid character and normal lexing
+        // continues, so a following comment is still highlighted.
+        assert_eq!(
+            tokens_of(&latex, "\\begin{bad env} % note"),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::Error, "{bad ".to_string()),
+                (TokenKind::Comment, "% note".to_string()),
+            ]
+        );
+        // A `\verb` at line end or followed by `*` / space is not a verbatim
+        // command (upstream behavior); only the command token is emitted.
+        for source in ["\\verb", "\\verb*", "\\verb "] {
+            assert_eq!(
+                tokens_of(&latex, source),
+                vec![(TokenKind::Command, "\\verb".to_string())],
+                "{source}"
+            );
+        }
     }
 
     #[test]
