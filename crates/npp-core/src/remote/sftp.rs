@@ -1,4 +1,5 @@
-//! SFTP session over SSH (password, private key or ssh-agent authentication).
+//! SFTP session over SSH (password, private key, SSH certificate or ssh-agent
+//! authentication).
 //!
 //! The UI calls these methods synchronously, so the session owns a
 //! single-threaded Tokio runtime and drives each asynchronous request with
@@ -15,15 +16,23 @@
 //! non-empty `key_path` takes precedence over `RemoteConnection::use_ssh_agent`;
 //! with an empty `key_path`, `use_ssh_agent` selects agent authentication
 //! (`SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on Windows) and
-//! otherwise password authentication is used.
+//! otherwise password authentication is used. If the private key has a
+//! sibling `<key>-cert.pub` OpenSSH user certificate (or `key_path` itself
+//! names a `-cert.pub` certificate), certificate authentication is used with
+//! that key. ssh-agent certificate identities are also tried alongside plain
+//! identities.
 //!
 //! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
 //! hashed hostnames because the `hash-sha1` feature is enabled). Changed host
-//! keys and unreadable `known_hosts` files are always rejected. `connect`
-//! keeps strict verification (unknown host keys are rejected and must be
-//! added manually), while `connect_interactive` returns an unknown host key as
-//! a [`HostKeyChallenge`] so the UI can show its SHA256 fingerprint and key
-//! type and only append it to `known_hosts` after explicit user approval.
+//! keys and unreadable `known_hosts` files are always rejected. A server host
+//! certificate is accepted only when signed by a CA key listed in a matching
+//! `@cert-authority` entry, within its validity window, for a matching host
+//! principal, without unknown critical options; host certificates are never
+//! learned through TOFU. `connect` keeps strict verification (unknown host
+//! keys are rejected and must be added manually), while `connect_interactive`
+//! returns an unknown host key as a [`HostKeyChallenge`] so the UI can show its
+//! SHA256 fingerprint and key type and only append it to `known_hosts` after
+//! explicit user approval.
 
 use std::borrow::Cow;
 use std::fs::OpenOptions;
@@ -32,18 +41,22 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hmac::{Hmac, KeyInit, Mac};
 use russh::client::{Config as SshConfig, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
+use russh::keys::ssh_key::certificate::CertType;
+use russh::keys::ssh_key::known_hosts::{HostPatterns, KnownHosts, Marker};
 use russh::keys::{
-    Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
-    check_known_hosts_path, load_secret_key,
+    Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
+    PublicKeyOrCertificate, check_known_hosts_path, load_secret_key,
 };
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
+use sha1::Sha1;
 use tokio::runtime::Runtime;
 
 use super::sftp_key::load_pem_key;
@@ -78,7 +91,10 @@ type SftpAgentClient = AgentClient<tokio::net::windows::named_pipe::NamedPipeCli
 /// Authentication method selected for one SFTP connection.
 enum SftpAuth {
     Password(String),
-    PrivateKey(Arc<PrivateKey>),
+    PrivateKey {
+        key: Arc<PrivateKey>,
+        certificate: Option<Box<Certificate>>,
+    },
     Agent,
 }
 
@@ -174,7 +190,11 @@ impl SftpSession {
         let auth = match select_sftp_auth_method(&key_path, conn.use_ssh_agent) {
             SftpAuthMethod::Password => SftpAuth::Password(conn.password.clone()),
             SftpAuthMethod::PrivateKey => {
-                SftpAuth::PrivateKey(Arc::new(load_client_key(&key_path, passphrase)?))
+                let loaded = load_client_key_with_certificate(&key_path, passphrase)?;
+                SftpAuth::PrivateKey {
+                    key: Arc::new(loaded.key),
+                    certificate: loaded.certificate.map(Box::new),
+                }
             }
             SftpAuthMethod::Agent => SftpAuth::Agent,
         };
@@ -246,7 +266,7 @@ impl SftpSession {
                             })?;
                             authenticate_agent_publickey(&mut ssh, &username, agent).await?;
                         }
-                        SftpAuth::PrivateKey(key) => {
+                        SftpAuth::PrivateKey { key, certificate } => {
                             // Legacy ssh-rsa (SHA-1) signatures are rejected;
                             // only RSA keys need the server-sig-algs lookup.
                             let hash_alg = if key.algorithm().is_rsa() {
@@ -268,14 +288,25 @@ impl SftpSession {
                                 None
                             };
                             let key = PrivateKeyWithHashAlg::new(key, hash_alg);
-                            let result = ssh
-                                .authenticate_publickey(username, key)
-                                .await
-                                .map_err(|e| format!("Authentication failed: {e}"))?;
+                            let used_certificate = certificate.is_some();
+                            let result = match certificate {
+                                Some(certificate) => {
+                                    ssh.authenticate_openssh_cert(username, key, *certificate)
+                                        .await
+                                }
+                                None => ssh.authenticate_publickey(username, key).await,
+                            }
+                            .map_err(|e| format!("Authentication failed: {e}"))?;
                             if !result.success() {
-                                return Err(format!(
-                                    "Login failed: public key authentication rejected (key file: {key_path})"
-                                ));
+                                return Err(if used_certificate {
+                                    format!(
+                                        "Login failed: SSH certificate authentication rejected (key file: {key_path})"
+                                    )
+                                } else {
+                                    format!(
+                                        "Login failed: public key authentication rejected (key file: {key_path})"
+                                    )
+                                });
                             }
                         }
                     }
@@ -729,30 +760,25 @@ async fn request_agent_identities(
     Ok(identities)
 }
 
-/// Try every plain (non-certificate) agent identity until the server accepts
-/// one. RSA identities always use rsa-sha2; legacy ssh-rsa (SHA-1) is skipped
-/// and never selected.
+/// Whether an agent identity is backed by an RSA key (plain or certificate).
+fn agent_identity_uses_rsa(identity: &AgentIdentity) -> bool {
+    match identity {
+        AgentIdentity::PublicKey { key, .. } => key.algorithm().is_rsa(),
+        AgentIdentity::Certificate { certificate, .. } => certificate.algorithm().is_rsa(),
+    }
+}
+
+/// Try every agent identity (plain key or OpenSSH certificate) until the
+/// server accepts one. RSA identities always use rsa-sha2; legacy ssh-rsa
+/// (SHA-1) is skipped and never selected.
 async fn authenticate_agent_publickey(
     ssh: &mut Handle<KnownHostsHandler>,
     username: &str,
     agent: &mut SftpAgentClient,
 ) -> Result<(), String> {
     let identities = request_agent_identities(agent).await?;
-    let public_keys: Vec<PublicKey> = identities
-        .iter()
-        .filter_map(|identity| match identity {
-            AgentIdentity::PublicKey { key, .. } => Some(key.clone()),
-            AgentIdentity::Certificate { .. } => None,
-        })
-        .collect();
-    if public_keys.is_empty() {
-        return Err(
-            "SSH agent authentication failed: agent only holds SSH certificate identities (SSH certificates are not supported)"
-                .to_string(),
-        );
-    }
 
-    let has_rsa = public_keys.iter().any(|key| key.algorithm().is_rsa());
+    let has_rsa = identities.iter().any(agent_identity_uses_rsa);
     let rsa_hash = if has_rsa {
         let server_rsa_hash = ssh
             .best_supported_rsa_hash()
@@ -766,8 +792,8 @@ async fn authenticate_agent_publickey(
     let mut any_tried = false;
     let mut legacy_rsa_skipped = false;
     let mut signing_error: Option<String> = None;
-    for public_key in public_keys {
-        let hash_alg = if public_key.algorithm().is_rsa() {
+    for identity in identities {
+        let hash_alg = if agent_identity_uses_rsa(&identity) {
             match rsa_hash {
                 Some(AgentRsaHash::Sha2(hash)) => {
                     any_tried = true;
@@ -788,9 +814,26 @@ async fn authenticate_agent_publickey(
             any_tried = true;
             None
         };
-        let result = ssh
-            .authenticate_publickey_with(username.to_string(), public_key, hash_alg, &mut *agent)
-            .await;
+        let result = match &identity {
+            AgentIdentity::PublicKey { key, .. } => {
+                ssh.authenticate_publickey_with(
+                    username.to_string(),
+                    key.clone(),
+                    hash_alg,
+                    &mut *agent,
+                )
+                .await
+            }
+            AgentIdentity::Certificate { certificate, .. } => {
+                ssh.authenticate_certificate_with(
+                    username.to_string(),
+                    certificate.clone(),
+                    hash_alg,
+                    &mut *agent,
+                )
+                .await
+            }
+        };
         match result {
             Ok(result) if result.success() => return Ok(()),
             Ok(_) => {}
@@ -821,17 +864,165 @@ async fn authenticate_agent_publickey(
     Err("Login failed: ssh-agent public key authentication rejected".to_string())
 }
 
+/// Local private key plus an optional OpenSSH user certificate.
+struct LoadedClientKey {
+    key: PrivateKey,
+    certificate: Option<Certificate>,
+}
+
+/// Load a local private key and an optional matching OpenSSH user certificate.
+///
+/// A `-cert.pub` path is treated as the certificate and paired with the private
+/// key named by the path without that suffix. Otherwise the private key is
+/// loaded and `<key>-cert.pub` is used when that sibling file exists.
+fn load_client_key_with_certificate(
+    key_path: &str,
+    passphrase: Option<&str>,
+) -> Result<LoadedClientKey, String> {
+    let normalized = normalize_key_path(key_path)?;
+    if normalized.is_empty() {
+        return Err("Key file path is empty".to_string());
+    }
+    let path = expand_key_path(&normalized)?;
+    if is_certificate_path(&path) {
+        let private_path = private_key_path_from_certificate(&path)?;
+        let key = load_client_key_file(&private_path, passphrase)?;
+        let certificate = load_client_certificate(&path, &key)?;
+        return Ok(LoadedClientKey {
+            key,
+            certificate: Some(certificate),
+        });
+    }
+    let key = load_client_key_file(&path, passphrase)?;
+    let certificate_path = sibling_certificate_path(&path)?;
+    let certificate = match std::fs::metadata(&certificate_path) {
+        Ok(metadata) if metadata.is_file() => {
+            Some(load_client_certificate(&certificate_path, &key)?)
+        }
+        Ok(_) => {
+            return Err(format!(
+                "Certificate file is not a regular file: {}",
+                certificate_path.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "Cannot access certificate file {}: {error}",
+                certificate_path.display()
+            ));
+        }
+    };
+    Ok(LoadedClientKey { key, certificate })
+}
+
+/// True when the key path names an OpenSSH certificate (`-cert.pub`).
+fn is_certificate_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("-cert.pub"))
+}
+
+/// Derive the private key path paired with a `-cert.pub` certificate path.
+fn private_key_path_from_certificate(certificate_path: &Path) -> Result<PathBuf, String> {
+    let file_name = certificate_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "Invalid certificate file path: {}",
+                certificate_path.display()
+            )
+        })?;
+    let stem = file_name.strip_suffix("-cert.pub").ok_or_else(|| {
+        format!(
+            "Certificate file name must end with -cert.pub: {}",
+            certificate_path.display()
+        )
+    })?;
+    if stem.is_empty() {
+        return Err(format!(
+            "Invalid certificate file path: {}",
+            certificate_path.display()
+        ));
+    }
+    Ok(certificate_path.with_file_name(stem))
+}
+
+/// Path of the OpenSSH certificate sibling for a private key path
+/// (`id_ed25519` -> `id_ed25519-cert.pub`).
+fn sibling_certificate_path(private_key_path: &Path) -> Result<PathBuf, String> {
+    let file_name = private_key_path
+        .file_name()
+        .ok_or_else(|| format!("Invalid key file path: {}", private_key_path.display()))?;
+    let mut certificate_name = file_name.to_os_string();
+    certificate_name.push("-cert.pub");
+    Ok(private_key_path.with_file_name(certificate_name))
+}
+
+/// Load and validate an OpenSSH user certificate matching `key`.
+fn load_client_certificate(
+    certificate_path: &Path,
+    key: &PrivateKey,
+) -> Result<Certificate, String> {
+    let metadata = std::fs::metadata(certificate_path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("Certificate file not found: {}", certificate_path.display())
+        }
+        _ => format!(
+            "Cannot access certificate file {}: {error}",
+            certificate_path.display()
+        ),
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "Certificate file is not a regular file: {}",
+            certificate_path.display()
+        ));
+    }
+    let contents = std::fs::read_to_string(certificate_path).map_err(|error| {
+        format!(
+            "Cannot read certificate file {}: {error}",
+            certificate_path.display()
+        )
+    })?;
+    let certificate = Certificate::from_openssh(&contents).map_err(|error| {
+        format!(
+            "Failed to parse certificate file {}: {error}",
+            certificate_path.display()
+        )
+    })?;
+    if certificate.cert_type() != CertType::User {
+        return Err(format!(
+            "Certificate file is not a user certificate: {}",
+            certificate_path.display()
+        ));
+    }
+    if certificate.public_key() != key.public_key().key_data() {
+        return Err(format!(
+            "Certificate file public key does not match private key: {}",
+            certificate_path.display()
+        ));
+    }
+    Ok(certificate)
+}
+
 /// Load and validate a local private key file for SFTP public key
 /// authentication, decrypting a passphrase-protected OpenSSH, PEM, or PKCS#8
 /// key when `passphrase` is provided. Error messages never include key
 /// contents, passwords or passphrases.
+#[cfg(test)]
 fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKey, String> {
     let normalized = normalize_key_path(key_path)?;
     if normalized.is_empty() {
         return Err("Key file path is empty".to_string());
     }
     let path = expand_key_path(&normalized)?;
-    let metadata = std::fs::metadata(&path).map_err(|error| match error.kind() {
+    load_client_key_file(&path, passphrase)
+}
+
+fn load_client_key_file(path: &Path, passphrase: Option<&str>) -> Result<PrivateKey, String> {
+    let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => format!("Key file not found: {}", path.display()),
         _ => format!("Cannot access key file {}: {error}", path.display()),
     })?;
@@ -841,10 +1032,10 @@ fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKe
             path.display()
         ));
     }
-    match load_secret_key(&path, None) {
+    match load_secret_key(path, None) {
         Ok(key) => Ok(key),
         Err(russh::keys::Error::KeyIsEncrypted) => {
-            let contents = read_key_file(&path)?;
+            let contents = read_key_file(path)?;
             if is_openssh_private_key(&contents) {
                 let Some(passphrase) = passphrase.filter(|value| !value.is_empty()) else {
                     return Err(format!(
@@ -852,9 +1043,9 @@ fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKe
                         path.display()
                     ));
                 };
-                decrypt_openssh_key(&path, passphrase)
+                decrypt_openssh_key(path, passphrase)
             } else {
-                load_pem_key(&path, &contents, passphrase)?.ok_or_else(|| {
+                load_pem_key(path, &contents, passphrase)?.ok_or_else(|| {
                     format!(
                         "Key file is passphrase-protected but is not a supported encrypted \
                          OpenSSH or PEM private key: {}",
@@ -864,8 +1055,8 @@ fn load_client_key(key_path: &str, passphrase: Option<&str>) -> Result<PrivateKe
             }
         }
         Err(load_error) => {
-            let contents = read_key_file(&path)?;
-            load_pem_key(&path, &contents, passphrase)?
+            let contents = read_key_file(path)?;
+            load_pem_key(path, &contents, passphrase)?
                 .ok_or_else(|| format!("Failed to load key file {}: {load_error}", path.display()))
         }
     }
@@ -1057,9 +1248,20 @@ impl Handler for KnownHostsHandler {
         &mut self,
         server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let key = server_public_key.public_key();
-        let info = host_key_info(&self.host, self.port, &key, &self.known_hosts_path);
-        match classify_known_host_key(&self.host, self.port, &key, &self.known_hosts_path)? {
+        let key = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key,
+            PublicKeyOrCertificate::Certificate(certificate) => {
+                validate_host_certificate(
+                    &self.host,
+                    self.port,
+                    certificate,
+                    &self.known_hosts_path,
+                )?;
+                return Ok(true);
+            }
+        };
+        let info = host_key_info(&self.host, self.port, key, &self.known_hosts_path);
+        match classify_known_host_key(&self.host, self.port, key, &self.known_hosts_path)? {
             KnownHostKeyStatus::Match => Ok(true),
             KnownHostKeyStatus::Unknown if self.allow_unknown_challenge => {
                 let mut slot = self
@@ -1068,7 +1270,7 @@ impl Handler for KnownHostsHandler {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 *slot = Some(HostKeyChallenge {
                     info,
-                    public_key: key,
+                    public_key: key.clone(),
                 });
                 Ok(false)
             }
@@ -1106,16 +1308,182 @@ enum KnownHostKeyStatus {
     Changed { line: usize },
 }
 
-/// Classify `key` against the entries for `host:port` in `known_hosts_path`.
-///
-/// Unreadable files, non-file paths and malformed known_hosts entries remain
-/// errors with the same wording as the original strict verifier.
-fn classify_known_host_key(
+/// Validate a server host certificate against matching `@cert-authority`
+/// entries in `known_hosts_path` using the current system clock.
+fn validate_host_certificate(
     host: &str,
     port: u16,
-    key: &PublicKey,
+    certificate: &Certificate,
     known_hosts_path: &Path,
-) -> Result<KnownHostKeyStatus, SftpClientError> {
+) -> Result<(), SftpClientError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    validate_host_certificate_at(host, port, certificate, known_hosts_path, now_unix)
+}
+
+/// Validate a host certificate at an explicit Unix timestamp.
+///
+/// Requires a host certificate signed by a CA key from a matching
+/// `@cert-authority` entry, a valid signature, a timestamp in
+/// `[valid_after, valid_before)`, a matching host principal (empty principals
+/// are valid for all hosts) and no critical options.
+fn validate_host_certificate_at(
+    host: &str,
+    port: u16,
+    certificate: &Certificate,
+    known_hosts_path: &Path,
+    now_unix: u64,
+) -> Result<(), SftpClientError> {
+    let public_key = PublicKey::new(certificate.public_key().clone(), "");
+    let info = host_key_info(host, port, &public_key, known_hosts_path);
+    if certificate.cert_type() != CertType::Host {
+        return Err(SftpClientError(format!(
+            "Host key verification failed: server presented a non-host certificate for {host}:{port} ({})",
+            host_key_label(&info)
+        )));
+    }
+    if !certificate.critical_options().is_empty() {
+        return Err(SftpClientError(format!(
+            "Host key verification failed: host certificate for {host}:{port} has unsupported critical options"
+        )));
+    }
+    ensure_known_hosts_path_accessible(known_hosts_path)?;
+    let contents = match std::fs::read_to_string(known_hosts_path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(SftpClientError(format!(
+                "Cannot read known_hosts file {}: {error}",
+                known_hosts_path.display()
+            )));
+        }
+    };
+
+    let mut ca_keys = Vec::new();
+    for entry in KnownHosts::new(&contents) {
+        let entry = entry.map_err(|error| {
+            SftpClientError(format!(
+                "Host key verification failed for {host}:{port} ({}): {error}",
+                host_key_label(&info)
+            ))
+        })?;
+        if entry.marker() == Some(&Marker::CertAuthority)
+            && known_hosts_patterns_match(entry.host_patterns(), host, port)
+        {
+            ca_keys.push(entry.public_key().clone());
+        }
+    }
+    if ca_keys.is_empty() {
+        return Err(SftpClientError(format!(
+            "Host key verification failed: server presented a host certificate for {host}:{port} ({}), but {} has no matching @cert-authority entry",
+            host_key_label(&info),
+            known_hosts_path.display()
+        )));
+    }
+    if !ca_keys
+        .iter()
+        .any(|ca_key| ca_key.key_data() == certificate.signature_key())
+    {
+        let ca_info = host_key_info(
+            host,
+            port,
+            &PublicKey::new(certificate.signature_key().clone(), ""),
+            known_hosts_path,
+        );
+        return Err(SftpClientError(format!(
+            "Host key verification failed: host certificate for {host}:{port} was signed by an untrusted CA key {}",
+            host_key_label(&ca_info)
+        )));
+    }
+    certificate.verify_signature().map_err(|_| {
+        SftpClientError(format!(
+            "Host key verification failed: host certificate for {host}:{port} has an invalid CA signature"
+        ))
+    })?;
+    if !(certificate.valid_after() <= now_unix && now_unix < certificate.valid_before()) {
+        return Err(SftpClientError(format!(
+            "Host key verification failed: host certificate for {host}:{port} is expired or not yet valid"
+        )));
+    }
+    let principals = certificate.valid_principals();
+    if !principals.is_empty() && !principals.iter().any(|principal| principal == host) {
+        return Err(SftpClientError(format!(
+            "Host key verification failed: host certificate for {host}:{port} is not valid for this host (principal mismatch)"
+        )));
+    }
+    Ok(())
+}
+
+/// Match a `known_hosts` host pattern list against `host:port`.
+///
+/// Non-default ports use OpenSSH's `[host]:port` lookup name, matching the
+/// plain-key verification performed by `russh`.
+fn known_hosts_patterns_match(patterns: &HostPatterns, host: &str, port: u16) -> bool {
+    let host_port = if port == 22 {
+        host.to_string()
+    } else {
+        format!("[{host}]:{port}")
+    };
+    match patterns {
+        HostPatterns::Patterns(patterns) => {
+            let mut matched = false;
+            for pattern in patterns {
+                let (negated, pattern) = match pattern.strip_prefix('!') {
+                    Some(rest) => (true, rest),
+                    None => (false, pattern.as_str()),
+                };
+                if wildcard_match(pattern, &host_port) {
+                    if negated {
+                        return false;
+                    }
+                    matched = true;
+                }
+            }
+            matched
+        }
+        HostPatterns::HashedName { salt, hash } => {
+            Hmac::<Sha1>::new_from_slice(salt).is_ok_and(|mut mac| {
+                mac.update(host_port.as_bytes());
+                mac.finalize().into_bytes().as_slice() == hash.as_slice()
+            })
+        }
+    }
+}
+
+/// Match a `known_hosts` glob pattern containing `*` and `?` wildcards.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pattern_index, mut text_index) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while text_index < text.len() {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == text[text_index])
+        {
+            pattern_index += 1;
+            text_index += 1;
+        } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+            star = Some((pattern_index, text_index));
+            pattern_index += 1;
+        } else if let Some((star_index, star_text_index)) = star {
+            pattern_index = star_index + 1;
+            text_index = star_text_index + 1;
+            star = Some((star_index, text_index));
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == '*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+/// Reject unreadable and non-regular `known_hosts` paths; a missing file is
+/// allowed (no entries).
+fn ensure_known_hosts_path_accessible(known_hosts_path: &Path) -> Result<(), SftpClientError> {
     match std::fs::metadata(known_hosts_path) {
         Ok(metadata) if metadata.is_file() => {
             if let Err(error) = std::fs::File::open(known_hosts_path) {
@@ -1139,6 +1507,20 @@ fn classify_known_host_key(
             )));
         }
     }
+    Ok(())
+}
+
+/// Classify `key` against the entries for `host:port` in `known_hosts_path`.
+///
+/// Unreadable files, non-file paths and malformed known_hosts entries remain
+/// errors with the same wording as the original strict verifier.
+fn classify_known_host_key(
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    known_hosts_path: &Path,
+) -> Result<KnownHostKeyStatus, SftpClientError> {
+    ensure_known_hosts_path_accessible(known_hosts_path)?;
     match check_known_hosts_path(host, port, key, known_hosts_path) {
         Ok(true) => Ok(KnownHostKeyStatus::Match),
         Ok(false) => Ok(KnownHostKeyStatus::Unknown),
@@ -2738,6 +3120,473 @@ AAAA
         server.join().unwrap();
         assert!(error.contains("no identities"), "{error}");
         assert!(error.contains("ssh-add"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_private_key(contents: &str) -> PrivateKey {
+        PrivateKey::from_openssh(contents).unwrap()
+    }
+
+    fn build_test_certificate(
+        signer: &PrivateKey,
+        subject: &PrivateKey,
+        cert_type: CertType,
+        principals: &[&str],
+        valid_after: u64,
+        valid_before: u64,
+        critical: Option<(&str, &str)>,
+    ) -> Certificate {
+        let mut builder = russh::keys::ssh_key::certificate::Builder::new(
+            vec![9u8; 16],
+            subject.public_key().key_data().clone(),
+            valid_after,
+            valid_before,
+        )
+        .unwrap();
+        builder.cert_type(cert_type).unwrap();
+        if principals.is_empty() {
+            builder.all_principals_valid().unwrap();
+        } else {
+            for principal in principals {
+                builder.valid_principal(*principal).unwrap();
+            }
+        }
+        if let Some((name, data)) = critical {
+            builder.critical_option(name, data).unwrap();
+        }
+        builder.sign(signer).unwrap()
+    }
+
+    fn certificate_authority_line(hosts: &str, ca_key: &PrivateKey) -> String {
+        format!(
+            "@cert-authority {hosts} {}\n",
+            ca_key.public_key().to_openssh().unwrap()
+        )
+    }
+
+    #[test]
+    fn validates_host_certificates_against_cert_authority_entries() {
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let host_key = test_private_key(TEST_ECDSA_KEY);
+        let certificate = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["example.test"],
+            100,
+            200,
+            None,
+        );
+        let path = temp_known_hosts(
+            "cert-authority-ok",
+            &certificate_authority_line("example.test", &ca_key),
+        );
+        validate_host_certificate_at("example.test", 22, &certificate, &path, 150).unwrap();
+        validate_host_certificate_at("example.test", 22, &certificate, &path, 100).unwrap();
+        assert!(
+            validate_host_certificate_at("example.test", 22, &certificate, &path, 200).is_err()
+        );
+        assert!(validate_host_certificate_at("other.test", 22, &certificate, &path, 150).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Non-default ports match bracketed host patterns.
+        let path = temp_known_hosts(
+            "cert-authority-port",
+            &certificate_authority_line("[example.test]:2222", &ca_key),
+        );
+        validate_host_certificate_at("example.test", 2222, &certificate, &path, 150).unwrap();
+        assert!(
+            validate_host_certificate_at("example.test", 22, &certificate, &path, 150).is_err()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Wildcards and negations match hostnames.
+        let path = temp_known_hosts(
+            "cert-authority-wildcard",
+            &certificate_authority_line("*.example.test,!bad.example.test", &ca_key),
+        );
+        validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .expect_err("dot in hostname does not match *.example.test");
+        let wildcard_certificate = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["good.example.test"],
+            100,
+            200,
+            None,
+        );
+        validate_host_certificate_at("good.example.test", 22, &wildcard_certificate, &path, 150)
+            .unwrap();
+        assert!(
+            validate_host_certificate_at("bad.example.test", 22, &wildcard_certificate, &path, 150)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Empty principals are valid for any host.
+        let any_host =
+            build_test_certificate(&ca_key, &host_key, CertType::Host, &[], 100, 200, None);
+        let path = temp_known_hosts(
+            "cert-authority-any-host",
+            &certificate_authority_line("example.test", &ca_key),
+        );
+        validate_host_certificate_at("example.test", 22, &any_host, &path, 150).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_untrusted_or_invalid_host_certificates() {
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let other_ca = test_private_key(TEST_ECDSA_KEY);
+        let host_key = test_private_key(TEST_RSA_KEY);
+        let certificate = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["example.test"],
+            100,
+            200,
+            None,
+        );
+
+        let path = temp_known_hosts("cert-untrusted-ca", "");
+        let error = validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no matching @cert-authority"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // A plain known_hosts entry for the inner key must not trust a host certificate.
+        let path = temp_known_hosts(
+            "cert-plain-key",
+            &format!(
+                "example.test {}\n",
+                host_key.public_key().to_openssh().unwrap()
+            ),
+        );
+        let error = validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no matching @cert-authority"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "cert-other-ca",
+            &certificate_authority_line("example.test", &other_ca),
+        );
+        let error = validate_host_certificate_at("example.test", 22, &certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("untrusted CA"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "cert-details",
+            &certificate_authority_line("example.test,other.test", &ca_key),
+        );
+        let expired = validate_host_certificate_at("example.test", 22, &certificate, &path, 200)
+            .unwrap_err()
+            .to_string();
+        assert!(expired.contains("expired or not yet valid"), "{expired}");
+        let wrong_principal =
+            validate_host_certificate_at("other.test", 22, &certificate, &path, 150)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            wrong_principal.contains("principal mismatch"),
+            "{wrong_principal}"
+        );
+
+        let with_critical = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["example.test"],
+            100,
+            200,
+            Some(("unsupported@example.test", "value")),
+        );
+        let error = validate_host_certificate_at("example.test", 22, &with_critical, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("critical options"), "{error}");
+
+        let user_certificate = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::User,
+            &["example.test"],
+            100,
+            200,
+            None,
+        );
+        let error = validate_host_certificate_at("example.test", 22, &user_certificate, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("non-host certificate"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn matches_cert_authority_host_patterns_including_hashed_names() {
+        let patterns: HostPatterns = "*.example.test,!bad.example.test".parse().unwrap();
+        assert!(known_hosts_patterns_match(
+            &patterns,
+            "good.example.test",
+            22
+        ));
+        assert!(!known_hosts_patterns_match(
+            &patterns,
+            "bad.example.test",
+            22
+        ));
+        assert!(!known_hosts_patterns_match(
+            &patterns,
+            "good.example.test",
+            2222
+        ));
+
+        let port_patterns: HostPatterns = "[*.example.test]:2222".parse().unwrap();
+        assert!(known_hosts_patterns_match(
+            &port_patterns,
+            "good.example.test",
+            2222
+        ));
+        assert!(!known_hosts_patterns_match(
+            &port_patterns,
+            "good.example.test",
+            22
+        ));
+
+        // Hash of "example.com" from the hashed known_hosts fixture.
+        let hashed: HostPatterns = "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak="
+            .parse()
+            .unwrap();
+        assert!(known_hosts_patterns_match(&hashed, "example.com", 22));
+        assert!(!known_hosts_patterns_match(&hashed, "other.com", 22));
+        assert!(!known_hosts_patterns_match(&hashed, "example.com", 2222));
+
+        assert!(wildcard_match("a?c", "abc"));
+        assert!(wildcard_match("a*c", "ac"));
+        assert!(wildcard_match("*", "anything"));
+        assert!(!wildcard_match("a*c", "abcd"));
+        assert!(!wildcard_match("abc", "ab"));
+    }
+
+    #[test]
+    fn loads_sibling_and_explicit_user_certificates() {
+        let dir = temp_key_dir("cert-key");
+        let ca_key = test_private_key(TEST_RSA_KEY);
+        let private_key_path = write_temp_key(&dir, "id_ed25519", TEST_ED25519_KEY);
+        let key = test_private_key(TEST_ED25519_KEY);
+        let certificate =
+            build_test_certificate(&ca_key, &key, CertType::User, &["alice"], 0, u64::MAX, None);
+        let cert_path = dir.join("id_ed25519-cert.pub");
+        std::fs::write(
+            &cert_path,
+            format!("{}\n", certificate.to_openssh().unwrap()),
+        )
+        .unwrap();
+
+        let loaded =
+            load_client_key_with_certificate(private_key_path.to_str().unwrap(), None).unwrap();
+        assert_eq!(loaded.key.algorithm(), Algorithm::Ed25519);
+        assert_eq!(loaded.certificate.as_ref(), Some(&certificate));
+
+        let loaded_explicit =
+            load_client_key_with_certificate(cert_path.to_str().unwrap(), None).unwrap();
+        assert_eq!(loaded_explicit.key.public_key(), key.public_key());
+        assert_eq!(loaded_explicit.certificate.as_ref(), Some(&certificate));
+
+        std::fs::remove_file(&cert_path).unwrap();
+        let loaded_plain =
+            load_client_key_with_certificate(private_key_path.to_str().unwrap(), None).unwrap();
+        assert!(loaded_plain.certificate.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_mismatched_and_non_user_certificate_files() {
+        let dir = temp_key_dir("cert-key-errors");
+        let ca_key = test_private_key(TEST_RSA_KEY);
+        let other_key = test_private_key(TEST_ECDSA_KEY);
+        let private_key_path = write_temp_key(&dir, "id_ed25519", TEST_ED25519_KEY);
+        let cert_path = dir.join("id_ed25519-cert.pub");
+
+        let mismatched = build_test_certificate(
+            &ca_key,
+            &other_key,
+            CertType::User,
+            &["alice"],
+            0,
+            u64::MAX,
+            None,
+        );
+        std::fs::write(&cert_path, mismatched.to_openssh().unwrap()).unwrap();
+        let error = load_client_key_with_certificate(private_key_path.to_str().unwrap(), None)
+            .err()
+            .expect("mismatched certificate");
+        assert!(error.contains("does not match private key"), "{error}");
+
+        let key = test_private_key(TEST_ED25519_KEY);
+        let host_certificate = build_test_certificate(
+            &ca_key,
+            &key,
+            CertType::Host,
+            &["example.test"],
+            0,
+            u64::MAX,
+            None,
+        );
+        std::fs::write(&cert_path, host_certificate.to_openssh().unwrap()).unwrap();
+        let error = load_client_key_with_certificate(private_key_path.to_str().unwrap(), None)
+            .err()
+            .expect("host certificate must be rejected");
+        assert!(error.contains("not a user certificate"), "{error}");
+
+        std::fs::write(&cert_path, "not a certificate\n").unwrap();
+        let error = load_client_key_with_certificate(private_key_path.to_str().unwrap(), None)
+            .err()
+            .expect("malformed certificate must be rejected");
+        assert!(
+            error.contains("Failed to parse certificate file"),
+            "{error}"
+        );
+
+        let missing_explicit = dir.join("missing-cert.pub");
+        let error = load_client_key_with_certificate(missing_explicit.to_str().unwrap(), None)
+            .err()
+            .expect("missing explicit certificate must fail");
+        assert!(error.contains("Key file not found"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_certificate_with_encrypted_private_key_without_leaking_passphrase() {
+        let dir = temp_key_dir("cert-encrypted-key");
+        let encrypted = write_temp_key(&dir, "id_encrypted", TEST_ENCRYPTED_KEY);
+        let key = load_client_key(encrypted.to_str().unwrap(), Some("testpass")).unwrap();
+        let ca_key = test_private_key(TEST_RSA_KEY);
+        let certificate =
+            build_test_certificate(&ca_key, &key, CertType::User, &["alice"], 0, u64::MAX, None);
+        let cert_path = dir.join("id_encrypted-cert.pub");
+        std::fs::write(&cert_path, certificate.to_openssh().unwrap()).unwrap();
+
+        let loaded =
+            load_client_key_with_certificate(encrypted.to_str().unwrap(), Some("testpass"))
+                .unwrap();
+        assert_eq!(loaded.certificate.as_ref(), Some(&certificate));
+
+        let error = load_client_key_with_certificate(
+            encrypted.to_str().unwrap(),
+            Some("wrong-secret-phrase"),
+        )
+        .err()
+        .expect("wrong passphrase must fail");
+        assert!(error.contains("Failed to decrypt key file"), "{error}");
+        assert!(!error.contains("testpass"), "{error}");
+        assert!(!error.contains("wrong-secret-phrase"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_certificate_agent_identities_for_rsa_policy() {
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let ed25519_key = test_private_key(TEST_ECDSA_KEY);
+        let rsa_key = test_private_key(TEST_RSA_KEY);
+        let ed25519_cert = build_test_certificate(
+            &ca_key,
+            &ed25519_key,
+            CertType::User,
+            &["alice"],
+            0,
+            u64::MAX,
+            None,
+        );
+        let rsa_cert = build_test_certificate(
+            &ca_key,
+            &rsa_key,
+            CertType::User,
+            &["alice"],
+            0,
+            u64::MAX,
+            None,
+        );
+        assert!(!agent_identity_uses_rsa(&AgentIdentity::Certificate {
+            certificate: ed25519_cert,
+            comment: String::new(),
+        }));
+        assert!(agent_identity_uses_rsa(&AgentIdentity::Certificate {
+            certificate: rsa_cert,
+            comment: String::new(),
+        }));
+        assert!(!agent_identity_uses_rsa(&AgentIdentity::PublicKey {
+            key: ed25519_key.public_key().clone(),
+            comment: String::new(),
+        }));
+        assert!(agent_identity_uses_rsa(&AgentIdentity::PublicKey {
+            key: rsa_key.public_key().clone(),
+            comment: String::new(),
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_agent_certificate_identity_is_returned_for_authentication() {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+
+        fn write_agent_string(buffer: &mut Vec<u8>, bytes: &[u8]) {
+            buffer.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            buffer.extend_from_slice(bytes);
+        }
+
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let key = test_private_key(TEST_ECDSA_KEY);
+        let certificate =
+            build_test_certificate(&ca_key, &key, CertType::User, &["alice"], 0, u64::MAX, None);
+        let server_certificate = certificate.clone();
+        let dir = temp_key_dir("agent-cert");
+        let socket = dir.join("agent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).unwrap();
+            let len = u32::from_be_bytes(len) as usize;
+            let mut request = vec![0u8; len];
+            stream.read_exact(&mut request).unwrap();
+            let mut body = vec![12];
+            body.extend_from_slice(&1u32.to_be_bytes());
+            write_agent_string(&mut body, &server_certificate.to_bytes().unwrap());
+            write_agent_string(&mut body, b"cert-comment");
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            reply.extend_from_slice(&body);
+            stream.write_all(&reply).unwrap();
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let identities = runtime.block_on(async {
+            let mut agent = connect_agent_socket(&socket).await.unwrap();
+            request_agent_identities(&mut agent).await.unwrap()
+        });
+        server.join().unwrap();
+        assert_eq!(identities.len(), 1);
+        match &identities[0] {
+            AgentIdentity::Certificate {
+                certificate: parsed,
+                comment,
+            } => {
+                assert_eq!(parsed, &certificate);
+                assert_eq!(comment, "cert-comment");
+                assert!(!agent_identity_uses_rsa(&identities[0]));
+            }
+            other => panic!("expected certificate identity, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

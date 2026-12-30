@@ -3651,6 +3651,7 @@ dependencies = [
  "encoding_rs",
  "fancy-regex",
  "fontdb 0.24.0",
+ "hmac",
  "libc",
  "md-5",
  "md2",

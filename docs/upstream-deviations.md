@@ -1125,9 +1125,9 @@
 ```text
 実装内容
 - View メニュー「Remote Files」の内蔵ブラウザで FTP（平文）、FTPS（明示的 TLS /
-  暗黙的 TLS）と SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 / ssh-agent 認証）を
-  選択可能。クイック接続はプロトコル切替で既定ポート（FTP 21 / FTPS 明示 21 /
-  FTPS 暗黙 990 / SFTP 22）を設定しつつ、
+  暗黙的 TLS）と SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 /
+  OpenSSH 証明書認証 / ssh-agent 認証）を選択可能。クイック接続はプロトコル切替で
+  既定ポート（FTP 21 / FTPS 明示 21 / FTPS 暗黙 990 / SFTP 22）を設定しつつ、
   カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
   （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
   証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）を
@@ -1189,7 +1189,8 @@
   ssh-key/encryption と pkcs8/encryption 系のみ追加して Cargo.lock に
   bcrypt-pbkdf・blowfish・pkcs5・scrypt・salsa20 を追加。RSA/ECDSA/Ed25519 の
   鍵材料変換のため rsa・ed25519-dalek・p256/p384/p521、従来 PEM/PBES1 復号のため
-  aes・cbc・des・rc2・md-5・md2・sha1・rc4、PEM 解析のため base64・zeroize を直接依存に追加）。
+  aes・cbc・des・rc2・md-5・md2・sha1・rc4、PEM 解析のため base64・zeroize、ハッシュ化
+  ホスト名の @cert-authority 照合のため hmac を直接依存に追加）。
   専用シングルスレッドランタイムを
   セッション内に保持し、接続全体 60 秒（TCP+SSH 15 秒・認証 30 秒・チャネル/
   初期化 30 秒）・各操作 30 秒のタイムアウト付きで block_on する（完全非同期化は
@@ -1221,19 +1222,40 @@
   RSA 鍵は rsa-sha2（SHA-256/512）のみ許可し、レガシー ssh-rsa（SHA-1）しか
   提示されないサーバーは明示エラーで拒否する（非 RSA 鍵では server-sig-algs
   待ちを行わない。パスフレーズ付き RSA 鍵でも同じ方針）
+- SFTP の SSH 証明書認証（ユーザー証明書）: 鍵ファイルパスが秘密鍵を指し、
+  同じ場所に <key>-cert.pub がある場合はその OpenSSH ユーザー証明書を使って
+  authenticate_openssh_cert で認証する（<key>-cert.pub 自体を鍵ファイルパスに
+  指定した場合は -cert.pub を除いたパスの秘密鍵と組にする）。証明書は
+  Certificate::from_openssh で解析し、ユーザー証明書（CertType::User）である
+  ことと秘密鍵の公開鍵と一致することを接続前に検証する。一致しない証明書、
+  ホスト証明書、壊れた証明書、証明書ファイル不在は秘密情報を含まない明確な
+  エラーで拒否する。証明書ファイル名は OpenSSH 慣例の -cert.pub 形式のみ
+  対応し、RSA 証明書も秘密鍵と同様に rsa-sha2 を強制する
 - SFTP の公開鍵認証（ssh-agent）: 鍵ファイルパスが空で use_ssh_agent が true の
   とき、Unix は SSH_AUTH_SOCK のソケット、Windows は OpenSSH agent の名前付き
   パイプ（\\.\pipe\openssh-ssh-agent）へ接続し、agent の plain identity
-  （Ed25519/RSA/ECDSA）を順に公開鍵認証へ試す（証明書 identity はスキップ）。
-  RSA identity は rsa-sha2 を強制してレガシー SHA-1 へフォールバックせず、
-  サーバーがレガシー ssh-rsa のみを示す場合は RSA identity をスキップする
-  （非 RSA identity があれば試行）。SSH_AUTH_SOCK 未設定/空・ソケット不在・
-  identity なし・証明書 identity のみ・署名失敗・認証拒否は分かりやすいエラーで
+  （Ed25519/RSA/ECDSA）と OpenSSH 証明書 identity（AgentIdentity::Certificate）を
+  agent が返す順に試す（russh の authenticate_publickey_with /
+  authenticate_certificate_with に agent を署名器として渡す）。
+  RSA identity（証明書 identity を含む）は rsa-sha2 を強制してレガシー SHA-1 へ
+  フォールバックせず、サーバーがレガシー ssh-rsa のみを示す場合は RSA identity を
+  スキップする（非 RSA identity があれば試行）。SSH_AUTH_SOCK 未設定/空・ソケット不在・
+  identity なし・署名失敗・認証拒否は分かりやすいエラーで
   拒否し、パスワードはエラー/ログに含めない。Pageant は未対応
 - ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応、russh の hash-sha1
   フィーチャー有効）と照合し、一致した鍵のみ許可する。変更された鍵・読み取り不能/
   破損した known_hosts は常に接続を拒否し、エラーに鍵種別・SHA256 フィンガー
-  プリント・known_hosts パスを表示する。未知のホスト鍵は自動学習せず、UI の確認
+  プリント・known_hosts パスを表示する。サーバーがホスト証明書を提示した場合は
+  平文ホスト鍵の known_hosts 照合や TOFU へフォールバックせず、ホストに一致する
+  @cert-authority エントリの CA 鍵（ハッシュ化ホスト名対応、HMAC-SHA1 は hmac
+  クレート）による署名検証、有効期間 [valid_after, valid_before) の現在時刻照合、
+  ホスト証明書種別（CertType::Host）、ホスト principal（空 principals は全ホスト
+  有効、指定時は完全一致）、未知の critical options の拒否をすべて満たす場合のみ
+  接続を許可する（ssh-key の Certificate::verify_signature と known_hosts パーサ
+  を使用）。CA 不一致・署名不正・期限切れ/未到来・principal 不一致・critical
+  options 付き・非ホスト証明書・@cert-authority なしは鍵種別とフィンガープリントを
+  含む明確なエラーで拒否し、known_hosts は変更しない。@revoked マーカーは未解釈。
+  未知のホスト鍵は自動学習せず、UI の確認
   ダイアログで鍵種別・SHA256 フィンガープリント・known_hosts パスを提示し、
   ユーザーが明示的に承認した場合のみ known_hosts に追記して接続する（TOFU）。
   拒否・キャンセル・背景クリック・Esc では接続せず known_hosts を変更しない。
@@ -1249,10 +1271,11 @@
 制約・差分
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
-  暗号化鍵の復号を含む）・ssh-agent 認証に対応。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
+  暗号化鍵の復号を含む）・OpenSSH ユーザー証明書（-cert.pub 形式）・ssh-agent 認証
+  （証明書 identity を含む）に対応。ホスト証明書は known_hosts の @cert-authority で
+  検証し、@revoked は未対応。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
-  未対応。SSH 証明書認証（agent の証明書 identity はスキップ）、Pageant は未対応。
-  ダウンロードは 64 MiB まで
+  未対応。Pageant は未対応。ダウンロードは 64 MiB まで
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
   のみ）。クライアント証明書認証、PROT C（平文データ）、
@@ -1272,13 +1295,18 @@
   パスフレーズ未指定・誤パスフレーズ・不正/非対応 PEM/非対応 PKCS#8 アルゴリズム）・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
+  モック agent の証明書 identity 取得と RSA ポリシー分類・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP/FTPS での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・暗黙的 TLS の CA 検証/検証失敗/
   SFTP 資格情報拒否・パス処理・FTP 一覧パース・
   SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
   フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
   変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険
-  ホスト名拒否、Unix パーミッション））。`cargo test -p npp-core remote::`
+  ホスト名拒否、Unix パーミッション）・ユーザー証明書ファイルの読み込み/明示
+  指定/暗号化鍵との併用/不一致・非ユーザー証明書・壊れた証明書の拒否・
+  ホスト証明書の @cert-authority 検証（一致・ハッシュ化ホスト名・ワイルドカード/
+  否定・ポート指定・未信頼 CA・平文鍵エントリ非流用・期限切れ・principal 不一致・
+  critical options・非ホスト証明書））。`cargo test -p npp-core remote::`
   で実行。実 SFTP/FTPS サーバーとの接続テストは未実施（Windows ビルドは CI で確認）
 ```
 

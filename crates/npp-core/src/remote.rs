@@ -4,10 +4,13 @@
 //! with TLS on the control and data connections) and SFTP (SSH) servers,
 //! listing directories, and uploading/downloading/deleting files. SFTP uses
 //! password, private key (OpenSSH, PEM, or PKCS#8, optionally
-//! passphrase-protected), or ssh-agent authentication and verifies the server
-//! host key against `~/.ssh/known_hosts` before authenticating. Strict connect
-//! rejects unknown host keys; interactive connect returns a challenge so the
-//! caller can show the fingerprint and trust it (TOFU) only on explicit user
+//! passphrase-protected), OpenSSH user certificate (sibling `-cert.pub` or
+//! explicit certificate path), or ssh-agent authentication (including
+//! certificate identities) and verifies the server host key against
+//! `~/.ssh/known_hosts` before authenticating. Host certificates are trusted
+//! only through matching `@cert-authority` entries. Strict connect rejects
+//! unknown host keys; interactive connect returns a challenge so the caller
+//! can show the fingerprint and trust it (TOFU) only on explicit user
 //! confirmation. FTPS verifies the server certificate and host name by default
 //! (optional custom CA file or explicit verification override in the
 //! connection profile).
@@ -49,7 +52,8 @@ pub enum RemoteProtocol {
     /// Implicit FTPS (TLS handshake immediately after TCP connect, default
     /// port 990, TLS data connections; AUTH TLS is not used).
     Ftpsi,
-    /// SFTP over SSH (password, private key or ssh-agent authentication).
+    /// SFTP over SSH (password, private key or user certificate, or ssh-agent
+    /// authentication).
     Sftp,
 }
 
@@ -121,8 +125,11 @@ pub struct RemoteConnection {
     /// Protocol: "ftp", "ftps", "ftpsi" or "sftp".
     pub protocol: String,
     /// Optional local private key file path (OpenSSH, PEM, or PKCS#8) for
-    /// SFTP public key authentication. Takes precedence over `use_ssh_agent`;
-    /// when both are empty/false, password authentication is selected.
+    /// SFTP public key authentication. A sibling `<key>-cert.pub` user
+    /// certificate is used automatically when present, and a `-cert.pub` path
+    /// selects the certificate paired with the private key without that
+    /// suffix. Takes precedence over `use_ssh_agent`; when both are
+    /// empty/false, password authentication is selected.
     pub key_path: String,
     /// Passphrase for an encrypted `key_path` key file (stored in plain text
     /// like `password`). Empty means no passphrase. Ignored for FTP (rejected
