@@ -620,6 +620,27 @@
   allowMultilineStr=false に合わせて文字列・日付・コメント・プリプロセッサは行末で
   終わるため複数行状態は持たない。lexer.vb.strings.multiline と fold、keywords2〜4
   （同梱モデルでは空）は未対応で、同梱 vb 表に無い STRING EOL は既定色へフォールバック
+- LaTeX: LexerKind::Latex / tokenize_latex を追加し、上流 LexLaTeX に従い % 行コメント
+  （COMMENT）、begin{comment}〜end{comment} ブロックコメント（COMMENT BLOCK）、\command
+  （COMMAND）、\begin{env} / \end{env} のタグ（TAG OPENING / TAG CLOSING、
+  latexIsTagValid 同様にブランクと英字/* のみ）、コマンド直後の [...] 任意引数
+  （COMMAND OPTIONAL ARGUMENT、latexIsCmdOpt 同様に [ 前の空白/* を許し、
+  # $ % & _ { } が ] より前にあれば不成立）、インライン数式 $...$ / \(...\)
+  （MATH INLINE）、ブロック数式 $$...$$ / \[...\] / math・align・align* 等の
+  数式環境（MATH BLOCK）、\verb|...| と verbatim / lstlisting 環境（VERBATIM
+  SEGMENT、開始行の残りも verbatim）、短コマンド \( / \) / \\ / $$ 等
+  （SHORT COMMAND）、特殊文字 \# / \$ / \% / \& / \_ / \{ / \} / \ 等（SPECIAL
+  CHAR）、不正なタグ・未終端の \verb・行末の \ の構文エラー（SYNTAX ERROR）を
+  色分けする。複数行状態は LexState の latex_math_mode / latex_block_comment /
+  latex_verbatim_env / latex_cmdopt に持ち、reset_embedded_code_state でクリアする。
+  TokenKind に TagOpening / TagClosing / MathInline / MathBlock / CommentBlock /
+  VerbatimSegment / ShortCommand / SpecialChar / CommandOptionalArgument を追加し、
+  Error の style_names() に SYNTAX ERROR を追加して latex の実スタイル名へ解決させる。
+  残差: 上流の折りたたみ（fold）は対象外。latexIsCmdOpt は文書全体を先読みするため、
+  コマンド行末の直後から次行以降で始まる任意引数は本移植では扱わず、同一行で [ が
+  開いて次行へ続く場合のみ latex_cmdopt で継続する（閉じ ] が無いまま文書末尾に
+  達しても上流のように不成立へ戻さず COMMAND OPTIONAL ARGUMENT のまま）。
+  \verb* は上流同様に verbatim として扱わない
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -650,10 +671,11 @@
 - Lexilla の完全移植ではなく行単位トークナイザ。Perl の複数行 quote-like・2部構成
   リテラルのデリミタ間コメント・同一行の複数ヒアドキュメントは対応済みだが、
   Shell/Perl のデータセクション等の言語固有トークン、
-  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB は対応済み）は未対応。
+  その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX は対応済み）は未対応。
   Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
   CMake は折りたたみと #[[...]] 内のネストしたブラケット構文を未対応。
   VB は複数行文字列オプション（lexer.vb.strings.multiline）と fold、STRING EOL の専用 WordsStyle を未対応とする。
+  LaTeX は折りたたみとコマンド行末越しの任意引数先読み・未閉任意引数のロールバックを未対応。
 - 印刷 PDF の背景矩形と折り返しは埋め込み TrueType 本文フォントがある場合は実測
   グリフ幅・フォントメトリクス基準だが、未収録グリフの幅計測と CJK Type0 等の
   フォールバック本文は従来の近似幅（ASCII 0.6em・非 ASCII 1em）のまま（後者は

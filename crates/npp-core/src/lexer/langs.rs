@@ -33,6 +33,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("powershell", LexerKind::PowerShell),
     ("diff", LexerKind::Diff),
     ("vb", LexerKind::Vb),
+    ("latex", LexerKind::Latex),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -103,6 +104,7 @@ mod tests {
         assert_eq!(explicit_kind("powershell"), Some(LexerKind::PowerShell));
         assert_eq!(explicit_kind("diff"), Some(LexerKind::Diff));
         assert_eq!(explicit_kind("vb"), Some(LexerKind::Vb));
+        assert_eq!(explicit_kind("latex"), Some(LexerKind::Latex));
         assert_eq!(explicit_kind("cpp"), None);
     }
 }

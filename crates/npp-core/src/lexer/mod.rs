@@ -258,6 +258,24 @@ pub enum TokenKind {
     Deleted,
     /// A diff added line (`+...`, `>...`).
     Added,
+    /// A LaTeX opening environment tag after `\begin` (`{document}`).
+    TagOpening,
+    /// A LaTeX closing environment tag after `\end` (`{document}`).
+    TagClosing,
+    /// Inline LaTeX math content (`$...$`, `\(...\)`).
+    MathInline,
+    /// Display LaTeX math content (`$$...$$`, `\[...\]`, math environments).
+    MathBlock,
+    /// A LaTeX block comment body (`\begin{comment}...\end{comment}`).
+    CommentBlock,
+    /// A LaTeX verbatim segment (`\verb|...|`, verbatim/lstlisting body).
+    VerbatimSegment,
+    /// A LaTeX short command (`\(`, `\)`, `\\`, `$$`, ...).
+    ShortCommand,
+    /// A LaTeX special character (`\#`, `\$`, `\%`, `\ `, ...).
+    SpecialChar,
+    /// A LaTeX optional command argument (`[12pt]`).
+    CommandOptionalArgument,
 }
 
 impl TokenKind {
@@ -428,7 +446,7 @@ impl TokenKind {
             TokenKind::StringEol => &["STRING EOL"],
             TokenKind::Uri => &["URI"],
             TokenKind::CompactIri => &["COMPACT IRI"],
-            TokenKind::Error => &["ERROR"],
+            TokenKind::Error => &["ERROR", "SYNTAX ERROR"],
             TokenKind::Table => &["TABLE"],
             TokenKind::Key => &["KEY"],
             TokenKind::Datetime => &["DATETIME"],
@@ -552,6 +570,15 @@ impl TokenKind {
             TokenKind::Position => &["POSITION"],
             TokenKind::Deleted => &["DELETED"],
             TokenKind::Added => &["ADDED"],
+            TokenKind::TagOpening => &["TAG OPENING"],
+            TokenKind::TagClosing => &["TAG CLOSING"],
+            TokenKind::MathInline => &["MATH INLINE"],
+            TokenKind::MathBlock => &["MATH BLOCK"],
+            TokenKind::CommentBlock => &["COMMENT BLOCK"],
+            TokenKind::VerbatimSegment => &["VERBATIM SEGMENT"],
+            TokenKind::ShortCommand => &["SHORT COMMAND"],
+            TokenKind::SpecialChar => &["SPECIAL CHAR"],
+            TokenKind::CommandOptionalArgument => &["COMMAND OPTIONAL ARGUMENT"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -984,6 +1011,15 @@ pub struct LexState {
     pub powershell_here_quote: Option<char>,
     /// Perl: active multi-line quote-like literal, if any.
     pub perl_quote: Option<PerlQuoteState>,
+    /// LaTeX: persistent math mode (`0` = none, `1` = inline `$...$` /
+    /// `\(...\)`, `2` = display `$$...$$` / `\[...\]` / math environments).
+    pub latex_math_mode: u8,
+    /// LaTeX: inside `\begin{comment} ... \end{comment}`.
+    pub latex_block_comment: bool,
+    /// LaTeX: inside `\begin{verbatim}` / `\begin{lstlisting}`.
+    pub latex_verbatim_env: bool,
+    /// LaTeX: inside a multi-line command optional argument (`[...]`).
+    pub latex_cmdopt: bool,
 }
 
 impl LexState {
@@ -1029,6 +1065,10 @@ impl LexState {
         self.cmake_comment_continue = false;
         self.powershell_here_quote = None;
         self.perl_quote = None;
+        self.latex_math_mode = 0;
+        self.latex_block_comment = false;
+        self.latex_verbatim_env = false;
+        self.latex_cmdopt = false;
     }
 }
 
@@ -1067,6 +1107,8 @@ pub enum LexerKind {
     Diff,
     /// VB / VBScript: `'`/`Rem` comments, strings, dates, keywords, operators.
     Vb,
+    /// LaTeX: commands, environments, math, verbatim, comments.
+    Latex,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1431,6 +1473,7 @@ impl Lexer {
             LexerKind::PowerShell => self.tokenize_powershell(line, state),
             LexerKind::Diff => self.tokenize_diff(line, state),
             LexerKind::Vb => self.tokenize_vb(line, state),
+            LexerKind::Latex => self.tokenize_latex(line, state),
             _ => self.tokenize_code(line, state),
         }
     }
@@ -4931,6 +4974,298 @@ impl Lexer {
         (tokens, state)
     }
 
+    /// Tokenize one line of a LaTeX document following Lexilla's
+    /// `LexLaTeX`.
+    ///
+    /// `%` starts a line comment (`COMMENT`), `\command` is a `COMMAND`,
+    /// `\#` / `\$` / `\%` / `\ ` (and the other special characters) are
+    /// `SPECIAL CHAR`, and other `\x` pairs are `SHORT COMMAND` (`\(` /
+    /// `\)` toggle inline math, `\[` / `\]` and `$$` toggle display math).
+    /// `\begin{env}` / `\end{env}` emit `TAG OPENING` / `TAG CLOSING`;
+    /// `math`, the standard math environments, `comment`, `verbatim`, and
+    /// `lstlisting` switch the persistent state carried in [`LexState`].
+    /// Command optional arguments (`[...]`) are `COMMAND OPTIONAL ARGUMENT`
+    /// and inline `\verb<delim>...<delim>` bodies are `VERBATIM SEGMENT`.
+    /// Invalid tags and unterminated `\verb` segments or trailing
+    /// backslashes are `Error` (`SYNTAX ERROR`).
+    fn tokenize_latex(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let chars: Vec<char> = {
+            let all: Vec<char> = line.chars().collect();
+            let end = all
+                .iter()
+                .rposition(|ch| !matches!(ch, '\r' | '\n'))
+                .map_or(0, |pos| pos + 1);
+            all[..end].to_vec()
+        };
+        let n = chars.len();
+        let mut tokens = Vec::new();
+        let mut mode = state.latex_math_mode.min(2);
+        let mut i = 0usize;
+
+        // Continue a `\begin{comment}` block from a previous line.
+        if state.latex_block_comment {
+            match consume_latex_block_region(
+                &chars,
+                0,
+                &["comment"],
+                TokenKind::CommentBlock,
+                &mut tokens,
+            ) {
+                Some(next) => {
+                    state.latex_block_comment = false;
+                    i = next;
+                }
+                None => {
+                    state.latex_math_mode = mode;
+                    return (tokens, state);
+                }
+            }
+        }
+        // Continue a `\begin{verbatim}` / `\begin{lstlisting}` block.
+        if state.latex_verbatim_env {
+            match consume_latex_block_region(
+                &chars,
+                0,
+                &["verbatim", "lstlisting"],
+                TokenKind::VerbatimSegment,
+                &mut tokens,
+            ) {
+                Some(next) => {
+                    state.latex_verbatim_env = false;
+                    i = next;
+                }
+                None => {
+                    state.latex_math_mode = mode;
+                    return (tokens, state);
+                }
+            }
+        }
+        // Continue a multi-line command optional argument until `]`.
+        if state.latex_cmdopt {
+            if let Some(pos) = (i..n).find(|&j| chars[j] == ']') {
+                tokens.push(Token::new(i, pos + 1, TokenKind::CommandOptionalArgument));
+                state.latex_cmdopt = false;
+                i = pos + 1;
+            } else {
+                if i < n {
+                    tokens.push(Token::new(i, n, TokenKind::CommandOptionalArgument));
+                }
+                state.latex_math_mode = mode;
+                return (tokens, state);
+            }
+        }
+
+        while i < n {
+            let c = chars[i];
+            if c == '%' {
+                tokens.push(Token::new(i, n, TokenKind::Comment));
+                break;
+            }
+            if c == '$' {
+                match mode {
+                    0 => {
+                        if chars.get(i + 1) == Some(&'$') {
+                            tokens.push(Token::new(i, i + 2, TokenKind::ShortCommand));
+                            mode = 2;
+                            i += 2;
+                        } else {
+                            tokens.push(Token::new(i, i + 1, TokenKind::ShortCommand));
+                            mode = 1;
+                            i += 1;
+                        }
+                    }
+                    1 => {
+                        tokens.push(Token::new(i, i + 1, TokenKind::ShortCommand));
+                        mode = 0;
+                        i += 1;
+                    }
+                    _ => {
+                        if chars.get(i + 1) == Some(&'$') {
+                            tokens.push(Token::new(i, i + 2, TokenKind::ShortCommand));
+                            mode = 0;
+                            i += 2;
+                        } else {
+                            tokens.push(Token::new(i, i + 1, TokenKind::ShortCommand));
+                            i += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if c == '\\' {
+                let start = i;
+                let Some(&next) = chars.get(i + 1) else {
+                    tokens.push(Token::new(start, start + 1, TokenKind::Error));
+                    i += 1;
+                    continue;
+                };
+                if next.is_ascii_alphabetic() {
+                    let mut end = i + 1;
+                    while end < n && chars[end].is_ascii_alphabetic() {
+                        end += 1;
+                    }
+                    tokens.push(Token::new(start, end, TokenKind::Command));
+                    i = end;
+                    match latex_scan_cmdopt(&chars, i) {
+                        LatexCmdOpt::Complete(close) => {
+                            tokens.push(Token::new(
+                                i,
+                                close + 1,
+                                TokenKind::CommandOptionalArgument,
+                            ));
+                            i = close + 1;
+                            continue;
+                        }
+                        LatexCmdOpt::Open => {
+                            if i < n {
+                                tokens.push(Token::new(i, n, TokenKind::CommandOptionalArgument));
+                            }
+                            state.latex_cmdopt = true;
+                            break;
+                        }
+                        LatexCmdOpt::None => {}
+                    }
+                    if latex_command_is(&chars, start, end, "begin") {
+                        match latex_tag_match(&chars, i) {
+                            Some(tag) => {
+                                tokens.push(Token::new(i, tag.end, TokenKind::TagOpening));
+                                i = tag.end;
+                                if tag.name == "verbatim" || tag.name == "lstlisting" {
+                                    state.latex_verbatim_env = true;
+                                    match consume_latex_block_region(
+                                        &chars,
+                                        i,
+                                        &["verbatim", "lstlisting"],
+                                        TokenKind::VerbatimSegment,
+                                        &mut tokens,
+                                    ) {
+                                        Some(next) => {
+                                            state.latex_verbatim_env = false;
+                                            i = next;
+                                        }
+                                        None => {
+                                            break;
+                                        }
+                                    }
+                                } else if tag.name == "comment" {
+                                    state.latex_block_comment = true;
+                                    match consume_latex_block_region(
+                                        &chars,
+                                        i,
+                                        &["comment"],
+                                        TokenKind::CommentBlock,
+                                        &mut tokens,
+                                    ) {
+                                        Some(next) => {
+                                            state.latex_block_comment = false;
+                                            i = next;
+                                        }
+                                        None => {
+                                            break;
+                                        }
+                                    }
+                                } else if tag.name == "math" && mode == 0 {
+                                    mode = 1;
+                                } else if latex_is_math_env(&tag.name) && mode == 0 {
+                                    mode = 2;
+                                }
+                            }
+                            None => {
+                                if i < n {
+                                    tokens.push(Token::new(i, n, TokenKind::Error));
+                                }
+                                break;
+                            }
+                        }
+                    } else if latex_command_is(&chars, start, end, "end") {
+                        match latex_tag_match(&chars, i) {
+                            Some(tag) => {
+                                tokens.push(Token::new(i, tag.end, TokenKind::TagClosing));
+                                if (mode == 1 && tag.name == "math")
+                                    || (mode == 2 && latex_is_math_env(&tag.name))
+                                {
+                                    mode = 0;
+                                }
+                                i = tag.end;
+                            }
+                            None => {
+                                if i < n {
+                                    tokens.push(Token::new(i, n, TokenKind::Error));
+                                }
+                                break;
+                            }
+                        }
+                    } else if latex_command_is(&chars, start, end, "verb")
+                        && i < n
+                        && chars[i] != '*'
+                        && chars[i] != ' '
+                    {
+                        let delim = chars[i];
+                        if let Some(rel) = chars[i + 1..].iter().position(|&ch| ch == delim) {
+                            let close_end = i + 1 + rel + 1;
+                            tokens.push(Token::new(i, close_end, TokenKind::VerbatimSegment));
+                            i = close_end;
+                        } else {
+                            tokens.push(Token::new(i, n, TokenKind::Error));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if latex_is_special(next) {
+                    tokens.push(Token::new(start, start + 2, TokenKind::SpecialChar));
+                    i = start + 2;
+                    continue;
+                }
+                if next.is_ascii() {
+                    tokens.push(Token::new(start, start + 2, TokenKind::ShortCommand));
+                    if mode == 0 {
+                        if next == '(' {
+                            mode = 1;
+                        } else if next == '[' {
+                            mode = 2;
+                        }
+                    } else if mode == 1 {
+                        if next == ')' {
+                            mode = 0;
+                        }
+                    } else if mode == 2 && next == ']' {
+                        mode = 0;
+                    }
+                    i = start + 2;
+                    continue;
+                }
+                if mode > 0 {
+                    let kind = if mode == 1 {
+                        TokenKind::MathInline
+                    } else {
+                        TokenKind::MathBlock
+                    };
+                    tokens.push(Token::new(start, start + 1, kind));
+                }
+                i = start + 1;
+                continue;
+            }
+            if mode > 0 {
+                let kind = if mode == 1 {
+                    TokenKind::MathInline
+                } else {
+                    TokenKind::MathBlock
+                };
+                let start = i;
+                i += 1;
+                while i < n && !matches!(chars[i], '\\' | '$' | '%') {
+                    i += 1;
+                }
+                tokens.push(Token::new(start, i, kind));
+            } else {
+                i += 1;
+            }
+        }
+        state.latex_math_mode = mode;
+        (tokens, state)
+    }
+
     /// Tokenize one line of a Properties / INI file following Lexilla's
     /// `LexProps`.
     ///
@@ -6911,6 +7246,163 @@ fn css_string_kind(quote: char) -> TokenKind {
 fn css_string_continues(chars: &[char]) -> bool {
     let trailing = chars.iter().rev().take_while(|&&ch| ch == '\\').count();
     trailing % 2 == 1
+}
+
+/// Whether `ch` is one of LaTeX's special characters (`latexIsSpecial`).
+fn latex_is_special(ch: char) -> bool {
+    matches!(ch, '#' | '$' | '%' | '&' | '_' | '{' | '}' | ' ')
+}
+
+/// Whether `chars[start..end]` is `\name` (ASCII command comparison).
+fn latex_command_is(chars: &[char], start: usize, end: usize, name: &str) -> bool {
+    let expected = name.chars().count() + 1;
+    if end - start != expected || chars[start] != '\\' {
+        return false;
+    }
+    chars[start + 1..end].iter().copied().eq(name.chars())
+}
+
+/// Parsed `{environment}` tag following `\begin` or `\end`.
+struct LatexTagMatch {
+    /// Character index just past the closing `}`.
+    end: usize,
+    /// Content between the braces (letters and `*` only).
+    name: String,
+}
+
+/// Validate a LaTeX environment tag starting at `start`, matching upstream
+/// `latexIsTagValid`: optional blanks, then `{` with letters / `*` until `}`.
+fn latex_tag_match(chars: &[char], start: usize) -> Option<LatexTagMatch> {
+    let n = chars.len();
+    let mut j = start;
+    while j < n && matches!(chars[j], ' ' | '\t') {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'{') {
+        return None;
+    }
+    j += 1;
+    let name_start = j;
+    while j < n {
+        if chars[j] == '}' {
+            return Some(LatexTagMatch {
+                end: j + 1,
+                name: chars[name_start..j].iter().collect(),
+            });
+        }
+        if !chars[j].is_ascii_alphabetic() && chars[j] != '*' {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether `name` is one of LexLaTeX's display-math environments, allowing
+/// one trailing `*` (`align*`, `equation*`, ...).
+fn latex_is_math_env(name: &str) -> bool {
+    let base = name.strip_suffix('*').unwrap_or(name);
+    matches!(
+        base,
+        "align"
+            | "alignat"
+            | "flalign"
+            | "gather"
+            | "multiline"
+            | "displaymath"
+            | "eqnarray"
+            | "equation"
+    )
+}
+
+/// Find `\end{name}` for one of `names` at or after `from`.
+fn latex_find_end_tag(
+    chars: &[char],
+    from: usize,
+    names: &[&str],
+) -> Option<(usize, LatexTagMatch)> {
+    let n = chars.len();
+    let mut p = from;
+    while p + 4 <= n {
+        if chars[p] == '\\'
+            && chars[p + 1] == 'e'
+            && chars[p + 2] == 'n'
+            && chars[p + 3] == 'd'
+            && let Some(tag) = latex_tag_match(chars, p + 4)
+            && names.contains(&tag.name.as_str())
+        {
+            return Some((p, tag));
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Emit the body of a LaTeX block comment / verbatim region from `start`,
+/// stopping at its `\end{...}` tag. Returns the index after the closing tag,
+/// or `None` when the region continues onto the next line.
+fn consume_latex_block_region(
+    chars: &[char],
+    start: usize,
+    end_names: &[&str],
+    kind: TokenKind,
+    tokens: &mut Vec<Token>,
+) -> Option<usize> {
+    let n = chars.len();
+    match latex_find_end_tag(chars, start, end_names) {
+        Some((p, tag)) => {
+            if p > start {
+                tokens.push(Token::new(start, p, kind));
+            }
+            tokens.push(Token::new(p, p + 4, TokenKind::Command));
+            tokens.push(Token::new(p + 4, tag.end, TokenKind::TagClosing));
+            Some(tag.end)
+        }
+        None => {
+            if n > start {
+                tokens.push(Token::new(start, n, kind));
+            }
+            None
+        }
+    }
+}
+
+/// Result of scanning the text after a LaTeX command for `[optional]`.
+enum LatexCmdOpt {
+    /// No optional argument starts here.
+    None,
+    /// Optional argument closed at this `]` index (inclusive).
+    Complete(usize),
+    /// `[` opened and no `]` or invalid character before the line end.
+    Open,
+}
+
+/// Mirror LexLaTeX's `latexIsCmdOpt`: blanks and `*` may precede `[`; the
+/// optional body may not contain special characters (`#$%&_{}`) before `]`.
+fn latex_scan_cmdopt(chars: &[char], start: usize) -> LatexCmdOpt {
+    let n = chars.len();
+    let mut j = start;
+    let mut before = true;
+    while j < n {
+        let ch = chars[j];
+        if before {
+            if ch == '[' {
+                before = false;
+            } else if !matches!(ch, ' ' | '\t') && ch != '*' {
+                return LatexCmdOpt::None;
+            }
+        } else if ch == ']' {
+            return LatexCmdOpt::Complete(j);
+        } else if ch > ' ' && latex_is_special(ch) {
+            return LatexCmdOpt::None;
+        }
+        j += 1;
+    }
+    if before {
+        LatexCmdOpt::None
+    } else {
+        LatexCmdOpt::Open
+    }
 }
 
 /// special cases (Python, Markdown, comment-less data formats).
@@ -20717,6 +21209,7 @@ mod tests {
     }
 
     #[test]
+    #[test]
     fn vb_comments_rem_strings_and_dates() {
         let vb = lexer("vb");
         assert_eq!(
@@ -20958,6 +21451,384 @@ mod tests {
         // The bundled vb table has no STRING EOL WordsStyle.
         assert!(vb.style_for_kind(TokenKind::StringEol).is_none());
         assert_eq!(lexer_kind(Language::from_name("vb")), Some(LexerKind::Vb));
+    }
+
+    #[test]
+    #[test]
+    fn latex_comments_commands_and_tags() {
+        let latex = lexer("latex");
+        assert_eq!(
+            lexer_kind(Language::from_name("latex")),
+            Some(LexerKind::Latex)
+        );
+        assert_eq!(
+            tokens_of(&latex, "% comment"),
+            vec![(TokenKind::Comment, "% comment".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\section{Title} % note"),
+            vec![
+                (TokenKind::Command, "\\section".to_string()),
+                (TokenKind::Comment, "% note".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\begin{document}"),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::TagOpening, "{document}".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\end{document}"),
+            vec![
+                (TokenKind::Command, "\\end".to_string()),
+                (TokenKind::TagClosing, "{document}".to_string()),
+            ]
+        );
+        // Escaped percent is a special character, not a comment.
+        assert_eq!(
+            tokens_of(&latex, "50\\% text"),
+            vec![(TokenKind::SpecialChar, "\\%".to_string())]
+        );
+        // A comment after math resets to the active math mode.
+        let (_, state) = latex.tokenize_line("$x", LexState::default());
+        assert_eq!(state.latex_math_mode, 1);
+        let (tokens, state) = latex.tokenize_line("% note", state);
+        assert_eq!(
+            token_texts("% note", &tokens),
+            vec![(TokenKind::Comment, "% note".to_string())]
+        );
+        assert_eq!(state.latex_math_mode, 1);
+    }
+
+    #[test]
+    fn latex_optional_arguments() {
+        let latex = lexer("latex");
+        assert_eq!(
+            tokens_of(&latex, "\\x[12pt]"),
+            vec![
+                (TokenKind::Command, "\\x".to_string()),
+                (TokenKind::CommandOptionalArgument, "[12pt]".to_string()),
+            ]
+        );
+        // Blanks before `[` are part of the optional argument token, matching
+        // LexLaTeX's segment start right after the command.
+        assert_eq!(
+            tokens_of(&latex, "$ x \\in [0,1] $"),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::MathInline, " x ".to_string()),
+                (TokenKind::Command, "\\in".to_string()),
+                (TokenKind::CommandOptionalArgument, " [0,1]".to_string()),
+                (TokenKind::MathInline, " ".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
+        );
+        // A special character before `]` prevents the optional argument.
+        assert_eq!(
+            tokens_of(&latex, "$ x \\in [0,1) $"),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::MathInline, " x ".to_string()),
+                (TokenKind::Command, "\\in".to_string()),
+                (TokenKind::MathInline, " [0,1) ".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "$\\sqrt[n]{abc}$"),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::Command, "\\sqrt".to_string()),
+                (TokenKind::CommandOptionalArgument, "[n]".to_string()),
+                (TokenKind::MathInline, "{abc}".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
+        );
+        // Optional argument that spans lines.
+        let (tokens, state) = latex.tokenize_line("\\usepackage[", LexState::default());
+        assert_eq!(
+            token_texts("\\usepackage[", &tokens),
+            vec![
+                (TokenKind::Command, "\\usepackage".to_string()),
+                (TokenKind::CommandOptionalArgument, "[".to_string()),
+            ]
+        );
+        assert!(state.latex_cmdopt);
+        let (tokens, state) = latex.tokenize_line("a,b]", state);
+        assert_eq!(
+            token_texts("a,b]", &tokens),
+            vec![(TokenKind::CommandOptionalArgument, "a,b]".to_string())]
+        );
+        assert!(!state.latex_cmdopt);
+    }
+
+    #[test]
+    fn latex_inline_and_block_math() {
+        let latex = lexer("latex");
+        assert_eq!(
+            tokens_of(&latex, "$x+1$"),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::MathInline, "x+1".to_string()),
+                (TokenKind::ShortCommand, "$".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\(x\\)"),
+            vec![
+                (TokenKind::ShortCommand, "\\(".to_string()),
+                (TokenKind::MathInline, "x".to_string()),
+                (TokenKind::ShortCommand, "\\)".to_string()),
+            ]
+        );
+        // `$$` display math spans lines.
+        let (tokens, state) = latex.tokenize_line("$$", LexState::default());
+        assert_eq!(
+            token_texts("$$", &tokens),
+            vec![(TokenKind::ShortCommand, "$$".to_string())]
+        );
+        assert_eq!(state.latex_math_mode, 2);
+        let (tokens, state) = latex.tokenize_line("E &= mc^2", state);
+        assert_eq!(
+            token_texts("E &= mc^2", &tokens),
+            vec![(TokenKind::MathBlock, "E &= mc^2".to_string())]
+        );
+        assert_eq!(state.latex_math_mode, 2);
+        let (tokens, state) = latex.tokenize_line("$$", state);
+        assert_eq!(
+            token_texts("$$", &tokens),
+            vec![(TokenKind::ShortCommand, "$$".to_string())]
+        );
+        assert_eq!(state.latex_math_mode, 0);
+        // `\[ ... \]` and math environments are display math.
+        let (tokens, state) = latex.tokenize_line("\\[ a + b \\]", LexState::default());
+        assert_eq!(
+            token_texts("\\[ a + b \\]", &tokens),
+            vec![
+                (TokenKind::ShortCommand, "\\[".to_string()),
+                (TokenKind::MathBlock, " a + b ".to_string()),
+                (TokenKind::ShortCommand, "\\]".to_string()),
+            ]
+        );
+        assert_eq!(state.latex_math_mode, 0);
+        let (tokens, state) = latex.tokenize_line("\\begin{align*}", LexState::default());
+        assert_eq!(
+            token_texts("\\begin{align*}", &tokens),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::TagOpening, "{align*}".to_string()),
+            ]
+        );
+        assert_eq!(state.latex_math_mode, 2);
+        let (tokens, state) = latex.tokenize_line("\\end{align*}", state);
+        assert_eq!(
+            token_texts("\\end{align*}", &tokens),
+            vec![
+                (TokenKind::Command, "\\end".to_string()),
+                (TokenKind::TagClosing, "{align*}".to_string()),
+            ]
+        );
+        assert_eq!(state.latex_math_mode, 0);
+        // A trailing backslash in math is a syntax error, but math stays
+        // active across the comment line.
+        let (tokens, state) = latex.tokenize_line("$\\", LexState::default());
+        assert_eq!(
+            token_texts("$\\", &tokens),
+            vec![
+                (TokenKind::ShortCommand, "$".to_string()),
+                (TokenKind::Error, "\\".to_string()),
+            ]
+        );
+        assert_eq!(state.latex_math_mode, 1);
+        let (_, state) = latex.tokenize_line("%comment", state);
+        assert_eq!(state.latex_math_mode, 1);
+        let (tokens, state) = latex.tokenize_line("$", state);
+        assert_eq!(
+            token_texts("$", &tokens),
+            vec![(TokenKind::ShortCommand, "$".to_string())]
+        );
+        assert_eq!(state.latex_math_mode, 0);
+    }
+
+    #[test]
+    fn latex_comment_and_verbatim_blocks() {
+        let latex = lexer("latex");
+        let (tokens, state) = latex.tokenize_line("\\begin{comment}", LexState::default());
+        assert_eq!(
+            token_texts("\\begin{comment}", &tokens),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::TagOpening, "{comment}".to_string()),
+            ]
+        );
+        assert!(state.latex_block_comment);
+        let (tokens, state) = latex.tokenize_line("A block comment", state);
+        assert_eq!(
+            token_texts("A block comment", &tokens),
+            vec![(TokenKind::CommentBlock, "A block comment".to_string())]
+        );
+        assert!(state.latex_block_comment);
+        let (tokens, state) = latex.tokenize_line("x\\end{comment}y", state);
+        assert_eq!(
+            token_texts("x\\end{comment}y", &tokens),
+            vec![
+                (TokenKind::CommentBlock, "x".to_string()),
+                (TokenKind::Command, "\\end".to_string()),
+                (TokenKind::TagClosing, "{comment}".to_string()),
+            ]
+        );
+        assert!(!state.latex_block_comment);
+
+        let (tokens, state) = latex.tokenize_line("\\begin{verbatim}", LexState::default());
+        assert_eq!(
+            token_texts("\\begin{verbatim}", &tokens),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::TagOpening, "{verbatim}".to_string()),
+            ]
+        );
+        assert!(state.latex_verbatim_env);
+        let (tokens, state) = latex.tokenize_line("puts $foo", state);
+        assert_eq!(
+            token_texts("puts $foo", &tokens),
+            vec![(TokenKind::VerbatimSegment, "puts $foo".to_string())]
+        );
+        assert!(state.latex_verbatim_env);
+        let (tokens, state) = latex.tokenize_line("\\end{verbatim}", state);
+        assert_eq!(
+            token_texts("\\end{verbatim}", &tokens),
+            vec![
+                (TokenKind::Command, "\\end".to_string()),
+                (TokenKind::TagClosing, "{verbatim}".to_string()),
+            ]
+        );
+        assert!(!state.latex_verbatim_env);
+
+        // `lstlisting` enters verbatim too and its remainder on the opening
+        // line stays verbatim.
+        let (tokens, state) =
+            latex.tokenize_line("\\begin{lstlisting}[language=make]", LexState::default());
+        assert_eq!(
+            token_texts("\\begin{lstlisting}[language=make]", &tokens),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::TagOpening, "{lstlisting}".to_string()),
+                (TokenKind::VerbatimSegment, "[language=make]".to_string()),
+            ]
+        );
+        assert!(state.latex_verbatim_env);
+
+        // Inline `\verb|...|` and its unterminated error case.
+        assert_eq!(
+            tokens_of(&latex, "\\verb|c|"),
+            vec![
+                (TokenKind::Command, "\\verb".to_string()),
+                (TokenKind::VerbatimSegment, "|c|".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\verb| a"),
+            vec![
+                (TokenKind::Command, "\\verb".to_string()),
+                (TokenKind::Error, "| a".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn latex_special_chars_and_syntax_errors() {
+        let latex = lexer("latex");
+        assert_eq!(
+            tokens_of(&latex, "\\# \\$ \\% \\& \\_ \\{ \\} \\ "),
+            vec![
+                (TokenKind::SpecialChar, "\\#".to_string()),
+                (TokenKind::SpecialChar, "\\$".to_string()),
+                (TokenKind::SpecialChar, "\\%".to_string()),
+                (TokenKind::SpecialChar, "\\&".to_string()),
+                (TokenKind::SpecialChar, "\\_".to_string()),
+                (TokenKind::SpecialChar, "\\{".to_string()),
+                (TokenKind::SpecialChar, "\\}".to_string()),
+                (TokenKind::SpecialChar, "\\ ".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\\\"),
+            vec![(TokenKind::ShortCommand, "\\\\".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\"),
+            vec![(TokenKind::Error, "\\".to_string())]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\begin a"),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::Error, " a".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\begin{env"),
+            vec![
+                (TokenKind::Command, "\\begin".to_string()),
+                (TokenKind::Error, "{env".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&latex, "\\end{env"),
+            vec![
+                (TokenKind::Command, "\\end".to_string()),
+                (TokenKind::Error, "{env".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn latex_styles_resolve() {
+        let table = crate::style::StyleTable::embedded();
+        let latex = table.lexer("latex").expect("latex styles");
+        for (kind, name, color) in [
+            (TokenKind::Command, "COMMAND", 0xAA0000),
+            (TokenKind::TagOpening, "TAG OPENING", 0x880088),
+            (TokenKind::MathInline, "MATH INLINE", 0x0000FF),
+            (TokenKind::Comment, "COMMENT", 0x00AA00),
+            (TokenKind::TagClosing, "TAG CLOSING", 0x880088),
+            (TokenKind::MathBlock, "MATH BLOCK", 0x0000AA),
+            (TokenKind::CommentBlock, "COMMENT BLOCK", 0x00AA00),
+            (TokenKind::VerbatimSegment, "VERBATIM SEGMENT", 0x666666),
+            (TokenKind::ShortCommand, "SHORT COMMAND", 0xAA6600),
+            (TokenKind::SpecialChar, "SPECIAL CHAR", 0xAAAA00),
+            (
+                TokenKind::CommandOptionalArgument,
+                "COMMAND OPTIONAL ARGUMENT",
+                0xFF9900,
+            ),
+            (TokenKind::Error, "SYNTAX ERROR", 0x000000),
+        ] {
+            let resolved = latex
+                .style_for_kind(kind)
+                .unwrap_or_else(|| panic!("style for {kind:?}"));
+            assert_eq!(resolved.name, name, "{kind:?}");
+            assert_eq!(resolved.fg_color, Some(color), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn latex_state_resets_for_embedded_markup() {
+        let mut state = LexState {
+            latex_math_mode: 2,
+            latex_block_comment: true,
+            latex_verbatim_env: true,
+            latex_cmdopt: true,
+            ..LexState::default()
+        };
+        state.reset_embedded_code_state();
+        assert_eq!(state.latex_math_mode, 0);
+        assert!(!state.latex_block_comment);
+        assert!(!state.latex_verbatim_env);
+        assert!(!state.latex_cmdopt);
+        assert_eq!(LexState::default().latex_math_mode, 0);
     }
 
     #[test]
