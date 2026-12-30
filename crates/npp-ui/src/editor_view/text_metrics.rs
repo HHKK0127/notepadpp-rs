@@ -19,6 +19,15 @@ use unicode_width::UnicodeWidthStr;
 /// space and expands it to the next tab stop at this interval.
 pub(crate) const TAB_STOP_SPACES: usize = 4;
 
+/// Number of digits reserved by a fixed-width line-number margin.
+pub(crate) const FIXED_LINE_NUMBER_DIGITS: usize = 5;
+
+/// Horizontal padding added around measured line-number digits.
+pub(crate) const LINE_NUMBER_PADDING: f32 = 12.0;
+
+/// Minimum width of the line-number area.
+pub(crate) const MIN_LINE_NUMBER_WIDTH: f32 = 24.0;
+
 /// Source of a shaped grapheme's advance width in pixels.
 pub(crate) trait GraphemeWidthSource {
     /// Advance width of one non-tab grapheme cluster.
@@ -54,6 +63,7 @@ pub(crate) fn fallback_grapheme_width(
 /// configuration.
 pub(crate) struct TextMetrics {
     space_width: f32,
+    reference_width: f32,
     tab_stop_width: f32,
     ascii: [Option<f32>; 128],
     clusters: HashMap<String, f32>,
@@ -63,6 +73,7 @@ impl TextMetrics {
     pub(crate) fn new(space_width: f32, reference_width: f32) -> Self {
         let mut metrics = Self {
             space_width: 0.0,
+            reference_width: 0.0,
             tab_stop_width: 0.0,
             ascii: [None; 128],
             clusters: HashMap::new(),
@@ -77,6 +88,11 @@ impl TextMetrics {
         let reference = sanitize_width(reference_width);
         let fallback = if reference > 0.0 { reference } else { 1.0 };
         self.space_width = if space > 0.0 { space } else { fallback };
+        self.reference_width = if reference > 0.0 {
+            reference
+        } else {
+            self.space_width
+        };
         self.tab_stop_width = self.space_width * TAB_STOP_SPACES as f32;
         self.ascii = [None; 128];
         self.clusters.clear();
@@ -84,6 +100,31 @@ impl TextMetrics {
 
     pub(crate) fn space_width(&self) -> f32 {
         self.space_width
+    }
+
+    /// Measure ASCII digits once so line-number labels can be sized without a
+    /// mutable width source on every frame.
+    pub(crate) fn preload_digits(&mut self, source: &mut impl GraphemeWidthSource) {
+        for digit in b'0'..=b'9' {
+            let text = [digit];
+            let label = std::str::from_utf8(&text).expect("ASCII digit is valid UTF-8");
+            self.grapheme_width(label, source);
+        }
+    }
+
+    /// Measured width of a label made of ASCII digits (used for line-number
+    /// gutter sizing). Falls back to the reference width for uncached glyphs.
+    pub(crate) fn digit_label_width(&self, label: &str) -> f32 {
+        let mut width = 0.0;
+        for ch in label.chars() {
+            let advance = if ch.is_ascii() {
+                self.ascii[ch as usize].unwrap_or(self.reference_width)
+            } else {
+                self.reference_width
+            };
+            width += sanitize_width(advance);
+        }
+        sanitize_width(width)
     }
 
     fn advance_at(&mut self, x: f32, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
@@ -244,6 +285,71 @@ fn sanitize_width(width: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+/// Inputs for sizing the editor's line-number gutter.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GutterLayout {
+    pub(crate) show_line_numbers: bool,
+    pub(crate) dynamic_width: bool,
+    pub(crate) line_count: usize,
+    pub(crate) bookmark_visible: bool,
+    pub(crate) bookmark_width: f32,
+    pub(crate) fold_marker_width: f32,
+    pub(crate) number_padding: f32,
+    pub(crate) min_number_width: f32,
+}
+
+/// Line-number label whose measured width sizes the number area.
+///
+/// Dynamic width follows the largest displayed line number. Fixed width
+/// reserves [`FIXED_LINE_NUMBER_DIGITS`] digits (using the widest digit
+/// sequence for that capacity) and still grows if the document exceeds it.
+pub(crate) fn line_number_measure_label(line_count: usize, dynamic_width: bool) -> String {
+    let max_number = line_count.max(1);
+    if dynamic_width {
+        max_number.to_string()
+    } else {
+        let digits = max_number.to_string().len().max(FIXED_LINE_NUMBER_DIGITS);
+        "9".repeat(digits)
+    }
+}
+
+/// Total gutter width from the measured number label, number padding, minimum
+/// number area, fold-marker strip and optional bookmark strip.
+///
+/// Non-finite or negative dimensions are treated as zero.
+pub(crate) fn line_number_gutter_width(
+    layout: &GutterLayout,
+    measure_label: impl FnOnce(&str) -> f32,
+) -> f32 {
+    if !layout.show_line_numbers {
+        return 0.0;
+    }
+    let label = line_number_measure_label(layout.line_count, layout.dynamic_width);
+    let label_width = sanitize_width(measure_label(&label));
+    let number_area = (label_width + sanitize_width(layout.number_padding))
+        .max(sanitize_width(layout.min_number_width));
+    let bookmark = if layout.bookmark_visible {
+        sanitize_width(layout.bookmark_width)
+    } else {
+        0.0
+    };
+    let fold = sanitize_width(layout.fold_marker_width);
+    sanitize_width(bookmark + fold + number_area)
+}
+
+/// Horizontal x offset of the edge guide relative to the text origin.
+///
+/// Scintilla draws the single edge line at `column * spaceWidth`
+/// (`EditView.cxx` `DrawEdgeLine`), where `spaceWidth` is the measured advance
+/// of a space in the default style. The same space-width column measure is
+/// used for proportional fonts; tab width affects tab advances, not the guide.
+pub(crate) fn edge_line_x(column: usize, space_width: f32) -> f32 {
+    if column == 0 {
+        return 0.0;
+    }
+    sanitize_width(sanitize_width(space_width) * column as f32)
 }
 
 /// Horizontal offset added by virtual columns beyond a line end.
@@ -849,5 +955,179 @@ mod tests {
         assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 8, true, 0)));
         assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, false, 0)));
         assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 1)));
+    }
+    #[test]
+    fn digit_label_width_uses_measured_digit_advances() {
+        let mut metrics = TextMetrics::new(7.0, 8.0);
+        let mut source = MapSource::new(&[("0", 6.0), ("1", 5.0), ("2", 9.0), ("9", 10.0)]);
+        metrics.preload_digits(&mut source);
+        // Proportional digits sum their own advances, not count * reference.
+        approx(metrics.digit_label_width("12"), 14.0);
+        approx(metrics.digit_label_width("209"), 25.0);
+        approx(metrics.digit_label_width("1"), 5.0);
+        approx(metrics.digit_label_width("99999"), 50.0);
+        // An empty label has no width.
+        approx(metrics.digit_label_width(""), 0.0);
+    }
+
+    fn gutter_layout(line_count: usize, dynamic_width: bool) -> GutterLayout {
+        GutterLayout {
+            show_line_numbers: true,
+            dynamic_width,
+            line_count,
+            bookmark_visible: true,
+            bookmark_width: 12.0,
+            fold_marker_width: 14.0,
+            number_padding: LINE_NUMBER_PADDING,
+            min_number_width: MIN_LINE_NUMBER_WIDTH,
+        }
+    }
+
+    #[test]
+    fn gutter_width_tracks_digit_count_and_dynamic_setting() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[
+            ("0", 8.0),
+            ("1", 8.0),
+            ("2", 8.0),
+            ("3", 8.0),
+            ("4", 8.0),
+            ("5", 8.0),
+            ("6", 8.0),
+            ("7", 8.0),
+            ("8", 8.0),
+            ("9", 8.0),
+        ]);
+        metrics.preload_digits(&mut source);
+        let measure = |label: &str| metrics.digit_label_width(label);
+
+        // Dynamic width grows when the line count gains a digit.
+        let nine = line_number_gutter_width(&gutter_layout(9, true), measure);
+        let ten = line_number_gutter_width(&gutter_layout(10, true), measure);
+        let hundred = line_number_gutter_width(&gutter_layout(100, true), measure);
+        // bookmark 12 + fold 14 + max(number_width + 12, 24)
+        approx(nine, 12.0 + 14.0 + 24.0);
+        approx(ten, 12.0 + 14.0 + 28.0);
+        approx(hundred, 12.0 + 14.0 + 36.0);
+        assert!(ten > nine);
+        assert!(hundred > ten);
+
+        // Fixed width reserves five digits regardless of line count.
+        let fixed_nine = line_number_gutter_width(&gutter_layout(9, false), measure);
+        let fixed_hundred = line_number_gutter_width(&gutter_layout(100, false), measure);
+        approx(fixed_nine, 12.0 + 14.0 + 52.0);
+        approx(fixed_nine, fixed_hundred);
+        // Documents exceeding the reserved digits still grow.
+        let fixed_large = line_number_gutter_width(&gutter_layout(100_000, false), measure);
+        approx(fixed_large, 12.0 + 14.0 + 60.0);
+    }
+
+    #[test]
+    fn gutter_width_includes_bookmark_margin_and_padding() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("0", 8.0), ("1", 8.0), ("9", 8.0)]);
+        metrics.preload_digits(&mut source);
+        let measure = |label: &str| metrics.digit_label_width(label);
+
+        let mut layout = gutter_layout(100, true);
+        // Width of "100" + padding 12 is 36, which dominates the 24 minimum.
+        approx(
+            line_number_gutter_width(&layout, measure),
+            12.0 + 14.0 + 36.0,
+        );
+
+        // Hiding the bookmark strip removes its width.
+        layout.bookmark_visible = false;
+        approx(line_number_gutter_width(&layout, measure), 14.0 + 36.0);
+
+        // Extra padding is reflected in the number area.
+        layout.bookmark_visible = true;
+        layout.number_padding = 20.0;
+        approx(
+            line_number_gutter_width(&layout, measure),
+            12.0 + 14.0 + 44.0,
+        );
+
+        // Hiding the line numbers collapses the entire gutter.
+        layout.show_line_numbers = false;
+        approx(line_number_gutter_width(&layout, measure), 0.0);
+    }
+
+    #[test]
+    fn gutter_width_defends_against_zero_and_invalid_values() {
+        let mut layout = gutter_layout(100, true);
+        // NaN/negative measurement falls back to padding/minimum only.
+        layout.min_number_width = 0.0;
+        layout.bookmark_width = f32::NAN;
+        layout.fold_marker_width = -4.0;
+        layout.number_padding = f32::INFINITY;
+        approx(line_number_gutter_width(&layout, |_| f32::NAN), 0.0);
+        approx(line_number_gutter_width(&layout, |_| -10.0), 0.0);
+
+        // A zero-width glyph keeps the minimum number area.
+        layout.min_number_width = MIN_LINE_NUMBER_WIDTH;
+        layout.number_padding = 0.0;
+        approx(
+            line_number_gutter_width(&layout, |_| 0.0),
+            MIN_LINE_NUMBER_WIDTH,
+        );
+    }
+
+    #[test]
+    fn edge_line_uses_measured_space_width_and_scales_with_font() {
+        // Scintilla convention: edge x = column * measured space advance.
+        approx(edge_line_x(80, 7.5), 600.0);
+        approx(edge_line_x(1, 7.5), 7.5);
+        // Column zero (edge disabled) sits at the text origin.
+        approx(edge_line_x(0, 7.5), 0.0);
+
+        // A different font (larger space advance) moves the guide.
+        let regular = edge_line_x(80, 7.5);
+        let larger_font = edge_line_x(80, 10.0);
+        let zoomed = edge_line_x(80, 7.5 * 1.5);
+        approx(larger_font, 800.0);
+        approx(zoomed, 900.0);
+        assert!(larger_font > regular);
+        assert!(zoomed > regular);
+
+        // Invalid or missing space advances never produce NaN/inf positions.
+        approx(edge_line_x(80, f32::NAN), 0.0);
+        approx(edge_line_x(80, -5.0), 0.0);
+        approx(edge_line_x(80, 0.0), 0.0);
+        approx(edge_line_x(usize::MAX, f32::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn reconfiguring_font_updates_gutter_digits_and_edge_scale() {
+        let mut metrics = TextMetrics::new(6.0, 8.0);
+        let mut source = MapSource::new(&[("1", 7.0), ("2", 7.0), ("9", 7.0)]);
+        metrics.preload_digits(&mut source);
+        approx(
+            line_number_gutter_width(&gutter_layout(12, true), |label| {
+                metrics.digit_label_width(label)
+            }),
+            12.0 + 14.0 + 26.0,
+        );
+        approx(edge_line_x(10, metrics.space_width()), 60.0);
+
+        // Zoom/font change: configure drops cached advances and new widths are
+        // measured on next preload.
+        let mut zoomed = MapSource::new(&[("1", 10.5), ("2", 10.5), ("9", 10.5)]);
+        metrics.configure(9.0, 12.0);
+        metrics.preload_digits(&mut zoomed);
+        approx(
+            line_number_gutter_width(&gutter_layout(12, true), |label| {
+                metrics.digit_label_width(label)
+            }),
+            12.0 + 14.0 + 33.0,
+        );
+        approx(edge_line_x(10, metrics.space_width()), 90.0);
+
+        // Degenerate measurements fall back to the one-pixel minimum so the
+        // gutter and edge stay finite.
+        metrics.configure(0.0, 0.0);
+        approx(metrics.space_width(), 1.0);
+        assert!(metrics.digit_label_width("12").is_finite());
+        assert!(edge_line_x(80, metrics.space_width()).is_finite());
     }
 }

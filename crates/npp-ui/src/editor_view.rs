@@ -10,9 +10,10 @@ use std::rc::Rc;
 
 mod text_metrics;
 use self::text_metrics::{
-    GraphemeWidthSource, LineWidthCache, LineWidthKey, TextMetrics, WrapKey,
-    can_incrementally_update_line_widths, fallback_grapheme_width, follow_caret_scroll_x,
-    horizontal_scroll_extent, max_scroll_x as measured_max_scroll_x, virtual_caret_x,
+    GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache, LineWidthKey,
+    MIN_LINE_NUMBER_WIDTH, TextMetrics, WrapKey, can_incrementally_update_line_widths, edge_line_x,
+    fallback_grapheme_width, follow_caret_scroll_x, horizontal_scroll_extent,
+    line_number_gutter_width, max_scroll_x as measured_max_scroll_x, virtual_caret_x,
     wrap_cache_is_current,
 };
 
@@ -1730,6 +1731,7 @@ impl EditorView {
         source.fallback_reference_width = reference;
         self.width_source = source;
         self.text_metrics.configure(space, reference);
+        self.text_metrics.preload_digits(&mut self.width_source);
         self.last_char_width = px(reference);
         self.text_source_key = Some(key);
         self.line_width_cache = None;
@@ -1924,27 +1926,22 @@ impl EditorView {
         }
     }
 
-    /// Width of the line-number gutter (0 when hidden).
+    /// Width of the line-number gutter (0 when hidden), sized from the
+    /// measured digit advances of the largest displayed line number.
     fn gutter_width(&self) -> Pixels {
-        self.gutter_width_with(self.last_char_width)
-    }
-
-    /// Width of the gutter for a measured character width.
-    fn gutter_width_with(&self, char_width: Pixels) -> Pixels {
-        if !self.show_line_numbers {
-            return px(0.0);
-        }
-        let bookmark = self.bookmark_margin_width();
-        let cw = char_width.max(px(1.0));
-        let number_area = if self.line_number_dynamic_width {
-            let digits = self.state.line_count().max(1).to_string().len();
-            (cw * digits as f32 + px(12.0)).max(px(24.0))
-        } else {
-            // Fixed width fits five digits even after the bookmark strip
-            // collapses, without growing with the line count.
-            (cw * 5.0 + px(12.0)).max(px(24.0))
+        let layout = GutterLayout {
+            show_line_numbers: self.show_line_numbers,
+            dynamic_width: self.line_number_dynamic_width,
+            line_count: self.state.line_count(),
+            bookmark_visible: self.show_bookmark_margin,
+            bookmark_width: BOOKMARK_WIDTH,
+            fold_marker_width: FOLD_MARKER_WIDTH,
+            number_padding: LINE_NUMBER_PADDING,
+            min_number_width: MIN_LINE_NUMBER_WIDTH,
         };
-        bookmark + px(FOLD_MARKER_WIDTH) + number_area
+        px(line_number_gutter_width(&layout, |label| {
+            self.text_metrics.digit_label_width(label)
+        }))
     }
 
     /// Vertical scrollbar geometry `(thumb_top, thumb_h, max_scroll)` in the
@@ -5315,7 +5312,7 @@ impl Element for EditorElement {
 
         let char_width = view.last_char_width;
         let space_width = px(view.text_metrics.space_width());
-        let gutter = view.gutter_width_with(char_width);
+        let gutter = view.gutter_width();
         let bookmark_width = view.bookmark_margin_width();
         let text_left = bounds.left() + gutter;
         let text_origin_x = text_left - scroll_x;
@@ -5961,14 +5958,14 @@ impl Element for EditorElement {
                 cx,
             );
         }
-        let edge_enabled = {
+        let edge = {
             let view = self.view.read(cx);
-            view.edge_column > 0 && view.show_border_edge
+            (view.edge_column > 0 && view.show_border_edge)
+                .then(|| (view.edge_column, view.text_metrics.space_width()))
         };
-        if edge_enabled {
-            let char_w = prepaint.char_width;
-            let ec = self.view.read(cx).edge_column;
-            let x = bounds.left() + prepaint.gutter + ec as f32 * char_w - prepaint.scroll_x;
+        if let Some((edge_column, space_width)) = edge {
+            let x = bounds.left() + prepaint.gutter + px(edge_line_x(edge_column, space_width))
+                - prepaint.scroll_x;
             if x > bounds.left() + prepaint.gutter {
                 window.paint_quad(fill(
                     Bounds::new(
