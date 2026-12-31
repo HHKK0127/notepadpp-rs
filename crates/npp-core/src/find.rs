@@ -205,9 +205,60 @@ fn extended_comment_end(pattern: &str, start: usize) -> usize {
     }
 }
 
+/// Report whether `name` is a standard Unicode general category (`L`, `Lu`,
+/// `Nd`, ...). These are passed through to `fancy-regex` unchanged instead of
+/// being lowercased into Boost's single-letter POSIX class names (`L` ->
+/// `lower`, `S` -> `space`).
+fn is_unicode_general_category(name: &str) -> bool {
+    matches!(
+        name,
+        "L" | "Lu"
+            | "Ll"
+            | "Lt"
+            | "Lm"
+            | "Lo"
+            | "M"
+            | "Mn"
+            | "Mc"
+            | "Me"
+            | "N"
+            | "Nd"
+            | "Nl"
+            | "No"
+            | "P"
+            | "Pc"
+            | "Pd"
+            | "Ps"
+            | "Pe"
+            | "Pi"
+            | "Pf"
+            | "Po"
+            | "S"
+            | "Sm"
+            | "Sc"
+            | "Sk"
+            | "So"
+            | "Z"
+            | "Zs"
+            | "Zl"
+            | "Zp"
+            | "C"
+            | "Cc"
+            | "Cf"
+            | "Cs"
+            | "Co"
+            | "Cn"
+    )
+}
+
 /// Expand a Boost.Regex character class name (`\h`, `\p{digit}`, ...) into
-/// syntax understood by `fancy-regex`. Returns `None` for unknown names.
+/// syntax understood by `fancy-regex`. Returns `None` for unknown names and
+/// for standard Unicode general categories, which take precedence over
+/// Boost's case-insensitive POSIX class names.
 fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
+    if is_unicode_general_category(name) {
+        return None;
+    }
     let lower = name.to_ascii_lowercase();
     let (positive, negative) = match lower.as_str() {
         "d" | "digit" => (r"\p{digit}", r"\P{digit}"),
@@ -4234,6 +4285,69 @@ mod tests {
             .map(|m| &text[m.start..m.end])
             .collect();
         assert_eq!(found, vec!["a", "b\n"]);
+    }
+
+    #[test]
+    fn boost_unicode_general_categories_take_precedence_over_posix_names() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+
+        // Standard Unicode general categories are forwarded untouched instead
+        // of colliding with Boost's case-insensitive single-letter classes.
+        for pattern in [
+            r"\p{L}", r"\P{L}", r"\p{M}", r"\p{N}", r"\p{P}", r"\p{S}", r"\P{S}", r"\p{Z}",
+            r"\p{C}", r"\p{Lu}", r"\p{Ll}", r"\p{Nd}", r"\p{Cn}", r"\pL", r"\PS",
+        ] {
+            assert_eq!(
+                normalize_boost_regex(pattern).unwrap(),
+                pattern,
+                "{pattern}"
+            );
+        }
+
+        // Boost's POSIX class names remain case-insensitive for non-category
+        // spellings.
+        for (pattern, expected) in [
+            (r"\p{digit}", r"\p{digit}"),
+            (r"\p{DIGIT}", r"\p{digit}"),
+            (r"\p{space}", r"\p{space}"),
+            (r"\p{SPACE}", r"\p{space}"),
+            (r"\p{lower}", r"\p{lower}"),
+            (r"\p{LOWER}", r"\p{lower}"),
+            (r"\p{l}", r"\p{lower}"),
+            (r"\p{s}", r"\p{space}"),
+            (r"\pU", r"\p{upper}"),
+        ] {
+            assert_eq!(
+                normalize_boost_regex(pattern).unwrap(),
+                expected,
+                "{pattern}"
+            );
+        }
+
+        let matched = |text: &str, pattern: &str| -> Vec<String> {
+            find_all(text, pattern, &o, None)
+                .unwrap()
+                .iter()
+                .map(|m| text[m.start..m.end].to_string())
+                .collect()
+        };
+        assert_eq!(matched("a1!αあ", r"\p{L}+"), vec!["a", "αあ"]);
+        assert_eq!(matched("a1!αあ", r"\pL+"), vec!["a", "αあ"]);
+        assert_eq!(matched("a $+ \t", r"\p{S}"), vec!["$", "+"]);
+        assert_eq!(matched("a $+ \t", r"\pS"), vec!["$", "+"]);
+        assert_eq!(matched("a $+ \t", r"\p{space}"), vec![" ", " ", "\t"]);
+        assert_eq!(matched("AbγΔ", r"\p{Lu}"), vec!["A", "Δ"]);
+        assert_eq!(matched("AbγΔ", r"\p{Ll}"), vec!["b", "γ"]);
+        assert_eq!(matched("a$1", r"[\p{L}\p{S}]"), vec!["a", "$"]);
+
+        let (out, n) = replace_all("a1α2", r"\p{L}", "X", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("X1X2", 2));
+        let (out, n) = replace_all("a$b+ c", r"\p{S}", "?", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a?b? c", 2));
+        let (out, n) = replace_all("aa$$ b", r"(?|(\p{L})|(\p{S}))\1", "<$1>", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("<a><$> b", 2));
     }
 
     #[test]

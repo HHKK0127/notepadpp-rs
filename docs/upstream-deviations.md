@@ -322,7 +322,15 @@
     `\p{xdigit}` / `\p{unicode}`（U+0100 以上、否定は大文字 `\P`）。
     `\p{word}` は `\w`/`\W`、`\p{alnum}` は `[\p{L}\p{N}]`、`\p{graph}` は
     `[^\p{Z}\p{C}]`、`\p{print}` は `[^\p{C}\p{Zl}\p{Zp}]`、`\p{blank}` は
-    `[\p{Zs}\t]` へ展開する。ブレース付きの一般的な Unicode プロパティ
+    `[\p{Zs}\t]` へ展開する。ただし標準 Unicode 一般カテゴリ
+    （`L`/`M`/`N`/`P`/`S`/`Z`/`C` の 1 文字と `Lu`/`Ll`/`Nd`/`Cn` 等の 2 文字、
+    および `\pL`/`\pS` 等の短縮形）は Boost のクラス名と衝突する場合でも
+    Unicode カテゴリを優先し、大文字小文字を変えずに `fancy-regex` へそのまま
+    渡す（`\p{L}` は `\p{lower}` ではなく Letter、`\p{S}` は `\p{space}` ではなく
+    Symbol として扱う。`\p{l}` / `\p{s}` のような小文字綴りは従来どおり
+    Boost の `lower` / `space`。Boost の `lookup_classname` は非カテゴリ名を
+    大文字小文字同一視するため、`\p{DIGIT}` 等の POSIX 名展開は維持する）。
+    ブレース付きの一般的な Unicode プロパティ
     （`\p{Lu}` / `\p{Greek}` 等）は `fancy-regex` へそのまま渡す。
   - `\p{In...}` / `\P{In...}` のブロック名・スクリプト名を正規化する。
     文字クラス外・クラス内の両方に対応し、大文字小文字・空白・ハイフン・
