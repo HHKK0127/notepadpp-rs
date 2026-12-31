@@ -15,7 +15,8 @@ use gpui::{
     AnyElement, App, Div, ElementId, Font, FontFallbacks, FontStyle, FontWeight, Hsla, Image,
     ImageFormat, InteractiveElement, InteractiveText, IntoElement, ParentElement, Pixels,
     ScrollHandle, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
-    StyledImage, StyledText, TextRun, UnderlineStyle, Window, div, img, point, px, relative, rgb,
+    StyledImage, StyledText, TextRun, UnderlineStyle, Window, WindowTextSystem, div, img, point,
+    px, relative, rgb,
 };
 use npp_core::{
     Embedded, Language, LanguageTable, LexState, Lexer, StyleTable, TokenKind, UserStyles,
@@ -55,6 +56,59 @@ pub fn render_markdown(
     on_image_click: Option<PreviewImageClickHandler>,
     on_anchor_click: Option<PreviewAnchorClickHandler>,
 ) -> Div {
+    render_markdown_with_metrics(
+        text,
+        font_family,
+        base_dir,
+        user_styles,
+        loc,
+        on_image_click,
+        on_anchor_click,
+        None,
+    )
+}
+
+/// Render a Markdown document using GPUI's text system for inline baseline
+/// measurements.
+///
+/// Shaping the rendered text runs gives the same line ascent/descent that
+/// GPUI paints with, so mixed text/math/image rows share an exact baseline
+/// instead of the approximate font ratios used when no text system is
+/// attached.
+#[allow(clippy::too_many_arguments)]
+pub fn render_markdown_with_text_system(
+    text: &str,
+    font_family: &str,
+    base_dir: Option<&Path>,
+    user_styles: Option<&UserStyles>,
+    loc: &npp_core::Localization,
+    on_image_click: Option<PreviewImageClickHandler>,
+    on_anchor_click: Option<PreviewAnchorClickHandler>,
+    text_system: &WindowTextSystem,
+) -> Div {
+    render_markdown_with_metrics(
+        text,
+        font_family,
+        base_dir,
+        user_styles,
+        loc,
+        on_image_click,
+        on_anchor_click,
+        Some(text_system),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_with_metrics(
+    text: &str,
+    font_family: &str,
+    base_dir: Option<&Path>,
+    user_styles: Option<&UserStyles>,
+    loc: &npp_core::Localization,
+    on_image_click: Option<PreviewImageClickHandler>,
+    on_anchor_click: Option<PreviewAnchorClickHandler>,
+    text_system: Option<&WindowTextSystem>,
+) -> Div {
     let blocks = parse_markdown(text);
     let anchors = Arc::new(build_anchor_map(&blocks));
     let family = crate::fonts::resolve_family(font_family).to_string();
@@ -68,6 +122,7 @@ pub fn render_markdown(
         anchors,
         on_image_click,
         on_anchor_click,
+        text_system,
     };
 
     let mut root = div().flex().flex_col().p(px(16.0));
@@ -88,6 +143,9 @@ struct RenderEnv<'a> {
     anchors: Arc<HashMap<String, usize>>,
     on_image_click: Option<PreviewImageClickHandler>,
     on_anchor_click: Option<PreviewAnchorClickHandler>,
+    /// GPUI text system used to measure text baselines; `None` falls back to
+    /// the approximate ascent/descent ratios (headless/unit tests).
+    text_system: Option<&'a WindowTextSystem>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1432,14 +1490,14 @@ fn classify_link_target(url: &str, anchors: &HashMap<String, usize>) -> LinkActi
 // Inline baseline layout
 // ---------------------------------------------------------------------------
 
-/// Approximate font ascent as a fraction of the text size.
+/// Fallback font ascent as a fraction of the text size.
 ///
-/// The preview renderer runs without a `Window`, so it cannot query GPUI's
-/// platform font metrics while building the element tree. These ratios match
-/// the common UI fonts closely enough to keep the line box baseline within a
-/// pixel of the rendered text.
+/// `render_markdown_with_text_system` measures the shaped line ascent and
+/// descent through GPUI's text system. This ratio is only used when no text
+/// system is attached (unit tests/headless callers) or the text cannot be
+/// represented as a single shaped line.
 const TEXT_ASCENT_RATIO: f32 = 0.9;
-/// Approximate font descent as a fraction of the text size.
+/// Fallback font descent as a fraction of the text size.
 const TEXT_DESCENT_RATIO: f32 = 0.25;
 /// Preview line height for body text (20px at the 14px body size, matching
 /// the editor's line height).
@@ -1467,17 +1525,118 @@ fn markdown_line_height_px(font_px: f32) -> f32 {
     (font_px * MARKDOWN_LINE_HEIGHT_RATIO).round().max(font_px)
 }
 
-/// Distance from the top of a text line box to its baseline.
-fn text_baseline_offset(font_px: f32, line_height_px: f32) -> f32 {
-    let font_px = finite_nonnegative(font_px);
+/// Distance from the top of a line box to its baseline, matching GPUI's
+/// `paint_line` centering of the shaped line ascent/descent in `line_height`.
+fn baseline_offset_from_metrics(ascent_px: f32, descent_px: f32, line_height_px: f32) -> f32 {
     let line_height = finite_nonnegative(line_height_px);
     if line_height <= 0.0 {
         return 0.0;
     }
-    let ascent = font_px * TEXT_ASCENT_RATIO;
-    let descent = font_px * TEXT_DESCENT_RATIO;
+    let ascent = if ascent_px.is_finite() {
+        ascent_px
+    } else {
+        0.0
+    };
+    let descent = if descent_px.is_finite() {
+        descent_px
+    } else {
+        0.0
+    };
     let padding_top = (line_height - ascent - descent) / 2.0;
     (padding_top + ascent).clamp(0.0, line_height)
+}
+
+/// Approximate distance from the top of a text line box to its baseline.
+fn text_baseline_offset(font_px: f32, line_height_px: f32) -> f32 {
+    let font_px = finite_nonnegative(font_px);
+    baseline_offset_from_metrics(
+        font_px * TEXT_ASCENT_RATIO,
+        font_px * TEXT_DESCENT_RATIO,
+        line_height_px,
+    )
+}
+
+/// Measure a single shaped line's baseline using GPUI's text system.
+///
+/// GPUI paints text with `(line_height - ascent - descent) / 2 + ascent`
+/// where `ascent`/`descent` come from shaping the rendered runs, so shaping
+/// the same text and runs here produces the exact painted baseline. Returns
+/// `None` when no text system is attached or the text spans explicit newlines;
+/// callers then fall back to [`InlineVerticalMetrics::text`].
+fn measured_text_vertical_metrics(
+    env: &RenderEnv<'_>,
+    text: &str,
+    runs: &[TextRun],
+    font_px: f32,
+    line_height_px: f32,
+) -> Option<InlineVerticalMetrics> {
+    let font_px = finite_nonnegative(font_px);
+    if font_px <= 0.0 || text.is_empty() || text.contains('\n') || runs.is_empty() {
+        return None;
+    }
+    let text_system = env.text_system?;
+    let layout = text_system.layout_line(text, px(font_px), runs, None);
+    let ascent = layout.ascent.as_f32();
+    let descent = layout.descent.as_f32();
+    let height = finite_nonnegative(line_height_px);
+    if !ascent.is_finite() || !descent.is_finite() {
+        return None;
+    }
+    if height <= 0.0 {
+        return Some(InlineVerticalMetrics {
+            height,
+            baseline: 0.0,
+        });
+    }
+    if ascent <= 0.0 && descent <= 0.0 {
+        // Empty or unshaped lines (e.g. a test text system returning zero
+        // extents) fall back to the resolved font's metrics.
+        let font = &runs.first()?.font;
+        let font_id = text_system.resolve_font(font);
+        let font_ascent = text_system.ascent(font_id, px(font_px)).as_f32();
+        let font_descent = text_system.descent(font_id, px(font_px)).as_f32();
+        if !font_ascent.is_finite()
+            || !font_descent.is_finite()
+            || (font_ascent <= 0.0 && font_descent <= 0.0)
+        {
+            return None;
+        }
+        return Some(InlineVerticalMetrics {
+            height,
+            baseline: baseline_offset_from_metrics(font_ascent, font_descent, height),
+        });
+    }
+    Some(InlineVerticalMetrics {
+        height,
+        baseline: baseline_offset_from_metrics(ascent, descent, height),
+    })
+}
+
+/// Measured vertical metrics for prepared styled text parts, falling back to
+/// approximate metrics when no GPUI text system is available.
+fn text_metrics_for_styled_parts(
+    env: &RenderEnv<'_>,
+    text: &str,
+    runs: &[TextRun],
+    font_px: f32,
+    line_height_px: f32,
+) -> InlineVerticalMetrics {
+    measured_text_vertical_metrics(env, text, runs, font_px, line_height_px)
+        .unwrap_or_else(|| InlineVerticalMetrics::text(font_px, line_height_px))
+}
+
+/// Measured vertical metrics for Markdown inline runs.
+fn text_metrics_for_runs(
+    env: &RenderEnv<'_>,
+    runs: &[Run],
+    color: Hsla,
+    force_bold: bool,
+    font_px: f32,
+    line_height_px: f32,
+) -> InlineVerticalMetrics {
+    let (text, text_runs, _) =
+        build_styled_text_parts(runs, env.family, env.fallbacks, color, force_bold);
+    text_metrics_for_styled_parts(env, &text, &text_runs, font_px, line_height_px)
 }
 
 /// Vertical metrics of one item in an inline Markdown row.
@@ -1748,7 +1907,20 @@ fn render_inline(
     let mut chunk: Vec<Run> = Vec::new();
     let mut chunk_index = 0usize;
     let mut item_index = 0usize;
-    let placeholder_metrics = InlineVerticalMetrics::text(font_px, line_height_px);
+    let placeholder_metrics = text_metrics_for_runs(
+        env,
+        &[Run::styled(
+            "M",
+            InlineStyle {
+                code: true,
+                ..InlineStyle::default()
+            },
+        )],
+        color,
+        false,
+        font_px,
+        line_height_px,
+    );
     for run in runs {
         if let Some(image) = &run.image {
             flush_text_chunk(
@@ -1858,16 +2030,17 @@ fn flush_text_chunk(
     let id = id_for(format!("{id_base}-t{}", *chunk_index));
     *chunk_index += 1;
     let runs = std::mem::take(chunk);
+    let (text, text_runs, links) =
+        build_styled_text_parts(&runs, env.family, env.fallbacks, color, force_bold);
+    let metrics = text_metrics_for_styled_parts(env, &text, &text_runs, font_px, line_height_px);
+    let styled = StyledText::new(text).with_runs(text_runs);
     let element = div()
         .min_w_0()
         .max_w(relative(1.0))
         .line_height(px(line_height_px))
-        .child(linkified_text(env, id, &runs, color, force_bold))
+        .child(interactive_text(env, id, styled, links))
         .into_any_element();
-    children.push(InlineRenderedChild {
-        element,
-        metrics: InlineVerticalMetrics::text(font_px, line_height_px),
-    });
+    children.push(InlineRenderedChild { element, metrics });
 }
 
 // ---- images ---------------------------------------------------------------
@@ -3991,8 +4164,14 @@ fn render_inline_math(
     let fallback_font_px = heading_level
         .map(|level| heading_px_value(level) as f32)
         .unwrap_or(13.0);
-    let metrics =
-        InlineVerticalMetrics::text(fallback_font_px, markdown_line_height_px(fallback_font_px));
+    let metrics = text_metrics_for_runs(
+        env,
+        std::slice::from_ref(&run),
+        color,
+        force_bold,
+        fallback_font_px,
+        markdown_line_height_px(fallback_font_px),
+    );
     (
         div().min_w_0().max_w(relative(1.0)).child(linkified_text(
             env,
@@ -4527,6 +4706,15 @@ fn linkified_text(
     force_bold: bool,
 ) -> InteractiveText {
     let (styled, links) = build_styled_text(runs, env.family, env.fallbacks, color, force_bold);
+    interactive_text(env, id, styled, links)
+}
+
+fn interactive_text(
+    env: &RenderEnv<'_>,
+    id: ElementId,
+    styled: StyledText,
+    links: Vec<(Range<usize>, String)>,
+) -> InteractiveText {
     if links.is_empty() {
         InteractiveText::new(id, styled)
     } else {
@@ -4567,6 +4755,21 @@ fn build_styled_text(
     color: Hsla,
     force_bold: bool,
 ) -> (StyledText, Vec<(Range<usize>, String)>) {
+    let (text, text_runs, links) =
+        build_styled_text_parts(runs, family, fallbacks, color, force_bold);
+    (StyledText::new(text).with_runs(text_runs), links)
+}
+
+/// Text, styled runs and clickable link ranges for one inline fragment.
+type StyledTextParts = (String, Vec<TextRun>, Vec<(Range<usize>, String)>);
+
+fn build_styled_text_parts(
+    runs: &[Run],
+    family: &str,
+    fallbacks: &FontFallbacks,
+    color: Hsla,
+    force_bold: bool,
+) -> StyledTextParts {
     let mut text = String::new();
     let mut text_runs = Vec::new();
     let mut links = Vec::new();
@@ -4640,7 +4843,7 @@ fn build_styled_text(
             strikethrough: None,
         });
     }
-    (StyledText::new(text).with_runs(text_runs), links)
+    (text, text_runs, links)
 }
 
 fn heading_px_value(level: u8) -> i64 {
@@ -6621,6 +6824,7 @@ mod tests {
             anchors: Arc::new(HashMap::new()),
             on_image_click: None,
             on_anchor_click: None,
+            text_system: None,
         };
         let text = "<p>&amp;</p>";
         let (out, runs) = build_code_text_runs(&env, Some("html"), text);
@@ -7213,6 +7417,181 @@ mod tests {
         assert_approx(
             text_top + h1_text.baseline,
             math_top + h1_inline_math.baseline,
+        );
+    }
+
+    struct TestPlatformTextSystem {
+        inner: gpui::NoopTextSystem,
+        ascent_em: f32,
+        descent_em: f32,
+    }
+
+    impl gpui::PlatformTextSystem for TestPlatformTextSystem {
+        fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> anyhow::Result<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner.all_font_names()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> anyhow::Result<gpui::FontId> {
+            self.inner.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> anyhow::Result<gpui::Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(
+            &self,
+            font_id: gpui::FontId,
+            glyph_id: gpui::GlyphId,
+        ) -> anyhow::Result<gpui::Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &gpui::RenderGlyphParams,
+        ) -> anyhow::Result<gpui::Bounds<gpui::DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &gpui::RenderGlyphParams,
+            raster_bounds: gpui::Bounds<gpui::DevicePixels>,
+        ) -> anyhow::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(
+            &self,
+            text: &str,
+            font_size: Pixels,
+            runs: &[gpui::FontRun],
+        ) -> gpui::LineLayout {
+            let mut layout = self.inner.layout_line(text, font_size, runs);
+            let size = font_size.as_f32();
+            layout.ascent = px(size * self.ascent_em);
+            layout.descent = px(size * self.descent_em);
+            layout
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: gpui::FontId,
+            font_size: Pixels,
+        ) -> gpui::TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    fn test_window_text_system(ascent_em: f32, descent_em: f32) -> WindowTextSystem {
+        let platform = Arc::new(TestPlatformTextSystem {
+            inner: gpui::NoopTextSystem::new(),
+            ascent_em,
+            descent_em,
+        });
+        WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)))
+    }
+
+    fn test_render_env<'a>(
+        fallbacks: &'a FontFallbacks,
+        loc: &'a npp_core::Localization,
+        text_system: Option<&'a WindowTextSystem>,
+    ) -> RenderEnv<'a> {
+        RenderEnv {
+            family: "monospace",
+            fallbacks,
+            base_dir: None,
+            user_styles: None,
+            loc,
+            anchors: Arc::new(HashMap::new()),
+            on_image_click: None,
+            on_anchor_click: None,
+            text_system,
+        }
+    }
+
+    #[test]
+    fn inline_baseline_uses_gpui_measured_text_metrics() {
+        let fallbacks = crate::editor_view::fallback_fonts();
+        let loc = npp_core::Localization::english();
+        let text_system = test_window_text_system(0.8, 0.2);
+        let measured_env = test_render_env(&fallbacks, &loc, Some(&text_system));
+        let text_color = Hsla::from(rgb(0));
+        let font_px = 14.0;
+        let line_height = markdown_line_height_px(font_px);
+        let text = text_metrics_for_runs(
+            &measured_env,
+            &[Run::plain("mixed text")],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert_approx(text.height, line_height);
+        // (20 - 14 * 0.8 - 14 * 0.2) / 2 + 14 * 0.8
+        assert_approx(text.baseline, 14.2);
+        let approximate = InlineVerticalMetrics::text(font_px, line_height);
+        assert!((text.baseline - approximate.baseline).abs() > 0.1);
+
+        // Mixed text, inline math and image align on the measured baseline.
+        let math = InlineVerticalMetrics::math(25.0, 17.0);
+        let image =
+            InlineVerticalMetrics::image(16.0).with_vertical_padding(INLINE_IMAGE_VERTICAL_PADDING);
+        let layout = layout_inline_baseline(&[text, math, image]);
+        let text_top = applied_top(&layout, text, 0);
+        let math_top = applied_top(&layout, math, 1);
+        let image_top = applied_top(&layout, image, 2);
+        let image_bottom = image_top + image.height - INLINE_IMAGE_VERTICAL_PADDING;
+        assert_approx(text_top + text.baseline, math_top + math.baseline);
+        assert_approx(text_top + text.baseline, image_bottom);
+        assert_approx(text_top + text.baseline, layout.baseline_from_top);
+        // Measured descent is 20 - 14.2 = 5.8, so the text bottom margin is
+        // 8.0 - 5.8 rather than the approximate 8.0 - text.descent().
+        assert_approx(layout.bottom_margins[0], 2.2);
+        assert!((layout.bottom_margins[0] - (8.0 - approximate.descent())).abs() > 0.1);
+
+        // Without a text system the renderer keeps the approximate fallback.
+        let fallback_env = test_render_env(&fallbacks, &loc, None);
+        assert_eq!(
+            text_metrics_for_runs(
+                &fallback_env,
+                &[Run::plain("mixed text")],
+                text_color,
+                false,
+                font_px,
+                line_height,
+            ),
+            approximate
+        );
+
+        // Explicit newlines are not a single shaped line and also fall back.
+        assert_eq!(
+            text_metrics_for_runs(
+                &measured_env,
+                &[Run::plain("first\nsecond")],
+                text_color,
+                false,
+                font_px,
+                line_height,
+            ),
+            approximate
         );
     }
 

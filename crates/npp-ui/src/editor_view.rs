@@ -5431,7 +5431,7 @@ impl Render for EditorView {
                     )
                     .child(div().w(px(1.0)).bg(rgb(theme::chrome_border())))
                     .child({
-                        let preview = self.render_preview(cx);
+                        let preview = self.render_preview(window.text_system().as_ref(), cx);
                         preview
                             .id("markdown-preview-pane")
                             .flex_1()
@@ -5496,7 +5496,11 @@ impl EditorView {
         build_print_syntax_lines(text, &lexer, &styles, print_option)
     }
 
-    fn render_preview(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_preview(
+        &mut self,
+        text_system: &gpui::WindowTextSystem,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let text = self.state.text();
         let path = self.state.path().map(Path::to_path_buf);
         let version = self.state.version();
@@ -5519,7 +5523,7 @@ impl EditorView {
                     cx.notify();
                 });
             });
-        crate::markdown_preview::render_markdown(
+        crate::markdown_preview::render_markdown_with_text_system(
             &text,
             &self.font_family,
             base_dir,
@@ -5527,6 +5531,7 @@ impl EditorView {
             &self.loc,
             Some(on_image_click),
             Some(on_anchor_click),
+            text_system,
         )
     }
 
