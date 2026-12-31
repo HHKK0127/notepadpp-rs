@@ -1971,7 +1971,8 @@
   `\overbracket`/`\underbracket`→`\overbrace{...}`/`\underbrace{...}`、
   `\xRightarrow`/`\xLeftarrow`/`\xleftrightarrow`/`\xLeftrightarrow`/`\xmapsto` 等の
   拡張矢印→`\overset{...}{\Longrightarrow}` 等（下側省略可能引数は `\underset`）、
-  `\href{url}{text}`→`{text}`（URL は破棄）、`\url{...}`→`\text{...}`、
+  `\href{url}{text}`→`{text}`（URL は破棄）、`\url{...}`→`\text{...}`
+  （`_`/`^`/`&`/`$`/`%`/`#`/`~` はバックスラッシュエスケープし `\` は `\\`）、
   `\eqref{key}`→`(\text{key})`）。
   既に `latex-rust` が対応する `\text`/`\textrm`/`\mathbf`/`\operatorname`/
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/

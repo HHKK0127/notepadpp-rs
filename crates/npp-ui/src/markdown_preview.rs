@@ -3402,18 +3402,13 @@ fn rewrite_math_xarrow(
 
 /// Escape characters that `latex-rust` tokenizes specially even inside text
 /// mode so URLs and labels can be emitted inside a `\text{...}` group.
+///
+/// A literal backslash is escaped as `\\` so it cannot start a control
+/// sequence or leave a trailing backslash that fails tokenization.
 fn escape_math_text_identifier(content: &str) -> String {
     let mut out = String::with_capacity(content.len());
-    let mut chars = content.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            out.push(ch);
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-            continue;
-        }
-        if matches!(ch, '_' | '^' | '&' | '$' | '%') {
+    for ch in content.chars() {
+        if matches!(ch, '_' | '^' | '&' | '$' | '%' | '#' | '~' | '\\') {
             out.push('\\');
         }
         out.push(ch);
@@ -5976,8 +5971,14 @@ mod tests {
                 r"\url{https://example.com/a_b}",
                 r"\text{https://example.com/a\_b}",
             ),
+            (
+                r"\url{https://example.com/a#b~c}",
+                r"\text{https://example.com/a\#b\~c}",
+            ),
+            (r"\url{C:\foo\bar}", r"\text{C:\\foo\\bar}"),
             (r"\eqref{eq:1}", r"(\text{eq:1})"),
             (r"\eqref{eq_a}", r"(\text{eq\_a})"),
+            (r"\eqref{eq#1~a}", r"(\text{eq\#1\~a})"),
             ("a~b", r"a\ b"),
         ];
         for (input, expected) in cases {
@@ -6059,7 +6060,11 @@ mod tests {
             r"\xLeftrightarrow[g]{f}",
             r"\href{https://example.com}{\text{link}}",
             r"\url{https://example.com/a_b}",
+            r"\url{https://example.com/a#b}",
+            r"\url{https://example.com/a~b}",
+            r"\url{C:\foo\bar}",
             r"\eqref{eq:1}",
+            r"\eqref{eq#1~a}",
         ];
         for input in renderable {
             let svg = render_math_svg(&font, input, false, 0, body)
