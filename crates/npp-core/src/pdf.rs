@@ -640,6 +640,21 @@ fn scaled_font_vertical_metrics(face: &SfntFace<'_>) -> Option<(i32, i32, i32)> 
     Some((ascent, descent, line_gap))
 }
 
+/// Convert an SFNT face's vertical metrics into em fractions usable by the
+/// Type0 fallback body. Negative ascender/descent are treated as zero, a
+/// line gap is clamped to `0..=1 em`, and faces with no vertical extent are
+/// rejected so the caller keeps the Type0 standard metrics.
+fn fallback_vertical_metrics(face: &SfntFace<'_>) -> Option<(f32, f32, f32)> {
+    let (ascent, descent, line_gap) = scaled_font_vertical_metrics(face)?;
+    let ascent = ascent.max(0) as f32 / 1000.0;
+    let descent = (-descent).max(0) as f32 / 1000.0;
+    if ascent + descent <= 0.0 {
+        return None;
+    }
+    let line_gap = (line_gap as f32 / 1000.0).clamp(0.0, MAX_LINE_GAP_PER_MILLE as f32 / 1000.0);
+    Some((ascent, descent, line_gap))
+}
+
 /// CFF `ROS` (character collection) data from a CID-keyed Top DICT.
 struct CffCidSystemInfo {
     registry: String,
@@ -2672,16 +2687,8 @@ impl PrintFonts {
                     };
                     let fallback_metrics =
                         if is_body && slot.is_none() && fonts.body_fallback_metrics.is_none() {
-                            SfntFace::parse(&face_data).and_then(|face| {
-                                let (ascent, descent, line_gap) =
-                                    scaled_font_vertical_metrics(&face)?;
-                                let ascent = ascent.max(0) as f32 / 1000.0;
-                                let descent = (-descent).max(0) as f32 / 1000.0;
-                                if ascent + descent <= 0.0 {
-                                    return None;
-                                }
-                                Some((ascent, descent, line_gap as f32 / 1000.0))
-                            })
+                            SfntFace::parse(&face_data)
+                                .and_then(|face| fallback_vertical_metrics(&face))
                         } else {
                             None
                         };
@@ -5525,21 +5532,28 @@ mod tests {
         assert_eq!(cjk_fallback_width_1000('i'), 278);
         assert_eq!(cjk_fallback_width_1000('W'), 944);
         assert_eq!(cjk_fallback_width_1000('é'), cjk_fallback_width_1000('e'));
+        // Other Latin-1 symbols use the Times-Roman default width.
+        assert_eq!(cjk_fallback_width_1000('×'), 500);
+        // Latin Extended-A/B sits between narrow and full-width glyphs.
+        assert_eq!(cjk_fallback_width_1000('Ā'), 600);
+        assert_eq!(cjk_fallback_width_1000('ȅ'), 600);
         assert_eq!(cjk_fallback_width_1000('漢'), 1000);
         assert_eq!(cjk_fallback_width_1000('あ'), 1000);
         assert_eq!(cjk_fallback_width_1000('Ａ'), 1000);
         assert_eq!(cjk_fallback_width_1000('ｱ'), 500);
         assert_eq!(cjk_fallback_width_1000('\u{0301}'), 0);
         assert_eq!(cjk_fallback_width_1000('\u{200D}'), 0);
+        assert_eq!(cjk_fallback_width_1000('\u{FE0F}'), 0);
         assert_eq!(cjk_fallback_width_1000('\u{0001}'), 0);
         for ch in [
-            '\0', '\u{0001}', ' ', 'i', 'W', 'é', '漢', 'ｱ', '\u{0301}', '😀',
+            '\0', '\u{0001}', ' ', 'i', 'W', 'é', '×', 'Ā', 'ȅ', '漢', 'ｱ', '\u{0301}', '\u{FE0F}',
+            '😀',
         ] {
             let width = cjk_fallback_width_1000(ch);
             assert!(width <= 1000, "{ch:?}: {width}");
         }
         let mut fonts = PrintFonts::default();
-        for ch in ['W', 'i', 'é', '漢', 'ｱ', '\u{0301}'] {
+        for ch in ['W', 'i', 'é', '×', 'Ā', '漢', 'ｱ', '\u{0301}', '\u{FE0F}'] {
             let expected = cjk_fallback_width_1000(ch) as f32 / 1000.0 * 10.0;
             assert!((fonts.measure_body_char(ch, 10.0) - expected).abs() < 0.001);
             assert_eq!(fonts.measure_body_char(ch, -5.0), 0.0);
@@ -5592,6 +5606,33 @@ mod tests {
         assert!(EmbeddedFont::from_bytes(cff_font.clone(), "CffFont").is_none());
         let face = SfntFace::parse(&cff_font).expect("face");
         assert_eq!(scaled_font_vertical_metrics(&face), Some((800, -200, 100)));
+        assert_eq!(fallback_vertical_metrics(&face), Some((0.8, 0.2, 0.1)));
+
+        // Vertical metrics follow the same SFNT parsing rules as embedding:
+        // negative line gaps clamp to 0, huge gaps clamp to 1 em, OS/2
+        // USE_TYPO_METRICS values win, and faces with no vertical extent are
+        // rejected so the Type0 standard metrics stay in effect.
+        let negative_data = test_sfnt_with_hhea_gap(-300);
+        let negative_gap = SfntFace::parse(&negative_data).expect("negative gap face");
+        assert_eq!(
+            fallback_vertical_metrics(&negative_gap),
+            Some((0.8, 0.2, 0.0))
+        );
+        let huge_data = test_sfnt_with_hhea_gap(i16::MAX);
+        let huge_gap = SfntFace::parse(&huge_data).expect("huge gap face");
+        assert_eq!(fallback_vertical_metrics(&huge_gap), Some((0.8, 0.2, 1.0)));
+        let typo_data = test_sfnt_with_os2_typo_metrics(100, 4, true, 700, -200, 150);
+        let typo_face = SfntFace::parse(&typo_data).expect("typo metrics face");
+        assert_eq!(
+            fallback_vertical_metrics(&typo_face),
+            Some((0.7, 0.2, 0.15))
+        );
+        let empty_data = test_sfnt_with_hhea_metrics(0, 0, 100);
+        let empty = SfntFace::parse(&empty_data).expect("empty face");
+        assert_eq!(fallback_vertical_metrics(&empty), None);
+        let inverted_data = test_sfnt_with_hhea_metrics(-100, 100, 100);
+        let inverted = SfntFace::parse(&inverted_data).expect("inverted face");
+        assert_eq!(fallback_vertical_metrics(&inverted), None);
 
         let mut fonts = PrintFonts {
             body_fallback_metrics: Some((0.8, 0.2, 0.1)),
@@ -5602,10 +5643,24 @@ mod tests {
             line_numbers: false,
             ..PrintSettings::default()
         };
-        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        let g = PageGeometry::new_with_fonts(&settings, 2, Some(&mut fonts));
         assert_eq!(g.body_ascent, 8.0);
         assert_eq!(g.body_descent, 2.0);
         assert_eq!(g.leading, 11.0);
+        let pages = layout_pages("a\nb", &settings, &g, &mut fonts, None);
+        assert_eq!(pages.len(), 1);
+        let content = content_stream(
+            &pages[0],
+            1,
+            "fallback-metrics",
+            &PrintContext::default(),
+            &settings,
+            &g,
+            &mut fonts,
+        );
+        let content = String::from_utf8_lossy(&content);
+        assert!(content.contains("1 0 0 1 50.00 792.00 Tm\n"), "{content}");
+        assert!(content.contains("1 0 0 1 50.00 781.00 Tm\n"), "{content}");
 
         // Invalid fallback metrics are ignored in favor of Type0 standard
         // metrics; an oversized line gap is clamped to 1 em.
@@ -5837,8 +5892,14 @@ mod tests {
     }
 
     fn test_sfnt_with_hhea_gap(gap: i16) -> Vec<u8> {
+        test_sfnt_with_hhea_metrics(800, -200, gap)
+    }
+
+    fn test_sfnt_with_hhea_metrics(ascent: i16, descent: i16, gap: i16) -> Vec<u8> {
         let mut font = build_test_sfnt(&[test_simple_glyph(0, 0, 100, 100)], false);
         let offset = sfnt_table_data_offset(&font, b"hhea").expect("hhea table");
+        font[offset + 4..offset + 6].copy_from_slice(&ascent.to_be_bytes());
+        font[offset + 6..offset + 8].copy_from_slice(&descent.to_be_bytes());
         font[offset + 8..offset + 10].copy_from_slice(&gap.to_be_bytes());
         font
     }

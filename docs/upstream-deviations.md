@@ -78,12 +78,14 @@
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
   その他を CJK Type0 で描画する。埋め込みフォントに無いグリフとフォールバック
   本文の幅は、埋め込み実測幅 → 標準 Type1（Latin-1）の AFM 幅 → CJK Type0 の
-  決定的な幅クラス（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
-  全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
-  非 ASCII は 1em、0..=1000 にクランプ）の順で測る。フォールバック本文の行送りは
-  Type0 標準メトリクス（ascent 0.88em / descent 0.12em / line gap 0.2em）を使い、
-  埋め込めない設定フォントから SFNT の垂直メトリクスを読める場合はその
-  ascent/descent/lineGap（負値 0・1em 上限）を優先する。`/FontFile2` は使用グリフ
+  決定的な幅クラス（ASCII/Latin-1 は Times-Roman AFM の比例幅でアクセント付き
+  ラテン文字は基底文字の幅、その他の Latin-1 記号は 0.5em、Latin Extended-A/B は
+  0.6em、CJK/Hangul/かな全角は 1em、半角カナは 0.5em、結合文字・書式制御・
+  異体字セレクタは 0、その他非 ASCII は 1em、0..=1000 にクランプ）の順で測る。
+  フォールバック本文の行送りは Type0 標準メトリクス（ascent 0.88em / descent 0.12em /
+  line gap 0.2em）を使い、埋め込めない設定フォントから SFNT の垂直メトリクスを
+  読める場合はその ascent/descent/lineGap（負値は 0・lineGap は 1em 上限、
+  ascent/descent が両方 0 以下なら採用しない）を優先する。`/FontFile2` は使用グリフ
   （`.notdef`・複合グリフの構成要素を含む）だけを残した TrueType サブセット（グリフ
   ID 維持、`post` 形式3、可能なら短縮 `loca`、6 文字サブセットタグ+`+`）を
   埋め込み、失敗時・非縮小時はフォント全体へフォールバックする。printOption 0..3 は
@@ -277,13 +279,16 @@
   空白境界を優先し（連続空白はまとめて語境界、Scintilla の word wrap と同じく
   空白の直後で改行）、語が 1 行幅を超える場合は文字単位で強制分割する。
   埋め込みフォントに未収録のグリフは、標準 Type1 フォント（Latin-1）または
-  CJK Type0 の幅（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
-  全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
-  非 ASCII は 1em、0..=1000 クランプ）で計測し、埋め込み本文フォント自体が
+  CJK Type0 の幅（ASCII/Latin-1 は Times-Roman AFM の比例幅でアクセント付き
+  ラテン文字は基底文字の幅、その他の Latin-1 記号は 0.5em、Latin Extended-A/B は
+  0.6em、CJK/Hangul/かな全角は 1em、半角カナは 0.5em、結合文字・書式制御・
+  異体字セレクタは 0、その他非 ASCII は 1em、0..=1000 クランプ）で計測し、
+  埋め込み本文フォント自体が
   使えない場合（CFF2/可変 CFF/壊れた CFF/埋め込み制限/壊れた TTC/未検出 → CJK Type0）
   も同じ幅モデルを使う。フォールバック本文の行送りは、読み取り可能な設定フォントの
   SFNT メトリクス（TTC フェイスや CFF の SFNT メトリクスを含む。ascent/descent/
-  lineGap、負値 0・1em 上限）を優先し、読めない場合は Type0 標準メトリクス
+  lineGap、負値は 0・lineGap は 1em 上限、ascent/descent が両方 0 以下なら採用しない）
+  を優先し、読めない場合は Type0 標準メトリクス
   （ascent 0.88em / descent 0.12em / line gap 0.2em）を使う。残差は、実際の
   Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
   こと、メトリクスを読めないフォントでは行送りが Type0 標準メトリクスになること、
@@ -1380,9 +1385,18 @@
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
-  優先（語が 1 行幅を超える場合は文字単位の強制分割）基準だが、未収録グリフの
-  幅計測と CJK Type0 等のフォールバック本文は従来の近似幅（ASCII 0.6em・
-  非 ASCII 1em）のまま（後者は既定行送り 1.2 倍も維持）。Markdown プレビューは
+  優先（語が 1 行幅を超える場合は文字単位の強制分割）基準。未収録グリフと
+  CJK Type0 等のフォールバック本文は、標準 Type1（Latin-1）の AFM 幅 →
+  CJK Type0 の決定的な幅クラス（ASCII/Latin-1 は Times-Roman AFM の比例幅で
+  アクセント付きラテン文字は基底文字の幅、その他の Latin-1 記号は 0.5em、
+  Latin Extended-A/B は 0.6em、CJK/Hangul/かな全角は 1em、半角カナは 0.5em、
+  結合文字・書式制御・異体字セレクタは 0、その他非 ASCII は 1em、0..=1000 クランプ）
+  で折り返し、行送りは読み取り可能な設定フォントの SFNT メトリクス
+  （ascent/descent/lineGap、負値は 0・lineGap は 1em 上限、ascent/descent が
+  両方 0 以下なら採用しない）または Type0 標準メトリクス（ascent 0.88em /
+  descent 0.12em / line gap 0.2em）を使う。残差は実際の Type0 フォント個別
+  グリフ幅ではなく決定的な近似幅であることと、SFNT メトリクスを読めないフォントでは
+  行送りが Type0 標準メトリクスになること。Markdown プレビューは
   コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
 ```
 
