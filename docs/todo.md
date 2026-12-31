@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: f2c0e7ecc3e488d99be1e41a3ca37fabe45a5e30 -->
+<!-- hash: 57a9aeb78086f16de8ad848b65d3d75a6c760cab -->
 
 ## todo
 
@@ -23,6 +23,7 @@
 
 ## in_progress
 
+- [ ] `  #114.108` Markdown TeX 残差: 区切り引数付き \def マクロの展開
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
@@ -56,6 +57,7 @@
   > 並行 4 タスクを main へ統合: #115.1.32 MATLAB 専用レクサー (eee9798)、#115.1.33 Fortran 専用レクサー (ef69017)、#115.1.34 Lua 専用レクサー (a9eeef3)、#115.1.35 Erlang 専用レクサー (a9d03ba)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): Fortran 自由形式の `& ! comment` 継続・空行/コメント行を挟む継続・固定形式列 73 の指令を修正し、文字列内の `!` は内容として扱うよう回帰修正。Erlang の終端引用符を連続バックスラッシュの偶数/奇数で判定し `2#`/`16#` の桁なしを Error に修正。README/docs の専用レクサー一覧・残差を更新。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: YAML 明示キー本体の値継続行インデント追跡、LaTeX の fold・任意引数先読み、MATLAB の fold・Octave モード、Fortran の fold、Lua の fold・STRING EOL 専用 WordsStyle、Erlang の fold と一部上流癖の簡略化、VB の複数行文字列・fold。
   > 並行 3 タスクを main へ統合: #115.1.37 VHDL 専用レクサー (2f41c95)、#115.1.36 Tcl 専用レクサー (654289c)、#115.1.38 Verilog 専用レクサー (4eca50c)。第三者レビュー指摘対応 (d2f905b): Verilog の `always @(*)` / `@ (*)` 感度リストを属性と誤認しない文脈判定、空 `(*)` 除外、属性内文字列の `*)` を考慮した閉じ判定、README の TokenKind/トークナイザ説明と docs の Verilog 数値差分を更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: VHDL の fold・符号付き指数拡張、Tcl の fold・WORD IN QUOTE 非出力・subParen 行またぎ非保持・波括弧非複数行状態、Verilog の fold・プリプロセッサ追跡・keywords3〜5・小数/符号付き指数の1トークン化・STRING EOL/ATTRIBUTE の WordsStyle 欠如。
   > 2026-12-31〜2027-01-01: レクサー分割（mod.rs 37k行→mod.rs/code.rs/bash.rb等+langs/配下へ分割）、Makefile .RECIPEPREFIX/define 継続・COW/展開上限/循環検出、Tcl コメント内 \# 数値、Erlang 異常系、UDL 複数部キーワード・forcePureLC・未知子要素保持・Delimiters 入れ子/複合グループ/Numbers 状態機械・Numbers/Operators 未設定フォールバック修正、Windows CI テストジョブとプラグインビルド修正、クリップボード HTML/RTF metadata 等を main 0256043 以降へ統合。残差は docs/upstream-deviations.md を参照（主に言語別 fold は共通インデント方式の意図的差分、UDL の一部複合/残差、CFF/他言語細部）。
+- [ ] `#115.1.070` UDL 残差: Delimiters フォーム編集での per-entry EOL/候補保持と Comments マーカー編集
 
 ## done
 
