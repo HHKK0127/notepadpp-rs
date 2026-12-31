@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 97b6500c2ae43f21d0b6b92b4541b6f9e4f86da3 -->
+<!-- hash: 35c0903499a242c4423086c1f75010ff55c90f95 -->
 
 ## todo
 
@@ -15,8 +15,8 @@
 - [ ] `  #114.058` PDF 印刷の CFF/CFF2 フォント埋め込み対応
 - [ ] `  #114.059` Markdown 数式の TeX/KaTeX 互換残差を改善
 - [ ] `  #114.060` UDL の未モデル要素（Operators/Numbers/Delimiters 等）を解釈へ反映
-- [ ] `  #114.061` 検索正規表現の branch reset (?|...) と条件付き再帰対応を調査・実装
 - [ ] `  #114.062` リモート保存資格情報のマスターパスワード暗号化
+- [ ] `  #114.063` 検索正規表現の \p{In...} ブロック名対応
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -549,6 +549,8 @@
   > リモートストリーミングダウンロードを main へ統合 commit: e6a6914
 - [x] `  #114.057` UDL XML の未モデル要素・属性を保存時に保持
   > UDL XML 未モデル要素保持を main へ統合 commit: c0f547b
+- [x] `  #114.061` 検索正規表現の branch reset (?|...) と条件付き再帰対応を調査・実装
+  > Boost.Regex branch reset 対応を main へ統合 commit: 4f31443
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
