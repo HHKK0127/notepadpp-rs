@@ -101,7 +101,33 @@ impl QuickConnectForm {
     }
 }
 
+/// Merge a saved connection into the latest on-disk profile list, replacing
+/// an existing profile with the same name and preserving all other entries.
+fn merge_remote_connections(
+    mut connections: Vec<npp_core::remote::RemoteConnection>,
+    connection: npp_core::remote::RemoteConnection,
+) -> Vec<npp_core::remote::RemoteConnection> {
+    connections.retain(|existing| existing.name != connection.name);
+    connections.push(connection);
+    connections
+}
+
+/// Drop the in-memory master password (closing the panel locks the store).
+fn clear_remote_master_password_state(
+    master_password: &mut Option<npp_core::remote::MasterPassword>,
+) {
+    *master_password = None;
+}
+
 impl NotepadApp {
+    /// Clear the in-memory master password and masked input so closing the
+    /// remote panel locks the store and discards any unsent password input.
+    pub(super) fn remote_clear_master_password(&mut self, cx: &mut Context<Self>) {
+        clear_remote_master_password_state(&mut self.remote_master_password);
+        self.remote_master_password_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+    }
+
     /// Connect interactively: an unknown SFTP host key pauses for explicit
     /// TOFU confirmation instead of connecting.
     pub(super) fn remote_connect(
@@ -528,7 +554,20 @@ impl NotepadApp {
             passive: self.remote_passive,
             data_protection: self.remote_data_protection,
         };
-        let mut conns = self.remote_connections.clone();
+        // Re-read the store just before saving so profiles changed by another
+        // process or manual editing are merged instead of overwritten, and a
+        // store that became encrypted (or unreadable) is never downgraded.
+        let conns = match npp_core::remote::load_connections_with_password(
+            self.remote_master_password.as_ref(),
+        ) {
+            Ok(loaded) => loaded.connections,
+            Err(error) => {
+                let message = self.remote_store_error_message(&error);
+                self.remote_status = message;
+                cx.notify();
+                return;
+            }
+        };
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
         let conn = match form.to_connection(existing.as_ref()) {
             Ok(conn) => conn,
@@ -538,8 +577,7 @@ impl NotepadApp {
                 return;
             }
         };
-        conns.retain(|c| c.name != conn.name);
-        conns.push(conn.clone());
+        let conns = merge_remote_connections(conns, conn.clone());
         match npp_core::remote::save_connections_with_password(
             &conns,
             self.remote_master_password.as_ref(),
@@ -694,6 +732,7 @@ impl NotepadApp {
                 this.remote_open = false;
                 this.remote_host_key_prompt = None;
                 this.remote_connections.clear();
+                this.remote_clear_master_password(cx);
                 cx.notify();
             }))
             .child(
@@ -1162,6 +1201,7 @@ impl NotepadApp {
                                     this.remote_files.clear();
                                     this.remote_connections.clear();
                                     this.remote_host_key_prompt = None;
+                                    this.remote_clear_master_password(cx);
                                     this.remote_open = false;
                                     cx.notify();
                                 }),
@@ -1673,5 +1713,42 @@ mod tests {
             assert!(error.contains("only supported for FTPS"), "{error}");
             assert!(!error.contains("secret"), "{error}");
         }
+    }
+
+    #[test]
+    fn save_merge_preserves_reloaded_profiles_and_replaces_same_name() {
+        let external = npp_core::remote::RemoteConnection {
+            name: "external".to_string(),
+            host: "external.example.com".to_string(),
+            ..npp_core::remote::RemoteConnection::default()
+        };
+        let old_dev = npp_core::remote::RemoteConnection {
+            name: "dev".to_string(),
+            host: "old.example.com".to_string(),
+            ..npp_core::remote::RemoteConnection::default()
+        };
+        let new_dev = npp_core::remote::RemoteConnection {
+            name: "dev".to_string(),
+            host: "new.example.com".to_string(),
+            ..npp_core::remote::RemoteConnection::default()
+        };
+        let merged = merge_remote_connections(vec![external.clone(), old_dev], new_dev.clone());
+        assert_eq!(merged.len(), 2);
+        assert!(
+            merged
+                .iter()
+                .any(|conn| conn.name == "external" && conn.host == "external.example.com")
+        );
+        let dev_profiles: Vec<_> = merged.iter().filter(|conn| conn.name == "dev").collect();
+        assert_eq!(dev_profiles.len(), 1);
+        assert_eq!(dev_profiles[0], &new_dev);
+    }
+
+    #[test]
+    fn closing_panel_clears_master_password_state() {
+        let mut password = Some(npp_core::remote::MasterPassword::new("correct-password").unwrap());
+        clear_remote_master_password_state(&mut password);
+        assert!(password.is_none());
+        assert!(!format!("{password:?}").contains("correct-password"));
     }
 }

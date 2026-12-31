@@ -24,8 +24,11 @@
 //!
 //! Host key verification uses `~/.ssh/known_hosts` with OpenSSH-compatible
 //! entry parsing and pattern matching (tabs, repeated spaces, wildcards,
-//! negation, bracketed ports and hashed hostnames). Changed host keys and
-//! unreadable or malformed `known_hosts` files are always rejected.
+//! negation, bracketed ports and hashed hostnames). A matching entry for a
+//! host takes precedence over other different keys for the same host and
+//! algorithm (OpenSSH multiple-key behavior); a same-algorithm mismatch with
+//! no matching entry is a changed key. Changed host keys and unreadable or
+//! malformed `known_hosts` files are always rejected.
 //! Keys matching a `@revoked` entry (including the signing CA key of a host
 //! certificate) are rejected before any known-key or `@cert-authority`
 //! match, without offering TOFU. A server host certificate is accepted only
@@ -1620,9 +1623,11 @@ fn is_revoked_key(entries: &[KnownHostsEntry], host: &str, port: u16, key: &Publ
 ///
 /// Plain entries are matched with the same OpenSSH pattern rules as
 /// `@cert-authority`/`@revoked` (wildcards, negation, bracketed ports, hashed
-/// hostnames). Unreadable files, non-file paths, unknown markers and malformed
-/// known_hosts entries remain errors. A `@revoked` match always rejects before
-/// any known-key match is considered.
+/// hostnames). A `@revoked` match always rejects before any known-key match is
+/// considered. Otherwise a matching key entry wins over other different
+/// same-algorithm keys for the host; when no entry matches, a same-algorithm
+/// different key is reported as `Changed`. Unreadable files, non-file paths,
+/// unknown markers and malformed known_hosts entries remain errors.
 fn classify_known_host_key(
     host: &str,
     port: u16,
@@ -1653,10 +1658,16 @@ fn classify_known_host_key(
             changed_line.get_or_insert(item.line);
         }
     }
-    if let Some(line) = changed_line {
-        Ok(KnownHostKeyStatus::Changed { line })
-    } else if matched {
+    // OpenSSH accepts the host when any matching plain entry records the
+    // presented key; other keys for the same host/algorithm (for example a
+    // wildcard entry with an old key plus a specific entry with the current
+    // key, or key rotation) do not turn a match into a change. `Changed` is
+    // reported only when no entry matches and a same-algorithm entry for the
+    // host records a different key. `@revoked` always rejects above.
+    if matched {
         Ok(KnownHostKeyStatus::Match)
+    } else if let Some(line) = changed_line {
+        Ok(KnownHostKeyStatus::Changed { line })
     } else {
         Ok(KnownHostKeyStatus::Unknown)
     }
@@ -1754,10 +1765,12 @@ fn ensure_known_hosts_parent(known_hosts_path: &Path) -> Result<(), SftpClientEr
 
 /// Scan `known_hosts` entries for the target host while holding the file lock.
 /// Returns `Ok(true)` when the same key is already recorded, `Err` for a
-/// different key of the same algorithm (changed key), and `Ok(false)` when no
-/// plain entry conflicts. Entries are matched with the same OpenSSH pattern
-/// rules as [`classify_known_host_key`] so wildcard, negated, bracketed-port
-/// and hashed entries stay consistent with the pre-lock classification.
+/// different key of the same algorithm when no entry matches, and `Ok(false)`
+/// when no plain entry conflicts. Matching entries take precedence over other
+/// same-algorithm entries, mirroring [`classify_known_host_key`]. Entries are
+/// matched with the same OpenSSH pattern rules as
+/// [`classify_known_host_key`] so wildcard, negated, bracketed-port and hashed
+/// entries stay consistent with the pre-lock classification.
 fn scan_known_hosts_entries_locked(
     contents: &str,
     host: &str,
@@ -1765,6 +1778,8 @@ fn scan_known_hosts_entries_locked(
     key: &PublicKey,
     info: &HostKeyInfo,
 ) -> Result<bool, SftpClientError> {
+    let mut matched = false;
+    let mut changed_line = None;
     for (index, raw_line) in contents.lines().enumerate() {
         let line = raw_line
             .split_once('#')
@@ -1788,13 +1803,18 @@ fn scan_known_hosts_entries_locked(
         }
         let recorded = entry.public_key();
         if recorded.key_data() == key.key_data() {
-            return Ok(true);
-        }
-        if recorded.algorithm() == key.algorithm() {
-            return Err(SftpClientError(changed_host_key_message(info, index + 1)));
+            matched = true;
+        } else if recorded.algorithm() == key.algorithm() {
+            changed_line.get_or_insert(index + 1);
         }
     }
-    Ok(false)
+    if matched {
+        Ok(true)
+    } else if let Some(line) = changed_line {
+        Err(SftpClientError(changed_host_key_message(info, line)))
+    } else {
+        Ok(false)
+    }
 }
 
 /// Append a host key entry to `known_hosts_path` under an advisory lock.
@@ -2342,6 +2362,96 @@ mod tests {
             .trust()
             .expect("wildcard entry already records the key");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), wildcard);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn matching_known_host_entry_takes_precedence_over_other_keys_for_same_host() {
+        const KEY_C: &str = "AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+        let key_a = parse_key(ED25519_KEY_A);
+        let key_b = parse_key(ED25519_KEY_B);
+        let key_c = parse_key(KEY_C);
+
+        // Overlapping patterns: wildcard records old key B, specific host
+        // records current key A. The matching entry must win over the
+        // same-algorithm mismatch.
+        let contents = format!(
+            "*.example.test ssh-ed25519 {ED25519_KEY_B}\n\
+             good.example.test ssh-ed25519 {ED25519_KEY_A}\n"
+        );
+        let path = temp_known_hosts("overlap-match-priority", &contents);
+        assert_eq!(
+            classify_known_host_key("good.example.test", 22, &key_a, &path).unwrap(),
+            KnownHostKeyStatus::Match
+        );
+        assert!(verify_known_host_key("good.example.test", 22, &key_a, &path).is_ok());
+        // Any matching entry for the host is accepted, as in OpenSSH.
+        assert_eq!(
+            classify_known_host_key("good.example.test", 22, &key_b, &path).unwrap(),
+            KnownHostKeyStatus::Match
+        );
+        // No entry records C: same-algorithm mismatch is still a change.
+        assert_eq!(
+            classify_known_host_key("good.example.test", 22, &key_c, &path).unwrap(),
+            KnownHostKeyStatus::Changed { line: 1 }
+        );
+        let error = verify_known_host_key("good.example.test", 22, &key_c, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("differs from"), "{error}");
+        // The locked scan used when appending agrees with the classification.
+        let info = host_key_info("good.example.test", 22, &key_a, &path);
+        assert!(
+            scan_known_hosts_entries_locked(&contents, "good.example.test", 22, &key_a, &info)
+                .unwrap()
+        );
+        let error = scan_known_hosts_entries_locked(
+            &contents,
+            "good.example.test",
+            22,
+            &key_c,
+            &host_key_info("good.example.test", 22, &key_c, &path),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("differs from"), "{error}");
+        // Trusting the already-recorded key is idempotent and does not append.
+        make_challenge("good.example.test", 22, ED25519_KEY_A, &path)
+            .trust()
+            .expect("specific entry already records the key");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Reversed line order keeps the same match-first semantics.
+        let reversed = format!(
+            "good.example.test ssh-ed25519 {ED25519_KEY_A}\n\
+             *.example.test ssh-ed25519 {ED25519_KEY_B}\n"
+        );
+        let path = temp_known_hosts("overlap-match-first", &reversed);
+        assert_eq!(
+            classify_known_host_key("good.example.test", 22, &key_a, &path).unwrap(),
+            KnownHostKeyStatus::Match
+        );
+        assert_eq!(
+            classify_known_host_key("other.example.test", 22, &key_b, &path).unwrap(),
+            KnownHostKeyStatus::Match
+        );
+        assert_eq!(
+            classify_known_host_key("other.example.test", 22, &key_a, &path).unwrap(),
+            KnownHostKeyStatus::Changed { line: 2 }
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // @revoked still takes precedence over a matching plain entry.
+        let revoked = format!(
+            "good.example.test ssh-ed25519 {ED25519_KEY_A}\n\
+             @revoked good.example.test ssh-ed25519 {ED25519_KEY_A}\n"
+        );
+        let path = temp_known_hosts("overlap-revoked", &revoked);
+        let error = verify_known_host_key("good.example.test", 22, &key_a, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

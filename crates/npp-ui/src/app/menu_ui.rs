@@ -160,6 +160,7 @@ impl NotepadApp {
                 } else {
                     self.remote_host_key_prompt = None;
                     self.remote_connections.clear();
+                    self.remote_clear_master_password(cx);
                 }
                 cx.notify();
             }

@@ -31,7 +31,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 
 use aes_gcm::Aes256Gcm;
@@ -56,7 +56,12 @@ const KDF_NAME: &str = "pbkdf2-hmac-sha256";
 const CIPHER_NAME: &str = "aes-256-gcm";
 const SALT_LEN: usize = 16;
 const KEY_LEN: usize = 32;
-const MAX_PBKDF2_ITERATIONS: u32 = 10_000_000;
+/// Accepted upper bound for stored PBKDF2 iteration counts. The writer uses
+/// [`PBKDF2_ITERATIONS`] (600,000); the cap only blocks absurd values that
+/// would freeze the UI thread while deriving a key.
+const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
+/// Maximum size of the connection store read from disk (64 MiB), checked
+/// before reading so a huge or hostile file cannot exhaust memory.
 const MAX_STORE_BYTES: usize = 64 * 1024 * 1024;
 
 /// A master password held only in memory.
@@ -369,31 +374,123 @@ fn parse_encrypted_store(
     })
 }
 
+/// Read the raw store text with a pre-read size cap. Returns `Ok(None)` when
+/// the file does not exist (missing stores load as empty plain stores).
+fn read_store_text(path: &Path) -> Result<Option<String>, ConnectionStoreError> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ConnectionStoreError::Io(err)),
+    };
+    if !metadata.is_file() {
+        return Err(ConnectionStoreError::Corrupt(
+            "connection store is not a regular file",
+        ));
+    }
+    if metadata.len() > MAX_STORE_BYTES as u64 {
+        return Err(ConnectionStoreError::Corrupt(
+            "connection store exceeds maximum size",
+        ));
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ConnectionStoreError::Io(err)),
+    };
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STORE_BYTES {
+        return Err(ConnectionStoreError::Corrupt(
+            "connection store exceeds maximum size",
+        ));
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| ConnectionStoreError::Corrupt("connection store is not valid UTF-8"))?;
+    Ok(Some(text))
+}
+
 /// Load the connection store from `path`. A missing or empty file yields an
 /// empty plain store. Encrypted stores require the correct master password.
 pub fn load_connection_store_from_path(
     path: &Path,
     master_password: Option<&MasterPassword>,
 ) -> Result<LoadedConnections, ConnectionStoreError> {
-    match fs::read_to_string(path) {
-        Ok(text) => parse_connection_store(&text, master_password),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(LoadedConnections {
+    match read_store_text(path)? {
+        Some(text) => parse_connection_store(&text, master_password),
+        None => Ok(LoadedConnections {
             connections: Vec::new(),
             encrypted: false,
         }),
-        Err(err) => Err(ConnectionStoreError::Io(err)),
     }
 }
 
-fn existing_store_is_encrypted(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
+/// Shape of an existing store file, classified fail-closed before a save.
+enum ExistingStoreShape {
+    MissingOrEmpty,
+    PlainArray,
+    Encrypted,
+}
+
+/// Classify an existing store. Only a missing/empty file or a confirmed plain
+/// JSON array may be overwritten by a plain save; unreadable, malformed,
+/// non-UTF-8, oversized, unknown-format and encrypted files are errors.
+fn inspect_existing_store(path: &Path) -> Result<ExistingStoreShape, ConnectionStoreError> {
+    let Some(text) = read_store_text(path)? else {
+        return Ok(ExistingStoreShape::MissingOrEmpty);
     };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text)
-    else {
-        return false;
-    };
-    map.get("format").and_then(serde_json::Value::as_str) == Some(ENCRYPTED_FORMAT)
+    if text.trim().is_empty() {
+        return Ok(ExistingStoreShape::MissingOrEmpty);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| ConnectionStoreError::Corrupt("invalid JSON"))?;
+    match &value {
+        serde_json::Value::Array(_) => Ok(ExistingStoreShape::PlainArray),
+        serde_json::Value::Object(map) => {
+            if map.get("format").and_then(serde_json::Value::as_str) == Some(ENCRYPTED_FORMAT) {
+                Ok(ExistingStoreShape::Encrypted)
+            } else {
+                Err(ConnectionStoreError::UnsupportedFormat)
+            }
+        }
+        _ => Err(ConnectionStoreError::Corrupt(
+            "expected a connection array or encrypted object",
+        )),
+    }
+}
+
+/// Advisory lock held while a connection store is inspected and replaced.
+/// Core saves serialize against each other on `<store>.lock` so the
+/// encrypt/plain classification cannot race the write from another thread or
+/// process. External editors that ignore the lock file are outside this
+/// guarantee.
+struct StoreLock {
+    _file: fs::File,
+}
+
+fn lock_store(path: &Path) -> Result<StoreLock, ConnectionStoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file_name =
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(ConnectionStoreError::Corrupt(
+                "invalid connection store path",
+            ))?;
+    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&lock_path)?;
+    file.lock()?;
+    Ok(StoreLock { _file: file })
 }
 
 fn write_private_store(path: &Path, text: &str) -> Result<(), ConnectionStoreError> {
@@ -407,14 +504,22 @@ fn write_private_store(path: &Path, text: &str) -> Result<(), ConnectionStoreErr
 /// Save the connection store to `path` with owner-only atomic writes.
 ///
 /// Passing `None` writes the plain legacy array, but refuses to overwrite an
-/// existing encrypted store so encryption is never silently downgraded.
+/// existing store that is encrypted or whose shape cannot be safely confirmed
+/// as a plain legacy array. The classification and write run under the store
+/// lock so they form one critical section.
 pub fn save_connection_store_to_path(
     path: &Path,
     connections: &[RemoteConnection],
     master_password: Option<&MasterPassword>,
 ) -> Result<(), ConnectionStoreError> {
-    if master_password.is_none() && existing_store_is_encrypted(path) {
-        return Err(ConnectionStoreError::MasterPasswordRequired);
+    let _lock = lock_store(path)?;
+    if master_password.is_none() {
+        match inspect_existing_store(path)? {
+            ExistingStoreShape::MissingOrEmpty | ExistingStoreShape::PlainArray => {}
+            ExistingStoreShape::Encrypted => {
+                return Err(ConnectionStoreError::MasterPasswordRequired);
+            }
+        }
     }
     let text = render_connection_store(connections, master_password)?;
     write_private_store(path, &text)
@@ -427,6 +532,7 @@ pub fn disable_connection_encryption_at_path(
     path: &Path,
     master_password: Option<&MasterPassword>,
 ) -> Result<Vec<RemoteConnection>, ConnectionStoreError> {
+    let _lock = lock_store(path)?;
     let loaded = load_connection_store_from_path(path, master_password)?;
     if loaded.encrypted {
         let text = render_plain_store(&loaded.connections)?;
@@ -765,6 +871,197 @@ mod tests {
         assert!(loaded.connections.is_empty());
         assert!(!loaded.encrypted);
 
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn plain_save_refuses_corrupt_non_utf8_and_truncated_encrypted_stores() {
+        let path = temp_store_path("fail-closed");
+        let connections = sample_connections();
+        let password = MasterPassword::new("correct-password").unwrap();
+
+        // Malformed JSON must not be overwritten with a plain array.
+        let corrupt = b"{ not valid json".to_vec();
+        fs::write(&path, &corrupt).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert_no_secrets(&error.to_string());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+
+        // Non-UTF-8 bytes are refused as well.
+        let invalid_utf8 = vec![0xff, 0xfe, b'{', b'}'];
+        fs::write(&path, &invalid_utf8).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert_no_secrets(&error.to_string());
+        assert_eq!(fs::read(&path).unwrap(), invalid_utf8);
+
+        // Unknown object formats and non-array JSON values are not treated as
+        // plain stores.
+        let unknown_format = br#"{"format":"something-else","version":1}"#;
+        fs::write(&path, unknown_format).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(matches!(error, ConnectionStoreError::UnsupportedFormat));
+        assert_eq!(fs::read(&path).unwrap(), unknown_format);
+
+        let scalar = br#""not-a-store""#;
+        fs::write(&path, scalar).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), scalar);
+
+        // A truncated encrypted envelope is refused, not downgraded.
+        let encrypted = render_connection_store(&connections, Some(&password)).unwrap();
+        let truncated = encrypted.as_bytes()[..encrypted.len() / 2].to_vec();
+        fs::write(&path, &truncated).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert_no_secrets(&error.to_string());
+        assert_eq!(fs::read(&path).unwrap(), truncated);
+
+        // A well-formed envelope with a damaged ciphertext field still counts
+        // as encrypted and refuses a plain save without leaking secrets.
+        let mut value: serde_json::Value = serde_json::from_str(&encrypted).unwrap();
+        value["ciphertext"] = serde_json::Value::String("AAAA".to_string());
+        let damaged = serde_json::to_string(&value).unwrap();
+        fs::write(&path, &damaged).unwrap();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(matches!(
+            error,
+            ConnectionStoreError::MasterPasswordRequired
+        ));
+        assert_no_secrets(&error.to_string());
+        assert_eq!(fs::read(&path).unwrap(), damaged.as_bytes());
+
+        // Empty/whitespace-only and confirmed plain-array stores remain valid
+        // targets for plain saves.
+        fs::write(&path, "  \n").unwrap();
+        save_connection_store_to_path(&path, &connections, None).unwrap();
+        let loaded = load_connection_store_from_path(&path, None).unwrap();
+        assert!(!loaded.encrypted);
+        assert_eq!(loaded.connections, connections);
+        let plain_bytes = fs::read(&path).unwrap();
+        save_connection_store_to_path(&path, &connections, None).unwrap();
+        let saved_value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved_value.is_array());
+        assert!(!plain_bytes.is_empty());
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn oversized_store_is_rejected_before_reading() {
+        let path = temp_store_path("oversized");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_STORE_BYTES as u64 + 1).unwrap();
+        drop(file);
+
+        let error = load_connection_store_from_path(&path, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("exceeds maximum size"),
+            "{error}"
+        );
+
+        let connections = sample_connections();
+        let error = save_connection_store_to_path(&path, &connections, None).unwrap_err();
+        assert!(
+            matches!(error, ConnectionStoreError::Corrupt(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            MAX_STORE_BYTES as u64 + 1
+        );
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn iteration_cap_accepts_writer_value_and_rejects_extreme_counts() {
+        const { assert!(PBKDF2_ITERATIONS <= MAX_PBKDF2_ITERATIONS) };
+        let connections = sample_connections();
+        let password = MasterPassword::new("correct-password").unwrap();
+        let encrypted = render_connection_store(&connections, Some(&password)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&encrypted).unwrap();
+        assert_eq!(
+            value.get("iterations").and_then(serde_json::Value::as_u64),
+            Some(u64::from(PBKDF2_ITERATIONS))
+        );
+
+        for iterations in [0u64, u64::from(MAX_PBKDF2_ITERATIONS) + 1] {
+            let mut value = value.clone();
+            value["iterations"] = serde_json::Value::from(iterations);
+            let text = serde_json::to_string(&value).unwrap();
+            let error = parse_connection_store(&text, Some(&password)).unwrap_err();
+            assert!(
+                matches!(error, ConnectionStoreError::Corrupt(_)),
+                "{error:?}"
+            );
+            assert_no_secrets(&error.to_string());
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid key derivation iterations"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_plain_and_encrypted_saves_never_downgrade_the_store() {
+        let path = temp_store_path("concurrent");
+        let connections = sample_connections();
+        let password = MasterPassword::new("correct-password").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        for _ in 0..2 {
+            let _ = fs::remove_file(&path);
+            save_connection_store_to_path(&path, &connections, None).unwrap();
+            std::thread::scope(|scope| {
+                let path_ref = &path;
+                let conns = &connections;
+                let pw = &password;
+                let barrier_ref = &barrier;
+                let plain = scope.spawn(move || {
+                    barrier_ref.wait();
+                    save_connection_store_to_path(path_ref, conns, None)
+                });
+                let encrypted = scope.spawn(move || {
+                    barrier_ref.wait();
+                    save_connection_store_to_path(path_ref, conns, Some(pw))
+                });
+                let plain_result = plain.join().unwrap();
+                let encrypted_result = encrypted.join().unwrap();
+                assert!(encrypted_result.is_ok(), "{encrypted_result:?}");
+                assert!(
+                    plain_result.is_ok()
+                        || matches!(
+                            plain_result,
+                            Err(ConnectionStoreError::MasterPasswordRequired)
+                        ),
+                    "{plain_result:?}"
+                );
+            });
+            let loaded = load_connection_store_from_path(&path, Some(&password)).unwrap();
+            assert!(loaded.encrypted, "the store must stay encrypted");
+            assert_eq!(loaded.connections, connections);
+        }
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
