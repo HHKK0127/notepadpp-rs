@@ -1107,8 +1107,8 @@
   割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
   の COMMENT BOX 継続、#~ の BLOCK COMMENT、末尾奇数バックスラッシュによる
   COMMENT LINE 継続）、コマンド位置のキーワードクラス（instre1 → TCL KEYWORD、
-  instre2 → TK KEYWORD、type1 → iTCL KEYWORD、type2 → TK COMMAND、{expand} の
-  type3 → EXPAND、type4〜type7 → USER1〜USER4、先頭 : を除く ::set 相当）、"..."
+  instre2 → TK KEYWORD、type1 → iTCL KEYWORD、type2 → TK COMMAND、{expand} /
+  {::expand} の type3 → EXPAND、type4〜type7 → USER1〜USER4、先頭 : を除く ::set 相当）、"..."
   引用符文字列（IN QUOTE、バックスラッシュエスケープ、複数行継続、引用符内の
   [ / ] / $ は OPERATOR に分割）、{ } [ ] ( ) の演算子と ;（; は既定色）、
   $var / $arr(idx) 変数（SUBSTITUTION、添字内の ( ) , は OPERATOR でカンマ後の
@@ -1139,7 +1139,7 @@
   未終端文字列（STRING EOL、上流同様に次行へ継続しない）、基数付き（8'hFF / 4'b1010 /
   'd10 / 32'sh_FF / ? 桁）・小数・指数の数値（NUMBER）、instre1 キーワード
   （INSTRUCTION WORD）、instre2 の $display 等（KEYWORD フォールバック）と
-  type1〜type8 クラス、識別子（IDENTIFIER、. で分割しドット直後の語はキーワード判定を
+  type1〜type4 クラス、識別子（IDENTIFIER、. で分割しドット直後の語はキーワード判定を
   抑止、\escaped は空白まで）、演算子（OPERATOR、1 文字ずつ）、バックチックの
   コンパイラ指令（`define / `ifdef 等を PREPROCESSOR、直後の空白も取り込む）、
   `protected〜`endprotected 区間（既定色）、複数行 (* ... *) 属性（Attribute）を色分けする。

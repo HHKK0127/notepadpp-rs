@@ -8354,11 +8354,8 @@ impl Lexer {
                             j += 1;
                         }
                         let word: String = chars[start..j].iter().collect();
-                        let leading_colons =
-                            chars[start..j].iter().take_while(|&&c| c == ':').count();
-                        let trimmed_start = start + leading_colons;
-                        let prev = if trimmed_start > 0 {
-                            Some(chars[trimmed_start - 1])
+                        let prev = if start > 0 {
+                            Some(chars[start - 1])
                         } else {
                             None
                         };
@@ -33654,7 +33651,27 @@ mod tests {
                 (TokenKind::Keyword, "list".to_string()),
             ]
         );
-        // `{expand}` is recognised after any `{`; a bare word is not a keyword.
+        // `{expand}` is recognised after any `{` even when the word starts
+        // with namespace-leading colons; a bare word is not a keyword.
+        assert_eq!(
+            tokens_of(&tcl, "{::expand} list"),
+            vec![
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Type3, "::expand".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+                (TokenKind::Keyword, "list".to_string()),
+            ]
+        );
+        assert_eq!(
+            tokens_of(&tcl, "set x {::expand}"),
+            vec![
+                (TokenKind::Keyword, "set".to_string()),
+                (TokenKind::Identifier, "x".to_string()),
+                (TokenKind::Operator, "{".to_string()),
+                (TokenKind::Type3, "::expand".to_string()),
+                (TokenKind::Operator, "}".to_string()),
+            ]
+        );
         assert_eq!(
             tokens_of(&tcl, "set x {expand}"),
             vec![
