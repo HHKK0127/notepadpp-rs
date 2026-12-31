@@ -2097,8 +2097,13 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   エディタのコピー/カット時に、プレーンテキストを維持したまま
   GPUI の ClipboardString::metadata へ版付き JSON
   { version: 1, html, rtf } を載せる（ClipboardItem::new_string_with_json_metadata）。
-  HTML は UTF-8 の <pre> 文書、RTF は \rtf1 の等幅テキスト文書へ
-  &, <, >, ", ', \, {, }, CR/LF/タブ, 非 ASCII（UTF-16 \uN?）をエスケープして生成。
+  HTML は UTF-8 の <pre> 文書で、&, <, >, ", ' を実体参照（&amp; / &lt; / &gt; /
+  &quot; / &#39;）へエスケープし、CRLF/CR は LF へ正規化、LF/タブはそのまま、
+  その他の ASCII 制御文字は除去、非 ASCII はそのまま出力する。
+  RTF は \rtf1 の等幅テキスト文書で、\, {, } をバックスラッシュエスケープし、
+  CRLF/CR/LF/タブを \par / \tab へ、その他の ASCII 制御文字を除去、
+  非 ASCII を UTF-16 の \uN? へ変換して生成する。
+  256 KiB（RICH_METADATA_TEXT_LIMIT）ちょうどまではメタデータを付け、
   256 KiB 超の選択と空文字列はメタデータを付けずプレーンテキストのみ。
   clipboard history（app::CLIP_HISTORY）と貼り付けは従来どおり item.text() のみを使う。
   text_input のコピー/カットも従来どおりプレーンテキストのみ。

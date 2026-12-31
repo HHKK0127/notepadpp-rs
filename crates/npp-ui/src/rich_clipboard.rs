@@ -49,13 +49,22 @@ pub(crate) fn html_document(text: &str) -> String {
     html.push_str(
         "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n</head>\n<body>\n<pre>",
     );
-    for ch in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '&' => html.push_str("&amp;"),
             '<' => html.push_str("&lt;"),
             '>' => html.push_str("&gt;"),
             '"' => html.push_str("&quot;"),
             '\'' => html.push_str("&#39;"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                html.push('\n');
+            }
+            '\n' | '\t' => html.push(ch),
+            ch if ch.is_ascii_control() => {}
             _ => html.push(ch),
         }
     }
@@ -122,6 +131,29 @@ mod tests {
         assert!(rtf.contains("\\u26085?\\u26412?\\u-30050?"));
         assert!(rtf.contains("\\u-10179?\\u-8704?"));
         assert!(rtf.ends_with('}'));
+    }
+
+    #[test]
+    fn html_and_rtf_share_ascii_control_character_handling() {
+        let text = "a\x00b\x08c\r\nd\re\tf";
+        let html = html_document(text);
+        assert!(html.contains("<pre>abc\nd\ne\tf</pre>"));
+        assert!(
+            !html
+                .chars()
+                .any(|ch| ch.is_ascii_control() && !"\n\t".contains(ch))
+        );
+
+        let rtf = rtf_document(text);
+        assert!(rtf.contains("abc\\par d\\par e\\tab f"));
+    }
+
+    #[test]
+    fn text_at_exact_limit_keeps_rich_metadata() {
+        let text = "a".repeat(RICH_METADATA_TEXT_LIMIT);
+        let item = clipboard_item_for_text(&text);
+        assert_eq!(item.text().as_deref(), Some(text.as_str()));
+        assert!(item.metadata().is_some());
     }
 
     #[test]
