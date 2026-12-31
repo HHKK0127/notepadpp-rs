@@ -1951,7 +1951,12 @@
   （`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
   環境名 `align*`→`align`・`aligned*`→`aligned`・`gather*`/`gathered`→`gather`・
   `multline*`→`multline`・`equation*`/`displaymath`→`equation`・
-  `cases*`/`dcases`→`cases`・`eqnarray`/`eqnarray*`→`array{rcl}`、
+  `cases*`/`dcases`→`cases`・`eqnarray`/`eqnarray*`→`array{rcl}`・
+  `alignat`/`alignat*`（列数引数を消費）→`align`・`alignedat`/`alignedat*`→`aligned`・
+  `rcases`/`rcases*`/`drcases`/`drcases*`→`cases`・`smallmatrix`→`matrix`・
+  `psmallmatrix`/`bsmallmatrix`/`Bsmallmatrix`/`vsmallmatrix`/`Vsmallmatrix` を
+  対応する行列環境へ、`array` プリアンブルの `@{}`/`!{}`/`>{}`/`<{}` 除去・
+  `p{}`/`m{}`/`b{}`→`l`/`c`・`*{n}{spec}` 展開（回数・長さ上限付き）、
   `\\[<dim>]`/`\\*` の行間・改ページ指定除去、`\lbrace`/`\rbrace`/`\lbrack`/`\rbrack`/
   `\lparen`/`\rparen`、`\middle` 除去（後続区切りは通常サイズ）、
   `\mathnormal`/`\mathord`/`\mathbin`/`\mathrel`/`\mathop`/`\mathopen`/`\mathclose`/
@@ -1959,7 +1964,13 @@
   の外側ラップ除去、`\thinspace`/`\medspace`/`\thickspace`/`\negthinspace`/
   `\negmedspace`/`\negthickspace`/`\enspace`/`\space`/`\nobreakspace`、
   `\argmax`/`\argmin`/`\bmod`/`\mod`/`\pmod`/`\pod`、`\degree`→`^{\circ}`、
-  `\operatorname*` の `*` 除去と `\operatorname{...}` 内の空白コマンド変換、`~`→`\ `）。
+  `\operatorname*` の `*` 除去と `\operatorname{...}` 内の空白コマンド変換、`~`→`\ `、
+  `\overparen`/`\wideparen`→`\overset{\frown}{...}`・`\underparen`→`\underset{\smile}{...}`、
+  `\overbracket`/`\underbracket`→`\overbrace{...}`/`\underbrace{...}`、
+  `\xRightarrow`/`\xLeftarrow`/`\xleftrightarrow`/`\xLeftrightarrow`/`\xmapsto` 等の
+  拡張矢印→`\overset{...}{\Longrightarrow}` 等（下側省略可能引数は `\underset`）、
+  `\href{url}{text}`→`{text}`（URL は破棄）、`\url{...}`→`\text{...}`、
+  `\eqref{key}`→`(\text{key})`）。
   既に `latex-rust` が対応する `\text`/`\textrm`/`\mathbf`/`\operatorname`/
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
   `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
@@ -1967,10 +1978,12 @@
   残差: 完全な TeX/KaTeX 互換ではない。マクロ定義の省略可能引数付き
   `\newcommand[n][default]`、区切り引数 `\def`、`\edef`/`\gdef`/`\xdef`/
   `\let`/`\newenvironment` 等（安全にコード表示へフォールバック）、
-  `alignat`/`alignat*`/`rcases`/`smallmatrix` 等の未対応環境、`array` プリアンブルの
-  `@{}`/`p{}` 等、`\overparen`/`\underbracket`、`\xRightarrow`/`\xleftrightarrow`
-  等の拡張矢印、`\href`/`\url`、`\eqref`、STIX Two Math にグリフの無い `\text{...}`
-  文字（CJK 等）、`\text{...}` 内の `$...$` 入れ子は未対応。色名は基本 8 色と
+  `array` の位置指定 `[t]` 等や一覧外の環境・プリアンブル記法、一覧外の拡張矢印、
+  `\overparen`/`\underbracket` の近似表示（伸縮する括弧ではなく `\overset{\frown}`/
+  `\underbrace` 相当）、`\href` のリンク機能は持たずテキストのみ表示、
+  `\eqref` は参照番号を解決せずラベル文字列を `(key)` として表示、
+  STIX Two Math にグリフの無い `\text{...}` 文字（CJK 等）、
+  `\text{...}` 内の `$...$` 入れ子は未対応。色名は基本 8 色と
   大文字小文字を区別する dvipsnames のみで、CSS 色名は `\textcolor[HTML]{...}` 等の
   モデル指定が必要。`\pmod`/`\pod` は引数を `{...}` で囲む形のみ対応。
   混在行は数式 SVG のレイアウト寸法と明示行高から下マージンを計算して

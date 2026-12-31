@@ -3140,6 +3140,105 @@ fn normalize_math_latex_with_depth(input: &str, depth: usize) -> String {
                         out.push_str("\\text");
                         i = push_raw_math_group_if_follows(input, end, &mut out).unwrap_or(end);
                     }
+                    "href" => {
+                        if let Some((rewritten, next_index)) = rewrite_math_href(input, end, depth)
+                        {
+                            out.push_str(&rewritten);
+                            i = next_index;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "url" => {
+                        let group_start = skip_ascii_whitespace(input, end);
+                        if input[group_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, group_start)
+                            && !input[group_start + 1..close].trim().is_empty()
+                        {
+                            out.push_str("\\text{");
+                            out.push_str(&escape_math_text_identifier(
+                                &input[group_start + 1..close],
+                            ));
+                            out.push('}');
+                            i = close + 1;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "eqref" => {
+                        let group_start = skip_ascii_whitespace(input, end);
+                        if input[group_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, group_start)
+                            && !input[group_start + 1..close].trim().is_empty()
+                        {
+                            out.push_str("(\\text{");
+                            out.push_str(&escape_math_text_identifier(
+                                &input[group_start + 1..close],
+                            ));
+                            out.push_str("})");
+                            i = close + 1;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "overparen" | "wideparen" | "underparen" => {
+                        let group_start = skip_ascii_whitespace(input, end);
+                        if input[group_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, group_start)
+                        {
+                            let inner = normalize_math_latex_with_depth(
+                                &input[group_start + 1..close],
+                                depth + 1,
+                            );
+                            if name == "underparen" {
+                                out.push_str("\\underset{\\smile}{");
+                            } else {
+                                out.push_str("\\overset{\\frown}{");
+                            }
+                            out.push_str(&inner);
+                            out.push('}');
+                            i = close + 1;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "overbracket" | "underbracket" => {
+                        let mut j = end;
+                        for _ in 0..2 {
+                            let opt_start = skip_ascii_whitespace(input, j);
+                            if input[opt_start..].starts_with('[')
+                                && let Some(close) = find_closing_math_bracket(input, opt_start)
+                            {
+                                j = close + 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        let group_start = skip_ascii_whitespace(input, j);
+                        if input[group_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, group_start)
+                        {
+                            let inner = normalize_math_latex_with_depth(
+                                &input[group_start + 1..close],
+                                depth + 1,
+                            );
+                            if name == "underbracket" {
+                                out.push_str("\\underbrace{");
+                            } else {
+                                out.push_str("\\overbrace{");
+                            }
+                            out.push_str(&inner);
+                            out.push('}');
+                            i = close + 1;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
                     "smash" => {
                         let mut j = end;
                         if input[j..].starts_with('[')
@@ -3160,12 +3259,23 @@ fn normalize_math_latex_with_depth(input: &str, depth: usize) -> String {
                         i = push_raw_math_group_if_follows(input, end, &mut out).unwrap_or(end);
                     }
                     _ => {
-                        if let Some(replacement) = simple_math_command_replacement(name) {
+                        if let Some(base) = math_xarrow_base(name) {
+                            if let Some((rewritten, next_index)) =
+                                rewrite_math_xarrow(input, end, base, depth)
+                            {
+                                out.push_str(&rewritten);
+                                i = next_index;
+                            } else {
+                                out.push_str(&input[i..end]);
+                                i = end;
+                            }
+                        } else if let Some(replacement) = simple_math_command_replacement(name) {
                             out.push_str(replacement);
+                            i = end;
                         } else {
                             out.push_str(&input[i..end]);
+                            i = end;
                         }
-                        i = end;
                     }
                 }
                 continue;
@@ -3228,6 +3338,108 @@ fn simple_math_command_replacement(name: &str) -> Option<&'static str> {
     }
 }
 
+fn math_xarrow_base(name: &str) -> Option<&'static str> {
+    match name {
+        "xRightarrow" => Some("\\Longrightarrow"),
+        "xLeftarrow" => Some("\\Longleftarrow"),
+        "xleftrightarrow" => Some("\\longleftrightarrow"),
+        "xLeftrightarrow" => Some("\\Longleftrightarrow"),
+        "xmapsto" => Some("\\longmapsto"),
+        "xhookrightarrow" => Some("\\hookrightarrow"),
+        "xhookleftarrow" => Some("\\hookleftarrow"),
+        "xlongequal" => Some("="),
+        "xrightharpoonup" => Some("\\rightharpoonup"),
+        "xrightharpoondown" => Some("\\rightharpoondown"),
+        "xleftharpoonup" => Some("\\leftharpoonup"),
+        "xleftharpoondown" => Some("\\leftharpoondown"),
+        "xrightleftharpoons" => Some("\\rightleftharpoons"),
+        "xleftrightharpoons" => Some("\\leftrightharpoons"),
+        _ => None,
+    }
+}
+
+/// Rewrite an extended arrow such as `\xRightarrow[below]{above}` into
+/// `\underset{below}{\overset{above}{\Longrightarrow}}`.
+fn rewrite_math_xarrow(
+    input: &str,
+    after_command: usize,
+    base: &str,
+    depth: usize,
+) -> Option<(String, usize)> {
+    let mut j = skip_ascii_whitespace(input, after_command);
+    let under = if input[j..].starts_with('[') {
+        let close = find_closing_math_bracket(input, j)?;
+        let inner = normalize_math_latex_with_depth(&input[j + 1..close], depth + 1);
+        j = close + 1;
+        Some(inner)
+    } else {
+        None
+    };
+    let over_start = skip_ascii_whitespace(input, j);
+    if !input[over_start..].starts_with('{') {
+        return None;
+    }
+    let over_close = find_matching_math_group(input, over_start)?;
+    let over = normalize_math_latex_with_depth(&input[over_start + 1..over_close], depth + 1);
+    let mut out = String::new();
+    if let Some(under) = under {
+        out.push_str("\\underset{");
+        out.push_str(&under);
+        out.push_str("}{\\overset{");
+        out.push_str(&over);
+        out.push_str("}{");
+        out.push_str(base);
+        out.push_str("}}");
+    } else {
+        out.push_str("\\overset{");
+        out.push_str(&over);
+        out.push_str("}{");
+        out.push_str(base);
+        out.push('}');
+    }
+    Some((out, over_close + 1))
+}
+
+/// Escape characters that `latex-rust` tokenizes specially even inside text
+/// mode so URLs and labels can be emitted inside a `\text{...}` group.
+fn escape_math_text_identifier(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut chars = content.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            out.push(ch);
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+            continue;
+        }
+        if matches!(ch, '_' | '^' | '&' | '$' | '%') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn rewrite_math_href(input: &str, after_command: usize, depth: usize) -> Option<(String, usize)> {
+    let url_start = skip_ascii_whitespace(input, after_command);
+    if !input[url_start..].starts_with('{') {
+        return None;
+    }
+    let url_close = find_matching_math_group(input, url_start)?;
+    let text_start = skip_ascii_whitespace(input, url_close + 1);
+    if !input[text_start..].starts_with('{') {
+        return None;
+    }
+    let text_close = find_matching_math_group(input, text_start)?;
+    let inner = &input[text_start + 1..text_close];
+    if inner.trim().is_empty() {
+        return None;
+    }
+    let normalized = normalize_math_latex_with_depth(inner, depth + 1);
+    Some((format!("{{{normalized}}}"), text_close + 1))
+}
+
 fn rewrite_math_environment(
     input: &str,
     command: &str,
@@ -3247,6 +3459,36 @@ fn rewrite_math_environment(
         };
         return Some((rewritten, close + 1));
     }
+    if name == "array" {
+        if command != "begin" {
+            return None;
+        }
+        let preamble_start = skip_ascii_whitespace(input, close + 1);
+        if !input[preamble_start..].starts_with('{') {
+            return None;
+        }
+        let preamble_close = find_matching_math_group(input, preamble_start)?;
+        let rewritten = normalize_math_array_preamble(&input[preamble_start + 1..preamble_close])?;
+        return Some((
+            format!("\\begin{{array}}{{{rewritten}}}"),
+            preamble_close + 1,
+        ));
+    }
+    if let Some(mapped) = match name {
+        "alignat" | "alignat*" => Some("align"),
+        "alignedat" | "alignedat*" => Some("aligned"),
+        _ => None,
+    } {
+        if command == "begin" {
+            let arg_start = skip_ascii_whitespace(input, close + 1);
+            if !input[arg_start..].starts_with('{') {
+                return None;
+            }
+            let arg_close = find_matching_math_group(input, arg_start)?;
+            return Some((format!("\\begin{{{mapped}}}"), arg_close + 1));
+        }
+        return Some((format!("\\end{{{mapped}}}"), close + 1));
+    }
     let mapped = match name {
         "align*" => "align",
         "aligned*" => "aligned",
@@ -3254,9 +3496,124 @@ fn rewrite_math_environment(
         "multline*" => "multline",
         "equation*" | "displaymath" => "equation",
         "cases*" | "dcases" | "dcases*" => "cases",
+        "rcases" | "rcases*" | "drcases" | "drcases*" => "cases",
+        "smallmatrix" => "matrix",
+        "psmallmatrix" => "pmatrix",
+        "bsmallmatrix" => "bmatrix",
+        "Bsmallmatrix" => "Bmatrix",
+        "vsmallmatrix" => "vmatrix",
+        "Vsmallmatrix" => "Vmatrix",
         _ => return None,
     };
     Some((format!("\\{command}{{{mapped}}}"), close + 1))
+}
+
+/// Maximum expanded size of a normalized `array` column preamble.
+const MAX_MATH_ARRAY_PREAMBLE_BYTES: usize = 256;
+/// Maximum repetition count accepted in `*{n}{spec}` column specifications.
+const MAX_MATH_ARRAY_PREAMBLE_REPEAT: usize = 64;
+
+/// Convert an `array` column preamble to the `l`/`c`/`r`/`|` subset that
+/// `latex-rust` parses. Returns `None` when the preamble is already supported
+/// or cannot be converted safely.
+fn normalize_math_array_preamble(preamble: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut changed = false;
+    append_normalized_array_preamble(preamble, 0, &mut out, &mut changed)?;
+    if !changed || out.is_empty() || out.len() > MAX_MATH_ARRAY_PREAMBLE_BYTES {
+        return None;
+    }
+    Some(out)
+}
+
+fn append_normalized_array_preamble(
+    input: &str,
+    depth: usize,
+    out: &mut String,
+    changed: &mut bool,
+) -> Option<()> {
+    if depth >= MAX_MATH_NORMALIZE_DEPTH {
+        return None;
+    }
+    let mut i = 0;
+    while i < input.len() {
+        let ch = input[i..].chars().next()?;
+        match ch {
+            ' ' | '\t' | '\n' | '\r' => {
+                i += ch.len_utf8();
+            }
+            'l' | 'c' | 'r' | '|' => {
+                if out.len() >= MAX_MATH_ARRAY_PREAMBLE_BYTES {
+                    return None;
+                }
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            '@' | '!' | '>' | '<' => {
+                let group_start = skip_ascii_whitespace(input, i + 1);
+                if !input[group_start..].starts_with('{') {
+                    return None;
+                }
+                let close = find_matching_math_group(input, group_start)?;
+                *changed = true;
+                i = close + 1;
+            }
+            'p' | 'm' | 'b' => {
+                let group_start = skip_ascii_whitespace(input, i + 1);
+                if !input[group_start..].starts_with('{') {
+                    return None;
+                }
+                let close = find_matching_math_group(input, group_start)?;
+                if out.len() >= MAX_MATH_ARRAY_PREAMBLE_BYTES {
+                    return None;
+                }
+                out.push(if ch == 'm' { 'c' } else { 'l' });
+                *changed = true;
+                i = close + 1;
+            }
+            '*' => {
+                let count_start = skip_ascii_whitespace(input, i + 1);
+                if !input[count_start..].starts_with('{') {
+                    return None;
+                }
+                let count_close = find_matching_math_group(input, count_start)?;
+                let raw_count = input[count_start + 1..count_close].trim();
+                if raw_count.is_empty() || !raw_count.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let count: usize = raw_count.parse().ok()?;
+                if count == 0 || count > MAX_MATH_ARRAY_PREAMBLE_REPEAT {
+                    return None;
+                }
+                let spec_start = skip_ascii_whitespace(input, count_close + 1);
+                if !input[spec_start..].starts_with('{') {
+                    return None;
+                }
+                let spec_close = find_matching_math_group(input, spec_start)?;
+                let mut piece = String::new();
+                let mut piece_changed = false;
+                append_normalized_array_preamble(
+                    &input[spec_start + 1..spec_close],
+                    depth + 1,
+                    &mut piece,
+                    &mut piece_changed,
+                )?;
+                if piece.is_empty() {
+                    return None;
+                }
+                if out.len() + piece.len() * count > MAX_MATH_ARRAY_PREAMBLE_BYTES {
+                    return None;
+                }
+                for _ in 0..count {
+                    out.push_str(&piece);
+                }
+                *changed = true;
+                i = spec_close + 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
 }
 
 fn normalize_operator_name(content: &str) -> String {
@@ -3343,6 +3700,36 @@ fn find_matching_math_group(input: &str, open: usize) -> Option<usize> {
                     return Some(i);
                 }
             }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Find the unescaped `]` closing an optional argument whose braces may nest.
+fn find_closing_math_bracket(input: &str, open: usize) -> Option<usize> {
+    if input.as_bytes().get(open) != Some(&b'[') {
+        return None;
+    }
+    let mut brace_depth = 0usize;
+    let mut i = open + 1;
+    while i < input.len() {
+        let ch = input[i..].chars().next()?;
+        match ch {
+            '\\' => {
+                i += 1;
+                if i < input.len() {
+                    let next = input[i..].chars().next()?;
+                    i += next.len_utf8();
+                }
+                continue;
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth = brace_depth.checked_sub(1)?;
+            }
+            ']' if brace_depth == 0 => return Some(i),
             _ => {}
         }
         i += ch.len_utf8();
@@ -5431,6 +5818,12 @@ mod tests {
             r"\sum_{i=1}^n i",
             r"\sqrt[3]{x}",
             r"\mathbb{R}^n",
+            r"\xrightarrow{f}",
+            r"\xleftarrow[g]{f}",
+            r"\overbrace{a+b}",
+            r"\underbrace{a+b}",
+            r"\begin{array}{lcr} a & b & c \end{array}",
+            r"\ref{eq:1}",
         ];
         for input in supported {
             assert_eq!(normalize_math_latex(input), input, "input: {input}");
@@ -5517,6 +5910,74 @@ mod tests {
                 r"\begin{aligned} a &= b \\[not_a_dim] c &= d \end{aligned}",
                 r"\begin{aligned} a &= b \\[not_a_dim] c &= d \end{aligned}",
             ),
+            (
+                r"\begin{alignat}{2} a &= b & c &= d \end{alignat}",
+                r"\begin{align} a &= b & c &= d \end{align}",
+            ),
+            (
+                r"\begin{alignat*}{3} a &= b \end{alignat*}",
+                r"\begin{align} a &= b \end{align}",
+            ),
+            (
+                r"\begin{alignedat}{2} a &= b \end{alignedat}",
+                r"\begin{aligned} a &= b \end{aligned}",
+            ),
+            (
+                r"\begin{rcases} x & y \end{rcases}",
+                r"\begin{cases} x & y \end{cases}",
+            ),
+            (
+                r"\begin{rcases*} x & y \end{rcases*}",
+                r"\begin{cases} x & y \end{cases}",
+            ),
+            (
+                r"\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}",
+                r"\begin{matrix} a & b \\ c & d \end{matrix}",
+            ),
+            (
+                r"\begin{psmallmatrix} a & b \end{psmallmatrix}",
+                r"\begin{pmatrix} a & b \end{pmatrix}",
+            ),
+            (
+                r"\begin{array}{@{}lcr@{}} a & b & c \end{array}",
+                r"\begin{array}{lcr} a & b & c \end{array}",
+            ),
+            (
+                r"\begin{array}{p{2cm}c} a & b \end{array}",
+                r"\begin{array}{lc} a & b \end{array}",
+            ),
+            (
+                r"\begin{array}{>{$}c<{$}} a \end{array}",
+                r"\begin{array}{c} a \end{array}",
+            ),
+            (
+                r"\begin{array}{*{3}{c}} a & b & c \end{array}",
+                r"\begin{array}{ccc} a & b & c \end{array}",
+            ),
+            (r"\overparen{a+b}", r"\overset{\frown}{a+b}"),
+            (r"\wideparen{x}", r"\overset{\frown}{x}"),
+            (r"\underparen{x}", r"\underset{\smile}{x}"),
+            (r"\underbracket{x}", r"\underbrace{x}"),
+            (r"\overbracket{x}", r"\overbrace{x}"),
+            (r"\xRightarrow{f}", r"\overset{f}{\Longrightarrow}"),
+            (
+                r"\xRightarrow[g]{f}",
+                r"\underset{g}{\overset{f}{\Longrightarrow}}",
+            ),
+            (r"\xleftrightarrow{f}", r"\overset{f}{\longleftrightarrow}"),
+            (
+                r"\xLeftrightarrow[g]{f}",
+                r"\underset{g}{\overset{f}{\Longleftrightarrow}}",
+            ),
+            (r"\xmapsto{f}", r"\overset{f}{\longmapsto}"),
+            (r"\href{https://example.com}{x}", r"{x}"),
+            (r"\href{https://example.com}{\text{link}}", r"{\text{link}}"),
+            (
+                r"\url{https://example.com/a_b}",
+                r"\text{https://example.com/a\_b}",
+            ),
+            (r"\eqref{eq:1}", r"(\text{eq:1})"),
+            (r"\eqref{eq_a}", r"(\text{eq\_a})"),
             ("a~b", r"a\ b"),
         ];
         for (input, expected) in cases {
@@ -5549,6 +6010,14 @@ mod tests {
             r"\{ \}",
             r"\~",
             r"\begin{align*",
+            r"\href{https://example.com}",
+            r"\href{https://example.com}{ }",
+            r"\url",
+            r"\eqref",
+            r"\overparen",
+            r"\xRightarrow",
+            r"\begin{array}{@l} a \end{array}",
+            r"\begin{array}{*{999}{c}} a \end{array}",
         ] {
             assert_eq!(normalize_math_latex(input), input, "input: {input}");
         }
@@ -5573,6 +6042,24 @@ mod tests {
             r"\textnormal{rank}(A)",
             r"90\degree",
             r"\begin{eqnarray*} a &=& b \\ c &=& d \end{eqnarray*}",
+            r"\begin{alignat*}{2} a &= b & c &= d \end{alignat*}",
+            r"\begin{alignedat}{2} a &= b \end{alignedat}",
+            r"\begin{rcases} x & x>0 \\ -x & x\le 0 \end{rcases}",
+            r"\begin{smallmatrix} a & b \\ c & d \end{smallmatrix}",
+            r"\begin{psmallmatrix} a & b \end{psmallmatrix}",
+            r"\begin{array}{@{}lcr@{}} a & b & c \end{array}",
+            r"\begin{array}{p{2cm}c} a & b \end{array}",
+            r"\begin{array}{>{$}c<{$}} a \end{array}",
+            r"\begin{array}{*{3}{c}} a & b & c \end{array}",
+            r"\overparen{a+b}",
+            r"\underbracket{x}",
+            r"\xRightarrow{f}",
+            r"\xRightarrow[g]{f}",
+            r"\xleftrightarrow{f}",
+            r"\xLeftrightarrow[g]{f}",
+            r"\href{https://example.com}{\text{link}}",
+            r"\url{https://example.com/a_b}",
+            r"\eqref{eq:1}",
         ];
         for input in renderable {
             let svg = render_math_svg(&font, input, false, 0, body)
@@ -5585,7 +6072,7 @@ mod tests {
             "   ",
             r"\\",
             r"\frac{1}{",
-            r"\href{https://example.com}{x}",
+            r"\href{https://example.com}",
             r"\text{中文}",
         ] {
             assert!(
