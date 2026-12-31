@@ -176,11 +176,19 @@ impl NotepadApp {
             });
         def.name = name;
         def.extensions = extensions;
-        def.set_comment_line(comment_line);
-        def.set_comment_start(comment_start);
-        def.set_comment_end(comment_end);
+        if def.comment_line() != comment_line {
+            def.set_comment_line(comment_line);
+        }
+        if def.comment_start() != comment_start {
+            def.set_comment_start(comment_start);
+        }
+        if def.comment_end() != comment_end {
+            def.set_comment_end(comment_end);
+        }
         def.case_ignored = self.udl_case_ignored;
-        def.set_keyword_class("Keywords1", &keywords);
+        if def.keyword_class("Keywords1").as_deref() != Some(keywords.trim()) {
+            def.set_keyword_class("Keywords1", &keywords);
+        }
         if let Err(e) = vocabulary.apply_to(&mut def) {
             self.udl_status = loc_format(self.loc.get("udl.invalid_field"), &[&e.to_string()]);
             cx.notify();

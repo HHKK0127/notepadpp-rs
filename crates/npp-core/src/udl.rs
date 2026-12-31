@@ -354,20 +354,38 @@ impl UdlVocabularyForm {
         ] {
             apply_udl_keyword_words(def, class, &words);
         }
-        def.operators1 = encode_model_token_list(&operators1);
-        def.operators2 = encode_model_token_list(&operators2);
-        def.number_prefix1 = encode_model_token_list(&number_prefix1);
-        def.number_prefix2 = encode_model_token_list(&number_prefix2);
-        def.number_extras1 = encode_model_token_list(&number_extras1);
-        def.number_extras2 = encode_model_token_list(&number_extras2);
-        def.number_suffix1 = encode_model_token_list(&number_suffix1);
-        def.number_suffix2 = encode_model_token_list(&number_suffix2);
-        def.number_range = encode_model_token_list(&number_range);
+        if def.operators1() != operators1 {
+            def.operators1 = encode_model_token_list(&operators1);
+        }
+        if def.operators2() != operators2 {
+            def.operators2 = encode_model_token_list(&operators2);
+        }
+        if def.number_prefix1() != number_prefix1 {
+            def.number_prefix1 = encode_model_token_list(&number_prefix1);
+        }
+        if def.number_prefix2() != number_prefix2 {
+            def.number_prefix2 = encode_model_token_list(&number_prefix2);
+        }
+        if def.number_extras1() != number_extras1 {
+            def.number_extras1 = encode_model_token_list(&number_extras1);
+        }
+        if def.number_extras2() != number_extras2 {
+            def.number_extras2 = encode_model_token_list(&number_extras2);
+        }
+        if def.number_suffix1() != number_suffix1 {
+            def.number_suffix1 = encode_model_token_list(&number_suffix1);
+        }
+        if def.number_suffix2() != number_suffix2 {
+            def.number_suffix2 = encode_model_token_list(&number_suffix2);
+        }
+        if def.number_range() != number_range {
+            def.number_range = encode_model_token_list(&number_range);
+        }
         let delimiters: Vec<UdlDelimiterEntry> = delimiters
             .into_iter()
             .map(|entry| UdlDelimiterEntry {
                 code: entry.code,
-                raw: escape_model_literal(&entry.raw),
+                raw: encode_model_public(&entry.raw),
             })
             .collect();
         def.decimal_separator = decimal_separator;
@@ -832,7 +850,7 @@ impl UdlDef {
                 .retain(|entry| !entry.name.eq_ignore_ascii_case(class));
             return;
         }
-        let stored = escape_model_literal(trimmed);
+        let stored = encode_model_public(trimmed);
         if let Some((_, existing)) = self
             .keywords
             .iter_mut()
@@ -882,17 +900,17 @@ impl UdlDef {
 
     /// Set the line comment marker, re-escaping model marker characters.
     pub fn set_comment_line(&mut self, marker: Option<String>) {
-        self.comment_line = marker.map(|value| escape_model_literal(&value));
+        self.comment_line = marker.map(|value| encode_model_public(&value));
     }
 
     /// Set the block comment opener, re-escaping model marker characters.
     pub fn set_comment_start(&mut self, marker: Option<String>) {
-        self.comment_start = marker.map(|value| escape_model_literal(&value));
+        self.comment_start = marker.map(|value| encode_model_public(&value));
     }
 
     /// Set the block comment closer, re-escaping model marker characters.
     pub fn set_comment_end(&mut self, marker: Option<String>) {
-        self.comment_end = marker.map(|value| escape_model_literal(&value));
+        self.comment_end = marker.map(|value| encode_model_public(&value));
     }
 
     /// `<Keywords name="Operators1">`/`Operators` tokens with escapes decoded.
@@ -1684,24 +1702,100 @@ fn escape_model_char(c: char) -> String {
     out
 }
 
-/// Inverse of [`escape_model_literal`] for exposing model text to callers.
-fn unescape_model_literal(text: &str) -> String {
-    if !text.contains(ENTITY_REF_ESCAPE) {
-        return text.to_string();
+/// Return the index of the closing `;` when `chars[start..]` starts with a
+/// valid named entity reference (`&name;`) whose body has no model markers.
+fn entity_ref_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'&') {
+        return None;
     }
+    let rel_semi = chars[start + 1..].iter().position(|&ch| ch == ';')?;
+    let end = start + 1 + rel_semi;
+    let body: String = chars[start + 1..end].iter().collect();
+    (!body.is_empty() && is_xml_name(&body) && !body.chars().any(is_entity_marker)).then_some(end)
+}
+
+/// Inverse of [`encode_model_public`] for exposing model text to callers.
+///
+/// Model text distinguishes unresolved `&name;` references (marker wrapped)
+/// from literal text and literal PUA marker characters (escape prefixed). The
+/// public form exposes unresolved references as `&name;` and literal markers
+/// as themselves. Literal text that would look like an unresolved reference is
+/// written as `&amp;name;` so [`encode_model_public`] can tell the two apart.
+fn unescape_model_literal(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     while index < chars.len() {
-        if chars[index] == ENTITY_REF_ESCAPE
-            && let Some(&next) = chars.get(index + 1)
-            && is_entity_marker(next)
-        {
-            out.push(next);
-            index += 2;
+        let c = chars[index];
+        if c == ENTITY_REF_ESCAPE {
+            if let Some(&next) = chars.get(index + 1)
+                && is_entity_marker(next)
+            {
+                out.push(next);
+                index += 2;
+                continue;
+            }
+            out.push(c);
+            index += 1;
             continue;
         }
-        out.push(chars[index]);
+        if c == ENTITY_REF_OPEN
+            && let Some(rel_close) = chars[index + 1..]
+                .iter()
+                .position(|&ch| ch == ENTITY_REF_CLOSE)
+        {
+            let body: String = chars[index + 1..index + 1 + rel_close].iter().collect();
+            if !body.is_empty() && is_xml_name(&body) && !body.chars().any(is_entity_marker) {
+                out.push('&');
+                out.push_str(&body);
+                out.push(';');
+                index += 1 + rel_close + 1;
+                continue;
+            }
+        }
+        if c == '&' && entity_ref_end(&chars, index).is_some() {
+            out.push_str("&amp;");
+            index += 1;
+            continue;
+        }
+        out.push(c);
+        index += 1;
+    }
+    out
+}
+
+/// Encode public text back into model form (inverse of
+/// [`unescape_model_literal`]): `&name;` is an unresolved reference, `&amp;`
+/// is an escaped literal `&`, and literal marker characters are escaped.
+fn encode_model_public(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if is_entity_marker(c) {
+            out.push(ENTITY_REF_ESCAPE);
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        if c == '&' {
+            if chars[index..].starts_with(&['&', 'a', 'm', 'p', ';']) {
+                out.push('&');
+                index += 5;
+                continue;
+            }
+            if let Some(end) = entity_ref_end(&chars, index) {
+                let body: String = chars[index + 1..end].iter().collect();
+                out.push_str(&encode_entity_ref(&body));
+                index = end + 1;
+                continue;
+            }
+            out.push('&');
+            index += 1;
+            continue;
+        }
+        out.push(c);
         index += 1;
     }
     out
@@ -1710,7 +1804,7 @@ fn unescape_model_literal(text: &str) -> String {
 fn encode_model_token_list(tokens: &[String]) -> Vec<String> {
     tokens
         .iter()
-        .map(|token| escape_model_literal(token))
+        .map(|token| encode_model_public(token))
         .collect()
 }
 
@@ -2411,6 +2505,7 @@ impl<'a> UdlParser<'a> {
             match event {
                 Ok(Event::Start(e)) => {
                     if self.strict {
+                        validate_xml_chars(&self.xml[event_start..event_end])?;
                         validate_element_attrs(&e)?;
                         if !self.saw_root {
                             if e.local_name().as_ref() != b"NotepadPlus" {
@@ -2430,6 +2525,7 @@ impl<'a> UdlParser<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     if self.strict {
+                        validate_xml_chars(&self.xml[event_start..event_end])?;
                         validate_element_attrs(&e)?;
                         if !self.saw_root {
                             if e.local_name().as_ref() != b"NotepadPlus" {
@@ -2558,6 +2654,7 @@ impl<'a> UdlParser<'a> {
                 }
                 Ok(Event::End(_)) => {
                     if self.strict {
+                        validate_xml_chars(&self.xml[event_start..event_end])?;
                         if self.depth == 0 {
                             return Err(UdlError::InvalidXml(
                                 "unexpected closing element".to_string(),
@@ -4645,11 +4742,7 @@ mod tests {
         let def = UdlDef::parse_strict(xml).unwrap().remove(0);
         assert_eq!(def.comment_line.as_deref(), Some("&"));
         let keywords = def.keyword_class("Keywords1").unwrap();
-        assert!(
-            keywords.contains(encode_entity_ref("foo").as_str()),
-            "{keywords:?}"
-        );
-        assert!(!keywords.contains("&foo;"));
+        assert_eq!(keywords, "a &foo; b & c");
         let serialized = def.to_xml();
         assert!(serialized.contains("a &foo; b &amp; c"), "{serialized}");
         assert!(!serialized.contains("&amp;foo;"), "{serialized}");
@@ -4720,6 +4813,125 @@ mod tests {
         let def = UdlDef::parse_strict(amp).unwrap().remove(0);
         assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("a & b < c"));
         assert!(def.to_xml().contains("a &amp; b &lt; c"));
+    }
+
+    #[test]
+    fn setter_and_form_roundtrip_unresolved_refs_and_literal_pua() {
+        let pua_open = '\u{E000}';
+        let pua_close = '\u{E001}';
+        let literal_pua = format!("lit{pua_open}foo{pua_close}");
+        let xml = format!(
+            "<NotepadPlus><UserLang name=\"Ent\" ext=\"ent\">\
+             <Settings><Global caseIgnored=\"no\" /></Settings>\
+             <KeywordLists>\
+             <Keywords name=\"Comments\">00&foo; 01 02/* 03*/</Keywords>\
+             <Keywords name=\"Keywords1\">a &foo; b</Keywords>\
+             <Keywords name=\"Keywords2\">x {literal_pua} y</Keywords>\
+             <Keywords name=\"Keywords3\">a &amp;bar; b</Keywords>\
+             <Keywords name=\"Operators1\">&foo; +</Keywords>\
+             <Keywords name=\"Delimiters\">00&foo; 01\\ 02&bar;</Keywords>\
+             </KeywordLists></UserLang></NotepadPlus>"
+        );
+        let mut def = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        let serialized_before = def.to_xml();
+        assert!(serialized_before.contains(">a &foo; b</Keywords>"));
+        assert!(serialized_before.contains(&literal_pua));
+        assert!(serialized_before.contains(">a &amp;bar; b</Keywords>"));
+        assert!(
+            !serialized_before.contains('\u{E002}'),
+            "{serialized_before}"
+        );
+
+        assert_eq!(def.comment_line().as_deref(), Some("&foo;"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("a &foo; b"));
+        assert_eq!(
+            def.keyword_class("Keywords2").as_deref(),
+            Some(format!("x {literal_pua} y").as_str())
+        );
+        assert_eq!(
+            def.keyword_class("Keywords3").as_deref(),
+            Some("a &amp;bar; b")
+        );
+        assert_eq!(def.operators1(), vec!["&foo;", "+"]);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["&foo;"]);
+        assert_eq!(specs[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].close, vec!["&bar;"]);
+
+        // Repeating unchanged values through the setters preserves both
+        // unresolved entity references and literal PUA characters.
+        let mut unchanged = def.clone();
+        let keywords1 = unchanged.keyword_class("Keywords1").unwrap();
+        unchanged.set_keyword_class("Keywords1", &keywords1);
+        let keywords2 = unchanged.keyword_class("Keywords2").unwrap();
+        unchanged.set_keyword_class("Keywords2", &keywords2);
+        let line = unchanged.comment_line();
+        unchanged.set_comment_line(line);
+        assert_eq!(unchanged.to_xml(), serialized_before);
+
+        // The vocabulary form is symmetric too: unchanged values keep the raw
+        // model representation and changed values encode both kinds.
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, format!("x {literal_pua} y"));
+        assert_eq!(form.keywords3, "a &amp;bar; b");
+        assert_eq!(form.operators1, "&foo; +");
+        assert_eq!(form.delimiters, "1: \"&foo;\" | \\ | \"&bar;\"");
+        let mut unchanged_form = def.clone();
+        form.apply_to(&mut unchanged_form).unwrap();
+        assert_eq!(unchanged_form, def);
+        assert_eq!(unchanged_form.to_xml(), serialized_before);
+
+        // Changed keyword/comment fields keep `&bar;` as an unresolved
+        // reference and keep literal PUA as literal PUA.
+        let changed_keywords = format!("x &bar; y {literal_pua}");
+        def.set_keyword_class("Keywords1", &changed_keywords);
+        def.set_comment_line(Some("&baz;".to_string()));
+        let changed_xml = def.to_xml();
+        assert!(
+            changed_xml.contains(&format!(">x &bar; y {literal_pua}</Keywords>")),
+            "{changed_xml}"
+        );
+        assert!(changed_xml.contains("00&baz;"), "{changed_xml}");
+        assert!(!changed_xml.contains('\u{E002}'), "{changed_xml}");
+        let reparsed = UdlDef::parse_strict(&changed_xml).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("&baz;"));
+        assert_eq!(
+            reparsed.keyword_class("Keywords1").as_deref(),
+            Some(changed_keywords.as_str())
+        );
+
+        let mut changed_form = UdlVocabularyForm::from_def(&def);
+        changed_form.keywords2 = format!("omega &qux; {literal_pua}");
+        changed_form.operators1 = "&op; -".to_string();
+        changed_form.delimiters = "1: \"&cur;\" | \\ | \"&end;\"".to_string();
+        changed_form.apply_to(&mut def).unwrap();
+        let changed_form_xml = def.to_xml();
+        assert!(
+            changed_form_xml.contains(&format!(">omega &qux; {literal_pua}</Keywords>")),
+            "{changed_form_xml}"
+        );
+        assert!(
+            changed_form_xml.contains("name=\"Operators1\">&op; -</Keywords>"),
+            "{changed_form_xml}"
+        );
+        assert!(
+            changed_form_xml.contains("00&cur; 01\\ 02&end;"),
+            "{changed_form_xml}"
+        );
+        assert!(
+            changed_form_xml.contains(">a &amp;bar; b</Keywords>"),
+            "{changed_form_xml}"
+        );
+        assert!(!changed_form_xml.contains('\u{E002}'), "{changed_form_xml}");
+        let reparsed = UdlDef::parse_strict(&changed_form_xml).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords2").as_deref(),
+            Some(format!("omega &qux; {literal_pua}").as_str())
+        );
+        assert_eq!(reparsed.operators1(), vec!["&op;", "-"]);
+        let specs = reparsed.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["&cur;"]);
+        assert_eq!(specs[0].close, vec!["&end;"]);
     }
 
     #[test]
@@ -4795,12 +5007,30 @@ mod tests {
         let good = wrap("a &foo; &amp; &#x41;");
         let def = UdlDef::parse_strict(&good).unwrap().remove(0);
         let words = def.keyword_class("Keywords1").unwrap();
-        assert!(
-            words.contains(encode_entity_ref("foo").as_str()),
-            "{words:?}"
-        );
-        assert!(words.ends_with(" & A"), "{words:?}");
-        assert!(words.starts_with("a "), "{words:?}");
+        assert_eq!(words, "a &foo; & A");
+    }
+
+    #[test]
+    fn parse_strict_rejects_control_chars_in_tag_and_attribute_names() {
+        for bad in [
+            "<NotepadPlus><Bad\u{1}/></NotepadPlus>".to_string(),
+            "<NotepadPlus><Bad\u{1}></Bad\u{1}></NotepadPlus>".to_string(),
+            "<NotepadPlus><UserLang name=\"X\" ext=\"x\" bad\u{1}=\"x\" /></NotepadPlus>"
+                .to_string(),
+            "<NotepadPlus><UserLang name=\"X\" ext=\"x\"></UserLang\u{1}></NotepadPlus>"
+                .to_string(),
+            "<NotepadPlus><UserLang name=\"X\" ext=\"x\" /></NotepadPlus\u{1}>".to_string(),
+        ] {
+            assert!(
+                matches!(UdlDef::parse_strict(&bad), Err(UdlError::InvalidXml(_))),
+                "strict must reject forbidden control character in tag: {bad:?}"
+            );
+        }
+        let good = "<NotepadPlus><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>";
+        assert!(matches!(
+            UdlDef::parse_strict(good),
+            Ok(defs) if defs.len() == 1
+        ));
     }
 
     #[test]
