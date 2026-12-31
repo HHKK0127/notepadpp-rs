@@ -23,8 +23,10 @@
 //! FTP/FTPS/SFTP downloads stream chunks into a private temporary file before
 //! atomically replacing the destination, so large files do not need to fit in
 //! memory.
+//! authentication. Saved connection profiles can optionally be encrypted with a
+//! master password (PBKDF2-HMAC-SHA256 + AES-256-GCM, see [`MasterPassword`])
+//! while plain legacy JSON arrays remain readable when no password is set.
 
-use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -34,9 +36,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
+mod credentials;
 mod sftp;
 mod sftp_key;
 mod tls;
+pub use credentials::{
+    ConnectionStoreError, ENCRYPTED_FORMAT, ENCRYPTION_VERSION, LoadedConnections, MasterPassword,
+    PBKDF2_ITERATIONS, disable_connection_encryption_at_path, load_connection_store_from_path,
+    parse_connection_store, render_connection_store, save_connection_store_to_path,
+};
 pub use sftp::{HostKeyChallenge, HostKeyInfo, SftpConnectOutcome, SftpSession};
 use tls::FtpStream;
 use tls::FtpTlsContext;
@@ -177,7 +185,8 @@ pub struct RemoteConnection {
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// Password (stored in plain text — for local-only use; consider keyring).
+    /// Password. Stored in plain text in legacy stores, or encrypted inside
+    /// the master-password envelope when encryption is enabled.
     pub password: String,
     pub remote_dir: String,
     /// Protocol: "ftp", "ftps", "ftpsi" or "sftp".
@@ -190,8 +199,9 @@ pub struct RemoteConnection {
     /// empty/false, password authentication is selected.
     pub key_path: String,
     /// Passphrase for an encrypted `key_path` key file (stored in plain text
-    /// like `password`). Empty means no passphrase. Ignored for FTP (rejected
-    /// on connect/save).
+    /// in legacy stores like `password`, or encrypted with the master
+    /// password when enabled). Empty means no passphrase. Ignored for FTP
+    /// (rejected on connect/save).
     #[serde(default)]
     pub key_passphrase: String,
     /// Use the local SSH agent for SFTP public key authentication when
@@ -218,8 +228,9 @@ pub struct RemoteConnection {
     /// SEC1 EC, or OpenSSH; optionally encrypted). Rejected for FTP/SFTP.
     #[serde(default)]
     pub client_key_path: String,
-    /// Passphrase for an encrypted `client_key_path` (stored in plain text like
-    /// `password`). Empty means the key is not encrypted. Rejected for FTP/SFTP.
+    /// Passphrase for an encrypted `client_key_path` (stored in plain text in
+    /// legacy stores like `password`, or encrypted with the master password
+    /// when enabled). Empty means the key is not encrypted. Rejected for FTP/SFTP.
     #[serde(default)]
     pub client_key_passphrase: String,
     /// Use passive FTP data connections (PASV/EPSV). Defaults to true and is
@@ -395,31 +406,53 @@ fn connections_path() -> PathBuf {
     Config::config_dir().join("remote-connections.json")
 }
 
-/// Load saved connections. Malformed individual entries are skipped so one
-/// hand-edited profile cannot discard every other saved connection.
+/// Load saved connections from a plain (unencrypted) store. Malformed
+/// individual entries are skipped so one hand-edited profile cannot discard
+/// every other saved connection. Encrypted stores cannot be read without a
+/// master password; use [`load_connections_with_password`] for those.
 pub fn load_connections() -> Vec<RemoteConnection> {
     let path = connections_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(values) = serde_json::from_str::<Vec<serde_json::Value>>(&text) else {
-        return Vec::new();
-    };
-    values
-        .into_iter()
-        .filter_map(|value| serde_json::from_value(value).ok())
-        .collect()
+    match load_connection_store_from_path(&path, None) {
+        Ok(loaded) => loaded.connections,
+        Err(_) => Vec::new(),
+    }
 }
 
-/// Save connections.
+/// Load saved connections, decrypting the store when a master password is
+/// supplied. Plain legacy stores remain readable with or without a password
+/// and are reported with `encrypted == false` so callers can migrate them on
+/// the next save. Encrypted stores require the correct password.
+pub fn load_connections_with_password(
+    master_password: Option<&MasterPassword>,
+) -> Result<LoadedConnections, ConnectionStoreError> {
+    load_connection_store_from_path(&connections_path(), master_password)
+}
+
+/// Save connections in the plain legacy format. Refuses to overwrite an
+/// encrypted store; use [`save_connections_with_password`] instead.
 pub fn save_connections(connections: &[RemoteConnection]) -> io::Result<()> {
-    let path = connections_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let text = serde_json::to_string_pretty(connections)?;
-    crate::atomic::atomic_write_private_str(path.as_path(), &text)?;
-    Ok(())
+    save_connection_store_to_path(&connections_path(), connections, None).map_err(|err| match err {
+        ConnectionStoreError::Io(io_err) => io_err,
+        other => io::Error::new(io::ErrorKind::PermissionDenied, other.to_string()),
+    })
+}
+
+/// Save connections, encrypting them with the master password when set.
+/// Writes are atomic and owner-only (Unix 0600). A plain save (`None`) is
+/// refused when the existing store is encrypted.
+pub fn save_connections_with_password(
+    connections: &[RemoteConnection],
+    master_password: Option<&MasterPassword>,
+) -> Result<(), ConnectionStoreError> {
+    save_connection_store_to_path(&connections_path(), connections, master_password)
+}
+
+/// Disable master-password encryption: requires the correct current password
+/// when the store is encrypted, then rewrites it as a plain JSON array.
+pub fn disable_connection_encryption(
+    master_password: Option<&MasterPassword>,
+) -> Result<Vec<RemoteConnection>, ConnectionStoreError> {
+    disable_connection_encryption_at_path(&connections_path(), master_password)
 }
 
 /// An active FTP/FTPS connection.
@@ -1698,6 +1731,7 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
+    use std::fs;
 
     #[test]
     fn parses_a_normal_pasv_reply() {

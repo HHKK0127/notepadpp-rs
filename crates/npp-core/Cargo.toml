@@ -65,6 +65,11 @@ sha1 = "0.11"
 # HMAC-SHA1 for hashed hostnames in known_hosts (@cert-authority/@revoked).
 hmac = "0.13"
 zeroize = "1"
+# Master-password encryption for saved remote connection credentials
+# (PBKDF2-HMAC-SHA256 + AES-256-GCM).
+aes-gcm = "0.11"
+pbkdf2 = { version = "0.13", features = ["sha2"] }
+sha2 = "0.11"
 # TLS for FTPS (explicit TLS on control and data connections). Uses the same
 # ring crypto backend as SFTP and builds without a system OpenSSL dependency.
 rustls = { version = "0.23", default-features = false, features = [
@@ -80,7 +85,3 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_IO"] }
-sha2 = "0.11"
-
-[dev-dependencies]
-sha2 = "0.11"

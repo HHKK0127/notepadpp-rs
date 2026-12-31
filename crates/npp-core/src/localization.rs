@@ -104,6 +104,35 @@ impl Localization {
             ("remote.ca_cert", "CA cert"),
             ("remote.client_cert", "Client cert"),
             ("remote.client_key", "Client key"),
+            ("remote.master_password", "Master password"),
+            ("remote.master_password_apply", "Set / Unlock"),
+            ("remote.master_password_remove", "Remove encryption"),
+            (
+                "remote.master_password_state_on",
+                "Master password: enabled",
+            ),
+            (
+                "remote.master_password_state_off",
+                "Master password: disabled",
+            ),
+            ("remote.master_password_empty", "Enter a master password"),
+            (
+                "remote.master_password_required",
+                "Master password required for encrypted connections",
+            ),
+            (
+                "remote.master_password_error",
+                "Incorrect master password or corrupted encrypted connections",
+            ),
+            (
+                "remote.master_password_enabled_status",
+                "Remote connections will be encrypted with the master password",
+            ),
+            (
+                "remote.master_password_disabled_status",
+                "Encryption removed; remote connections will be saved in plain text",
+            ),
+            ("remote.store_error", "Remote connection store error: {}"),
             ("remote.insecure_tls", "Allow invalid certs"),
             ("remote.data_mode", "Data mode"),
             ("remote.passive_mode", "Passive"),
@@ -962,6 +991,7 @@ impl Localization {
             ("placeholder.remote_dir", "/path"),
             ("placeholder.remote_user", "user"),
             ("placeholder.remote_pass", "password"),
+            ("placeholder.remote_master_password", "master password"),
             (
                 "placeholder.remote_key",
                 "key file (empty = password or ssh-agent)",

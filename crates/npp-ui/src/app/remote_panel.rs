@@ -360,6 +360,132 @@ impl NotepadApp {
         cx.notify();
     }
 
+    /// Localized message for connection-store load/save errors. Never include
+    /// connection data or master passwords beyond the core's generic errors.
+    fn remote_store_error_message(&self, error: &npp_core::remote::ConnectionStoreError) -> String {
+        match error {
+            npp_core::remote::ConnectionStoreError::InvalidMasterPassword => {
+                self.loc.get("remote.master_password_empty").to_string()
+            }
+            npp_core::remote::ConnectionStoreError::MasterPasswordRequired => {
+                self.loc.get("remote.master_password_required").to_string()
+            }
+            npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted => {
+                self.loc.get("remote.master_password_error").to_string()
+            }
+            _ => loc_format(self.loc.get("remote.store_error"), &[&error.to_string()]),
+        }
+    }
+
+    /// Reload saved profiles into the panel cache. Encrypted stores require the
+    /// in-memory master password; errors are shown without secret material.
+    pub(super) fn remote_reload_connections(&mut self) {
+        match npp_core::remote::load_connections_with_password(self.remote_master_password.as_ref())
+        {
+            Ok(loaded) => {
+                self.remote_connections = loaded.connections;
+            }
+            Err(error) => {
+                self.remote_connections.clear();
+                self.remote_status = self.remote_store_error_message(&error);
+            }
+        }
+    }
+
+    /// Set a new master password or unlock an existing encrypted store.
+    /// Enabling encryption immediately rewrites a legacy plain-text store
+    /// encrypted; a wrong password leaves the file untouched.
+    pub(super) fn remote_apply_master_password(&mut self, cx: &mut Context<Self>) {
+        let entered = self
+            .remote_master_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        let password = match npp_core::remote::MasterPassword::new(entered) {
+            Ok(password) => password,
+            Err(_) => {
+                self.remote_status = self.loc.get("remote.master_password_empty").to_string();
+                cx.notify();
+                return;
+            }
+        };
+        match npp_core::remote::load_connections_with_password(Some(&password)) {
+            Ok(loaded) => {
+                if loaded.encrypted {
+                    self.remote_connections = loaded.connections;
+                    self.remote_master_password = Some(password);
+                    self.remote_master_password_input
+                        .update(cx, |input, cx| input.set_value(String::new(), cx));
+                    self.remote_status = self
+                        .loc
+                        .get("remote.master_password_enabled_status")
+                        .to_string();
+                } else {
+                    match npp_core::remote::save_connections_with_password(
+                        &loaded.connections,
+                        Some(&password),
+                    ) {
+                        Ok(()) => {
+                            self.remote_connections = loaded.connections;
+                            self.remote_master_password = Some(password);
+                            self.remote_master_password_input
+                                .update(cx, |input, cx| input.set_value(String::new(), cx));
+                            self.remote_status = self
+                                .loc
+                                .get("remote.master_password_enabled_status")
+                                .to_string();
+                        }
+                        Err(error) => {
+                            let message = self.remote_store_error_message(&error);
+                            self.remote_status = message;
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                let message = self.remote_store_error_message(&error);
+                self.remote_status = message;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Remove master-password encryption and rewrite the store as plain text.
+    /// The current in-memory password or a freshly entered one is required
+    /// when the store is encrypted; failures leave the encrypted file intact.
+    pub(super) fn remote_disable_master_password(&mut self, cx: &mut Context<Self>) {
+        let entered = self
+            .remote_master_password_input
+            .read(cx)
+            .value()
+            .to_string();
+        self.remote_master_password_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
+        let result = if entered.is_empty() {
+            npp_core::remote::disable_connection_encryption(self.remote_master_password.as_ref())
+        } else {
+            match npp_core::remote::MasterPassword::new(entered) {
+                Ok(password) => npp_core::remote::disable_connection_encryption(Some(&password)),
+                Err(error) => Err(error),
+            }
+        };
+        match result {
+            Ok(connections) => {
+                self.remote_connections = connections;
+                self.remote_master_password = None;
+                self.remote_status = self
+                    .loc
+                    .get("remote.master_password_disabled_status")
+                    .to_string();
+            }
+            Err(error) => {
+                let message = self.remote_store_error_message(&error);
+                self.remote_status = message;
+            }
+        }
+        cx.notify();
+    }
+
     /// Save the quick-connect form as a connection profile.
     pub(super) fn remote_save_connection(&mut self, cx: &mut Context<Self>) {
         let host = self.remote_host_input.read(cx).value().trim().to_string();
@@ -392,7 +518,7 @@ impl NotepadApp {
                 .to_string(),
             passive: self.remote_passive,
         };
-        let mut conns = npp_core::remote::load_connections();
+        let mut conns = self.remote_connections.clone();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
         let conn = match form.to_connection(existing.as_ref()) {
             Ok(conn) => conn,
@@ -404,8 +530,12 @@ impl NotepadApp {
         };
         conns.retain(|c| c.name != conn.name);
         conns.push(conn.clone());
-        match npp_core::remote::save_connections(&conns) {
+        match npp_core::remote::save_connections_with_password(
+            &conns,
+            self.remote_master_password.as_ref(),
+        ) {
             Ok(()) => {
+                self.remote_connections = conns;
                 self.remote_port_input
                     .update(cx, |input, cx| input.set_value(conn.port.to_string(), cx));
                 let remote_dir = conn.remote_dir.clone();
@@ -431,8 +561,8 @@ impl NotepadApp {
                 self.remote_connect(&conn, cx);
             }
             Err(e) => {
-                self.remote_status =
-                    loc_format(self.loc.get("status.save_failed"), &[&e.to_string()]);
+                let message = self.remote_store_error_message(&e);
+                self.remote_status = message;
             }
         }
         cx.notify();
@@ -442,7 +572,8 @@ impl NotepadApp {
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let connections = npp_core::remote::load_connections();
+        let connections = self.remote_connections.clone();
+        let master_password_enabled = self.remote_master_password.is_some();
         let conn_items: Vec<gpui::AnyElement> = connections
             .iter()
             .enumerate()
@@ -551,6 +682,7 @@ impl NotepadApp {
             .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
                 this.remote_open = false;
                 this.remote_host_key_prompt = None;
+                this.remote_connections.clear();
                 cx.notify();
             }))
             .child(
@@ -577,6 +709,46 @@ impl NotepadApp {
                             .child(self.loc.get("remote.connections").to_string()),
                     )
                     .children(conn_items)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w(px(60.0))
+                                    .child(self.loc.get("remote.master_password").to_string()),
+                            )
+                            .child(input_box(
+                                self.remote_master_password_input.clone(),
+                                "rmasterpass",
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("remote.master_password_apply").to_string(),
+                                "remote-master-apply",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_apply_master_password(cx);
+                                }),
+                            ))
+                            .child(dialog_button(
+                                self.loc.get("remote.master_password_remove").to_string(),
+                                "remote-master-remove",
+                                cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                    this.remote_disable_master_password(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div().text_xs().child(
+                            self.loc
+                                .get(if master_password_enabled {
+                                    "remote.master_password_state_on"
+                                } else {
+                                    "remote.master_password_state_off"
+                                })
+                                .to_string(),
+                        ),
+                    )
                     .child(
                         crate::components::Divider::horizontal()
                             .color(crate::components::DividerColor::Border),
@@ -931,6 +1103,7 @@ impl NotepadApp {
                                     }
                                     this.remote_session = None;
                                     this.remote_files.clear();
+                                    this.remote_connections.clear();
                                     this.remote_host_key_prompt = None;
                                     this.remote_open = false;
                                     cx.notify();

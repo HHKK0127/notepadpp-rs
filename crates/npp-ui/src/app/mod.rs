@@ -320,6 +320,12 @@ pub struct NotepadApp {
     remote_passive: bool,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
+    /// Decrypted remote connection profiles cached while the panel is open.
+    remote_connections: Vec<npp_core::remote::RemoteConnection>,
+    /// In-memory master password used to encrypt/decrypt `remote-connections.json`.
+    remote_master_password: Option<npp_core::remote::MasterPassword>,
+    /// Master password prompt input (masked).
+    remote_master_password_input: gpui::Entity<TextInput>,
     /// Pending unknown SFTP host key awaiting explicit TOFU confirmation.
     remote_host_key_prompt: Option<remote_panel::RemoteHostKeyPrompt>,
     /// Quick-connect form inputs.
@@ -574,6 +580,16 @@ impl NotepadApp {
             remote_passive: true,
             remote_files: Vec::new(),
             remote_status: String::new(),
+            remote_connections: Vec::new(),
+            remote_master_password: None,
+            remote_master_password_input: cx.new(|cx| {
+                let mut input = TextInput::new(
+                    loc.get("placeholder.remote_master_password").to_string(),
+                    cx,
+                );
+                input.set_masked(true, cx);
+                input
+            }),
             remote_host_key_prompt: None,
             remote_host_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.remote_host").to_string(), cx)),

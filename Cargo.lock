@@ -3644,6 +3644,7 @@ name = "npp-core"
 version = "0.1.6"
 dependencies = [
  "aes",
+ "aes-gcm",
  "base64",
  "cbc",
  "des",
@@ -3658,6 +3659,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "pbkdf2",
  "pkcs8",
  "quick-xml",
  "rc2",
@@ -4378,6 +4380,7 @@ checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
 dependencies = [
  "digest",
  "hmac",
+ "sha2",
 ]
 
 [[package]]

@@ -1351,9 +1351,22 @@
   プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
   プロトコル://ホスト:ポート を表示する。SFTP 選択時はデータ転送モードを
   パッシブ（既定）へ戻し、SFTP でアクティブモードを指定した場合は保存・接続前に拒否する
-- 接続プロファイルは remote-connections.json（Unix は 0600、Windows は設定
-  ディレクトリの ACL に従う。パスワードと鍵パスフレーズは平文で保存し、
-  マスターパスワードによる暗号化はしない）に保存し、
+- 接続プロファイルは remote-connections.json（Unix は 0600 の原子的書き込み、
+  Windows は設定ディレクトリの ACL に従う）に保存する。マスターパスワード未設定時は
+  従来どおり接続の JSON 配列を平文で保存し、既存形式と完全な後方互換を維持する。
+  リモートパネルのマスターパスワード欄（マスク入力）から設定・ロック解除・
+  暗号化解除でき、設定時はパスワード・鍵パスフレーズ・クライアント鍵パスフレーズを
+  含む接続一覧全体を PBKDF2-HMAC-SHA256（600,000 反復・16 バイトランダムソルト）で
+  導出した 256 ビット鍵と AES-256-GCM（12 バイトナンス、ヘッダを AAD として認証）で
+  暗号化し、format="notepadpp-rs-remote-connections-encrypted"・version=1・kdf・
+  iterations・salt・cipher・nonce・ciphertext を持つバージョン付き JSON エンベロープへ
+  保存する（秘密情報はファイルに平文で残らない）。既存の平文プロファイルは
+  マスターパスワード設定中でも読み込め、設定直後または次回保存で暗号化へ移行する。
+  暗号化済みストアはマスターパスワード未入力・誤り・改ざん・破損時に秘密情報を
+  返さず明確なエラーにし、平文へ黙ってフォールバックしない（既存が暗号化済みのときの
+  平文上書き保存も拒否）。マスターパスワードはメモリのみに保持し（Drop でゼロ化、
+  Debug は *** にマスク）、暗号文・導出鍵・パスワードをエラー/Debug/ログに出さない。
+  暗号化解除は正しいマスターパスワードを要求し、解除時のみ平文配列へ書き戻す。
   protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs/
   client_cert_path/client_key_path/client_key_passphrase/passive
   が欠落した旧プロファイルは FTP/21・空の鍵パス・空のパスフレーズ・
@@ -1386,7 +1399,7 @@
   （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
   プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
   ~ 展開可）と client_key_path（秘密鍵 PEM/OpenSSH、~ 展開可）、必要なら
-  client_key_passphrase（平文保存、UI はマスク表示）を制御/データ両方の TLS 接続で
+  client_key_passphrase（マスターパスワード未設定時は平文保存・設定時は暗号化保存、UI はマスク表示）を制御/データ両方の TLS 接続で
   提示する（rustls の with_client_auth_cert）。秘密鍵は PEM の PKCS#8（PRIVATE KEY /
   ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）と
   OpenSSH 秘密鍵形式（OPENSSH PRIVATE KEY、暗号化版とパスフレーズを含む）に対応し、
@@ -1570,7 +1583,9 @@
   一覧・取得・保存・削除・mkdir/rmdir/cwd、PORT/EPRT 発行と PASV 不使用、
   PORT 拒否エラー、アクティブ待ち受けタイムアウト・想定外ピア拒否、
   PORT/EPRT コマンド生成と EPSV パース）で
-  （プロトコル選択・既定ポート・プロファイル互換/保存・クイック接続の
+  （プロトコル選択・既定ポート・プロファイル互換/保存・マスターパスワード暗号化の
+  ラウンドトリップ/平文後方互換/誤パスワード・改ざん・未入力拒否/平文移行/
+  暗号化解除/0600 パーミッション/秘密情報非漏洩/Debug マスク・クイック接続の
   ポート/remote_dir/鍵パス/鍵パスフレーズ/agent 解決・プロトコル切替時のポート連動・
   TLS オプション検証・
   鍵パス検証・鍵ファイル読み込み（Ed25519/RSA/ECDSA、不在・ディレクトリ・不正内容、
