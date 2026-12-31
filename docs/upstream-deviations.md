@@ -866,8 +866,8 @@
   （ESCAPE CHAR）、数値、日時（DATETIME）、true/false/inf/nan（KEYWORD）、# コメント、
   演算子、複数行配列/インラインテーブル（LexState::toml_brace_depth）、ERROR を色分け
   する。許可外エスケープや桁不足の \x / \u / \U は ERROR、複数行基本文字列の行末 \
-  後の先頭空白はトリムする（LexState::toml_trim_indent）。上流の折りたたみや lineState の
-  tableLevel は対象外。値位置の不正文字は ERROR として明示する
+  後の先頭空白はトリムする（LexState::toml_trim_indent）。上流の折りたたみ（fold）は言語別 fold パスを移植しない方針（「折りたたみ（fold）方針」
+  参照）で共通インデント折りたたみを使い、lineState の tableLevel は対象外。値位置の不正文字は ERROR として明示する
 - Makefile: LexerKind::Make / tokenize_make を追加し、ターゲット（TARGET）、レシピ行
   （IDEOL、変数参照のみ）、変数代入/参照（= := += ?=、$(VAR) / ${VAR}。内部の生の
   ( / { もネストとして数え、$(if ...) や $(shell (cmd)) を1参照として扱う）、GNU make
@@ -907,7 +907,8 @@
   \ 行継続・行中コメント・空キーへの KEY 付与は行わない。@ の後ろは上流の
   isAssignChar(lineBuffer[i++]) が @ 自身を検査して偽になる挙動に合わせ、@ のみ
   DEFVAL とする。lexer.props.allow.initial.spaces（既定 true）は常に有効で設定不能。
-  上流の折りたたみ（fold）は対象外
+  上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により共通インデント
+  折りたたみを使う
 - Batch: LexerKind::Batch / tokenize_batch を追加し、大文字小文字無視の REM / :: コメント
   （COMMENT）、:label（LABEL）とラベル後の残り（AFTER LABEL）、行頭 @（HIDE SYMBOL）、
   内部コマンド（KEYWORDS）、外部コマンド（COMMAND、instre2 未定義のため上流同様すべて
@@ -942,8 +943,8 @@
   扱わず \" を行末継続と誤認し得る）。行コメント継続は LexState::cmake_comment_continue、
   継続行末の \ 自体は上流同様 COMMENT に含めず DEFAULT。未閉じの ${...} / $<...> と
   空の ${} / $ENV{} は未分類とし、内部の語を単独で分類しない。同梱 langs.model.xml では
-  instre2 が空のため PARAMETER は語彙追加時のみ発火する。折りたたみ（fold）と
-  型付き数値（3.14 等）は上流同様に対象外
+  instre2 が空のため PARAMETER は語彙追加時のみ発火する。折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により共通インデント
+  折りたたみを使い、型付き数値（3.14 等）は上流同様に対象外
 - PowerShell: LexerKind::PowerShell / tokenize_powershell を追加し、# 行コメントと
   <# ... #> コメントストリーム（COMMENT / COMMENT STREAM、<#> は上流同様に開始側の #
   で閉じる）、コメントストリーム継続行の先頭 .SYNOPSIS 等（type4 の語 → COMMENT DOC
@@ -955,7 +956,8 @@
   type3 → USER KEYWORDS）を色分けする。単一引用符・二重引用符文字列も上流同様に行を
   またいで状態を保持する。スコープ付き変数 $env:PATH は上流が : で分断するのに対し
   1 つの VARIABLE にまとめる独自拡張。同梱モデルでは type3 が空のため USER KEYWORDS は
-  語彙追加時のみ発火する。上流の折りたたみや region コメントは対象外
+  語彙追加時のみ発火する。上流の折りたたみ（fold）は本方針（「折りたたみ（fold）
+  方針」参照）により共通インデント折りたたみを使い、region コメントは対象外
 - Diff: LexerKind::Diff / tokenize_diff を追加し、上流 LexDiff の StyleForLine と同じ
   行単位・無状態の判定で diff / Index: （COMMAND）、--- / +++ / *** / ==== / ? ヘッダ
   （HEADER、--- / +++ / *** の数値かつ / を含まない位置行は POSITION）、@@ ... @@ や
@@ -965,7 +967,8 @@
   REMOVED_PATCH_DELETE）は同梱 stylers.model.xml の diff 表に無いため、CHANGED（! 行）は
   COMMAND、PATCH_ADD / PATCH_DELETE（++ / +-）は ADDED、REMOVED_PATCH_ADD /
   REMOVED_PATCH_DELETE（-+ / --）は DELETED へ割り当てる独自差分。行末の CR/LF はトークン
-  範囲から除き、空行はトークンを出さない。上流の折りたたみ（fold）は対象外
+  範囲から除き、空行はトークンを出さない。上流の折りたたみ（fold）は本方針
+  （「折りたたみ（fold）方針」参照）により共通インデント折りたたみを使う
 - VB: LexerKind::Vb / tokenize_vb を追加し、upstream LexVB に合わせて ' と Rem の
   行コメント（COMMENT）、"" エスケープと閉じ引用符後の c サフィックスを含む文字列
   （STRING）、未閉文字列（STRING EOL）、#...# 日付リテラル（DATE。1〜3 桁の #1 等は
@@ -995,8 +998,8 @@
   持ち越し、継続行は閉じ引用符（"" エスケープ・末尾 c サフィックス対応）までを
   STRING として、閉じ後は同行の残りを通常トークン化する。空行でも状態を維持し、
   文末まで未閉でも STRING EOL にはせず STRING のまま継続状態を残す点を上流
-  LexVB の sc.atLineEnd 判定・initStyle に合わせる。fold は未対応で、同梱 vb 表に
-  無い STRING EOL は既定色へフォールバックする（keywords2〜4 は対応済みで、同梱モデルの
+  LexVB の sc.atLineEnd 判定・initStyle に合わせる。fold は本方針（「折りたたみ（fold）方針」参照）により共通インデント折りたたみで、
+  同梱 vb 表に無い STRING EOL は既定色へフォールバックする（keywords2〜4 は対応済みで、同梱モデルの
   語彙は空、専用 WordsStyle が無い場合は WORD へフォールバック）
 - LaTeX: LexerKind::Latex / tokenize_latex を追加し、上流 LexLaTeX に従い % 行コメント
   （COMMENT）、begin{comment}〜end{comment} ブロックコメント（COMMENT BLOCK）、\command
@@ -1027,7 +1030,8 @@
   TokenKind に TagOpening / TagClosing / MathInline / MathBlock / CommentBlock /
   VerbatimSegment / ShortCommand / SpecialChar / CommandOptionalArgument を追加し、
   Error の style_names() に SYNTAX ERROR を追加して latex の実スタイル名へ解決させる。
-  残差: 上流の折りたたみ（fold）は対象外。先読みを渡さない行単位 tokenize_line を
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ。先読みを渡さない行単位 tokenize_line を
   直接使う呼び出し（ベンチマーク・単体テスト等）では、コマンド行末越しの任意引数先読みと
   継続行不成立時の開始行ロールバックは行われない。
   \verb* は上流同様に verbatim として扱わない
@@ -1058,7 +1062,8 @@
   （LexState::matlab_octave_string_continued）、function 後の arguments ブロック待ち
   無効化（arguments スコープも無効）。単一引用符文字列・転置・数値・演算子・... 行継続・
   classdef スコープ・折り返しレベル・括弧内 end は MATLAB と共通。
-  残差: 上流の折りたたみ（fold）は未対応。Octave は独立言語ではなく matlab 言語の
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ。Octave は独立言語ではなく matlab 言語の
   グローバル切替で、文書単位/レクサー別プロパティではなく、Octave 専用のキーワード表・
   スタイル表も持たない（instre1 は matlab の表を共用）。上流 line state の 8 ビット
   折り返しレベルは再現せず i32 で保持する
@@ -1086,7 +1091,8 @@
   CONTINUATION へ解決させ、npp-ui::markdown_preview のフォールバック色にも追加する。
   上流 _lexerID が f77 の固定形式は同梱スタイル表名 fortran77 へ解決するよう
   Language::lexer() を補正した。
-  残差: 上流の折りたたみ（fold、コメント折りたたみを含む）は対象外。数値は上流の
+  残差: 上流の折りたたみ（fold、コメント折りたたみを含む）は本方針（「折りたたみ
+  （fold）方針」参照）により共通インデント折りたたみ。数値は上流の
   SCE_F_NUMBER 同様に符号付き指数 1.0e-3 を 1.0e / - / 3 に分割する。同梱 fortran 表に
   STRING EOL（styleID 5）が無いため未閉文字列は既定色へフォールバックする。
   固定形式の列 6 が空白のときの上流の空白 CONTINUATION スタイルは見えないため
@@ -1112,7 +1118,8 @@
   instre1 キーワードなら KEYWORD、空白を含む :: label :: は空白を既定色にして
   各 LABEL を分離）、行頭 $ のプリプロセッサ（PREPROCESSOR）、行頭 #! の行コメントを
   色分けする。npp-ui::markdown_preview のフォールバック色にも LiteralString を追加。
-  残差: 上流の折りたたみ（fold）は対象外。同梱 stylers.model.xml の lua 表に
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ。同梱 stylers.model.xml の lua 表に
   STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。
   #! は行単位トークナイザのため文書先頭以外の行頭でも行コメントとして扱う
   （上流は文書先頭のみ）
@@ -1147,7 +1154,8 @@
   style_names() を erlang の実スタイル名へ解決させる。Comment の style_names() 末尾に
   DEFAULT COMMENT、Error の末尾に UNKNOWN: ERROR を追加する。npp-ui::markdown_preview
   のフォールバック色にも新規トークンを追加する。
-  残差: 上流の折りたたみ（fold）は対象外。@ を複数含む引用アトムやノード名
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ。@ を複数含む引用アトムやノード名
   （'a@b@c' / a@b@c の途中切り詰め）や foo: bar の UNKNOWN 化等の異常系は
   通常トークンへフォールバックする。
   未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
@@ -1167,7 +1175,8 @@
   reset_embedded_code_state でクリアする。TokenKind に CommentLineBang を追加し、
   style_names() を COMMENT LINE BANG へ解決させる。npp-ui::markdown_preview の
   フォールバック色にも追加する。
-  残差: 上流の折りたたみ（fold）は対象外のみ（符号付き指数の数値・演算子・数値への分割と、
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみを使う（符号付き指数の数値・演算子・数値への分割と、
   ブロックコメント開始直後の /*/ で */ の重なりを認める挙動は上流を再現済み）。
 - Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs.rs の KIND_OVERRIDES で
   割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
@@ -1196,7 +1205,8 @@
   reset_embedded_code_state でクリアする。テスト: subParen の行またぎ・( 後の 1 文字
   スキップ・${}・\# 数値切替（コメント行・コメントボックス・行中コメントを含む）、
   引用符内キーワードが WORD IN QUOTE にならないことを含む。
-  残差: 上流の折りたたみ（fold）は対象外。上流の WORD IN QUOTE は分類条件が状態を
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ。上流の WORD IN QUOTE は分類条件が状態を
   IDENTIFIER / MODIFIER に限定するため IN_QUOTE と一致せず到達しないため出力しない。
   {...} のネストは上流同様に折りたたみ専用で行をまたぐ状態としては保持
   しない（引用符・${...}・行末 ( の置換が行をまたぐ）
@@ -1248,7 +1258,8 @@
   クリアする。npp-ui::markdown_preview のフォールバック色にも PortInput / PortOutput /
   PortInout / PortConnect を追加する。
   残差: 上流の折りたたみ（fold）と折りたたみ用プロパティ（lexer.verilog.fold.preprocessor.else
-  等）は未対応。同梱 verilog 表に STRING EOL / ATTRIBUTE / INACTIVE / INPUT / OUTPUT / INOUT /
+  等）は本方針（「折りたたみ（fold）方針」参照）により言語別 fold パスを使わず
+  共通インデント折りたたみ（プロパティは読み込まない）。同梱 verilog 表に STRING EOL / ATTRIBUTE / INACTIVE / INPUT / OUTPUT / INOUT /
   PORT CONNECT / COMMENT WORD の WordsStyle が無いため既存スタイルまたは既定色へ
   フォールバックする。上流の非アクティブは基本スタイルに activeFlag（0x40）を付ける方式だが、
   本移植は基本種別を失う単一の Inactive にまとめる。define は \ 継続行の本体を連結する
@@ -1296,7 +1307,8 @@
   追加し、style_names() を対応スタイルへ解決させる
   （npp-ui::markdown_preview のフォールバック色にも追加）。上流 LexSQL には @var / :var の
   変数ルールが無いため : は演算子、@ は既定色のまま（$ はドル引用文字列のみ）とする。
-  残差: 上流の折りたたみ（fold）のみ未対応
+  残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
+  共通インデント折りたたみ
 - Markdown ソースレクサー: LexerKind::Markdown / tokenize_markdown を上流 LexMarkdown.cxx を
   参考に独自拡張する（上流 Notepad++ の langs/stylers モデルに markdown が無いため、
   langs.model.xml への markdown 登録と色分けは本移植の独自拡張）。ATX 見出し
@@ -1330,8 +1342,8 @@
   ULIST ITEM / OLIST ITEM / HRULE / LINK / STRIKEOUT 等）と既存名フォールバックを持ち、
   エディター・印刷 PDF・Markdown プレビューのコードフェンスで共通の内蔵フォールバック色
   （npp-ui::markdown_preview::fallback_token_color）で描画する（スタイル表の無い言語は
-  エディターと印刷でも共通フォールバック色を使う）。残差: 上流の折りたたみ（fold）のみ
-  未対応。専用の WordsStyle 表は追加しない
+  エディターと印刷でも共通フォールバック色を使う）。上流 LexMarkdown に fold パスは無く（本方針参照）、折りたたみは共通のインデント
+  方式のみ。専用の WordsStyle 表は追加しない
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -1364,35 +1376,35 @@
   データセクション・^D / ^Z によるデータセクション開始は対応済み（Shell には上流
   LexBash にもデータセクションが無い）だが、その他言語固有のトークン、
   その他の専用レクサー状態（YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB/LaTeX/MATLAB/Fortran/Lua/Erlang/Tcl/VHDL/Verilog/SQL は対応済み）は未対応。
-  Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、fold も未対応。
-  CMake は折りたたみを未対応（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
-  VB は fold、STRING EOL および keywords2〜4 の専用 WordsStyle を未対応とする
+  Diff は同梱 stylers.model.xml に styles 7〜11 が無いため既存スタイルへフォールバックし、折りたたみは本方針の共通インデント方式。
+  CMake は折りたたみが本方針の共通インデント方式（#[[...]] / #[=[...]=] は非ネスト・レベル一致の閉じ判定と複数行状態に対応済み）。
+  VB は STRING EOL および keywords2〜4 の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）
   （同梱 vb モデルの instre2 / type1 / type2 は空で、語彙追加時は WORD へフォールバック）。
-  LaTeX は折りたたみのみ未対応（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
-  MATLAB は折りたたみを未対応とし、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
-  Fortran は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
-  Lua は折りたたみと STRING EOL の専用 WordsStyle を未対応とする。
-  Erlang は折りたたみを未対応とし、@ を複数含む引用アトムやノード名、
+  LaTeX は折りたたみが本方針の共通インデント方式（コマンド行末越しの任意引数先読みと継続行不成立時の開始行ロールバックは tokenize_line_with_lookahead で対応済み、先読みなしの tokenize_line では未適用）。
+  MATLAB の折りたたみは本方針の共通インデント方式で、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
+  Fortran は STRING EOL の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）。
+  Lua は STRING EOL の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）。
+  Erlang は折りたたみが本方針の共通インデント方式で、@ を複数含む引用アトムやノード名、
   foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする（単独の
   + / -、符号付き指数、コメントの @... 検出は上流の挙動を再現済み）。
-  VHDL は折りたたみを未対応とする（符号付き指数は上流同様に数値・演算子・数値へ分割）。
-  Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力しない。
+  VHDL の折りたたみは本方針の共通インデント方式（符号付き指数は上流同様に数値・演算子・数値へ分割）。
+  Tcl は折りたたみが本方針の共通インデント方式で、上流で到達しない WORD IN QUOTE を出力しない。
   subParen は ( が行末のとき次行へ引き継ぐ（上流の ( 二重フォワードを再現）。
   コメント行内の \#<数値文字> 以降の NUMBER 切替も再現済み。波括弧 {...} 自体は
   行をまたぐ状態として保持しない。
-  Verilog は折りたたみと折りたたみ用プロパティを未対応とし、STRING EOL / ATTRIBUTE /
+  Verilog は折りたたみと折りたたみ用プロパティを本方針の共通インデント方式とし（プロパティは読み込まない）、STRING EOL / ATTRIBUTE /
   INACTIVE / INPUT / OUTPUT / INOUT / PORT CONNECT / COMMENT WORD の専用 WordsStyle が
   同梱表に無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新の
   既定値は従来動作維持のため上流 LexVerilog の false と異なり true。define は \ 継続行の
   本体を連結する（上流は1行のみ）。
-  SQL は折りたたみ（fold）のみ未対応（SQL*Plus キーワード、Doxygen コメント内キーワード、
+  SQL は折りたたみ（fold）が本方針の共通インデント方式（SQL*Plus キーワード、Doxygen コメント内キーワード、
   # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC
   KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
   Markdown は独自拡張のソースレクサーで、同梱モデルに専用 WordsStyle 表が無いため内蔵
   フォールバック色で色分けする。インデントコードブロックと複数行 HTML タグは上流
-  LexMarkdown.cxx が対象外のため本移植の独自拡張として実装し、残差は上流の折りたたみ
-  （fold）のみ未対応とする。
+  LexMarkdown.cxx が対象外のため本移植の独自拡張として実装する。上流 LexMarkdown に
+  fold パスは無いため fold 残差は無く、折りたたみは本方針の共通インデント方式を使う。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界
@@ -1409,6 +1421,88 @@
   グリフ幅ではなく決定的な近似幅であることと、SFNT メトリクスを読めないフォントでは
   行送りが Type0 標準メトリクスになること。Markdown プレビューは
   コードフェンスの背景色反映までで、通常テキストはトークン背景色を描画しない。
+```
+
+## 折りたたみ（fold）方針（照合済み: 2026-12-31）
+
+```text
+決定: Lexilla の言語別 fold パス・fold プロパティは移植せず、全言語共通の
+インデントベース折りたたみを維持する（意図的な独自差分）。個別言語の「fold 未対応」
+という残差表記は本方針を参照する形へ整理する。Markdown は上流 LexMarkdown に
+fold パスが無い（LexMarkdown.cxx:622 のファクトリ登録、DefaultLexer::Fold は
+DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
+根拠（上流）:
+- 上流はレクサーごとの fold 処理（多くの Lexilla レクサーは colourise とは別の
+  Fold パス、Tcl は Colourise 内）で行ごとの Scintilla fold level
+  （SC_FOLDLEVELBASE / HEADERFLAG / WHITEFLAG 等）を SetLevel し、Notepad++ の
+  setLexer が fold=1 / fold.compact=0 / fold.comment=1 を既定設定する
+  （ScintillaEditView.cpp:1597-1599）。レクサーごとに fold.at.else /
+  fold.preprocessor / lexer.verilog.fold.preprocessor.else / UDL の
+  foldersInCode1Open 等の追加プロパティ・キーワードリストを持つ。
+- 個別レクサーの Fold は字句とは独立した構造判定: Diff は COMMAND / HEADER /
+  POSITION の行種別（LexDiff.cxx:182）、CMake は制御コマンド（LexCmake.cxx:381）、
+  VB は IndentAmount（LexVB.cxx:365）、LaTeX は \begin / \end と section 系
+  コマンド（LexLaTeX.cxx:514）、MATLAB はキーワード折り返し点と %{ / %}（LexMatlab.cxx:433）、
+  Fortran は begin / end 系キーワードとコメント折りたたみ（LexFortran.cxx:467）、
+  Lua は if / do / function / repeat / end / until・括弧・長文字列/コメント
+  （LexLua.cxx:562）、Erlang は case / fun / if / query / receive / end・%{ / %}・括弧
+  （LexErlang.cxx:534）、VHDL は予約語とコメント（LexVHDL.cxx:230）、Tcl は波括弧の
+  ネストとコメント（LexTCL.cxx:51、Colourise 内で設定）、Verilog はプリプロセッサ・括弧・コメント
+  （LexVerilog.cxx:796）、SQL は SELECT / IF / LOOP / BEGIN / END 等のキーワード・
+  コメント・括弧・セミコロン（LexSQL.cxx:626）、UDL はフォルダー用キーワードリスト
+  （LexUser.cxx:1393）でレベルを決める。TOML / Props / PowerShell / JSON 等にも
+  同様の fold パスがある。
+- 上流 Notepad++ 自身も VB / Python / CoffeeScript / Haskell / Nimrod / YAML を
+  インデント基準レベルの対象にする（ScintillaEditView.cpp:2524-2535
+  isFoldIndentationBased）。
+- 本移植のレクサーは行単位トークナイザで fold level を出力せず、UI の
+  compute_fold_regions が文書全体の行インデントから領域を算出する
+  （crates/npp-ui/src/editor_view.rs:3028-3040, 5682-5737）。全言語・UDL 共通で
+  同じ方式。MATLAB の LexState::matlab_fold_level は classdef / arguments の
+  字句スコープ判定用で、エディタの折りたたみには使わない。
+決定の理由:
+- fold は色分けとは独立した上流の別パスで、レクサーごとの状態・プロパティ・
+  キーワードリストを持つ。Scintilla の行レベル格納・インクリメンタル再計算・
+  言語別 fold 状態を持たない本移植へ個別移植すると、変更範囲と保守対象が大きい。
+- 現行のインデント方式は整形されたコードで全言語共通に機能し、可視行・折り返し・
+  ガターのレイアウトとも既に整合する。言語ごとに「fold 未対応」と列挙すると
+  全言語で共通折りたたみが動く実態と食い違うため、1 つの意図的差分として明記する。
+現在の挙動・制約:
+- compute_fold_regions は空白のみの行を無視し、非空白行 i の直後の非空白行が
+  より深いインデントなら i を開始行、開始行より深いインデントの最終非空白行を
+  終了行とする（入れ子はスタックで処理、終了行 > 開始行のみ領域化、O(n)）。
+  インデントは先頭の空白/タブ文字数をそのまま数える（タブ幅展開なし）。
+- 文書版（state.version()）単位でキャッシュし、折りたたみ改版 fold_rev を可視行
+  キャッシュのキーに含める。折りたたみ状態は開始行の集合で保持し、隠す行は
+  (start + 1)..=end。
+- 行番号ガター表示中の左マーカー（folderMarkStyle: box / simple / arrow / circle / none、
+  既定 box）をクリックで切替（none では非表示・無効）。Ctrl+Alt+F はキャレット行を含む最も
+  内側の領域を切替（該当なしは何もしない）。Alt+0 は全領域を折りたたみ、
+  Alt+Shift+0 は全展開。上流のレベル指定折りたたみ（Level 1..8 等）は無い。
+- 折りたたみ状態は編集・プログラム変更・再読込でクリアされ、セッションにも
+  保存しない（開き直すと全展開）。上流の折りたたみ状態復元には対応しない。
+- lexer 統合なし: fold / fold.compact / fold.comment / fold.at.else /
+  fold.preprocessor / lexer.verilog.fold.preprocessor.else / UDL の fold 設定は
+  読み込まず、UDL のフォルダー/折りたたみ用キーワードリストも XML 上は保持するが
+  解釈しない。文字列・コメント状態や構文木を使った折りたたみもしない。
+- そのため Diff のファイル/ハンク、LaTeX の section/環境、SQL の BEGIN/END、
+  Verilog の ifdef、MATLAB / Fortran / Lua / Erlang / VHDL / Tcl / CMake の
+  キーワード・括弧・コメントブロックは上流の単位にならず、インデントだけを
+  基準に領域ができたり欠けたりする。逆にインデントされたコメント・継続行が
+  領域になり得る。
+将来実装する場合の設計方針:
+- 折りたたみレベルをトークンとは別契約として Lexer 側に追加する（例: 行ごとの
+  折りたたみレベル/ヘッダーフラグ、または fold パスの結果）。LexCache の行状態と
+  先読み依存を使って変更行以降を再計算できるようにし、UI 側は
+  Lexer → 折りたたみ領域（Lexer 未対応言語は現行インデントへフォールバック）の
+  順で解決する。
+- 上流既定（fold=1 / fold.compact=0 / fold.comment=1）と必要な fold.* プロパティを
+  設定可能にする。上流に fold パスの無い Markdown 等は現行インデントを維持する。
+  段階導入は (1) レベル API とキャッシュ/UI 統合、(2) 高頻度言語の構造 fold、
+  (3) UDL のフォルダーキーワード対応、(4) 折りたたみ状態のセッション保存を
+  候補タスクとする。
+- 検証は言語別の fold フィクスチャで上流の fold level と領域を比較し、編集・
+  先読み依存・折り返し・隠し行のキャレット移動を回帰テストする。
 ```
 
 ## User Defined Language（UDL）（照合済み: 2026-12-31）
@@ -1510,8 +1604,9 @@
   Operators/Numbers は `((...))` グループと最長一致を扱うが、上流の複雑な数値状態
   （prefix1/2 と extras/suffix の厳密な組み合わせ制約、negativePrefix、`fwdEnd` との境界）は
   簡略化している。
-- `fold`（`foldCompact`・`allowFoldOfComments`・フォルダー/折りたたみ用キーワードリスト・
-  `<WordsStyle nesting>` 属性）、`colorStyle` 等は保持のみでレクサー挙動へは反映しない。
+- `fold`（`foldCompact`・`allowFoldOfComments`・フォルダー/折りたたみ用キーワードリスト）は
+  保持のみでレクサー挙動へは反映しない（折りたたみは「折りたたみ（fold）方針」の共通
+  インデント方式）。`<WordsStyle nesting>` 属性、`colorStyle` 等も保持のみ。
   複数部キーワードは行単位レクサーのため改行をまたぐ `\v`（`"..."` 句を複数行に分割した
   場合）と、上流の完全な後続境界（空白または演算子/コメント/デリミタ等の前方トークンに
   限定される条件）までは再現せず、同一行内の区切りと「識別子の途中でない」境界で近似する。
@@ -1560,8 +1655,9 @@
   （名前・拡張子・Keywords1〜8・コメント・大文字小文字無視・Operators1/2・Numbers 各リスト・
   decimalSeparator・Delimiters グループ・Prefix）。Delimiters/Numbers の入力は
   上流のタブ別エディタではなくテキスト形式。
-- 未モデル XML（折りたたみ・`<WordsStyle nesting>`・`colorStyle` 等）は
-  保持のみで、レクサーや UI へ反映する解釈は行わない。Operators/Numbers/Delimiters・
+- 未モデル XML（折りたたみ用キーワードリスト・`<WordsStyle nesting>`・`colorStyle` 等）は
+  保持のみで、レクサーや UI へ反映する解釈は行わない（折りたたみは共通方針の
+  インデント方式）。Operators/Numbers/Delimiters・
   `<Prefix>`・`forcePureLC`・複数部キーワードは XML から解釈してレクサー（とスタイル）へ
   反映し、UDL マネージャのフォームから編集して書き戻しへ反映するのは
   Operators/Numbers/Delimiters/Prefix と Keywords2〜8。Keywords2〜8 は未変更クラスの原文と
@@ -1906,6 +2002,8 @@
 ## 意図的な独自差分
 
 ```text
+- 折りたたみは全言語共通のインデントベース（Lexilla の言語別 fold パス・fold プロパティは
+  移植しない。詳細は「折りたたみ（fold）方針」）
 - ツールバーは設けない（上流のアイコンツールバーと Show Toolbar / ボタン表示設定は削除）
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
 - エディタフォントを config.json で保持（上流は stylers.xml）
