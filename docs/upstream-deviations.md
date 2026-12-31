@@ -31,7 +31,11 @@
 
 ```text
 - backspace_unindent=false, scroll_beyond_last_line=true,
-  auto_close_brackets=false, show_wrap_marker=false, auto-save=7秒
+  auto_close_brackets=false, show_wrap_marker=false,
+  auto-save=7秒（上流 Parameters.h の _isSnapshotMode=true / _snapshotBackupTiming=7000 相当）、
+  hot_exit=true（上流の _isSnapshotMode=true・_rememberLastSession=true 既定に相当。
+  終了時に未保存タブをバックアップして次回起動時に復元）、remember_last_session=true、
+  backup_on_save=false（上流 _backup=bak_none 相当）
 - config.xml: <GUIConfigs> ルート、RememberLastSession、ScintillaPrimaryView の
   whiteSpaceShow/eolShow/wrapSymbolShow/scrollBeyondLastLine/edgeMultiColumnPos/
   folderMarkStyle、TabBar GUIConfig（drawTopBar/reduce 含む）、DarkMode enableWindowsMode

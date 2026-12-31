@@ -18,7 +18,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 - Multi-cursor, column selection, indentation-based folding (shared across languages; Lexilla per-lexer fold passes are an intentional difference), autocompletion (with function parameter hints), brace matching, smart indent
 - Themes (light/dark/system), spell check (with Hunspell `.aff` affix expansion),
   configurable settings dialog, installed-font picker
-- Workspaces (`.npp-work`), session restore, crash recovery, single-instance IPC
+- Workspaces (`.npp-work`), session restore, crash recovery, single-instance IPC (Hot Exit / unsaved-tab restore is enabled by default, matching Notepad++ session snapshot defaults)
 - Markdown preview, document map, function list/outline, column editor, macro record/play
 - Compare, print to PDF (with print settings), FTP/FTPS/SFTP remote file browser (FTPS: explicit and implicit TLS with certificate/hostname verification, optional custom CA or explicit insecure override, and optional client certificate authentication with PEM or OpenSSH keys; SFTP: password, OpenSSH/PEM/PKCS#8 key file with optional passphrase, OpenSSH user certificate (`-cert.pub`), or ssh-agent including certificate identities; known_hosts verification with `@revoked` rejection, `@cert-authority` host certificates and explicit TOFU confirmation; optional master-password encryption of saved connection credentials with PBKDF2-HMAC-SHA256 + AES-256-GCM; env-gated `#[ignore]` live-server integration test skeleton in `crates/npp-core/tests/remote_live.rs`, see the Japanese build section)
 - Built-in plugins (7) and a Rust/C-ABI plugin API; `npp-mcp` MCP server for AI agents
@@ -220,9 +220,10 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
     - 動的プラグインのビルド: `cargo build -p npp-plugin-reverse --release` → `target/release/libnpp_plugin_reverse.so` を `plugins/` へコピー
   - セッション保存・復元（`npp-core::session`）
     - タブ・カーソル位置・分割ビュー状態を `~/.config/notepadpp-rs/session.json` に保存し、引数なしの起動時に復元。未保存タブの本文も切り詰めず全文を保持し、ファイルパスは非UTF-8を含めてバイト単位で復元。設定「Remember last session」に連動
+    - Hot Exit（`hot_exit`）は上流 Notepad++ の session snapshot 既定に合わせて**既定 ON**。未保存タブがあっても終了時にバックアップを保存してプロンプトなしで終了でき、次回起動時に復元される。無効にすると終了時に保存確認を表示する
     - 各タブには一意な文書 ID（`doc-<時刻>-<乱数>`、`npp-core::doc_id`）を付与。ステータスバーに `ID: doc-...` と表示し、保存・名前変更・セッション復元・ワークスペース（`.npp-work`）をまたいで維持
   - 自動保存・クラッシュ復旧（`npp-core::backup`）
-    - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（既定 7 秒）
+    - 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（上流既定と同じく有効・7 秒。`hot_exit` と併用して次回起動時に復元）
   - ワークスペース（File メニュー「Open / Save Workspace」）
     - 開いているタブ・アクティブタブ・カーソル位置・分割状態を `.npp-work`（JSON）に保存し、後で復元。`npp-core::workspace`
   - マルチインスタンス IPC（`npp-core::ipc`）

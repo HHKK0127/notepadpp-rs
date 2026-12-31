@@ -34,7 +34,7 @@ use crate::eol::Eol;
 /// Bump when an existing field changes meaning or is removed so loaders can
 /// distinguish old files. Files without `schema_version` are treated as v1
 /// (the first JSON schema) and upgraded by [`Config::migrate`].
-pub const CONFIG_SCHEMA_VERSION: u32 = 5;
+pub const CONFIG_SCHEMA_VERSION: u32 = 6;
 
 fn default_config_schema_version() -> u32 {
     1
@@ -826,7 +826,7 @@ pub struct Config {
     #[serde(default)]
     pub use_first_line_as_tab_name: bool,
     /// Quit without save prompts and restore unsaved tabs on next launch.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hot_exit: bool,
     /// Show the menu bar.
     #[serde(default = "default_true")]
@@ -1000,7 +1000,7 @@ impl Default for Config {
             tab_draw_top_bar: true,
             tab_reduce: true,
             use_first_line_as_tab_name: false,
-            hot_exit: false,
+            hot_exit: true,
             show_menu_bar: true,
             show_status_bar: true,
             tab_vertical: false,
@@ -1268,6 +1268,13 @@ impl Config {
             // split preview on every plain-text document). Reset that old
             // default while keeping the feature opt-in via View/Alt+P.
             self.show_markdown_preview = false;
+        }
+        if self.schema_version < 6 {
+            // Upstream Notepad++ enables session snapshot mode
+            // (RememberLastSession + periodic backups) by default. The old
+            // port default prompted on quit, so migrate old configs to the
+            // upstream-compatible Hot Exit default.
+            self.hot_exit = true;
         }
         self.tab_width = self.tab_width.clamp(1, 16);
         self.print_settings = self.print_settings.clone().sanitized();
@@ -2530,7 +2537,29 @@ mod tests {
         assert!(c.scroll_beyond_last_line);
         assert!(!c.backspace_unindent);
         assert!(!c.auto_close_brackets);
+        assert!(c.hot_exit);
         assert_eq!(c.auto_save_interval_secs, 7);
+    }
+
+    #[test]
+    fn hot_exit_defaults_on_and_migrates_old_configs() {
+        let dir = std::env::temp_dir().join(format!("npp-cfg-hot-exit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // Old schema files that saved the previous false default migrate on.
+        fs::write(&path, r#"{"schema_version":5,"hot_exit":false}"#).unwrap();
+        let migrated = Config::load_from(&path).unwrap();
+        assert!(migrated.hot_exit);
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+        // Missing field uses the new default.
+        let missing: Config = serde_json::from_str("{}").unwrap();
+        assert!(missing.hot_exit);
+        // Current-schema configs can still opt out explicitly.
+        fs::write(&path, r#"{"schema_version":6,"hot_exit":false}"#).unwrap();
+        let opted_out = Config::load_from(&path).unwrap();
+        assert!(!opted_out.hot_exit);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
