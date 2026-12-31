@@ -460,7 +460,8 @@ fn inspect_existing_store(path: &Path) -> Result<ExistingStoreShape, ConnectionS
 }
 
 /// Advisory lock held while a connection store is inspected and replaced.
-/// Core saves serialize against each other on `<store>.lock` so the
+/// Core saves serialize against each other on `.<store file name>.lock`
+/// (for `remote-connections.json`, `.remote-connections.json.lock`) so the
 /// encrypt/plain classification cannot race the write from another thread or
 /// process. External editors that ignore the lock file are outside this
 /// guarantee.

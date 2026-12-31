@@ -1820,18 +1820,18 @@ impl UdlLexerRules {
             close: specs[index].close.clone(),
             close_at_eol: specs[index].close_at_eol,
         });
-        let mut operators = udl.operators1.clone();
-        operators.extend(udl.operators2.iter().cloned());
+        let mut operators = udl.operators1();
+        operators.extend(udl.operators2());
         Self {
             operators,
             numbers: UdlNumberRules {
-                prefix1: udl.number_prefix1.clone(),
-                prefix2: udl.number_prefix2.clone(),
-                extras1: expand_udl_number_tokens(&udl.number_extras1),
-                extras2: expand_udl_number_tokens(&udl.number_extras2),
-                suffix1: expand_udl_number_tokens(&udl.number_suffix1),
-                suffix2: expand_udl_number_tokens(&udl.number_suffix2),
-                range: udl.number_range.clone(),
+                prefix1: udl.number_prefix1(),
+                prefix2: udl.number_prefix2(),
+                extras1: expand_udl_number_tokens(&udl.number_extras1()),
+                extras2: expand_udl_number_tokens(&udl.number_extras2()),
+                suffix1: expand_udl_number_tokens(&udl.number_suffix1()),
+                suffix2: expand_udl_number_tokens(&udl.number_suffix2()),
+                range: udl.number_range(),
                 decimal_separator: udl.decimal_separator,
             },
             delimiters,
@@ -2188,7 +2188,7 @@ impl Lexer {
     pub fn for_udl(udl: &crate::udl::UdlDef) -> Lexer {
         let case_ignored = udl.case_ignored;
         let mut keyword_sets: [HashSet<String>; 8] = std::array::from_fn(|_| HashSet::new());
-        for (class, words) in &udl.keywords {
+        for (class, words) in udl.keyword_classes() {
             let lower = class.to_ascii_lowercase();
             let Some(rest) = lower.strip_prefix("keywords") else {
                 continue;
@@ -2231,9 +2231,9 @@ impl Lexer {
             types7: HashSet::new(),
             types8: HashSet::new(),
             preprocessor: HashSet::new(),
-            comment_line: udl.comment_line.clone(),
-            comment_start: udl.comment_start.clone(),
-            comment_end: udl.comment_end.clone(),
+            comment_line: udl.comment_line(),
+            comment_start: udl.comment_start(),
+            comment_end: udl.comment_end(),
             slash_regex: false,
             heredoc: false,
             triple_quote: false,
@@ -22362,6 +22362,26 @@ mod tests {
         for want in ["0xFF", "0b1010", "1.5e-3f", "42u64", "1_000"] {
             assert!(nums.contains(&want.to_string()), "{want} not in {nums:?}");
         }
+    }
+
+    #[test]
+    fn udl_lexer_decodes_pua_keywords_and_comments() {
+        let pua = "\u{E000}";
+        let xml = format!(
+            "<NotepadPlus><UserLang name=\"Pua\" ext=\"pua\"><KeywordLists><Keywords name=\"Comments\">00{pua} 01 02/* 03*/</Keywords><Keywords name=\"Keywords1\">{pua}word plain</Keywords></KeywordLists></UserLang></NotepadPlus>"
+        );
+        let def = crate::udl::UdlDef::parse_strict(&xml).unwrap().remove(0);
+        let lexer = Lexer::for_udl(&def);
+        assert!(lexer.keywords.contains(&format!("{pua}word")));
+        assert_eq!(lexer.comment_line.as_deref(), Some(pua));
+        let line = format!("{pua} marker");
+        let (tokens, _) = lexer.tokenize_line(&line, LexState::default());
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::CommentLine),
+            "{tokens:?}"
+        );
     }
 
     #[test]

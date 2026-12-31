@@ -61,16 +61,16 @@ impl NotepadApp {
         self.udl_ext_input
             .update(cx, |i, cx| i.set_value(def.extensions.join(" "), cx));
         self.udl_keywords_input.update(cx, |i, cx| {
-            i.set_value(def.keyword_class("Keywords1").unwrap_or("").to_string(), cx)
+            i.set_value(def.keyword_class("Keywords1").unwrap_or_default(), cx)
         });
         self.udl_comment_line_input.update(cx, |i, cx| {
-            i.set_value(def.comment_line.clone().unwrap_or_default(), cx)
+            i.set_value(def.comment_line().unwrap_or_default(), cx)
         });
         self.udl_comment_start_input.update(cx, |i, cx| {
-            i.set_value(def.comment_start.clone().unwrap_or_default(), cx)
+            i.set_value(def.comment_start().unwrap_or_default(), cx)
         });
         self.udl_comment_end_input.update(cx, |i, cx| {
-            i.set_value(def.comment_end.clone().unwrap_or_default(), cx)
+            i.set_value(def.comment_end().unwrap_or_default(), cx)
         });
         let vocab = npp_core::udl::UdlVocabularyForm::from_def(def);
         self.udl_keywords2_input
@@ -176,9 +176,9 @@ impl NotepadApp {
             });
         def.name = name;
         def.extensions = extensions;
-        def.comment_line = comment_line;
-        def.comment_start = comment_start;
-        def.comment_end = comment_end;
+        def.set_comment_line(comment_line);
+        def.set_comment_start(comment_start);
+        def.set_comment_end(comment_end);
         def.case_ignored = self.udl_case_ignored;
         def.set_keyword_class("Keywords1", &keywords);
         if let Err(e) = vocabulary.apply_to(&mut def) {

@@ -109,7 +109,7 @@ impl Localization {
             ),
             (
                 "udl.help_delimiters",
-                "Groups: N: open | escape | close, separated by ';' (N=1..8; EOL in close ends at line end; quote tokens containing | ; \", or starting with '((', with double quotes; tokens cannot contain whitespace).",
+                "Groups: N: open | escape | close, separated by ';' (N=1..8; EOL in close ends at line end; quote tokens containing | ; \", or starting with '((', with double quotes; tokens starting with '((' cannot end with ')' or contain '))'; tokens cannot contain whitespace).",
             ),
             (
                 "udl.help_prefix",

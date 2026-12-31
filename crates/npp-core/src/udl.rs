@@ -299,16 +299,16 @@ impl UdlVocabularyForm {
             keywords6: format_udl_keyword_words(def.keyword_class("Keywords6")),
             keywords7: format_udl_keyword_words(def.keyword_class("Keywords7")),
             keywords8: format_udl_keyword_words(def.keyword_class("Keywords8")),
-            operators1: format_udl_token_list(&def.operators1),
-            operators2: format_udl_token_list(&def.operators2),
-            number_prefix1: format_udl_token_list(&def.number_prefix1),
-            number_prefix2: format_udl_token_list(&def.number_prefix2),
-            number_extras1: format_udl_token_list(&def.number_extras1),
-            number_extras2: format_udl_token_list(&def.number_extras2),
-            number_suffix1: format_udl_token_list(&def.number_suffix1),
-            number_suffix2: format_udl_token_list(&def.number_suffix2),
-            number_range: format_udl_token_list(&def.number_range),
-            delimiters: format_udl_delimiter_groups(&def.delimiters),
+            operators1: format_udl_token_list(&def.operators1()),
+            operators2: format_udl_token_list(&def.operators2()),
+            number_prefix1: format_udl_token_list(&def.number_prefix1()),
+            number_prefix2: format_udl_token_list(&def.number_prefix2()),
+            number_extras1: format_udl_token_list(&def.number_extras1()),
+            number_extras2: format_udl_token_list(&def.number_extras2()),
+            number_suffix1: format_udl_token_list(&def.number_suffix1()),
+            number_suffix2: format_udl_token_list(&def.number_suffix2()),
+            number_range: format_udl_token_list(&def.number_range()),
+            delimiters: format_udl_delimiter_groups(&def.delimiter_entries()),
             decimal_separator: def.decimal_separator.to_string(),
             keyword_prefix: format_udl_keyword_prefix(&def.keyword_prefix),
         }
@@ -354,15 +354,22 @@ impl UdlVocabularyForm {
         ] {
             apply_udl_keyword_words(def, class, &words);
         }
-        def.operators1 = operators1;
-        def.operators2 = operators2;
-        def.number_prefix1 = number_prefix1;
-        def.number_prefix2 = number_prefix2;
-        def.number_extras1 = number_extras1;
-        def.number_extras2 = number_extras2;
-        def.number_suffix1 = number_suffix1;
-        def.number_suffix2 = number_suffix2;
-        def.number_range = number_range;
+        def.operators1 = encode_model_token_list(&operators1);
+        def.operators2 = encode_model_token_list(&operators2);
+        def.number_prefix1 = encode_model_token_list(&number_prefix1);
+        def.number_prefix2 = encode_model_token_list(&number_prefix2);
+        def.number_extras1 = encode_model_token_list(&number_extras1);
+        def.number_extras2 = encode_model_token_list(&number_extras2);
+        def.number_suffix1 = encode_model_token_list(&number_suffix1);
+        def.number_suffix2 = encode_model_token_list(&number_suffix2);
+        def.number_range = encode_model_token_list(&number_range);
+        let delimiters: Vec<UdlDelimiterEntry> = delimiters
+            .into_iter()
+            .map(|entry| UdlDelimiterEntry {
+                code: entry.code,
+                raw: escape_model_literal(&entry.raw),
+            })
+            .collect();
         def.decimal_separator = decimal_separator;
         def.keyword_prefix = keyword_prefix;
         if new_specs != old_specs {
@@ -381,7 +388,7 @@ impl UdlVocabularyForm {
 }
 
 /// Format a keyword class as whitespace-separated words for the form.
-fn format_udl_keyword_words(words: Option<&str>) -> String {
+fn format_udl_keyword_words(words: Option<String>) -> String {
     words
         .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
         .unwrap_or_default()
@@ -825,15 +832,15 @@ impl UdlDef {
                 .retain(|entry| !entry.name.eq_ignore_ascii_case(class));
             return;
         }
+        let stored = escape_model_literal(trimmed);
         if let Some((_, existing)) = self
             .keywords
             .iter_mut()
             .find(|(name, _)| name.eq_ignore_ascii_case(class))
         {
-            *existing = trimmed.to_string();
+            *existing = stored;
         } else {
-            self.keywords
-                .insert(0, (class.to_string(), trimmed.to_string()));
+            self.keywords.insert(0, (class.to_string(), stored));
         }
     }
 
@@ -843,12 +850,105 @@ impl UdlDef {
         !ext.is_empty() && self.extensions.contains(&ext)
     }
 
-    /// Words for a keyword class, if present.
-    pub fn keyword_class(&self, class: &str) -> Option<&str> {
+    /// Words for a keyword class, if present, with model escapes decoded.
+    pub fn keyword_class(&self, class: &str) -> Option<String> {
         self.keywords
             .iter()
             .find(|(name, _)| name.eq_ignore_ascii_case(class))
-            .map(|(_, words)| words.as_str())
+            .map(|(_, words)| unescape_model_literal(words))
+    }
+
+    /// All keyword classes with model escapes decoded.
+    pub fn keyword_classes(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.keywords
+            .iter()
+            .map(|(class, words)| (unescape_model_literal(class), unescape_model_literal(words)))
+    }
+
+    /// Line comment marker as edited by callers (model escapes decoded).
+    pub fn comment_line(&self) -> Option<String> {
+        self.comment_line.as_deref().map(unescape_model_literal)
+    }
+
+    /// Block comment opener as edited by callers (model escapes decoded).
+    pub fn comment_start(&self) -> Option<String> {
+        self.comment_start.as_deref().map(unescape_model_literal)
+    }
+
+    /// Block comment closer as edited by callers (model escapes decoded).
+    pub fn comment_end(&self) -> Option<String> {
+        self.comment_end.as_deref().map(unescape_model_literal)
+    }
+
+    /// Set the line comment marker, re-escaping model marker characters.
+    pub fn set_comment_line(&mut self, marker: Option<String>) {
+        self.comment_line = marker.map(|value| escape_model_literal(&value));
+    }
+
+    /// Set the block comment opener, re-escaping model marker characters.
+    pub fn set_comment_start(&mut self, marker: Option<String>) {
+        self.comment_start = marker.map(|value| escape_model_literal(&value));
+    }
+
+    /// Set the block comment closer, re-escaping model marker characters.
+    pub fn set_comment_end(&mut self, marker: Option<String>) {
+        self.comment_end = marker.map(|value| escape_model_literal(&value));
+    }
+
+    /// `<Keywords name="Operators1">`/`Operators` tokens with escapes decoded.
+    pub fn operators1(&self) -> Vec<String> {
+        decode_model_token_list(&self.operators1)
+    }
+
+    /// `<Keywords name="Operators2">` tokens with escapes decoded.
+    pub fn operators2(&self) -> Vec<String> {
+        decode_model_token_list(&self.operators2)
+    }
+
+    /// `<Keywords name="Numbers, prefix1">` tokens with escapes decoded.
+    pub fn number_prefix1(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_prefix1)
+    }
+
+    /// `<Keywords name="Numbers, prefix2">` tokens with escapes decoded.
+    pub fn number_prefix2(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_prefix2)
+    }
+
+    /// `<Keywords name="Numbers, extras1">` tokens with escapes decoded.
+    pub fn number_extras1(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_extras1)
+    }
+
+    /// `<Keywords name="Numbers, extras2">` tokens with escapes decoded.
+    pub fn number_extras2(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_extras2)
+    }
+
+    /// `<Keywords name="Numbers, suffix1">` tokens with escapes decoded.
+    pub fn number_suffix1(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_suffix1)
+    }
+
+    /// `<Keywords name="Numbers, suffix2">` tokens with escapes decoded.
+    pub fn number_suffix2(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_suffix2)
+    }
+
+    /// `<Keywords name="Numbers, range">` tokens with escapes decoded.
+    pub fn number_range(&self) -> Vec<String> {
+        decode_model_token_list(&self.number_range)
+    }
+
+    /// Delimiter entries with model escapes decoded.
+    pub fn delimiter_entries(&self) -> Vec<UdlDelimiterEntry> {
+        self.delimiters
+            .iter()
+            .map(|entry| UdlDelimiterEntry {
+                code: entry.code,
+                raw: unescape_model_literal(&entry.raw),
+            })
+            .collect()
     }
 
     /// Whether `class` (`Keywords1` … `Keywords8`) uses prefix matching.
@@ -867,9 +967,16 @@ impl UdlDef {
         }
     }
 
-    /// Parsed rules for the eight delimiter groups (`00`…`23` codes).
+    /// Parsed rules for the eight delimiter groups (`00`…`23` codes), with
+    /// model escapes decoded.
     pub fn delimiter_specs(&self) -> [UdlDelimiterSpec; 8] {
-        delimiter_specs_from_entries(&self.delimiters)
+        let mut specs = delimiter_specs_from_entries(&self.delimiters);
+        for spec in &mut specs {
+            spec.open = decode_model_token_list(&spec.open);
+            spec.escape = decode_model_token_list(&spec.escape);
+            spec.close = decode_model_token_list(&spec.close);
+        }
+        specs
     }
 
     /// Serialize this definition to Notepad++ `userDefineLang.xml` format so it
@@ -1575,6 +1682,43 @@ fn escape_model_char(c: char) -> String {
     }
     out.push(c);
     out
+}
+
+/// Inverse of [`escape_model_literal`] for exposing model text to callers.
+fn unescape_model_literal(text: &str) -> String {
+    if !text.contains(ENTITY_REF_ESCAPE) {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] == ENTITY_REF_ESCAPE
+            && let Some(&next) = chars.get(index + 1)
+            && is_entity_marker(next)
+        {
+            out.push(next);
+            index += 2;
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+fn encode_model_token_list(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .map(|token| escape_model_literal(token))
+        .collect()
+}
+
+fn decode_model_token_list(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .map(|token| unescape_model_literal(token))
+        .collect()
 }
 
 /// Encode an unresolved named XML entity reference for lossless round-trips.
@@ -2399,6 +2543,9 @@ impl<'a> UdlParser<'a> {
                     }
                 }
                 Ok(Event::Comment(_)) | Ok(Event::Decl(_)) | Ok(Event::PI(_)) => {
+                    if self.strict {
+                        validate_xml_chars(&self.xml[event_start..event_end])?;
+                    }
                     if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
                         // Included in the enclosing raw element slice.
                     } else if self.stack.is_empty() && self.root_ended {
@@ -3230,8 +3377,11 @@ mod tests {
         assert_eq!(udl.comment_line.as_deref(), Some("//"));
         assert_eq!(udl.comment_start.as_deref(), Some("/*"));
         assert_eq!(udl.comment_end.as_deref(), Some("*/"));
-        assert_eq!(udl.keyword_class("Keywords1"), Some("alpha beta gamma"));
-        assert_eq!(udl.keyword_class("Keywords2"), Some("delta"));
+        assert_eq!(
+            udl.keyword_class("Keywords1").as_deref(),
+            Some("alpha beta gamma")
+        );
+        assert_eq!(udl.keyword_class("Keywords2").as_deref(), Some("delta"));
         assert_eq!(udl.styles.len(), 3);
         let kw = udl.styles.iter().find(|s| s.name == "KEYWORDS1").unwrap();
         assert_eq!(kw.fg_color, Some(0x0000FF));
@@ -3478,7 +3628,10 @@ mod tests {
         assert_eq!(reparsed.operators2, vec!["**"]);
         assert_eq!(reparsed.number_prefix1, vec!["0x"]);
         assert_eq!(reparsed.delimiter_specs(), def.delimiter_specs());
-        assert_eq!(reparsed.keyword_class("Keywords1"), Some("alpha beta"));
+        assert_eq!(
+            reparsed.keyword_class("Keywords1").as_deref(),
+            Some("alpha beta")
+        );
         assert_eq!(reparsed.to_xml(), xml_out);
 
         // Existing modeled alias entries are not duplicated by canonical names.
@@ -3517,8 +3670,11 @@ mod tests {
         assert_eq!(r.comment_line.as_deref(), Some("//"));
         assert_eq!(r.comment_start.as_deref(), Some("/*"));
         assert_eq!(r.comment_end.as_deref(), Some("*/"));
-        assert_eq!(r.keyword_class("Keywords1"), Some("alpha beta gamma"));
-        assert_eq!(r.keyword_class("Keywords2"), Some("delta"));
+        assert_eq!(
+            r.keyword_class("Keywords1").as_deref(),
+            Some("alpha beta gamma")
+        );
+        assert_eq!(r.keyword_class("Keywords2").as_deref(), Some("delta"));
         assert_eq!(r.styles, udl.styles);
         assert_eq!(r.styles.len(), 3);
     }
@@ -3607,12 +3763,12 @@ mod tests {
     fn set_keyword_class_preserves_other_classes() {
         let mut def = UdlDef::parse(SAMPLE)[0].clone();
         def.set_keyword_class("Keywords1", "one two");
-        assert_eq!(def.keyword_class("Keywords1"), Some("one two"));
-        assert_eq!(def.keyword_class("Keywords2"), Some("delta"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("one two"));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some("delta"));
         def.set_keyword_class("Keywords2", "   ");
         assert_eq!(def.keyword_class("Keywords2"), None);
         def.set_keyword_class("Keywords3", "extra");
-        assert_eq!(def.keyword_class("Keywords3"), Some("extra"));
+        assert_eq!(def.keyword_class("Keywords3").as_deref(), Some("extra"));
         assert_eq!(def.keywords.len(), 2);
     }
 
@@ -3681,8 +3837,8 @@ mod tests {
         assert_eq!(got.comment_start.as_deref(), Some("<#"));
         assert_eq!(got.comment_end.as_deref(), Some("#>"));
         assert!(!got.case_ignored);
-        assert_eq!(got.keyword_class("Keywords1"), Some("new words"));
-        assert_eq!(got.keyword_class("Keywords2"), Some("delta"));
+        assert_eq!(got.keyword_class("Keywords1").as_deref(), Some("new words"));
+        assert_eq!(got.keyword_class("Keywords2").as_deref(), Some("delta"));
         assert_eq!(got.styles, def.styles);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4040,7 +4196,7 @@ mod tests {
         std::fs::write(&main_path, EXTENDED).unwrap();
         let mut edited = UdlDef::parse_strict(EXTENDED).unwrap()[0].clone();
         assert_eq!(
-            edited.keyword_class("Keywords2"),
+            edited.keyword_class("Keywords2").as_deref(),
             Some("gamma < delta"),
             "CDATA keyword text must decode"
         );
@@ -4067,8 +4223,14 @@ mod tests {
         assert_eq!(reloaded.comment_line.as_deref(), Some("#"));
         assert_eq!(reloaded.comment_start.as_deref(), Some("<#"));
         assert_eq!(reloaded.comment_end.as_deref(), Some("#>"));
-        assert_eq!(reloaded.keyword_class("Keywords1"), Some("omega"));
-        assert_eq!(reloaded.keyword_class("Keywords2"), Some("gamma < delta"));
+        assert_eq!(
+            reloaded.keyword_class("Keywords1").as_deref(),
+            Some("omega")
+        );
+        assert_eq!(
+            reloaded.keyword_class("Keywords2").as_deref(),
+            Some("gamma < delta")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4187,9 +4349,9 @@ mod tests {
         let table = UdlTable::load_from_dir(&dir);
         assert_eq!(table.all().len(), 2);
         let first = table.all().iter().find(|d| d.name == "First").unwrap();
-        assert_eq!(first.keyword_class("Keywords1"), Some("updated"));
+        assert_eq!(first.keyword_class("Keywords1").as_deref(), Some("updated"));
         let second = table.all().iter().find(|d| d.name == "Second").unwrap();
-        assert_eq!(second.keyword_class("Keywords1"), Some("two"));
+        assert_eq!(second.keyword_class("Keywords1").as_deref(), Some("two"));
         assert_eq!(second.comment_line.as_deref(), Some(";"));
 
         assert_eq!(UdlTable::delete_udl_in_dir(&dir, "Second").unwrap(), 1);
@@ -4261,7 +4423,10 @@ mod tests {
         let table = UdlTable::load_from_dir(&dir);
         assert_eq!(table.all().len(), 1);
         assert_eq!(table.all()[0].name, "New Name");
-        assert_eq!(table.all()[0].keyword_class("Keywords1"), Some("new words"));
+        assert_eq!(
+            table.all()[0].keyword_class("Keywords1").as_deref(),
+            Some("new words")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4321,7 +4486,7 @@ mod tests {
         assert_eq!(got.comment_line.as_deref(), Some("//"));
         assert_eq!(got.comment_start.as_deref(), Some("/*"));
         assert_eq!(got.comment_end.as_deref(), Some("*/"));
-        assert_eq!(got.keyword_class("Keywords1"), Some("foo bar"));
+        assert_eq!(got.keyword_class("Keywords1").as_deref(), Some("foo bar"));
         let _ = std::fs::remove_dir_all(&dir);
 
         // A definition with only the legacy layout still normalizes.
@@ -4480,7 +4645,10 @@ mod tests {
         let def = UdlDef::parse_strict(xml).unwrap().remove(0);
         assert_eq!(def.comment_line.as_deref(), Some("&"));
         let keywords = def.keyword_class("Keywords1").unwrap();
-        assert!(keywords.contains(&encode_entity_ref("foo")), "{keywords:?}");
+        assert!(
+            keywords.contains(encode_entity_ref("foo").as_str()),
+            "{keywords:?}"
+        );
         assert!(!keywords.contains("&foo;"));
         let serialized = def.to_xml();
         assert!(serialized.contains("a &foo; b &amp; c"), "{serialized}");
@@ -4550,7 +4718,7 @@ mod tests {
         // Predefined entities still resolve and re-escape normally.
         let amp = "<NotepadPlus><UserLang name=\"A\" ext=\"a\"><KeywordLists><Keywords name=\"Keywords1\">a &amp; b &lt; c</Keywords></KeywordLists></UserLang></NotepadPlus>";
         let def = UdlDef::parse_strict(amp).unwrap().remove(0);
-        assert_eq!(def.keyword_class("Keywords1"), Some("a & b < c"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("a & b < c"));
         assert!(def.to_xml().contains("a &amp; b &lt; c"));
     }
 
@@ -4580,7 +4748,7 @@ mod tests {
 
         let good = "<NotepadPlus><UserLang name=\"T\" ext=\"t\"><KeywordLists><Keywords name=\"Keywords1\">a&#9;b</Keywords></KeywordLists></UserLang></NotepadPlus>";
         let def = UdlDef::parse_strict(good).unwrap().remove(0);
-        assert_eq!(def.keyword_class("Keywords1"), Some("a\tb"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("a\tb"));
 
         let mut def = UdlDef::parse_strict(good).unwrap().remove(0);
         def.name = "bad\u{1}name".to_string();
@@ -4627,7 +4795,10 @@ mod tests {
         let good = wrap("a &foo; &amp; &#x41;");
         let def = UdlDef::parse_strict(&good).unwrap().remove(0);
         let words = def.keyword_class("Keywords1").unwrap();
-        assert!(words.contains(&encode_entity_ref("foo")), "{words:?}");
+        assert!(
+            words.contains(encode_entity_ref("foo").as_str()),
+            "{words:?}"
+        );
         assert!(words.ends_with(" & A"), "{words:?}");
         assert!(words.starts_with("a "), "{words:?}");
     }
@@ -4652,6 +4823,113 @@ mod tests {
         // Whitespace and leading/trailing comments stay valid.
         let good = format!("\n  <!-- header -->\n{body}\n<!-- footer -->\n");
         assert!(matches!(UdlDef::parse_strict(&good), Ok(defs) if defs.len() == 1));
+    }
+
+    #[test]
+    fn parse_strict_rejects_forbidden_chars_in_comments_pis_and_declarations() {
+        let body = "<NotepadPlus><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>";
+        for bad in [
+            format!("<!-- bad\u{1} -->{body}"),
+            format!("{body}<!-- bad\u{1} -->"),
+            "<NotepadPlus><!-- bad\u{1} --><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>"
+                .to_string(),
+            format!("<?pi bad\u{1}?>{body}"),
+            format!("<?xml version=\"1.0\" encoding=\"UTF\u{1}8\"?>{body}"),
+            "<NotepadPlus><Unknown><!-- bad\u{1} --></Unknown><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>"
+                .to_string(),
+        ] {
+            assert!(
+                matches!(UdlDef::parse_strict(&bad), Err(UdlError::InvalidXml(_))),
+                "strict must reject forbidden control character in {bad:?}"
+            );
+        }
+        let good = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?pi ok?>\n<!-- header -->\n{body}\n<!-- footer -->\n"
+        );
+        assert!(matches!(UdlDef::parse_strict(&good), Ok(defs) if defs.len() == 1));
+    }
+
+    #[test]
+    fn pua_keywords_and_comments_roundtrip_and_decode_for_public_access() {
+        let pua = "\u{E000}";
+        let escaped_marker = format!("{ENTITY_REF_ESCAPE}{pua}");
+        let xml = format!(
+            "<NotepadPlus><UserLang name=\"Pua\" ext=\"pua\"><Settings><Global caseIgnored=\"no\" /></Settings><KeywordLists><Keywords name=\"Comments\">00{pua} 01 02/* 03*/</Keywords><Keywords name=\"Keywords1\">alpha beta</Keywords><Keywords name=\"Keywords2\" customKeywords=\"keep\"></Keywords></KeywordLists><Styles><WordsStyle name=\"DEFAULT\" /></Styles></UserLang></NotepadPlus>"
+        );
+        let mut def = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert!(
+            def.comment_line
+                .as_deref()
+                .is_some_and(|line| line.contains(&escaped_marker)),
+            "model comment should keep the escape marker: {:?}",
+            def.comment_line
+        );
+        assert!(
+            def.keywords
+                .iter()
+                .find(|(name, _)| name == "Keywords2")
+                .is_some_and(|(_, words)| words.is_empty())
+        );
+        assert!(
+            def.keywords
+                .iter()
+                .find(|(name, _)| name == "Keywords2")
+                .is_some()
+        );
+
+        // Public accessors expose the real PUA characters rather than model
+        // escape prefixes.
+        assert_eq!(def.comment_line(), Some(pua.to_string()));
+        assert_eq!(def.keyword_class("Keywords2"), Some(String::new()));
+
+        let mut form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, "");
+        form.keywords2 = format!("beta {pua}kw");
+        form.apply_to(&mut def).unwrap();
+        assert_eq!(
+            def.keyword_class("Keywords2"),
+            Some(format!("beta {pua}kw"))
+        );
+        assert!(
+            def.keywords
+                .iter()
+                .any(|(name, words)| { name == "Keywords2" && words.contains(&escaped_marker) })
+        );
+        assert!(def.to_xml().contains(&format!(
+            "<Keywords name=\"Keywords2\" customKeywords=\"keep\">beta {pua}kw</Keywords>"
+        )));
+
+        // Writing a literal escape-prefix character re-escapes it in the
+        // model and restores it on read.
+        let marker_char = "\u{E002}";
+        def.set_keyword_class("Keywords1", &format!("gamma {marker_char}delta"));
+        def.set_comment_line(Some(format!("{pua}!")));
+        assert!(
+            def.comment_line
+                .as_deref()
+                .is_some_and(|line| line.contains(&escaped_marker))
+        );
+        let saved = def.to_xml();
+        assert!(
+            saved.contains(&format!(
+                "<Keywords name=\"Keywords1\">gamma {marker_char}delta</Keywords>"
+            )),
+            "{saved}"
+        );
+        assert!(!saved.contains(&format!("{ENTITY_REF_ESCAPE}{pua}")));
+        assert!(saved.contains(&format!("00{pua}!")));
+
+        let reparsed = UdlDef::parse_strict(&saved).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line(), Some(format!("{pua}!")));
+        assert_eq!(
+            reparsed.keyword_class("Keywords1"),
+            Some(format!("gamma {marker_char}delta"))
+        );
+        assert_eq!(
+            reparsed.keyword_class("Keywords2"),
+            Some(format!("beta {pua}kw"))
+        );
+        assert_eq!(reparsed.to_xml(), saved);
     }
 
     #[test]
@@ -4699,14 +4977,14 @@ mod tests {
         let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
         def.set_keyword_class("Keywords1", "   ");
         assert_eq!(def.keyword_class("Keywords1"), None);
-        assert_eq!(def.keyword_class("Keywords2"), Some("two"));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some("two"));
         let serialized = def.to_xml();
         assert!(!serialized.contains("name=\"Keywords1\""), "{serialized}");
         assert!(!serialized.contains("keep"), "{serialized}");
         assert!(serialized.contains("name=\"Keywords2\" customKeywords=\"two\">two</Keywords>"));
         let reparsed = UdlDef::parse_strict(&serialized).unwrap().remove(0);
         assert_eq!(reparsed.keyword_class("Keywords1"), None);
-        assert_eq!(reparsed.keyword_class("Keywords2"), Some("two"));
+        assert_eq!(reparsed.keyword_class("Keywords2").as_deref(), Some("two"));
     }
 
     #[test]
@@ -4729,8 +5007,8 @@ mod tests {
         let def = UdlDef::parse_strict(xml).unwrap().remove(0);
         assert_eq!(def.comment_start.as_deref(), Some("<<"));
         assert_eq!(def.comment_end.as_deref(), Some(">>"));
-        assert_eq!(def.keyword_class("Keywords1"), Some("a < b & c"));
-        assert_eq!(def.keyword_class("Keywords2"), Some("x < y & z"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("a < b & c"));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some("x < y & z"));
         let serialized = def.to_xml();
         assert!(serialized.contains("00// 02&lt;&lt; 03&gt;&gt;"));
         assert!(serialized.contains("a &lt; b &amp; c"));
@@ -5010,11 +5288,11 @@ mod tests {
             <Styles />
         </UserLang></NotepadPlus>"#;
         let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
-        assert_eq!(def.keyword_class("Keywords2"), Some(""));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some(""));
         let form = UdlVocabularyForm::from_def(&def);
         assert_eq!(form.keywords2, "");
         form.apply_to(&mut def).unwrap();
-        assert_eq!(def.keyword_class("Keywords2"), Some(""));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some(""));
         let xml_out = def.to_xml();
         assert!(
             xml_out.contains("<Keywords name=\"Keywords2\" customKeywords=\"keep\"></Keywords>"),
@@ -5151,15 +5429,24 @@ mod tests {
         edited.keywords8 = "iota kappa lambda".to_string();
         edited.apply_to(&mut def).unwrap();
 
-        assert_eq!(def.keyword_class("Keywords1"), Some("one two"));
-        assert_eq!(def.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("one two"));
+        assert_eq!(
+            def.keyword_class("Keywords2").as_deref(),
+            Some("omega sigma")
+        );
         assert_eq!(def.keyword_class("Keywords3"), None);
         // Unchanged class keeps its original XML spacing and attributes.
-        assert_eq!(def.keyword_class("Keywords4"), Some("delta  epsilon"));
-        assert_eq!(def.keyword_class("Keywords5"), Some("zeta"));
-        assert_eq!(def.keyword_class("Keywords6"), Some("eta"));
-        assert_eq!(def.keyword_class("Keywords7"), Some("theta"));
-        assert_eq!(def.keyword_class("Keywords8"), Some("iota kappa lambda"));
+        assert_eq!(
+            def.keyword_class("Keywords4").as_deref(),
+            Some("delta  epsilon")
+        );
+        assert_eq!(def.keyword_class("Keywords5").as_deref(), Some("zeta"));
+        assert_eq!(def.keyword_class("Keywords6").as_deref(), Some("eta"));
+        assert_eq!(def.keyword_class("Keywords7").as_deref(), Some("theta"));
+        assert_eq!(
+            def.keyword_class("Keywords8").as_deref(),
+            Some("iota kappa lambda")
+        );
 
         let xml_out = def.to_xml();
         assert!(xml_out.contains("customKeywords=\"k2\""), "{xml_out}");
@@ -5179,7 +5466,10 @@ mod tests {
             );
         }
         let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
-        assert_eq!(reparsed.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(
+            reparsed.keyword_class("Keywords2").as_deref(),
+            Some("omega sigma")
+        );
         assert_eq!(reparsed.keyword_class("Keywords3"), None);
         assert_eq!(reparsed.to_xml(), xml_out);
     }
@@ -5219,8 +5509,8 @@ mod tests {
         ] {
             assert_eq!(def.keyword_class(class), None, "{class}");
         }
-        assert_eq!(def.keyword_class("Keywords1"), Some("one two"));
-        assert_eq!(def.keyword_class("Folders"), Some("keep"));
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("one two"));
+        assert_eq!(def.keyword_class("Folders").as_deref(), Some("keep"));
         let cleared_xml = def.to_xml();
         for n in 2..=8 {
             assert!(
@@ -5260,15 +5550,21 @@ mod tests {
 
         let table = UdlTable::load_from_dir(&source_dir);
         let got = table.all()[0].clone();
-        assert_eq!(got.keyword_class("Keywords1"), Some("one two"));
-        assert_eq!(got.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(got.keyword_class("Keywords1").as_deref(), Some("one two"));
+        assert_eq!(
+            got.keyword_class("Keywords2").as_deref(),
+            Some("omega sigma")
+        );
         assert_eq!(got.keyword_class("Keywords3"), None);
-        assert_eq!(got.keyword_class("Keywords4"), Some("delta2"));
-        assert_eq!(got.keyword_class("Keywords5"), Some("zeta2"));
-        assert_eq!(got.keyword_class("Keywords6"), Some("eta2"));
-        assert_eq!(got.keyword_class("Keywords7"), Some("theta2"));
-        assert_eq!(got.keyword_class("Keywords8"), Some("iota kappa lambda"));
-        assert_eq!(got.keyword_class("Folders"), Some("keep"));
+        assert_eq!(got.keyword_class("Keywords4").as_deref(), Some("delta2"));
+        assert_eq!(got.keyword_class("Keywords5").as_deref(), Some("zeta2"));
+        assert_eq!(got.keyword_class("Keywords6").as_deref(), Some("eta2"));
+        assert_eq!(got.keyword_class("Keywords7").as_deref(), Some("theta2"));
+        assert_eq!(
+            got.keyword_class("Keywords8").as_deref(),
+            Some("iota kappa lambda")
+        );
+        assert_eq!(got.keyword_class("Folders").as_deref(), Some("keep"));
 
         let export = dir.join("export.xml");
         UdlTable::export_udl(&got, &export).unwrap();
@@ -5285,12 +5581,18 @@ mod tests {
         let imported = UdlTable::load_from_dir(&import_dir);
         assert_eq!(imported.all().len(), 1);
         let imported_def = imported.all()[0].clone();
-        assert_eq!(imported_def.keyword_class("Keywords2"), Some("omega sigma"));
         assert_eq!(
-            imported_def.keyword_class("Keywords8"),
+            imported_def.keyword_class("Keywords2").as_deref(),
+            Some("omega sigma")
+        );
+        assert_eq!(
+            imported_def.keyword_class("Keywords8").as_deref(),
             Some("iota kappa lambda")
         );
-        assert_eq!(imported_def.keyword_class("Folders"), Some("keep"));
+        assert_eq!(
+            imported_def.keyword_class("Folders").as_deref(),
+            Some("keep")
+        );
         assert_eq!(imported_def, got);
         let _ = std::fs::remove_dir_all(&dir);
     }
