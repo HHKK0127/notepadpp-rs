@@ -65,12 +65,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 残差: クリップボードのリッチ化（現状はプレーンテキストのみ）
 
 ### M2: 検索・置換・移動（完了。インクリメンタル検索・検索マーク・ブックマークは M9 で実装）
-- `npp-core::find`: リテラル / 正規表現（`fancy-regex`: 先読み・後読み・後方参照・`\K` 対応、Boost.Regex の `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・`\N{name}`・`\X`・未知エスケープ・branch reset `(?|...)`（非反復限定、論理番号マッピング）を正規化）、大文字小文字、単語単位、ループ、選択範囲内、後方検索
+- `npp-core::find`: リテラル / 正規表現（`fancy-regex`: 先読み・後読み・後方参照・`\K` 対応、Boost.Regex の `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・`\N{name}`・`\X`・未知エスケープ・`\p{In...}`/`\P{In...}` ブロック/スクリプト名・branch reset `(?|...)`（非反復限定、論理番号マッピング）を正規化）、大文字小文字、単語単位、ループ、選択範囲内、後方検索
 - 検索パネル（Find / Replace、オプションチップ、Find Next / Find Prev / Count / Replace / Replace All）
 - 検索結果ハイライト（全一致を黄色、現在の一致を橙色で強調）とキャレット自動スクロール
 - Go To Line（`GoToLineDlg.cpp`）
-- 対応済み: インクリメンタル検索・検索マーク・ブックマーク（M9）、検索/置換履歴・Find in Files（M16・M27・M28）、Bookmark line / Purge for each search 相当（M36）、Boost.Regex の先読み・後読み・後方参照・`\K`（M31）、Boost.Regex の `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・`\N{name}`（Boost 既定照合名）・`\X`（Boost 結合文字範囲）・未知エスケープのリテラル化正規化（M31）、branch reset `(?|...)` の物理グループ展開と論理番号マッピング（非反復・再帰非併用・条件は単一スロットのみ）（M31）
-- 残差: Boost.Regex 固有構文の完全互換（条件付き再帰 `(?(R...))`、反復される branch reset と再帰を併用した branch reset、複数スロットの branch reset グループを対象とする条件式、Unicode 文字名の `\N{...}`、未知の `\p{...}` は明示エラー。詳細は `docs/upstream-deviations.md`）
+- 対応済み: インクリメンタル検索・検索マーク・ブックマーク（M9）、検索/置換履歴・Find in Files（M16・M27・M28）、Bookmark line / Purge for each search 相当（M36）、Boost.Regex の先読み・後読み・後方参照・`\K`（M31）、Boost.Regex の `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・`\N{name}`（Boost 既定照合名）・`\X`（Boost 結合文字範囲）・未知エスケープのリテラル化・`\p{In...}`/`\P{In...}` ブロック/スクリプト名正規化（M31）、branch reset `(?|...)` の物理グループ展開と論理番号マッピング（非反復・再帰非併用・条件は単一スロットのみ）（M31）
+- 残差: Boost.Regex 固有構文の完全互換（条件付き再帰 `(?(R...))`、反復される branch reset と再帰を併用した branch reset、複数スロットの branch reset グループを対象とする条件式、Unicode 文字名の `\N{...}`、未知の `\p{...}`・未知の `\p{In...}`・サロゲート専用ブロックは明示エラー。詳細は `docs/upstream-deviations.md`）
 
 ### M3: 設定・文字コード・言語（完了、一部持ち越し）
 - 設定（`npp-core::config`）: `Config`（serde / JSON）と `config.xml` サブセットの読み書き、`apply_new_document`、最近使ったファイル管理
@@ -274,7 +274,12 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   後方参照、相対後方参照 `\g-1`/`\g{-1}`（`\k` の同形式も）の絶対番号解決、
   絶対再帰 `(?R)`/`(?N)`/`(?&name)`、相対再帰 `(?+N)`/`(?-N)` の解決、
   Boost 既定の照合名による `\N{name}`、Boost の結合文字範囲による `\X`、
-  未知の英字エスケープのリテラル化。置換文字列の `$1`/`${name}`/`$$` と
+  未知の英字エスケープのリテラル化、`\p{In...}`/`\P{In...}` のブロック/スクリプト名
+  （Unicode 16.0 のブロック名と `blk` 別名を range クラスへ展開し、
+  ブロックに無い名前は `regex-syntax` のスクリプト名へ委譲。大文字小文字・空白・
+  ハイフン・アンダースコアを無視し、クラス内外・`\P` と `(?i)` 等のフラグに対応。
+  `\Q...\E` 内とエスケープされた `\p` は変換せず、未知の `In...` 名はそのまま
+  エラーにする）。置換文字列の `$1`/`${name}`/`$$` と
   `\Q...\E` のリテラル扱いは変更しない。Find/Replace in Files も同じ経路を使う。
   branch reset `(?|...)` は `fancy-regex` に直接対応が無いため、
   `BranchResetRewriter` が各分岐のキャプチャを物理グループへ展開し、
@@ -484,7 +489,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - `find_all` / `find_next` / `replace_all` を `fancy-regex` の `RegexInput` と実行時エラー（`FindError::RegexRuntime`）へ対応。範囲検索は `haystack[..hi]` に `range(lo..hi)` を適用し、後読みは範囲開始前を参照でき、先読みは optimizer の有無にかかわらず Scintilla/Boost と同じく範囲終端までに制限される。置換は一致をストリーム処理し、`$1` / `${name}` / 名前付き参照を ASCII キャプチャ名規則（旧 `regex` 互換、`$1円` はグループ 1 + `円`）で展開する。単語単位の境界判定は `\K` 後の報告範囲で従来どおり行う。
 - `FindError::RegexRuntime` は `find_in_files` / `find_in_files_list` / `replace_in_files_*`、エディタの単一置換、UI の開きタブ検索でも `Err` として伝播し、Find/Replace in Files のエラー表示（`fif.search_failed` / `fif.replace_failed`）へ出す。Replace in Files は全候補ファイルを事前検証してから書き込むため、実行時エラーでディスクが途中まで更新されない。開きタブも事前検証後に更新し、バックグラウンド側が失敗した場合は置換済みの開きタブ件数をエラー表示へ併記する。
 - テストで先読み・肯定/否定後読み（可変長含む）・番号/名前付き後方参照・`\K` の検索と置換・`$1` の直後に非 ASCII が続く置換・空一致・後方検索/折り返し・範囲境界の look-around・バックトラック上限エラーの通常/FIF 伝播・不正パターンを検証。
-- `normalize_boost_regex` を追加し、Boost.Regex の `\Q...\E`（メタ文字引用・空・未終端・クラス内・`(?x)` との併用）、`\g{...}`/`\g1` 後方参照、`\C`/`\h`/`\v`/`\l`/`\u`/`\pX`/`\p{xdigit}`/`\0ddd`/`\cX`、絶対再帰 `(?R)`/`(?&name)`、相対後方参照 `\g-1`/`\g{-1}`（`\k` 同形式）、相対再帰 `(?+N)`/`(?-N)`、Boost 既定照合名の `\N{name}`、Boost 結合文字範囲の `\X`、未知の英字エスケープのリテラル化を正規化するテストと、置換文字列の `\Q...\E` 非変更・Find/Replace in Files の同一経路・条件付き再帰/未知の `\N{...}` の明示エラーを検証。branch reset `(?|...)` は `BranchResetRewriter` で物理グループへ展開して `BranchResetCaptureMap` を返し、`normalize_boost_regex_with_map` / `build_regex` / 置換の `lookup_capture` で論理番号の後方参照（`\g`/`\k`/`(?P=name)`・相対参照）・条件式・置換 `$1`/`$2`/`${name}` の整合を保つテスト（分岐ごとの番号共有・前後に通常グループがある場合・未参加グループ・ネスト・名前付き・引用内の `(?|` 非解釈・Find/Replace in Files）を追加し、反復される branch reset・再帰との併用・複数スロット条件式の明示エラーも検証。`docs/upstream-deviations.md` に branch reset の対応範囲と制約、条件付き再帰 `(?(R...))` の未対応理由（`fancy-regex` が相対再帰レベル条件をコンパイル時に拒否し、`(?(R...))` を再帰条件として扱わないこと）、未知の `\p{In...}` や Unicode 文字名の `\N{...}` を明記。
+- `normalize_boost_regex` を追加し、Boost.Regex の `\Q...\E`（メタ文字引用・空・未終端・クラス内・`(?x)` との併用）、`\g{...}`/`\g1` 後方参照、`\C`/`\h`/`\v`/`\l`/`\u`/`\pX`/`\p{xdigit}`/`\0ddd`/`\cX`、絶対再帰 `(?R)`/`(?&name)`、相対後方参照 `\g-1`/`\g{-1}`（`\k` 同形式）、相対再帰 `(?+N)`/`(?-N)`、Boost 既定照合名の `\N{name}`、Boost 結合文字範囲の `\X`、未知の英字エスケープのリテラル化、`\p{In...}`/`\P{In...}` のブロック/スクリプト名（Unicode 16.0 のブロック範囲・`blk` 別名・スクリプト名、大文字小文字/区切り無視、クラス内・否定・`(?i)`・`\Q...\E`/エスケープされた `\p` の非変換、未知の `In...` の明示エラー）を正規化するテストと、置換文字列の `\Q...\E` 非変更・Find/Replace in Files の同一経路・条件付き再帰/未知の `\N{...}` の明示エラーを検証。branch reset `(?|...)` は `BranchResetRewriter` で物理グループへ展開して `BranchResetCaptureMap` を返し、`normalize_boost_regex_with_map` / `build_regex` / 置換の `lookup_capture` で論理番号の後方参照（`\g`/`\k`/`(?P=name)`・相対参照）・条件式・置換 `$1`/`$2`/`${name}` の整合を保つテスト（分岐ごとの番号共有・前後に通常グループがある場合・未参加グループ・ネスト・名前付き・引用内の `(?|` 非解釈・Find/Replace in Files）を追加し、反復される branch reset・再帰との併用・複数スロット条件式の明示エラーも検証。`docs/upstream-deviations.md` に branch reset の対応範囲と制約、条件付き再帰 `(?(R...))` の未対応理由（`fancy-regex` が相対再帰レベル条件をコンパイル時に拒否し、`(?(R...))` を再帰条件として扱わないこと）、`\p{In...}` の対応範囲（ブロック優先・スクリプト委譲・上流 Boost 既定 traits との差）や未知の `\p{...}`・Unicode 文字名の `\N{...}` を明記。
 
 ### M30: 言語別インデントの langs.xml 相互変換
 - 上流の言語別インデントは `stylers.xml` ではなくユーザー `langs.xml` の `<Language tabSettings="0x80|size">`（モデル既定は `langs.model.xml`、`Lang::setTabInfo` / `NppParameters::insertTabInfo`）に保存される。`LanguageDef` に `tab_width` / `use_spaces` / `backspace_unindent` を追加し、`tabSettings` のデコード・エンコード（`0x80` = スペース、下位 7bit = タブ幅、0/負値は設定上書きなし）を実装。実効インデントはユーザー上書き → 同梱モデル既定（python/yaml は 4 スペース）→ グローバルの順。
@@ -524,5 +529,5 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - **自動アップデート（WinGUp 相当）**: 不要と判断し未実装（`--version` と About のみ）。
 - **Lexilla の完全移植**: 汎用 6 トークナイザで 85/97 言語をカバー（CSS と HTML/XML の基本色分けは拡充済みだが、言語固有の精度は上流に劣る）。
 - **印刷の本文折り返し**: TrueType 実埋め込み（TTC フェイス抽出・TrueType 可変フォントの既定インスタンス化・使用グリフのみのサブセット・`/FontFile2`・`/CIDToGIDMap /Identity`・`/W`・`/ToUnicode`）とフォールバックは実装済み（残差は CFF/CFF2 の CFF 埋め込みが未対応でフォールバックすること）。埋め込み本文フォントがある場合は折り返し幅をグリフ実測幅（hmtx / `/W`）、行送り・背景矩形高さを ascent/descent から算出し、行番号ガター幅・構文背景矩形の x/幅も同じ実測送り幅で揃える。本文は hhea の lineGap（OS/2 v4+ で USE_TYPO_METRICS 指定時は sTypoLineGap、負値 0・1em 上限）を行送りへ反映し、折り返しは空白境界優先（語が 1 行幅を超える場合は文字単位で強制分割）とする。残る制約は未収録グリフの幅計測と CJK Type0 等のフォールバック本文が近似幅（ASCII 0.6em・非 ASCII 1em）のまま（フォールバック本文は既定行送り 1.2 倍も維持）であること。
-- **Boost.Regex 固有構文の完全互換**: `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・Boost 既定照合名の `\N{name}`・Boost 結合文字範囲の `\X`・未知の英字エスケープのリテラル化等は正規化済み。branch reset `(?|...)` は非反復かつ再帰非併用・条件は単一スロットの範囲で物理グループ展開と論理番号マッピングにより対応。条件付き再帰 `(?(R...))`・反復される branch reset・再帰と併用した branch reset・複数スロットの branch reset を対象とする条件式・Unicode 文字名の `\N{...}`・未知の `\p{...}` は明示エラー（詳細は `docs/upstream-deviations.md`）。
+- **Boost.Regex 固有構文の完全互換**: `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・Boost 既定照合名の `\N{name}`・Boost 結合文字範囲の `\X`・未知の英字エスケープのリテラル化・`\p{In...}`/`\P{In...}` ブロック/スクリプト名等は正規化済み。branch reset `(?|...)` は非反復かつ再帰非併用・条件は単一スロットの範囲で物理グループ展開と論理番号マッピングにより対応。条件付き再帰 `(?(R...))`・反復される branch reset・再帰と併用した branch reset・複数スロットの branch reset を対象とする条件式・Unicode 文字名の `\N{...}`・未知の `\p{...}`/未知の `\p{In...}`・サロゲート専用ブロックは明示エラー（詳細は `docs/upstream-deviations.md`）。
 - **パラメータヒントの API XML**: 同梱せず、ユーザー配置の `<config_dir>/autoCompletion/` または文書内定義抽出を利用。

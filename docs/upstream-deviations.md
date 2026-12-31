@@ -262,6 +262,27 @@
     大文字・小文字を同一視）と、`fancy-regex` が知らない `\p{xdigit}` /
     `\p{unicode}`（U+0100 以上）。ブレース付きの一般的な Unicode プロパティ
     （`\p{Lu}` / `\p{Greek}` 等）は `fancy-regex` へそのまま渡す。
+  - `\p{In...}` / `\P{In...}` のブロック名・スクリプト名を正規化する。
+    文字クラス外・クラス内の両方に対応し、大文字小文字・空白・ハイフン・
+    アンダースコアを無視する UAX #44 loose matching で照合する。
+    Unicode 16.0 の `Blocks.txt` と `PropertyValueAliases.txt` の `blk` 別名
+    （`InGreek` → `Greek and Coptic`、`InBasicLatin`、`InLatin-1 Supplement`、
+    `InCJK` 等）をブロックとして扱い、`[\x{...}-\x{...}]` の範囲クラスへ展開する
+    （文字クラス内では範囲のみ、`\P{...}` はスカラー値の補集合）。ブロック名に
+    一致しない名前は `regex-syntax` がサポートするスクリプト名へ
+    `\p{Script}` / `\P{Script}` として写す（例: `InHan` → `\p{Han}`、
+    `InCanadianAboriginal` → `\p{Canadian_Aboriginal}`）。ブロックを優先するため
+    `InGreek` は Greek スクリプトではなく Greek and Coptic ブロックになり、
+    Greek Extended には一致しない。`\p{Inherited}` や
+    `\p{Inscriptional_Pahlavi}` のような既存プロパティ名、`\Q...\E` 内、
+    エスケープされた `\p` は変換しない。既知の別名に一致しない `In...` 名は
+    そのまま `fancy-regex` へ渡し、従来どおり `FindError::InvalidRegex` にする。
+    上流 Notepad++ が使う Boost.Regex 1.92 の既定 traits は ICU 無効
+    （`boostregex/boost/config/user.hpp` の `BOOST_HAS_ICU` はコメントアウト）で、
+    `regex_traits_defaults.hpp` の `get_default_class_id` にある 21 クラス
+    （`digit` / `space` / `unicode` 等）以外の `\p{...}` を解釈しないため、
+    `\p{InGreek}` 等は上流ではエラーになる。本実装は `fancy-regex` の Unicode
+    対応を拡張として補うもので、範囲は `regex-syntax` 0.8.12 と同じ Unicode 16.0。
   - `\0ddd` 8進エスケープ、`\cX` ASCII 制御文字。
   - `\g1` / `\g{1}` / `\g{name}` / `\g<name>` / `\g'name'` の後方参照を
     `\1` / `\k<name>` / `\k'name'` へ変換（`fancy-regex` の `\g` は
@@ -382,9 +403,13 @@
     正確に模倣するが、Unicode UAX #29 の拡張グラフェムクラスタ（絵文字 ZWJ
     連結・地域指示子・ハングル結合など）とは一致しない。これは上流 Boost の
     挙動に合わせた近似である。
-  - `\p{InGreek}` など `fancy-regex` / `regex-syntax` が知らないプロパティ名は
-    不正な正規表現。逆に `\p{IsGreek}` / `\p{Greek}` / `\p{Lu}` などは
-    `fancy-regex` の拡張として Boost 既定より広く受け付ける。
+  - `\p{In...}` は Unicode 16.0 のブロック名・`blk` 別名と `regex-syntax` が
+    サポートするスクリプト名のみ対応する。未知の `In...` 名、サロゲート専用
+    ブロック（High Surrogates / High Private Use Surrogates / Low Surrogates。
+    UTF-8 のスカラー値には現れないため対応表から除外）、その他の未知
+    プロパティ名は不正な正規表現。`\p{IsGreek}` / `\p{Greek}` / `\p{Lu}` などは
+    `fancy-regex`（`regex-syntax` は UAX #44 の loose matching で `is` 接頭辞を
+    無視する）の拡張として Boost 既定より広く受け付ける。
   - バックトラック上限超過は従来どおり `FindError::RegexRuntime` として
     Find/Replace in Files を含む全経路でエラー表示し、Replace in Files は
     事前検証でディスクを部分更新しない。

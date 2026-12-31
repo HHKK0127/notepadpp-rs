@@ -14,6 +14,8 @@ use std::fmt;
 
 use fancy_regex::{Captures, Regex, RegexBuilder, RegexInput};
 
+mod unicode_blocks;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     Forward,
@@ -139,6 +141,79 @@ fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
         _ => return None,
     };
     Some(if negated { negative } else { positive })
+}
+
+fn format_unicode_range(start: u32, end: u32) -> String {
+    if start == end {
+        format!("\\x{{{start:X}}}")
+    } else {
+        format!("\\x{{{start:X}}}-\\x{{{end:X}}}")
+    }
+}
+
+/// Format a Unicode block as a character-class expression. Inside a character
+/// class the ranges are emitted without brackets; a negated block is emitted
+/// as the complement over Unicode scalar values (excluding surrogates).
+fn format_unicode_block(start: u32, end: u32, negated: bool, in_class: bool) -> String {
+    let mut out = String::new();
+    if in_class {
+        if negated {
+            const SCALAR_RANGES: [(u32, u32); 2] = [(0, 0xD7FF), (0xE000, 0x10FFFF)];
+            for (scalar_start, scalar_end) in SCALAR_RANGES {
+                if end < scalar_start || start > scalar_end {
+                    out.push_str(&format_unicode_range(scalar_start, scalar_end));
+                } else {
+                    if start > scalar_start {
+                        out.push_str(&format_unicode_range(scalar_start, start - 1));
+                    }
+                    if end < scalar_end {
+                        out.push_str(&format_unicode_range(end + 1, scalar_end));
+                    }
+                }
+            }
+        } else {
+            out.push_str(&format_unicode_range(start, end));
+        }
+    } else {
+        out.push('[');
+        if negated {
+            out.push('^');
+        }
+        out.push_str(&format_unicode_range(start, end));
+        out.push(']');
+    }
+    out
+}
+
+/// Normalize a `\p{In...}` / `\P{In...}` property name into an equivalent
+/// `fancy-regex` class. Returns `None` for names that are not a known `In`
+/// block or script alias, leaving the original spelling for `fancy-regex` to
+/// reject as an unknown property.
+///
+/// Unicode loose matching ignores case, whitespace, hyphens and underscores.
+/// Block names take precedence over script names, so `InGreek` denotes the
+/// `Greek and Coptic` block (as in Perl/Oniguruma) while script-only names such
+/// as `InCanadianAboriginal` fall back to the script property.
+fn boost_in_property_expansion(name: &str, negated: bool, in_class: bool) -> Option<String> {
+    let mut normalized = String::with_capacity(name.len());
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            normalized.push(c.to_ascii_lowercase());
+        } else if c == '-' || c == '_' || c.is_ascii_whitespace() {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    let key = normalized.strip_prefix("in")?;
+    if key.is_empty() {
+        return None;
+    }
+    if let Some((start, end)) = unicode_blocks::lookup_block_range(key) {
+        return Some(format_unicode_block(start, end, negated, in_class));
+    }
+    let script = unicode_blocks::lookup_script_name(key)?;
+    Some(format!("\\{}{{{script}}}", if negated { 'P' } else { 'p' }))
 }
 
 /// Boost.Regex's default collating element names (`lookup_default_collate_name`
@@ -530,6 +605,13 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                         if let Some(rel_close) = pattern[i + 3..].find('}') {
                             let close = i + 3 + rel_close;
                             let name = &pattern[i + 3..close];
+                            if let Some(expanded) =
+                                boost_in_property_expansion(name, negated, class_depth > 0)
+                            {
+                                out.push_str(&expanded);
+                                i = close + 1;
+                                continue;
+                            }
                             let lower = name.to_ascii_lowercase();
                             if matches!(lower.as_str(), "xdigit" | "unicode" | "h" | "v")
                                 && let Some(expanded) = boost_class_expansion(name, negated)
@@ -4408,5 +4490,174 @@ mod tests {
         assert!(f.allows_file_name("Makefile"));
         assert!(f.allows_file_name("a.txt"));
         assert!(!f.allows_file_name("a.log"));
+    }
+
+    #[test]
+    fn boost_in_blocks_and_scripts_are_normalized() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        let matched = |text: &str, pattern: &str| -> Vec<String> {
+            find_all(text, pattern, &o, None)
+                .unwrap()
+                .iter()
+                .map(|m| text[m.start..m.end].to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            normalize_boost_regex(r"\p{InGreek}").unwrap(),
+            r"[\x{370}-\x{3FF}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\P{InGreek}").unwrap(),
+            r"[^\x{370}-\x{3FF}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{InBasicLatin}").unwrap(),
+            r"[\x{0}-\x{7F}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{InLatin-1 Supplement}").unwrap(),
+            r"[\x{80}-\x{FF}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{InLatin-1_Supplement}").unwrap(),
+            r"[\x{80}-\x{FF}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{in_greek}").unwrap(),
+            r"[\x{370}-\x{3FF}]"
+        );
+        assert_eq!(normalize_boost_regex(r"\p{InHan}").unwrap(), r"\p{Han}");
+        assert_eq!(
+            normalize_boost_regex(r"\P{InCanadian_Aboriginal}").unwrap(),
+            r"\P{Canadian_Aboriginal}"
+        );
+        // Existing Unicode script properties that begin with "In" are untouched.
+        assert_eq!(
+            normalize_boost_regex(r"\p{Inherited}").unwrap(),
+            r"\p{Inherited}"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{Inscriptional_Pahlavi}").unwrap(),
+            r"\p{Inscriptional_Pahlavi}"
+        );
+        // Unknown block/script names are passed through for an explicit error.
+        assert_eq!(
+            normalize_boost_regex(r"\p{InNotARealBlock}").unwrap(),
+            r"\p{InNotARealBlock}"
+        );
+        let err = find_all("abc", r"\p{InNotARealBlock}", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)), "{err:?}");
+        assert_eq!(
+            normalize_boost_regex(r"\p{IsGreek}").unwrap(),
+            r"\p{IsGreek}"
+        );
+        assert_eq!(matched("α", r"\p{IsGreek}"), vec!["α"]);
+
+        // Block semantics (not script semantics): InGreek is Greek and Coptic,
+        // so Greek Extended is excluded.
+        assert_eq!(
+            matched("Aéαω\u{1F00}Жあア日", r"\p{InGreek}"),
+            vec!["α", "ω"]
+        );
+        assert_eq!(matched("Aαb", r"\P{InGreek}"), vec!["A", "b"]);
+        assert_eq!(matched("Aé", r"\p{InBasicLatin}"), vec!["A"]);
+        assert_eq!(matched("Aé", r"\P{InBasicLatin}"), vec!["é"]);
+        assert_eq!(matched("Aé", r"\p{InLatin-1 Supplement}"), vec!["é"]);
+        assert_eq!(matched("Aé", r"\p{in_latin-1_supplement}"), vec!["é"]);
+        assert_eq!(matched("Жaあア日", r"\p{InCyrillic}"), vec!["Ж"]);
+        assert_eq!(matched("Жaあア日", r"\p{InHiragana}"), vec!["あ"]);
+        assert_eq!(matched("Жaあア日", r"\p{InKatakana}"), vec!["ア"]);
+        assert_eq!(matched("Жaあア日", r"\p{InHan}"), vec!["日"]);
+        assert_eq!(
+            matched("Жaあア日", r"\p{InCJKUnifiedIdeographs}"),
+            vec!["日"]
+        );
+        assert_eq!(matched("Жaあア日", r"\p{InCJK}"), vec!["日"]);
+        assert_eq!(matched("\u{0301}a", r"\p{Inherited}"), vec!["\u{0301}"]);
+
+        // Flags around the escape do not interfere with normalization.
+        assert_eq!(matched("Aα", r"(?i)\p{InGreek}"), vec!["α"]);
+        assert_eq!(matched("Aα", r"(?i:\p{InGreek})"), vec!["α"]);
+
+        // Character classes, negated classes, and negated properties.
+        assert_eq!(matched("Aéα", r"[\p{InBasicLatin}]+"), vec!["A"]);
+        assert_eq!(matched("Aé", r"[\p{InLatin-1 Supplement}]"), vec!["é"]);
+        assert_eq!(matched("Aé", r"[\P{InBasicLatin}]"), vec!["é"]);
+        assert_eq!(matched("Aα", r"[^\p{InGreek}]"), vec!["A"]);
+        assert_eq!(matched("Aα", r"[^\P{InGreek}]"), vec!["α"]);
+        assert_eq!(
+            matched("AαЖ", r"[\p{InGreek}\p{InCyrillic}]"),
+            vec!["α", "Ж"]
+        );
+        assert_eq!(matched("AαЖ", r"[^A\p{InGreek}]"), vec!["Ж"]);
+        assert_eq!(matched("日あ", r"[\p{InHan}]"), vec!["日"]);
+        assert_eq!(matched("日あ", r"[\P{InHan}]"), vec!["あ"]);
+
+        // \Q...\E and escaped backslashes are not rewritten.
+        let quoted = normalize_boost_regex(r"\Q\p{InGreek}\E").unwrap();
+        assert!(!quoted.contains(r"\x{370}"), "{quoted}");
+        assert_eq!(
+            matched(r"\p{InGreek}", r"\Q\p{InGreek}\E"),
+            vec![r"\p{InGreek}"]
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\\p{InGreek}").unwrap(),
+            r"\\p{InGreek}"
+        );
+
+        // Existing normalizations compose with In blocks.
+        let m = find_all("αα ЖЖ", r"(?|(\p{InGreek})|(\p{InCyrillic}))\1", &o, None).unwrap();
+        assert_eq!(m.len(), 2);
+        let (out, n) = replace_all("αβ", r"\p{InGreek}", "G", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("GG", 2));
+    }
+
+    #[test]
+    fn find_and_replace_in_files_support_boost_in_blocks() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-boost-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "αβ\nabc\n").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            match_case: true,
+            ..SearchOptions::default()
+        };
+        let found = find_in_files(&dir, r"\p{InGreek}+", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].line, 0);
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"\p{InGreek}+",
+            "G",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "G\nabc\n");
+
+        std::fs::write(&path, "abc\n").unwrap();
+        let err = replace_in_files_filtered_with_options(
+            &dir,
+            r"\p{InNotARealBlock}",
+            "x",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)), "{err:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
