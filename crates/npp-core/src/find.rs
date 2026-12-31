@@ -115,6 +115,96 @@ fn push_quoted_literal(literal: &str, out: &mut String) {
     }
 }
 
+/// Inline flag group at `start` (`(?flags)` or `(?flags:`), used to track
+/// whether `(?x)` extended mode is active.
+#[derive(Debug, Clone, Copy)]
+struct InlineFlagGroup {
+    extended: Option<bool>,
+    scoped: bool,
+    len: usize,
+}
+
+fn parse_inline_flag_group(pattern: &str, start: usize) -> Option<InlineFlagGroup> {
+    let bytes = pattern.as_bytes();
+    if bytes.get(start) != Some(&b'(') || bytes.get(start + 1) != Some(&b'?') {
+        return None;
+    }
+    let mut i = start + 2;
+    let mut negating = false;
+    let mut extended = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'-' if !negating => {
+                negating = true;
+                i += 1;
+            }
+            b'i' | b'm' | b's' | b'U' | b'u' | b'R' | b'x' => {
+                if bytes[i] == b'x' {
+                    extended = Some(!negating);
+                }
+                i += 1;
+            }
+            b')' => {
+                return Some(InlineFlagGroup {
+                    extended,
+                    scoped: false,
+                    len: i + 1 - start,
+                });
+            }
+            b':' => {
+                return Some(InlineFlagGroup {
+                    extended,
+                    scoped: true,
+                    len: i + 1 - start,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Extended-mode (`(?x)`) scope: each group restores the previous mode on `)`.
+#[derive(Debug, Clone, Default)]
+struct ExtendedModeState {
+    enabled: bool,
+    stack: Vec<bool>,
+}
+
+impl ExtendedModeState {
+    fn enter_group(&mut self) {
+        self.stack.push(self.enabled);
+    }
+
+    fn exit_group(&mut self) {
+        if let Some(previous) = self.stack.pop() {
+            self.enabled = previous;
+        }
+    }
+
+    fn apply(&mut self, group: InlineFlagGroup) {
+        if group.scoped {
+            self.enter_group();
+        }
+        if let Some(enabled) = group.extended {
+            self.enabled = enabled;
+        }
+    }
+
+    fn is_extended(&self) -> bool {
+        self.enabled
+    }
+}
+
+/// Byte offset of the end of a `# ...` comment in extended mode (the newline
+/// itself is left for the caller).
+fn extended_comment_end(pattern: &str, start: usize) -> usize {
+    match pattern[start..].find('\n') {
+        Some(offset) => start + offset,
+        None => pattern.len(),
+    }
+}
+
 /// Expand a Boost.Regex character class name (`\h`, `\p{digit}`, ...) into
 /// syntax understood by `fancy-regex`. Returns `None` for unknown names.
 fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
@@ -124,13 +214,16 @@ fn boost_class_expansion(name: &str, negated: bool) -> Option<&'static str> {
         "s" | "space" => (r"\p{space}", r"\P{space}"),
         "l" | "lower" => (r"\p{lower}", r"\P{lower}"),
         "u" | "upper" => (r"\p{upper}", r"\P{upper}"),
-        "w" | "word" => (r"\p{word}", r"\P{word}"),
-        "alnum" => (r"\p{alnum}", r"\P{alnum}"),
-        "graph" => (r"\p{graph}", r"\P{graph}"),
-        "print" => (r"\p{print}", r"\P{print}"),
+        // `regex-syntax` has no aliases for these Boost class names; use its
+        // `\w`/`\W` or explicit Unicode classes equivalent to Boost's POSIX
+        // classifications.
+        "w" | "word" => (r"\w", r"\W"),
+        "alnum" => (r"[\p{L}\p{N}]", r"[^\p{L}\p{N}]"),
+        "graph" => (r"[^\p{Z}\p{C}]", r"[\p{Z}\p{C}]"),
+        "print" => (r"[^\p{C}\p{Zl}\p{Zp}]", r"[\p{C}\p{Zl}\p{Zp}]"),
         "punct" => (r"\p{punct}", r"\P{punct}"),
         "cntrl" => (r"\p{cntrl}", r"\P{cntrl}"),
-        "blank" => (r"\p{blank}", r"\P{blank}"),
+        "blank" => (r"[\p{Zs}\t]", r"[^\p{Zs}\t]"),
         "xdigit" => (r"[0-9A-Fa-f]", r"[^0-9A-Fa-f]"),
         "h" => (r"[\x20\t]", r"[^\x20\t]"),
         "v" => (
@@ -504,6 +597,7 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
     // Number of capture groups opened so far, used to resolve Boost's
     // relative backreferences and relative recursion.
     let mut group_count = 0usize;
+    let mut extended = ExtendedModeState::default();
 
     while i < pattern.len() {
         let b = bytes[i];
@@ -612,10 +706,7 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                                 i = close + 1;
                                 continue;
                             }
-                            let lower = name.to_ascii_lowercase();
-                            if matches!(lower.as_str(), "xdigit" | "unicode" | "h" | "v")
-                                && let Some(expanded) = boost_class_expansion(name, negated)
-                            {
+                            if let Some(expanded) = boost_class_expansion(name, negated) {
                                 out.push_str(expanded);
                                 i = close + 1;
                                 continue;
@@ -712,8 +803,7 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                         while j < pattern.len() && bytes[j].is_ascii_digit() {
                             j += 1;
                         }
-                        out.push('\\');
-                        out.push_str(&pattern[i + 2..j]);
+                        out.push_str(&format!("\\k<{}>", &pattern[i + 2..j]));
                         i = j;
                         continue;
                     }
@@ -751,8 +841,9 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                                 && content.starts_with('-')
                                 && content[1..].bytes().all(|b| b.is_ascii_digit());
                             if numeric {
-                                out.push('\\');
-                                out.push_str(content);
+                                // Keep a delimited form so a following digit
+                                // cannot merge into the group number.
+                                out.push_str(&format!("\\k<{content}>"));
                                 i = close_idx + 1;
                                 continue;
                             }
@@ -942,6 +1033,12 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
             i += ch.len_utf8();
             continue;
         }
+        if extended.is_extended() && b == b'#' {
+            let end = extended_comment_end(pattern, i);
+            out.push_str(&pattern[i..end]);
+            i = end;
+            continue;
+        }
         if b == b'(' {
             if i + 1 < pattern.len() && bytes[i + 1] == b'?' {
                 if pattern[i..].starts_with("(?#") {
@@ -979,6 +1076,12 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                     i = next;
                     continue;
                 }
+                if let Some(flags) = parse_inline_flag_group(pattern, i) {
+                    extended.apply(flags);
+                    out.push_str(&pattern[i..i + flags.len]);
+                    i += flags.len;
+                    continue;
+                }
                 let is_named_capture = pattern[i..].starts_with("(?P<")
                     || pattern[i..].starts_with("(?'")
                     || (pattern[i..].starts_with("(?<")
@@ -987,9 +1090,17 @@ fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
                 if is_named_capture {
                     group_count += 1;
                 }
+                extended.enter_group();
             } else {
                 group_count += 1;
+                extended.enter_group();
             }
+        }
+        if b == b')' {
+            extended.exit_group();
+            out.push(')');
+            i += 1;
+            continue;
         }
         let ch = pattern[i..].chars().next().unwrap();
         out.push(ch);
@@ -1017,6 +1128,7 @@ fn pattern_has_branch_reset(pattern: &str) -> bool {
     let mut i = 0usize;
     let mut class_depth = 0usize;
     let mut class_first = false;
+    let mut extended = ExtendedModeState::default();
     while i < pattern.len() {
         let b = bytes[i];
         if b == b'\\' {
@@ -1024,6 +1136,10 @@ fn pattern_has_branch_reset(pattern: &str) -> bool {
                 break;
             }
             let esc = bytes[i + 1];
+            if !esc.is_ascii() {
+                i += 1;
+                continue;
+            }
             if class_depth > 0 {
                 class_first = false;
                 i += 2;
@@ -1085,6 +1201,10 @@ fn pattern_has_branch_reset(pattern: &str) -> bool {
             i += ch.len_utf8();
             continue;
         }
+        if extended.is_extended() && b == b'#' {
+            i = extended_comment_end(pattern, i);
+            continue;
+        }
         if pattern[i..].starts_with("(?#") {
             let mut j = i + 3;
             while j < pattern.len() {
@@ -1102,6 +1222,16 @@ fn pattern_has_branch_reset(pattern: &str) -> bool {
         }
         if pattern[i..].starts_with("(?|") {
             return true;
+        }
+        if b == b'(' {
+            if let Some(flags) = parse_inline_flag_group(pattern, i) {
+                extended.apply(flags);
+                i += flags.len;
+                continue;
+            }
+            extended.enter_group();
+        } else if b == b')' {
+            extended.exit_group();
         }
         let ch = pattern[i..].chars().next().unwrap();
         i += ch.len_utf8();
@@ -1214,6 +1344,7 @@ struct BranchResetRewriter<'a> {
     has_recursion: bool,
     class_depth: usize,
     class_first: bool,
+    extended: ExtendedModeState,
 }
 
 impl<'a> BranchResetRewriter<'a> {
@@ -1232,7 +1363,21 @@ impl<'a> BranchResetRewriter<'a> {
             has_recursion: false,
             class_depth: 0,
             class_first: false,
+            extended: ExtendedModeState::default(),
         }
+    }
+
+    fn push_group_frame(&mut self, frame: BranchResetFrame) {
+        self.extended.enter_group();
+        self.frames.push(frame);
+    }
+
+    fn pop_group_frame(&mut self) -> Option<BranchResetFrame> {
+        let frame = self.frames.pop();
+        if frame.is_some() {
+            self.extended.exit_group();
+        }
+        frame
     }
 
     fn in_branch_reset(&self) -> bool {
@@ -1345,6 +1490,10 @@ impl<'a> BranchResetRewriter<'a> {
                 let ch = self.pattern[pos..].chars().next().unwrap();
                 if ch.is_whitespace() {
                     pos += ch.len_utf8();
+                    continue;
+                }
+                if self.extended.is_extended() && ch == '#' {
+                    pos = extended_comment_end(self.pattern, pos);
                     continue;
                 }
             }
@@ -1633,7 +1782,7 @@ impl<'a> BranchResetRewriter<'a> {
         }
         let inside = self.in_branch_reset();
         self.register_capture(Some(name))?;
-        self.frames.push(BranchResetFrame::Group {
+        self.push_group_frame(BranchResetFrame::Group {
             contains_branch_reset: false,
         });
         if inside {
@@ -1716,7 +1865,7 @@ impl<'a> BranchResetRewriter<'a> {
             } else {
                 self.out.push_str(&self.pattern[start..end]);
             }
-            self.frames.push(BranchResetFrame::Group {
+            self.push_group_frame(BranchResetFrame::Group {
                 contains_branch_reset: false,
             });
             return Ok(end);
@@ -1778,7 +1927,7 @@ impl<'a> BranchResetRewriter<'a> {
                     self.out.push_str(&physical.to_string());
                     self.out.push(')');
                 }
-                self.frames.push(BranchResetFrame::Group {
+                self.push_group_frame(BranchResetFrame::Group {
                     contains_branch_reset: false,
                 });
                 return Ok(end);
@@ -1786,10 +1935,10 @@ impl<'a> BranchResetRewriter<'a> {
         }
         // Condition is an arbitrary expression such as `(?((?=...))...)`.
         self.out.push_str("(?(");
-        self.frames.push(BranchResetFrame::Group {
+        self.push_group_frame(BranchResetFrame::Group {
             contains_branch_reset: false,
         });
-        self.frames.push(BranchResetFrame::ConditionExpr {
+        self.push_group_frame(BranchResetFrame::ConditionExpr {
             contains_branch_reset: false,
         });
         Ok(target_start)
@@ -1802,7 +1951,7 @@ impl<'a> BranchResetRewriter<'a> {
         }
         if self.bytes[start + 1] != b'?' {
             self.register_capture(None)?;
-            self.frames.push(BranchResetFrame::Group {
+            self.push_group_frame(BranchResetFrame::Group {
                 contains_branch_reset: false,
             });
             self.out.push('(');
@@ -1826,7 +1975,7 @@ impl<'a> BranchResetRewriter<'a> {
         }
         if rest.starts_with("(?|") {
             self.has_branch_reset = true;
-            self.frames.push(BranchResetFrame::BranchReset {
+            self.push_group_frame(BranchResetFrame::BranchReset {
                 base_logical: self.logical_count,
                 max_logical: 0,
                 snapshot_active: self.active.clone(),
@@ -1866,7 +2015,17 @@ impl<'a> BranchResetRewriter<'a> {
             self.out.push_str(&self.pattern[start..start + len]);
             return Ok(start + len);
         }
-        self.frames.push(BranchResetFrame::Group {
+        if let Some(flags) = parse_inline_flag_group(self.pattern, start) {
+            self.extended.apply(flags);
+            if flags.scoped {
+                self.frames.push(BranchResetFrame::Group {
+                    contains_branch_reset: false,
+                });
+            }
+            self.out.push_str(&self.pattern[start..start + flags.len]);
+            return Ok(start + flags.len);
+        }
+        self.push_group_frame(BranchResetFrame::Group {
             contains_branch_reset: false,
         });
         self.out.push('(');
@@ -1874,7 +2033,7 @@ impl<'a> BranchResetRewriter<'a> {
     }
 
     fn handle_close_paren(&mut self, start: usize) -> Result<usize, FindError> {
-        match self.frames.pop() {
+        match self.pop_group_frame() {
             Some(BranchResetFrame::ConditionExpr {
                 contains_branch_reset,
             }) => {
@@ -1994,8 +2153,13 @@ impl<'a> BranchResetRewriter<'a> {
                         continue;
                     }
                     let esc = self.bytes[i + 1];
-                    if esc.is_ascii()
-                        && matches!(esc, b'p' | b'P' | b'N' | b'x' | b'u' | b'U')
+                    if !esc.is_ascii() {
+                        self.out.push('\\');
+                        i += 1;
+                        self.class_first = false;
+                        continue;
+                    }
+                    if matches!(esc, b'p' | b'P' | b'N' | b'x' | b'u' | b'U')
                         && i + 2 < self.pattern.len()
                         && self.bytes[i + 2] == b'{'
                         && let Some(rel) = self.pattern[i + 3..].find('}')
@@ -2005,7 +2169,7 @@ impl<'a> BranchResetRewriter<'a> {
                         i = end;
                         continue;
                     }
-                    if esc.is_ascii() && esc == b'c' && i + 2 < self.pattern.len() {
+                    if esc == b'c' && i + 2 < self.pattern.len() && self.bytes[i + 2].is_ascii() {
                         self.out.push_str(&self.pattern[i..i + 3]);
                         i += 3;
                         self.class_first = false;
@@ -2037,6 +2201,12 @@ impl<'a> BranchResetRewriter<'a> {
                 let ch = self.pattern[i..].chars().next().unwrap();
                 self.out.push(ch);
                 i += ch.len_utf8();
+                continue;
+            }
+            if self.extended.is_extended() && b == b'#' {
+                let end = extended_comment_end(self.pattern, i);
+                self.out.push_str(&self.pattern[i..end]);
+                i = end;
                 continue;
             }
             if b == b'\\' {
@@ -3450,6 +3620,47 @@ mod tests {
     }
 
     #[test]
+    fn extended_mode_comments_are_not_counted_or_rewritten() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        // The comment's fake group and backreference must not affect group
+        // counting or be rewritten.
+        let pattern = "(?x)([a-z]) # (b) \\g{-1}\n\\g{-1}";
+        assert_eq!(
+            normalize_boost_regex("(?x)([a-z]) # (b)\n\\g{-1}").unwrap(),
+            "(?x)([a-z]) # (b)\n\\k<1>"
+        );
+        let m = find_all("aa bb", pattern, &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aa bb", pattern, "X", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("X X", 2));
+        // Invalid relative references inside a comment are ignored.
+        let m = find_all("a", "(?x) # \\g{-1}\n a", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        // A branch reset marker inside a comment does not trigger the rewriter.
+        let m = find_all("a", "(?x) # (?|(a)|(b))\n a", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        // Branch reset rewriter also ignores comments containing parentheses,
+        // a fake branch reset and backreferences.
+        let pattern = "(?x)(?|(a)|(b)) # (c) (?| (d)\n\\g{-1}";
+        let m = find_all("aa bb", pattern, &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aa bb", pattern, "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // Scoped `(?x:...)` enables extended mode only inside the group.
+        let m = find_all("a#b", "(?x:(a) # (b)\n)#b", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        let m = find_all("a#b", "(?x)a(?-x:#b)", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        // Escaped # and # inside a character class stay literal in (?x).
+        let m = find_all("a#b", r"(?x)a\#b", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+        let m = find_all("#", r"(?x)[#]", &o, None).unwrap();
+        assert_eq!(m.len(), 1);
+    }
+
+    #[test]
     fn boost_quote_escape_does_not_change_replacement_expansion() {
         let mut o = opts();
         o.regex = true;
@@ -3467,8 +3678,8 @@ mod tests {
             normalize_boost_regex(r"(?<w>\w+) \g{w}").unwrap(),
             r"(?<w>\w+) \k<w>"
         );
-        assert_eq!(normalize_boost_regex(r"(a)\g{1}").unwrap(), r"(a)\1");
-        assert_eq!(normalize_boost_regex(r"(a)\g1").unwrap(), r"(a)\1");
+        assert_eq!(normalize_boost_regex(r"(a)\g{1}").unwrap(), r"(a)\k<1>");
+        assert_eq!(normalize_boost_regex(r"(a)\g1").unwrap(), r"(a)\k<1>");
         assert_eq!(
             normalize_boost_regex(r"(?<w>\w+) \g'w'").unwrap(),
             r"(?<w>\w+) \k'w'"
@@ -3481,6 +3692,32 @@ mod tests {
         assert_eq!((out.as_str(), n), ("a b", 2));
         // Relative backrefs resolve against the groups opened so far.
         assert_eq!(normalize_boost_regex(r"(a)\g{-1}").unwrap(), r"(a)\k<1>");
+    }
+
+    #[test]
+    fn boost_numeric_g_backrefs_keep_following_digits_separate() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        assert_eq!(
+            normalize_boost_regex(r"([a-z])\g{1}0").unwrap(),
+            r"([a-z])\k<1>0"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"([a-z])\g<1>0").unwrap(),
+            r"([a-z])\k<1>0"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"([a-z])\g'1'0").unwrap(),
+            r"([a-z])\k<1>0"
+        );
+        let m = find_all("aa0 bb0", r"([a-z])\g{1}0", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m.iter().all(|m| m.end - m.start == 3), "{m:?}");
+        let (out, n) = replace_all("aa0 bb0", r"([a-z])\g{1}0", "[$1]", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("[a] [b]", 2));
+        let (out, n) = replace_all("aa0 bb0", r"(?|(a)|(b))\g{1}0", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
     }
 
     #[test]
@@ -3796,6 +4033,31 @@ mod tests {
     }
 
     #[test]
+    fn branch_reset_handles_non_ascii_class_escapes_without_panicking() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        for pattern in [
+            r"(?|a)[\あ]",
+            r"(?|(a)|(b))[\cあ]",
+            r"(?|(a)|(b))[\あ\cあ]",
+            r"(?|(a)|(b))[x\あy]",
+        ] {
+            let result = find_all("あ", pattern, &o, None);
+            assert!(
+                result.is_ok() || matches!(result, Err(FindError::InvalidRegex(_))),
+                "{pattern}: {result:?}"
+            );
+        }
+        // Branch reset with a non-ASCII character class still searches and
+        // replaces successfully.
+        let m = find_all("aあ bあ", r"(?|(a)|(b))[あ]", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aあ bあ", r"(?|(a)|(b))[あ]", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+    }
+
+    #[test]
     fn boost_class_escapes_use_boost_semantics() {
         let mut o = opts();
         o.regex = true;
@@ -3844,7 +4106,7 @@ mod tests {
         let found: Vec<&str> = m.iter().map(|m| &"8 9 F G"[m.start..m.end]).collect();
         assert_eq!(found, vec!["8", "9", "F"]);
         assert_eq!(normalize_boost_regex(r"\pd+").unwrap(), r"\p{digit}+");
-        assert_eq!(normalize_boost_regex(r"\Pw").unwrap(), r"\P{word}");
+        assert_eq!(normalize_boost_regex(r"\Pw").unwrap(), r"\W");
 
         // \0ddd octal escapes are supported by Boost.
         let m = find_all("A", r"\0101", &o, None).unwrap();
@@ -3854,6 +4116,88 @@ mod tests {
         let m = find_all("x\x01y", r"\cA", &o, None).unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!((m[0].start, m[0].end), (1, 2));
+    }
+
+    #[test]
+    fn boost_named_class_expansions_compile_and_match() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        assert_eq!(normalize_boost_regex(r"\p{word}+").unwrap(), r"\w+");
+        assert_eq!(normalize_boost_regex(r"\P{word}+").unwrap(), r"\W+");
+        assert_eq!(
+            normalize_boost_regex(r"\p{alnum}").unwrap(),
+            r"[\p{L}\p{N}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\P{alnum}").unwrap(),
+            r"[^\p{L}\p{N}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{graph}").unwrap(),
+            r"[^\p{Z}\p{C}]"
+        );
+        assert_eq!(
+            normalize_boost_regex(r"\p{print}").unwrap(),
+            r"[^\p{C}\p{Zl}\p{Zp}]"
+        );
+        assert_eq!(normalize_boost_regex(r"\p{blank}").unwrap(), r"[\p{Zs}\t]");
+
+        let text = "ab_1 あ2!";
+        let found: Vec<&str> = find_all(text, r"\p{word}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec!["ab_1", "あ2"]);
+        let (out, n) = replace_all("ab! cd?", r"\P{word}", "_", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("ab__cd_", 3));
+
+        let text = "a1_あ2";
+        let found: Vec<&str> = find_all(text, r"\p{alnum}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec!["a1", "あ2"]);
+        let (out, n) = replace_all("a1_!", r"\P{alnum}+", "-", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a1-", 1));
+
+        let text = "a!\n \tあ";
+        let found: Vec<&str> = find_all(text, r"\p{graph}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec!["a!", "あ"]);
+        let (out, n) = replace_all("a b", r"\P{graph}+", "_", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a_b", 1));
+
+        let text = "a! \n\tあ";
+        let found: Vec<&str> = find_all(text, r"\p{print}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec!["a! ", "あ"]);
+        let (out, n) = replace_all("a\nb", r"\P{print}+", "_", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a_b", 1));
+
+        let text = "a \tb\n";
+        let found: Vec<&str> = find_all(text, r"\p{blank}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec![" \t"]);
+        let (out, n) = replace_all("a \tb", r"\p{blank}+", "_", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a_b", 1));
+        let found: Vec<&str> = find_all(text, r"\P{blank}+", &o, None)
+            .unwrap()
+            .iter()
+            .map(|m| &text[m.start..m.end])
+            .collect();
+        assert_eq!(found, vec!["a", "b\n"]);
     }
 
     #[test]
@@ -4015,6 +4359,89 @@ mod tests {
         .unwrap();
         assert_eq!(result.total, 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[a]\n[b]\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_and_replace_in_files_support_boost_classes_numeric_g_and_extended_comments() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-boost-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        let opts = SearchOptions {
+            regex: true,
+            match_case: true,
+            ..SearchOptions::default()
+        };
+
+        std::fs::write(&path, "ab_1 あ!\n").unwrap();
+        let found = find_in_files(&dir, r"\p{word}+", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"\p{word}+",
+            "W",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "W W!\n");
+
+        std::fs::write(&path, "aa0 bb0\n").unwrap();
+        let found = find_in_files(&dir, r"([a-z])\g{1}0", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"([a-z])\g{1}0",
+            "[$1]",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[a] [b]\n");
+
+        std::fs::write(&path, "aa bb\n").unwrap();
+        let pattern = "(?x)([a-z]) # (b)\n\\g{-1}";
+        let found = find_in_files(&dir, pattern, &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            pattern,
+            "X",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "X X\n");
+
+        std::fs::write(&path, "aあ\nbあ\n").unwrap();
+        let found = find_in_files(&dir, r"(?|(a)|(b))[あ]", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"(?|(a)|(b))[あ]",
+            "$1",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a\nb\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
