@@ -335,11 +335,13 @@ pub struct UdlDef {
 /// line. Per-entry ownership is preserved: by default whitespace-separated
 /// tokens in a slot are separate entries (matching legacy forms), while a
 /// comma (`A, B`) separates entries and `+` (`A + B`) groups alternative
-/// candidates inside one entry. `EOL` after an entry (or as an alternative in
-/// an extended entry) sets that entry's EOL flag. Tokens containing `+` or `,`
-/// (as well as `|`, `;` or `"`) are double-quoted. Unchanged groups keep their
-/// original XML entries exactly. Prefix lists `Keywords1`..`Keywords8`
-/// separated by whitespace or commas.
+/// candidates inside one entry. An empty placeholder entry is written `""`
+/// (the form never emits leading or trailing commas), and groups containing
+/// only empty placeholders are omitted. `EOL` after an entry (or as an
+/// alternative in an extended entry) sets that entry's EOL flag. Tokens
+/// containing `+` or `,` (as well as `|`, `;` or `"`) are double-quoted.
+/// Unchanged groups keep their original XML entries exactly. Prefix lists
+/// `Keywords1`..`Keywords8` separated by whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
     pub keywords2: String,
@@ -942,6 +944,7 @@ fn split_udl_quoted_parts(input: &str, separator: char) -> Result<Vec<String>, U
 }
 
 /// Tokenize one delimiter slot, honoring `"..."` quotes and `""` escapes.
+/// An explicit `""` token produces an empty placeholder token.
 fn parse_udl_delimiter_slot_tokens(input: &str) -> Result<Vec<String>, UdlFieldError> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -965,9 +968,6 @@ fn parse_udl_delimiter_slot_tokens(input: &str) -> Result<Vec<String>, UdlFieldE
             in_token = true;
         } else if c.is_whitespace() {
             if in_token {
-                if current.is_empty() {
-                    return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
-                }
                 tokens.push(std::mem::take(&mut current));
                 in_token = false;
             }
@@ -983,9 +983,6 @@ fn parse_udl_delimiter_slot_tokens(input: &str) -> Result<Vec<String>, UdlFieldE
         ));
     }
     if in_token {
-        if current.is_empty() {
-            return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
-        }
         tokens.push(current);
     }
     Ok(tokens)
@@ -1064,13 +1061,16 @@ fn validate_udl_delimiter_token(token: &str) -> Result<(), UdlFieldError> {
 }
 
 /// Parse all whitespace- or `+`-separated alternative tokens of one entry.
+/// An explicit `""` token denotes an empty (placeholder) entry.
 fn parse_extended_delimiter_entry_tokens(
     segment: &str,
 ) -> Result<(Vec<String>, bool), UdlFieldError> {
     let mut tokens = Vec::new();
     for part in split_udl_delimiter_separator(segment, '+')? {
         for token in parse_udl_delimiter_slot_tokens(&part)? {
-            validate_udl_delimiter_token(&token)?;
+            if !token.is_empty() {
+                validate_udl_delimiter_token(&token)?;
+            }
             tokens.push(token);
         }
     }
@@ -1082,6 +1082,12 @@ fn parse_extended_delimiter_entry_tokens(
         } else {
             candidates.push(token);
         }
+    }
+    if candidates.iter().any(String::is_empty) {
+        if candidates.len() > 1 {
+            return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
+        }
+        return Ok((Vec::new(), at_eol));
     }
     if candidates.len() > 1 && candidates.iter().any(|token| token.contains("))")) {
         return Err(UdlFieldError::new(
@@ -1120,6 +1126,10 @@ fn parse_udl_delimiter_slot_entries(
     let tokens = parse_udl_delimiter_slot_tokens(input)?;
     let mut entries: Vec<(Vec<String>, bool)> = Vec::new();
     for token in tokens {
+        if token.is_empty() {
+            entries.push((Vec::new(), false));
+            continue;
+        }
         validate_udl_delimiter_token(&token)?;
         if token == "EOL" {
             if let Some(last) = entries.last_mut() {
@@ -1259,12 +1269,18 @@ fn format_udl_delimiter_token(token: &str) -> String {
 }
 
 fn format_udl_delimiter_slot(entries: &[(Vec<String>, bool)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
     let needs_extended = entries.iter().any(|(tokens, _)| tokens.len() > 1)
         || (entries.len() > 1 && entries.iter().any(|(tokens, _)| tokens.is_empty()));
     if needs_extended {
         entries
             .iter()
             .map(|(tokens, at_eol)| {
+                if tokens.is_empty() && !*at_eol {
+                    return "\"\"".to_string();
+                }
                 let mut parts: Vec<String> = tokens
                     .iter()
                     .map(|token| format_udl_delimiter_token(token))
@@ -1276,6 +1292,8 @@ fn format_udl_delimiter_slot(entries: &[(Vec<String>, bool)]) -> String {
             })
             .collect::<Vec<_>>()
             .join(", ")
+    } else if entries.len() == 1 && entries[0].0.is_empty() && !entries[0].1 {
+        "\"\"".to_string()
     } else {
         let mut parts = Vec::new();
         for (tokens, at_eol) in entries {
@@ -1289,13 +1307,20 @@ fn format_udl_delimiter_slot(entries: &[(Vec<String>, bool)]) -> String {
 }
 
 /// Render modeled delimiter entries as `N: open | escape | close` groups.
+/// Empty placeholder entries are rendered as explicit `""` entries; groups
+/// consisting only of empty placeholders are omitted.
 pub fn format_udl_delimiter_groups(entries: &[UdlDelimiterEntry]) -> String {
     let mut groups: Vec<String> = Vec::new();
     for group in 0..8 {
         let opens = delimiter_slot_entries(entries, group, 0);
         let escapes = delimiter_slot_entries(entries, group, 1);
         let closes = delimiter_slot_entries(entries, group, 2);
-        if opens.is_empty() && escapes.is_empty() && closes.is_empty() {
+        let has_content = opens
+            .iter()
+            .chain(&escapes)
+            .chain(&closes)
+            .any(|(tokens, at_eol)| !tokens.is_empty() || *at_eol);
+        if !has_content {
             continue;
         }
         groups.push(format!(
@@ -1965,6 +1990,7 @@ impl UdlDef {
         let mut seen_line = false;
         let mut continue_used = 0usize;
         let mut close_used = 0usize;
+        let mut first_nonempty_close: Option<usize> = None;
         let mut seen_block_start = false;
         let mut seen_block_end = false;
         for marker in &self.preserved_xml.comments_markers {
@@ -1988,6 +2014,9 @@ impl UdlDef {
                 }
                 UdlCommentMarker::LineClose(_) => {
                     if let Some(value) = close_values.get(close_used) {
+                        if !value.trim().is_empty() && first_nonempty_close.is_none() {
+                            first_nonempty_close = Some(tokens.len());
+                        }
                         tokens.push(format!("02{value}"));
                         close_used += 1;
                     }
@@ -2025,26 +2054,11 @@ impl UdlDef {
         for value in continue_values.iter().skip(continue_used) {
             tokens.push(format!("01{value}"));
         }
-        if close_used < close_values.len() {
-            // A non-empty 02 alone is ambiguous with a legacy block opener
-            // (`02/*`); emit the bare 02 placeholder when no other emitted
-            // marker marks the output as upstream so a re-parse keeps `close`
-            // as a line closer.
-            let has_continue_signal = continue_values.iter().any(|marker| !marker.is_empty());
-            let has_block_signal = self
-                .comment_start
-                .as_deref()
-                .is_some_and(|marker| !marker.is_empty())
-                && self
-                    .comment_end
-                    .as_deref()
-                    .is_some_and(|marker| !marker.is_empty());
-            if close_used == 0 && !has_continue_signal && !has_block_signal {
-                tokens.push("02".to_string());
+        for value in close_values.iter().skip(close_used) {
+            if !value.trim().is_empty() && first_nonempty_close.is_none() {
+                first_nonempty_close = Some(tokens.len());
             }
-            for value in close_values.iter().skip(close_used) {
-                tokens.push(format!("02{value}"));
-            }
+            tokens.push(format!("02{value}"));
         }
         let start_code = if upstream { "03" } else { "02" };
         let end_code = if upstream { "04" } else { "03" };
@@ -2053,6 +2067,16 @@ impl UdlDef {
         }
         if !seen_block_end && let Some(end) = &self.comment_end {
             tokens.push(format!("{end_code}{end}"));
+        }
+        // A non-empty 02 line closer alone is ambiguous with a legacy block
+        // opener (`02/*`); emit the bare 02 placeholder before the first close
+        // marker when the emitted tokens lack any other upstream signal
+        // (non-empty 01, bare/EOL 02, or a 03/04 pair) so a re-parse keeps
+        // `close` as a line closer.
+        if let Some(index) = first_nonempty_close
+            && !comments_use_upstream_codes(&tokens.join(" "))
+        {
+            tokens.insert(index, "02".to_string());
         }
         tokens.join(" ")
     }
@@ -4230,15 +4254,35 @@ fn delimiter_slot_entries(
 }
 
 /// Compare one delimiter group including per-entry pairing, candidate tokens
-/// and EOL ownership. Unchanged groups keep their original XML entries.
+/// and EOL ownership. Unchanged groups keep their original XML entries, and
+/// groups holding only empty placeholder entries equal an absent group.
 fn delimiter_spec_group_eq(left: &UdlDelimiterSpec, right: &UdlDelimiterSpec) -> bool {
+    let left_entries: Vec<&UdlDelimiterEntrySpec> = left
+        .entries
+        .iter()
+        .filter(|entry| !delimiter_entry_spec_is_empty(entry))
+        .collect();
+    let right_entries: Vec<&UdlDelimiterEntrySpec> = right
+        .entries
+        .iter()
+        .filter(|entry| !delimiter_entry_spec_is_empty(entry))
+        .collect();
     left.open == right.open
         && left.escape == right.escape
         && left.close == right.close
         && left.open_at_eol == right.open_at_eol
         && left.escape_at_eol == right.escape_at_eol
         && left.close_at_eol == right.close_at_eol
-        && left.entries == right.entries
+        && left_entries == right_entries
+}
+
+fn delimiter_entry_spec_is_empty(entry: &UdlDelimiterEntrySpec) -> bool {
+    entry.open.is_empty()
+        && entry.escape.is_empty()
+        && entry.close.is_empty()
+        && !entry.open_at_eol
+        && !entry.escape_at_eol
+        && !entry.close_at_eol
 }
 
 fn delimiter_specs_from_entries(entries: &[UdlDelimiterEntry]) -> [UdlDelimiterSpec; 8] {
@@ -7620,6 +7664,94 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(eol_reparsed.delimiter_specs(), eol_specs);
+    }
+
+    #[test]
+    fn delimiter_empty_placeholder_entries_roundtrip_and_preserve_xml() {
+        let xml = r#"<NotepadPlus><UserLang name="EmptyEntry" ext="epe">
+            <KeywordLists>
+                <Keywords name="Delimiters">00 00C 01\ 02] 06 07 08 09 10 11</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        let original_delimiters = def.delimiters.clone();
+        assert!(
+            original_delimiters
+                .iter()
+                .any(|entry| entry.code == 0 && entry.raw.is_empty())
+        );
+
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.delimiters, r#"1: "", C | \ | ]"#);
+        assert!(!form.delimiters.starts_with(','));
+        assert!(!form.delimiters.contains(", |"));
+        assert!(!form.delimiters.contains("3:"));
+
+        // Form round-trip keeps the empty placeholder and never turns the
+        // separator into a comma delimiter token.
+        let parsed = parse_udl_delimiter_groups(&form.delimiters).unwrap();
+        assert_eq!(
+            parser_group_entries(&parsed, 0),
+            parser_group_entries(&original_delimiters, 0)
+        );
+        assert!(!parsed.iter().any(|entry| entry.raw == ","));
+
+        // Re-applying the unchanged form keeps the exact original XML entries
+        // (including placeholder-only groups outside the formatted range).
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged.delimiters, original_delimiters);
+        assert_eq!(unchanged, def);
+        assert_eq!(unchanged.to_xml(), def.to_xml());
+
+        // Editing one group still handles `""` and keeps untouched
+        // placeholder-only groups intact.
+        let mut edited_form = form.clone();
+        edited_form.delimiters = r#"1: "", C | \ | )"#.to_string();
+        let mut edited = def.clone();
+        edited_form.apply_to(&mut edited).unwrap();
+        let edited_specs = edited.delimiter_specs();
+        assert_eq!(edited_specs[0].entries.len(), 2);
+        assert!(edited_specs[0].entries[0].open.is_empty());
+        assert_eq!(edited_specs[0].entries[1].close, vec![")"]);
+        assert!(!edited.delimiters.iter().any(|entry| entry.raw == ","));
+        assert!(
+            edited
+                .delimiters
+                .iter()
+                .any(|entry| entry.code == 6 && entry.raw.is_empty())
+        );
+        let reparsed = UdlDef::parse_strict(&edited.to_xml()).unwrap().remove(0);
+        assert_eq!(reparsed.delimiter_specs(), edited_specs);
+    }
+
+    fn parser_group_entries(entries: &[UdlDelimiterEntry], group: u8) -> Vec<UdlDelimiterEntry> {
+        entries
+            .iter()
+            .filter(|entry| entry.code / 3 == group)
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn comment_line_close_without_upstream_signal_emits_bare_02_placeholder() {
+        let xml = r#"<NotepadPlus><UserLang name="CloseOnlyAfterEdit" ext="cca">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01\ 02!</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert!(def.preserved_xml.comments_upstream_codes);
+        def.set_comment_line_continue(None);
+        def.set_comment_line_closes(vec!["!".to_string(), "?".to_string()]);
+        let saved = def.to_xml();
+        assert!(saved.contains("00# 02 02! 02?"), "{saved}");
+        let reparsed = UdlDef::parse_strict(&saved).unwrap().remove(0);
+        assert!(reparsed.preserved_xml.comments_upstream_codes);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("#"));
+        assert_eq!(reparsed.comment_line_continue, None);
+        assert_eq!(reparsed.comment_line_closes(), vec!["!", "?"]);
+        assert_eq!(reparsed.to_xml(), saved);
     }
 
     #[test]
