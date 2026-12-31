@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 3887e1e50472eeb5d13cb9b0059fe0c4288ba90f -->
+<!-- hash: d4192251a94535e9301af2f2f2664681e5e12922 -->
 
 ## todo
 
@@ -23,7 +23,6 @@
 
 ## in_progress
 
-- [ ] `  #114.104` レビュー修正: クリップボード HTML 制御文字と docs 整合
 - [ ] `  #114.105` Markdown TeX 残差: 省略可能引数付きマクロ定義の展開
 - [ ] `  #114.106` PDF 残差: CFF1 サブセット化・CFF2/可変 CFF の扱い調査と実装判断
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
@@ -642,6 +641,8 @@
   > クリップボード HTML/RTF メタデータ付与と GPUI 制約文書化を main へ統合 commit: 4d5149a
 - [x] `  #114.103` レビュー修正: README schema 版数・hot_exit 移行方針・Makefile undefine COW
   > README schema 版数更新・hot_exit 移行方針明記・Makefile undefine COW 修正を main へ統合 commit: c7c9611
+- [x] `  #114.104` レビュー修正: クリップボード HTML 制御文字と docs 整合
+  > クリップボード HTML 制御文字サニタイズと docs 整合を main へ統合 commit: 6f5e7b1
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
