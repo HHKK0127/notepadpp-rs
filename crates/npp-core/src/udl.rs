@@ -1907,7 +1907,11 @@ fn render_modeled_inline_content(children: &[UdlInlineChild], model_text: &str) 
             original_text.push_str(text);
         }
     }
-    if original_text.trim() == model_text.trim() {
+    // Compare whitespace-separated tokens so newlines or repeated spaces in
+    // the original layout are not mistaken for a model edit. Without this an
+    // unchanged `<Keywords>` list containing an unmodeled child would have the
+    // newline before it collapsed and the text reinserted out of order.
+    if inline_text_matches(&original_text, model_text) {
         return render_inline_children_exact(children);
     }
     let mut out = String::new();
@@ -1930,6 +1934,11 @@ fn render_modeled_inline_content(children: &[UdlInlineChild], model_text: &str) 
         out.push_str(&xml_escape(model_text));
     }
     out
+}
+
+/// Whether two inline model text values differ only in whitespace layout.
+fn inline_text_matches(original: &str, model: &str) -> bool {
+    original.split_whitespace().eq(model.split_whitespace())
 }
 
 /// Serialize several definitions into one valid `userDefineLang.xml` document.
@@ -5027,6 +5036,89 @@ mod tests {
         assert_eq!(
             reparsed.preserved_xml.comments_children,
             def.preserved_xml.comments_children
+        );
+    }
+
+    const WHITESPACE_INLINE_CHILDREN_XML: &str = r#"<NotepadPlus><UserLang name="WhitespaceKids" ext="wsk">
+        <Settings><Global caseIgnored="no" /></Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00#
+<FirstNote/>01  <SecondNote/>02/* 03*/</Keywords>
+            <Keywords name="Operators">
++  <OperatorNote/> =</Keywords>
+            <Keywords name="Delimiters">00[
+  <DelimiterNote/>01]</Keywords>
+            <Keywords name="Keywords1">alpha
+<NestedNote/>  beta</Keywords>
+        </KeywordLists>
+        <Styles><WordsStyle name="DEFAULT" /></Styles>
+    </UserLang></NotepadPlus>"#;
+
+    #[test]
+    fn multiline_and_spaced_inline_children_keep_unedited_order() {
+        let def = UdlDef::parse_strict(WHITESPACE_INLINE_CHILDREN_XML)
+            .unwrap()
+            .remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("/*"));
+        assert_eq!(def.comment_end.as_deref(), Some("*/"));
+        assert_eq!(def.operators1, vec!["+", "="]);
+        assert_eq!(
+            def.keyword_class("Keywords1").as_deref(),
+            Some("alpha\n  beta")
+        );
+        let xml_out = def.to_xml();
+        for interior in [
+            "00#\n<FirstNote/>01  <SecondNote/>02/* 03*/",
+            "\n+  <OperatorNote/> =",
+            "00[\n  <DelimiterNote/>01]",
+            "alpha\n<NestedNote/>  beta",
+        ] {
+            assert!(
+                xml_out.contains(interior),
+                "missing {interior:?} in:\n{xml_out}"
+            );
+        }
+        assert_eq!(UdlDef::parse_strict(&xml_out).unwrap(), vec![def]);
+    }
+
+    #[test]
+    fn edited_inline_children_update_model_and_keep_raw_order() {
+        let mut def = UdlDef::parse_strict(WHITESPACE_INLINE_CHILDREN_XML)
+            .unwrap()
+            .remove(0);
+        def.comment_line = Some("//".to_string());
+        def.operators1 = vec!["+".to_string(), "=>".to_string()];
+        def.delimiters = vec![
+            UdlDelimiterEntry {
+                code: 0,
+                raw: "{".to_string(),
+            },
+            UdlDelimiterEntry {
+                code: 1,
+                raw: "}".to_string(),
+            },
+        ];
+        def.set_keyword_class("Keywords1", "omega sigma");
+        let xml_out = def.to_xml();
+        for expected in [
+            "name=\"Comments\">00// 01 02/* 03*/<FirstNote/><SecondNote/></Keywords>",
+            "name=\"Operators\">+ =&gt;<OperatorNote/></Keywords>",
+            "name=\"Delimiters\">00{ 01}<DelimiterNote/></Keywords>",
+            "name=\"Keywords1\">omega sigma<NestedNote/></Keywords>",
+        ] {
+            assert!(
+                xml_out.contains(expected),
+                "missing {expected:?} in:\n{xml_out}"
+            );
+        }
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line.as_deref(), Some("//"));
+        assert_eq!(reparsed.operators1, vec!["+", "=>"]);
+        assert_eq!(reparsed.delimiters, def.delimiters);
+        assert_eq!(
+            reparsed.keyword_class("Keywords1").as_deref(),
+            Some("omega sigma")
         );
     }
 
