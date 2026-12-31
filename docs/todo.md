@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 3cd64c1617a8507389e4ca8a3a1d650ed9b4074e -->
+<!-- hash: 52b068b2aeabab36c14e806f298233e52856aa67 -->
 
 ## todo
 
@@ -14,7 +14,6 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.090` Markdown TeX 数式残差の正規化拡張
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.059` レクサー残差: Makefile .RECIPEPREFIX/define 継続と Tcl コメント内 \# 数値
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -742,6 +741,8 @@
   > Markdown ソースレクサー拡充を main へ統合 commit: ce67963
 - [x] `#115.1.058` Markdown ソースレクサー残差（インデントコード・複数行 HTML タグ）対応
   > Markdown ソース残差対応を main へ統合 commit: f6ea7ed
+- [x] `#115.1.059` レクサー残差: Makefile .RECIPEPREFIX/define 継続と Tcl コメント内 \# 数値
+  > Makefile .RECIPEPREFIX/define 継続と Tcl コメント内 \# 数値挙動を main へ統合 commit: ce61af0
 - [x] `#115.1.060` UDL 残差: 複数部キーワード \v/\b と forcePureLC 解釈
   > UDL 複数部キーワードと forcePureLC 解釈を main へ統合 commit: 62b7ee1
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
