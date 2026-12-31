@@ -198,6 +198,7 @@ pub struct UdlXmlExtras {
     global_attrs: Vec<UdlXmlAttr>,
     global_children: Vec<String>,
     global_has_decimal_separator: bool,
+    global_has_force_pure_lc: bool,
     prefix_attrs: Vec<UdlXmlAttr>,
     prefix_original: Option<[bool; 8]>,
     keyword_lists_attrs: Vec<UdlXmlAttr>,
@@ -249,6 +250,9 @@ pub struct UdlDef {
     pub delimiters: Vec<UdlDelimiterEntry>,
     /// `<Global decimalSeparator>` (`0` dot, `1` comma, `2` both).
     pub decimal_separator: u8,
+    /// `<Global forcePureLC>` (`0` anywhere, `1` start of line, `2` after
+    /// whitespace only).
+    pub force_pure_lc: u8,
     /// `<Prefix Keywords1="yes" …>` flags (index 0 = `Keywords1`).
     pub keyword_prefix: [bool; 8],
     /// Unmodeled XML attributes/elements preserved across edits.
@@ -405,28 +409,277 @@ impl UdlVocabularyForm {
     }
 }
 
+/// Separator between parts of a multi-part UDL keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UdlKeywordSeparator {
+    /// `\v` / double-quoted phrase: spaces, tabs and newlines.
+    Whitespace,
+    /// `\b` / single-quoted phrase: spaces and tabs, but no newlines.
+    Horizontal,
+}
+
+/// One parsed entry of a UDL keyword class. Single-part entries hold one
+/// `parts` element and no separators.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UdlKeywordPattern {
+    pub parts: Vec<String>,
+    pub separators: Vec<UdlKeywordSeparator>,
+}
+
+impl UdlKeywordPattern {
+    pub(crate) fn is_multipart(&self) -> bool {
+        self.parts.len() > 1
+    }
+}
+
+/// Split a keyword class into raw tokens without splitting inside double or
+/// single quoted phrases (and keeping backslash escapes intact). Actual VT
+/// (`\u{000B}`) and BS (`\u{0008}`) are kept inside the token so they can act
+/// as multi-part separators rather than token boundaries.
+fn split_udl_keyword_raw_tokens(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\'
+            && let Some(&next) = chars.get(i + 1)
+        {
+            token.push(c);
+            token.push(next);
+            i += 2;
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            token.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                quote = Some(c);
+                token.push(c);
+                i += 1;
+            }
+            '\u{000B}' | '\u{0008}' => {
+                token.push(c);
+                i += 1;
+            }
+            c if c.is_whitespace() => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+                i += 1;
+            }
+            _ => {
+                token.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// Parse the raw entries of a UDL keyword class using the upstream
+/// `ScintillaEditView` quote syntax (`"else if"` -> `else\vif`, `'else if'`
+/// -> `else\bif`, `\"`/`\'`/`\\` escapes), and also accept explicit
+/// `\v`/`\b` escapes and actual VT/BS characters.
+pub(crate) fn parse_udl_keyword_patterns(raw: &str) -> Vec<UdlKeywordPattern> {
+    split_udl_keyword_raw_tokens(raw)
+        .iter()
+        .filter_map(|token| parse_udl_keyword_pattern(token))
+        .collect()
+}
+
+fn parse_udl_keyword_pattern(token: &str) -> Option<UdlKeywordPattern> {
+    let chars: Vec<char> = token.chars().collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut separators: Vec<UdlKeywordSeparator> = Vec::new();
+    let mut current = String::new();
+    let mut pending_sep: Option<UdlKeywordSeparator> = None;
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+
+    let push_char = |ch: char,
+                     parts: &mut Vec<String>,
+                     separators: &mut Vec<UdlKeywordSeparator>,
+                     current: &mut String,
+                     pending_sep: &mut Option<UdlKeywordSeparator>| {
+        if current.is_empty()
+            && !parts.is_empty()
+            && let Some(sep) = pending_sep.take()
+        {
+            separators.push(sep);
+        }
+        current.push(ch);
+    };
+    let record_sep = |sep: UdlKeywordSeparator,
+                      parts: &mut Vec<String>,
+                      current: &mut String,
+                      pending_sep: &mut Option<UdlKeywordSeparator>| {
+        if !current.is_empty() {
+            parts.push(std::mem::take(current));
+            *pending_sep = Some(sep);
+        } else if !parts.is_empty() && pending_sep.is_none() {
+            *pending_sep = Some(sep);
+        }
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\'
+            && let Some(&next) = chars.get(i + 1)
+        {
+            match next {
+                'v' => {
+                    record_sep(
+                        UdlKeywordSeparator::Whitespace,
+                        &mut parts,
+                        &mut current,
+                        &mut pending_sep,
+                    );
+                    i += 2;
+                    continue;
+                }
+                'b' => {
+                    record_sep(
+                        UdlKeywordSeparator::Horizontal,
+                        &mut parts,
+                        &mut current,
+                        &mut pending_sep,
+                    );
+                    i += 2;
+                    continue;
+                }
+                '\\' | '"' | '\'' => {
+                    push_char(
+                        next,
+                        &mut parts,
+                        &mut separators,
+                        &mut current,
+                        &mut pending_sep,
+                    );
+                    i += 2;
+                    continue;
+                }
+                _ => {
+                    push_char(
+                        '\\',
+                        &mut parts,
+                        &mut separators,
+                        &mut current,
+                        &mut pending_sep,
+                    );
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        match c {
+            '"' | '\'' => {
+                if quote == Some(c) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(c);
+                } else {
+                    push_char(
+                        c,
+                        &mut parts,
+                        &mut separators,
+                        &mut current,
+                        &mut pending_sep,
+                    );
+                }
+                i += 1;
+            }
+            c if quote.is_some() && c.is_whitespace() => {
+                let sep = if quote == Some('"') {
+                    UdlKeywordSeparator::Whitespace
+                } else {
+                    UdlKeywordSeparator::Horizontal
+                };
+                record_sep(sep, &mut parts, &mut current, &mut pending_sep);
+                i += 1;
+            }
+            '\u{000B}' => {
+                record_sep(
+                    UdlKeywordSeparator::Whitespace,
+                    &mut parts,
+                    &mut current,
+                    &mut pending_sep,
+                );
+                i += 1;
+            }
+            '\u{0008}' => {
+                record_sep(
+                    UdlKeywordSeparator::Horizontal,
+                    &mut parts,
+                    &mut current,
+                    &mut pending_sep,
+                );
+                i += 1;
+            }
+            _ => {
+                push_char(
+                    c,
+                    &mut parts,
+                    &mut separators,
+                    &mut current,
+                    &mut pending_sep,
+                );
+                i += 1;
+            }
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    // A separator is only kept when a following part consumed it; keep the
+    // invariant `separators.len() == parts.len() - 1`.
+    separators.truncate(parts.len().saturating_sub(1));
+    Some(UdlKeywordPattern { parts, separators })
+}
+
 /// Format a keyword class as whitespace-separated words for the form.
 fn format_udl_keyword_words(words: Option<String>) -> String {
     words
-        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|text| split_udl_keyword_raw_tokens(&text).join(" "))
         .unwrap_or_default()
 }
 
 /// Parse one keyword class field as whitespace-separated words, rejecting
-/// duplicates and control characters.
+/// duplicates and control characters. Quoted multi-part keyword phrases stay
+/// one form token.
 pub fn parse_udl_keyword_words(
     field: &'static str,
     raw: &str,
 ) -> Result<Vec<String>, UdlFieldError> {
-    let tokens = parse_udl_token_list(field, raw)?;
-    if let Some(token) = tokens
-        .iter()
-        .find(|token| token.chars().any(char::is_control))
-    {
-        return Err(UdlFieldError::new(
-            field,
-            format!("keyword \"{token}\" contains control characters"),
-        ));
+    let mut tokens: Vec<String> = Vec::new();
+    for token in split_udl_keyword_raw_tokens(raw) {
+        if tokens.iter().any(|existing| existing == &token) {
+            return Err(UdlFieldError::new(
+                field,
+                format!("duplicate token \"{token}\""),
+            ));
+        }
+        if token.chars().any(char::is_control) {
+            return Err(UdlFieldError::new(
+                field,
+                format!("keyword \"{token}\" contains control characters"),
+            ));
+        }
+        tokens.push(token);
     }
     Ok(tokens)
 }
@@ -435,8 +688,9 @@ pub fn parse_udl_keyword_words(
 /// unchanged form keeps the original XML text and attributes intact.
 fn apply_udl_keyword_words(def: &mut UdlDef, class: &str, words: &[String]) {
     let unchanged = match def.keyword_class(class) {
-        Some(existing) => existing
-            .split_whitespace()
+        Some(existing) => split_udl_keyword_raw_tokens(&existing)
+            .iter()
+            .map(String::as_str)
             .eq(words.iter().map(String::as_str)),
         None => words.is_empty(),
     };
@@ -1142,6 +1396,8 @@ impl UdlDef {
                 || (attr.name == "decimalSeparator"
                     && (self.preserved_xml.global_has_decimal_separator
                         || self.decimal_separator != 0))
+                || (attr.name == "forcePureLC"
+                    && (self.preserved_xml.global_has_force_pure_lc || self.force_pure_lc != 0))
             {
                 continue;
             }
@@ -1149,6 +1405,9 @@ impl UdlDef {
         }
         if self.preserved_xml.global_has_decimal_separator || self.decimal_separator != 0 {
             out.push_str(&format!(" decimalSeparator=\"{}\"", self.decimal_separator));
+        }
+        if self.preserved_xml.global_has_force_pure_lc || self.force_pure_lc != 0 {
+            out.push_str(&format!(" forcePureLC=\"{}\"", self.force_pure_lc));
         }
         if self.preserved_xml.global_children.is_empty() {
             out.push_str(" />\n");
@@ -3185,6 +3444,23 @@ fn parse_global_into(def: &mut UdlDef, e: &quick_xml::events::BytesStart<'_>) {
         && let Ok(value) = attr.value.trim().parse::<u8>()
     {
         def.decimal_separator = value;
+    }
+    def.preserved_xml.global_has_force_pure_lc = def
+        .preserved_xml
+        .global_attrs
+        .iter()
+        .any(|attr| attr.name == "forcePureLC");
+    if let Some(attr) = def
+        .preserved_xml
+        .global_attrs
+        .iter()
+        .find(|attr| attr.name == "forcePureLC")
+    {
+        def.force_pure_lc = match attr.value.trim() {
+            "1" => 1,
+            "2" => 2,
+            _ => 0,
+        };
     }
     def.preserved_xml
         .settings_children
@@ -5866,5 +6142,117 @@ mod tests {
                 Some(style_name)
             );
         }
+    }
+
+    #[test]
+    fn force_pure_lc_and_multipart_keyword_xml_roundtrip() {
+        let xml = r#"<NotepadPlus><UserLang name="Lc" ext="lc" udlVersion="2.1">
+            <Settings><Global caseIgnored="no" forcePureLC="2" customGlobal="g" /></Settings>
+            <KeywordLists>
+                <Keywords name="Keywords1">"else if" 'begin end' else\vif else\bif "say \"hi\" there" plain</Keywords>
+                <Keywords name="Keywords2">"else if" plain</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.force_pure_lc, 2);
+        let raw = def.keyword_class("Keywords1").unwrap();
+        assert_eq!(
+            raw,
+            r#""else if" 'begin end' else\vif else\bif "say \"hi\" there" plain"#
+        );
+        let patterns = parse_udl_keyword_patterns(&raw);
+        assert_eq!(patterns.len(), 6);
+        assert_eq!(patterns[0].parts, vec!["else", "if"]);
+        assert_eq!(
+            patterns[0].separators,
+            vec![UdlKeywordSeparator::Whitespace]
+        );
+        assert_eq!(patterns[1].parts, vec!["begin", "end"]);
+        assert_eq!(
+            patterns[1].separators,
+            vec![UdlKeywordSeparator::Horizontal]
+        );
+        assert_eq!(patterns[2].parts, vec!["else", "if"]);
+        assert_eq!(
+            patterns[2].separators,
+            vec![UdlKeywordSeparator::Whitespace]
+        );
+        assert_eq!(patterns[3].parts, vec!["else", "if"]);
+        assert_eq!(
+            patterns[3].separators,
+            vec![UdlKeywordSeparator::Horizontal]
+        );
+        assert_eq!(patterns[4].parts, vec!["say", "\"hi\"", "there"]);
+        assert_eq!(
+            patterns[4].separators,
+            vec![
+                UdlKeywordSeparator::Whitespace,
+                UdlKeywordSeparator::Whitespace
+            ]
+        );
+        assert_eq!(patterns[5].parts, vec!["plain"]);
+        assert!(patterns[5].separators.is_empty());
+
+        // Actual VT/BS characters act as separators too.
+        let actual = parse_udl_keyword_patterns("one\u{000B}two three\u{0008}four");
+        assert_eq!(actual[0].parts, vec!["one", "two"]);
+        assert_eq!(actual[0].separators, vec![UdlKeywordSeparator::Whitespace]);
+        assert_eq!(actual[1].parts, vec!["three", "four"]);
+        assert_eq!(actual[1].separators, vec![UdlKeywordSeparator::Horizontal]);
+
+        // The form keeps quoted phrases as single tokens and applies them
+        // back without breaking the XML representation.
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, r#""else if" plain"#);
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged, def);
+
+        let mut form = UdlVocabularyForm::from_def(&def);
+        form.keywords2 = r#""else if" plain 'do while'"#.to_string();
+        form.apply_to(&mut def).unwrap();
+        assert_eq!(
+            def.keyword_class("Keywords2").as_deref(),
+            Some(r#""else if" plain 'do while'"#)
+        );
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains("forcePureLC=\"2\""), "{xml_out}");
+        assert!(xml_out.contains("customGlobal=\"g\""), "{xml_out}");
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.force_pure_lc, 2);
+        assert_eq!(
+            reparsed.keyword_class("Keywords1"),
+            def.keyword_class("Keywords1")
+        );
+        assert_eq!(
+            reparsed.keyword_class("Keywords2"),
+            def.keyword_class("Keywords2")
+        );
+        assert_eq!(reparsed.to_xml(), xml_out);
+
+        // forcePureLC presence is preserved for 0/1/2 and absent attributes
+        // stay absent.
+        for value in ["0", "1", "2"] {
+            let xml = format!(
+                "<NotepadPlus><UserLang name=\"P\" ext=\"p\"><Settings><Global caseIgnored=\"no\" forcePureLC=\"{value}\" /></Settings></UserLang></NotepadPlus>"
+            );
+            let def = UdlDef::parse_strict(&xml).unwrap().remove(0);
+            assert_eq!(def.force_pure_lc, value.parse::<u8>().unwrap());
+            let saved = def.to_xml();
+            assert!(
+                saved.contains(&format!("forcePureLC=\"{value}\"")),
+                "{saved}"
+            );
+            let reparsed = UdlDef::parse_strict(&saved).unwrap().remove(0);
+            assert_eq!(reparsed.force_pure_lc, def.force_pure_lc);
+            assert_eq!(reparsed.to_xml(), saved);
+        }
+        let absent = UdlDef::parse_strict(
+            "<NotepadPlus><UserLang name=\"N\" ext=\"n\"><Settings><Global caseIgnored=\"no\" /></Settings></UserLang></NotepadPlus>",
+        )
+        .unwrap()
+        .remove(0);
+        assert_eq!(absent.force_pure_lc, 0);
+        assert!(!absent.to_xml().contains("forcePureLC"));
     }
 }

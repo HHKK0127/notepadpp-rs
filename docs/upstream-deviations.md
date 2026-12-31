@@ -1411,7 +1411,15 @@
   のドット/カンマ/両方）・Delimiters（`00`〜`23` の 8 グループ、エスケープ、`((EOL))` 終端、
   複数行継続、`DELIMITERS1`〜`DELIMITERS8` スタイル）・`<Prefix KeywordsN="yes">` の
   キーワード前方一致を適用する（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`、
-  `TokenKind::Delimiter`）。Delimiters は 8 グループ・エスケープ・EOL 終端・複数行状態
+  `TokenKind::Delimiter`）。`<Global forcePureLC>`（`0`=任意、`1`=行頭のみ、`2`=空白・タブ
+  のみの後）を行コメント開始条件へ反映し、属性の有無と値を書き戻しでも保持する。
+  `<Keywords>` の複数部キーワードは上流 XML の引用句（`"else if"`→`\v` 区切り＝空白/タブ/
+  改行、`'else if'`→`\b` 区切り＝空白/タブのみ）のほか `\v`/`\b` エスケープと実 VT/BS 文字を
+  解釈し、Keywords1〜8 の各スタイル（`KEYWORDS1`〜`KEYWORDS8`）として最長一致で同じ行内の
+  区切りを跨いで認識する。大文字小文字無視、キーワード境界、`<Prefix>` と複数部の併用
+  （一致後に続く空白区切り 1 語をキーワードへ含める）にも対応し、引用句・エスケープを含む
+  元の XML テキストはモデルで保持してラウンドトリップし、Keywords2〜8 の編集フォームでも
+  引用句を 1 トークンとして扱う。Delimiters は 8 グループ・エスケープ・EOL 終端・複数行状態
   （`LexState::udl_delimiter`）を解釈するが、コメント/文字列内へのデリミタ・キーワードの
   入れ子（入れ子フラグ）、`Operators` と `Numbers` の同時最長比較の上流詳細までは再現しない。
   読み込み順は `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
@@ -1491,8 +1499,13 @@
   （prefix1/2 と extras/suffix の厳密な組み合わせ制約、negativePrefix、`fwdEnd` との境界）は
   簡略化している。
 - `fold`（`foldCompact`・`allowFoldOfComments`・フォルダー/折りたたみ用キーワードリスト・
-  `<WordsStyle nesting>` 属性）、`forcePureLC`、`colorStyle` 等は保持のみでレクサー挙動へは
-  反映しない。複数部キーワード（`\v`/`\b` 区切り）は未対応。
+  `<WordsStyle nesting>` 属性）、`colorStyle` 等は保持のみでレクサー挙動へは反映しない。
+  複数部キーワードは行単位レクサーのため改行をまたぐ `\v`（`"..."` 句を複数行に分割した
+  場合）と、上流の完全な後続境界（空白または演算子/コメント/デリミタ等の前方トークンに
+  限定される条件）までは再現せず、同一行内の区切りと「識別子の途中でない」境界で近似する。
+  `<Prefix>` と複数部キーワードの併用は次の空白区切り 1 語をキーワードへ含める簡易近似、
+  `forcePureLC` は行コメント開始条件のみへ反映する（ブロックコメントやデリミタの入れ子
+  判定とは連動しない）。
 - モデル化された要素内の未知属性や未知要素はそのまま書き戻し、破壊的変更を避ける。
   ルート `<NotepadPlus>` の属性・XML 宣言/先頭コメント・ルート直下の外部要素
   （例: `<LexerType>`）・末尾は、ソースファイルのその場更新/削除/リネームで保持する
@@ -1512,6 +1525,9 @@
   パース/保存/round-trip と不正値（重複・範囲外・未終端など）の原子的拒否、空欄クリア、
   Keywords2〜8 の読み込み・編集保存・空欄クリア・重複/制御文字拒否・未変更クラスの原文と
   属性保持・エクスポート/インポートのラウンドトリップ・KEYWORDS2〜8 スタイル解決、
+  複数部キーワード（引用句・`\v`/`\b` エスケープ・実 VT/BS）の解析/フォーム保持/XML
+  ラウンドトリップとレクサーの最長一致・境界・大文字小文字無視・Prefix 併用・クラス別
+  スタイル解決、`forcePureLC` の 0/1/2 解釈・行コメント開始条件・XML ラウンドトリップ、
   PUA キーワード/コメントの公開アクセサ・フォーム・レクサー復号と保存/再読込の整合、
   未解決 `&foo;` と実在 PUA の getter/setter・フォーム経由の未変更/変更ラウンドトリップ、
   strict のコメント/PI/宣言・未モデル要素内・開始/終了タグ/属性名の制御文字拒否、
@@ -1531,11 +1547,12 @@
   （名前・拡張子・Keywords1〜8・コメント・大文字小文字無視・Operators1/2・Numbers 各リスト・
   decimalSeparator・Delimiters グループ・Prefix）。Delimiters/Numbers の入力は
   上流のタブ別エディタではなくテキスト形式。
-- 未モデル XML（折りたたみ・`<WordsStyle nesting>`・`forcePureLC`・`colorStyle` 等）は
+- 未モデル XML（折りたたみ・`<WordsStyle nesting>`・`colorStyle` 等）は
   保持のみで、レクサーや UI へ反映する解釈は行わない。Operators/Numbers/Delimiters・
-  `<Prefix>` は XML から解釈してレクサー・スタイルへ反映し、UDL マネージャのフォームから
-  編集して書き戻しへ反映する。Keywords2〜8 もフォームから編集して書き戻しへ反映する
-  （未変更クラスは原文と属性を保持）。
+  `<Prefix>`・`forcePureLC`・複数部キーワードは XML から解釈してレクサー（とスタイル）へ
+  反映し、UDL マネージャのフォームから編集して書き戻しへ反映するのは
+  Operators/Numbers/Delimiters/Prefix と Keywords2〜8。Keywords2〜8 は未変更クラスの原文と
+  属性を保持する。
 - モデル化した `<Keywords>` / `<WordsStyle>` の直下にネストした未知子要素は保持対象外
   （未知属性は保持する）。
 - ルート直下の外部要素・XML 宣言/先頭コメントの保持はソースファイルのその場更新・削除・

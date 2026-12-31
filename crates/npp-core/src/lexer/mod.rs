@@ -1803,12 +1803,22 @@ impl UdlNumberRules {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
+struct UdlMultipartKeyword {
+    parts: Vec<String>,
+    separators: Vec<crate::udl::UdlKeywordSeparator>,
+    kind: TokenKind,
+    keyword_index: usize,
+}
+
+#[derive(Debug, Clone)]
 struct UdlLexerRules {
     operators: Vec<String>,
     numbers: UdlNumberRules,
     delimiters: [UdlDelimiterRule; 8],
     keyword_prefix: [bool; 8],
+    force_pure_lc: u8,
+    multipart_keywords: Vec<UdlMultipartKeyword>,
 }
 
 impl UdlLexerRules {
@@ -1836,11 +1846,26 @@ impl UdlLexerRules {
             },
             delimiters,
             keyword_prefix: udl.keyword_prefix,
+            force_pure_lc: udl.force_pure_lc,
+            multipart_keywords: Vec::new(),
         }
     }
 
     fn has_operators(&self) -> bool {
         !self.operators.is_empty()
+    }
+}
+
+fn udl_keyword_kind(index: usize) -> TokenKind {
+    match index {
+        0 => TokenKind::Keyword,
+        1 => TokenKind::Keyword2,
+        2 => TokenKind::Type,
+        3 => TokenKind::Type2,
+        4 => TokenKind::Type3,
+        5 => TokenKind::Type4,
+        6 => TokenKind::Type5,
+        _ => TokenKind::Type6,
     }
 }
 
@@ -2143,6 +2168,18 @@ impl Lexer {
             .map(String::as_str)
     }
 
+    /// Whether a UDL line comment may start at `pos` under `forcePureLC`.
+    fn udl_line_comment_allowed(&self, chars: &[char], pos: usize) -> bool {
+        let Some(rules) = self.udl_rules.as_deref() else {
+            return true;
+        };
+        match rules.force_pure_lc {
+            1 => pos == 0,
+            2 => chars[..pos].iter().all(|ch| is_udl_whitespace(*ch)),
+            _ => true,
+        }
+    }
+
     /// Prefix-keyword match for UDL classes with `<Prefix KeywordsN="yes">`.
     fn udl_prefix_keyword_kind(&self, word: &str) -> Option<TokenKind> {
         let rules = self.udl_rules.as_deref()?;
@@ -2188,6 +2225,7 @@ impl Lexer {
     pub fn for_udl(udl: &crate::udl::UdlDef) -> Lexer {
         let case_ignored = udl.case_ignored;
         let mut keyword_sets: [HashSet<String>; 8] = std::array::from_fn(|_| HashSet::new());
+        let mut multipart_keywords = Vec::new();
         for (class, words) in udl.keyword_classes() {
             let lower = class.to_ascii_lowercase();
             let Some(rest) = lower.strip_prefix("keywords") else {
@@ -2199,13 +2237,22 @@ impl Lexer {
             if !(1..=8).contains(&index) {
                 continue;
             }
-            for word in words.split_whitespace() {
-                let word = if case_ignored {
-                    word.to_ascii_lowercase()
-                } else {
-                    word.to_string()
-                };
-                keyword_sets[index - 1].insert(word);
+            for pattern in crate::udl::parse_udl_keyword_patterns(&words) {
+                if pattern.is_multipart() {
+                    multipart_keywords.push(UdlMultipartKeyword {
+                        parts: pattern.parts,
+                        separators: pattern.separators,
+                        kind: udl_keyword_kind(index - 1),
+                        keyword_index: index - 1,
+                    });
+                } else if let Some(word) = pattern.parts.first() {
+                    let word = if case_ignored {
+                        word.to_ascii_lowercase()
+                    } else {
+                        word.clone()
+                    };
+                    keyword_sets[index - 1].insert(word);
+                }
             }
         }
         let [
@@ -2218,6 +2265,8 @@ impl Lexer {
             types5,
             types6,
         ] = keyword_sets;
+        let mut udl_rules = UdlLexerRules::from_udl(udl);
+        udl_rules.multipart_keywords = multipart_keywords;
         Lexer {
             kind: LexerKind::CLike,
             keywords,
@@ -2274,7 +2323,7 @@ impl Lexer {
             verilog_update_preprocessor: false,
             verilog_port_styling: false,
             verilog_allupper_keywords: false,
-            udl_rules: Some(Box::new(UdlLexerRules::from_udl(udl))),
+            udl_rules: Some(Box::new(udl_rules)),
         }
     }
 
@@ -2940,7 +2989,7 @@ impl Lexer {
                 && !cl.is_empty()
             {
                 let doc_marker = cl.clone() + &cl.chars().last().unwrap().to_string();
-                if starts_with(&chars, i, &doc_marker) {
+                if self.udl_line_comment_allowed(&chars, i) && starts_with(&chars, i, &doc_marker) {
                     tokens.push(Token::new(i, n, TokenKind::CommentDoc));
                     if self.kind == LexerKind::Python {
                         python_line_comment = true;
@@ -2999,6 +3048,7 @@ impl Lexer {
             // Line comment.
             if let Some(cl) = &self.comment_line
                 && !cl.is_empty()
+                && self.udl_line_comment_allowed(&chars, i)
                 && starts_with(&chars, i, cl)
             {
                 tokens.push(Token::new(i, n, TokenKind::CommentLine));
@@ -3422,6 +3472,16 @@ impl Lexer {
                     .get(i + 1)
                     .is_some_and(|ch| is_ident_start(*ch) || *ch == '.');
             if is_ident_start(c) || dot_ident_start {
+                if let Some(rules) = self.udl_rules.as_deref()
+                    && !rules.multipart_keywords.is_empty()
+                    && let Some((end, kind)) =
+                        match_udl_multipart_keyword(&chars, i, rules, self.case_ignored)
+                {
+                    tokens.push(Token::new(i, end, kind));
+                    prev_value = false;
+                    i = end;
+                    continue;
+                }
                 // A Perl quote-like operator followed directly by a delimiter
                 // must stop before the legacy `'` package separator (e.g.
                 // `q'foo'` is the q operator, not package `q::foo`).
@@ -13940,6 +14000,90 @@ fn token_matches(chars: &[char], pos: usize, token: &str, ignore_case: bool) -> 
     true
 }
 
+fn is_udl_whitespace(ch: char) -> bool {
+    let code = ch as u32;
+    code > 0 && code < 0x21
+}
+
+fn match_udl_multipart_keyword(
+    chars: &[char],
+    start: usize,
+    rules: &UdlLexerRules,
+    ignore_case: bool,
+) -> Option<(usize, TokenKind)> {
+    let n = chars.len();
+    let mut best: Option<(usize, TokenKind)> = None;
+    for keyword in &rules.multipart_keywords {
+        let Some(first) = keyword.parts.first() else {
+            continue;
+        };
+        if !token_matches(chars, start, first, ignore_case) {
+            continue;
+        }
+        let mut pos = start + first.chars().count();
+        let mut matched = true;
+        for (index, separator) in keyword.separators.iter().enumerate() {
+            let before = pos;
+            match separator {
+                crate::udl::UdlKeywordSeparator::Whitespace => {
+                    while pos < n && is_udl_whitespace(chars[pos]) {
+                        pos += 1;
+                    }
+                }
+                crate::udl::UdlKeywordSeparator::Horizontal => {
+                    while pos < n && matches!(chars[pos], ' ' | '\t') {
+                        pos += 1;
+                    }
+                }
+            }
+            if pos == before {
+                matched = false;
+                break;
+            }
+            let Some(part) = keyword.parts.get(index + 1) else {
+                matched = false;
+                break;
+            };
+            if !token_matches(chars, pos, part, ignore_case) {
+                matched = false;
+                break;
+            }
+            pos += part.chars().count();
+        }
+        if !matched {
+            continue;
+        }
+        if pos < n && is_ident_continue(chars[pos]) {
+            continue;
+        }
+        let mut end = pos;
+        if rules
+            .keyword_prefix
+            .get(keyword.keyword_index)
+            .copied()
+            .unwrap_or(false)
+        {
+            let mut next = pos;
+            while next < n && is_udl_whitespace(chars[next]) {
+                next += 1;
+            }
+            if next > pos && next < n {
+                let word_start = next;
+                while next < n && !is_udl_whitespace(chars[next]) {
+                    next += 1;
+                }
+                if next > word_start {
+                    end = next;
+                }
+            }
+        }
+        if best.is_none_or(|(best_end, _)| end > best_end) {
+            best = Some((end, keyword.kind));
+        }
+    }
+    best
+}
+
 fn match_udl_token(
     tokens: &[String],
     chars: &[char],
@@ -22545,6 +22689,139 @@ mod tests {
         assert!(tokens.contains(&(TokenKind::Operator, "+".to_string())));
         // `*` is not listed in Operators1 for this UDL.
         assert!(!tokens.contains(&(TokenKind::Operator, "*".to_string())));
+    }
+
+    #[test]
+    fn udl_multipart_keywords_match_longest_with_boundaries_and_classes() {
+        let xml = r#"<NotepadPlus><UserLang name="Multi" ext="mul">
+            <Settings><Global caseIgnored="yes" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00//</Keywords>
+                <Keywords name="Keywords1">"else if" plain</Keywords>
+                <Keywords name="Keywords2">'begin end' begin end</Keywords>
+                <Keywords name="Keywords3">alpha\vbeta gamma\bdelta</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = crate::udl::UdlDef::parse(xml).remove(0);
+        let lexer = Lexer::for_udl(&def);
+        let token_text = |line: &str, tokens: &[Token], kind: TokenKind| -> Vec<String> {
+            tokens
+                .iter()
+                .filter(|token| token.kind == kind)
+                .map(|token| line[token.start..token.end].to_string())
+                .collect()
+        };
+
+        // Case-insensitive match spans the separator whitespace run.
+        let line = "ELSE   IF x";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword),
+            vec!["ELSE   IF"]
+        );
+        // A partial prefix of the second part must not match, and the
+        // first part alone is not a separate keyword.
+        let line = "else iffy";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert!(
+            !tokens.iter().any(|token| token.kind == TokenKind::Keyword),
+            "{tokens:?}"
+        );
+
+        // Single-quoted phrases use horizontal separators.
+        let line = "BEGIN\tend";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword2),
+            vec!["BEGIN\tend"]
+        );
+
+        // `\v` / `\b` escape syntax in Keywords3 maps to Type.
+        let line = "alpha   beta gamma\tdelta";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Type),
+            vec!["alpha   beta", "gamma\tdelta"]
+        );
+
+        // Other keyword classes still work normally.
+        let line = "plain begin";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(token_text(line, &tokens, TokenKind::Keyword), vec!["plain"]);
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword2),
+            vec!["begin"]
+        );
+
+        // Prefix keywords extend a matched multi-part keyword through the
+        // following word, while single prefix words keep working.
+        let xml = r#"<NotepadPlus><UserLang name="PrefixMulti" ext="pm">
+            <Settings><Global caseIgnored="no" /><Prefix Keywords1="yes" /></Settings>
+            <KeywordLists>
+                <Keywords name="Keywords1">"else if" pref</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+        let lexer = Lexer::for_udl(&def);
+        let line = "else if next word";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword),
+            vec!["else if next"]
+        );
+        let line = "prefix";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword),
+            vec!["prefix"]
+        );
+    }
+
+    #[test]
+    fn udl_force_pure_lc_controls_line_comment_position() {
+        fn parse(value: Option<&str>) -> crate::udl::UdlDef {
+            let attr = value
+                .map(|value| format!(" forcePureLC=\"{value}\""))
+                .unwrap_or_default();
+            let xml = format!(
+                r#"<NotepadPlus><UserLang name="Pure" ext="pur">
+                <Settings><Global caseIgnored="no"{attr} /></Settings>
+                <KeywordLists>
+                    <Keywords name="Comments">00# 01 02/* 03*/</Keywords>
+                    <Keywords name="Keywords1">code</Keywords>
+                </KeywordLists>
+            </UserLang></NotepadPlus>"#
+            );
+            crate::udl::UdlDef::parse(&xml).remove(0)
+        }
+        fn has_line_comment(lexer: &Lexer, line: &str) -> bool {
+            let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+            tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::CommentLine)
+        }
+
+        for def in [parse(None), parse(Some("0"))] {
+            assert_eq!(def.force_pure_lc, 0);
+            let lexer = Lexer::for_udl(&def);
+            assert!(has_line_comment(&lexer, "# at start"));
+            assert!(has_line_comment(&lexer, "  # indented"));
+            assert!(has_line_comment(&lexer, "code # trailing"));
+        }
+
+        let def = parse(Some("1"));
+        assert_eq!(def.force_pure_lc, 1);
+        let lexer = Lexer::for_udl(&def);
+        assert!(has_line_comment(&lexer, "# at start"));
+        assert!(!has_line_comment(&lexer, "  # indented"));
+        assert!(!has_line_comment(&lexer, "code # trailing"));
+
+        let def = parse(Some("2"));
+        assert_eq!(def.force_pure_lc, 2);
+        let lexer = Lexer::for_udl(&def);
+        assert!(has_line_comment(&lexer, "# at start"));
+        assert!(has_line_comment(&lexer, "  \t# indented"));
+        assert!(!has_line_comment(&lexer, "code # trailing"));
     }
 
     #[test]
