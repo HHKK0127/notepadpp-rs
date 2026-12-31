@@ -1332,7 +1332,8 @@ fn cff_resolve_sid(sid: u16, strings: &[&[u8]]) -> Option<String> {
     if let Some(&standard) = CFF_STANDARD_STRINGS.get(usize::from(sid)) {
         return Some(standard.to_string());
     }
-    let index = usize::from(sid).checked_sub(391)?;
+    let standard_count = u16::try_from(CFF_STANDARD_STRINGS.len()).ok()?;
+    let index = usize::from(sid).checked_sub(usize::from(standard_count))?;
     let bytes = strings.get(index)?;
     if bytes.is_empty() {
         return None;
@@ -6060,6 +6061,7 @@ mod tests {
         fd_select_offset_override: Option<usize>,
         ros_sids: Option<(u16, u16)>,
         private_override: Option<(i32, i32)>,
+        private_bytes: Option<Vec<u8>>,
         fd_private_override: Option<(i32, i32)>,
         fd_dicts_override: Option<Vec<Vec<u8>>>,
     }
@@ -6195,11 +6197,14 @@ mod tests {
             (0..glyph_count as u16).collect()
         };
         let charset = test_cff_charset(&charset_cids, options.charset_format);
-        let mut private = Vec::new();
-        private.extend_from_slice(&test_cff_dict_int(500));
-        private.push(20);
-        private.extend_from_slice(&test_cff_dict_int(0));
-        private.push(21);
+        let private = options.private_bytes.clone().unwrap_or_else(|| {
+            let mut private = Vec::new();
+            private.extend_from_slice(&test_cff_dict_int(500));
+            private.push(20);
+            private.extend_from_slice(&test_cff_dict_int(0));
+            private.push(21);
+            private
+        });
         let (ros_registry, ros_ordering) = options.ros_sids.unwrap_or((391, 392));
         let top_placeholder = if cid_keyed {
             test_cff_top_dict(
@@ -7321,6 +7326,42 @@ mod tests {
                 },
             );
             assert!(parse_cff1(&cff, 3).is_none());
+        }
+
+        for invalid_private in [
+            vec![0xFFu8],
+            vec![28u8],
+            vec![29u8, 0],
+            vec![32u8],
+            vec![18u8, 32u8],
+        ] {
+            let name_keyed = test_cff1_table_with(
+                3,
+                false,
+                &[],
+                TestCffOptions {
+                    private_bytes: Some(invalid_private.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                parse_cff1(&name_keyed, 3).is_none(),
+                "in-range malformed name-keyed Private {invalid_private:?} must be rejected"
+            );
+
+            let cid_keyed = test_cff1_table_with(
+                3,
+                true,
+                &[0, 5, 9],
+                TestCffOptions {
+                    private_bytes: Some(invalid_private.clone()),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                parse_cff1(&cid_keyed, 3).is_none(),
+                "in-range malformed FD Private {invalid_private:?} must be rejected"
+            );
         }
     }
 
