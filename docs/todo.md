@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 777b076b8e4e25a26c6773f774a5cfaccf69bfd5 -->
+<!-- hash: e8c8a35ce6b7ba91f6cc7dd9ac10fbf0c8e25ad5 -->
 
 ## todo
 
@@ -599,6 +599,8 @@
   > リモート再読込失敗保護・known_hosts 大小文字非依存・保存済み PROT C 警告を main へ統合 commit: c4e5d53
 - [x] `  #114.083` 総合レビュー修正: CFF DICT 上限・SID/Private/FDArray 検証・OS/2 fail-closed
   > CFF DICT 上限・標準 SID/Private/FDArray 検証・OS/2 fail-closed を main へ統合 commit: 1f91e73
+- [x] `  #114.087` 第三者レビュー nit 修正: CFF 標準 SID 長の導出と Private 不正内容テスト
+  > CFF 標準 SID 境界の導出と Private 不正内容テストを main へ統合 commit: 67b61d5
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
