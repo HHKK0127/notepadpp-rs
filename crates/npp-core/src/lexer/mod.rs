@@ -350,6 +350,24 @@ pub enum TokenKind {
     Modifier,
     /// A Tcl double-quoted string or word inside one (`IN QUOTE`).
     InQuote,
+    /// A Markdown fenced code block line (` ``` ` / `~~~` fence or body).
+    MarkdownCodeBlock,
+    /// A Markdown fenced code block language info string.
+    MarkdownFenceInfo,
+    /// A Markdown block quote marker (`>`).
+    MarkdownQuote,
+    /// A Markdown unordered list marker (`-`, `*`, `+`).
+    MarkdownUlistMarker,
+    /// A Markdown ordered list marker (`1.`, `1)`, `#.`).
+    MarkdownOlistMarker,
+    /// A Markdown horizontal rule (`---`, `***`, `___`).
+    MarkdownHrule,
+    /// A Markdown link, image, autolink or reference definition.
+    MarkdownLink,
+    /// A Markdown strikethrough span (`~~...~~`).
+    MarkdownStrikeout,
+    /// A Markdown escaped character (`\*`, `\_`, ...).
+    MarkdownEscape,
 }
 
 impl TokenKind {
@@ -714,6 +732,15 @@ impl TokenKind {
             TokenKind::SubBrace => &["SUB BRACE"],
             TokenKind::Modifier => &["MODIFIER"],
             TokenKind::InQuote => &["IN QUOTE", "STRING"],
+            TokenKind::MarkdownCodeBlock => &["CODE BLOCK", "CODEBLOCK", "STRING"],
+            TokenKind::MarkdownFenceInfo => &["FENCE INFO", "CODE BLOCK", "PREPROCESSOR"],
+            TokenKind::MarkdownQuote => &["BLOCK QUOTE", "QUOTE"],
+            TokenKind::MarkdownUlistMarker => &["ULIST ITEM", "LIST ITEM", "OPERATOR"],
+            TokenKind::MarkdownOlistMarker => &["OLIST ITEM", "LIST ITEM", "OPERATOR"],
+            TokenKind::MarkdownHrule => &["HRULE", "HORIZONTAL RULE", "OPERATOR"],
+            TokenKind::MarkdownLink => &["LINK", "URI", "URL"],
+            TokenKind::MarkdownStrikeout => &["STRIKEOUT", "STRING"],
+            TokenKind::MarkdownEscape => &["SPECIAL CHAR", "ESCAPE CHAR", "ESCAPE"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -1090,6 +1117,15 @@ pub enum SqlLineState {
     DollarQuote(String),
 }
 
+/// Active Markdown fenced code block (` ``` ` / `~~~`) carried across lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownFenceState {
+    /// Fence character (` `` ` or `~`).
+    pub marker: char,
+    /// Number of fence characters in the opening fence.
+    pub len: usize,
+}
+
 /// One active Verilog conditional-compilation section (`ifdef`/`ifndef`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerilogConditionalBranch {
@@ -1425,6 +1461,13 @@ pub struct LexState {
     /// VB: inside a multi-line string carried across lines
     /// (`lexer.vb.strings.multiline`).
     pub vb_multiline_string: bool,
+    /// Markdown: active fenced code block (` ``` ` / `~~~`), if any.
+    pub markdown_fence: Option<MarkdownFenceState>,
+    /// Markdown: inside a multi-line HTML comment (`<!-- ... -->`).
+    pub markdown_html_comment: bool,
+    /// Markdown: the previous line had non-whitespace content (used to tell
+    /// Setext heading underlines from thematic breaks).
+    pub markdown_prev_content: bool,
 }
 
 impl LexState {
@@ -1510,6 +1553,9 @@ impl LexState {
         self.verilog_port_style = VerilogPortStyle::Other;
         self.sql_line_state = SqlLineState::Default;
         self.vb_multiline_string = false;
+        self.markdown_fence = None;
+        self.markdown_html_comment = false;
+        self.markdown_prev_content = false;
     }
 }
 
@@ -2042,7 +2088,7 @@ impl Lexer {
     /// start of the line; the returned state applies to the next line.
     pub fn tokenize_line(&self, line: &str, state: LexState) -> (Vec<Token>, LexState) {
         match self.kind {
-            LexerKind::Markdown => self.tokenize_markdown(line),
+            LexerKind::Markdown => self.tokenize_markdown(line, state),
             LexerKind::Markup => self.tokenize_markup(line, state),
             LexerKind::Css => self.tokenize_css(line, state),
             LexerKind::Yaml => self.tokenize_yaml(line, state),
@@ -5554,42 +5600,244 @@ impl Lexer {
         }
     }
 
-    fn tokenize_markdown(&self, line: &str) -> (Vec<Token>, LexState) {
-        let chars: Vec<char> = line.chars().collect();
-        let n = chars.len();
+    fn tokenize_markdown(&self, line: &str, mut state: LexState) -> (Vec<Token>, LexState) {
+        let raw: Vec<char> = line.chars().collect();
+        let n = raw
+            .iter()
+            .rposition(|ch| !matches!(ch, '\r' | '\n'))
+            .map_or(0, |pos| pos + 1);
+        let chars = &raw[..n];
         let mut tokens = Vec::new();
-        // Headings: leading `#`+ → the whole line is a heading.
-        let trimmed = chars.iter().take_while(|c| **c == ' ').count();
-        if chars.get(trimmed) == Some(&'#') {
-            tokens.push(Token::new(0, n, TokenKind::Keyword));
-            return (tokens, LexState::default());
+        if n == 0 {
+            state.markdown_prev_content = false;
+            return (tokens, state);
         }
-        let mut i = 0;
-        while i < n {
-            match chars[i] {
-                '`' => {
-                    let mut j = i + 1;
-                    while j < n && chars[j] != '`' {
-                        j += 1;
-                    }
-                    if j < n {
-                        j += 1;
-                    }
-                    tokens.push(Token::new(i, j, TokenKind::String));
-                    i = j;
+
+        // Continue an open fenced code block until a matching closing fence.
+        if let Some(fence) = state.markdown_fence {
+            if is_markdown_fence_close(chars, fence) {
+                state.markdown_fence = None;
+            }
+            tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+            state.markdown_prev_content = false;
+            return (tokens, state);
+        }
+
+        let mut inline_start = 0usize;
+        if !state.markdown_html_comment {
+            if chars.iter().all(|ch| ch.is_whitespace()) {
+                state.markdown_prev_content = false;
+                return (tokens, state);
+            }
+            let indent = chars
+                .iter()
+                .take_while(|ch| matches!(**ch, ' ' | '\t'))
+                .count();
+            let block_start = if indent <= 3 { indent } else { n };
+
+            // ATX heading or alternate ordered list marker (`#.`).
+            if block_start < n && chars[block_start] == '#' {
+                let mut run = block_start;
+                while run < n && chars[run] == '#' {
+                    run += 1;
                 }
-                '*' | '_' => {
-                    let mut j = i;
-                    while j < n && (chars[j] == '*' || chars[j] == '_') {
-                        j += 1;
-                    }
-                    tokens.push(Token::new(i, j, TokenKind::Operator));
-                    i = j;
+                let run_len = run - block_start;
+                let alt_list = run_len == 1
+                    && chars.get(run) == Some(&'.')
+                    && chars
+                        .get(run + 1)
+                        .is_some_and(|ch| matches!(*ch, ' ' | '\t'));
+                if alt_list {
+                    tokens.push(Token::new(
+                        block_start,
+                        block_start + 2,
+                        TokenKind::MarkdownOlistMarker,
+                    ));
+                    inline_start = block_start + 2;
+                } else if (1..=6).contains(&run_len) {
+                    tokens.push(Token::new(0, n, TokenKind::Keyword));
+                    state.markdown_prev_content = true;
+                    return (tokens, state);
                 }
-                _ => i += 1,
+            }
+
+            if inline_start == 0 && block_start < n {
+                // Setext heading underline (`===` / `---`) after content.
+                if state.markdown_prev_content && is_markdown_setext_underline(chars, block_start) {
+                    tokens.push(Token::new(0, n, TokenKind::Keyword));
+                    state.markdown_prev_content = true;
+                    return (tokens, state);
+                }
+                // Horizontal rule (`---`, `***`, `___`).
+                if is_markdown_hrule(chars, block_start) {
+                    tokens.push(Token::new(0, n, TokenKind::MarkdownHrule));
+                    state.markdown_prev_content = true;
+                    return (tokens, state);
+                }
+                // Fenced code block opener (` ``` ` / `~~~`).
+                if let Some((marker, run_len)) = markdown_fence_open(chars, block_start) {
+                    let run_end = block_start + run_len;
+                    tokens.push(Token::new(
+                        block_start,
+                        run_end,
+                        TokenKind::MarkdownCodeBlock,
+                    ));
+                    if chars[run_end..].iter().any(|ch| !ch.is_whitespace()) {
+                        tokens.push(Token::new(run_end, n, TokenKind::MarkdownFenceInfo));
+                    }
+                    state.markdown_fence = Some(MarkdownFenceState {
+                        marker,
+                        len: run_len,
+                    });
+                    state.markdown_prev_content = false;
+                    return (tokens, state);
+                }
+                // Block quote markers (`>`, `> >`).
+                if chars[block_start] == '>' {
+                    let mut i = block_start;
+                    while i < n {
+                        if chars[i] != '>' {
+                            break;
+                        }
+                        tokens.push(Token::new(i, i + 1, TokenKind::MarkdownQuote));
+                        i += 1;
+                        if i < n && chars[i] == ' ' {
+                            i += 1;
+                        }
+                    }
+                    inline_start = i;
+                } else if matches!(chars[block_start], '-' | '*' | '+')
+                    && (block_start + 1 == n || matches!(chars[block_start + 1], ' ' | '\t'))
+                {
+                    tokens.push(Token::new(
+                        block_start,
+                        block_start + 1,
+                        TokenKind::MarkdownUlistMarker,
+                    ));
+                    inline_start = block_start + 1;
+                } else if let Some(marker_end) = markdown_ordered_list_marker(chars, block_start) {
+                    tokens.push(Token::new(
+                        block_start,
+                        marker_end,
+                        TokenKind::MarkdownOlistMarker,
+                    ));
+                    inline_start = marker_end;
+                } else {
+                    inline_start = block_start;
+                }
             }
         }
-        (tokens, LexState::default())
+
+        let mut i = inline_start;
+        while i < n {
+            if state.markdown_html_comment {
+                if let Some(pos) = find_seq(chars, i, "-->") {
+                    let end = pos + 3;
+                    tokens.push(Token::new(i, end, TokenKind::Comment));
+                    state.markdown_html_comment = false;
+                    i = end;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::Comment));
+                    i = n;
+                }
+                continue;
+            }
+            let c = chars[i];
+            if c == '\\' && i + 1 < n && is_markdown_escapable(chars[i + 1]) {
+                tokens.push(Token::new(i, i + 2, TokenKind::MarkdownEscape));
+                i += 2;
+                continue;
+            }
+            if c == '`' {
+                let mut run = i;
+                while run < n && chars[run] == '`' {
+                    run += 1;
+                }
+                let delim_len = run - i;
+                let mut j = run;
+                let mut close = None;
+                while j < n {
+                    if chars[j] == '`' {
+                        let mut k = j;
+                        while k < n && chars[k] == '`' {
+                            k += 1;
+                        }
+                        if k - j == delim_len {
+                            close = Some(k);
+                            break;
+                        }
+                        j = k;
+                    } else {
+                        j += 1;
+                    }
+                }
+                let end = close.unwrap_or(n);
+                tokens.push(Token::new(i, end, TokenKind::String));
+                i = end;
+                continue;
+            }
+            if c == '*' || c == '_' {
+                let mut j = i + 1;
+                while j < n && (chars[j] == '*' || chars[j] == '_') {
+                    j += 1;
+                }
+                tokens.push(Token::new(i, j, TokenKind::Operator));
+                i = j;
+                continue;
+            }
+            if c == '~' && i + 1 < n && chars[i + 1] == '~' {
+                let mut j = i + 2;
+                let mut close = None;
+                while j + 1 < n {
+                    if chars[j] == '\\' {
+                        j = (j + 2).min(n);
+                        continue;
+                    }
+                    if chars[j] == '~' && chars[j + 1] == '~' {
+                        close = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                let end = close.unwrap_or(i + 2);
+                tokens.push(Token::new(i, end, TokenKind::MarkdownStrikeout));
+                i = end;
+                continue;
+            }
+            if starts_with(chars, i, "<!--") {
+                if let Some(pos) = find_seq(chars, i + 4, "-->") {
+                    let end = pos + 3;
+                    tokens.push(Token::new(i, end, TokenKind::Comment));
+                    i = end;
+                } else {
+                    tokens.push(Token::new(i, n, TokenKind::Comment));
+                    state.markdown_html_comment = true;
+                    i = n;
+                }
+                continue;
+            }
+            if c == '<' {
+                if let Some(end) = markdown_autolink_end(chars, i) {
+                    tokens.push(Token::new(i, end, TokenKind::MarkdownLink));
+                    i = end;
+                    continue;
+                }
+                if let Some(end) = scan_markdown_html_tag(chars, i, &mut tokens) {
+                    i = end;
+                    continue;
+                }
+            }
+            if (c == '[' || (c == '!' && chars.get(i + 1) == Some(&'[')))
+                && let Some(end) = markdown_link_end(chars, i)
+            {
+                tokens.push(Token::new(i, end, TokenKind::MarkdownLink));
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        state.markdown_prev_content = chars.iter().any(|ch| !ch.is_whitespace());
+        (tokens, state)
     }
 
     /// Tokenize one makefile line following Lexilla's `LexMake` token classes.
@@ -11016,6 +11264,358 @@ fn tokenize_embedded_with(
 
 /// Determine the tokenizer kind for `language`. Returns `None` (no
 /// highlighting) for languages without comments and without registered
+fn is_markdown_escapable(ch: char) -> bool {
+    matches!(
+        ch,
+        '!' | '"'
+            | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '\''
+            | '('
+            | ')'
+            | '*'
+            | '+'
+            | ','
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '['
+            | '\\'
+            | ']'
+            | '^'
+            | '_'
+            | '`'
+            | '{'
+            | '|'
+            | '}'
+            | '~'
+    )
+}
+
+fn is_markdown_fence_close(chars: &[char], fence: MarkdownFenceState) -> bool {
+    let mut i = 0usize;
+    while i < chars.len() && i < 3 && chars[i] == ' ' {
+        i += 1;
+    }
+    if chars.get(i) != Some(&fence.marker) {
+        return false;
+    }
+    let mut len = 0usize;
+    while i < chars.len() && chars[i] == fence.marker {
+        i += 1;
+        len += 1;
+    }
+    len >= fence.len && chars[i..].iter().all(|ch| ch.is_whitespace())
+}
+
+fn is_markdown_setext_underline(chars: &[char], start: usize) -> bool {
+    let mut end = chars.len();
+    while end > start && matches!(chars[end - 1], ' ' | '\t') {
+        end -= 1;
+    }
+    if end <= start {
+        return false;
+    }
+    let marker = chars[start];
+    matches!(marker, '=' | '-') && chars[start..end].iter().all(|&ch| ch == marker)
+}
+
+fn is_markdown_hrule(chars: &[char], start: usize) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for &ch in &chars[start..] {
+        if matches!(ch, ' ' | '\t') {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            Some(existing) if existing != ch => return false,
+            None => marker = Some(ch),
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn markdown_fence_open(chars: &[char], start: usize) -> Option<(char, usize)> {
+    let marker = *chars.get(start)?;
+    if !matches!(marker, '`' | '~') {
+        return None;
+    }
+    let mut end = start;
+    while end < chars.len() && chars[end] == marker {
+        end += 1;
+    }
+    let len = end - start;
+    if len < 3 {
+        return None;
+    }
+    if marker == '`' && chars[end..].contains(&'`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn markdown_ordered_list_marker(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    if start >= n {
+        return None;
+    }
+    if chars[start] == '#'
+        && chars.get(start + 1) == Some(&'.')
+        && (start + 2 == n || matches!(chars[start + 2], ' ' | '\t'))
+    {
+        return Some(start + 2);
+    }
+    if !chars[start].is_ascii_digit() {
+        return None;
+    }
+    let mut j = start;
+    while j < n && chars[j].is_ascii_digit() && j - start < 9 {
+        j += 1;
+    }
+    if j - start == 0 || j - start > 9 {
+        return None;
+    }
+    if j < n && matches!(chars[j], '.' | ')') && (j + 1 == n || matches!(chars[j + 1], ' ' | '\t'))
+    {
+        return Some(j + 1);
+    }
+    None
+}
+
+fn markdown_autolink_end(chars: &[char], start: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'<') {
+        return None;
+    }
+    let n = chars.len();
+    let mut end = start + 1;
+    while end < n && chars[end] != '>' {
+        if chars[end].is_whitespace() || chars[end] == '<' {
+            return None;
+        }
+        end += 1;
+    }
+    if end >= n || end == start + 1 {
+        return None;
+    }
+    let inner = &chars[start + 1..end];
+    let is_scheme = inner[0].is_ascii_alphabetic() && {
+        let mut k = 1;
+        while k < inner.len()
+            && (inner[k].is_ascii_alphanumeric() || matches!(inner[k], '+' | '-' | '.'))
+        {
+            k += 1;
+        }
+        k + 1 < inner.len() && inner[k] == ':'
+    };
+    let is_email = inner
+        .iter()
+        .position(|&ch| ch == '@')
+        .is_some_and(|at| at > 0 && at + 1 < inner.len() && inner[at + 1..].contains(&'.'));
+    (is_scheme || is_email).then_some(end + 1)
+}
+
+fn markdown_link_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let open = if chars[start] == '!' {
+        if chars.get(start + 1) != Some(&'[') {
+            return None;
+        }
+        start + 1
+    } else if chars[start] == '[' {
+        start
+    } else {
+        return None;
+    };
+    let mut j = open + 1;
+    let mut depth = 1usize;
+    while j < n {
+        if chars[j] == '\\' {
+            j = (j + 2).min(n);
+            continue;
+        }
+        match chars[j] {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if j >= n || chars[j] != ']' {
+        return None;
+    }
+    let after = j + 1;
+    if after < n && chars[after] == '(' {
+        let mut k = after + 1;
+        let mut parens = 1usize;
+        while k < n {
+            if chars[k] == '\\' {
+                k = (k + 2).min(n);
+                continue;
+            }
+            match chars[k] {
+                '(' => parens += 1,
+                ')' => {
+                    parens -= 1;
+                    if parens == 0 {
+                        return Some(k + 1);
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        return None;
+    }
+    if after < n && chars[after] == '[' {
+        let mut k = after + 1;
+        while k < n {
+            if chars[k] == '\\' {
+                k = (k + 2).min(n);
+                continue;
+            }
+            if chars[k] == ']' {
+                return Some(k + 1);
+            }
+            if chars[k] == '[' {
+                break;
+            }
+            k += 1;
+        }
+        return Some(after);
+    }
+    if after < n && chars[after] == ':' {
+        return Some(n);
+    }
+    let inner: String = chars[open + 1..j].iter().collect();
+    if inner.trim().is_empty() {
+        return None;
+    }
+    Some(j + 1)
+}
+
+fn scan_markdown_html_tag(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> Option<usize> {
+    let n = chars.len();
+    if chars.get(start) != Some(&'<') || starts_with(chars, start, "<!--") {
+        return None;
+    }
+    if starts_with(chars, start, "<!") {
+        let end = chars[start + 2..]
+            .iter()
+            .position(|&ch| ch == '>')
+            .map_or(n, |pos| start + 2 + pos + 1);
+        tokens.push(Token::new(start, end, TokenKind::Directive));
+        return Some(end);
+    }
+    if starts_with(chars, start, "<?") {
+        let end = find_seq(chars, start + 2, "?>")
+            .map(|pos| pos + 2)
+            .unwrap_or_else(|| {
+                chars[start + 2..]
+                    .iter()
+                    .position(|&ch| ch == '>')
+                    .map_or(n, |pos| start + 2 + pos + 1)
+            });
+        tokens.push(Token::new(start, end, TokenKind::Directive));
+        return Some(end);
+    }
+    let is_close = chars.get(start + 1) == Some(&'/');
+    let name_start = start + if is_close { 2 } else { 1 };
+    let first = *chars.get(name_start)?;
+    if !is_tag_name_start(first) {
+        return None;
+    }
+    let mut k = name_start;
+    while k < n && is_tag_name_char(chars[k]) {
+        k += 1;
+    }
+    if is_close {
+        let mut end = k;
+        while end < n && chars[end] != '>' {
+            end += 1;
+        }
+        if end < n {
+            end += 1;
+        }
+        tokens.push(Token::new(start, end, TokenKind::TagEnd));
+        return Some(end);
+    }
+    tokens.push(Token::new(start, k, TokenKind::Tag));
+    let mut i = k;
+    while i < n {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '>' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Tag));
+            return Some(i + 1);
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'>') {
+            tokens.push(Token::new(i, i + 2, TokenKind::Tag));
+            return Some(i + 2);
+        }
+        if c == '=' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let mut j = i + 1;
+            while j < n && chars[j] != c {
+                j += 1;
+            }
+            let end = if j < n { j + 1 } else { n };
+            let kind = if c == '"' {
+                TokenKind::String
+            } else {
+                TokenKind::Char
+            };
+            tokens.push(Token::new(i, end, kind));
+            i = end;
+            continue;
+        }
+        if c == '/' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
+        if c == '<' {
+            break;
+        }
+        let attr_start = i;
+        let mut j = i + 1;
+        while j < n
+            && !chars[j].is_whitespace()
+            && !matches!(chars[j], '=' | '>' | '<' | '"' | '\'' | '/')
+        {
+            j += 1;
+        }
+        tokens.push(Token::new(attr_start, j, TokenKind::Attribute));
+        i = j;
+    }
+    Some(i.max(k))
+}
+
 fn is_tag_name_start(ch: char) -> bool {
     ch.is_ascii_alphabetic() || ch == '_' || !ch.is_ascii()
 }
@@ -22793,75 +23393,297 @@ mod tests {
 
     #[test]
     fn markdown_tokenizer_handles_headings_and_code() {
-        // Markdown is not in the shipped `langs.model.xml`, so build the lexer
-        // directly through its tokenizer via a synthetic language.
-        let lexer = Lexer {
-            kind: LexerKind::Markdown,
-            keywords: HashSet::new(),
-            keywords2: HashSet::new(),
-            types: HashSet::new(),
-            types2: HashSet::new(),
-            types3: HashSet::new(),
-            types4: HashSet::new(),
-            types5: HashSet::new(),
-            types6: HashSet::new(),
-            types7: HashSet::new(),
-            types8: HashSet::new(),
-            preprocessor: HashSet::new(),
-            comment_line: None,
-            comment_start: None,
-            comment_end: None,
-            slash_regex: false,
-            heredoc: false,
-            triple_quote: false,
-            cpp_raw_string: false,
-            csharp_strings: false,
-            php_heredoc: false,
-            lua_long: false,
-            sql_dollar: false,
-            sql_backslash_escape: true,
-            vb_multiline_strings: false,
-            rust_lifetime: false,
-            rust_raw_string: false,
-            rust_macro: false,
-            backtick_raw: false,
-            swift_raw: false,
-            ruby_percent: false,
-            perl_quote: false,
-            haskell_comment: false,
-            d_nested_comment: false,
-            ruby_doc: false,
-            perl_pod: false,
-            d_token_string: false,
-            template_literal: false,
-            case_ignored: false,
-            embedded_css: None,
-            embedded_js: None,
-            embedded_php: None,
-            php_mode: false,
-            substyles: std::array::from_fn(|_| HashSet::new()),
-            r_mode: false,
-            ruby_mode: false,
-            bash_mode: false,
-            perl_mode: false,
-            json5_mode: false,
-            fixed_form: false,
-            matlab_octave: false,
-            verilog_track_preprocessor: false,
-            verilog_update_preprocessor: false,
-            verilog_port_styling: false,
-            verilog_allupper_keywords: false,
-        };
+        let lexer = lexer("markdown");
         let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
         assert_eq!(tokens[0].kind, TokenKind::Keyword);
-        let (tokens, _) = lexer.tokenize_line("use `code` here", LexState::default());
-        let text: String = "use `code` here"
-            .chars()
-            .skip(tokens[0].start)
-            .take(tokens[0].end - tokens[0].start)
-            .collect();
-        assert_eq!(tokens[0].kind, TokenKind::String);
-        assert_eq!(text, "`code`");
+        let kinds = tokens_of(&lexer, "use `code` here");
+        assert!(
+            kinds.contains(&(TokenKind::String, "`code`".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "*em* **strong** _u_");
+        assert!(
+            kinds
+                .iter()
+                .filter(|(kind, _)| *kind == TokenKind::Operator)
+                .count()
+                >= 6
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "*".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Operator, "_".into())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_headings_setext_and_rules() {
+        let lexer = lexer("markdown");
+        for line in ["# H1", "###### H6", "  ## H2"] {
+            let kinds = tokens_of(&lexer, line);
+            assert_eq!(kinds, vec![(TokenKind::Keyword, line.into())], "{line}");
+        }
+        let kinds = tokens_of(&lexer, "####### Too deep");
+        assert!(
+            !kinds.iter().any(|(kind, _)| *kind == TokenKind::Keyword),
+            "{kinds:?}"
+        );
+
+        // Setext underline after paragraph content.
+        let (_, state) = lexer.tokenize_line("Setext title", LexState::default());
+        assert!(state.markdown_prev_content);
+        let (tokens, _) = lexer.tokenize_line("===", state);
+        assert_eq!(
+            token_texts("===", &tokens),
+            vec![(TokenKind::Keyword, "===".into())]
+        );
+        let (_, state) = lexer.tokenize_line("Sub title", LexState::default());
+        let (tokens, _) = lexer.tokenize_line("---", state);
+        assert_eq!(
+            token_texts("---", &tokens),
+            vec![(TokenKind::Keyword, "---".into())]
+        );
+
+        // Thematic breaks need no preceding paragraph content.
+        for line in ["---", "***", "_ _ _", "  - - - "] {
+            let (_, state) = lexer.tokenize_line("", LexState::default());
+            let (tokens, _) = lexer.tokenize_line(line, state);
+            assert_eq!(
+                token_texts(line, &tokens),
+                vec![(TokenKind::MarkdownHrule, line.into())],
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_inline_markup_and_escapes() {
+        let lexer = lexer("markdown");
+        let kinds = tokens_of(&lexer, "~~gone~~ tail");
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownStrikeout, "~~gone~~".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, r"escaped \* and \_");
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownEscape, r"\*".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownEscape, r"\_".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "use ``a ` b`` here");
+        assert!(
+            kinds.contains(&(TokenKind::String, "``a ` b``".into())),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_links_images_references_and_autolinks() {
+        let lexer = lexer("markdown");
+        let kinds = tokens_of(&lexer, "see [text](https://example.com) now");
+        assert!(
+            kinds.contains(&(
+                TokenKind::MarkdownLink,
+                "[text](https://example.com)".into()
+            )),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "![alt](img.png \"title\")");
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::MarkdownLink, "![alt](img.png \"title\")".into())]
+        );
+        let kinds = tokens_of(&lexer, "[ref][id]");
+        assert_eq!(kinds, vec![(TokenKind::MarkdownLink, "[ref][id]".into())]);
+        let kinds = tokens_of(&lexer, "[id]: https://example.com");
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::MarkdownLink, "[id]: https://example.com".into())]
+        );
+        let kinds = tokens_of(&lexer, "<https://example.com> <user@example.com>");
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownLink, "<https://example.com>".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownLink, "<user@example.com>".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, r"\[not](link)");
+        assert!(
+            !kinds
+                .iter()
+                .any(|(kind, _)| *kind == TokenKind::MarkdownLink),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_quotes_lists_and_fences() {
+        let lexer = lexer("markdown");
+        let kinds = tokens_of(&lexer, "> quoted");
+        assert_eq!(kinds, vec![(TokenKind::MarkdownQuote, ">".into())]);
+        let kinds = tokens_of(&lexer, "> see [link](url)");
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownQuote, ">".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::MarkdownLink, "[link](url)".into())),
+            "{kinds:?}"
+        );
+
+        for line in ["- item", "* item", "+ item"] {
+            let kinds = tokens_of(&lexer, line);
+            let marker: String = line.chars().take(1).collect();
+            assert_eq!(
+                kinds,
+                vec![(TokenKind::MarkdownUlistMarker, marker)],
+                "{line}"
+            );
+        }
+        let kinds = tokens_of(&lexer, "12. item");
+        assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "12.".into())]);
+        let kinds = tokens_of(&lexer, "1) item");
+        assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "1)".into())]);
+        let kinds = tokens_of(&lexer, "#. item");
+        assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "#.".into())]);
+
+        let (tokens, state) = lexer.tokenize_line("```rust", LexState::default());
+        assert_eq!(
+            token_texts("```rust", &tokens),
+            vec![
+                (TokenKind::MarkdownCodeBlock, "```".into()),
+                (TokenKind::MarkdownFenceInfo, "rust".into())
+            ]
+        );
+        assert_eq!(
+            state.markdown_fence,
+            Some(MarkdownFenceState {
+                marker: '`',
+                len: 3
+            })
+        );
+        let (tokens, state) = lexer.tokenize_line("let x = *y*;", state);
+        assert_eq!(
+            token_texts("let x = *y*;", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "let x = *y*;".into())]
+        );
+        let (tokens, state) = lexer.tokenize_line("```", state);
+        assert_eq!(
+            token_texts("```", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "```".into())]
+        );
+        assert_eq!(state.markdown_fence, None);
+
+        // Tilde fences require at least as many markers to close.
+        let (_, state) = lexer.tokenize_line("  ~~~~", LexState::default());
+        assert_eq!(
+            state.markdown_fence,
+            Some(MarkdownFenceState {
+                marker: '~',
+                len: 4
+            })
+        );
+        let (tokens, state) = lexer.tokenize_line("~~~", state);
+        assert_eq!(tokens[0].kind, TokenKind::MarkdownCodeBlock);
+        assert!(state.markdown_fence.is_some());
+        let (_, state) = lexer.tokenize_line("~~~~", state);
+        assert_eq!(state.markdown_fence, None);
+
+        // An unclosed fence stays active and resets on embedded-state reset.
+        let (_, mut state) = lexer.tokenize_line("```js", LexState::default());
+        assert!(state.markdown_fence.is_some());
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+        let (tokens, _) = lexer.tokenize_line("plain `code`", state);
+        assert!(
+            tokens.iter().any(|token| token.kind == TokenKind::String),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+    }
+
+    #[test]
+    fn markdown_html_comments_and_tags() {
+        let lexer = lexer("markdown");
+        let kinds = tokens_of(&lexer, "before <!-- note --> after");
+        assert!(
+            kinds.contains(&(TokenKind::Comment, "<!-- note -->".into())),
+            "{kinds:?}"
+        );
+
+        let (tokens, state) = lexer.tokenize_line("<!-- start", LexState::default());
+        assert_eq!(
+            token_texts("<!-- start", &tokens),
+            vec![(TokenKind::Comment, "<!-- start".into())]
+        );
+        assert!(state.markdown_html_comment);
+        let (tokens, state) = lexer.tokenize_line("still --> text", state);
+        assert_eq!(
+            token_texts("still --> text", &tokens),
+            vec![(TokenKind::Comment, "still -->".into())]
+        );
+        assert!(!state.markdown_html_comment);
+
+        let kinds = tokens_of(&lexer, "<div class=\"x\">hi</div>");
+        assert!(
+            kinds.contains(&(TokenKind::Tag, "<div".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Attribute, "class".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"x\"".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::TagEnd, "</div>".into())),
+            "{kinds:?}"
+        );
+        let kinds = tokens_of(&lexer, "<!DOCTYPE html>");
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::Directive, "<!DOCTYPE html>".into())]
+        );
+
+        // A multi-line HTML comment is cleared by the embedded-state reset.
+        let (_, mut state) = lexer.tokenize_line("<!-- open", LexState::default());
+        assert!(state.markdown_html_comment);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+        let (tokens, _) = lexer.tokenize_line("# Heading", state);
+        assert_eq!(tokens[0].kind, TokenKind::Keyword);
+    }
+
+    #[test]
+    fn markdown_style_names_cover_lexmarkdown_classes() {
+        assert_eq!(TokenKind::MarkdownCodeBlock.style_names()[0], "CODE BLOCK");
+        assert_eq!(TokenKind::MarkdownQuote.style_names()[0], "BLOCK QUOTE");
+        assert_eq!(
+            TokenKind::MarkdownUlistMarker.style_names()[0],
+            "ULIST ITEM"
+        );
+        assert_eq!(
+            TokenKind::MarkdownOlistMarker.style_names()[0],
+            "OLIST ITEM"
+        );
+        assert_eq!(TokenKind::MarkdownHrule.style_names()[0], "HRULE");
+        assert_eq!(TokenKind::MarkdownLink.style_names()[0], "LINK");
+        assert_eq!(TokenKind::MarkdownStrikeout.style_names()[0], "STRIKEOUT");
     }
 
     #[test]

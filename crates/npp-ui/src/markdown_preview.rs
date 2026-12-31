@@ -2905,7 +2905,7 @@ fn highlight_code_segments(
 
 /// Built-in token colors for languages without an entry in
 /// `stylers.model.xml` (for example Markdown fences).
-fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
+pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
     match kind {
         TokenKind::Keyword | TokenKind::Keyword2 => 0x0000FF,
         TokenKind::Type
@@ -3038,11 +3038,19 @@ fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::CommentBox => 0x008080,
         TokenKind::Substitution | TokenKind::SubBrace | TokenKind::InQuote => 0x808080,
         TokenKind::Modifier => 0x804000,
+        TokenKind::MarkdownCodeBlock => 0x008080,
+        TokenKind::MarkdownFenceInfo => 0x804000,
+        TokenKind::MarkdownQuote => 0x008000,
+        TokenKind::MarkdownUlistMarker | TokenKind::MarkdownOlistMarker => 0xFF8000,
+        TokenKind::MarkdownHrule => 0x808080,
+        TokenKind::MarkdownLink => 0x0080FF,
+        TokenKind::MarkdownStrikeout => 0x880000,
+        TokenKind::MarkdownEscape => 0xAA6600,
         TokenKind::Default => default_rgb,
     }
 }
 
-fn fallback_token_weight(kind: TokenKind) -> (FontWeight, FontStyle) {
+pub(crate) fn fallback_token_weight(kind: TokenKind) -> (FontWeight, FontStyle) {
     match kind {
         TokenKind::Keyword | TokenKind::Operator => (FontWeight::BOLD, FontStyle::Normal),
         _ => (FontWeight::NORMAL, FontStyle::Normal),
@@ -4545,10 +4553,47 @@ mod tests {
                 .iter()
                 .any(|(_, _, kind, _)| *kind == TokenKind::Operator)
         );
+        let rich_md = "# H\n\n> quote\n- item\n1. item\n\n---\n\n[x](y)\n~~s~~\n\\*\n```rs\ncode\n```\n<!-- c -->\n<div a=\"b\"></div>";
+        let rich_segments = highlight_code_segments(Some("md"), rich_md);
+        for expected in [
+            TokenKind::Keyword,
+            TokenKind::MarkdownQuote,
+            TokenKind::MarkdownUlistMarker,
+            TokenKind::MarkdownOlistMarker,
+            TokenKind::MarkdownHrule,
+            TokenKind::MarkdownLink,
+            TokenKind::MarkdownStrikeout,
+            TokenKind::MarkdownEscape,
+            TokenKind::MarkdownCodeBlock,
+            TokenKind::MarkdownFenceInfo,
+            TokenKind::Comment,
+            TokenKind::Tag,
+            TokenKind::TagEnd,
+        ] {
+            assert!(
+                rich_segments
+                    .iter()
+                    .any(|(_, _, kind, _)| *kind == expected),
+                "{expected:?}: {rich_segments:?}"
+            );
+        }
         assert_ne!(
             theme::adapt_syntax_color(fallback_token_color(TokenKind::Keyword, 0)),
             theme::adapt_syntax_color(fallback_token_color(TokenKind::String, 0))
         );
+        for (kind, color) in [
+            (TokenKind::MarkdownCodeBlock, 0x008080),
+            (TokenKind::MarkdownFenceInfo, 0x804000),
+            (TokenKind::MarkdownQuote, 0x008000),
+            (TokenKind::MarkdownUlistMarker, 0xFF8000),
+            (TokenKind::MarkdownOlistMarker, 0xFF8000),
+            (TokenKind::MarkdownHrule, 0x808080),
+            (TokenKind::MarkdownLink, 0x0080FF),
+            (TokenKind::MarkdownStrikeout, 0x880000),
+            (TokenKind::MarkdownEscape, 0xAA6600),
+        ] {
+            assert_eq!(fallback_token_color(kind, 0), color, "{kind:?}");
+        }
         assert_eq!(fallback_token_color(TokenKind::Default, 0x123456), 0x123456);
         assert_eq!(fallback_token_color(TokenKind::QuestionMark, 0), 0xFF0000);
         assert_eq!(fallback_token_color(TokenKind::String2, 0), 0x808080);

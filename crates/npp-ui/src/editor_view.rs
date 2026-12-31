@@ -23,11 +23,11 @@ use self::text_metrics::{
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
-    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
-    ScrollEvent, ShapedLine, SharedString, Style, Styled, StyledText, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
-    rgb, rgba, size,
+    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Styled, StyledText,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 use npp_core::config::HighlightActiveLineMode;
 use npp_core::{
@@ -36,6 +36,7 @@ use npp_core::{
 };
 use npp_editor::{EditorState, MacroStep, Motion};
 
+use crate::markdown_preview::{fallback_token_color, fallback_token_weight};
 use crate::syntax::SyntaxStyles;
 use crate::theme;
 
@@ -6814,21 +6815,27 @@ fn build_print_syntax_lines(
             if end <= start {
                 continue;
             }
-            let Some((style, background)) = styles.style_and_background(token.kind, token.embedded)
-            else {
+            let resolved = styles.style_and_background(token.kind, token.embedded);
+            let (color, background) = if let Some((style, background)) = resolved {
+                let paint_background = print_option == 0 && background.is_some();
+                let color = style.fg_color.map(|fg| {
+                    if paint_background {
+                        theme::adapt_syntax_color_on_background(fg)
+                    } else {
+                        theme::adapt_syntax_color(fg)
+                    }
+                });
+                let background = paint_background
+                    .then(|| background.map(theme::adapt_syntax_background_color))
+                    .flatten();
+                (color, background)
+            } else if !styles.has_base() {
+                let color =
+                    theme::adapt_syntax_color(fallback_token_color(token.kind, theme::editor_fg()));
+                (Some(color), None)
+            } else {
                 continue;
             };
-            let paint_background = print_option == 0 && background.is_some();
-            let color = style.fg_color.map(|fg| {
-                if paint_background {
-                    theme::adapt_syntax_color_on_background(fg)
-                } else {
-                    theme::adapt_syntax_color(fg)
-                }
-            });
-            let background = paint_background
-                .then(|| background.map(theme::adapt_syntax_background_color))
-                .flatten();
             for slot in &mut colors[start..end] {
                 *slot = color;
             }
@@ -6909,6 +6916,12 @@ fn resolve_run_segments(
             let resolved = styles.style_and_background(token.kind, token.embedded);
             let style = resolved.map(|(style, _)| style);
             let background = resolved.and_then(|(_, background)| background);
+            let (fallback_bold, fallback_italic) = if !styles.has_base() {
+                let (weight, font_style) = fallback_token_weight(token.kind);
+                (weight == FontWeight::BOLD, font_style == FontStyle::Italic)
+            } else {
+                (false, false)
+            };
             let color = style
                 .and_then(|st| st.fg_color)
                 .map(|fg| {
@@ -6918,14 +6931,20 @@ fn resolve_run_segments(
                         theme::adapt_syntax_color(fg)
                     }
                 })
-                .unwrap_or(default_rgb);
+                .unwrap_or_else(|| {
+                    if style.is_none() && !styles.has_base() {
+                        theme::adapt_syntax_color(fallback_token_color(token.kind, default_rgb))
+                    } else {
+                        default_rgb
+                    }
+                });
             segs.push(RunSeg {
                 start: s,
                 end: e,
                 color,
                 background,
-                bold: style.map(|st| st.is_bold()).unwrap_or(false),
-                italic: style.map(|st| st.is_italic()).unwrap_or(false),
+                bold: style.map(|st| st.is_bold()).unwrap_or(fallback_bold),
+                italic: style.map(|st| st.is_italic()).unwrap_or(fallback_italic),
                 underline: false,
             });
         }
