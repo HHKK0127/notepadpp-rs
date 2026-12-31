@@ -585,3 +585,124 @@ fn udl_numbers_follow_lexuser_rules() {
         "{tokens:?}"
     );
 }
+
+#[test]
+fn udl_signed_numbers_do_not_swallow_operators_after_identifiers() {
+    let xml = r#"<NotepadPlus><UserLang name="SignedBoundary" ext="sgb">
+            <Settings><Global caseIgnored="no" decimalSeparator="0" /></Settings>
+            <KeywordLists>
+                <Keywords name="Operators1">+ - ( )</Keywords>
+                <Keywords name="Numbers, prefix1">0x</Keywords>
+                <Keywords name="Numbers, extras1">0123456789abcdefABCDEF_</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    for (line, op) in [("x+1", "+"), ("a-1", "-"), ("foo(a-1)", "-")] {
+        let tokens = tokens_of(&lexer, line);
+        assert!(
+            tokens.contains(&(TokenKind::Operator, op.to_string())),
+            "{line:?} -> {tokens:?}"
+        );
+        assert!(
+            tokens.contains(&(TokenKind::Number, "1".to_string())),
+            "{line:?} -> {tokens:?}"
+        );
+        assert!(
+            !tokens.iter().any(|(kind, text)| {
+                *kind == TokenKind::Number && (text.starts_with('+') || text.starts_with('-'))
+            }),
+            "{line:?} -> {tokens:?}"
+        );
+    }
+
+    // A leading sign is still part of the number.
+    let tokens = tokens_of(&lexer, "-1 + +2");
+    assert!(
+        tokens.contains(&(TokenKind::Number, "-1".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Number, "+2".to_string())),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_unconfigured_numbers_operators_and_quotes_use_generic_fallback() {
+    let xml = r#"<NotepadPlus><UserLang name="LegacyFallback" ext="lgf">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Keywords1">let keep</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    let tokens = tokens_of(&lexer, "let x = 0xFF + 0b101 - 1_000;");
+    assert!(
+        tokens.contains(&(TokenKind::Keyword, "let".to_string())),
+        "{tokens:?}"
+    );
+    for number in ["0xFF", "0b101", "1_000"] {
+        assert!(
+            tokens.contains(&(TokenKind::Number, number.to_string())),
+            "number {number:?} missing in {tokens:?}"
+        );
+    }
+    for op in ["=", "+", "-", ";"] {
+        assert!(
+            tokens.contains(&(TokenKind::Operator, op.to_string())),
+            "operator {op:?} missing in {tokens:?}"
+        );
+    }
+
+    let tokens = tokens_of(&lexer, "x += -12");
+    assert!(
+        tokens.contains(&(TokenKind::Operator, "+=".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Operator, "-".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Number, "12".to_string())),
+        "{tokens:?}"
+    );
+
+    let tokens = tokens_of(&lexer, "\"hi\" 'c' // tail");
+    assert!(
+        tokens.contains(&(TokenKind::String, "\"hi\"".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Char, "'c'".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::CommentLine, "// tail".to_string())),
+        "{tokens:?}"
+    );
+
+    // An unclosed quote continues on the following line.
+    let (tokens, state) = lexer.tokenize_line("let s = \"open", LexState::default());
+    assert_eq!(state.in_string, Some('"'));
+    assert!(
+        tokens.iter().any(|token| token.kind == TokenKind::String),
+        "{tokens:?}"
+    );
+    let (tokens, state) = lexer.tokenize_line("close\" keep", state);
+    assert_eq!(state.in_string, None);
+    let texts = token_texts("close\" keep", &tokens);
+    assert!(
+        texts.contains(&(TokenKind::String, "close\"".to_string())),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&(TokenKind::Keyword, "keep".to_string())),
+        "{texts:?}"
+    );
+}

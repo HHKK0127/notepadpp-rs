@@ -8,7 +8,10 @@
 //! closed. Numbers follow LexUser's `IsNumber` state machine (including
 //! negative prefixes, extras/suffix combinations and boundary checks).
 
-use super::code::{match_udl_delimiter_open, match_udl_multipart_keyword, match_udl_token};
+use super::code::{
+    match_udl_delimiter_open, match_udl_multipart_keyword, match_udl_token, scan_number,
+    scan_udl_suffix,
+};
 use super::*;
 
 /// Upstream LexUser `IsNumber` scanner for UDL numeric literals.
@@ -50,6 +53,20 @@ impl Lexer {
 
         let mut tokens = Vec::new();
         let mut i = 0usize;
+        // Continue a C-like string/char literal opened on a previous line.
+        if let Some(quote) = state.in_string {
+            let (end, closed) = self.scan_string_body(&chars, 0, quote, false);
+            let kind = if quote == '\'' {
+                TokenKind::Char
+            } else {
+                TokenKind::String
+            };
+            push_udl_token(&mut tokens, 0, end, kind);
+            i = end;
+            if closed {
+                state.in_string = None;
+            }
+        }
         while i < n {
             let Some(frame) = state.udl_frames.last().copied() else {
                 i = self.step_udl_code(&chars, i, rules, &mut state, &mut tokens);
@@ -192,9 +209,10 @@ impl Lexer {
             return i + 1;
         }
 
-        // Upstream `SCE_USER_STYLE_IDENTIFIER` checks IsNumber before anything
-        // else (simple digits are numbers even without configured rules).
-        if let Some(end) = self.scan_udl_number(rules, chars, i) {
+        // Upstream `SCE_USER_STYLE_IDENTIFIER` checks IsNumber first. When no
+        // number rules are configured, fall back to the generic scanner so
+        // legacy literals (`0xFF`, `0b101`, `1_000`) stay numbers.
+        if let Some(end) = self.scan_udl_number_token(rules, chars, i) {
             push_udl_token(tokens, i, end, TokenKind::Number);
             return end;
         }
@@ -231,6 +249,29 @@ impl Lexer {
             return end;
         }
 
+        // C-like string/char fallback for legacy UDLs whose delimiter rules
+        // do not claim the quote characters.
+        if c == '"' || c == '\'' {
+            let (end, closed) = self.scan_string(chars, i, c, false);
+            let kind = if c == '\'' {
+                TokenKind::Char
+            } else {
+                TokenKind::String
+            };
+            let end = if kind == TokenKind::String && closed {
+                scan_udl_suffix(chars, end)
+            } else {
+                end
+            };
+            push_udl_token(tokens, i, end, kind);
+            if !closed {
+                state.in_string = Some(c);
+                state.in_triple = false;
+                state.in_f_string = false;
+            }
+            return end;
+        }
+
         // Identifiers, multipart keywords and single-word keywords.
         if is_ident_start(c) {
             if let Some((end, kind)) = match_udl_multipart_keyword(
@@ -255,10 +296,23 @@ impl Lexer {
         }
 
         // Operators.
-        if let Some(len) = match_udl_token(&rules.operators, chars, i, self.case_ignored) {
-            let end = (i + len).min(n);
-            push_udl_token(tokens, i, end, TokenKind::Operator);
-            return end;
+        if rules.has_operators() {
+            if let Some(len) = match_udl_token(&rules.operators, chars, i, self.case_ignored) {
+                let end = (i + len).min(n);
+                push_udl_token(tokens, i, end, TokenKind::Operator);
+                return end;
+            }
+            // Operators not listed in Operators1/Operators2 stay default.
+            return i + 1;
+        }
+        // Legacy fallback when the UDL does not configure operators.
+        if is_operator(c) {
+            let mut j = i + 1;
+            while j < n && is_operator(chars[j]) {
+                j += 1;
+            }
+            push_udl_token(tokens, i, j, TokenKind::Operator);
+            return j;
         }
         i + 1
     }
@@ -333,9 +387,22 @@ impl Lexer {
         }
 
         // Nested operators (upstream recolors them as the enclosing state).
-        if mask & (UDL_MASK_OPERATORS1 | UDL_MASK_OPERATORS2) != 0
-            && let Some(len) = match_udl_token(&rules.operators, chars, pos, self.case_ignored)
+        // The Operators1/Operators2 nesting bits are independent in upstream
+        // LexUser (`operators1` is a forward list, `operators2` belongs to the
+        // backward keyword mask), so each bit enables only its own list.
+        let mut operator_len: Option<usize> = None;
+        if mask & UDL_MASK_OPERATORS1 != 0
+            && let Some(len) = match_udl_token(&rules.operators1, chars, pos, self.case_ignored)
         {
+            operator_len = Some(len);
+        }
+        if mask & UDL_MASK_OPERATORS2 != 0
+            && let Some(len) = match_udl_token(&rules.operators2, chars, pos, self.case_ignored)
+            && operator_len.is_none_or(|current| len > current)
+        {
+            operator_len = Some(len);
+        }
+        if let Some(len) = operator_len {
             let end = (pos + len).min(n);
             push_udl_token(tokens, pos, end, outer_kind);
             return Some(end - pos);
@@ -343,7 +410,7 @@ impl Lexer {
 
         // Nested numbers (also kept in the enclosing state's style).
         if mask & UDL_MASK_NUMBERS != 0
-            && let Some(end) = self.scan_udl_number(rules, chars, pos)
+            && let Some(end) = self.scan_udl_number_token(rules, chars, pos)
         {
             push_udl_token(tokens, pos, end, outer_kind);
             return Some(end - pos);
@@ -416,6 +483,26 @@ impl Lexer {
             }
         }
         None
+    }
+
+    /// Scan a UDL number at `start`.
+    ///
+    /// Configured number rules use the upstream `IsNumber` state machine;
+    /// when none are configured, fall back to the generic scanner so legacy
+    /// hex/binary/underscore literals keep tokenizing as numbers.
+    fn scan_udl_number_token(
+        &self,
+        rules: &UdlLexerRules,
+        chars: &[char],
+        start: usize,
+    ) -> Option<usize> {
+        if rules.numbers.is_configured() {
+            self.scan_udl_number(rules, chars, start)
+        } else if chars.get(start).is_some_and(|c| c.is_ascii_digit()) {
+            Some(scan_number(chars, start))
+        } else {
+            None
+        }
     }
 
     /// Upstream LexUser `IsNumber` state machine.
@@ -511,7 +598,10 @@ impl Lexer {
         if offset == 0 {
             if is_digit(first) {
                 offset = 1;
-            } else if (first == '-' || first == '+') && is_digit(at(1)) && !is_digit(at(-1)) {
+            } else if (first == '-' || first == '+')
+                && is_digit(at(1))
+                && !is_ident_continue(at(-1))
+            {
                 offset = 2;
             }
             if offset == 0 {

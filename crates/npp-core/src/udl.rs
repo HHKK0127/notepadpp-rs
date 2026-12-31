@@ -6417,6 +6417,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn nesting_attribute_round_trips_through_xml() {
+        let xml = r#"<NotepadPlus><UserLang name="NestingRt" ext="nrt">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 01\ 02]</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="DELIMITERS1" fgColor="000000" nesting="3" />
+                <WordsStyle name="COMMENTS" fgColor="000000" nesting="0x100" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.style_nesting_mask("DELIMITERS1"), 3);
+        assert_eq!(def.style_nesting_mask("COMMENTS"), 0x100);
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains("nesting=\"3\""), "{xml_out}");
+        assert!(xml_out.contains("nesting=\"0x100\""), "{xml_out}");
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.style_nesting_mask("DELIMITERS1"), 3);
+        assert_eq!(reparsed.style_nesting_mask("COMMENTS"), 0x100);
+        assert_eq!(reparsed.to_xml(), xml_out);
+    }
+
     const KEYWORD_CLASSES_XML: &str = r#"<NotepadPlus><UserLang name="Classes" ext="cls" udlVersion="2.1">
         <Settings>
             <Global caseIgnored="no" />

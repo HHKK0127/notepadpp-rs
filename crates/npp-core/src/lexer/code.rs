@@ -172,210 +172,6 @@ pub(in crate::lexer) fn match_udl_delimiter_open(
     best
 }
 
-pub(in crate::lexer) fn scan_udl_delimiter_rest(
-    chars: &[char],
-    start: usize,
-    rule: &UdlDelimiterRule,
-    ignore_case: bool,
-) -> (usize, bool) {
-    let n = chars.len();
-    let mut pos = start;
-    while pos < n {
-        if let Some(len) = match_udl_token(&rule.escape, chars, pos, ignore_case) {
-            pos = (pos + len + 1).min(n);
-            continue;
-        }
-        if let Some(len) = match_udl_token(&rule.close, chars, pos, ignore_case) {
-            return (pos + len, true);
-        }
-        pos += 1;
-    }
-    (n, rule.close_at_eol)
-}
-
-pub(in crate::lexer) fn match_udl_prefix_token(
-    tokens: &[String],
-    chars: &[char],
-    pos: usize,
-    ignore_case: bool,
-) -> Option<usize> {
-    if let Some(len) = match_udl_token(tokens, chars, pos, ignore_case) {
-        return Some(len);
-    }
-    if chars.get(pos) == Some(&'-')
-        && let Some(len) = match_udl_token(tokens, chars, pos + 1, ignore_case)
-    {
-        return Some(len + 1);
-    }
-    None
-}
-
-pub(in crate::lexer) fn scan_udl_number(
-    chars: &[char],
-    start: usize,
-    rules: &UdlNumberRules,
-    ignore_case: bool,
-) -> Option<usize> {
-    let n = chars.len();
-    if start >= n {
-        return None;
-    }
-    let sep_allows = |c: char| match rules.decimal_separator {
-        1 => c == ',',
-        2 => c == '.' || c == ',',
-        _ => c == '.',
-    };
-    let mut pos = start;
-    let mut has_digit = false;
-    let mut has_prefix = false;
-    let mut has_extras2 = false;
-    let mut has_dot = false;
-    let mut has_exp = false;
-    let mut has_range = false;
-    let mut payload = false;
-
-    let first = chars[start];
-    let decimal_leading =
-        sep_allows(first) && chars.get(start + 1).is_some_and(|c| c.is_ascii_digit());
-    if decimal_leading {
-        pos = start + 1;
-        has_dot = true;
-    } else if let Some(len) = match_udl_prefix_token(&rules.prefix2, chars, start, ignore_case) {
-        let after = start + len;
-        let starts_extras = match_udl_token(&rules.extras1, chars, after, ignore_case).is_some();
-        if after < n && (chars[after].is_ascii_digit() || starts_extras) {
-            pos = after;
-            has_prefix = true;
-        }
-    } else if let Some(len) = match_udl_prefix_token(&rules.prefix1, chars, start, ignore_case) {
-        let after = start + len;
-        let starts_extras = match_udl_token(&rules.extras1, chars, after, ignore_case).is_some();
-        if after < n && (chars[after].is_ascii_digit() || starts_extras) {
-            pos = after;
-            has_prefix = true;
-        }
-    } else if let Some(len) = match_udl_token(&rules.extras2, chars, start, ignore_case) {
-        let after = start + len;
-        if after < n && chars[after].is_ascii_digit() {
-            pos = after;
-            has_extras2 = true;
-        }
-    }
-
-    if pos == start {
-        if first.is_ascii_digit() {
-            // Consumed by the loop.
-        } else if matches!(first, '+' | '-')
-            && chars.get(start + 1).is_some_and(|c| c.is_ascii_digit())
-            && !(start > 0 && chars[start - 1].is_ascii_digit())
-        {
-            pos = start + 1;
-        } else {
-            return None;
-        }
-    }
-
-    let mut has_suffix1 = false;
-    let mut has_suffix2 = false;
-    let mut just_after_range = false;
-    loop {
-        if pos >= n {
-            break;
-        }
-        let c = chars[pos];
-        if c.is_whitespace() {
-            break;
-        }
-        if just_after_range {
-            just_after_range = false;
-            if !has_prefix
-                && let Some(len) = match_udl_prefix_token(&rules.prefix2, chars, pos, ignore_case)
-            {
-                pos += len;
-                has_prefix = true;
-                continue;
-            }
-            if !has_prefix
-                && let Some(len) = match_udl_prefix_token(&rules.prefix1, chars, pos, ignore_case)
-            {
-                pos += len;
-                has_prefix = true;
-                continue;
-            }
-        }
-        if c.is_ascii_digit() {
-            pos += 1;
-            has_digit = true;
-            payload = true;
-            continue;
-        }
-        if !has_dot
-            && sep_allows(c)
-            && pos > start
-            && chars[pos - 1].is_ascii_digit()
-            && chars.get(pos + 1).is_some_and(|next| next.is_ascii_digit())
-        {
-            pos += 1;
-            has_dot = true;
-            continue;
-        }
-        if !has_range && let Some(len) = match_udl_token(&rules.range, chars, pos, ignore_case) {
-            pos += len;
-            has_range = true;
-            has_dot = false;
-            has_exp = false;
-            has_prefix = false;
-            has_extras2 = false;
-            has_digit = false;
-            has_suffix1 = false;
-            has_suffix2 = false;
-            payload = false;
-            just_after_range = true;
-            continue;
-        }
-        if has_prefix && let Some(len) = match_udl_token(&rules.extras1, chars, pos, ignore_case) {
-            pos += len;
-            payload = true;
-            continue;
-        }
-        if !has_suffix2 && let Some(len) = match_udl_token(&rules.suffix2, chars, pos, ignore_case)
-        {
-            pos += len;
-            has_suffix2 = true;
-            continue;
-        }
-        if !has_suffix1 && let Some(len) = match_udl_token(&rules.suffix1, chars, pos, ignore_case)
-        {
-            pos += len;
-            has_suffix1 = true;
-            continue;
-        }
-        if (has_digit || has_prefix || has_range || has_extras2)
-            && let Some(len) = match_udl_token(&rules.extras2, chars, pos, ignore_case)
-        {
-            pos += len;
-            continue;
-        }
-        if !has_exp && matches!(c, 'e' | 'E') && has_digit {
-            let mut next = pos + 1;
-            if chars.get(next).is_some_and(|c| matches!(c, '+' | '-')) {
-                next += 1;
-            }
-            if chars.get(next).is_some_and(|c| c.is_ascii_digit()) {
-                pos = next;
-                has_exp = true;
-                continue;
-            }
-        }
-        break;
-    }
-    if payload && pos > start && (has_digit || has_prefix) {
-        Some(pos)
-    } else {
-        None
-    }
-}
-
 pub(in crate::lexer) fn scan_number(chars: &[char], i: usize) -> usize {
     let n = chars.len();
     let mut j = i;
@@ -660,52 +456,7 @@ impl Lexer {
             return (tokens, state);
         }
 
-        if let Some(rules) = self.udl_rules.as_deref()
-            && n == 0
-            && let Some(group) = state.udl_delimiter
-        {
-            let index = (group as usize).saturating_sub(1);
-            if rules
-                .delimiters
-                .get(index)
-                .is_some_and(|rule| rule.close_at_eol)
-            {
-                state.udl_delimiter = None;
-            }
-        }
-
         while i < n {
-            if let Some(rules) = self.udl_rules.as_deref() {
-                // Continue an active UDL delimiter (may span lines).
-                if let Some(group) = state.udl_delimiter {
-                    let index = (group as usize).saturating_sub(1);
-                    if let Some(rule) = rules.delimiters.get(index) {
-                        let (end, closed) =
-                            scan_udl_delimiter_rest(&chars, i, rule, self.case_ignored);
-                        let end = end.max(i + 1).min(n);
-                        tokens.push(Token::new(i, end, TokenKind::Delimiter(group)));
-                        i = end;
-                        if closed {
-                            state.udl_delimiter = None;
-                        }
-                        continue;
-                    }
-                    state.udl_delimiter = None;
-                }
-                // Start a UDL delimiter.
-                if let Some((index, len)) =
-                    match_udl_delimiter_open(&chars, i, &rules.delimiters, self.case_ignored)
-                {
-                    let end = (i + len).min(n);
-                    tokens.push(Token::new(i, end, TokenKind::Delimiter((index + 1) as u8)));
-                    state.udl_delimiter = Some((index + 1) as u8);
-                    if end >= n && rules.delimiters[index].close_at_eol {
-                        state.udl_delimiter = None;
-                    }
-                    i = end.max(i + 1);
-                    continue;
-                }
-            }
             // Continue a Lua long string (`[[…]]` / `[==[…]==]`).
             if state.in_long_bracket > 0 {
                 let level = state.in_long_bracket;
@@ -1636,15 +1387,6 @@ impl Lexer {
             }
 
             // Numbers (decimal / hex / binary / octal, exponents, suffixes).
-            if let Some(rules) = self.udl_rules.as_deref()
-                && rules.numbers.is_configured()
-                && let Some(j) = scan_udl_number(&chars, i, &rules.numbers, self.case_ignored)
-            {
-                tokens.push(Token::new(i, j, TokenKind::Number));
-                i = j;
-                prev_value = true;
-                continue;
-            }
             if c.is_ascii_digit() {
                 let j = scan_number(&chars, i);
                 tokens.push(Token::new(i, j, TokenKind::Number));
@@ -1660,21 +1402,6 @@ impl Lexer {
                     .get(i + 1)
                     .is_some_and(|ch| is_ident_start(*ch) || *ch == '.');
             if is_ident_start(c) || dot_ident_start {
-                if let Some(rules) = self.udl_rules.as_deref()
-                    && !rules.multipart_keywords.is_empty()
-                    && let Some((end, kind)) = match_udl_multipart_keyword(
-                        &chars,
-                        i,
-                        rules,
-                        self.case_ignored,
-                        super::UDL_ALL_KEYWORDS_MASK,
-                    )
-                {
-                    tokens.push(Token::new(i, end, kind));
-                    prev_value = false;
-                    i = end;
-                    continue;
-                }
                 // A Perl quote-like operator followed directly by a delimiter
                 // must stop before the legacy `'` package separator (e.g.
                 // `q'foo'` is the q operator, not package `q::foo`).
@@ -2289,23 +2016,6 @@ impl Lexer {
             }
 
             // Operators / delimiters.
-            if let Some(rules) = self.udl_rules.as_deref()
-                && rules.has_operators()
-            {
-                if let Some(len) = match_udl_token(&rules.operators, &chars, i, self.case_ignored) {
-                    let end = (i + len).min(n);
-                    tokens.push(Token::new(i, end, TokenKind::Operator));
-                    prev_value = matches!(chars[end - 1], ')' | ']');
-                    i = end;
-                    continue;
-                }
-                // Operators not listed in Operators1/Operators2 stay default.
-                if is_operator(c) {
-                    i += 1;
-                    prev_value = false;
-                    continue;
-                }
-            }
             if is_operator(c) {
                 let mut j = i + 1;
                 while j < n && is_operator(chars[j]) {

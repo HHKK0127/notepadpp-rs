@@ -1554,7 +1554,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   入れ子デリミタ・ネストコメント・キーワード1〜8・Operators1/2・Numbers を再帰判定する
   （入れ子フレームは行をまたいで保持し、内側の終端で外側の状態へ戻る）。Numbers は上流
   LexUser の `IsNumber` 状態機械（prefix1/2・negativePrefix・extras1/2・suffix1/2・range・
-  小数・指数・境界）を移植する。残差は下記のとおり。
+  小数・指数・境界）を移植する。Numbers/Operators が未設定の UDL では従来互換の汎用処理
+  （`scan_number` による `0xFF`/`0b101`/`1_000` 等、`is_operator` による演算子トークン、
+  C 風 `"..."`/`'...'` の String/Char）へフォールバックする。残差は下記のとおり。
   読み込み順は `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
 - Language メニュー「Define your language…」の独自 GPUI モーダルで、読み込み済み UDL の
   一覧・削除・新規作成に加え、一覧をクリックして選択した既存 UDL の編集保存に対応する。
@@ -1653,6 +1655,10 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
     その他は Raw 保持）を維持するため未対応。行コメントは行末で終了する。
   - 入れ子内のキーワード境界は既存の識別子ベース判定を共用し、上流の任意語・後方一致
     （記号を含むキーワードや行をまたぐ複数部キーワード）の完全互換ではない。
+  - 入れ子の演算子は OPERATORS1 ビットで Operators1 リスト、OPERATORS2 ビットで
+    Operators2 リストを別々に判定する（上流 LexUser は Operators1 を forwards、Operators2 を
+    bwNesting の後方キーワード扱いにする）が、どちらも検出時は外側のデリミタ/コメントの
+    スタイルを維持する近似とし、上流の後方キーワード探索順・境界の細部までは再現しない。
   - Numbers は上流 `IsNumber` を移植した（prefix1/2、negativePrefix、prefix2+extras1、
     extras2 は suffix1 必須、suffix1/2、range 前後の制約、指数表記、先頭 `.`/`,` 小数、
     `fwEndVectors` 相当の先頭文字境界判定、末尾に未認識文字がある場合は数値にしない）。

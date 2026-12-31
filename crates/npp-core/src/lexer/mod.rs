@@ -1882,7 +1882,12 @@ struct UdlMultipartKeyword {
 
 #[derive(Debug, Clone)]
 struct UdlLexerRules {
+    /// Combined Operators1/Operators2 list used in normal UDL code.
     operators: Vec<String>,
+    /// Operators1 list (upstream forward nesting mask `OPERATORS1`).
+    operators1: Vec<String>,
+    /// Operators2 list (upstream backward nesting mask `OPERATORS2`).
+    operators2: Vec<String>,
     numbers: UdlNumberRules,
     delimiters: [UdlDelimiterRule; 8],
     keyword_prefix: [bool; 8],
@@ -1903,10 +1908,14 @@ impl UdlLexerRules {
             close_at_eol: specs[index].close_at_eol,
             nesting: udl.style_nesting_mask(&format!("DELIMITERS{}", index + 1)),
         });
-        let mut operators = udl.operators1();
-        operators.extend(udl.operators2());
+        let operators1 = udl.operators1();
+        let operators2 = udl.operators2();
+        let mut operators = operators1.clone();
+        operators.extend(operators2.iter().cloned());
         Self {
             operators,
+            operators1,
+            operators2,
             numbers: UdlNumberRules {
                 prefix1: udl.number_prefix1(),
                 prefix2: udl.number_prefix2(),
