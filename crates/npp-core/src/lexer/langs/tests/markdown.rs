@@ -1,0 +1,674 @@
+use super::*;
+
+#[test]
+fn markdown_tokenizer_handles_headings_and_code() {
+    let lexer = lexer("markdown");
+    let (tokens, _) = lexer.tokenize_line("## Title", LexState::default());
+    assert_eq!(tokens[0].kind, TokenKind::Keyword);
+    let kinds = tokens_of(&lexer, "use `code` here");
+    assert!(
+        kinds.contains(&(TokenKind::String, "`code`".into())),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, "*em* **strong** _u_");
+    assert!(
+        kinds
+            .iter()
+            .filter(|(kind, _)| *kind == TokenKind::Operator)
+            .count()
+            >= 6
+    );
+    assert!(
+        kinds.contains(&(TokenKind::Operator, "*".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::Operator, "_".into())),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn markdown_headings_setext_and_rules() {
+    let lexer = lexer("markdown");
+    for line in ["# H1", "###### H6", "  ## H2"] {
+        let kinds = tokens_of(&lexer, line);
+        assert_eq!(kinds, vec![(TokenKind::Keyword, line.into())], "{line}");
+    }
+    let kinds = tokens_of(&lexer, "####### Too deep");
+    assert!(
+        !kinds.iter().any(|(kind, _)| *kind == TokenKind::Keyword),
+        "{kinds:?}"
+    );
+
+    // Setext underline after paragraph content.
+    let (_, state) = lexer.tokenize_line("Setext title", LexState::default());
+    assert!(state.markdown_prev_content);
+    let (tokens, _) = lexer.tokenize_line("===", state);
+    assert_eq!(
+        token_texts("===", &tokens),
+        vec![(TokenKind::Keyword, "===".into())]
+    );
+    let (_, state) = lexer.tokenize_line("Sub title", LexState::default());
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::Keyword, "---".into())]
+    );
+
+    // Thematic breaks need no preceding paragraph content.
+    for line in ["---", "***", "_ _ _", "  - - - "] {
+        let (_, state) = lexer.tokenize_line("", LexState::default());
+        let (tokens, _) = lexer.tokenize_line(line, state);
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::MarkdownHrule, line.into())],
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn markdown_inline_markup_and_escapes() {
+    let lexer = lexer("markdown");
+    let kinds = tokens_of(&lexer, "~~gone~~ tail");
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownStrikeout, "~~gone~~".into())),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, r"escaped \* and \_");
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownEscape, r"\*".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownEscape, r"\_".into())),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, "use ``a ` b`` here");
+    assert!(
+        kinds.contains(&(TokenKind::String, "``a ` b``".into())),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn markdown_links_images_references_and_autolinks() {
+    let lexer = lexer("markdown");
+    let kinds = tokens_of(&lexer, "see [text](https://example.com) now");
+    assert!(
+        kinds.contains(&(
+            TokenKind::MarkdownLink,
+            "[text](https://example.com)".into()
+        )),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, "![alt](img.png \"title\")");
+    assert_eq!(
+        kinds,
+        vec![(TokenKind::MarkdownLink, "![alt](img.png \"title\")".into())]
+    );
+    let kinds = tokens_of(&lexer, "[ref][id]");
+    assert_eq!(kinds, vec![(TokenKind::MarkdownLink, "[ref][id]".into())]);
+    let kinds = tokens_of(&lexer, "[id]: https://example.com");
+    assert_eq!(
+        kinds,
+        vec![(TokenKind::MarkdownLink, "[id]: https://example.com".into())]
+    );
+    let kinds = tokens_of(&lexer, "<https://example.com> <user@example.com>");
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownLink, "<https://example.com>".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownLink, "<user@example.com>".into())),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, r"\[not](link)");
+    assert!(
+        !kinds
+            .iter()
+            .any(|(kind, _)| *kind == TokenKind::MarkdownLink),
+        "{kinds:?}"
+    );
+}
+
+#[test]
+fn markdown_quotes_lists_and_fences() {
+    let lexer = lexer("markdown");
+    let kinds = tokens_of(&lexer, "> quoted");
+    assert_eq!(kinds, vec![(TokenKind::MarkdownQuote, ">".into())]);
+    let kinds = tokens_of(&lexer, "> see [link](url)");
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownQuote, ">".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::MarkdownLink, "[link](url)".into())),
+        "{kinds:?}"
+    );
+
+    for line in ["- item", "* item", "+ item"] {
+        let kinds = tokens_of(&lexer, line);
+        let marker: String = line.chars().take(1).collect();
+        assert_eq!(
+            kinds,
+            vec![(TokenKind::MarkdownUlistMarker, marker)],
+            "{line}"
+        );
+    }
+    let kinds = tokens_of(&lexer, "12. item");
+    assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "12.".into())]);
+    let kinds = tokens_of(&lexer, "1) item");
+    assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "1)".into())]);
+    let kinds = tokens_of(&lexer, "#. item");
+    assert_eq!(kinds, vec![(TokenKind::MarkdownOlistMarker, "#.".into())]);
+
+    let (tokens, state) = lexer.tokenize_line("```rust", LexState::default());
+    assert_eq!(
+        token_texts("```rust", &tokens),
+        vec![
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+            (TokenKind::MarkdownFenceInfo, "rust".into())
+        ]
+    );
+    assert_eq!(
+        state.markdown_fence,
+        Some(MarkdownFenceState {
+            marker: '`',
+            len: 3
+        })
+    );
+    let (tokens, state) = lexer.tokenize_line("let x = *y*;", state);
+    assert_eq!(
+        token_texts("let x = *y*;", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "let x = *y*;".into())]
+    );
+    let (tokens, state) = lexer.tokenize_line("```", state);
+    assert_eq!(
+        token_texts("```", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "```".into())]
+    );
+    assert_eq!(state.markdown_fence, None);
+
+    // Tilde fences require at least as many markers to close.
+    let (_, state) = lexer.tokenize_line("  ~~~~", LexState::default());
+    assert_eq!(
+        state.markdown_fence,
+        Some(MarkdownFenceState {
+            marker: '~',
+            len: 4
+        })
+    );
+    let (tokens, state) = lexer.tokenize_line("~~~", state);
+    assert_eq!(tokens[0].kind, TokenKind::MarkdownCodeBlock);
+    assert!(state.markdown_fence.is_some());
+    let (_, state) = lexer.tokenize_line("~~~~", state);
+    assert_eq!(state.markdown_fence, None);
+
+    // An unclosed fence stays active and resets on embedded-state reset.
+    let (_, mut state) = lexer.tokenize_line("```js", LexState::default());
+    assert!(state.markdown_fence.is_some());
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+    let (tokens, _) = lexer.tokenize_line("plain `code`", state);
+    assert!(
+        tokens.iter().any(|token| token.kind == TokenKind::String),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn markdown_html_comments_and_tags() {
+    let lexer = lexer("markdown");
+    let kinds = tokens_of(&lexer, "before <!-- note --> after");
+    assert!(
+        kinds.contains(&(TokenKind::Comment, "<!-- note -->".into())),
+        "{kinds:?}"
+    );
+
+    let (tokens, state) = lexer.tokenize_line("<!-- start", LexState::default());
+    assert_eq!(
+        token_texts("<!-- start", &tokens),
+        vec![(TokenKind::Comment, "<!-- start".into())]
+    );
+    assert!(state.markdown_html_comment);
+    let (tokens, state) = lexer.tokenize_line("still --> text", state);
+    assert_eq!(
+        token_texts("still --> text", &tokens),
+        vec![(TokenKind::Comment, "still -->".into())]
+    );
+    assert!(!state.markdown_html_comment);
+
+    let kinds = tokens_of(&lexer, "<div class=\"x\">hi</div>");
+    assert!(
+        kinds.contains(&(TokenKind::Tag, "<div".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::Attribute, "class".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::String, "\"x\"".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::TagEnd, "</div>".into())),
+        "{kinds:?}"
+    );
+    let kinds = tokens_of(&lexer, "<!DOCTYPE html>");
+    assert_eq!(
+        kinds,
+        vec![(TokenKind::Directive, "<!DOCTYPE html>".into())]
+    );
+
+    // A multi-line HTML comment is cleared by the embedded-state reset.
+    let (_, mut state) = lexer.tokenize_line("<!-- open", LexState::default());
+    assert!(state.markdown_html_comment);
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+    let (tokens, _) = lexer.tokenize_line("# Heading", state);
+    assert_eq!(tokens[0].kind, TokenKind::Keyword);
+}
+
+#[test]
+fn markdown_indented_code_respects_commonmark_boundaries() {
+    let lexer = lexer("markdown");
+    let (tokens, state) = lexer.tokenize_line("    let x = *y*;", LexState::default());
+    assert_eq!(
+        token_texts("    let x = *y*;", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    let x = *y*;".into())]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Continuation lines (including tabs) stay inside the code block.
+    let (tokens, state) = lexer.tokenize_line("\tmore code", state);
+    assert_eq!(
+        token_texts("\tmore code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "\tmore code".into())]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Blank lines keep the block open, and an unindented line ends it.
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert!(state.markdown_indented_code);
+    let (tokens, state) = lexer.tokenize_line("    still code", state);
+    assert_eq!(tokens[0].kind, TokenKind::MarkdownCodeBlock);
+    assert!(state.markdown_indented_code);
+    let (tokens, state) = lexer.tokenize_line("*em*", state);
+    assert!(!state.markdown_indented_code);
+    assert!(
+        tokens.iter().any(|token| token.kind == TokenKind::Operator),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+
+    // An indented code block cannot interrupt a paragraph.
+    let (_, state) = lexer.tokenize_line("paragraph line", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("    continuation", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert!(!state.markdown_indented_code);
+    // After a blank line, indentation starts a code block again.
+    let (_, state) = lexer.tokenize_line("", state);
+    let (tokens, state) = lexer.tokenize_line("    code", state);
+    assert_eq!(
+        token_texts("    code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Headings are block boundaries, so indentation starts code directly.
+    let (_, state) = lexer.tokenize_line("# Heading", LexState::default());
+    let (tokens, _) = lexer.tokenize_line("    code", state);
+    assert_eq!(
+        token_texts("    code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+    );
+}
+
+#[test]
+fn markdown_indented_code_avoids_list_continuation_false_positives() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("- item", LexState::default());
+    assert_eq!(state.markdown_list_indent, Some(2));
+    // Direct indented continuation of a list item is not code.
+    let (tokens, state) = lexer.tokenize_line("    continuation", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert!(!state.markdown_indented_code);
+
+    // Blank line inside the list keeps the list content indent.
+    let (_, state) = lexer.tokenize_line("", LexState::default());
+    let (_, state) = lexer.tokenize_line("- item", state);
+    let (_, state) = lexer.tokenize_line("", state);
+    assert_eq!(state.markdown_list_indent, Some(2));
+    let (tokens, state) = lexer.tokenize_line("    continuation", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert!(!state.markdown_indented_code);
+    // A nested list marker is not mistaken for indented code either.
+    let (_, state) = lexer.tokenize_line("", state);
+    let (tokens, _) = lexer.tokenize_line("    - nested", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+
+    // Code inside a list requires four columns beyond the list content.
+    let (_, state) = lexer.tokenize_line("- item", LexState::default());
+    let (_, state) = lexer.tokenize_line("", state);
+    let (tokens, state) = lexer.tokenize_line("      code", state);
+    assert_eq!(
+        token_texts("      code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "      code".into())]
+    );
+    assert!(state.markdown_indented_code);
+    // A non-indented line clears the list context.
+    let (_, state) = lexer.tokenize_line("paragraph", state);
+    assert_eq!(state.markdown_list_indent, None);
+
+    // Reset clears indented code and list state.
+    let (_, state) = lexer.tokenize_line("- item", LexState::default());
+    let (_, state) = lexer.tokenize_line("", state);
+    let (_, mut state) = lexer.tokenize_line("      code", state);
+    assert!(state.markdown_indented_code);
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+}
+
+#[test]
+fn markdown_multiline_html_tags_and_quoted_gt() {
+    let lexer = lexer("markdown");
+
+    let (tokens, state) = lexer.tokenize_line("<div", LexState::default());
+    assert_eq!(
+        token_texts("<div", &tokens),
+        vec![(TokenKind::Tag, "<div".into())]
+    );
+    assert_eq!(
+        state.markdown_html_tag,
+        Some(MarkdownHtmlTagState { quote: None })
+    );
+    let (tokens, state) = lexer.tokenize_line(" class=\"x\">", state);
+    assert_eq!(
+        token_texts(" class=\"x\">", &tokens),
+        vec![
+            (TokenKind::Attribute, "class".into()),
+            (TokenKind::Operator, "=".into()),
+            (TokenKind::String, "\"x\"".into()),
+            (TokenKind::Tag, ">".into()),
+        ]
+    );
+    assert_eq!(state.markdown_html_tag, None);
+
+    // `>` inside a quoted attribute value does not close the tag.
+    let (tokens, state) = lexer.tokenize_line("<a title=\"a > b\" href='x'>", LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::String && token.start == 9),
+        "{tokens:?}"
+    );
+    assert_eq!(state.markdown_html_tag, None);
+    let kinds = tokens_of(&lexer, "<a title=\"a > b\" href='x'>");
+    assert!(
+        kinds.contains(&(TokenKind::String, "\"a > b\"".into())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(TokenKind::Char, "'x'".into())),
+        "{kinds:?}"
+    );
+
+    // A quoted value spanning lines keeps its state and still ends at the
+    // matching quote, not at a `>` inside the value.
+    let (tokens, state) = lexer.tokenize_line("<a title=\"line1", LexState::default());
+    assert_eq!(
+        token_texts("<a title=\"line1", &tokens),
+        vec![
+            (TokenKind::Tag, "<a".into()),
+            (TokenKind::Attribute, "title".into()),
+            (TokenKind::Operator, "=".into()),
+            (TokenKind::String, "\"line1".into()),
+        ]
+    );
+    assert_eq!(
+        state.markdown_html_tag,
+        Some(MarkdownHtmlTagState { quote: Some('"') })
+    );
+    let (tokens, state) = lexer.tokenize_line("line2 > end\"> **bold**", state);
+    assert_eq!(
+        token_texts("line2 > end\"> **bold**", &tokens),
+        vec![
+            (TokenKind::String, "line2 > end\"".into()),
+            (TokenKind::Tag, ">".into()),
+            (TokenKind::Operator, "**".into()),
+            (TokenKind::Operator, "**".into()),
+        ]
+    );
+    assert_eq!(state.markdown_html_tag, None);
+
+    // Multi-line tag state is cleared by the embedded-state reset.
+    let (_, mut state) = lexer.tokenize_line("<div", LexState::default());
+    assert!(state.markdown_html_tag.is_some());
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+    let (tokens, _) = lexer.tokenize_line("# Heading", state);
+    assert_eq!(tokens[0].kind, TokenKind::Keyword);
+}
+
+#[test]
+fn markdown_indented_code_is_not_setext_content() {
+    let lexer = lexer("markdown");
+    let (tokens, state) = lexer.tokenize_line("    code", LexState::default());
+    assert_eq!(
+        token_texts("    code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+    );
+    assert!(!state.markdown_prev_content);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::MarkdownHrule, "---".into())]
+    );
+
+    // Continuation indented code lines also reset previous content.
+    let (_, state) = lexer.tokenize_line("    code", LexState::default());
+    let (_, state) = lexer.tokenize_line("    more", state);
+    assert!(!state.markdown_prev_content);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::MarkdownHrule, "---".into())]
+    );
+}
+
+#[test]
+fn markdown_blank_line_clears_open_html_tag() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("<div", LexState::default());
+    assert!(state.markdown_html_tag.is_some());
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert_eq!(state.markdown_html_tag, None);
+    let (tokens, _) = lexer.tokenize_line(" class=\"x\">", state);
+    assert!(
+        !tokens
+            .iter()
+            .any(|token| matches!(token.kind, TokenKind::Tag | TokenKind::Attribute)),
+        "{tokens:?}"
+    );
+
+    // Blank lines inside an HTML comment keep the comment state.
+    let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert!(state.markdown_html_comment);
+    let (_, state) = lexer.tokenize_line("close -->", state);
+    assert!(!state.markdown_html_comment);
+}
+
+#[test]
+fn markdown_multiline_comment_end_resets_paragraph_state() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+    assert!(state.markdown_html_comment);
+    let (tokens, state) = lexer.tokenize_line("close -->", state);
+    assert_eq!(
+        token_texts("close -->", &tokens),
+        vec![(TokenKind::Comment, "close -->".into())]
+    );
+    assert!(!state.markdown_html_comment);
+    assert!(!state.markdown_prev_content);
+    assert!(!state.markdown_prev_paragraph);
+    let (tokens, _) = lexer.tokenize_line("    code", state.clone());
+    assert_eq!(
+        token_texts("    code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+    );
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::MarkdownHrule, "---".into())]
+    );
+}
+
+#[test]
+fn markdown_comment_only_lines_do_not_set_setext_context() {
+    let lexer = lexer("markdown");
+    // Single-line HTML comment leaves no paragraph content.
+    let (_, state) = lexer.tokenize_line("<!-- c -->", LexState::default());
+    assert!(!state.markdown_prev_content);
+    assert!(!state.markdown_prev_paragraph);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::MarkdownHrule, "---".into())]
+    );
+
+    // The closing line of a multi-line comment behaves the same as a
+    // single-line comment.
+    let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+    let (_, state) = lexer.tokenize_line("close -->", state);
+    assert!(!state.markdown_prev_content);
+    assert!(!state.markdown_prev_paragraph);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::MarkdownHrule, "---".into())]
+    );
+
+    // Text after the closing `-->` is still paragraph content.
+    let (_, state) = lexer.tokenize_line("text <!-- note -->", LexState::default());
+    assert!(state.markdown_prev_content);
+    assert!(state.markdown_prev_paragraph);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::Keyword, "---".into())]
+    );
+
+    let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+    let (_, state) = lexer.tokenize_line("close --> text", state);
+    assert!(state.markdown_prev_content);
+    assert!(state.markdown_prev_paragraph);
+    let (tokens, _) = lexer.tokenize_line("---", state);
+    assert_eq!(
+        token_texts("---", &tokens),
+        vec![(TokenKind::Keyword, "---".into())]
+    );
+}
+
+#[test]
+fn markdown_nested_list_updates_content_indent() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("- outer", LexState::default());
+    assert_eq!(state.markdown_list_indent, Some(2));
+    assert_eq!(state.markdown_list_indent_stack, vec![2]);
+
+    let (tokens, state) = lexer.tokenize_line("  - nested", state);
+    assert_eq!(tokens[0].kind, TokenKind::MarkdownUlistMarker);
+    assert_eq!(state.markdown_list_indent, Some(4));
+    assert_eq!(state.markdown_list_indent_stack, vec![2, 4]);
+
+    // A nested sibling replaces only the inner content column.
+    let (_, state) = lexer.tokenize_line("  - sibling", state);
+    assert_eq!(state.markdown_list_indent, Some(4));
+    assert_eq!(state.markdown_list_indent_stack, vec![2, 4]);
+
+    // Six spaces is not enough for code inside the nested item (4 + 4),
+    // and the nested content column stays active.
+    let (_, state) = lexer.tokenize_line("", state);
+    let (tokens, state) = lexer.tokenize_line("      continuation", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert_eq!(state.markdown_list_indent, Some(4));
+
+    // Dedenting returns to the outer list's content column.
+    let (_, state) = lexer.tokenize_line("  outer continuation", state);
+    assert_eq!(state.markdown_list_indent, Some(2));
+    assert_eq!(state.markdown_list_indent_stack, vec![2]);
+
+    // Code after the outer item still requires 2 + 4 columns.
+    let (_, state) = lexer.tokenize_line("", state);
+    let (tokens, state) = lexer.tokenize_line("      code", state);
+    assert_eq!(
+        token_texts("      code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "      code".into())]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Leaving the list clears all tracked levels.
+    let (_, state) = lexer.tokenize_line("paragraph", state);
+    assert_eq!(state.markdown_list_indent, None);
+    assert!(state.markdown_list_indent_stack.is_empty());
+}
+
+#[test]
+fn markdown_style_names_cover_lexmarkdown_classes() {
+    assert_eq!(TokenKind::MarkdownCodeBlock.style_names()[0], "CODE BLOCK");
+    assert_eq!(TokenKind::MarkdownQuote.style_names()[0], "BLOCK QUOTE");
+    assert_eq!(
+        TokenKind::MarkdownUlistMarker.style_names()[0],
+        "ULIST ITEM"
+    );
+    assert_eq!(
+        TokenKind::MarkdownOlistMarker.style_names()[0],
+        "OLIST ITEM"
+    );
+    assert_eq!(TokenKind::MarkdownHrule.style_names()[0], "HRULE");
+    assert_eq!(TokenKind::MarkdownLink.style_names()[0], "LINK");
+    assert_eq!(TokenKind::MarkdownStrikeout.style_names()[0], "STRIKEOUT");
+}

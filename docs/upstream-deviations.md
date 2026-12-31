@@ -1068,7 +1068,7 @@
   スタイル表も持たない（instre1 は matlab の表を共用）。上流 line state の 8 ビット
   折り返しレベルは再現せず i32 で保持する
 - Fortran: LexerKind::Fortran / tokenize_fortran を追加し、自由形式 fortran と
-  固定形式 fortran77 を langs.rs の KIND_OVERRIDES で割り当てる。上流 LexFortran
+  固定形式 fortran77 を langs/mod.rs の KIND_OVERRIDES で割り当てる。上流 LexFortran
   に従い、! 行コメント（COMMENT）、!dec$ / !dir$ / !gcc$ / !ms$ / !$omp 等の
   コンパイラ指令（PREPROCESSOR、次文字 $ を含む）、最初の非空白が # の行
   （PREPROCESSOR）、単一引用符文字列（STRING）・二重引用符文字列（STRING2）と
@@ -1098,7 +1098,7 @@
   固定形式の列 6 が空白のときの上流の空白 CONTINUATION スタイルは見えないため
   トークンを出さない。prevState の行をまたぐ古い文字列状態は引き継がず、直前行が
   未閉かつ現行が列 6 継続マーカーのときだけ文字列を継続する
-- Lua: LexerKind::Lua / tokenize_lua を追加し、langs.rs の KIND_OVERRIDES で
+- Lua: LexerKind::Lua / tokenize_lua を追加し、langs/mod.rs の KIND_OVERRIDES で
   lua を専用レクサーへ割り当てる（CL_LIKE_OVERRIDES からは除外）。上流 LexLua に
   従い、-- 行コメント（COMMENT LINE）、--[[...]] / --[=[...]=] のレベル対応
   長括弧ブロックコメント（COMMENT。LongDelimCheck 相当で = は最大 254）、
@@ -1123,7 +1123,7 @@
   STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。
   #! は行単位トークナイザのため文書先頭以外の行頭でも行コメントとして扱う
   （上流は文書先頭のみ）
-- Erlang: LexerKind::Erlang / tokenize_erlang を追加し、erlang を langs.rs の
+- Erlang: LexerKind::Erlang / tokenize_erlang を追加し、erlang を langs/mod.rs の
   KIND_OVERRIDES で割り当てる。上流 LexErlang に従い、% コメント（DEFAULT COMMENT）、
   %% 関数コメント（FUNCTION COMMENT）・%%% モジュールコメント（MODULE COMMENT）、
   type3 / type4 のドキュメントヘルパー/マクロ語（DOCUMENTATION HELPER IN COMMENT /
@@ -1160,7 +1160,7 @@
   通常トークンへフォールバックする。
   未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
   字句スタイルで出力し erlang_quote を持ち越す
-- VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs.rs の KIND_OVERRIDES
+- VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs/mod.rs の KIND_OVERRIDES
   で割り当てる。上流 LexVHDL に従い、-- 行コメント（COMMENT）、--! 行コメント
   （COMMENT LINE BANG）、/* ... */ ブロックコメント（COMMENT BLOCK）、"..." 文字列
   （STRING、"" エスケープ、未終端は STRING EOL で複数行へ持ち越さない）、'x' 文字
@@ -1178,7 +1178,7 @@
   残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
   共通インデント折りたたみを使う（符号付き指数の数値・演算子・数値への分割と、
   ブロックコメント開始直後の /*/ で */ の重なりを認める挙動は上流を再現済み）。
-- Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs.rs の KIND_OVERRIDES で
+- Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs/mod.rs の KIND_OVERRIDES で
   割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
   の COMMENT BOX 継続、#~ の BLOCK COMMENT、末尾奇数バックスラッシュによる
   COMMENT LINE 継続、コメント行・コメントボックス・行中コメント内の \#<数値文字> で
@@ -1210,7 +1210,7 @@
   IDENTIFIER / MODIFIER に限定するため IN_QUOTE と一致せず到達しないため出力しない。
   {...} のネストは上流同様に折りたたみ専用で行をまたぐ状態としては保持
   しない（引用符・${...}・行末 ( の置換が行をまたぐ）
-- Verilog: LexerKind::Verilog / tokenize_verilog を追加し、verilog を langs.rs の
+- Verilog: LexerKind::Verilog / tokenize_verilog を追加し、verilog を langs/mod.rs の
   KIND_OVERRIDES で割り当てる。上流 LexVerilog に従い、// 行コメント（COMMENT LINE）、
   //! バングコメント（VHDL と共通の COMMENT LINE BANG）、/* ... */ ブロックコメント
   （COMMENT、複数行継続）、"..." 文字列（STRING、\" / \' / \\ エスケープ）と
@@ -1268,7 +1268,7 @@
   感度リスト @(*) と空の (*) を除外し、属性内文字列の *) では閉じない。演算子は上流同様に
   1 文字ずつトークン化する。数値は小数・指数（符号付き指数を含む）を上流（'.' や符号で
   NUMBER が終了）と異なり 1 つの NUMBER に統合する
-- SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs.rs の KIND_OVERRIDES で
+- SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs/mod.rs の KIND_OVERRIDES で
   割り当て、CL_LIKE_OVERRIDES から sql を除外する。上流 LexSQL に従い、-- 行コメント
   （COMMENT LINE）、# 行コメント（常時有効の独自拡張 lexer.sql.numbersign.comment。
   上流は既定 false だが本移植は # から行末までを CommentLine として色分けする。上流の
