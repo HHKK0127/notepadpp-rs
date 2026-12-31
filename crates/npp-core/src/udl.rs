@@ -261,9 +261,10 @@ pub struct UdlDef {
 /// field clears the list. Keyword classes `Keywords2`..`Keywords8` are also
 /// whitespace-separated; an empty field clears that class. Delimiters use
 /// `N: open | escape | close` groups separated by `;` (tokens containing `|`,
-/// `;`, `"` or spaces are double-quoted, `""` escapes a quote, and `EOL` in
-/// the close slot closes at end of line). Prefix lists `Keywords1`..`Keywords8`
-/// separated by whitespace or commas.
+/// `;` or `"`, and tokens starting with `((`, are double-quoted; `""` escapes
+/// a quote; delimiters cannot contain whitespace; and `EOL` in the close slot
+/// closes at end of line). Prefix lists `Keywords1`..`Keywords8` separated by
+/// whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
     pub keywords2: String,
@@ -652,10 +653,12 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
                         format!("delimiter token \"{token}\" cannot contain whitespace"),
                     ));
                 }
-                if token.starts_with("((") {
+                if token.starts_with("((") && (token.ends_with(')') || token.contains("))")) {
                     return Err(UdlFieldError::new(
                         "Delimiters",
-                        format!("delimiter token \"{token}\" cannot start with '(('"),
+                        format!(
+                            "delimiter token \"{token}\" starting with '((' cannot end with ')' or contain '))'"
+                        ),
                     ));
                 }
                 slots[slot].push(token);
@@ -666,13 +669,13 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
         for token in &slots[0] {
             entries.push(UdlDelimiterEntry {
                 code: base,
-                raw: token.clone(),
+                raw: encode_delimiter_entry_raw(token),
             });
         }
         for token in &slots[1] {
             entries.push(UdlDelimiterEntry {
                 code: base + 1,
-                raw: token.clone(),
+                raw: encode_delimiter_entry_raw(token),
             });
         }
         let mut close_at_eol = false;
@@ -682,7 +685,7 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
             } else {
                 entries.push(UdlDelimiterEntry {
                     code: base + 2,
-                    raw: token.clone(),
+                    raw: encode_delimiter_entry_raw(token),
                 });
             }
         }
@@ -707,8 +710,22 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
         .collect())
 }
 
+/// Encode a single delimiter token for the XML `Delimiters` text.
+///
+/// The XML format treats any entry starting with `((` as a parenthesized
+/// whitespace-separated group, so a literal token beginning with `((` has to
+/// be wrapped in `((...))` to survive re-parsing.
+fn encode_delimiter_entry_raw(token: &str) -> String {
+    if token.starts_with("((") {
+        format!("(({token}))")
+    } else {
+        token.to_string()
+    }
+}
+
 fn format_udl_delimiter_token(token: &str) -> String {
     if token.is_empty()
+        || token.starts_with("((")
         || token
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '|' | ';' | '"'))
@@ -1403,25 +1420,92 @@ pub fn defs_to_xml(defs: &[UdlDef]) -> String {
     out
 }
 
+/// Whether `c` is allowed by XML 1.0 `Char` (`#x9 | #xA | #xD | [#x20-#xD7FF]
+/// | [#xE000-#xFFFD] | [#x10000-#x10FFFF]`).
+fn is_xml_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF
+    )
+}
+
+/// XML 1.0 `NameStartChar`.
+fn is_xml_name_start_char(c: char) -> bool {
+    matches!(
+        c,
+        ':' | 'A'..='Z'
+            | '_'
+            | 'a'..='z'
+            | '\u{C0}'..='\u{D6}'
+            | '\u{D8}'..='\u{F6}'
+            | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}'
+            | '\u{37F}'..='\u{1FFF}'
+            | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}'
+            | '\u{2C00}'..='\u{2FEF}'
+            | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}'
+            | '\u{FDF0}'..='\u{FFFD}'
+            | '\u{10000}'..='\u{EFFFF}'
+    )
+}
+
+/// XML 1.0 `NameChar`.
+fn is_xml_name_char(c: char) -> bool {
+    is_xml_name_start_char(c)
+        || matches!(
+            c,
+            '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}'
+        )
+}
+
+fn is_xml_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    is_xml_name_start_char(first) && chars.all(is_xml_name_char)
+}
+
 /// Escape XML special characters for attribute/text content.
 ///
 /// Unresolved entity references are stored in the model wrapped in
-/// [`ENTITY_REF_OPEN`]/[`ENTITY_REF_CLOSE`] and emitted back as `&name;` so a
-/// round-trip does not double-escape unknown entities into `&amp;name;`.
+/// [`ENTITY_REF_OPEN`]/[`ENTITY_REF_CLOSE`], while literal marker characters
+/// (including real PUA text or numeric references that decode to them) are
+/// prefixed with [`ENTITY_REF_ESCAPE`]. Only a validated entity reference is
+/// emitted back as `&name;` so a round-trip does not double-escape unknown
+/// entities into `&amp;name;`. Characters forbidden by XML 1.0 are dropped so
+/// the output stays well-formed.
 fn xml_escape(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == ENTITY_REF_OPEN {
-            out.push('&');
-            for next in chars.by_ref() {
-                if next == ENTITY_REF_CLOSE {
-                    break;
-                }
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if c == ENTITY_REF_ESCAPE
+            && let Some(&next) = chars.get(index + 1)
+            && is_entity_marker(next)
+        {
+            if is_xml_char(next) {
                 out.push(next);
             }
-            out.push(';');
+            index += 2;
             continue;
+        }
+        if c == ENTITY_REF_OPEN
+            && let Some(rel_close) = chars[index + 1..]
+                .iter()
+                .position(|&ch| ch == ENTITY_REF_CLOSE)
+        {
+            let body: String = chars[index + 1..index + 1 + rel_close].iter().collect();
+            if !body.is_empty() && is_xml_name(&body) && !body.chars().any(is_entity_marker) {
+                out.push('&');
+                out.push_str(&body);
+                out.push(';');
+                index += 1 + rel_close + 1;
+                continue;
+            }
         }
         match c {
             '&' => out.push_str("&amp;"),
@@ -1429,16 +1513,49 @@ fn xml_escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
+            _ if is_xml_char(c) => out.push(c),
+            _ => {}
         }
+        index += 1;
     }
     out
 }
 
 /// Private-use delimiters marking an unresolved `&name;` reference in model
-/// strings (kept as-is on serialization instead of being escaped).
+/// strings (kept as-is on serialization instead of being escaped), plus an
+/// escape prefix for literal occurrences of those marker characters.
 const ENTITY_REF_OPEN: char = '\u{E000}';
 const ENTITY_REF_CLOSE: char = '\u{E001}';
+const ENTITY_REF_ESCAPE: char = '\u{E002}';
+
+fn is_entity_marker(c: char) -> bool {
+    matches!(c, ENTITY_REF_OPEN | ENTITY_REF_CLOSE | ENTITY_REF_ESCAPE)
+}
+
+/// Escape literal marker characters from decoded XML text so they can never
+/// be confused with an encoded unresolved entity reference.
+fn escape_model_literal(text: &str) -> String {
+    if !text.chars().any(is_entity_marker) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_entity_marker(c) {
+            out.push(ENTITY_REF_ESCAPE);
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn escape_model_char(c: char) -> String {
+    let mut out = String::with_capacity(2);
+    if is_entity_marker(c) {
+        out.push(ENTITY_REF_ESCAPE);
+    }
+    out.push(c);
+    out
+}
 
 /// Encode an unresolved named XML entity reference for lossless round-trips.
 fn encode_entity_ref(name: &str) -> String {
@@ -1451,40 +1568,59 @@ fn encode_entity_ref(name: &str) -> String {
 
 /// Decode XML text/attribute content, preserving unresolved entity references
 /// in [`encode_entity_ref`] form. Numeric character references and the five
-/// predefined XML entities are resolved.
+/// predefined XML entities are resolved; invalid or forbidden numeric
+/// references are left as literal text (they get `&`-escaped on write).
 fn decode_xml_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
+        out.push_str(&escape_model_literal(&rest[..amp]));
         let after = &rest[amp + 1..];
         let Some(semi) = after.find(';') else {
-            out.push_str(&rest[amp..]);
+            out.push_str(&escape_model_literal(&rest[amp..]));
             return out;
         };
         let body = &after[..semi];
         if let Some(decoded) = decode_xml_entity(body) {
-            out.push_str(&decoded);
-        } else if is_xml_entity_name(body) {
+            out.push_str(&escape_model_literal(&decoded));
+        } else if body.starts_with('#') {
+            out.push_str(&escape_model_literal(&format!("&{body};")));
+        } else if is_xml_name(body) {
             out.push_str(&encode_entity_ref(body));
         } else {
-            out.push('&');
-            out.push_str(body);
-            out.push(';');
+            out.push_str(&escape_model_literal(&format!("&{body};")));
         }
         rest = &after[semi + 1..];
     }
-    out.push_str(rest);
+    out.push_str(&escape_model_literal(rest));
     out
 }
 
+/// Decode an XML character reference body (`#123` / `#xE000`), accepting only
+/// a valid XML 1.0 `Char`.
+fn decode_char_ref(body: &str) -> Option<char> {
+    let num = body.strip_prefix('#')?;
+    let value = match num.strip_prefix('x') {
+        Some(hex) => {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        }
+        None => {
+            if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            num.parse::<u32>().ok()?
+        }
+    };
+    let ch = char::from_u32(value)?;
+    is_xml_char(ch).then_some(ch)
+}
+
 fn decode_xml_entity(body: &str) -> Option<String> {
-    if let Some(num) = body.strip_prefix('#') {
-        let value = match num.strip_prefix(['x', 'X']) {
-            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
-            None => num.parse::<u32>().ok()?,
-        };
-        return char::from_u32(value).map(|c| c.to_string());
+    if body.starts_with('#') {
+        return decode_char_ref(body).map(|c| c.to_string());
     }
     match body {
         "amp" => Some("&".to_string()),
@@ -1496,13 +1632,102 @@ fn decode_xml_entity(body: &str) -> Option<String> {
     }
 }
 
-fn is_xml_entity_name(body: &str) -> bool {
-    let mut chars = body.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_' || first == ':')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+/// Strictly validate XML markup text containing `&...;` references (attribute
+/// values and similar raw XML slices).
+fn validate_xml_references(raw: &str) -> Result<(), UdlError> {
+    for c in raw.chars() {
+        if !is_xml_char(c) {
+            return Err(UdlError::InvalidXml(format!(
+                "character U+{:04X} is not allowed in XML 1.0",
+                c as u32
+            )));
+        }
+    }
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            return Err(UdlError::InvalidXml(
+                "unterminated entity reference".to_string(),
+            ));
+        };
+        let body = &after[..semi];
+        if body.starts_with('#') {
+            if decode_char_ref(body).is_none() {
+                return Err(UdlError::InvalidXml(format!(
+                    "invalid character reference '&{body};'"
+                )));
+            }
+        } else if !is_xml_name(body) {
+            return Err(UdlError::InvalidXml(format!(
+                "invalid entity reference '&{body};'"
+            )));
+        }
+        rest = &after[semi + 1..];
+    }
+    Ok(())
+}
+
+/// Strictly validate decoded text content characters.
+fn validate_xml_chars(text: &str) -> Result<(), UdlError> {
+    for c in text.chars() {
+        if !is_xml_char(c) {
+            return Err(UdlError::InvalidXml(format!(
+                "character U+{:04X} is not allowed in XML 1.0",
+                c as u32
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a general/character reference event during strict parsing.
+fn resolve_general_ref_strict(e: &quick_xml::events::BytesRef<'_>) -> Result<String, UdlError> {
+    let raw = String::from_utf8_lossy(&e[..]).into_owned();
+    if raw.starts_with('#') {
+        return match e.resolve_char_ref() {
+            Err(err) => Err(UdlError::InvalidXml(format!(
+                "invalid character reference '&{raw};': {err}"
+            ))),
+            Ok(Some(ch)) if is_xml_char(ch) => Ok(escape_model_char(ch)),
+            Ok(_) => Err(UdlError::InvalidXml(format!(
+                "invalid character reference '&{raw};'"
+            ))),
+        };
+    }
+    if !is_xml_name(&raw) {
+        return Err(UdlError::InvalidXml(format!(
+            "invalid entity reference '&{raw};'"
+        )));
+    }
+    Ok(match raw.as_str() {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        other => encode_entity_ref(other),
+    })
+}
+
+/// Resolve a general/character reference event during lenient parsing.
+fn resolve_general_ref_lenient(e: &quick_xml::events::BytesRef<'_>) -> String {
+    let raw = String::from_utf8_lossy(&e[..]).into_owned();
+    if raw.starts_with('#') {
+        if let Some(ch) = decode_char_ref(&raw) {
+            return escape_model_char(ch);
+        }
+        return escape_model_literal(&format!("&{raw};"));
+    }
+    match raw.as_str() {
+        "amp" => "&".to_string(),
+        "lt" => "<".to_string(),
+        "gt" => ">".to_string(),
+        "quot" => "\"".to_string(),
+        "apos" => "'".to_string(),
+        other if is_xml_name(other) => encode_entity_ref(other),
+        other => escape_model_literal(&format!("&{other};")),
+    }
 }
 
 /// One definition written by an import.
@@ -2059,6 +2284,9 @@ impl<'a> UdlParser<'a> {
                     self.handle_empty(&e, event_start, event_end);
                 }
                 Ok(Event::Text(e)) => {
+                    if self.strict {
+                        validate_xml_chars(&self.xml[event_start..event_end])?;
+                    }
                     if self.strict && self.stack.is_empty() {
                         let raw = &self.xml[event_start..event_end];
                         if !raw.trim().is_empty() {
@@ -2074,7 +2302,10 @@ impl<'a> UdlParser<'a> {
                     }
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
                         let raw = e.decode().unwrap_or_default();
-                        text.push_str(&raw);
+                        if self.strict {
+                            validate_xml_chars(&raw)?;
+                        }
+                        text.push_str(&escape_model_literal(&raw));
                     } else if self.stack.is_empty() && self.root_ended {
                         self.doc.suffix.push_str(&self.xml[event_start..event_end]);
                     } else if matches!(self.stack.last(), Some(UdlParseCtx::Root)) {
@@ -2085,7 +2316,11 @@ impl<'a> UdlParser<'a> {
                     }
                 }
                 Ok(Event::GeneralRef(e)) => {
-                    let resolved = resolve_general_ref(&e);
+                    let resolved = if self.strict {
+                        resolve_general_ref_strict(&e)?
+                    } else {
+                        resolve_general_ref_lenient(&e)
+                    };
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
                         text.push_str(&resolved);
                     } else if self.stack.is_empty() {
@@ -2105,32 +2340,45 @@ impl<'a> UdlParser<'a> {
                     }
                 }
                 Ok(Event::CData(e)) => {
-                    if self.stack.is_empty() {
-                        let raw = e.decode().unwrap_or_default();
-                        if self.strict && !raw.trim().is_empty() {
-                            let position = if self.root_ended || self.doc.root_started {
-                                "after </NotepadPlus>"
-                            } else {
-                                "before <NotepadPlus>"
-                            };
-                            return Err(UdlError::InvalidXml(format!(
-                                "unexpected non-whitespace text {position}"
-                            )));
-                        }
+                    let decoded = e.decode().unwrap_or_default();
+                    if self.strict {
+                        validate_xml_chars(&decoded)?;
+                    }
+                    if self.stack.is_empty() && self.strict && !decoded.trim().is_empty() {
+                        let position = if self.root_ended || self.doc.root_started {
+                            "after </NotepadPlus>"
+                        } else {
+                            "before <NotepadPlus>"
+                        };
+                        return Err(UdlError::InvalidXml(format!(
+                            "unexpected non-whitespace text {position}"
+                        )));
                     }
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
-                        let raw = e.decode().unwrap_or_default();
-                        text.push_str(&raw);
+                        text.push_str(&escape_model_literal(&decoded));
                     } else if self.stack.is_empty() && self.root_ended {
                         self.doc.suffix.push_str(&self.xml[event_start..event_end]);
                     } else if !matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
                         self.attach_raw(self.xml[event_start..event_end].to_string());
                     }
                 }
-                Ok(Event::Comment(_))
-                | Ok(Event::Decl(_))
-                | Ok(Event::PI(_))
-                | Ok(Event::DocType(_)) => {
+                Ok(Event::DocType(_)) => {
+                    if self.strict {
+                        return Err(UdlError::InvalidXml(
+                            "DOCTYPE declarations are not allowed".to_string(),
+                        ));
+                    }
+                    if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
+                        // Included in the enclosing raw element slice.
+                    } else if self.stack.is_empty() && self.root_ended {
+                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                    } else if self.stack.is_empty() {
+                        // Part of the document prefix captured at root start.
+                    } else {
+                        self.attach_raw(self.xml[event_start..event_end].to_string());
+                    }
+                }
+                Ok(Event::Comment(_)) | Ok(Event::Decl(_)) | Ok(Event::PI(_)) => {
                     if matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
                         // Included in the enclosing raw element slice.
                     } else if self.stack.is_empty() && self.root_ended {
@@ -2558,7 +2806,10 @@ fn parse_udl_xml(xml: &str, strict: bool) -> Result<Vec<UdlDef>, UdlError> {
 
 fn validate_element_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<(), UdlError> {
     for attr in e.attributes() {
-        attr.map_err(|err| UdlError::InvalidXml(format!("invalid attribute: {err}")))?;
+        let attr = attr.map_err(|err| UdlError::InvalidXml(format!("invalid attribute: {err}")))?;
+        let raw = std::str::from_utf8(&attr.value)
+            .map_err(|_| UdlError::InvalidXml("attribute value is not valid UTF-8".to_string()))?;
+        validate_xml_references(raw)?;
     }
     Ok(())
 }
@@ -2794,21 +3045,6 @@ fn delimiter_specs_from_entries(entries: &[UdlDelimiterEntry]) -> [UdlDelimiterS
         }
     }
     specs
-}
-
-fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
-    if let Ok(Some(ch)) = e.resolve_char_ref() {
-        return ch.to_string();
-    }
-    let name = String::from_utf8_lossy(&e[..]);
-    match name.as_ref() {
-        "amp" => "&".to_string(),
-        "lt" => "<".to_string(),
-        "gt" => ">".to_string(),
-        "quot" => "\"".to_string(),
-        "apos" => "'".to_string(),
-        other => encode_entity_ref(other),
-    }
 }
 
 /// Normalize a whitespace-separated extension list (lower-case, no leading
@@ -4085,6 +4321,144 @@ mod tests {
     }
 
     #[test]
+    fn entity_markers_do_not_collide_with_pua_text_or_numeric_refs() {
+        let exploit = r#"<NotepadPlus>
+    <UserLang name="X" ext="x">
+        <KeywordLists>
+            <Keywords name="Keywords1">&#xE000;quot;&lt;UserLang name="X" ext="x"/&gt;&#xE001;</Keywords>
+        </KeywordLists>
+    </UserLang>
+</NotepadPlus>"#;
+        let def = UdlDef::parse_strict(exploit).unwrap().remove(0);
+        let words = def.keyword_class("Keywords1").unwrap();
+        assert!(!words.contains(&encode_entity_ref("quot")), "{words:?}");
+        let xml = def.to_xml();
+        assert!(!xml.contains("&quot;<UserLang"), "{xml}");
+        assert!(
+            xml.contains("&lt;UserLang name=&quot;X&quot; ext=&quot;x&quot;/&gt;"),
+            "{xml}"
+        );
+        assert_eq!(UdlDef::parse(&xml).len(), 1);
+        let reparsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords1"),
+            def.keyword_class("Keywords1")
+        );
+        assert_eq!(reparsed.to_xml(), xml);
+
+        // Literal PUA marker characters in the source stay literal text and
+        // are never interpreted as an unresolved entity reference.
+        let literal = "<NotepadPlus><UserLang name=\"P\" ext=\"p\"><KeywordLists><Keywords name=\"Keywords1\">\u{E000}quot;\u{E001}</Keywords></KeywordLists></UserLang></NotepadPlus>";
+        let def = UdlDef::parse_strict(literal).unwrap().remove(0);
+        let xml = def.to_xml();
+        assert!(xml.contains("\u{E000}quot;\u{E001}"), "{xml}");
+        assert!(!xml.contains("&quot;"), "{xml}");
+        let reparsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords1"),
+            def.keyword_class("Keywords1")
+        );
+        assert_eq!(reparsed.to_xml(), xml);
+
+        // Numeric references that decode to PUA characters are literal PUA
+        // text too.
+        let numeric = "<NotepadPlus><UserLang name=\"N\" ext=\"n\"><KeywordLists><Keywords name=\"Keywords1\">&#xE000;x&#xE001;</Keywords></KeywordLists></UserLang></NotepadPlus>";
+        let def = UdlDef::parse_strict(numeric).unwrap().remove(0);
+        let xml = def.to_xml();
+        assert!(xml.contains("\u{E000}x\u{E001}"), "{xml}");
+        let reparsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords1"),
+            def.keyword_class("Keywords1")
+        );
+        assert_eq!(reparsed.to_xml(), xml);
+
+        // Predefined entities still resolve and re-escape normally.
+        let amp = "<NotepadPlus><UserLang name=\"A\" ext=\"a\"><KeywordLists><Keywords name=\"Keywords1\">a &amp; b &lt; c</Keywords></KeywordLists></UserLang></NotepadPlus>";
+        let def = UdlDef::parse_strict(amp).unwrap().remove(0);
+        assert_eq!(def.keyword_class("Keywords1"), Some("a & b < c"));
+        assert!(def.to_xml().contains("a &amp; b &lt; c"));
+    }
+
+    #[test]
+    fn numeric_character_references_must_be_xml_1_0_chars() {
+        for bad in ["&#0;", "&#1;", "&#x1F;", "&#xD800;", "&#x110000;"] {
+            let xml = format!(
+                "<NotepadPlus><UserLang name=\"B\" ext=\"b\"><KeywordLists><Keywords name=\"Keywords1\">{bad}</Keywords></KeywordLists></UserLang></NotepadPlus>"
+            );
+            assert!(
+                matches!(UdlDef::parse_strict(&xml), Err(UdlError::InvalidXml(_))),
+                "strict must reject {bad}"
+            );
+            for def in UdlDef::parse(&xml) {
+                let out = def.to_xml();
+                assert!(
+                    out.chars().all(is_xml_char),
+                    "lenient output for {bad} contains forbidden characters: {out:?}"
+                );
+            }
+        }
+        let attr_bad = "<NotepadPlus><UserLang name=\"&#1;\" ext=\"b\"/></NotepadPlus>";
+        assert!(matches!(
+            UdlDef::parse_strict(attr_bad),
+            Err(UdlError::InvalidXml(_))
+        ));
+
+        let good = "<NotepadPlus><UserLang name=\"T\" ext=\"t\"><KeywordLists><Keywords name=\"Keywords1\">a&#9;b</Keywords></KeywordLists></UserLang></NotepadPlus>";
+        let def = UdlDef::parse_strict(good).unwrap().remove(0);
+        assert_eq!(def.keyword_class("Keywords1"), Some("a\tb"));
+
+        let mut def = UdlDef::parse_strict(good).unwrap().remove(0);
+        def.name = "bad\u{1}name".to_string();
+        let xml = def.to_xml();
+        assert!(xml.chars().all(is_xml_char), "{xml:?}");
+        assert!(xml.contains("name=\"badname\""), "{xml}");
+    }
+
+    #[test]
+    fn parse_strict_rejects_bad_references_and_doctype() {
+        let wrap = |body: &str| {
+            format!(
+                "<NotepadPlus><UserLang name=\"X\" ext=\"x\"><KeywordLists><Keywords name=\"Keywords1\">{body}</Keywords></KeywordLists></UserLang></NotepadPlus>"
+            )
+        };
+        for bad in [
+            "&#xZZ;",
+            "&#;",
+            "&#x;",
+            "&#X41;",
+            "&foo bar;",
+            "&1bad;",
+            "&123;",
+        ] {
+            let xml = wrap(bad);
+            assert!(
+                matches!(UdlDef::parse_strict(&xml), Err(UdlError::InvalidXml(_))),
+                "strict must reject {bad}"
+            );
+        }
+        let attr_bad =
+            "<NotepadPlus><UserLang name=\"X\" ext=\"x\" custom=\"&bad name;\"/></NotepadPlus>";
+        assert!(matches!(
+            UdlDef::parse_strict(attr_bad),
+            Err(UdlError::InvalidXml(_))
+        ));
+        let doctype = "<!DOCTYPE NotepadPlus [<!ENTITY foo \"bar\">]><NotepadPlus><UserLang name=\"X\" ext=\"x\"/></NotepadPlus>";
+        assert!(matches!(
+            UdlDef::parse_strict(doctype),
+            Err(UdlError::InvalidXml(_))
+        ));
+        assert_eq!(UdlDef::parse(doctype).len(), 1);
+
+        let good = wrap("a &foo; &amp; &#x41;");
+        let def = UdlDef::parse_strict(&good).unwrap().remove(0);
+        let words = def.keyword_class("Keywords1").unwrap();
+        assert!(words.contains(&encode_entity_ref("foo")), "{words:?}");
+        assert!(words.ends_with(" & A"), "{words:?}");
+        assert!(words.starts_with("a "), "{words:?}");
+    }
+
+    #[test]
     fn parse_strict_rejects_outside_text_and_invalid_attributes() {
         let body = "<NotepadPlus><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>";
         for bad in [
@@ -4286,6 +4660,43 @@ mod tests {
     }
 
     #[test]
+    fn vocabulary_delimiters_tokens_starting_with_double_paren_roundtrip() {
+        let entries = parse_udl_delimiter_groups(r#"1: "((x" | \ | "(([" ; 2: "((" | | "))""#)
+            .expect("tokens starting with (( are accepted");
+        let specs = delimiter_specs_from_entries(&entries);
+        assert_eq!(specs[0].open, vec!["((x"]);
+        assert_eq!(specs[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].close, vec!["((["]);
+        assert_eq!(specs[1].open, vec!["(("]);
+        assert_eq!(specs[1].close, vec!["))"]);
+
+        let formatted = format_udl_delimiter_groups(&entries);
+        assert_eq!(formatted, r#"1: "((x" | \ | "(([" ; 2: "((" |  | ))"#);
+        let reparsed_form = parse_udl_delimiter_groups(&formatted).unwrap();
+        assert_eq!(reparsed_form, entries);
+        assert_eq!(delimiter_specs_from_entries(&reparsed_form), specs);
+
+        // XML storage wraps tokens starting with `((` in `((...))` so they
+        // survive parse_delimiter_entries.
+        let def = UdlDef {
+            name: "DelimParen".to_string(),
+            extensions: vec!["dp".to_string()],
+            delimiters: entries.clone(),
+            ..Default::default()
+        };
+        let xml = def.to_xml();
+        let reparsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert_eq!(reparsed.delimiters, entries);
+        assert_eq!(delimiter_specs_from_entries(&reparsed.delimiters), specs);
+        let form = UdlVocabularyForm::from_def(&reparsed);
+        assert_eq!(form.delimiters, formatted);
+        assert_eq!(
+            parse_udl_delimiter_groups(&form.delimiters).unwrap(),
+            entries
+        );
+    }
+
+    #[test]
     fn vocabulary_delimiters_reject_invalid_input() {
         for (input, expected) in [
             ("[ | \\ | ]", "must start with a number"),
@@ -4298,7 +4709,7 @@ mod tests {
             ("1: | |", "is empty"),
             ("1: [ | | ] ; ; 2: ( | | )", "empty delimiter group"),
             ("1: \"a b\" | | ]", "cannot contain whitespace"),
-            ("1: (( | | ))", "cannot start with '(('"),
+            ("1: \"((x)\" | | ]", "starting with '((' cannot end"),
         ] {
             let err = parse_udl_delimiter_groups(input).unwrap_err();
             assert_eq!(err.field(), "Delimiters");

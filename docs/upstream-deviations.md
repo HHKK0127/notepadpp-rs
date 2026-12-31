@@ -238,7 +238,10 @@
   `/Subtype /CIDFontType0C` と CFF charset の CID（テキストコード・`/W`・
   `/ToUnicode` も CID）および一致する `/CIDSystemInfo`、name-keyed CFF は OTTO へ
   正規化した `/Subtype /OpenType`（CID = グリフ ID、PDF 1.6。必要な場合だけヘッダー
-  を 1.6 へ上げる）を使う。CFF1 はサブセットせず全体を埋め込む。OS/2 `fsType` の
+  を 1.6 へ上げる）を使う。CFF パーサは charset format 0/1/2・FDSelect format 0/3・
+  ROS の registry/ordering 文字列と supplement を検証し、supplement は非負整数（`u32`）
+  のみ受理して負値など範囲外や不正オフセットは CFF 埋め込みを拒否してフォールバックする。
+  CFF1 はサブセットせず全体を埋め込む。OS/2 `fsType` の
   No subsetting（bit 8 / `0x0100`）が立つフォントは、TrueType のサブセット処理と
   可変フォントの変動テーブル除去をスキップし、元フォント全体（可変テーブル含む）を
   サブセットタグなしで埋め込む。TTC は選択フェイス（`fontdb` のフェイス番号、PostScript
@@ -1387,8 +1390,10 @@
   Keywords2〜8 はクラスごとに空白区切りの単語で入力し、WordsStyle `KEYWORDS2`〜
   `KEYWORDS8` と対応する。Operators/Numbers も空白区切りのトークン、Delimiters は
   `N: open | escape | close`
-  を `;` で区切ったグループ（N=1..8、`EOL` で行末終了、`| ; "` を含むトークンは
-  二重引用符で引用）、Prefix は `Keywords1..Keywords8` の空白/カンマ区切り、
+  を `;` で区切ったグループ（N=1..8、`EOL` で行末終了、`| ; "` を含むトークンと
+  `((` 始まりのトークンは二重引用符で引用、空白入りトークンは拒否。`((` 始まりトークンは
+  XML 保存時に `((...))` 包装してラウンドトリップ）、Prefix は
+  `Keywords1..Keywords8` の空白/カンマ区切り、
   decimalSeparator は `0=dot, 1=comma, 2=both`（`.`, `,`, `both` 等も受理）で入力し、
   各欄のプレースホルダとヘルプ、検証エラーバナーを表示する。空欄は既存の Keywords1 と
   同様にクリアとして扱い、不正値（Keywords2〜8 の重複単語・制御文字、Operators/Numbers

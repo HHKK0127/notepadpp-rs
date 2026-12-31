@@ -644,7 +644,7 @@ fn scaled_font_vertical_metrics(face: &SfntFace<'_>) -> Option<(i32, i32, i32)> 
 struct CffCidSystemInfo {
     registry: String,
     ordering: String,
-    supplement: i32,
+    supplement: u32,
 }
 
 /// Parsed CFF1 metadata needed for PDF embedding.
@@ -969,7 +969,7 @@ fn parse_cff1(data: &[u8], expected_glyphs: u16) -> Option<CffInfo> {
                 };
                 let registry = u16::try_from(cff_dict_integer(*registry)?).ok()?;
                 let ordering = u16::try_from(cff_dict_integer(*ordering)?).ok()?;
-                let supplement = i32::try_from(cff_dict_integer(*supplement)?).ok()?;
+                let supplement = u32::try_from(cff_dict_integer(*supplement)?).ok()?;
                 ros = Some((registry, ordering, supplement));
             }
             1236 => fd_array_offset = Some(cff_dict_offset(&operands)?),
@@ -5601,6 +5601,92 @@ mod tests {
         out
     }
 
+    #[derive(Clone, Default)]
+    struct TestCffOptions {
+        charset_format: u8,
+        fd_select_format: u8,
+        fd_values: Vec<u8>,
+        strings: Option<Vec<Vec<u8>>>,
+        supplement: i32,
+        charset_offset_override: Option<usize>,
+        charstrings_offset_override: Option<usize>,
+        fd_array_offset_override: Option<usize>,
+        fd_select_offset_override: Option<usize>,
+    }
+
+    fn test_cff_charset(cids: &[u16], format: u8) -> Vec<u8> {
+        let mut out = vec![format];
+        match format {
+            0 => {
+                for &cid in &cids[1..] {
+                    out.extend_from_slice(&cid.to_be_bytes());
+                }
+            }
+            1 => {
+                let mut index = 1;
+                while index < cids.len() {
+                    let first = cids[index];
+                    let mut left = 0usize;
+                    while index + 1 + left < cids.len()
+                        && usize::from(cids[index + 1 + left]) == usize::from(first) + 1 + left
+                    {
+                        left += 1;
+                    }
+                    assert!(left <= usize::from(u8::MAX));
+                    out.extend_from_slice(&first.to_be_bytes());
+                    out.push(left as u8);
+                    index += 1 + left;
+                }
+            }
+            2 => {
+                let mut index = 1;
+                while index < cids.len() {
+                    let first = cids[index];
+                    let mut left = 0usize;
+                    while index + 1 + left < cids.len()
+                        && usize::from(cids[index + 1 + left]) == usize::from(first) + 1 + left
+                    {
+                        left += 1;
+                    }
+                    assert!(left <= usize::from(u16::MAX));
+                    out.extend_from_slice(&first.to_be_bytes());
+                    out.extend_from_slice(&(left as u16).to_be_bytes());
+                    index += 1 + left;
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn test_cff_fd_select(glyph_count: usize, format: u8, fd_values: &[u8]) -> Vec<u8> {
+        assert_eq!(fd_values.len(), glyph_count);
+        match format {
+            0 => {
+                let mut out = vec![0u8];
+                out.extend_from_slice(fd_values);
+                out
+            }
+            3 => {
+                let mut ranges: Vec<(u16, u8)> = Vec::new();
+                for (glyph, &fd) in fd_values.iter().enumerate() {
+                    if ranges.last().is_none_or(|&(_, previous)| previous != fd) {
+                        ranges.push((glyph as u16, fd));
+                    }
+                }
+                let mut out = vec![3u8];
+                out.extend_from_slice(&(ranges.len() as u16).to_be_bytes());
+                for (first, fd) in ranges {
+                    out.extend_from_slice(&first.to_be_bytes());
+                    out.push(fd);
+                }
+                out.extend_from_slice(&(glyph_count as u16).to_be_bytes());
+                out
+            }
+            _ => vec![format],
+        }
+    }
+
     fn test_cff_top_dict(
         charset_offset: usize,
         charstrings_offset: usize,
@@ -5630,41 +5716,42 @@ mod tests {
         dict
     }
 
-    fn test_cff1_table(glyph_count: usize, cid_keyed: bool, cids: &[u16]) -> Vec<u8> {
+    fn test_cff1_table_with(
+        glyph_count: usize,
+        cid_keyed: bool,
+        cids: &[u16],
+        options: TestCffOptions,
+    ) -> Vec<u8> {
         assert!(glyph_count >= 1);
         let header = vec![1u8, 0, 4, 1];
         let name_index = test_cff_index(&[b"TestCff".to_vec()]);
-        let strings: Vec<Vec<u8>> = if cid_keyed {
-            vec![b"Adobe".to_vec(), b"Identity".to_vec()]
-        } else {
-            Vec::new()
-        };
+        let strings: Vec<Vec<u8>> = options.strings.clone().unwrap_or_else(|| {
+            if cid_keyed {
+                vec![b"Adobe".to_vec(), b"Identity".to_vec()]
+            } else {
+                Vec::new()
+            }
+        });
         let string_index = test_cff_index(&strings);
         let global_subrs = vec![0u8, 0];
         let charstrings: Vec<Vec<u8>> = (0..glyph_count)
             .map(|gid| test_cff_charstring(500 + gid as u16))
             .collect();
         let charstrings_index = test_cff_index(&charstrings);
-        let mut charset = Vec::new();
-        if cid_keyed {
+        let charset_cids: Vec<u16> = if cid_keyed {
             assert_eq!(cids.len(), glyph_count);
-            charset.push(0u8);
-            for &cid in &cids[1..] {
-                charset.extend_from_slice(&cid.to_be_bytes());
-            }
+            cids.to_vec()
         } else {
-            charset.push(0u8);
-            for gid in 1..glyph_count {
-                charset.extend_from_slice(&(gid as u16).to_be_bytes());
-            }
-        }
+            (0..glyph_count as u16).collect()
+        };
+        let charset = test_cff_charset(&charset_cids, options.charset_format);
         let mut private = Vec::new();
         private.extend_from_slice(&test_cff_dict_int(500));
         private.push(20);
         private.extend_from_slice(&test_cff_dict_int(0));
         private.push(21);
         let top_placeholder = if cid_keyed {
-            test_cff_top_dict(0, 0, None, Some((391, 392, 0, 0, 0)))
+            test_cff_top_dict(0, 0, None, Some((391, 392, options.supplement, 0, 0)))
         } else {
             test_cff_top_dict(0, 0, Some((private.len(), 0)), None)
         };
@@ -5677,32 +5764,64 @@ mod tests {
         let charset_offset = prefix_len;
         let charstrings_offset = charset_offset + charset.len();
         let private_offset = charstrings_offset + charstrings_index.len();
+        let fd_values = if options.fd_values.is_empty() {
+            vec![0u8; glyph_count]
+        } else {
+            assert_eq!(options.fd_values.len(), glyph_count);
+            options.fd_values.clone()
+        };
+        let fd_count = fd_values.iter().copied().max().unwrap_or(0) as usize + 1;
         let mut fd_array = Vec::new();
         let mut fd_select = Vec::new();
         let mut fd_array_offset = 0usize;
         let mut fd_select_offset = 0usize;
         if cid_keyed {
-            let mut font_dict = Vec::new();
-            font_dict.extend_from_slice(&test_cff_dict_int(private.len() as i32));
-            font_dict.extend_from_slice(&test_cff_dict_int(private_offset as i32));
-            font_dict.push(18);
-            fd_array = test_cff_index(&[font_dict]);
+            let mut font_dicts = Vec::with_capacity(fd_count);
+            for _ in 0..fd_count {
+                let mut font_dict = Vec::new();
+                font_dict.extend_from_slice(&test_cff_dict_int(private.len() as i32));
+                font_dict.extend_from_slice(&test_cff_dict_int(private_offset as i32));
+                font_dict.push(18);
+                font_dicts.push(font_dict);
+            }
+            fd_array = test_cff_index(&font_dicts);
             fd_array_offset = private_offset + private.len();
             fd_select_offset = fd_array_offset + fd_array.len();
-            fd_select.push(0u8);
-            fd_select.resize(1 + glyph_count, 0u8);
+            fd_select = test_cff_fd_select(glyph_count, options.fd_select_format, &fd_values);
+        }
+        let top_charset_offset = options.charset_offset_override.unwrap_or(charset_offset);
+        let top_charstrings_offset = options
+            .charstrings_offset_override
+            .unwrap_or(charstrings_offset);
+        let top_fd_array_offset = options.fd_array_offset_override.unwrap_or(fd_array_offset);
+        let top_fd_select_offset = options
+            .fd_select_offset_override
+            .unwrap_or(fd_select_offset);
+        for offset in [
+            top_charset_offset,
+            top_charstrings_offset,
+            top_fd_array_offset,
+            top_fd_select_offset,
+        ] {
+            assert!(offset <= i32::MAX as usize);
         }
         let top = if cid_keyed {
             test_cff_top_dict(
-                charset_offset,
-                charstrings_offset,
+                top_charset_offset,
+                top_charstrings_offset,
                 None,
-                Some((391, 392, 0, fd_array_offset, fd_select_offset)),
+                Some((
+                    391,
+                    392,
+                    options.supplement,
+                    top_fd_array_offset,
+                    top_fd_select_offset,
+                )),
             )
         } else {
             test_cff_top_dict(
-                charset_offset,
-                charstrings_offset,
+                top_charset_offset,
+                top_charstrings_offset,
                 Some((private.len(), private_offset)),
                 None,
             )
@@ -5722,6 +5841,10 @@ mod tests {
         out.extend_from_slice(&fd_array);
         out.extend_from_slice(&fd_select);
         out
+    }
+
+    fn test_cff1_table(glyph_count: usize, cid_keyed: bool, cids: &[u16]) -> Vec<u8> {
+        test_cff1_table_with(glyph_count, cid_keyed, cids, TestCffOptions::default())
     }
 
     fn test_sfnt_with_cff(
@@ -6406,6 +6529,167 @@ mod tests {
         variable_tables.push((*b"fvar", vec![0u8; 16]));
         let variable = build_standalone_sfnt(version, variable_tables).expect("variable CFF sfnt");
         assert!(EmbeddedFont::from_bytes(variable, "VarCff").is_none());
+    }
+
+    #[test]
+    fn cff_charset_formats_and_fd_select_format3_parse() {
+        let format1 = test_cff1_table_with(
+            4,
+            true,
+            &[0, 5, 6, 7],
+            TestCffOptions {
+                charset_format: 1,
+                ..Default::default()
+            },
+        );
+        let info = parse_cff1(&format1, 4).expect("CID charset format 1");
+        assert_eq!(info.cid_by_gid, Some(vec![0, 5, 6, 7]));
+
+        let format2 = test_cff1_table_with(
+            4,
+            true,
+            &[0, 9, 10, 11],
+            TestCffOptions {
+                charset_format: 2,
+                ..Default::default()
+            },
+        );
+        let info = parse_cff1(&format2, 4).expect("CID charset format 2");
+        assert_eq!(info.cid_by_gid, Some(vec![0, 9, 10, 11]));
+
+        for format in [1u8, 2] {
+            let name_keyed = test_cff1_table_with(
+                4,
+                false,
+                &[],
+                TestCffOptions {
+                    charset_format: format,
+                    ..Default::default()
+                },
+            );
+            let info = parse_cff1(&name_keyed, 4).expect("name-keyed charset format");
+            assert!(!info.is_cid);
+        }
+
+        let fd3 = test_cff1_table_with(
+            4,
+            true,
+            &[0, 5, 9, 12],
+            TestCffOptions {
+                fd_select_format: 3,
+                fd_values: vec![0, 0, 1, 1],
+                ..Default::default()
+            },
+        );
+        let info = parse_cff1(&fd3, 4).expect("FDSelect format 3");
+        assert_eq!(info.cid_by_gid, Some(vec![0, 5, 9, 12]));
+        assert!(info.cid_system_info.is_some());
+    }
+
+    #[test]
+    fn cff_ros_custom_names_and_supplement_embed() {
+        let cff = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                strings: Some(vec![b"CustomReg".to_vec(), b"CustomOrd".to_vec()]),
+                supplement: 7,
+                ..Default::default()
+            },
+        );
+        let info = parse_cff1(&cff, 3).expect("custom ROS");
+        let ros = info.cid_system_info.expect("ROS info");
+        assert_eq!(ros.registry, "CustomReg");
+        assert_eq!(ros.ordering, "CustomOrd");
+        assert_eq!(ros.supplement, 7);
+
+        let otto = test_sfnt_with_cff("CffRos", cff, &[('A', 1)], 3, u32::from_be_bytes(*b"OTTO"));
+        let mut font = EmbeddedFont::from_bytes(otto, "CffRos").expect("custom ROS font");
+        test_used_font_columns(&mut font, 5, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &font);
+        let pdf = String::from_utf8_lossy(&doc.finish("cff-ros")).into_owned();
+        assert!(
+            pdf.contains("/Registry (CustomReg) /Ordering (CustomOrd) /Supplement 7"),
+            "{pdf}"
+        );
+    }
+
+    #[test]
+    fn cff_negative_supplement_rejects_embedding_and_falls_back() {
+        let cff = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                supplement: -1,
+                ..Default::default()
+            },
+        );
+        assert!(parse_cff1(&cff, 3).is_none());
+        let otto = test_sfnt_with_cff(
+            "CffNegSupplement",
+            cff,
+            &[('A', 1)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        assert!(EmbeddedFont::from_bytes(otto, "CffNegSupplement").is_none());
+    }
+
+    #[test]
+    fn cff_rejects_invalid_offsets_and_variants() {
+        let invalid_options = [
+            TestCffOptions {
+                charset_offset_override: Some(1_000_000),
+                ..Default::default()
+            },
+            TestCffOptions {
+                charstrings_offset_override: Some(1_000_000),
+                ..Default::default()
+            },
+            TestCffOptions {
+                fd_array_offset_override: Some(1_000_000),
+                ..Default::default()
+            },
+            TestCffOptions {
+                fd_select_offset_override: Some(1_000_000),
+                ..Default::default()
+            },
+            TestCffOptions {
+                charset_format: 9,
+                ..Default::default()
+            },
+            TestCffOptions {
+                fd_select_format: 1,
+                ..Default::default()
+            },
+        ];
+        for options in invalid_options {
+            let cff = test_cff1_table_with(3, true, &[0, 5, 9], options);
+            assert!(parse_cff1(&cff, 3).is_none());
+        }
+
+        let name_charset = test_cff1_table_with(
+            3,
+            false,
+            &[],
+            TestCffOptions {
+                charset_offset_override: Some(1_000_000),
+                ..Default::default()
+            },
+        );
+        assert!(parse_cff1(&name_charset, 3).is_none());
+
+        let valid = test_cff1_table(3, true, &[0, 5, 9]);
+        assert!(parse_cff1(&valid, 3).is_some());
+        for len in 0..valid.len() {
+            assert!(
+                parse_cff1(&valid[..len], 3).is_none(),
+                "truncated CFF at {len} must be rejected"
+            );
+        }
     }
 
     #[test]
