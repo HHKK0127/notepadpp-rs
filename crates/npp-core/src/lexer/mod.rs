@@ -1262,8 +1262,8 @@ pub struct MakeDefineFrame {
     /// Variable name following `define`, if one was present.
     pub name: String,
     /// Collected body text with trailing-backslash logical continuations
-    /// joined like GNU make. Shared copy-on-write so per-line state clones are
-    /// O(1) even while the body grows.
+    /// joined like GNU make. Shared copy-on-write so cloning a frame does not
+    /// copy the accumulated body.
     pub body: Arc<String>,
 }
 
@@ -1399,10 +1399,12 @@ pub struct LexState {
     pub make_recipe_continue: bool,
     /// Makefile: tracked simple variable values used to expand assignment
     /// values such as `.RECIPEPREFIX = $(TAB)` and `define` bodies. Shared
-    /// copy-on-write so per-line state clones are O(1).
+    /// copy-on-write so cloning the state does not copy the variable table.
     pub make_variables: Arc<BTreeMap<String, String>>,
     /// Makefile: open `define` blocks, outermost first, with their names and
-    /// accumulated body text (shared via [`MakeDefineFrame::body`]).
+    /// accumulated body text (body strings shared via
+    /// [`MakeDefineFrame::body`]; cloning the stack copies only the frame
+    /// headers, not the body text).
     pub make_define_stack: Vec<MakeDefineFrame>,
     /// Makefile: the previous `define` body line ended with an odd number of
     /// backslashes, so this line continues the same logical line.
@@ -1574,7 +1576,7 @@ impl LexState {
         self.make_define_depth = 0;
         self.make_recipe_prefix = None;
         self.make_recipe_continue = false;
-        Arc::make_mut(&mut self.make_variables).clear();
+        self.make_variables = Arc::new(BTreeMap::new());
         self.make_define_stack.clear();
         self.make_define_continue = false;
         self.batch_continued_line = false;

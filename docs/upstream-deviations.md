@@ -893,7 +893,9 @@
   論理行継続として次の物理行を本文へ連結し（GNU make 同様にバックスラッシュ改行前後の
   空白を 1 個の空白へ畳む）、継続行では define / endef を行頭ディレクティブとして認識
   しない。開いている define の名前と本文は LexState::make_define_stack に保持する
-  （make_variables と本文は Arc 共有の COW にして行状態クローンを O(1) に保つ）。
+  （make_variables は Arc 共有の COW、define 本文は Arc<String> の COW とし、
+  通常行の状態クローンでは変数表や本文の実体を複製しない。make_define_stack の
+  Vec 自体はクローン時にフレーム（名前と Arc ハンドル）を複製する）。
   # コメントは直前の連続バックスラッシュ数が奇数ならエスケープ（コメントにしない）、
   偶数ならコメント開始と判定する。これら状態は reset_embedded_code_state で
   クリアする。残差: 上流 LexMake は行独立でこれら複数行状態を持たない。

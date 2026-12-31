@@ -545,6 +545,56 @@ fn makefile_state_clones_share_variable_and_define_storage() {
 }
 
 #[test]
+fn makefile_question_assignment_keeps_existing_and_skips_cow() {
+    let make = lexer("makefile");
+    let (_, state) = make.tokenize_line("A = first", LexState::default());
+    let (_, state) = make.tokenize_line("B ?= created", state);
+    assert_eq!(
+        state.make_variables.get("A").map(String::as_str),
+        Some("first")
+    );
+    assert_eq!(
+        state.make_variables.get("B").map(String::as_str),
+        Some("created")
+    );
+
+    // Assigning to an existing variable is a no-op and must not trigger
+    // copy-on-write on a shared table.
+    let cloned = state.clone();
+    assert!(Arc::ptr_eq(&state.make_variables, &cloned.make_variables));
+    let (_, after) = make.tokenize_line("A ?= ignored", cloned);
+    assert_eq!(
+        after.make_variables.get("A").map(String::as_str),
+        Some("first")
+    );
+    assert!(
+        Arc::ptr_eq(&state.make_variables, &after.make_variables),
+        "existing-key ?= must not clone the shared variable table"
+    );
+
+    // A new key on a shared table still inserts independently.
+    let cloned = state.clone();
+    let (_, added) = make.tokenize_line("C ?= new", cloned);
+    assert_eq!(
+        added.make_variables.get("C").map(String::as_str),
+        Some("new")
+    );
+    assert!(!state.make_variables.contains_key("C"));
+}
+
+#[test]
+fn makefile_define_stack_clones_are_independent() {
+    let make = lexer("makefile");
+    let (_, state) = make.tokenize_line("define outer", LexState::default());
+    let cloned = state.clone();
+    let (_, nested) = make.tokenize_line("define inner", cloned);
+    assert_eq!(state.make_define_stack.len(), 1);
+    assert_eq!(state.make_define_stack[0].name, "outer");
+    assert_eq!(nested.make_define_stack.len(), 2);
+    assert_eq!(nested.make_define_stack[1].name, "inner");
+}
+
+#[test]
 fn makefile_define_body_continuation_joins_logical_lines() {
     let make = lexer("makefile");
     let (_, state) = make.tokenize_line("define BODY", LexState::default());
@@ -804,6 +854,8 @@ fn make_state_resets_for_embedded_markup() {
         make_define_continue: true,
         ..LexState::default()
     };
+    let shared = state.clone();
+    assert!(Arc::ptr_eq(&state.make_variables, &shared.make_variables));
     state.reset_embedded_code_state();
     assert!(!state.in_make_define);
     assert_eq!(state.make_define_depth, 0);
@@ -812,6 +864,12 @@ fn make_state_resets_for_embedded_markup() {
     assert!(state.make_variables.is_empty());
     assert!(state.make_define_stack.is_empty());
     assert!(!state.make_define_continue);
+    // Reset must detach from any shared snapshot instead of clearing it.
+    assert!(!Arc::ptr_eq(&state.make_variables, &shared.make_variables));
+    assert_eq!(
+        shared.make_variables.get("TAB").map(String::as_str),
+        Some(">")
+    );
 }
 
 #[test]

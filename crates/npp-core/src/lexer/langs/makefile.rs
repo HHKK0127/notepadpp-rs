@@ -279,11 +279,12 @@ pub(in crate::lexer) fn apply_make_assignment(
 ) {
     match op {
         "?=" => {
-            let variables = Arc::make_mut(&mut state.make_variables);
-            if variables.contains_key(name) {
+            // Check before copy-on-write so an existing variable does not
+            // clone a shared table only to discard the clone.
+            if state.make_variables.contains_key(name) {
                 return;
             }
-            variables.insert(name.to_string(), raw_value);
+            Arc::make_mut(&mut state.make_variables).insert(name.to_string(), raw_value);
         }
         "+=" => {
             let entry = Arc::make_mut(&mut state.make_variables)
