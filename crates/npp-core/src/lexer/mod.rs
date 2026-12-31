@@ -6058,7 +6058,6 @@ impl Lexer {
         }
 
         let mut i = inline_start;
-        let mut closed_html_comment = false;
         if state.markdown_html_tag.is_some() {
             i = scan_markdown_tag_attributes(chars, 0, &mut tokens, &mut state.markdown_html_tag);
         }
@@ -6068,7 +6067,6 @@ impl Lexer {
                     let end = pos + 3;
                     tokens.push(Token::new(i, end, TokenKind::Comment));
                     state.markdown_html_comment = false;
-                    closed_html_comment = true;
                     i = end;
                 } else {
                     tokens.push(Token::new(i, n, TokenKind::Comment));
@@ -6172,15 +6170,30 @@ impl Lexer {
             }
             i += 1;
         }
-        if closed_html_comment {
-            // An HTML comment block is not paragraph content, so following
-            // indented code and thematic breaks are recognized normally.
-            state.markdown_prev_content = false;
-            state.markdown_prev_paragraph = false;
-        } else {
-            state.markdown_prev_content = chars.iter().any(|ch| !ch.is_whitespace());
-            state.markdown_prev_paragraph = state.markdown_prev_content;
+        // Paragraph state reflects non-comment content on the line. An HTML
+        // comment (single-line or the closing line of a multi-line comment)
+        // is not paragraph content, so a following `---` is a thematic break;
+        // text before or after the comment still counts as content.
+        let mut content_pos = 0usize;
+        let mut has_content = false;
+        for token in &tokens {
+            if token.kind != TokenKind::Comment {
+                continue;
+            }
+            if chars[content_pos..token.start]
+                .iter()
+                .any(|ch| !ch.is_whitespace())
+            {
+                has_content = true;
+                break;
+            }
+            content_pos = token.end;
         }
+        if !has_content && chars[content_pos..n].iter().any(|ch| !ch.is_whitespace()) {
+            has_content = true;
+        }
+        state.markdown_prev_content = has_content;
+        state.markdown_prev_paragraph = has_content;
         (tokens, state)
     }
 
@@ -24795,6 +24808,52 @@ mod tests {
         assert_eq!(
             token_texts("---", &tokens),
             vec![(TokenKind::MarkdownHrule, "---".into())]
+        );
+    }
+
+    #[test]
+    fn markdown_comment_only_lines_do_not_set_setext_context() {
+        let lexer = lexer("markdown");
+        // Single-line HTML comment leaves no paragraph content.
+        let (_, state) = lexer.tokenize_line("<!-- c -->", LexState::default());
+        assert!(!state.markdown_prev_content);
+        assert!(!state.markdown_prev_paragraph);
+        let (tokens, _) = lexer.tokenize_line("---", state);
+        assert_eq!(
+            token_texts("---", &tokens),
+            vec![(TokenKind::MarkdownHrule, "---".into())]
+        );
+
+        // The closing line of a multi-line comment behaves the same as a
+        // single-line comment.
+        let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+        let (_, state) = lexer.tokenize_line("close -->", state);
+        assert!(!state.markdown_prev_content);
+        assert!(!state.markdown_prev_paragraph);
+        let (tokens, _) = lexer.tokenize_line("---", state);
+        assert_eq!(
+            token_texts("---", &tokens),
+            vec![(TokenKind::MarkdownHrule, "---".into())]
+        );
+
+        // Text after the closing `-->` is still paragraph content.
+        let (_, state) = lexer.tokenize_line("text <!-- note -->", LexState::default());
+        assert!(state.markdown_prev_content);
+        assert!(state.markdown_prev_paragraph);
+        let (tokens, _) = lexer.tokenize_line("---", state);
+        assert_eq!(
+            token_texts("---", &tokens),
+            vec![(TokenKind::Keyword, "---".into())]
+        );
+
+        let (_, state) = lexer.tokenize_line("<!-- open", LexState::default());
+        let (_, state) = lexer.tokenize_line("close --> text", state);
+        assert!(state.markdown_prev_content);
+        assert!(state.markdown_prev_paragraph);
+        let (tokens, _) = lexer.tokenize_line("---", state);
+        assert_eq!(
+            token_texts("---", &tokens),
+            vec![(TokenKind::Keyword, "---".into())]
         );
     }
 
