@@ -1251,17 +1251,26 @@
   水平線（MarkdownHrule）、リンク [text](url) / 画像 ![alt](src) / 参照リンク
   [text][ref]・[id]: url / 自動リンク <https://...>・<user@host>（MarkdownLink）、
   HTML コメント（複数行を LexState::markdown_html_comment で保持し Comment）と HTML タグ
-  （Tag / TagEnd / Attribute / String / Char / Operator、<!DOCTYPE> 等は Directive）、
-  バックスラッシュエスケープ（MarkdownEscape）を色分けする。複数行状態は LexState
-  （markdown_fence / markdown_html_comment / markdown_prev_content）に保持し、
+  （Tag / TagEnd / Attribute / String / Char / Operator、<!DOCTYPE> 等は Directive。
+  複数行にまたがる開きタグと引用符内の属性値は LexState::markdown_html_tag で保持し、
+  引用符内の > では閉じない）、4 スペース/タブ（4 カラム展開）のインデントコードブロック
+  （MarkdownCodeBlock、LexState::markdown_indented_code で継続行・内部空行を保持）、
+  バックスラッシュエスケープ（MarkdownEscape）を色分けする。インデントコードブロックは
+  CommonMark に合わせて段落を中断せず、前後の空行・見出しや水平線などのブロック境界で
+  開始し、リストの内容インデント（LexState::markdown_list_indent、単一レベル追跡）を
+  考慮してリスト継続行を誤判定しない。ネストしたリストやブロック引用内のリストは
+  単一レベル追跡の近似で、インデントコード開始には直前が段落でないことに加え空白行
+  またはブロック境界が必要。上流 LexMarkdown.cxx 自体はインデントコードブロックと
+  埋め込み HTML を対象外とするため、これらは本移植の独自拡張。複数行状態は LexState
+  （markdown_fence / markdown_indented_code / markdown_html_tag / markdown_html_comment /
+  markdown_prev_content / markdown_prev_paragraph / markdown_list_indent）に保持し、
   reset_embedded_code_state でクリアする。stylers.model.xml に markdown の WordsStyle 表が
   無いため、TokenKind::style_names() は上流スタイル名候補（CODE BLOCK / BLOCK QUOTE /
   ULIST ITEM / OLIST ITEM / HRULE / LINK / STRIKEOUT 等）と既存名フォールバックを持ち、
   エディター・印刷 PDF・Markdown プレビューのコードフェンスで共通の内蔵フォールバック色
   （npp-ui::markdown_preview::fallback_token_color）で描画する（スタイル表の無い言語は
-  エディターと印刷でも共通フォールバック色を使う）。残差: インデントコードブロックの
-  色分け、複数行 HTML タグの状態保持、上流の折りたたみ（fold）は未対応。専用の
-  WordsStyle 表は追加しない
+  エディターと印刷でも共通フォールバック色を使う）。残差: 上流の折りたたみ（fold）のみ
+  未対応。専用の WordsStyle 表は追加しない
 - 明示的背景色: WordsStyle.bgColor が同じレクサー表の DEFAULT 背景と異なるトークン
   （HTML/XML の ENTITY / VALUE / SGML COMMAND、CSS の UNKNOWN PSEUDOCLASS、
   Makefile の PREPROCESSOR、Ruby の DEF NAME、bash の PARAM / HERE Q 等）を
@@ -1320,8 +1329,9 @@
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC
   KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
   Markdown は独自拡張のソースレクサーで、同梱モデルに専用 WordsStyle 表が無いため内蔵
-  フォールバック色で色分けし、インデントコードブロックと複数行 HTML タグの状態保持、
-  上流の折りたたみ（fold）は未対応とする。
+  フォールバック色で色分けする。インデントコードブロックと複数行 HTML タグは上流
+  LexMarkdown.cxx が対象外のため本移植の独自拡張として実装し、残差は上流の折りたたみ
+  （fold）のみ未対応とする。
 - 印刷 PDF の背景矩形・折り返し・行送りは埋め込み TrueType 本文フォントがある
   場合は実測グリフ幅・フォントメトリクス（ascent/descent + hhea の lineGap、
   OS/2 v4+ の USE_TYPO_METRICS 時は sTypoLineGap、負値 0・1em 上限）・空白境界

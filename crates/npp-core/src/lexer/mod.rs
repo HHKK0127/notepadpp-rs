@@ -1136,6 +1136,13 @@ pub struct MarkdownFenceState {
     pub len: usize,
 }
 
+/// Active multi-line Markdown HTML tag carried across lines (`<tag\n attr>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkdownHtmlTagState {
+    /// Attribute value quote character (`"` or `'`) open at the line end.
+    pub quote: Option<char>,
+}
+
 /// One active Verilog conditional-compilation section (`ifdef`/`ifndef`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerilogConditionalBranch {
@@ -1473,11 +1480,20 @@ pub struct LexState {
     pub vb_multiline_string: bool,
     /// Markdown: active fenced code block (` ``` ` / `~~~`), if any.
     pub markdown_fence: Option<MarkdownFenceState>,
+    /// Markdown: active 4-space/tab indented code block carried across lines.
+    pub markdown_indented_code: bool,
+    /// Markdown: active multi-line HTML tag, if any.
+    pub markdown_html_tag: Option<MarkdownHtmlTagState>,
     /// Markdown: inside a multi-line HTML comment (`<!-- ... -->`).
     pub markdown_html_comment: bool,
     /// Markdown: the previous line had non-whitespace content (used to tell
     /// Setext heading underlines from thematic breaks).
     pub markdown_prev_content: bool,
+    /// Markdown: the previous line was paragraph content, so an indented
+    /// code block must not interrupt it (CommonMark).
+    pub markdown_prev_paragraph: bool,
+    /// Markdown: content-column indentation of the active list item, if any.
+    pub markdown_list_indent: Option<usize>,
     /// User Defined Language: active delimiter group index + 1 (`1`..=`8`),
     /// `None` outside a delimiter.
     pub udl_delimiter: Option<u8>,
@@ -1567,8 +1583,12 @@ impl LexState {
         self.sql_line_state = SqlLineState::Default;
         self.vb_multiline_string = false;
         self.markdown_fence = None;
+        self.markdown_indented_code = false;
+        self.markdown_html_tag = None;
         self.markdown_html_comment = false;
         self.markdown_prev_content = false;
+        self.markdown_prev_paragraph = false;
+        self.markdown_list_indent = None;
         self.udl_delimiter = None;
     }
 }
@@ -5857,6 +5877,7 @@ impl Lexer {
         let mut tokens = Vec::new();
         if n == 0 {
             state.markdown_prev_content = false;
+            state.markdown_prev_paragraph = false;
             return (tokens, state);
         }
 
@@ -5867,14 +5888,40 @@ impl Lexer {
             }
             tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
             state.markdown_prev_content = false;
+            state.markdown_prev_paragraph = false;
             return (tokens, state);
         }
 
         let mut inline_start = 0usize;
-        if !state.markdown_html_comment {
+        if !state.markdown_html_comment && state.markdown_html_tag.is_none() {
             if chars.iter().all(|ch| ch.is_whitespace()) {
                 state.markdown_prev_content = false;
+                state.markdown_prev_paragraph = false;
                 return (tokens, state);
+            }
+            let indent_columns = markdown_indent_columns(chars);
+            let required_indent = 4 + state.markdown_list_indent.unwrap_or(0);
+            // Continue or start a CommonMark 4-space/tab indented code block.
+            if state.markdown_indented_code {
+                if indent_columns >= required_indent {
+                    tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+                    state.markdown_prev_content = true;
+                    state.markdown_prev_paragraph = false;
+                    return (tokens, state);
+                }
+                state.markdown_indented_code = false;
+            } else if !state.markdown_prev_paragraph && indent_columns >= required_indent {
+                state.markdown_indented_code = true;
+                tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+                state.markdown_prev_content = true;
+                state.markdown_prev_paragraph = false;
+                return (tokens, state);
+            }
+            if state
+                .markdown_list_indent
+                .is_some_and(|content_col| indent_columns < content_col)
+            {
+                state.markdown_list_indent = None;
             }
             let indent = chars
                 .iter()
@@ -5900,10 +5947,15 @@ impl Lexer {
                         block_start + 2,
                         TokenKind::MarkdownOlistMarker,
                     ));
+                    if state.markdown_list_indent.is_none() {
+                        state.markdown_list_indent =
+                            Some(markdown_list_content_indent(chars, block_start + 2));
+                    }
                     inline_start = block_start + 2;
                 } else if (1..=6).contains(&run_len) {
                     tokens.push(Token::new(0, n, TokenKind::Keyword));
                     state.markdown_prev_content = true;
+                    state.markdown_prev_paragraph = false;
                     return (tokens, state);
                 }
             }
@@ -5913,12 +5965,14 @@ impl Lexer {
                 if state.markdown_prev_content && is_markdown_setext_underline(chars, block_start) {
                     tokens.push(Token::new(0, n, TokenKind::Keyword));
                     state.markdown_prev_content = true;
+                    state.markdown_prev_paragraph = false;
                     return (tokens, state);
                 }
                 // Horizontal rule (`---`, `***`, `___`).
                 if is_markdown_hrule(chars, block_start) {
                     tokens.push(Token::new(0, n, TokenKind::MarkdownHrule));
                     state.markdown_prev_content = true;
+                    state.markdown_prev_paragraph = false;
                     return (tokens, state);
                 }
                 // Fenced code block opener (` ``` ` / `~~~`).
@@ -5937,6 +5991,7 @@ impl Lexer {
                         len: run_len,
                     });
                     state.markdown_prev_content = false;
+                    state.markdown_prev_paragraph = false;
                     return (tokens, state);
                 }
                 // Block quote markers (`>`, `> >`).
@@ -5961,6 +6016,10 @@ impl Lexer {
                         block_start + 1,
                         TokenKind::MarkdownUlistMarker,
                     ));
+                    if state.markdown_list_indent.is_none() {
+                        state.markdown_list_indent =
+                            Some(markdown_list_content_indent(chars, block_start + 1));
+                    }
                     inline_start = block_start + 1;
                 } else if let Some(marker_end) = markdown_ordered_list_marker(chars, block_start) {
                     tokens.push(Token::new(
@@ -5968,6 +6027,10 @@ impl Lexer {
                         marker_end,
                         TokenKind::MarkdownOlistMarker,
                     ));
+                    if state.markdown_list_indent.is_none() {
+                        state.markdown_list_indent =
+                            Some(markdown_list_content_indent(chars, marker_end));
+                    }
                     inline_start = marker_end;
                 } else {
                     inline_start = block_start;
@@ -5976,6 +6039,9 @@ impl Lexer {
         }
 
         let mut i = inline_start;
+        if state.markdown_html_tag.is_some() {
+            i = scan_markdown_tag_attributes(chars, 0, &mut tokens, &mut state.markdown_html_tag);
+        }
         while i < n {
             if state.markdown_html_comment {
                 if let Some(pos) = find_seq(chars, i, "-->") {
@@ -6069,7 +6135,9 @@ impl Lexer {
                     i = end;
                     continue;
                 }
-                if let Some(end) = scan_markdown_html_tag(chars, i, &mut tokens) {
+                if let Some(end) =
+                    scan_markdown_html_tag(chars, i, &mut tokens, &mut state.markdown_html_tag)
+                {
                     i = end;
                     continue;
                 }
@@ -6084,6 +6152,7 @@ impl Lexer {
             i += 1;
         }
         state.markdown_prev_content = chars.iter().any(|ch| !ch.is_whitespace());
+        state.markdown_prev_paragraph = state.markdown_prev_content;
         (tokens, state)
     }
 
@@ -11545,6 +11614,48 @@ fn is_markdown_escapable(ch: char) -> bool {
     )
 }
 
+/// Leading indentation width in columns, expanding tabs to 4-column stops.
+fn markdown_indent_columns(chars: &[char]) -> usize {
+    let mut columns = 0usize;
+    for &ch in chars {
+        match ch {
+            ' ' => columns += 1,
+            '\t' => columns = (columns / 4 + 1) * 4,
+            _ => break,
+        }
+    }
+    columns
+}
+
+/// Column position of `end` in `chars`, expanding tabs to 4-column stops.
+fn markdown_column_at(chars: &[char], end: usize) -> usize {
+    let mut columns = 0usize;
+    for &ch in &chars[..end.min(chars.len())] {
+        if ch == '\t' {
+            columns = (columns / 4 + 1) * 4;
+        } else {
+            columns += 1;
+        }
+    }
+    columns
+}
+
+/// Content-column indentation of a list marker ending at `marker_end`.
+fn markdown_list_content_indent(chars: &[char], marker_end: usize) -> usize {
+    let marker_end_col = markdown_column_at(chars, marker_end);
+    let mut i = marker_end;
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    let padding = markdown_column_at(chars, i) - marker_end_col;
+    let padding = if (1..=4).contains(&padding) {
+        padding
+    } else {
+        1
+    };
+    marker_end_col + padding
+}
+
 fn is_markdown_fence_close(chars: &[char], fence: MarkdownFenceState) -> bool {
     let mut i = 0usize;
     while i < chars.len() && i < 3 && chars[i] == ' ' {
@@ -11756,7 +11867,106 @@ fn markdown_link_end(chars: &[char], start: usize) -> Option<usize> {
     Some(j + 1)
 }
 
-fn scan_markdown_html_tag(chars: &[char], start: usize, tokens: &mut Vec<Token>) -> Option<usize> {
+/// Continue scanning a Markdown HTML open tag's attributes from `start`.
+/// Keeps `tag_state` updated across lines; clears it when the tag closes or
+/// restarts at a stray `<`.
+fn scan_markdown_tag_attributes(
+    chars: &[char],
+    start: usize,
+    tokens: &mut Vec<Token>,
+    tag_state: &mut Option<MarkdownHtmlTagState>,
+) -> usize {
+    let n = chars.len();
+    let mut i = start;
+    while i < n {
+        if let Some(quote) = tag_state.as_ref().and_then(|state| state.quote) {
+            let mut j = i;
+            while j < n && chars[j] != quote {
+                j += 1;
+            }
+            let (end, closed) = if j < n { (j + 1, true) } else { (n, false) };
+            let kind = if quote == '"' {
+                TokenKind::String
+            } else {
+                TokenKind::Char
+            };
+            tokens.push(Token::new(i, end, kind));
+            i = end;
+            if closed {
+                if let Some(state) = tag_state.as_mut() {
+                    state.quote = None;
+                }
+                continue;
+            }
+            break;
+        }
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '>' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Tag));
+            *tag_state = None;
+            return i + 1;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'>') {
+            tokens.push(Token::new(i, i + 2, TokenKind::Tag));
+            *tag_state = None;
+            return i + 2;
+        }
+        if c == '=' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            let mut j = i + 1;
+            while j < n && chars[j] != c {
+                j += 1;
+            }
+            let (end, closed) = if j < n { (j + 1, true) } else { (n, false) };
+            let kind = if c == '"' {
+                TokenKind::String
+            } else {
+                TokenKind::Char
+            };
+            tokens.push(Token::new(i, end, kind));
+            if !closed && let Some(state) = tag_state.as_mut() {
+                state.quote = Some(c);
+            }
+            i = end;
+            continue;
+        }
+        if c == '/' {
+            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
+            i += 1;
+            continue;
+        }
+        if c == '<' {
+            *tag_state = None;
+            return i;
+        }
+        let attr_start = i;
+        let mut j = i + 1;
+        while j < n
+            && !chars[j].is_whitespace()
+            && !matches!(chars[j], '=' | '>' | '<' | '"' | '\'' | '/')
+        {
+            j += 1;
+        }
+        tokens.push(Token::new(attr_start, j, TokenKind::Attribute));
+        i = j;
+    }
+    i
+}
+
+fn scan_markdown_html_tag(
+    chars: &[char],
+    start: usize,
+    tokens: &mut Vec<Token>,
+    tag_state: &mut Option<MarkdownHtmlTagState>,
+) -> Option<usize> {
     let n = chars.len();
     if chars.get(start) != Some(&'<') || starts_with(chars, start, "<!--") {
         return None;
@@ -11803,61 +12013,8 @@ fn scan_markdown_html_tag(chars: &[char], start: usize, tokens: &mut Vec<Token>)
         return Some(end);
     }
     tokens.push(Token::new(start, k, TokenKind::Tag));
-    let mut i = k;
-    while i < n {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '>' {
-            tokens.push(Token::new(i, i + 1, TokenKind::Tag));
-            return Some(i + 1);
-        }
-        if c == '/' && chars.get(i + 1) == Some(&'>') {
-            tokens.push(Token::new(i, i + 2, TokenKind::Tag));
-            return Some(i + 2);
-        }
-        if c == '=' {
-            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
-            i += 1;
-            continue;
-        }
-        if c == '"' || c == '\'' {
-            let mut j = i + 1;
-            while j < n && chars[j] != c {
-                j += 1;
-            }
-            let end = if j < n { j + 1 } else { n };
-            let kind = if c == '"' {
-                TokenKind::String
-            } else {
-                TokenKind::Char
-            };
-            tokens.push(Token::new(i, end, kind));
-            i = end;
-            continue;
-        }
-        if c == '/' {
-            tokens.push(Token::new(i, i + 1, TokenKind::Operator));
-            i += 1;
-            continue;
-        }
-        if c == '<' {
-            break;
-        }
-        let attr_start = i;
-        let mut j = i + 1;
-        while j < n
-            && !chars[j].is_whitespace()
-            && !matches!(chars[j], '=' | '>' | '<' | '"' | '\'' | '/')
-        {
-            j += 1;
-        }
-        tokens.push(Token::new(attr_start, j, TokenKind::Attribute));
-        i = j;
-    }
-    Some(i.max(k))
+    *tag_state = Some(MarkdownHtmlTagState { quote: None });
+    Some(scan_markdown_tag_attributes(chars, k, tokens, tag_state))
 }
 
 fn is_tag_name_start(ch: char) -> bool {
@@ -24303,6 +24460,214 @@ mod tests {
         // A multi-line HTML comment is cleared by the embedded-state reset.
         let (_, mut state) = lexer.tokenize_line("<!-- open", LexState::default());
         assert!(state.markdown_html_comment);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+        let (tokens, _) = lexer.tokenize_line("# Heading", state);
+        assert_eq!(tokens[0].kind, TokenKind::Keyword);
+    }
+
+    #[test]
+    fn markdown_indented_code_respects_commonmark_boundaries() {
+        let lexer = lexer("markdown");
+        let (tokens, state) = lexer.tokenize_line("    let x = *y*;", LexState::default());
+        assert_eq!(
+            token_texts("    let x = *y*;", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "    let x = *y*;".into())]
+        );
+        assert!(state.markdown_indented_code);
+
+        // Continuation lines (including tabs) stay inside the code block.
+        let (tokens, state) = lexer.tokenize_line("\tmore code", state);
+        assert_eq!(
+            token_texts("\tmore code", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "\tmore code".into())]
+        );
+        assert!(state.markdown_indented_code);
+
+        // Blank lines keep the block open, and an unindented line ends it.
+        let (tokens, state) = lexer.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert!(state.markdown_indented_code);
+        let (tokens, state) = lexer.tokenize_line("    still code", state);
+        assert_eq!(tokens[0].kind, TokenKind::MarkdownCodeBlock);
+        assert!(state.markdown_indented_code);
+        let (tokens, state) = lexer.tokenize_line("*em*", state);
+        assert!(!state.markdown_indented_code);
+        assert!(
+            tokens.iter().any(|token| token.kind == TokenKind::Operator),
+            "{tokens:?}"
+        );
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+
+        // An indented code block cannot interrupt a paragraph.
+        let (_, state) = lexer.tokenize_line("paragraph line", LexState::default());
+        let (tokens, state) = lexer.tokenize_line("    continuation", state);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+        assert!(!state.markdown_indented_code);
+        // After a blank line, indentation starts a code block again.
+        let (_, state) = lexer.tokenize_line("", state);
+        let (tokens, state) = lexer.tokenize_line("    code", state);
+        assert_eq!(
+            token_texts("    code", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+        );
+        assert!(state.markdown_indented_code);
+
+        // Headings are block boundaries, so indentation starts code directly.
+        let (_, state) = lexer.tokenize_line("# Heading", LexState::default());
+        let (tokens, _) = lexer.tokenize_line("    code", state);
+        assert_eq!(
+            token_texts("    code", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+        );
+    }
+
+    #[test]
+    fn markdown_indented_code_avoids_list_continuation_false_positives() {
+        let lexer = lexer("markdown");
+        let (_, state) = lexer.tokenize_line("- item", LexState::default());
+        assert_eq!(state.markdown_list_indent, Some(2));
+        // Direct indented continuation of a list item is not code.
+        let (tokens, state) = lexer.tokenize_line("    continuation", state);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+        assert!(!state.markdown_indented_code);
+
+        // Blank line inside the list keeps the list content indent.
+        let (_, state) = lexer.tokenize_line("", LexState::default());
+        let (_, state) = lexer.tokenize_line("- item", state);
+        let (_, state) = lexer.tokenize_line("", state);
+        assert_eq!(state.markdown_list_indent, Some(2));
+        let (tokens, state) = lexer.tokenize_line("    continuation", state);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+        assert!(!state.markdown_indented_code);
+        // A nested list marker is not mistaken for indented code either.
+        let (_, state) = lexer.tokenize_line("", state);
+        let (tokens, _) = lexer.tokenize_line("    - nested", state);
+        assert!(
+            tokens
+                .iter()
+                .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+            "{tokens:?}"
+        );
+
+        // Code inside a list requires four columns beyond the list content.
+        let (_, state) = lexer.tokenize_line("- item", LexState::default());
+        let (_, state) = lexer.tokenize_line("", state);
+        let (tokens, state) = lexer.tokenize_line("      code", state);
+        assert_eq!(
+            token_texts("      code", &tokens),
+            vec![(TokenKind::MarkdownCodeBlock, "      code".into())]
+        );
+        assert!(state.markdown_indented_code);
+        // A non-indented line clears the list context.
+        let (_, state) = lexer.tokenize_line("paragraph", state);
+        assert_eq!(state.markdown_list_indent, None);
+
+        // Reset clears indented code and list state.
+        let (_, state) = lexer.tokenize_line("- item", LexState::default());
+        let (_, state) = lexer.tokenize_line("", state);
+        let (_, mut state) = lexer.tokenize_line("      code", state);
+        assert!(state.markdown_indented_code);
+        state.reset_embedded_code_state();
+        assert_eq!(state, LexState::default());
+    }
+
+    #[test]
+    fn markdown_multiline_html_tags_and_quoted_gt() {
+        let lexer = lexer("markdown");
+
+        let (tokens, state) = lexer.tokenize_line("<div", LexState::default());
+        assert_eq!(
+            token_texts("<div", &tokens),
+            vec![(TokenKind::Tag, "<div".into())]
+        );
+        assert_eq!(
+            state.markdown_html_tag,
+            Some(MarkdownHtmlTagState { quote: None })
+        );
+        let (tokens, state) = lexer.tokenize_line(" class=\"x\">", state);
+        assert_eq!(
+            token_texts(" class=\"x\">", &tokens),
+            vec![
+                (TokenKind::Attribute, "class".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::String, "\"x\"".into()),
+                (TokenKind::Tag, ">".into()),
+            ]
+        );
+        assert_eq!(state.markdown_html_tag, None);
+
+        // `>` inside a quoted attribute value does not close the tag.
+        let (tokens, state) =
+            lexer.tokenize_line("<a title=\"a > b\" href='x'>", LexState::default());
+        assert!(
+            tokens
+                .iter()
+                .any(|token| token.kind == TokenKind::String && token.start == 9),
+            "{tokens:?}"
+        );
+        assert_eq!(state.markdown_html_tag, None);
+        let kinds = tokens_of(&lexer, "<a title=\"a > b\" href='x'>");
+        assert!(
+            kinds.contains(&(TokenKind::String, "\"a > b\"".into())),
+            "{kinds:?}"
+        );
+        assert!(
+            kinds.contains(&(TokenKind::Char, "'x'".into())),
+            "{kinds:?}"
+        );
+
+        // A quoted value spanning lines keeps its state and still ends at the
+        // matching quote, not at a `>` inside the value.
+        let (tokens, state) = lexer.tokenize_line("<a title=\"line1", LexState::default());
+        assert_eq!(
+            token_texts("<a title=\"line1", &tokens),
+            vec![
+                (TokenKind::Tag, "<a".into()),
+                (TokenKind::Attribute, "title".into()),
+                (TokenKind::Operator, "=".into()),
+                (TokenKind::String, "\"line1".into()),
+            ]
+        );
+        assert_eq!(
+            state.markdown_html_tag,
+            Some(MarkdownHtmlTagState { quote: Some('"') })
+        );
+        let (tokens, state) = lexer.tokenize_line("line2 > end\"> **bold**", state);
+        assert_eq!(
+            token_texts("line2 > end\"> **bold**", &tokens),
+            vec![
+                (TokenKind::String, "line2 > end\"".into()),
+                (TokenKind::Tag, ">".into()),
+                (TokenKind::Operator, "**".into()),
+                (TokenKind::Operator, "**".into()),
+            ]
+        );
+        assert_eq!(state.markdown_html_tag, None);
+
+        // Multi-line tag state is cleared by the embedded-state reset.
+        let (_, mut state) = lexer.tokenize_line("<div", LexState::default());
+        assert!(state.markdown_html_tag.is_some());
         state.reset_embedded_code_state();
         assert_eq!(state, LexState::default());
         let (tokens, _) = lexer.tokenize_line("# Heading", state);
