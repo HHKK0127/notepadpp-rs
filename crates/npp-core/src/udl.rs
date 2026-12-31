@@ -101,11 +101,26 @@ struct UdlXmlAttr {
     value: String,
 }
 
-/// Attributes carried by a named element (keyword class, style).
+/// One direct content item inside a modeled `<Keywords>` or `<WordsStyle>`.
+///
+/// Text nodes stay in model form (unresolved entity references and PUA
+/// escaping preserved); unknown child elements are kept as their original raw
+/// XML slice so nested markup, text and relative order round-trip unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UdlInlineChild {
+    /// Direct text content in model form.
+    Text(String),
+    /// Raw XML slice of an unmodeled child element, comment or PI.
+    Raw(String),
+}
+
+/// Attributes and unmodeled inline children carried by a named element
+/// (keyword class/list or style).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UdlNamedAttrs {
     name: String,
     attrs: Vec<UdlXmlAttr>,
+    children: Vec<UdlInlineChild>,
 }
 
 /// How a token in `<Keywords name="Comments">` maps to the model.
@@ -183,9 +198,10 @@ enum UdlStylesChild {
 /// Unmodeled XML retained while editing and re-writing a UDL definition.
 ///
 /// Unknown attributes on modeled elements, unknown child elements (for
-/// example non-modeled `<Keywords>` lists or folding rules), unmodeled
-/// comment markers (`01`, `04` …) and unknown direct children of `<UserLang>`
-/// are preserved in document order. Modeled fields (`name`, `ext`, keywords,
+/// example non-modeled `<Keywords>` lists, folding rules, or elements nested
+/// directly under modeled `<Keywords>` / `<WordsStyle>`), unmodeled comment
+/// markers (`01`, `04` …) and unknown direct children of `<UserLang>` are
+/// preserved in document order. Modeled fields (`name`, `ext`, keywords,
 /// comments, styles, `caseIgnored`, operators, numbers, delimiters and
 /// keyword prefix flags) are written from [`UdlDef`], so edits update those
 /// values without discarding the rest of the XML.
@@ -206,6 +222,7 @@ pub struct UdlXmlExtras {
     keyword_attrs: Vec<UdlNamedAttrs>,
     comments_attrs: Vec<UdlXmlAttr>,
     comments_markers: Vec<UdlCommentMarker>,
+    comments_children: Vec<UdlInlineChild>,
     styles_attrs: Vec<UdlXmlAttr>,
     styles_children: Vec<UdlStylesChild>,
     style_attrs: Vec<UdlNamedAttrs>,
@@ -1570,7 +1587,11 @@ impl UdlDef {
             push_attr(out, attr);
         }
         out.push('>');
-        out.push_str(&xml_escape(&self.comments_text()));
+        let markers = self.comments_text();
+        out.push_str(&render_modeled_inline_content(
+            &self.preserved_xml.comments_children,
+            &markers,
+        ));
         out.push_str("</Keywords>\n");
     }
 
@@ -1638,25 +1659,39 @@ impl UdlDef {
         used_attrs: &mut [bool],
     ) {
         out.push_str(indent);
+        let index = self.render_keyword_open(out, class, used_attrs);
+        let children = index
+            .map(|index| self.preserved_xml.keyword_attrs[index].children.as_slice())
+            .unwrap_or(&[]);
+        out.push_str(&render_modeled_inline_content(children, words));
+        out.push_str("</Keywords>\n");
+    }
+
+    fn render_keyword_open(
+        &self,
+        out: &mut String,
+        name: &str,
+        used_attrs: &mut [bool],
+    ) -> Option<usize> {
         out.push_str("<Keywords name=\"");
-        out.push_str(&xml_escape(class));
+        out.push_str(&xml_escape(name));
         out.push('"');
-        if let Some(index) = self
+        let index = self
             .preserved_xml
             .keyword_attrs
             .iter()
             .enumerate()
-            .find(|(i, entry)| !used_attrs[*i] && entry.name == class)
+            .find(|(i, entry)| !used_attrs[*i] && entry.name == name)
             .map(|(i, _)| i)
             .or_else(|| {
                 self.preserved_xml
                     .keyword_attrs
                     .iter()
                     .enumerate()
-                    .find(|(i, entry)| !used_attrs[*i] && entry.name.eq_ignore_ascii_case(class))
+                    .find(|(i, entry)| !used_attrs[*i] && entry.name.eq_ignore_ascii_case(name))
                     .map(|(i, _)| i)
-            })
-        {
+            });
+        if let Some(index) = index {
             used_attrs[index] = true;
             for attr in &self.preserved_xml.keyword_attrs[index].attrs {
                 if attr.name == "name" {
@@ -1666,8 +1701,7 @@ impl UdlDef {
             }
         }
         out.push('>');
-        out.push_str(&xml_escape(words));
-        out.push_str("</Keywords>\n");
+        index
     }
 
     fn keyword_list_value(&self, name: &str) -> Option<String> {
@@ -1703,35 +1737,11 @@ impl UdlDef {
             return;
         };
         out.push_str(indent);
-        out.push_str("<Keywords name=\"");
-        out.push_str(&xml_escape(name));
-        out.push('"');
-        if let Some(index) = self
-            .preserved_xml
-            .keyword_attrs
-            .iter()
-            .enumerate()
-            .find(|(i, entry)| !used_attrs[*i] && entry.name == name)
-            .map(|(i, _)| i)
-            .or_else(|| {
-                self.preserved_xml
-                    .keyword_attrs
-                    .iter()
-                    .enumerate()
-                    .find(|(i, entry)| !used_attrs[*i] && entry.name.eq_ignore_ascii_case(name))
-                    .map(|(i, _)| i)
-            })
-        {
-            used_attrs[index] = true;
-            for attr in &self.preserved_xml.keyword_attrs[index].attrs {
-                if attr.name == "name" {
-                    continue;
-                }
-                push_attr(out, attr);
-            }
-        }
-        out.push('>');
-        out.push_str(&xml_escape(&value));
+        let index = self.render_keyword_open(out, name, used_attrs);
+        let children = index
+            .map(|index| self.preserved_xml.keyword_attrs[index].children.as_slice())
+            .unwrap_or(&[]);
+        out.push_str(&render_modeled_inline_content(children, &value));
         out.push_str("</Keywords>\n");
     }
 
@@ -1809,14 +1819,14 @@ impl UdlDef {
         if let Some(size) = style.font_size {
             out.push_str(&format!(" fontSize=\"{size}\""));
         }
-        if let Some(index) = self
+        let index = self
             .preserved_xml
             .style_attrs
             .iter()
             .enumerate()
             .find(|(i, entry)| !used_attrs[*i] && entry.name == style.name)
-            .map(|(i, _)| i)
-        {
+            .map(|(i, _)| i);
+        if let Some(index) = index {
             used_attrs[index] = true;
             for attr in &self.preserved_xml.style_attrs[index].attrs {
                 if matches!(
@@ -1828,7 +1838,16 @@ impl UdlDef {
                 push_attr(out, attr);
             }
         }
-        out.push_str(" />\n");
+        let children = index
+            .map(|index| self.preserved_xml.style_attrs[index].children.as_slice())
+            .unwrap_or(&[]);
+        if children.is_empty() {
+            out.push_str(" />\n");
+        } else {
+            out.push('>');
+            out.push_str(&render_inline_children_exact(children));
+            out.push_str("</WordsStyle>\n");
+        }
     }
 }
 
@@ -1844,6 +1863,73 @@ fn push_raw_child(out: &mut String, indent: &str, raw: &str) {
     out.push_str(indent);
     out.push_str(raw);
     out.push('\n');
+}
+
+fn push_inline_text(children: &mut Vec<UdlInlineChild>, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(UdlInlineChild::Text(existing)) = children.last_mut() {
+        existing.push_str(text);
+    } else {
+        children.push(UdlInlineChild::Text(text.to_string()));
+    }
+}
+
+fn render_inline_children_exact(children: &[UdlInlineChild]) -> String {
+    let mut out = String::new();
+    for child in children {
+        match child {
+            UdlInlineChild::Text(text) => out.push_str(&xml_escape(text)),
+            UdlInlineChild::Raw(raw) => out.push_str(raw),
+        }
+    }
+    out
+}
+
+/// Render the content of a modeled element that has unmodeled inline children.
+///
+/// Without unmodeled child elements the modeled text is emitted as before.
+/// When unmodeled children exist and the modeled text is unchanged, the
+/// original mixed text/markup layout is emitted verbatim; otherwise the new
+/// modeled text replaces the direct text content while every unmodeled child
+/// keeps its original relative order.
+fn render_modeled_inline_content(children: &[UdlInlineChild], model_text: &str) -> String {
+    if !children
+        .iter()
+        .any(|child| matches!(child, UdlInlineChild::Raw(_)))
+    {
+        return xml_escape(model_text);
+    }
+    let mut original_text = String::new();
+    for child in children {
+        if let UdlInlineChild::Text(text) = child {
+            original_text.push_str(text);
+        }
+    }
+    if original_text.trim() == model_text.trim() {
+        return render_inline_children_exact(children);
+    }
+    let mut out = String::new();
+    let mut inserted = false;
+    for child in children {
+        match child {
+            UdlInlineChild::Text(text) if text.trim().is_empty() => {
+                out.push_str(&xml_escape(text));
+            }
+            UdlInlineChild::Text(_) => {
+                if !inserted {
+                    out.push_str(&xml_escape(model_text));
+                    inserted = true;
+                }
+            }
+            UdlInlineChild::Raw(raw) => out.push_str(raw),
+        }
+    }
+    if !inserted {
+        out.push_str(&xml_escape(model_text));
+    }
+    out
 }
 
 /// Serialize several definitions into one valid `userDefineLang.xml` document.
@@ -2759,12 +2845,16 @@ enum UdlParseCtx {
         name: String,
         attrs: Vec<UdlXmlAttr>,
         text: String,
+        children: Vec<UdlInlineChild>,
         start: usize,
         /// Legacy layout: `<Settings><Keywords name="Comments">`.
         legacy: bool,
     },
     Styles,
-    WordsStyle,
+    WordsStyle {
+        name: String,
+        children: Vec<UdlInlineChild>,
+    },
     Raw {
         start: usize,
         depth: usize,
@@ -2852,12 +2942,24 @@ impl<'a> UdlParser<'a> {
                             )));
                         }
                     }
-                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
+                    if let Some(UdlParseCtx::Keywords { text, children, .. }) =
+                        self.stack.last_mut()
+                    {
                         let raw = e.decode().unwrap_or_default();
                         if self.strict {
                             validate_xml_chars(&raw)?;
                         }
-                        text.push_str(&escape_model_literal(&raw));
+                        let encoded = escape_model_literal(&raw);
+                        text.push_str(&encoded);
+                        push_inline_text(children, &encoded);
+                    } else if let Some(UdlParseCtx::WordsStyle { children, .. }) =
+                        self.stack.last_mut()
+                    {
+                        let raw = e.decode().unwrap_or_default();
+                        if self.strict {
+                            validate_xml_chars(&raw)?;
+                        }
+                        push_inline_text(children, &escape_model_literal(&raw));
                     } else if self.stack.is_empty() && self.root_ended {
                         self.doc.suffix.push_str(&self.xml[event_start..event_end]);
                     } else if matches!(self.stack.last(), Some(UdlParseCtx::Root)) {
@@ -2873,8 +2975,15 @@ impl<'a> UdlParser<'a> {
                     } else {
                         resolve_general_ref_lenient(&e)
                     };
-                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
+                    if let Some(UdlParseCtx::Keywords { text, children, .. }) =
+                        self.stack.last_mut()
+                    {
                         text.push_str(&resolved);
+                        push_inline_text(children, &resolved);
+                    } else if let Some(UdlParseCtx::WordsStyle { children, .. }) =
+                        self.stack.last_mut()
+                    {
+                        push_inline_text(children, &resolved);
                     } else if self.stack.is_empty() {
                         if self.strict && !resolved.trim().is_empty() {
                             let position = if self.root_ended || self.doc.root_started {
@@ -2906,8 +3015,12 @@ impl<'a> UdlParser<'a> {
                             "unexpected non-whitespace text {position}"
                         )));
                     }
-                    if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
-                        text.push_str(&escape_model_literal(&decoded));
+                    if let Some(UdlParseCtx::Keywords { text, children, .. }) =
+                        self.stack.last_mut()
+                    {
+                        let encoded = escape_model_literal(&decoded);
+                        text.push_str(&encoded);
+                        push_inline_text(children, &encoded);
                     } else if self.stack.is_empty() && self.root_ended {
                         self.doc.suffix.push_str(&self.xml[event_start..event_end]);
                     } else if !matches!(self.stack.last(), Some(UdlParseCtx::Raw { .. })) {
@@ -3040,6 +3153,7 @@ impl<'a> UdlParser<'a> {
                     name,
                     attrs,
                     text: String::new(),
+                    children: Vec::new(),
                     start,
                     legacy: false,
                 });
@@ -3052,6 +3166,7 @@ impl<'a> UdlParser<'a> {
                         name,
                         attrs,
                         text: String::new(),
+                        children: Vec::new(),
                         start,
                         legacy: true,
                     });
@@ -3069,18 +3184,24 @@ impl<'a> UdlParser<'a> {
                 self.stack.push(UdlParseCtx::Styles);
             }
             b"WordsStyle" if matches!(self.stack.last(), Some(UdlParseCtx::Styles)) => {
+                let mut style_name = String::new();
                 if let Some(def) = self.current.as_mut() {
                     let (style, attrs) = parse_style_with_attrs(e);
+                    style_name = style.name.clone();
                     def.preserved_xml
                         .styles_children
                         .push(UdlStylesChild::Style(style.name.clone()));
                     def.preserved_xml.style_attrs.push(UdlNamedAttrs {
                         name: style.name.clone(),
                         attrs,
+                        children: Vec::new(),
                     });
                     def.styles.push(style);
                 }
-                self.stack.push(UdlParseCtx::WordsStyle);
+                self.stack.push(UdlParseCtx::WordsStyle {
+                    name: style_name,
+                    children: Vec::new(),
+                });
             }
             _ => {
                 self.stack.push(UdlParseCtx::Raw { start, depth: 0 });
@@ -3137,14 +3258,14 @@ impl<'a> UdlParser<'a> {
                 let name = xml_attr(e, b"name");
                 let attrs = raw_attrs(e, &["name"]);
                 let raw = self.xml[start..end].to_string();
-                self.finish_keywords(name, attrs, String::new(), raw, false);
+                self.finish_keywords(name, attrs, String::new(), Vec::new(), raw, false);
             }
             b"Keywords" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
                 let name = xml_attr(e, b"name");
                 if name == "Comments" {
                     let attrs = raw_attrs(e, &["name"]);
                     let raw = self.xml[start..end].to_string();
-                    self.finish_keywords(name, attrs, String::new(), raw, true);
+                    self.finish_keywords(name, attrs, String::new(), Vec::new(), raw, true);
                 } else {
                     self.attach_raw(self.xml[start..end].to_string());
                 }
@@ -3166,6 +3287,7 @@ impl<'a> UdlParser<'a> {
                     def.preserved_xml.style_attrs.push(UdlNamedAttrs {
                         name: style.name.clone(),
                         attrs,
+                        children: Vec::new(),
                     });
                     def.styles.push(style);
                 }
@@ -3199,11 +3321,25 @@ impl<'a> UdlParser<'a> {
                 name,
                 attrs,
                 text,
+                children,
                 start,
                 legacy,
             }) => {
                 let raw = self.xml[start..end].to_string();
-                self.finish_keywords(name, attrs, text, raw, legacy);
+                self.finish_keywords(name, attrs, text, children, raw, legacy);
+            }
+            Some(UdlParseCtx::WordsStyle { name, children }) => {
+                if !children.is_empty()
+                    && let Some(def) = self.current.as_mut()
+                    && let Some(entry) = def
+                        .preserved_xml
+                        .style_attrs
+                        .iter_mut()
+                        .rev()
+                        .find(|entry| entry.name == name)
+                {
+                    entry.children = children;
+                }
             }
             Some(UdlParseCtx::UserLang) => {
                 if let Some(def) = self.current.take() {
@@ -3223,6 +3359,7 @@ impl<'a> UdlParser<'a> {
         name: String,
         attrs: Vec<UdlXmlAttr>,
         text: String,
+        children: Vec<UdlInlineChild>,
         raw: String,
         legacy: bool,
     ) {
@@ -3234,6 +3371,15 @@ impl<'a> UdlParser<'a> {
             return;
         };
         let trimmed = text.trim();
+        // Plain direct text is already modeled in `keywords` / comment markers,
+        // so only keep the inline layout when unmodeled raw children exist.
+        let mut children = children;
+        if !children
+            .iter()
+            .any(|child| matches!(child, UdlInlineChild::Raw(_)))
+        {
+            children.clear();
+        }
         match name.as_str() {
             "Comments" => {
                 if legacy {
@@ -3243,6 +3389,7 @@ impl<'a> UdlParser<'a> {
                     if !canonical_comments_seen {
                         def.preserved_xml.comments_attrs = attrs;
                         def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
+                        def.preserved_xml.comments_children = children;
                     }
                 } else {
                     // Canonical layout wins over any earlier legacy copy.
@@ -3251,6 +3398,7 @@ impl<'a> UdlParser<'a> {
                     def.comment_end = None;
                     def.preserved_xml.comments_attrs = attrs;
                     def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
+                    def.preserved_xml.comments_children = children;
                     def.preserved_xml
                         .keyword_lists_children
                         .push(UdlKeywordListsChild::Comments);
@@ -3278,6 +3426,7 @@ impl<'a> UdlParser<'a> {
                 def.preserved_xml.keyword_attrs.push(UdlNamedAttrs {
                     name: name.clone(),
                     attrs,
+                    children,
                 });
             }
             _ => {
@@ -3287,6 +3436,7 @@ impl<'a> UdlParser<'a> {
                 def.preserved_xml.keyword_attrs.push(UdlNamedAttrs {
                     name: name.clone(),
                     attrs,
+                    children,
                 });
                 def.keywords.push((name, trimmed.to_string()));
             }
@@ -3295,7 +3445,7 @@ impl<'a> UdlParser<'a> {
     }
 
     fn attach_raw(&mut self, raw: String) {
-        match self.stack.last() {
+        match self.stack.last_mut() {
             Some(UdlParseCtx::Root) => self.doc.items.push(UdlDocItem::Raw(raw)),
             Some(UdlParseCtx::UserLang) => {
                 if let Some(def) = self.current.as_mut() {
@@ -3323,12 +3473,18 @@ impl<'a> UdlParser<'a> {
                         .push(UdlKeywordListsChild::Raw(raw));
                 }
             }
+            Some(UdlParseCtx::Keywords { children, .. }) => {
+                children.push(UdlInlineChild::Raw(raw));
+            }
             Some(UdlParseCtx::Styles) => {
                 if let Some(def) = self.current.as_mut() {
                     def.preserved_xml
                         .styles_children
                         .push(UdlStylesChild::Raw(raw));
                 }
+            }
+            Some(UdlParseCtx::WordsStyle { children, .. }) => {
+                children.push(UdlInlineChild::Raw(raw));
             }
             Some(_) | None => {}
         }
@@ -4673,6 +4829,205 @@ mod tests {
         assert_extended_userlang_markers(&reimported_text);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    const UNKNOWN_CHILDREN_XML: &str = r#"<NotepadPlus><UserLang name="UnknownKids" ext="unk" udlVersion="2.1">
+        <Settings>
+            <Global caseIgnored="no" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments" customComments="c">00# 02&lt;&lt; 03&gt;&gt;<CommentNote attr="1">line<Inner>text</Inner>&amp;more</CommentNote></Keywords>
+            <Keywords name="Keywords1" customKeywords="k1">alpha<Nested a="1">inner<Deep>text</Deep></Nested>beta</Keywords>
+            <Keywords name="Keywords2">gamma<Global caseIgnored="yes" /><Styles /><Keywords name="Inner">hidden</Keywords></Keywords>
+            <Keywords name="Operators" customOperators="o">+ =&gt; <Sorted><Second /><First /></Sorted></Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" fgColor="000000" fontStyle="0"><StyleNote key="v">note<Sub>inner</Sub></StyleNote></WordsStyle>
+            <WordsStyle name="KEYWORDS1" fgColor="0000FF" fontStyle="1"><WordsStyle name="Nested">keep</WordsStyle><Global caseIgnored="yes" /><Second /></WordsStyle>
+        </Styles>
+    </UserLang></NotepadPlus>"#;
+
+    const UNKNOWN_CHILD_MARKERS: [&str; 6] = [
+        "<CommentNote attr=\"1\">line<Inner>text</Inner>&amp;more</CommentNote>",
+        "<Nested a=\"1\">inner<Deep>text</Deep></Nested>",
+        "<Global caseIgnored=\"yes\" /><Styles /><Keywords name=\"Inner\">hidden</Keywords>",
+        "<Sorted><Second /><First /></Sorted>",
+        "<StyleNote key=\"v\">note<Sub>inner</Sub></StyleNote>",
+        "<WordsStyle name=\"Nested\">keep</WordsStyle><Global caseIgnored=\"yes\" /><Second />",
+    ];
+
+    fn assert_unknown_child_markers(xml: &str) {
+        let mut offset = 0;
+        for marker in UNKNOWN_CHILD_MARKERS {
+            let relative = xml[offset..].find(marker).unwrap_or_else(|| {
+                panic!("missing or out-of-order unknown child {marker:?} in:\n{xml}")
+            });
+            offset += relative + marker.len();
+        }
+    }
+
+    #[test]
+    fn modeled_elements_preserve_unknown_child_elements_and_text() {
+        let def = UdlDef::parse_strict(UNKNOWN_CHILDREN_XML)
+            .unwrap()
+            .remove(0);
+        assert_eq!(def.keyword_class("Keywords1").as_deref(), Some("alphabeta"));
+        assert_eq!(def.keyword_class("Keywords2").as_deref(), Some("gamma"));
+        assert_eq!(def.keyword_class("Inner"), None);
+        assert_eq!(def.operators1, vec!["+", "=>"]);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("<<"));
+        assert_eq!(def.comment_end.as_deref(), Some(">>"));
+        assert!(!def.case_ignored);
+        assert_eq!(def.styles.len(), 2);
+
+        let xml_out = def.to_xml();
+        assert_unknown_child_markers(&xml_out);
+        assert!(
+            xml_out.contains(
+                "<Keywords name=\"Keywords1\" customKeywords=\"k1\">alpha<Nested a=\"1\">inner<Deep>text</Deep></Nested>beta</Keywords>"
+            ),
+            "{xml_out}"
+        );
+        assert!(
+            xml_out.contains(
+                "<WordsStyle name=\"DEFAULT\" fgColor=\"000000\" fontStyle=\"0\"><StyleNote key=\"v\">note<Sub>inner</Sub></StyleNote></WordsStyle>"
+            ),
+            "{xml_out}"
+        );
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap();
+        assert_eq!(reparsed, vec![def.clone()]);
+
+        let form = UdlVocabularyForm::from_def(&def);
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged, def);
+
+        let mut cleared = def.clone();
+        cleared.set_keyword_class("Keywords2", "");
+        let cleared_xml = cleared.to_xml();
+        assert!(!cleared_xml.contains("name=\"Keywords2\""), "{cleared_xml}");
+        assert!(!cleared_xml.contains("name=\"Inner\""), "{cleared_xml}");
+        assert!(
+            cleared_xml.contains("<Sorted><Second /><First /></Sorted>"),
+            "unrelated class children must stay: {cleared_xml}"
+        );
+    }
+
+    #[test]
+    fn edit_and_rename_preserve_unknown_children() {
+        let dir = temp_dir("unknown-edit");
+        let udl_dir = dir.join("udl");
+        std::fs::create_dir_all(&udl_dir).unwrap();
+        let old_path = udl_dir.join("UnknownKids.xml");
+        std::fs::write(&old_path, UNKNOWN_CHILDREN_XML).unwrap();
+        let mut edited = UdlTable::load_from_dir(&dir).all()[0].clone();
+        edited.name = "Renamed".to_string();
+        edited.extensions = vec!["rn".to_string()];
+        edited.set_keyword_class("Keywords1", "omega sigma");
+        edited.set_comment_line(Some("##".to_string()));
+        edited.operators1 = vec!["+".to_string()];
+        edited
+            .styles
+            .iter_mut()
+            .find(|style| style.name == "DEFAULT")
+            .unwrap()
+            .fg_color = Some(0x123456);
+
+        let target = UdlTable::update_udl_in_dir(&dir, "UnknownKids", &edited).unwrap();
+        assert_eq!(target, udl_dir.join("Renamed.xml"));
+        assert!(!old_path.exists());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert_unknown_child_markers(&text);
+        assert!(
+            text.contains("name=\"Keywords1\" customKeywords=\"k1\">omega sigma<Nested a=\"1\">inner<Deep>text</Deep></Nested>"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "name=\"Comments\" customComments=\"c\">00## 02&lt;&lt; 03&gt;&gt;<CommentNote attr=\"1\">line<Inner>text</Inner>&amp;more</CommentNote></Keywords>"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "<WordsStyle name=\"DEFAULT\" fgColor=\"123456\" fontStyle=\"0\"><StyleNote key=\"v\">note<Sub>inner</Sub></StyleNote></WordsStyle>"
+            ),
+            "{text}"
+        );
+
+        let table = UdlTable::load_from_dir(&dir);
+        let reloaded = &table.all()[0];
+        assert_eq!(reloaded.name, "Renamed");
+        assert_eq!(
+            reloaded.keyword_class("Keywords1").as_deref(),
+            Some("omega sigma")
+        );
+        assert_eq!(reloaded.comment_line.as_deref(), Some("##"));
+        assert_eq!(reloaded.operators1, vec!["+"]);
+        assert_unknown_child_markers(&reloaded.to_xml());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_export_preserve_unknown_children() {
+        let dir = temp_dir("unknown-import");
+        let src_dir = temp_dir("unknown-import-src");
+        let src = src_dir.join("unknown.xml");
+        std::fs::write(&src, UNKNOWN_CHILDREN_XML).unwrap();
+        let imported = UdlTable::import_udl_file_in_dir(&dir, &src).unwrap();
+        assert_eq!(imported.len(), 1);
+        let imported_text = std::fs::read_to_string(&imported[0].path).unwrap();
+        assert_unknown_child_markers(&imported_text);
+
+        let table = UdlTable::load_from_dir(&dir);
+        let def = table.all()[0].clone();
+        let exported = src_dir.join("exported.xml");
+        UdlTable::export_udl(&def, &exported).unwrap();
+        let exported_text = std::fs::read_to_string(&exported).unwrap();
+        assert_unknown_child_markers(&exported_text);
+        let reparsed = UdlDef::parse_strict(&exported_text).unwrap();
+        assert_eq!(reparsed, vec![def.clone()]);
+
+        std::fs::remove_dir_all(dir.join("udl")).unwrap();
+        let reimported = UdlTable::import_udl_file_in_dir(&dir, &exported).unwrap();
+        assert_eq!(reimported.len(), 1);
+        let reimported_text = std::fs::read_to_string(&reimported[0].path).unwrap();
+        assert_unknown_child_markers(&reimported_text);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src_dir);
+    }
+
+    #[test]
+    fn legacy_comments_keyword_preserves_unknown_children() {
+        let xml = r#"<NotepadPlus><UserLang name="LegacyKids" ext="lgk">
+            <Settings>
+                <Global caseIgnored="no" />
+                <Keywords name="Comments" legacyAttr="k">00//<LegacyNote kind="a"><Inner>text</Inner></LegacyNote> 01</Keywords>
+            </Settings>
+            <KeywordLists>
+                <Keywords name="Keywords1">alpha</Keywords>
+            </KeywordLists>
+            <Styles><WordsStyle name="DEFAULT" /></Styles>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("//"));
+        let xml_out = def.to_xml();
+        assert!(
+            xml_out.contains(
+                "<Keywords name=\"Comments\" legacyAttr=\"k\">00//<LegacyNote kind=\"a\"><Inner>text</Inner></LegacyNote> 01</Keywords>"
+            ),
+            "{xml_out}"
+        );
+        assert_eq!(xml_out.matches("<LegacyNote").count(), 1, "{xml_out}");
+        assert_eq!(xml_out.matches("name=\"Comments\"").count(), 1, "{xml_out}");
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line.as_deref(), Some("//"));
+        assert_eq!(reparsed.to_xml(), xml_out);
+        assert_eq!(
+            reparsed.preserved_xml.comments_children,
+            def.preserved_xml.comments_children
+        );
     }
 
     #[test]
