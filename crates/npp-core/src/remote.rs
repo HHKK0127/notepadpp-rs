@@ -68,6 +68,9 @@ pub const DEFAULT_DOWNLOAD_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const FTP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for establishing a data connection (passive connect or active accept).
 const DATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded wait for the peer to close a data connection after the write side
+/// has been shut down and `close_notify` sent.
+const DATA_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Options controlling how a downloaded file is streamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -830,6 +833,11 @@ impl FtpSession {
         if let Err(error) = data_conn.shutdown_write() {
             errors.push(format!("Shutdown failed: {error}"));
         }
+        // Consume pending TLS records (such as TLS 1.3 session tickets) and
+        // the server's close_notify before dropping the socket. Closing a
+        // Windows socket with unread receive data sends a TCP RST, which can
+        // make the server abort the upload instead of returning 226/426.
+        data_conn.drain_after_shutdown(DATA_SHUTDOWN_DRAIN_TIMEOUT);
         drop(data_conn);
         // Always drain the final control response so the session stays in
         // sync, even when the data transfer itself failed partway.
@@ -1689,6 +1697,13 @@ fn accept_active_data_connection(
                         "Active data connection rejected from unexpected peer {peer}"
                     ));
                 }
+                // On Windows an accepted socket inherits the listener's
+                // non-blocking mode, unlike POSIX. Reset it so subsequent data
+                // transfers and TLS handshakes block instead of failing with
+                // WouldBlock (os error 10035).
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|e| format!("{label} active data stream setup failed: {e}"))?;
                 return Ok(stream);
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -3384,6 +3399,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                                 let mut payload = Vec::new();
                                 data.read_to_end(&mut payload).map_err(|e| e.to_string())?;
                                 transcript.stored = payload;
+                                data.close_data();
                                 ctl.as_mut().unwrap().write_line("226 Transfer complete");
                             }
                             _ => unreachable!(),
@@ -4725,6 +4741,37 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
     }
 
     #[test]
+    fn active_data_accept_returns_blocking_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connector = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            // Delay so an accepted non-blocking socket would return WouldBlock
+            // before the byte arrives (the Windows inheritance bug).
+            std::thread::sleep(Duration::from_millis(80));
+            stream.write_all(&[0x5a]).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+        let mut accepted = accept_active_data_connection(
+            listener,
+            Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+            "LIST",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut byte = [0u8; 1];
+        let read = accepted
+            .read(&mut byte)
+            .expect("accepted active data stream must be blocking");
+        assert_eq!(read, 1);
+        assert_eq!(byte[0], 0x5a);
+        connector.join().unwrap();
+    }
+
+    #[test]
     fn store_write_failure_closes_data_connection_and_preserves_error() {
         let (addr, handle) = spawn_mock_ftp_server_full(
             FTPS_TEST_CERT_B64,
@@ -4744,7 +4791,15 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             elapsed < Duration::from_secs(5),
             "store failure must not wait for the data timeout: {elapsed:?}"
         );
-        assert!(error.contains("Upload failed"), "{error}");
+        // Windows may buffer the whole write before the peer's reset is
+        // observed, so the failure can surface from the final 426 response
+        // instead of the data write itself.
+        assert!(
+            error.contains("Upload failed")
+                || error.contains("Shutdown failed")
+                || error.contains("STOR failed"),
+            "{error}"
+        );
         assert!(error.contains("426"), "{error}");
         assert!(!error.contains("secret-password"), "{error}");
         // The final response was drained, so the control session stays usable.

@@ -15,6 +15,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -357,6 +358,35 @@ impl FtpStream {
                 stream.sock.shutdown(Shutdown::Write)
             }
             Self::Placeholder => Err(io::Error::other("stream unavailable")),
+        }
+    }
+
+    /// Drain the peer side after [`Self::shutdown_write`] until EOF,
+    /// `close_notify`, or `timeout`. TLS 1.3 servers send session tickets
+    /// after the handshake; leaving those records unread and closing the
+    /// socket makes Windows send a TCP RST, which can make the server abort
+    /// the upload before sending its final response. Errors and timeouts are
+    /// ignored because this is best-effort cleanup.
+    pub(crate) fn drain_after_shutdown(&mut self, timeout: Duration) {
+        let mut buf = [0u8; 1024];
+        match self {
+            Self::Plain(stream) => {
+                let _ = stream.set_read_timeout(Some(timeout));
+                while let Ok(read) = stream.read(&mut buf) {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            }
+            Self::Tls(stream) => {
+                let _ = stream.sock.set_read_timeout(Some(timeout));
+                while let Ok(read) = stream.read(&mut buf) {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            }
+            Self::Placeholder => {}
         }
     }
 }

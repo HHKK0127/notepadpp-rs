@@ -1856,6 +1856,10 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   拒否時は明確なエラーにする。PROT P はデータ接続（LIST/RETR/STOR）をすべて TLS で保護し、
   PROT C は制御接続を TLS のまま維持してデータ接続を平文 TCP で行う（UI に警告表示、
   暗黙的フォールバックはしない）。FTP/SFTP での PROT C は保存・接続前に拒否する。
+  STOR の終了時は close_notify 送信と TCP 書き込み側の shutdown に続けて、TLS 1.3 の
+  セッションチケットやサーバーの close_notify などの受信残留データを短時間タイムアウトで
+  読み切ってからソケットを閉じる（Windows で未読データを残して閉じると TCP RST になり、
+  サーバーが最終応答 226/426 を返す前にアップロードを中断するのを防ぐ）。
   プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
   （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
   プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
@@ -1886,7 +1890,10 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   （RFC 959: h1,h2,h3,h4,p1,p2）、IPv6 は EPRT |2|addr|port|（RFC 2428）を送って
   200 応答を確認した後に転送コマンドを発行する。サーバーからのデータ接続は
   15 秒タイムアウトで非ブロッキング待ち受けし、制御接続のピア IP と一致しない
-  接続は拒否する。バインド失敗・PORT/EPRT 拒否・待ち受けタイムアウト・想定外ピア・
+  接続は拒否する。accept したデータソケットは直ちにブロッキングへ戻す（Windows は
+  accept したソケットに待ち受け側の非ブロッキング設定を継承するため、戻さないと
+  データ転送や TLS ハンドシェイクが WouldBlock / os error 10035 で失敗する）。
+  バインド失敗・PORT/EPRT 拒否・待ち受けタイムアウト・想定外ピア・
   データ接続失敗は区別したエラーにする。各転送（LIST/RETR/STOR）ごとに新しい
   待ち受けソケットと PORT/EPRT を用意する。FTPS（明示的・暗黙的）のアクティブモードでも
   選択したデータ保護（PROT P は TLS、PROT C は平文 TCP）を適用し、PROT P では
