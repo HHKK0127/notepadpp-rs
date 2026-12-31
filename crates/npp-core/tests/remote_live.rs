@@ -263,12 +263,21 @@ mod remote {
     }
 
     /// Replace configured secret values with `***` before formatting errors.
+    ///
+    /// Empty values are ignored, duplicates are collapsed, and secrets are
+    /// replaced longest-first so a short secret that is a substring of a
+    /// longer one cannot mask part of the longer value.
     fn redact_secrets(message: &str, secrets: &[String]) -> String {
+        let mut ordered: Vec<&str> = secrets
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| !secret.is_empty())
+            .collect();
+        ordered.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        ordered.dedup();
         let mut redacted = message.to_string();
-        for secret in secrets {
-            if !secret.is_empty() {
-                redacted = redacted.replace(secret.as_str(), "***");
-            }
+        for secret in ordered {
+            redacted = redacted.replace(secret, "***");
         }
         redacted
     }
@@ -732,6 +741,20 @@ mod remote {
         let connection_debug = format!("{:?}", settings.connection);
         assert!(!connection_debug.contains(password));
         assert!(!connection_debug.contains(key_passphrase));
+    }
+
+    #[test]
+    fn redact_secrets_handles_overlapping_prefixes() {
+        let secrets = vec![
+            "abc".to_string(),
+            "abcdef".to_string(),
+            String::new(),
+            "abc".to_string(),
+        ];
+        let redacted = redact_secrets("leaked abcdef and abc plus def", &secrets);
+        assert_eq!(redacted, "leaked *** and *** plus def");
+        assert!(!redacted.contains("abcdef"));
+        assert!(!redacted.contains("abc"));
     }
 
     #[test]
