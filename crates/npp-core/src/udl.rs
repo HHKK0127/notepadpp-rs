@@ -410,12 +410,9 @@ pub fn parse_udl_keyword_words(
 /// unchanged form keeps the original XML text and attributes intact.
 fn apply_udl_keyword_words(def: &mut UdlDef, class: &str, words: &[String]) {
     let unchanged = match def.keyword_class(class) {
-        Some(existing) => {
-            !words.is_empty()
-                && existing
-                    .split_whitespace()
-                    .eq(words.iter().map(String::as_str))
-        }
+        Some(existing) => existing
+            .split_whitespace()
+            .eq(words.iter().map(String::as_str)),
         None => words.is_empty(),
     };
     if unchanged {
@@ -1115,6 +1112,26 @@ impl UdlDef {
             {
                 self.render_comments_keyword(out, &child_indent);
             }
+            // Modeled lists added after parsing are not in the original layout;
+            // emit them when non-empty so they survive a reload.
+            for name in MODELED_KEYWORD_LISTS {
+                let already_in_layout = layout.iter().any(|child| {
+                    matches!(
+                        child,
+                        UdlKeywordListsChild::Named(layout_name)
+                            if modeled_keyword_list_name(layout_name) == Some(name)
+                    )
+                });
+                if already_in_layout {
+                    continue;
+                }
+                if self
+                    .keyword_list_value(name)
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    self.render_named_keyword(out, &child_indent, name, &mut used_attrs);
+                }
+            }
             for (index, (class, words)) in self.keywords.iter().enumerate() {
                 if !used_keywords[index] {
                     used_keywords[index] = true;
@@ -1148,33 +1165,36 @@ impl UdlDef {
         for marker in &self.preserved_xml.comments_markers {
             match marker {
                 UdlCommentMarker::Line(raw) => {
+                    let Some(line) = &self.comment_line else {
+                        continue;
+                    };
                     if seen_line {
                         tokens.push(raw.clone());
                     } else {
                         seen_line = true;
-                        if let Some(line) = &self.comment_line {
-                            tokens.push(format!("00{line}"));
-                        }
+                        tokens.push(format!("00{line}"));
                     }
                 }
                 UdlCommentMarker::BlockStart(raw) => {
+                    let Some(start) = &self.comment_start else {
+                        continue;
+                    };
                     if seen_block_start {
                         tokens.push(raw.clone());
                     } else {
                         seen_block_start = true;
-                        if let Some(start) = &self.comment_start {
-                            tokens.push(format!("02{start}"));
-                        }
+                        tokens.push(format!("02{start}"));
                     }
                 }
                 UdlCommentMarker::BlockEnd(raw) => {
+                    let Some(end) = &self.comment_end else {
+                        continue;
+                    };
                     if seen_block_end {
                         tokens.push(raw.clone());
                     } else {
                         seen_block_end = true;
-                        if let Some(end) = &self.comment_end {
-                            tokens.push(format!("03{end}"));
-                        }
+                        tokens.push(format!("03{end}"));
                     }
                 }
                 UdlCommentMarker::Raw(raw) => tokens.push(raw.clone()),
@@ -2444,6 +2464,7 @@ impl<'a> UdlParser<'a> {
         match local {
             b"UserLang" if matches!(self.stack.last(), Some(UdlParseCtx::Root) | None) => {
                 self.current = Some(udl_from_element(e));
+                self.canonical_comments_seen = false;
                 self.stack.push(UdlParseCtx::UserLang);
             }
             b"Settings" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
@@ -2652,6 +2673,7 @@ impl<'a> UdlParser<'a> {
                 if let Some(def) = self.current.take() {
                     self.doc.items.push(UdlDocItem::Def(Box::new(def)));
                 }
+                self.canonical_comments_seen = false;
             }
             Some(UdlParseCtx::Root) => {
                 self.root_ended = true;
@@ -2863,6 +2885,23 @@ const MODELED_KEYWORD_LISTS: [&str; 10] = [
     "Operators2",
     "Delimiters",
 ];
+
+/// Canonical `MODELED_KEYWORD_LISTS` entry for a modeled list name or alias.
+fn modeled_keyword_list_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "Operators" | "Operators1" => "Operators1",
+        "Operators2" => "Operators2",
+        "Numbers, prefix1" => "Numbers, prefix1",
+        "Numbers, prefix2" | "Numbers, prefixes" => "Numbers, prefix2",
+        "Numbers, extras1" => "Numbers, extras1",
+        "Numbers, extras2" | "Numbers, extras with prefixes" => "Numbers, extras2",
+        "Numbers, suffix1" => "Numbers, suffix1",
+        "Numbers, suffix2" | "Numbers, suffixes" => "Numbers, suffix2",
+        "Numbers, range" | "Numbers, additional" => "Numbers, range",
+        "Delimiters" => "Delimiters",
+        _ => return None,
+    })
+}
 
 fn keyword_class_index(class: &str) -> Option<usize> {
     let lower = class.to_ascii_lowercase();
@@ -3387,6 +3426,66 @@ mod tests {
         assert_eq!(reparsed.number_range, vec![".."]);
         assert_eq!(reparsed.delimiters, def.delimiters);
         assert!(reparsed.keyword_prefix_enabled("Keywords1"));
+    }
+
+    #[test]
+    fn added_modeled_keyword_lists_render_into_existing_layout() {
+        let xml = r#"<NotepadPlus><UserLang name="LayoutAdd" ext="lay" udlVersion="2.1">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists customKeywordLists="kl">
+                <Keywords name="Comments" customComments="c">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Keywords1" customKeywords="k1">alpha beta</Keywords>
+            </KeywordLists>
+            <Styles><WordsStyle name="DEFAULT" /></Styles>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert!(!def.preserved_xml.keyword_lists_children.is_empty());
+        let mut form = UdlVocabularyForm::from_def(&def);
+        form.operators1 = "=> +".to_string();
+        form.operators2 = "**".to_string();
+        form.number_prefix1 = "0x".to_string();
+        form.delimiters = r"1: [ | \ | ]".to_string();
+        form.apply_to(&mut def).unwrap();
+
+        let xml_out = def.to_xml();
+        assert_eq!(xml_out.matches("<Keywords name=\"Comments\"").count(), 1);
+        assert_eq!(xml_out.matches("<Keywords name=\"Keywords1\"").count(), 1);
+        assert_eq!(xml_out.matches("<Keywords name=\"Operators1\"").count(), 1);
+        assert_eq!(xml_out.matches("<Keywords name=\"Operators2\"").count(), 1);
+        assert_eq!(
+            xml_out
+                .matches("<Keywords name=\"Numbers, prefix1\"")
+                .count(),
+            1
+        );
+        assert_eq!(xml_out.matches("<Keywords name=\"Delimiters\"").count(), 1);
+        for marker in [
+            "customKeywordLists=\"kl\"",
+            "customComments=\"c\"",
+            "customKeywords=\"k1\"",
+            "Operators1\">=&gt; +</Keywords>",
+            "Operators2\">**</Keywords>",
+            "Numbers, prefix1\">0x</Keywords>",
+            "Delimiters\">00[ 01\\ 02]</Keywords>",
+        ] {
+            assert!(
+                xml_out.contains(marker),
+                "missing {marker:?} in:\n{xml_out}"
+            );
+        }
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.operators1, vec!["=>", "+"]);
+        assert_eq!(reparsed.operators2, vec!["**"]);
+        assert_eq!(reparsed.number_prefix1, vec!["0x"]);
+        assert_eq!(reparsed.delimiter_specs(), def.delimiter_specs());
+        assert_eq!(reparsed.keyword_class("Keywords1"), Some("alpha beta"));
+        assert_eq!(reparsed.to_xml(), xml_out);
+
+        // Existing modeled alias entries are not duplicated by canonical names.
+        let extended = UdlDef::parse_strict(EXTENDED).unwrap().remove(0);
+        let extended_xml = extended.to_xml();
+        assert_eq!(extended_xml.matches("customOperators=").count(), 1);
+        assert!(!extended_xml.contains("name=\"Operators1\""));
     }
 
     #[test]
@@ -4250,6 +4349,81 @@ mod tests {
     }
 
     #[test]
+    fn canonical_comments_in_first_definition_does_not_hide_second_legacy_comments() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Canonical" ext="can" udlVersion="2.1">
+        <Settings><Global caseIgnored="no" /></Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+            <Keywords name="Keywords1">one</Keywords>
+        </KeywordLists>
+        <Styles />
+    </UserLang>
+    <UserLang name="LegacySecond" ext="lg2" udlVersion="2.1">
+        <Settings>
+            <Global caseIgnored="no" />
+            <Keywords name="Comments" legacyAttr="k">00# 02&lt;# 03#&gt;</Keywords>
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Keywords1">two</Keywords>
+        </KeywordLists>
+        <Styles />
+    </UserLang>
+</NotepadPlus>"#;
+        let defs = UdlDef::parse_strict(xml).unwrap();
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].comment_line.as_deref(), Some("//"));
+        assert_eq!(defs[1].comment_line.as_deref(), Some("#"));
+        assert_eq!(defs[1].comment_start.as_deref(), Some("<#"));
+        assert_eq!(defs[1].comment_end.as_deref(), Some("#>"));
+        let saved = defs_to_xml(&defs);
+        assert!(saved.contains("legacyAttr=\"k\""), "{saved}");
+        assert_eq!(
+            saved.matches("<Keywords name=\"Comments\"").count(),
+            2,
+            "{saved}"
+        );
+        let reparsed = UdlDef::parse_strict(&saved).unwrap();
+        assert_eq!(reparsed[0].comment_line.as_deref(), Some("//"));
+        assert_eq!(reparsed[1].comment_line.as_deref(), Some("#"));
+        assert_eq!(reparsed[1].comment_start.as_deref(), Some("<#"));
+        assert_eq!(reparsed[1].comment_end.as_deref(), Some("#>"));
+    }
+
+    #[test]
+    fn cleared_comment_markers_are_omitted_and_raw_markers_survive() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Cleared" ext="clr">
+        <KeywordLists>
+            <Keywords name="Comments">00# 00## 02/* 02&lt;!-- 03*/ 03--&gt; 01 04--&gt;</Keywords>
+        </KeywordLists>
+    </UserLang>
+</NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("/*"));
+        assert_eq!(def.comment_end.as_deref(), Some("*/"));
+
+        def.comment_line = None;
+        def.comment_start = None;
+        def.comment_end = None;
+        let serialized = def.to_xml();
+        let start = serialized.find("<Keywords name=\"Comments\"").unwrap();
+        let end = serialized[start..].find("</Keywords>").unwrap() + start;
+        let comments = &serialized[start..end];
+        assert!(comments.ends_with(">01 04--&gt;"), "{comments}");
+        assert!(!comments.contains("00"), "{comments}");
+        assert!(!comments.contains("02"), "{comments}");
+        assert!(!comments.contains("03"), "{comments}");
+
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line, None);
+        assert_eq!(reparsed.comment_start, None);
+        assert_eq!(reparsed.comment_end, None);
+        assert_eq!(reparsed.to_xml(), serialized);
+    }
+
+    #[test]
     fn repeated_comment_markers_roundtrip_and_edit_first_only() {
         let xml = r#"<NotepadPlus>
     <UserLang name="Markers" ext="mrk">
@@ -4823,6 +4997,31 @@ mod tests {
         assert_eq!(reparsed.decimal_separator, def.decimal_separator);
         assert_eq!(reparsed.keyword_prefix, def.keyword_prefix);
         assert_eq!(reparsed.delimiter_specs(), def.delimiter_specs());
+    }
+
+    #[test]
+    fn vocabulary_form_keeps_empty_keyword_class_element_and_attributes() {
+        let xml = r#"<NotepadPlus><UserLang name="EmptyKw" ext="ekw" udlVersion="2.1">
+            <KeywordLists>
+                <Keywords name="Comments">00//</Keywords>
+                <Keywords name="Keywords1">one</Keywords>
+                <Keywords name="Keywords2" customKeywords="keep"></Keywords>
+            </KeywordLists>
+            <Styles />
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.keyword_class("Keywords2"), Some(""));
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, "");
+        form.apply_to(&mut def).unwrap();
+        assert_eq!(def.keyword_class("Keywords2"), Some(""));
+        let xml_out = def.to_xml();
+        assert!(
+            xml_out.contains("<Keywords name=\"Keywords2\" customKeywords=\"keep\"></Keywords>"),
+            "{xml_out}"
+        );
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.to_xml(), xml_out);
     }
 
     #[test]
