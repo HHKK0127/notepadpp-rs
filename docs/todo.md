@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 861e00fda446d3d29f34e70e1a0e71cfbde01a2b -->
+<!-- hash: d90bdf6c94b90de9e3e90d040e03ddb3f5675565 -->
 
 ## todo
 
@@ -13,7 +13,6 @@
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.080` 総合レビュー修正: Boost \\p{L}/\\p{S} の POSIX 誤変換
-- [ ] `  #114.081` 総合レビュー修正: UDL レイアウト・コメント・空 Keywords 保持
 - [ ] `  #114.082` 総合レビュー修正: リモート再読込失敗保護・known_hosts 大小文字・PROT C 警告
 - [ ] `  #114.084` 総合レビュー修正: Markdown ソースレクサー状態・タブ非有限値・行範囲シェイピング
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
@@ -592,6 +591,8 @@
   > Markdown 演算子名パニック修正・TeX マクロ引数/出力上限・clone削減を main へ統合 commit: da17b5a
 - [x] `  #114.079` レビュー修正: branch reset クラス内 \p{...} の class_first
   > branch reset クラス内 \p{...} 等の class_first 修正と重複判定削除を main へ統合 commit: c7b0b49
+- [x] `  #114.081` 総合レビュー修正: UDL レイアウト・コメント・空 Keywords 保持
+  > UDL レイアウトのモデル化リスト出力・定義単位コメント保持・空 Keywords 属性保持を main へ統合 commit: 5fd2a73
 - [x] `  #114.083` 総合レビュー修正: CFF DICT 上限・SID/Private/FDArray 検証・OS/2 fail-closed
   > CFF DICT 上限・標準 SID/Private/FDArray 検証・OS/2 fail-closed を main へ統合 commit: 1f91e73
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
