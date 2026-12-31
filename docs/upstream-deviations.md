@@ -1822,7 +1822,15 @@
   数式は `latex-rust` の SVG（未対応構文はコード表示。インライン数式は
   見出し h1〜h6 の文字サイズに追従して SVG を生成し、サイズ別にキャッシュする）、
   `latex-rust` 2.1.1 が解析できないよく使う TeX/KaTeX 構文は描画前に前処理で
-  正規化する（`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
+  正規化する。数式内の単純なマクロ定義（`\newcommand`/`\renewcommand`/
+  `\providecommand`（`*` 付きを含む）の引数なしまたは `[n]` の単純引数、
+  `\def\name{body}`）は文書内の数式を順に解析して同一文書のインライン/
+  ディスプレイ数式間で共有し、定義自体を除いて本文へ展開してから前処理する
+  （`%` コメントは TeX 同様に除去し `\%` は保持。未定義マクロはそのまま、
+  再帰・相互参照・展開深さ/回数/出力長の上限超過・区切り引数の `\def`・
+  `\edef`/`\newenvironment`・省略可能引数付き定義は無限ループせず
+  コード表示へフォールバック）。前処理で正規化する内容は
+  （`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
   環境名 `align*`→`align`・`aligned*`→`aligned`・`gather*`/`gathered`→`gather`・
   `multline*`→`multline`・`equation*`/`displaymath`→`equation`・
   `cases*`/`dcases`→`cases`・`eqnarray`/`eqnarray*`→`array{rcl}`、
@@ -1838,7 +1846,9 @@
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
   `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
   フォールバックする。
-  残差: 完全な TeX/KaTeX 互換ではない。`\newcommand`/`\def` 等のマクロ定義、
+  残差: 完全な TeX/KaTeX 互換ではない。マクロ定義の省略可能引数付き
+  `\newcommand[n][default]`、区切り引数 `\def`、`\edef`/`\gdef`/`\xdef`/
+  `\let`/`\newenvironment` 等（安全にコード表示へフォールバック）、
   `alignat`/`alignat*`/`rcases`/`smallmatrix` 等の未対応環境、`array` プリアンブルの
   `@{}`/`p{}` 等、`\overparen`/`\underbracket`、`\xRightarrow`/`\xleftrightarrow`
   等の拡張矢印、`\href`/`\url`、`\eqref`、STIX Two Math にグリフの無い `\text{...}`

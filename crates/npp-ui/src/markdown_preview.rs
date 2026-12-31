@@ -836,7 +836,9 @@ fn parse_markdown(text: &str) -> Vec<MdBlock> {
     }
     ctx.flush_inline();
     ctx.flush_code_block();
-    ctx.blocks
+    let mut blocks = ctx.blocks;
+    expand_document_math_macros(&mut blocks);
+    blocks
 }
 
 impl RenderCtx {
@@ -2563,6 +2565,446 @@ fn math_metrics_from_box(
 /// Deepest recursion when normalizing macro arguments that contain LaTeX.
 const MAX_MATH_NORMALIZE_DEPTH: usize = 16;
 
+/// A simple user macro definition such as `\newcommand{\R}{\mathbb{R}}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MathMacroDef {
+    params: usize,
+    body: String,
+}
+
+/// User macros collected from math expressions.
+#[derive(Clone, Debug, Default)]
+struct MathMacroTable {
+    defs: HashMap<String, MathMacroDef>,
+}
+
+/// Safety limits for macro expansion; exceeding any limit falls back to code.
+const MAX_MATH_MACRO_DEPTH: usize = 16;
+const MAX_MATH_MACRO_EXPANSIONS: usize = 512;
+const MAX_MATH_MACRO_OUTPUT_BYTES: usize = 64 * 1024;
+
+struct MathMacroBudget {
+    expansions: usize,
+}
+
+/// Expand simple TeX macro definitions in a standalone math expression.
+fn expand_math_macros(input: &str) -> Option<String> {
+    let mut table = MathMacroTable::default();
+    expand_math_with_table(input, &mut table)
+}
+
+/// Sequential document-level expansion so definitions can be shared between
+/// inline and display math expressions in the same Markdown document.
+fn expand_document_math_macros(blocks: &mut [MdBlock]) {
+    let mut table = MathMacroTable::default();
+    for block in blocks {
+        expand_block_math_macros(block, &mut table);
+    }
+}
+
+fn expand_block_math_macros(block: &mut MdBlock, table: &mut MathMacroTable) {
+    match block {
+        MdBlock::Heading { runs, .. }
+        | MdBlock::Paragraph(runs)
+        | MdBlock::ListItem { runs, .. } => expand_runs_math_macros(runs, table),
+        MdBlock::Quote(paragraphs) => {
+            for runs in paragraphs {
+                expand_runs_math_macros(runs, table);
+            }
+        }
+        MdBlock::Table(rows) => {
+            for row in rows {
+                for cell in &mut row.cells {
+                    expand_runs_math_macros(cell, table);
+                }
+            }
+        }
+        MdBlock::Math { latex } => expand_latex_with_table(latex, table),
+        MdBlock::CodeBlock { .. } | MdBlock::Rule => {}
+    }
+}
+
+fn expand_runs_math_macros(runs: &mut [Run], table: &mut MathMacroTable) {
+    for run in runs {
+        if let Some(math) = &mut run.math {
+            expand_latex_with_table(&mut math.latex, table);
+        }
+    }
+}
+
+fn expand_latex_with_table(latex: &mut String, table: &mut MathMacroTable) {
+    // Work on a copy so malformed/unsupported definitions never leave partial
+    // macros behind for later expressions.
+    let mut trial = table.clone();
+    if let Some(expanded) = expand_math_with_table(latex, &mut trial) {
+        *table = trial;
+        *latex = expanded;
+    }
+}
+
+fn expand_math_with_table(input: &str, table: &mut MathMacroTable) -> Option<String> {
+    let cleaned = strip_math_comments(input);
+    let body = parse_math_macro_definitions(&cleaned, table)?;
+    let mut out = String::with_capacity(body.len());
+    let mut budget = MathMacroBudget { expansions: 0 };
+    expand_math_segment(&body, table, 0, &mut out, &mut budget)?;
+    Some(out)
+}
+
+/// Remove TeX `%` comments while preserving escaped `\%` and `\\`.
+fn strip_math_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            out.push('\\');
+            i += 1;
+            if i < input.len() {
+                let Some(next) = input[i..].chars().next() else {
+                    break;
+                };
+                out.push(next);
+                i += next.len_utf8();
+            }
+            continue;
+        }
+        if ch == '%' {
+            while i < input.len() && input.as_bytes()[i] != b'\n' {
+                i += 1;
+            }
+            if i < input.len() {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn math_control_word_end(input: &str, start: usize) -> usize {
+    let mut end = start + 1;
+    let bytes = input.as_bytes();
+    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+        end += 1;
+    }
+    end
+}
+
+fn parse_math_macro_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let name = trimmed.strip_prefix('\\')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn validate_math_macro_body(body: &str, params: usize) -> bool {
+    let mut i = 0;
+    while i < body.len() {
+        let Some(ch) = body[i..].chars().next() else {
+            return false;
+        };
+        if ch == '\\' {
+            i += 1;
+            if i < body.len() {
+                let Some(next) = body[i..].chars().next() else {
+                    return false;
+                };
+                i += next.len_utf8();
+            }
+            continue;
+        }
+        if ch == '#' {
+            i += 1;
+            let Some(next) = body[i..].chars().next() else {
+                return false;
+            };
+            if next == '#' {
+                i += 1;
+                continue;
+            }
+            let Some(digit) = next.to_digit(10) else {
+                return false;
+            };
+            if digit == 0 || digit as usize > params {
+                return false;
+            }
+            i += next.len_utf8();
+            continue;
+        }
+        i += ch.len_utf8();
+    }
+    true
+}
+
+fn parse_math_macro_definitions(input: &str, table: &mut MathMacroTable) -> Option<String> {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if ch != '\\' {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= input.len() {
+            out.push('\\');
+            i += 1;
+            continue;
+        }
+        let Some(next) = input[i + 1..].chars().next() else {
+            break;
+        };
+        if !next.is_ascii_alphabetic() {
+            out.push('\\');
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        let end = math_control_word_end(input, i);
+        let name = &input[i + 1..end];
+        match name {
+            "newcommand" | "renewcommand" | "providecommand" => {
+                i = parse_math_command_definition(input, end, name, table)?;
+            }
+            "def" => {
+                i = parse_math_def_definition(input, end, table)?;
+            }
+            "edef" | "gdef" | "xdef" | "newenvironment" | "renewenvironment" | "let" => {
+                // Unsupported definition forms fall back instead of rendering
+                // half-expanded math.
+                return None;
+            }
+            _ => {
+                out.push_str(&input[i..end]);
+                i = end;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn parse_math_command_definition(
+    input: &str,
+    after_command: usize,
+    command: &str,
+    table: &mut MathMacroTable,
+) -> Option<usize> {
+    let mut j = skip_ascii_whitespace(input, after_command);
+    if input[j..].starts_with('*') {
+        j = skip_ascii_whitespace(input, j + 1);
+    }
+    let (name, mut j) = if input[j..].starts_with('{') {
+        let close = find_matching_math_group(input, j)?;
+        let name = parse_math_macro_name(&input[j + 1..close])?;
+        (name, close + 1)
+    } else if input[j..].starts_with('\\') {
+        let next = input[j + 1..].chars().next()?;
+        if !next.is_ascii_alphabetic() {
+            return None;
+        }
+        let end = math_control_word_end(input, j);
+        (input[j + 1..end].to_string(), end)
+    } else {
+        return None;
+    };
+    j = skip_ascii_whitespace(input, j);
+    let mut params = 0usize;
+    if input[j..].starts_with('[') {
+        let close_rel = input[j + 1..].find(']')?;
+        let close = j + 1 + close_rel;
+        let raw = input[j + 1..close].trim();
+        if raw.is_empty() || raw.len() > 1 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        params = raw.parse().ok()?;
+        j = skip_ascii_whitespace(input, close + 1);
+        if input[j..].starts_with('[') {
+            // Optional default arguments are not supported.
+            return None;
+        }
+    }
+    j = skip_ascii_whitespace(input, j);
+    if !input[j..].starts_with('{') {
+        return None;
+    }
+    let close = find_matching_math_group(input, j)?;
+    let body = input[j + 1..close].to_string();
+    if !validate_math_macro_body(&body, params) {
+        return None;
+    }
+    let def = MathMacroDef { params, body };
+    if command == "providecommand" {
+        table.defs.entry(name).or_insert(def);
+    } else {
+        table.defs.insert(name, def);
+    }
+    Some(close + 1)
+}
+
+fn parse_math_def_definition(
+    input: &str,
+    after_command: usize,
+    table: &mut MathMacroTable,
+) -> Option<usize> {
+    let j = skip_ascii_whitespace(input, after_command);
+    if !input[j..].starts_with('\\') {
+        return None;
+    }
+    let first = input[j + 1..].chars().next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let name_end = math_control_word_end(input, j);
+    let name = input[j + 1..name_end].to_string();
+    let body_start = skip_ascii_whitespace(input, name_end);
+    if !input[body_start..].starts_with('{') {
+        // Delimited parameter texts such as `\def\foo#1{...}` are unsupported.
+        return None;
+    }
+    let close = find_matching_math_group(input, body_start)?;
+    let body = input[body_start + 1..close].to_string();
+    if !validate_math_macro_body(&body, 0) {
+        return None;
+    }
+    table.defs.insert(name, MathMacroDef { params: 0, body });
+    Some(close + 1)
+}
+
+fn expand_math_segment(
+    input: &str,
+    table: &MathMacroTable,
+    depth: usize,
+    out: &mut String,
+    budget: &mut MathMacroBudget,
+) -> Option<()> {
+    if depth >= MAX_MATH_MACRO_DEPTH {
+        return None;
+    }
+    let mut i = 0;
+    while i < input.len() {
+        let ch = input[i..].chars().next()?;
+        if ch != '\\' {
+            macro_push(out, ch.encode_utf8(&mut [0u8; 4]))?;
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= input.len() {
+            macro_push(out, "\\")?;
+            i += 1;
+            continue;
+        }
+        let next = input[i + 1..].chars().next()?;
+        if !next.is_ascii_alphabetic() {
+            let end = i + 1 + next.len_utf8();
+            macro_push(out, &input[i..end])?;
+            i = end;
+            continue;
+        }
+        let end = math_control_word_end(input, i);
+        let name = &input[i + 1..end];
+        let Some(def) = table.defs.get(name) else {
+            macro_push(out, &input[i..end])?;
+            i = end;
+            continue;
+        };
+        budget.expansions += 1;
+        if budget.expansions > MAX_MATH_MACRO_EXPANSIONS {
+            return None;
+        }
+        let mut args = Vec::with_capacity(def.params);
+        let mut cursor = end;
+        for _ in 0..def.params {
+            cursor = skip_ascii_whitespace(input, cursor);
+            if cursor >= input.len() {
+                return None;
+            }
+            let byte = input.as_bytes()[cursor];
+            if byte == b'{' {
+                let close = find_matching_math_group(input, cursor)?;
+                args.push(input[cursor + 1..close].to_string());
+                cursor = close + 1;
+            } else if byte == b'\\' {
+                let next = input[cursor + 1..].chars().next()?;
+                if next.is_ascii_alphabetic() {
+                    let token_end = math_control_word_end(input, cursor);
+                    args.push(input[cursor..token_end].to_string());
+                    cursor = token_end;
+                } else {
+                    let token_end = cursor + 1 + next.len_utf8();
+                    args.push(input[cursor..token_end].to_string());
+                    cursor = token_end;
+                }
+            } else {
+                let arg = input[cursor..].chars().next()?;
+                if arg == '}' || arg.is_whitespace() {
+                    return None;
+                }
+                let token_end = cursor + arg.len_utf8();
+                args.push(arg.to_string());
+                cursor = token_end;
+            }
+        }
+        let substituted = substitute_math_macro_body(&def.body, &args)?;
+        expand_math_segment(&substituted, table, depth + 1, out, budget)?;
+        i = cursor;
+    }
+    Some(())
+}
+
+fn substitute_math_macro_body(body: &str, args: &[String]) -> Option<String> {
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        let ch = body[i..].chars().next()?;
+        if ch == '\\' {
+            out.push('\\');
+            i += 1;
+            if i < body.len() {
+                let next = body[i..].chars().next()?;
+                out.push(next);
+                i += next.len_utf8();
+            }
+            continue;
+        }
+        if ch == '#' {
+            i += 1;
+            let next = body[i..].chars().next()?;
+            if next == '#' {
+                out.push('#');
+                i += 1;
+                continue;
+            }
+            let digit = next.to_digit(10)?;
+            if digit == 0 || digit as usize > args.len() {
+                return None;
+            }
+            out.push_str(&args[digit as usize - 1]);
+            i += next.len_utf8();
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn macro_push(out: &mut String, text: &str) -> Option<()> {
+    if out.len() + text.len() > MAX_MATH_MACRO_OUTPUT_BYTES {
+        return None;
+    }
+    out.push_str(text);
+    Some(())
+}
+
 /// Normalize common TeX/KaTeX constructs that `latex-rust` does not parse.
 ///
 /// Rewrites are limited to aliases and syntax that preserve mathematical
@@ -2927,7 +3369,8 @@ fn layout_math_tree(
     display: bool,
     font_size: MathFontSize,
 ) -> Option<latex_rust::MathBox> {
-    let normalized = normalize_math_latex(latex);
+    let expanded = expand_math_macros(latex)?;
+    let normalized = normalize_math_latex(&expanded);
     if normalized.trim().is_empty() {
         return None;
     }
@@ -4683,6 +5126,168 @@ mod tests {
         let colored = math_image(r"x^2+\alpha", false, 0xFFFFFF, body).expect("colored math image");
         assert!(!Arc::ptr_eq(&first, &colored));
         assert!(math_image(r"\frac{1}{", false, 0, body).is_none());
+    }
+
+    #[test]
+    fn math_macros_expand_definitions_and_strip_them() {
+        let cases = [
+            (r"\newcommand{\R}{\mathbb{R}}\R^n", r"\mathbb{R}^n"),
+            (r"\newcommand*{\Z}{\mathbb{Z}}\Z", r"\mathbb{Z}"),
+            (r"\newcommand\sq{x^2}\sq", r"x^2"),
+            (r"\def\half{\frac{1}{2}}\half", r"\frac{1}{2}"),
+            (r"\providecommand{\P}{\pi}\P", r"\pi"),
+            (
+                "\\newcommand{\\R}{\\mathbb{R}}% comment\n\\R",
+                r"\mathbb{R}",
+            ),
+            ("x % comment\n+ y", "x + y"),
+            (r"50\% x", r"50\% x"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_braced_and_single_token_arguments() {
+        let cases = [
+            (
+                r"\newcommand{\norm}[1]{\left\|#1\right\|}\norm{v}",
+                r"\left\|v\right\|",
+            ),
+            (r"\newcommand{\pair}[2]{(#1,#2)}\pair{a}{b}", r"(a,b)"),
+            (r"\newcommand{\sq}[1]{#1^2}\sq x", "x^2"),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\newcommand{\Rn}{\R^n}\Rn",
+                r"\mathbb{R}^n",
+            ),
+            (
+                r"\newcommand{\swap}[2]{#2+#1}\swap{\alpha}{#1}",
+                r"#1+\alpha",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_support_renewcommand_and_providecommand() {
+        let cases = [
+            (r"\newcommand{\x}{a}\renewcommand{\x}{b}\x", "b"),
+            (r"\providecommand{\x}{a}\renewcommand{\x}{b}\x", "b"),
+            (r"\newcommand{\x}{a}\providecommand{\x}{b}\x", "a"),
+            (r"\renewcommand{\y}{c}\y", "c"),
+            (
+                r"\newcommand{\x}{a}\renewcommand{\x}{b}\providecommand{\x}{c}\x",
+                "b",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_leave_undefined_and_supported_commands_untouched() {
+        for input in [
+            r"\unknown{x} + \alpha",
+            r"\frac{1}{2}",
+            r"\text{hello}",
+            r"\\[4pt]",
+        ] {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(input),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_reject_recursion_and_unsupported_definitions_safely() {
+        for input in [
+            r"\newcommand{\loop}{\loop}\loop",
+            r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
+            r"\def\foo#1{bar}\foo{x}",
+            r"\edef\foo{x}",
+            r"\newenvironment{foo}{a}{b}",
+            r"\newcommand{\bad}[2][x]{#1}",
+            r"\newcommand{\f}[1]{#1}\f",
+            r"\newcommand{\bad}[1]{#2}",
+        ] {
+            assert_eq!(expand_math_macros(input), None, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_across_inline_and_display_math_in_a_document() {
+        let blocks = parse_markdown(
+            "$$\n\\newcommand{\\vec}[1]{\\mathbf{#1}}\\vec{v}\n$$\n\nInline $\\vec{w} + 1$ and $\\newcommand{\\R}{\\mathbb{R}}\\R$.\n",
+        );
+        match &blocks[0] {
+            MdBlock::Math { latex } => assert_eq!(latex.trim(), r"\mathbf{v}"),
+            other => panic!("expected display math, got {other:?}"),
+        }
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec![r"\mathbf{w} + 1", r"\mathbb{R}"]);
+        let failed = parse_markdown(r"$\newcommand{\loop}{\loop}\loop$");
+        let MdBlock::Paragraph(runs) = &failed[0] else {
+            panic!("expected paragraph");
+        };
+        assert_eq!(
+            runs[0].math.as_ref().map(|math| math.latex.as_str()),
+            Some(r"\newcommand{\loop}{\loop}\loop")
+        );
+    }
+
+    #[test]
+    fn macro_math_renders_through_normalizer_and_rejects_recursion() {
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
+        let body = math_font_size(false, None);
+        for input in [
+            r"\newcommand{\R}{\mathbb{R}}\R^n",
+            r"\newcommand{\v}{\bm{x}}\v",
+            r"\newcommand{\pair}[2]{(#1,#2)}\pair{a}{b}",
+        ] {
+            let svg = render_math_svg(&font, input, false, 0, body)
+                .unwrap_or_else(|| panic!("expected SVG for {input}"));
+            assert!(svg.contains("<svg"), "missing svg root for {input}");
+            assert!(svg.contains("<path"), "missing glyph paths for {input}");
+        }
+        for input in [
+            r"\newcommand{\loop}{\loop}\loop",
+            r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
+            r"\def\foo#1{bar}\foo{x}",
+        ] {
+            assert!(
+                render_math_svg(&font, input, false, 0, body).is_none(),
+                "expected fallback for {input}"
+            );
+        }
+        let first =
+            math_image(r"\newcommand{\R}{\mathbb{R}}\R", false, 0, body).expect("macro math image");
+        let second = math_image(r"\newcommand{\R}{\mathbb{R}}\R", false, 0, body)
+            .expect("cached macro math image");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
