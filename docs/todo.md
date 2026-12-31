@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 674022324944d9f8a93a1746c8f6879c0a58e0d4 -->
+<!-- hash: 80fed603c9915dbe526898cf2813a26d951daac3 -->
 
 ## todo
 
@@ -14,7 +14,6 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.058` PDF 印刷の CFF/CFF2 フォント埋め込み対応
 - [ ] `  #114.059` Markdown 数式の TeX/KaTeX 互換残差を改善
-- [ ] `  #114.064` レビュー指摘修正: branch reset の非 ASCII パニック・Boost クラス展開・\g{n}・(?x)#
 - [ ] `  #114.065` レビュー指摘修正: エディタ計測の字句状態変更・YAML lookahead・行単位シェイピング等
 - [ ] `  #114.067` レビュー修正: リモート store/PBSZ-PROT/known_hosts/principal/zeroize
 - [ ] `  #114.068` レビュー修正: Tcl {::expand} 回帰と README Verilog 記述
@@ -558,6 +557,8 @@
   > リモート資格情報のマスターパスワード暗号化を main へ統合 commit: 76ffce6
 - [x] `  #114.063` 検索正規表現の \p{In...} ブロック名対応
   > 検索 \p{In...} ブロック名対応を main へ統合 commit: 30870bf
+- [x] `  #114.064` レビュー指摘修正: branch reset の非 ASCII パニック・Boost クラス展開・\g{n}・(?x)#
+  > find.rs レビュー修正（blocker 含む）を main へ統合 commit: a2d5740
 - [x] `  #114.066` レビュー修正: UDL Comments/エンティティ/strict パース等
   > UDL レビュー修正を main へ統合 commit: be614e3
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
