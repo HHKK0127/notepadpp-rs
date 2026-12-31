@@ -99,6 +99,21 @@ jobs:
           path: target/debug/notepadpp-rs.exe
           retention-days: 7
 
+  # Windows test suite — runs the portable workspace tests with the Windows backend.
+  # Unix-only tests (permissions, symlinks, Unix sockets, non-UTF-8 paths) are gated with #[cfg(unix)].
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test with the Windows backend
+        run: cargo test --locked --workspace --features windows
+
   # Security advisory audit — runs on schedule and on push to master.
   audit:
     runs-on: ubuntu-24.04

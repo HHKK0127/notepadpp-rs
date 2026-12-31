@@ -239,14 +239,14 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 実環境（WSLg Xwayland `DISPLAY=:0`、`--features x11`）でウィンドウ表示・キー入力・Ctrl+S 保存を確認済み（CI に `x11-build` ジョブあり）
-    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-latest` でコンパイル検証・`.exe` 成果物アップロード。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
+    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-build`（`windows-latest`）でコンパイル検証・`.exe` 成果物アップロード、`windows-test`（`windows-latest`）で `cargo test --locked --workspace --features windows` を実行する。`#[cfg(unix)]` の Unix 専用テスト（0600/0700 パーミッション・シンボリックリンク・Unix ソケット・非 UTF-8 パス等）は Windows では除外され、パス区切りや `%APPDATA%` / `%LOCALAPPDATA%` を考慮した移植可能なテストを検証する。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
     - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、ファイル ACL を現在ユーザーと SYSTEM に限定する。接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信し、トークンは OS の CSPRNG で生成。終了時にポートファイルを削除
     - 旧バージョンのインスタンスが起動中のままアップデートした場合は IPC の保存先/プロトコルが変わるため、旧インスタンスを終了してから新しいバージョンを起動する
     - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
   - パッケージング
     - `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。`.github/workflows/ci.yml` で fmt / build / test を実行。`--version` / `--help` 対応（詳細は「パッケージング」節）
   - 残差・未対応（持ち越し）
-    - Windows 実機検証の一部（ACL / ショートカット / 印刷 / シェル統合 / 関連付け）とコード署名（インストーラ / EXE は未署名）
+    - Windows 実機検証の一部（ACL / ショートカット / 印刷 / シェル統合 / 関連付け）とコード署名（インストーラ / EXE は未署名）。Windows CI の `windows-test` は headless のため GUI 描画・IME・実ファイル関連付け/シェル統合/インストーラ・実際の ssh-agent 名前付きパイプは自動検証されず、`GetACP()` のシステムコードページ（1252 以外では ANSI 前提の `npp-core` テストの一部が影響を受けうる）や `fontdb` が検出するシステムフォントに依存するテストはランナー環境の影響を受けうる
     - 常に手前（always on top）: GPUI 0.3.0 に API が無いため未実装
     - クラウド連携（Cloud Link）: 設定パスの保存のみ実装済みで、上流の Cloud Link 相当のクラウド同期は未実装（FTP/FTPS/SFTP は基本機能を実装済み。FTPS は明示的 TLS・暗黙的 TLS・クライアント証明書認証（PEM/OpenSSH 秘密鍵）に、FTP/FTPS はパッシブ（PASV/EPSV）とアクティブ（PORT/EPRT）の両データモードに対応済みで、FTPS のデータ保護は PROT P（既定）と PROT C（平文データ、UI 警告付き）を選択可能）
     - 上流プラグインの DLL 互換: 非現実的なため Rust/C ABI のみ対応
@@ -385,6 +385,15 @@ cargo test -p npp-core --test remote_live remote::ftp_live_roundtrip -- --ignore
   黙ってスキップせず設定エラーとして失敗します。
 - この雛形は実サーバーでの検証をまだ実施しておらず、実サーバー固有の挙動（独自 LIST 形式・
   権限制限・プロキシ等）の残差は残ります。
+
+### Windows でのビルドとテスト
+
+CI の `windows-build` / `windows-test` ジョブと同じ手順です（Visual Studio Build Tools の C コンパイラを含む Rust の MSVC ツールチェーンを使用）。
+
+```powershell
+cargo build --locked --features windows -p npp-app
+cargo test --locked --workspace --features windows
+```
 
 ### WSLg で日本語 IME を使う
 

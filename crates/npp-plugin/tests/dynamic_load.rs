@@ -9,6 +9,10 @@ fn loads_example_plugin_from_target() {
     let candidates = [
         root.join("target/debug/libnpp_plugin_reverse.so"),
         root.join("target/release/libnpp_plugin_reverse.so"),
+        root.join("target/debug/libnpp_plugin_reverse.dylib"),
+        root.join("target/release/libnpp_plugin_reverse.dylib"),
+        root.join("target/debug/npp_plugin_reverse.dll"),
+        root.join("target/release/npp_plugin_reverse.dll"),
     ];
     let Some(src) = candidates.into_iter().find(|p| p.exists()) else {
         eprintln!("skipping: build npp-plugin-reverse first");

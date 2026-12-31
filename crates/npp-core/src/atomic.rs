@@ -453,6 +453,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_private_creates_file_with_0600() {
         use std::os::unix::fs::PermissionsExt;

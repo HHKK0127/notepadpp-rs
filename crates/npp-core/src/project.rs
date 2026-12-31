@@ -1263,7 +1263,8 @@ mod tests {
         ws.save(&ws_path).unwrap();
         let xml = fs::read_to_string(&ws_path).unwrap();
         assert!(xml.contains("<Project name=\"Demo &amp; Co\">"));
-        assert!(xml.contains("<File name=\"src/main.rs\" />"));
+        let relative_main = main.strip_prefix(&dir).unwrap().to_string_lossy();
+        assert!(xml.contains(&format!("<File name=\"{relative_main}\" />")));
         assert!(xml.contains(&format!(
             "<File name=\"{}\" />",
             xml_escape(&outside.to_string_lossy())

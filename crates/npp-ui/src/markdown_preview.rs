@@ -5072,10 +5072,9 @@ mod tests {
             resolve_image_path("a%20b.png", Some(&base)),
             Some(std::fs::canonicalize(&spaced_path).unwrap())
         );
-        let absolute = std::fs::canonicalize(&image_path)
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        // Use the original absolute path: `canonicalize` adds a `\\?\` prefix
+        // on Windows, which `resolve_image_path` rejects as a UNC-style path.
+        let absolute = image_path.to_string_lossy().to_string();
         assert_eq!(
             resolve_image_path(&absolute, Some(&base)),
             Some(std::fs::canonicalize(&image_path).unwrap())
