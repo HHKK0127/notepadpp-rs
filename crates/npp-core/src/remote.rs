@@ -22,11 +22,11 @@
 //! authentication.
 //! FTP/FTPS/SFTP downloads stream chunks into a private temporary file before
 //! atomically replacing the destination, so large files do not need to fit in
-//! memory.
-//! authentication. Saved connection profiles can optionally be encrypted with a
+//! memory. Saved connection profiles can optionally be encrypted with a
 //! master password (PBKDF2-HMAC-SHA256 + AES-256-GCM, see [`MasterPassword`])
 //! while plain legacy JSON arrays remain readable when no password is set.
 
+use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
