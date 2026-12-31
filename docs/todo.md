@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: e8597302d847d26a42e8018d5955d7d2c0e45717 -->
+<!-- hash: 569410c82e471c144283908b0568dba6717f9d3a -->
 
 ## todo
 
@@ -14,7 +14,6 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.102` クリップボードのリッチ化（候補 F）の調査・対応
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.065` UDL 残差: Delimiters 入れ子と Operators/Numbers の厳密互換
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -776,6 +775,8 @@
   > UDL 未編集時の空白差分判定を修正し未知子要素とテキストの順序を保持 commit: fbee697
 - [x] `#115.1.064` レビュー修正 nit: Makefile COW の細部とドキュメント
   > Makefile COW の不要コピー回避とドキュメント整合を main へ統合 commit: f9bf229
+- [x] `#115.1.065` UDL 残差: Delimiters 入れ子と Operators/Numbers の厳密互換
+  > UDL Delimiters 入れ子・複合グループ・Operators/Numbers 上流互換を main へ統合 commit: 55337e6
 - [x] `#115.1.066` レクサー残差: Erlang 複数 @ 引用アトム/ノード名と PowerShell region コメント
   > Erlang 異常系再現と PowerShell region コメント仕様の明確化を main へ統合 commit: 9fc80aa
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
