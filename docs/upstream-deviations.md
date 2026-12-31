@@ -880,16 +880,23 @@
   .RECIPEPREFIX の接頭辞）が行末に奇数個のバックスラッシュを持つ場合は
   LexState::make_recipe_continue を次行へ持ち越し、継続行もレシピ扱い（# でコメントを
   開始せず変数参照のみ色分け）にする。.RECIPEPREFIX の代入（override / export 等の
-  前置きを含む）は値の先頭リテラル文字を LexState::make_recipe_prefix に保持し、空値で
-  タブへ戻す。define〜endef は LexState::make_define_depth で入れ子を数え（本文中の
-  内側 define / override define / export define と endef を認識）、終了で減算する。
+  前置きを含む）は追跡した単純変数代入（= / := / ::= / :::= / += / ?=、define 本文と
+  undefine による削除を含む）で $(VAR) / ${VAR} を展開し、値の先頭文字を
+  LexState::make_recipe_prefix に保持して空値でタブへ戻す。define .RECIPEPREFIX と
+  override undefine / undefine .RECIPEPREFIX（タブへ戻す）にも対応する。define〜endef は
+  LexState::make_define_depth で入れ子を数え（本文中の内側 define / override define /
+  export define と endef を認識）、終了で減算する。define 本文の行末奇数バックスラッシュは
+  論理行継続として次の物理行を本文へ連結し（GNU make 同様にバックスラッシュ改行前後の
+  空白を 1 個の空白へ畳む）、継続行では define / endef を行頭ディレクティブとして認識
+  しない。開いている define の名前と本文は LexState::make_define_stack に保持する。
   # コメントは直前の連続バックスラッシュ数が奇数ならエスケープ（コメントにしない）、
-  偶数ならコメント開始と判定する。これら 3 状態は reset_embedded_code_state で
+  偶数ならコメント開始と判定する。これら状態は reset_embedded_code_state で
   クリアする。残差: 上流 LexMake は行独立でこれら複数行状態を持たない。
-  .RECIPEPREFIX は代入値の先頭リテラル文字のみ評価し、変数展開値や undefine / define
-  経由の設定は追わない。レシピ継続は物理行ごとに状態を持ち越すのみで、未閉じ変数参照の
-  論理行結合や define 本文の \ 継続は行わない。define 入れ子は行頭の define / endef
-  （override / export 接頭辞付き）のみ認識し、行中・関数内の define は対象外
+  変数展開は追跡した単純変数への $(VAR) / ${VAR} 参照（再帰展開を含む）のみで、関数呼び出し
+  （$(shell ...) 等）・環境変数・コマンドライン上書き・条件分岐内の代入・未追跡の include 先は
+  評価しない。レシピ継続は物理行ごとに状態を持ち越すのみで、未閉じ変数参照の論理行結合は
+  行わない。define 入れ子は行頭の define / endef（override / export 接頭辞付き）のみ認識し、
+  行中・関数内の define は対象外
 - Properties/INI: LexerKind::Props / tokenize_props を追加し、props と ini を同じ
   トークナイザへ振り分ける（TokenKind::Section / Assignment / DefVal を追加）。
   先頭空白を除いた行頭の # / ! / ; を COMMENT、[ で始まる行を SECTION、行頭の @ を
@@ -1163,7 +1170,9 @@
 - Tcl: LexerKind::Tcl / tokenize_tcl を追加し、tcl を langs.rs の KIND_OVERRIDES で
   割り当てる。上流 LexTCL に従い、# コメント（COMMENT / COMMENT LINE、行頭 ## / #-
   の COMMENT BOX 継続、#~ の BLOCK COMMENT、末尾奇数バックスラッシュによる
-  COMMENT LINE 継続）、コマンド位置のキーワードクラス（instre1 → TCL KEYWORD、
+  COMMENT LINE 継続、コメント行・コメントボックス・行中コメント内の \#<数値文字> で
+  コメントに \# を残したまま数値文字以降を NUMBER にし数値列後は通常コードへ復帰する
+  prevSlash 切替）、コマンド位置のキーワードクラス（instre1 → TCL KEYWORD、
   instre2 → TK KEYWORD、type1 → iTCL KEYWORD、type2 → TK COMMAND、{expand} /
   {::expand} の type3 → EXPAND、type4〜type7 → USER1〜USER4、先頭 : を除く ::set 相当）、"..."
   引用符文字列（IN QUOTE、バックスラッシュエスケープ、複数行継続、引用符内の
@@ -1183,11 +1192,11 @@
   （TclLineState: Default / OpenComment / OpenDoubleQuote / CommentBox）、
   tcl_sub_brace、tcl_command_expected、tcl_in_substitution、tcl_sub_paren に保持し、
   reset_embedded_code_state でクリアする。テスト: subParen の行またぎ・( 後の 1 文字
-  スキップ・${}・\# 数値切替、引用符内キーワードが WORD IN QUOTE にならないことを含む。
+  スキップ・${}・\# 数値切替（コメント行・コメントボックス・行中コメントを含む）、
+  引用符内キーワードが WORD IN QUOTE にならないことを含む。
   残差: 上流の折りたたみ（fold）は対象外。上流の WORD IN QUOTE は分類条件が状態を
   IDENTIFIER / MODIFIER に限定するため IN_QUOTE と一致せず到達しないため出力しない。
-  コメント行内の \#<数値文字> 以降を NUMBER にする上流の prevSlash 挙動はコメント行では
-  再現しない。{...} のネストは上流同様に折りたたみ専用で行をまたぐ状態としては保持
+  {...} のネストは上流同様に折りたたみ専用で行をまたぐ状態としては保持
   しない（引用符・${...}・行末 ( の置換が行をまたぐ）
 - Verilog: LexerKind::Verilog / tokenize_verilog を追加し、verilog を langs.rs の
   KIND_OVERRIDES で割り当てる。上流 LexVerilog に従い、// 行コメント（COMMENT LINE）、
@@ -1367,7 +1376,7 @@
   VHDL は折りたたみを未対応とする（符号付き指数は上流同様に数値・演算子・数値へ分割）。
   Tcl は折りたたみを未対応とし、上流で到達しない WORD IN QUOTE を出力しない。
   subParen は ( が行末のとき次行へ引き継ぐ（上流の ( 二重フォワードを再現）。
-  コメント行内の \#<数値文字> 以降の NUMBER 切替は再現しない。波括弧 {...} 自体は
+  コメント行内の \#<数値文字> 以降の NUMBER 切替も再現済み。波括弧 {...} 自体は
   行をまたぐ状態として保持しない。
   Verilog は折りたたみと折りたたみ用プロパティを未対応とし、STRING EOL / ATTRIBUTE /
   INACTIVE / INPUT / OUTPUT / INOUT / PORT CONNECT / COMMENT WORD の専用 WordsStyle が
