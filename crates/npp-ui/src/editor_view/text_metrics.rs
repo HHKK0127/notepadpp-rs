@@ -7,6 +7,7 @@
 //! line widths, caret positions and tab stops, and caches them per document
 //! version / font configuration.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -207,6 +208,9 @@ pub(crate) fn fallback_grapheme_width(
 /// Maximum number of shaped run fragments kept in [`TextMetrics`].
 const MAX_RUN_CACHE_ENTRIES: usize = 4096;
 
+/// Maximum number of shaped line-number labels kept per font configuration.
+const MAX_SHAPED_LABEL_CACHE_ENTRIES: usize = 2048;
+
 /// One grapheme's advance, or a tab carrying the glyph style that determines
 /// its styled space width and whose advance depends on the current x.
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +231,12 @@ pub(crate) struct TextMetrics {
     clusters: [HashMap<String, f32>; 4],
     run_cache: [HashMap<String, Rc<[f32]>>; 4],
     run_cache_entries: usize,
+    /// Shaped whole-label widths for line-number candidates. Cleared whenever
+    /// the font configuration changes.
+    shaped_labels: RefCell<HashMap<String, f32>>,
+    /// Cached widest line-number label width keyed by `(line_count,
+    /// dynamic_width)`, cleared by [`Self::configure`].
+    line_number_label_width: RefCell<Option<((usize, bool), f32)>>,
 }
 
 impl TextMetrics {
@@ -239,6 +249,8 @@ impl TextMetrics {
             clusters: std::array::from_fn(|_| HashMap::new()),
             run_cache: std::array::from_fn(|_| HashMap::new()),
             run_cache_entries: 0,
+            shaped_labels: RefCell::new(HashMap::new()),
+            line_number_label_width: RefCell::new(None),
         };
         metrics.configure(space_width, reference_width);
         metrics
@@ -264,6 +276,8 @@ impl TextMetrics {
             cache.clear();
         }
         self.run_cache_entries = 0;
+        self.shaped_labels.get_mut().clear();
+        *self.line_number_label_width.get_mut() = None;
     }
 
     pub(crate) fn space_width(&self) -> f32 {
@@ -348,6 +362,63 @@ impl TextMetrics {
             width += sanitize_width(advance);
         }
         sanitize_width(width)
+    }
+
+    /// Measured width of a digit label from whole-label shaping when the
+    /// source provides it, reflecting inter-digit kerning/ligatures. Shaped
+    /// widths are cached per label and dropped by [`Self::configure`]; when
+    /// the source returns `None` (headless fallback) the additive per-digit
+    /// measurement is used so the result never shrinks below the safe sum.
+    pub(crate) fn digit_label_width_shaped(
+        &self,
+        label: &str,
+        measure_shaped: impl FnOnce(&str) -> Option<f32>,
+    ) -> f32 {
+        if label.is_empty() {
+            return 0.0;
+        }
+        if let Some(&width) = self.shaped_labels.borrow().get(label) {
+            return width;
+        }
+        if let Some(width) = measure_shaped(label) {
+            let width = sanitize_width(width);
+            let mut cache = self.shaped_labels.borrow_mut();
+            if cache.len() >= MAX_SHAPED_LABEL_CACHE_ENTRIES {
+                cache.clear();
+            }
+            cache.insert(label.to_owned(), width);
+            return width;
+        }
+        self.digit_label_width(label)
+    }
+
+    /// Total gutter width using cached whole-label measurement. The widest
+    /// line-number label width is reused while the line count and
+    /// dynamic/fixed setting stay unchanged; font/zoom changes reset it via
+    /// [`Self::configure`].
+    pub(crate) fn line_number_gutter_width(
+        &self,
+        layout: &GutterLayout,
+        mut measure_label: impl FnMut(&str) -> f32,
+    ) -> f32 {
+        if !layout.show_line_numbers {
+            return 0.0;
+        }
+        let key = (layout.line_count.max(1), layout.dynamic_width);
+        let cached = self
+            .line_number_label_width
+            .borrow()
+            .as_ref()
+            .and_then(|(cached_key, width)| (*cached_key == key).then_some(*width));
+        let label_width = match cached {
+            Some(width) => width,
+            None => {
+                let width = widest_gutter_label_width(layout, &mut measure_label);
+                *self.line_number_label_width.borrow_mut() = Some((key, width));
+                width
+            }
+        };
+        gutter_width_from_label_width(layout, label_width)
     }
 
     fn grapheme_width(&mut self, grapheme: &str, source: &mut impl GraphemeWidthSource) -> f32 {
@@ -772,74 +843,267 @@ pub(crate) fn line_number_measure_label(line_count: usize, dynamic_width: bool) 
     }
 }
 
-/// Widest label among line numbers `1..=max_number` using proportional digit
-/// advances. A leading digit cannot be zero; shorter labels use the widest
-/// leading digit and remaining digit, while labels with the maximum digit
-/// count are bounded by `max_number` (for example with `1` narrower than `9`,
-/// the widest label for `111` can be `99` or `109`, not just `111`).
-fn widest_number_label_width(max_number: usize, digit_widths: &[f32; 10]) -> f32 {
-    let max_digit_width = digit_widths[0..10].iter().copied().fold(0.0f32, f32::max);
-    let leading_width = digit_widths[1..=9].iter().copied().fold(0.0f32, f32::max);
-    let text = max_number.max(1).to_string();
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut best = 0.0f32;
-    for shorter_len in 1..len {
-        let width = leading_width + (shorter_len.saturating_sub(1)) as f32 * max_digit_width;
-        best = best.max(sanitize_width(width));
-    }
-    let mut prefix = 0.0f32;
-    for (index, &byte) in bytes.iter().enumerate() {
-        let current = (byte - b'0') as usize;
-        let min_digit = if index == 0 { 1 } else { 0 };
-        let remaining = (len - index - 1) as f32;
-        for &width in digit_widths.iter().take(current).skip(min_digit) {
-            let candidate = prefix + width + remaining * max_digit_width;
-            best = best.max(sanitize_width(candidate));
+/// Widest digit for `digit_widths`; ties prefer the higher digit so candidate
+/// labels stay deterministic.
+fn widest_digit_for_widths(digit_widths: &[f32; 10], min_digit: u8) -> u8 {
+    let mut best = min_digit;
+    let mut best_width = sanitize_width(digit_widths[min_digit as usize]);
+    for digit in min_digit..=9u8 {
+        let width = sanitize_width(digit_widths[digit as usize]);
+        if width >= best_width {
+            best = digit;
+            best_width = width;
         }
-        prefix += digit_widths[current];
     }
-    best.max(sanitize_width(prefix))
+    best
 }
 
-/// Widest fixed-width number label for `digits` reserved columns using
-/// proportional digit advances (no leading zero).
-fn widest_fixed_label_width(digits: usize, digit_widths: &[f32; 10]) -> f32 {
-    let max_digit_width = digit_widths[0..10].iter().copied().fold(0.0f32, f32::max);
-    let leading_width = digit_widths[1..=9].iter().copied().fold(0.0f32, f32::max);
-    sanitize_width(leading_width + digits.saturating_sub(1) as f32 * max_digit_width)
+fn repeat_digit(digit: u8, count: usize) -> String {
+    let ch = char::from(b'0' + digit);
+    std::iter::repeat_n(ch, count).collect()
 }
 
-/// Total gutter width from the measured number label, number padding, minimum
-/// number area, fold-marker strip and optional bookmark strip.
-///
-/// The number label width is the widest valid label for the configured
-/// capacity/dynamic range, not merely the string of the maximum line number,
-/// so proportional digits cannot make the gutter too narrow. Non-finite or
-/// negative dimensions are treated as zero.
-pub(crate) fn line_number_gutter_width(
-    layout: &GutterLayout,
-    mut measure_label: impl FnMut(&str) -> f32,
+fn push_label_candidate(candidates: &mut Vec<String>, label: String) {
+    if !label.is_empty() && !candidates.contains(&label) {
+        candidates.push(label);
+    }
+}
+
+/// Inter-digit kerning deltas estimated from shaped two-digit labels.
+/// `pair_deltas[a][b] = width("ab") - width("a") - width("b")`.
+fn measure_pair_kerning_deltas(
+    digit_widths: &[f32; 10],
+    measure_label: &mut impl FnMut(&str) -> f32,
+) -> [[f32; 10]; 10] {
+    let mut pair_deltas = [[0.0f32; 10]; 10];
+    for a in 0..10u8 {
+        for b in 0..10u8 {
+            let bytes = [b'0' + a, b'0' + b];
+            let label = std::str::from_utf8(&bytes).expect("ASCII digits are valid UTF-8");
+            let pair_width = sanitize_width(measure_label(label));
+            let delta = pair_width as f64
+                - digit_widths[a as usize] as f64
+                - digit_widths[b as usize] as f64;
+            pair_deltas[a as usize][b as usize] = if delta.abs() < 1e-4 {
+                0.0
+            } else {
+                delta as f32
+            };
+        }
+    }
+    pair_deltas
+}
+
+/// Best label under the pairwise kerning model for numbers in
+/// `10^(len-1)..=upper` (leading digit nonzero). Used to choose the candidate
+/// labels to shape across all digit combinations without enumerating line
+/// numbers.
+fn best_pair_model_label(
+    upper: &str,
+    digit_widths: &[f32; 10],
+    pair_deltas: &[[f32; 10]; 10],
+) -> String {
+    let bytes = upper.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return String::new();
+    }
+    struct State {
+        score: f32,
+        label: String,
+    }
+    // Index: tight * 11 + previous digit (10 = none yet).
+    let mut states: Vec<Option<State>> = (0..22).map(|_| None).collect();
+    states[11 + 10] = Some(State {
+        score: 0.0,
+        label: String::new(),
+    });
+    for (pos, &byte) in bytes.iter().enumerate() {
+        let max_byte = byte - b'0';
+        let min_digit = if pos == 0 { 1 } else { 0 };
+        let mut next: Vec<Option<State>> = (0..22).map(|_| None).collect();
+        for tight in 0..=1usize {
+            for prev in 0..=10usize {
+                let Some(state) = states[tight * 11 + prev].as_ref() else {
+                    continue;
+                };
+                let max_digit = if tight == 1 { max_byte } else { 9 };
+                for digit in min_digit..=max_digit {
+                    let mut score = state.score + sanitize_width(digit_widths[digit as usize]);
+                    if prev < 10 {
+                        score += pair_deltas[prev][digit as usize];
+                    }
+                    if !score.is_finite() {
+                        score = 0.0;
+                    }
+                    let new_tight = usize::from(tight == 1 && digit == max_byte);
+                    let index = new_tight * 11 + digit as usize;
+                    let better = next[index]
+                        .as_ref()
+                        .is_none_or(|existing| score > existing.score + 1e-4);
+                    if better {
+                        let mut label = String::with_capacity(state.label.len() + 1);
+                        label.push_str(&state.label);
+                        label.push(char::from(b'0' + digit));
+                        next[index] = Some(State { score, label });
+                    }
+                }
+            }
+        }
+        states = next;
+    }
+    let mut best: Option<State> = None;
+    for state in states.into_iter().flatten() {
+        if best
+            .as_ref()
+            .is_none_or(|current| state.score > current.score + 1e-4)
+        {
+            best = Some(state);
+        }
+    }
+    best.map(|state| state.label)
+        .unwrap_or_else(|| upper.to_owned())
+}
+
+fn widest_dynamic_label_width(
+    max_number: usize,
+    digit_widths: &[f32; 10],
+    pair_deltas: &[[f32; 10]; 10],
+    measure_label: &mut impl FnMut(&str) -> f32,
 ) -> f32 {
-    if !layout.show_line_numbers {
-        return 0.0;
+    let max_text = line_number_measure_label(max_number, true);
+    let len = max_text.len();
+    let max_digit = widest_digit_for_widths(digit_widths, 0);
+    let leading_digit = widest_digit_for_widths(digit_widths, 1);
+    let mut candidates = Vec::new();
+    push_label_candidate(&mut candidates, max_text.clone());
+    for shorter_len in 1..len {
+        let upper = repeat_digit(9, shorter_len);
+        push_label_candidate(
+            &mut candidates,
+            best_pair_model_label(&upper, digit_widths, pair_deltas),
+        );
+        let mut additive = String::with_capacity(shorter_len);
+        additive.push(char::from(b'0' + leading_digit));
+        for _ in 1..shorter_len {
+            additive.push(char::from(b'0' + max_digit));
+        }
+        push_label_candidate(&mut candidates, additive);
+        for digit in 1..=9u8 {
+            push_label_candidate(&mut candidates, repeat_digit(digit, shorter_len));
+        }
     }
+    push_label_candidate(
+        &mut candidates,
+        best_pair_model_label(&max_text, digit_widths, pair_deltas),
+    );
+    let bytes = max_text.as_bytes();
+    let mut prefix = String::new();
+    for (index, &byte) in bytes.iter().enumerate() {
+        let current = byte - b'0';
+        let min_digit = if index == 0 { 1 } else { 0 };
+        let remaining = len - index - 1;
+        for digit in min_digit..current {
+            let mut label = String::with_capacity(len);
+            label.push_str(&prefix);
+            label.push(char::from(b'0' + digit));
+            for _ in 0..remaining {
+                label.push(char::from(b'0' + max_digit));
+            }
+            push_label_candidate(&mut candidates, label);
+            if remaining > 0 {
+                let mut same_tail = String::with_capacity(len);
+                same_tail.push_str(&prefix);
+                for _ in 0..=remaining {
+                    same_tail.push(char::from(b'0' + digit));
+                }
+                push_label_candidate(&mut candidates, same_tail);
+            }
+        }
+        prefix.push(byte as char);
+    }
+    for digit in 1..=9u8 {
+        let label = repeat_digit(digit, len);
+        if label.as_str() <= max_text.as_str() {
+            push_label_candidate(&mut candidates, label);
+        }
+    }
+    candidates
+        .iter()
+        .map(|label| sanitize_width(measure_label(label)))
+        .fold(0.0f32, f32::max)
+}
+
+fn widest_fixed_label_width(
+    digits: usize,
+    digit_widths: &[f32; 10],
+    pair_deltas: &[[f32; 10]; 10],
+    measure_label: &mut impl FnMut(&str) -> f32,
+) -> f32 {
+    let digits = digits.max(1);
+    let upper = repeat_digit(9, digits);
+    let max_digit = widest_digit_for_widths(digit_widths, 0);
+    let leading_digit = widest_digit_for_widths(digit_widths, 1);
+    let mut candidates = Vec::new();
+    push_label_candidate(&mut candidates, upper.clone());
+    push_label_candidate(
+        &mut candidates,
+        best_pair_model_label(&upper, digit_widths, pair_deltas),
+    );
+    let mut additive = String::with_capacity(digits);
+    additive.push(char::from(b'0' + leading_digit));
+    for _ in 1..digits {
+        additive.push(char::from(b'0' + max_digit));
+    }
+    push_label_candidate(&mut candidates, additive);
+    for digit in 1..=9u8 {
+        push_label_candidate(&mut candidates, repeat_digit(digit, digits));
+        if digits > 1 {
+            let mut trailing_zero = String::with_capacity(digits);
+            trailing_zero.push(char::from(b'0' + digit));
+            for _ in 1..digits {
+                trailing_zero.push('0');
+            }
+            push_label_candidate(&mut candidates, trailing_zero);
+            let mut trailing_max = String::with_capacity(digits);
+            trailing_max.push(char::from(b'0' + digit));
+            for _ in 1..digits {
+                trailing_max.push(char::from(b'0' + max_digit));
+            }
+            push_label_candidate(&mut candidates, trailing_max);
+        }
+    }
+    candidates
+        .iter()
+        .map(|label| sanitize_width(measure_label(label)))
+        .fold(0.0f32, f32::max)
+}
+
+/// Widest measured line-number label width for the configured dynamic/fixed
+/// range. Digits and representative labels are shaped/cached by the caller's
+/// `measure_label`; pair kerning selects candidates across all digit pairs,
+/// and every candidate is measured as a whole label.
+fn widest_gutter_label_width(
+    layout: &GutterLayout,
+    measure_label: &mut impl FnMut(&str) -> f32,
+) -> f32 {
     let max_number = layout.line_count.max(1);
-    let label = line_number_measure_label(layout.line_count, layout.dynamic_width);
-    let mut label_width = sanitize_width(measure_label(&label));
     let digit_widths: [f32; 10] = std::array::from_fn(|digit| {
         let bytes = [b'0' + digit as u8];
         let text = std::str::from_utf8(&bytes).expect("ASCII digit is valid UTF-8");
         sanitize_width(measure_label(text))
     });
-    let widest_width = if layout.dynamic_width {
-        widest_number_label_width(max_number, &digit_widths)
+    let pair_deltas = measure_pair_kerning_deltas(&digit_widths, measure_label);
+    if layout.dynamic_width {
+        widest_dynamic_label_width(max_number, &digit_widths, &pair_deltas, measure_label)
     } else {
         let digits = max_number.to_string().len().max(FIXED_LINE_NUMBER_DIGITS);
-        widest_fixed_label_width(digits, &digit_widths)
-    };
-    label_width = label_width.max(widest_width);
-    let number_area = (label_width + sanitize_width(layout.number_padding))
+        widest_fixed_label_width(digits, &digit_widths, &pair_deltas, measure_label)
+    }
+}
+
+fn gutter_width_from_label_width(layout: &GutterLayout, label_width: f32) -> f32 {
+    let number_area = (sanitize_width(label_width) + sanitize_width(layout.number_padding))
         .max(sanitize_width(layout.min_number_width));
     let bookmark = if layout.bookmark_visible {
         sanitize_width(layout.bookmark_width)
@@ -848,6 +1112,27 @@ pub(crate) fn line_number_gutter_width(
     };
     let fold = sanitize_width(layout.fold_marker_width);
     sanitize_width(bookmark + fold + number_area)
+}
+
+/// Total gutter width from the measured number label, number padding, minimum
+/// number area, fold-marker strip and optional bookmark strip.
+///
+/// The number label width is the widest valid label for the configured
+/// capacity/dynamic range, not merely the string of the maximum line number,
+/// so proportional digits, kerning and ligatures cannot make the gutter too
+/// narrow. Non-finite or negative dimensions are treated as zero. The editor
+/// uses the cached [`TextMetrics::line_number_gutter_width`] path; this
+/// stateless variant is kept for tests and direct callers.
+#[cfg(test)]
+pub(crate) fn line_number_gutter_width(
+    layout: &GutterLayout,
+    mut measure_label: impl FnMut(&str) -> f32,
+) -> f32 {
+    if !layout.show_line_numbers {
+        return 0.0;
+    }
+    let label_width = widest_gutter_label_width(layout, &mut measure_label);
+    gutter_width_from_label_width(layout, label_width)
 }
 
 /// Horizontal x offset of the edge guide relative to the text origin.
@@ -2692,5 +2977,225 @@ mod tests {
             base
         );
         assert!(!base.same_layout(&WrapKey::new(2, 200.0, "TestFont", 14.0, 4, true, 0, 1)));
+    }
+    struct LabelShaperSource {
+        digit_widths: [f32; 10],
+        pair_delta: f32,
+        overrides: HashMap<&'static str, f32>,
+        label_calls: HashMap<String, usize>,
+    }
+
+    impl LabelShaperSource {
+        fn uniform(width: f32) -> Self {
+            Self {
+                digit_widths: [width; 10],
+                pair_delta: 0.0,
+                overrides: HashMap::new(),
+                label_calls: HashMap::new(),
+            }
+        }
+
+        fn with_pair_delta(mut self, delta: f32) -> Self {
+            self.pair_delta = delta;
+            self
+        }
+
+        fn override_label(mut self, label: &'static str, width: f32) -> Self {
+            self.overrides.insert(label, width);
+            self
+        }
+
+        fn calls(&self, label: &str) -> usize {
+            self.label_calls.get(label).copied().unwrap_or(0)
+        }
+
+        fn total_calls(&self) -> usize {
+            self.label_calls.values().sum()
+        }
+    }
+
+    impl GraphemeWidthSource for LabelShaperSource {
+        fn grapheme_width(&mut self, grapheme: &str) -> f32 {
+            grapheme
+                .chars()
+                .map(|ch| {
+                    ch.to_digit(10)
+                        .map(|digit| self.digit_widths[digit as usize])
+                        .unwrap_or(0.0)
+                })
+                .sum()
+        }
+
+        fn shaped_run_advances(&mut self, text: &str, style: GlyphStyle) -> Option<Vec<f32>> {
+            if style != GlyphStyle::NORMAL {
+                return None;
+            }
+            *self.label_calls.entry(text.to_owned()).or_default() += 1;
+            let width = if let Some(&width) = self.overrides.get(text) {
+                width
+            } else {
+                let mut width = 0.0f32;
+                let mut previous = false;
+                for byte in text.bytes() {
+                    if !byte.is_ascii_digit() {
+                        return None;
+                    }
+                    let digit = (byte - b'0') as usize;
+                    width += self.digit_widths[digit];
+                    if previous {
+                        width += self.pair_delta;
+                    }
+                    previous = true;
+                }
+                width
+            };
+            let mut advances = vec![0.0f32; text.len()];
+            if let Some(first) = advances.first_mut() {
+                *first = width;
+            }
+            Some(advances)
+        }
+    }
+
+    fn shaped_label_width(source: &mut impl GraphemeWidthSource, label: &str) -> Option<f32> {
+        source
+            .shaped_run_advances(label, GlyphStyle::NORMAL)
+            .map(|advances| advances.into_iter().fold(0.0f32, |sum, width| sum + width))
+    }
+
+    fn shaped_gutter_width(
+        metrics: &TextMetrics,
+        layout: &GutterLayout,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        metrics.line_number_gutter_width(layout, |label| {
+            metrics.digit_label_width_shaped(label, |text| shaped_label_width(source, text))
+        })
+    }
+
+    #[test]
+    fn gutter_width_uses_shaped_dynamic_labels_with_kerning() {
+        let metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = LabelShaperSource::uniform(10.0).with_pair_delta(-2.0);
+
+        // 1..=99: every two-digit label shapes to 9 + 9 + kerning -2 = 18,
+        // versus the additive 20 from per-digit advances.
+        let layout = gutter_layout(99, true);
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 56.0);
+        assert!(source.calls("99") >= 1);
+        // 1..=111: the widest three-digit label shapes to 26 and dominates.
+        let layout = gutter_layout(111, true);
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 64.0);
+        assert!(source.calls("111") >= 1);
+        // Additive DP as a comparison stays at 20 / 30 before padding.
+        approx(metrics.digit_label_width("99"), 20.0);
+        approx(metrics.digit_label_width("111"), 30.0);
+    }
+
+    #[test]
+    fn gutter_width_uses_shaped_fixed_labels_with_kerning() {
+        let metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = LabelShaperSource::uniform(10.0).with_pair_delta(-2.0);
+
+        // Fixed five digits: "99999" shapes to 50 - 4 * 2 = 42.
+        let fixed = gutter_layout(9, false);
+        approx(shaped_gutter_width(&metrics, &fixed, &mut source), 80.0);
+        assert!(source.calls("99999") >= 1);
+
+        // A document growing past five digits re-measures the six-digit label.
+        let six_digit = gutter_layout(100_000, false);
+        approx(shaped_gutter_width(&metrics, &six_digit, &mut source), 88.0);
+        assert!(source.calls("999999") >= 1);
+    }
+
+    #[test]
+    fn shaped_gutter_does_not_underestimate_kerning_across_labels() {
+        let metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = LabelShaperSource::uniform(10.0).override_label("99", 8.0);
+        let layout = gutter_layout(99, true);
+        // "99" is tightly kerned to 8px, but other valid labels such as "98"
+        // still shape to 20px. The gutter must not size only from "99".
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 58.0);
+        assert!(source.calls("99") >= 1);
+        assert!(source.calls("98") >= 1);
+        // Representative candidates avoid shaping every line number.
+        assert_eq!(source.calls("500"), 0);
+        assert!(source.total_calls() < 250);
+    }
+
+    #[test]
+    fn shaped_gutter_cache_invalidates_on_range_dynamic_and_font_changes() {
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = LabelShaperSource::uniform(10.0).with_pair_delta(-2.0);
+        let layout = gutter_layout(99, true);
+
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 56.0);
+        let first_calls = source.total_calls();
+        // Same line count/dynamic setting reuses the cached widest width.
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 56.0);
+        assert_eq!(source.total_calls(), first_calls);
+
+        // Line count/digit count changes recompute the widest label.
+        let hundred = gutter_layout(100, true);
+        approx(shaped_gutter_width(&metrics, &hundred, &mut source), 64.0);
+        let second_calls = source.total_calls();
+        assert!(second_calls > first_calls);
+
+        // Dynamic/fixed toggle recomputes as well.
+        let fixed = gutter_layout(99, false);
+        approx(shaped_gutter_width(&metrics, &fixed, &mut source), 80.0);
+        let third_calls = source.total_calls();
+        assert!(third_calls > second_calls);
+
+        // Font/zoom configuration changes clear shaped label and gutter
+        // caches; new metrics are measured against the new shaper.
+        source = LabelShaperSource::uniform(20.0).with_pair_delta(-4.0);
+        metrics.configure(20.0, 20.0);
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 74.0);
+        assert!(source.calls("99") >= 1);
+        let font_calls = source.total_calls();
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 74.0);
+        assert_eq!(source.total_calls(), font_calls);
+    }
+
+    #[test]
+    fn gutter_width_falls_back_to_additive_digit_dp_intact() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("0", 4.0), ("1", 4.0), ("9", 10.0)]);
+        metrics.preload_digits(&mut source);
+        // The fallback source has no shaped label width (default returns
+        // None), so the additive digit DP result must remain intact.
+        let layout = gutter_layout(111, true);
+        let dynamic = metrics.line_number_gutter_width(&layout, |label| {
+            metrics.digit_label_width_shaped(label, |text| shaped_label_width(&mut source, text))
+        });
+        approx(dynamic, 12.0 + 14.0 + 32.0);
+
+        let fixed_layout = gutter_layout(111, false);
+        let fixed = metrics.line_number_gutter_width(&fixed_layout, |label| {
+            metrics.digit_label_width_shaped(label, |text| shaped_label_width(&mut source, text))
+        });
+        approx(fixed, 12.0 + 14.0 + 62.0);
+
+        // Direct free-function fallback still matches the old digit DP.
+        let measure = |label: &str| metrics.digit_label_width(label);
+        approx(
+            line_number_gutter_width(&gutter_layout(111, true), measure),
+            58.0,
+        );
+        approx(
+            line_number_gutter_width(&gutter_layout(111, false), measure),
+            88.0,
+        );
+    }
+    #[test]
+    fn shaped_gutter_reflects_positive_kerning_label_width() {
+        let metrics = TextMetrics::new(10.0, 10.0);
+        let mut source = LabelShaperSource::uniform(10.0).override_label("98", 24.0);
+        let layout = gutter_layout(99, true);
+        // Positive kerning between "9" and "8" makes "98" wider than the
+        // additive 20px maximum; the gutter must include the shaped width.
+        approx(shaped_gutter_width(&metrics, &layout, &mut source), 62.0);
+        assert!(source.calls("98") >= 1);
     }
 }

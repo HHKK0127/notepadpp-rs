@@ -15,7 +15,7 @@ use self::text_metrics::{
     GlyphStyle, GraphemeWidthSource, GutterLayout, LINE_NUMBER_PADDING, LineWidthCache,
     LineWidthKey, MIN_LINE_NUMBER_WIDTH, RunKey, StyleSpan, TextMetrics, WrapKey,
     can_incrementally_update_line_widths, edge_line_x, fallback_grapheme_width,
-    follow_caret_scroll_x, glyph_style_at, horizontal_scroll_extent, line_number_gutter_width,
+    follow_caret_scroll_x, glyph_style_at, horizontal_scroll_extent,
     max_scroll_x as measured_max_scroll_x, slice_style_spans, virtual_caret_x,
     wrap_cache_is_current,
 };
@@ -390,6 +390,36 @@ impl EditorTextWidthSource {
             fallback_space_width: width,
             fallback_reference_width: width,
         }
+    }
+
+    /// Shaped width of a normal-style text fragment measured with the GPUI
+    /// text system, or `None` before the text system is attached.
+    fn measured_text_width(&self, text: &str, style: GlyphStyle) -> Option<f32> {
+        if text.is_empty() || text.chars().any(|ch| matches!(ch, '\t' | '\n' | '\r')) {
+            return None;
+        }
+        let text_system = self.text_system.as_ref()?;
+        let run = TextRun {
+            len: text.len(),
+            font: styled_editor_font(&self.font, style),
+            color: rgb(0).into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let layout =
+            text_system.layout_line(text, px(self.font_size), std::slice::from_ref(&run), None);
+        Some(layout_width_px(layout.width))
+    }
+
+    /// Shaped width of a whole line-number label (normal style), matching the
+    /// `shape_line` call used to paint line numbers and including inter-digit
+    /// kerning/ligatures.
+    fn measured_label_width(&self, label: &str) -> Option<f32> {
+        if label.is_empty() {
+            return Some(0.0);
+        }
+        self.measured_text_width(label, GlyphStyle::NORMAL)
     }
 }
 
@@ -2462,8 +2492,9 @@ impl EditorView {
         }
     }
 
-    /// Width of the line-number gutter (0 when hidden), sized from the
-    /// measured digit advances of the largest displayed line number.
+    /// Width of the line-number gutter (0 when hidden), sized from the widest
+    /// GPUI-shaped line-number label (falling back to measured digit advances
+    /// before the text system is attached).
     fn gutter_width(&self) -> Pixels {
         let layout = GutterLayout {
             show_line_numbers: self.show_line_numbers,
@@ -2475,9 +2506,13 @@ impl EditorView {
             number_padding: LINE_NUMBER_PADDING,
             min_number_width: MIN_LINE_NUMBER_WIDTH,
         };
-        px(line_number_gutter_width(&layout, |label| {
-            self.text_metrics.digit_label_width(label)
-        }))
+        px(self
+            .text_metrics
+            .line_number_gutter_width(&layout, |label| {
+                self.text_metrics.digit_label_width_shaped(label, |text| {
+                    self.width_source.measured_label_width(text)
+                })
+            }))
     }
 
     /// Vertical scrollbar geometry `(thumb_top, thumb_h, max_scroll)` in the
