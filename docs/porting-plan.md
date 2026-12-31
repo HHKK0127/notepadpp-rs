@@ -83,7 +83,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 ### M4: シンタックスハイライト（完了、一部持ち越し）
 - スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）
 - レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / CSS / Markdown）
-- 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング
+- 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング（行数が変わる編集では旧状態を再利用せず残り全行を再トークン化）
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
 - 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザ・HTML/XML のタグ/属性/エンティティ色分け・キーワードクラス解決・Rust LIFETIME/MACRO・bash PARAM/SCALAR/HERE DELIM/HERE Q・Perl 変数/文字列補間・Perl 旧式パッケージ区切り・Perl 2部構成リテラルのデリミタ間コメント・Perl 同一行複数ヒアドキュメント・bash 複数行展開/複数 heredoc/文字列・heredoc 内補間・展開内外バッククォートコメント・YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB 専用レクサー・印刷/Markdown の背景色描画を拡充済み。残るのはその他言語固有の細部、その他の専用レクサー状態、Diff の styles 7〜11 色分け・fold、VB の fold、印刷 PDF の未収録グリフ/CJK フォールバック時の近似幅など）
 
@@ -252,7 +252,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   字句解析は `npp-core::lexer` の行単位トークナイザで、行頭の `LexState`（ブロックコメント内 /
   複数行文字列内 / 三重引用符）を次行へ持ち越す。`npp-ui` は可視行のみをトークン化し、
   行頭状態を `LexCache` に保持して、編集時は `EditorState::version()` と `change_line()` により
-  変更行以降のみ再レキシングする（ファイル全体の再解析を避ける）。
+  変更行以降のみ再レキシングする（ファイル全体の再解析を避ける）。行数が変わる編集では前回の
+  文書行数を保存して照合し、行番号のずれた旧状態を再利用せず残り全行を再トークン化する。
   これは Lexilla の完全移植ではなく行単位トークナイザであり、M14/M39 で正規表現リテラル・
   複雑な字句・埋め込み言語・ヒアドキュメント・CSS/HTML/XML・言語別キーワードクラス・
   Rust/bash 専用トークン・明示的背景色描画まで拡充済み。残差は

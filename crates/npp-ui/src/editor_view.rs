@@ -671,6 +671,7 @@ struct LexCache {
     language: npp_core::Language,
     version: u64,
     udl_rev: u64,
+    line_count: usize,
     change_line: usize,
     lexer: Option<Lexer>,
     /// Line-start lexer states for the current document version.
@@ -728,7 +729,9 @@ fn record_lex_lookahead_dep(next: &LexState, line_idx: usize, deps: &mut Vec<(us
 /// state again. That downstream extent is stored in [`LexCache::changed_lines`]
 /// so line-width and wrap caches also refresh lines whose syntax colours or
 /// bold/italic runs changed (for example after opening or closing a multi-line
-/// comment or string).
+/// comment or string). When the edit changed the document line count, cached
+/// states no longer line up with the new line numbers, so reuse is disabled
+/// and every remaining line is re-tokenized.
 fn sync_lex_cache_identity(
     state: &EditorState,
     lex_cache: &mut LexCache,
@@ -744,12 +747,15 @@ fn sync_lex_cache_identity(
         lex_cache.lookahead_deps.clear();
         lex_cache.changed_lines = None;
     }
+    let line_count = state.line_count();
     let version = state.version();
     if lex_cache.version == version {
         return;
     }
     let previous_version = lex_cache.version;
+    let previous_line_count = lex_cache.line_count;
     lex_cache.version = version;
+    lex_cache.line_count = line_count;
     lex_cache.change_line = state.change_line();
     lex_cache.lexer = udl
         .map(Lexer::for_udl)
@@ -760,7 +766,6 @@ fn sync_lex_cache_identity(
         lex_cache.lookahead_deps.clear();
         return;
     }
-    let line_count = state.line_count();
     let change_line = state.change_line();
     let change_end_line = state.change_end_line();
     if line_count == 0 || change_line > change_end_line || change_end_line >= line_count {
@@ -784,11 +789,12 @@ fn sync_lex_cache_identity(
         .copied()
         .filter(|&(line, _)| line < keep)
         .collect();
+    let line_count_changed = previous_line_count != line_count;
     let mut recompute_end = change_end_line;
     let lexer = lex_cache.lexer.as_ref().expect("lexer presence checked");
     let mut line_idx = keep;
     while line_idx < line_count {
-        if line_idx > change_end_line && old_states.len() >= line_idx {
+        if line_idx > change_end_line && !line_count_changed && old_states.len() >= line_idx {
             let old_start = if line_idx == 0 {
                 LexState::default()
             } else {
@@ -1162,6 +1168,7 @@ impl Default for LexCache {
             language: npp_core::Language::plain(),
             version: u64::MAX,
             udl_rev: u64::MAX,
+            line_count: 0,
             change_line: 0,
             lexer: None,
             states: Vec::new(),
@@ -8003,6 +8010,118 @@ mod tests {
                 .any(|token| token.kind == TokenKind::Comment),
             "{new_line3:?}"
         );
+    }
+
+    fn assert_lex_cache_matches_fresh_tokens(
+        state: &EditorState,
+        lex: &mut LexCache,
+        language: npp_core::Language,
+    ) {
+        let mut fresh = LexCache::default();
+        for line in 0..state.line_count() {
+            let cached = lex_tokens_for_line(state, lex, language, 0, None, true, line);
+            let expected = lex_tokens_for_line(state, &mut fresh, language, 0, None, true, line);
+            assert_eq!(cached, expected, "line {line}");
+        }
+    }
+
+    #[test]
+    fn lex_cache_line_insertion_does_not_reuse_shifted_states() {
+        use npp_core::TokenKind;
+        let mut state =
+            EditorState::from_document(npp_core::Document::from_text("a\nb\n/*\nx\n*/\ny"));
+        state.set_language_by_name("cpp");
+        let language = state.language();
+        let mut lex = LexCache::default();
+        for line in 0..state.line_count() {
+            lex_tokens_for_line(&state, &mut lex, language, 0, None, true, line);
+        }
+        assert_eq!(lex.line_count, 6);
+        assert_eq!(lex.states.len(), 6);
+
+        let (_, line0_end) = state.line_char_range(0).expect("line 0");
+        state.replace_chars(line0_end, line0_end, "\n");
+        assert_eq!((state.change_line(), state.change_end_line()), (0, 1));
+        assert_eq!(state.line_count(), 7);
+
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 0..=1);
+        assert_eq!(effective, 0..=6);
+        assert_eq!(lex.changed_lines, Some(0..=6));
+        assert_eq!(lex.line_count, 7);
+        assert_lex_cache_matches_fresh_tokens(&state, &mut lex, language);
+
+        // The closing `*/` on shifted line 5 is still inside the block comment,
+        // while line 6 is outside it.
+        let line5 = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, 5);
+        assert!(
+            line5.iter().all(|token| token.kind == TokenKind::Comment),
+            "{line5:?}"
+        );
+        let line6 = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, 6);
+        assert!(
+            line6.iter().all(|token| token.kind != TokenKind::Comment),
+            "{line6:?}"
+        );
+    }
+
+    #[test]
+    fn lex_cache_line_deletion_does_not_reuse_shifted_states() {
+        use npp_core::TokenKind;
+        let mut state =
+            EditorState::from_document(npp_core::Document::from_text("a\nb\n/*\nx\n*/\ny"));
+        state.set_language_by_name("cpp");
+        let language = state.language();
+        let mut lex = LexCache::default();
+        for line in 0..state.line_count() {
+            lex_tokens_for_line(&state, &mut lex, language, 0, None, true, line);
+        }
+        assert_eq!(lex.line_count, 6);
+
+        // Delete line 0 (`a\n`), removing a line from the default-state prefix
+        // so a stale state comparison would match on the following line.
+        let (line0_start, _) = state.line_char_range(0).expect("line 0");
+        let (line1_start, _) = state.line_char_range(1).expect("line 1");
+        state.replace_chars(line0_start, line1_start, "");
+        assert_eq!((state.change_line(), state.change_end_line()), (0, 0));
+        assert_eq!(state.line_count(), 5);
+
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 0..=0);
+        assert_eq!(effective, 0..=4);
+        assert_eq!(lex.changed_lines, Some(0..=4));
+        assert_eq!(lex.line_count, 5);
+        assert_lex_cache_matches_fresh_tokens(&state, &mut lex, language);
+
+        // Line 2 (`x`) must still be coloured as block-comment content.
+        let line2 = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, 2);
+        assert!(
+            line2.iter().all(|token| token.kind == TokenKind::Comment),
+            "{line2:?}"
+        );
+    }
+
+    #[test]
+    fn lex_cache_same_line_count_still_reuses_matching_states() {
+        let mut state = EditorState::from_document(npp_core::Document::from_text("ab\ncd\nef"));
+        state.set_language_by_name("cpp");
+        let language = state.language();
+        let mut lex = LexCache::default();
+        for line in 0..state.line_count() {
+            lex_tokens_for_line(&state, &mut lex, language, 0, None, true, line);
+        }
+        assert_eq!(lex.line_count, 3);
+
+        let (line0_start, line0_end) = state.line_char_range(0).expect("line 0");
+        state.replace_chars(line0_start, line0_end, "xy");
+        assert_eq!((state.change_line(), state.change_end_line()), (0, 0));
+        assert_eq!(state.line_count(), 3);
+
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 0..=0);
+        assert_eq!(effective, 0..=0);
+        assert_eq!(lex.changed_lines, Some(0..=0));
+        assert_lex_cache_matches_fresh_tokens(&state, &mut lex, language);
     }
 
     struct BoldWidthSource {
