@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: e92bf3d0f6f1d11fdd6104e8c1685c09d963620b -->
+<!-- hash: 3cd64c1617a8507389e4ca8a3a1d650ed9b4074e -->
 
 ## todo
 
@@ -15,7 +15,6 @@
 - [ ] `  #114.090` Markdown TeX 数式残差の正規化拡張
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.1.059` レクサー残差: Makefile .RECIPEPREFIX/define 継続と Tcl コメント内 \# 数値
-- [ ] `#115.1.060` UDL 残差: 複数部キーワード \v/\b と forcePureLC 解釈
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -743,6 +742,8 @@
   > Markdown ソースレクサー拡充を main へ統合 commit: ce67963
 - [x] `#115.1.058` Markdown ソースレクサー残差（インデントコード・複数行 HTML タグ）対応
   > Markdown ソース残差対応を main へ統合 commit: f6ea7ed
+- [x] `#115.1.060` UDL 残差: 複数部キーワード \v/\b と forcePureLC 解釈
+  > UDL 複数部キーワードと forcePureLC 解釈を main へ統合 commit: 62b7ee1
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
