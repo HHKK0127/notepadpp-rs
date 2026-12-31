@@ -7,7 +7,8 @@
 //!
 //! We parse the v2.x XML and expose enough to build a lexer and a style table:
 //! keyword classes (`Keywords1`…`Keywords8`), the comment markers (`00`/`01`
-//! line, `02`/`03` block) and the `<WordsStyle>` colours.
+//! line, `02`/`03` block), operators, number rules, delimiters, keyword
+//! prefix flags and the `<WordsStyle>` colours.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -95,6 +96,28 @@ enum UdlUserLangChild {
     Raw(String),
 }
 
+/// One `<Keywords name="Delimiters">` entry (`00[`, `03((EOL `))`, …).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdlDelimiterEntry {
+    /// Two-digit marker code (`00` = delimiter 1 open, `01` = escape, `02` = close, …).
+    pub code: u8,
+    /// Raw value after the code, kept as written (`[`, `((EOL `))`, …).
+    pub raw: String,
+}
+
+/// Parsed delimiter rule for one of the eight UDL delimiter groups.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UdlDelimiterSpec {
+    /// Opening sequences.
+    pub open: Vec<String>,
+    /// Escape sequences (skip the escape and the next character).
+    pub escape: Vec<String>,
+    /// Closing sequences.
+    pub close: Vec<String>,
+    /// A `((EOL))` marker closes the delimiter at end of line.
+    pub close_at_eol: bool,
+}
+
 /// Child order/layout of `<Settings>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UdlSettingsChild {
@@ -107,6 +130,8 @@ enum UdlSettingsChild {
 enum UdlKeywordListsChild {
     Comments,
     Class(String),
+    /// Modeled named list (`Operators*`, `Numbers, …`, `Delimiters`).
+    Named(String),
     Raw(String),
 }
 
@@ -120,11 +145,11 @@ enum UdlStylesChild {
 /// Unmodeled XML retained while editing and re-writing a UDL definition.
 ///
 /// Unknown attributes on modeled elements, unknown child elements (for
-/// example `<Prefix>` in `<Settings>` or `<Keywords name="Operators">` /
-/// `"Numbers"` / `"Delimiters"`), unmodeled comment markers (`01`, `04` …)
-/// and unknown direct children of `<UserLang>` are preserved in document
-/// order. Modeled fields (`name`, `ext`, keywords, comments, styles,
-/// `caseIgnored`) are still written from [`UdlDef`], so edits update those
+/// example non-modeled `<Keywords>` lists or folding rules), unmodeled
+/// comment markers (`01`, `04` …) and unknown direct children of `<UserLang>`
+/// are preserved in document order. Modeled fields (`name`, `ext`, keywords,
+/// comments, styles, `caseIgnored`, operators, numbers, delimiters and
+/// keyword prefix flags) are written from [`UdlDef`], so edits update those
 /// values without discarding the rest of the XML.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UdlXmlExtras {
@@ -134,6 +159,9 @@ pub struct UdlXmlExtras {
     settings_children: Vec<UdlSettingsChild>,
     global_attrs: Vec<UdlXmlAttr>,
     global_children: Vec<String>,
+    global_has_decimal_separator: bool,
+    prefix_attrs: Vec<UdlXmlAttr>,
+    prefix_original: Option<[bool; 8]>,
     keyword_lists_attrs: Vec<UdlXmlAttr>,
     keyword_lists_children: Vec<UdlKeywordListsChild>,
     keyword_attrs: Vec<UdlNamedAttrs>,
@@ -145,7 +173,7 @@ pub struct UdlXmlExtras {
 }
 
 /// One `<UserLang>` definition.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct UdlDef {
     pub name: String,
     /// Lower-cased file extensions (without the dot).
@@ -161,6 +189,30 @@ pub struct UdlDef {
     pub styles: Vec<StyleDef>,
     /// `caseIgnored="yes"` in `<Global>`.
     pub case_ignored: bool,
+    /// `<Keywords name="Operators">` / `"Operators1"` tokens (longest match first).
+    pub operators1: Vec<String>,
+    /// `<Keywords name="Operators2">` tokens.
+    pub operators2: Vec<String>,
+    /// `<Keywords name="Numbers, prefix1">` tokens.
+    pub number_prefix1: Vec<String>,
+    /// `<Keywords name="Numbers, prefix2">` tokens.
+    pub number_prefix2: Vec<String>,
+    /// `<Keywords name="Numbers, extras1">` tokens.
+    pub number_extras1: Vec<String>,
+    /// `<Keywords name="Numbers, extras2">` tokens.
+    pub number_extras2: Vec<String>,
+    /// `<Keywords name="Numbers, suffix1">` tokens.
+    pub number_suffix1: Vec<String>,
+    /// `<Keywords name="Numbers, suffix2">` tokens.
+    pub number_suffix2: Vec<String>,
+    /// `<Keywords name="Numbers, range">` tokens.
+    pub number_range: Vec<String>,
+    /// `<Keywords name="Delimiters">` entries in document order.
+    pub delimiters: Vec<UdlDelimiterEntry>,
+    /// `<Global decimalSeparator>` (`0` dot, `1` comma, `2` both).
+    pub decimal_separator: u8,
+    /// `<Prefix Keywords1="yes" …>` flags (index 0 = `Keywords1`).
+    pub keyword_prefix: [bool; 8],
     /// Unmodeled XML attributes/elements preserved across edits.
     pub preserved_xml: UdlXmlExtras,
 }
@@ -231,6 +283,48 @@ impl UdlDef {
             .map(|(_, words)| words.as_str())
     }
 
+    /// Whether `class` (`Keywords1` … `Keywords8`) uses prefix matching.
+    pub fn keyword_prefix_enabled(&self, class: &str) -> bool {
+        keyword_class_index(class).is_some_and(|index| self.keyword_prefix[index])
+    }
+
+    /// Enable or disable prefix matching for a keyword class.
+    pub fn set_keyword_prefix(&mut self, class: &str, enabled: bool) -> bool {
+        match keyword_class_index(class) {
+            Some(index) => {
+                self.keyword_prefix[index] = enabled;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Parsed rules for the eight delimiter groups (`00`…`23` codes).
+    pub fn delimiter_specs(&self) -> [UdlDelimiterSpec; 8] {
+        let mut specs: [UdlDelimiterSpec; 8] = std::array::from_fn(|_| UdlDelimiterSpec::default());
+        for entry in &self.delimiters {
+            let group = (entry.code / 3) as usize;
+            if group >= specs.len() {
+                continue;
+            }
+            let tokens = delimiter_entry_tokens(&entry.raw);
+            match entry.code % 3 {
+                0 => specs[group].open.extend(tokens),
+                1 => specs[group].escape.extend(tokens),
+                _ => {
+                    for token in tokens {
+                        if matches!(token.as_str(), "EOL" | "\n" | "\r" | "\r\n") {
+                            specs[group].close_at_eol = true;
+                        } else if !token.is_empty() {
+                            specs[group].close.push(token);
+                        }
+                    }
+                }
+            }
+        }
+        specs
+    }
+
     /// Serialize this definition to Notepad++ `userDefineLang.xml` format so it
     /// can be written back and re-parsed (round-trip).
     pub fn to_xml(&self) -> String {
@@ -270,27 +364,21 @@ impl UdlDef {
         let mut emit_settings = false;
         let mut emit_keyword_lists = false;
         let mut emit_styles = false;
-        if self.preserved_xml.userlang_children.is_empty() {
-            emit_settings = true;
-            emit_keyword_lists = true;
-            emit_styles = true;
-        } else {
-            for child in &self.preserved_xml.userlang_children {
-                match child {
-                    UdlUserLangChild::Settings => {
-                        self.render_settings(&mut out, &child_indent);
-                        emit_settings = true;
-                    }
-                    UdlUserLangChild::KeywordLists => {
-                        self.render_keyword_lists(&mut out, &child_indent);
-                        emit_keyword_lists = true;
-                    }
-                    UdlUserLangChild::Styles => {
-                        self.render_styles(&mut out, &child_indent);
-                        emit_styles = true;
-                    }
-                    UdlUserLangChild::Raw(raw) => push_raw_child(&mut out, &child_indent, raw),
+        for child in &self.preserved_xml.userlang_children {
+            match child {
+                UdlUserLangChild::Settings => {
+                    self.render_settings(&mut out, &child_indent);
+                    emit_settings = true;
                 }
+                UdlUserLangChild::KeywordLists => {
+                    self.render_keyword_lists(&mut out, &child_indent);
+                    emit_keyword_lists = true;
+                }
+                UdlUserLangChild::Styles => {
+                    self.render_styles(&mut out, &child_indent);
+                    emit_styles = true;
+                }
+                UdlUserLangChild::Raw(raw) => push_raw_child(&mut out, &child_indent, raw),
             }
         }
         if !emit_settings {
@@ -316,6 +404,7 @@ impl UdlDef {
         }
         out.push_str(">\n");
         let mut emitted_global = false;
+        let mut emitted_prefix = false;
         if self.preserved_xml.settings_children.is_empty() {
             self.render_global(out, &child_indent);
             emitted_global = true;
@@ -326,15 +415,48 @@ impl UdlDef {
                         self.render_global(out, &child_indent);
                         emitted_global = true;
                     }
-                    UdlSettingsChild::Raw(raw) => push_raw_child(out, &child_indent, raw),
+                    UdlSettingsChild::Raw(raw) => {
+                        if raw.trim_start().starts_with("<Prefix") {
+                            emitted_prefix = true;
+                            if self.preserved_xml.prefix_original != Some(self.keyword_prefix) {
+                                self.render_prefix(out, &child_indent);
+                            } else {
+                                push_raw_child(out, &child_indent, raw);
+                            }
+                        } else {
+                            push_raw_child(out, &child_indent, raw);
+                        }
+                    }
                 }
             }
         }
         if !emitted_global {
             self.render_global(out, &child_indent);
         }
+        if !emitted_prefix && self.keyword_prefix.iter().any(|enabled| *enabled) {
+            self.render_prefix(out, &child_indent);
+        }
         out.push_str(indent);
         out.push_str("</Settings>\n");
+    }
+
+    fn render_prefix(&self, out: &mut String, indent: &str) {
+        out.push_str(indent);
+        out.push_str("<Prefix");
+        for attr in &self.preserved_xml.prefix_attrs {
+            if is_prefix_keyword_attr(&attr.name) {
+                continue;
+            }
+            push_attr(out, attr);
+        }
+        for (index, enabled) in self.keyword_prefix.iter().enumerate() {
+            let name = format!("Keywords{}", index + 1);
+            out.push_str(&format!(
+                " {name}=\"{}\"",
+                if *enabled { "yes" } else { "no" }
+            ));
+        }
+        out.push_str(" />\n");
     }
 
     fn render_global(&self, out: &mut String, indent: &str) {
@@ -344,10 +466,17 @@ impl UdlDef {
             if self.case_ignored { "yes" } else { "no" }
         ));
         for attr in &self.preserved_xml.global_attrs {
-            if attr.name == "caseIgnored" {
+            if attr.name == "caseIgnored"
+                || (attr.name == "decimalSeparator"
+                    && (self.preserved_xml.global_has_decimal_separator
+                        || self.decimal_separator != 0))
+            {
                 continue;
             }
             push_attr(out, attr);
+        }
+        if self.preserved_xml.global_has_decimal_separator || self.decimal_separator != 0 {
+            out.push_str(&format!(" decimalSeparator=\"{}\"", self.decimal_separator));
         }
         if self.preserved_xml.global_children.is_empty() {
             out.push_str(" />\n");
@@ -376,6 +505,14 @@ impl UdlDef {
         let layout = &self.preserved_xml.keyword_lists_children;
         if layout.is_empty() {
             self.render_comments_keyword(out, &child_indent);
+            for name in MODELED_KEYWORD_LISTS {
+                if self
+                    .keyword_list_value(name)
+                    .is_some_and(|value| !value.is_empty())
+                {
+                    self.render_named_keyword(out, &child_indent, name, &mut used_attrs);
+                }
+            }
             for (class, words) in &self.keywords {
                 self.render_keyword_class(out, &child_indent, class, words, &mut used_attrs);
             }
@@ -414,6 +551,9 @@ impl UdlDef {
                                 &mut used_attrs,
                             );
                         }
+                    }
+                    UdlKeywordListsChild::Named(name) => {
+                        self.render_named_keyword(out, &child_indent, name, &mut used_attrs);
                     }
                     UdlKeywordListsChild::Raw(raw) => push_raw_child(out, &child_indent, raw),
                 }
@@ -528,6 +668,71 @@ impl UdlDef {
         }
         out.push('>');
         out.push_str(&xml_escape(words));
+        out.push_str("</Keywords>\n");
+    }
+
+    fn keyword_list_value(&self, name: &str) -> Option<String> {
+        let joined = |tokens: &[String]| tokens.join(" ");
+        Some(match name {
+            "Operators" | "Operators1" => joined(&self.operators1),
+            "Operators2" => joined(&self.operators2),
+            "Delimiters" => self
+                .delimiters
+                .iter()
+                .map(|entry| format!("{:02}{}", entry.code, entry.raw))
+                .collect::<Vec<_>>()
+                .join(" "),
+            "Numbers, prefix1" => joined(&self.number_prefix1),
+            "Numbers, prefix2" | "Numbers, prefixes" => joined(&self.number_prefix2),
+            "Numbers, extras1" => joined(&self.number_extras1),
+            "Numbers, extras2" | "Numbers, extras with prefixes" => joined(&self.number_extras2),
+            "Numbers, suffix1" => joined(&self.number_suffix1),
+            "Numbers, suffix2" | "Numbers, suffixes" => joined(&self.number_suffix2),
+            "Numbers, range" | "Numbers, additional" => joined(&self.number_range),
+            _ => return None,
+        })
+    }
+
+    fn render_named_keyword(
+        &self,
+        out: &mut String,
+        indent: &str,
+        name: &str,
+        used_attrs: &mut [bool],
+    ) {
+        let Some(value) = self.keyword_list_value(name) else {
+            return;
+        };
+        out.push_str(indent);
+        out.push_str("<Keywords name=\"");
+        out.push_str(&xml_escape(name));
+        out.push('"');
+        if let Some(index) = self
+            .preserved_xml
+            .keyword_attrs
+            .iter()
+            .enumerate()
+            .find(|(i, entry)| !used_attrs[*i] && entry.name == name)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.preserved_xml
+                    .keyword_attrs
+                    .iter()
+                    .enumerate()
+                    .find(|(i, entry)| !used_attrs[*i] && entry.name.eq_ignore_ascii_case(name))
+                    .map(|(i, _)| i)
+            })
+        {
+            used_attrs[index] = true;
+            for attr in &self.preserved_xml.keyword_attrs[index].attrs {
+                if attr.name == "name" {
+                    continue;
+                }
+                push_attr(out, attr);
+            }
+        }
+        out.push('>');
+        out.push_str(&xml_escape(&value));
         out.push_str("</Keywords>\n");
     }
 
@@ -1320,13 +1525,15 @@ impl<'a> UdlParser<'a> {
             }
             b"Global" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
                 if let Some(def) = self.current.as_mut() {
-                    def.case_ignored = xml_attr(e, b"caseIgnored").eq_ignore_ascii_case("yes");
-                    def.preserved_xml.global_attrs = raw_attrs(e, &["caseIgnored"]);
-                    def.preserved_xml
-                        .settings_children
-                        .push(UdlSettingsChild::Global);
+                    parse_global_into(def, e);
                 }
                 self.stack.push(UdlParseCtx::Global);
+            }
+            b"Prefix" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                if let Some(def) = self.current.as_mut() {
+                    parse_prefix_into(def, e);
+                }
+                self.stack.push(UdlParseCtx::Raw { start, depth: 0 });
             }
             b"KeywordLists" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
                 if let Some(def) = self.current.as_mut() {
@@ -1404,12 +1611,14 @@ impl<'a> UdlParser<'a> {
             }
             b"Global" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
                 if let Some(def) = self.current.as_mut() {
-                    def.case_ignored = xml_attr(e, b"caseIgnored").eq_ignore_ascii_case("yes");
-                    def.preserved_xml.global_attrs = raw_attrs(e, &["caseIgnored"]);
-                    def.preserved_xml
-                        .settings_children
-                        .push(UdlSettingsChild::Global);
+                    parse_global_into(def, e);
                 }
+            }
+            b"Prefix" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                if let Some(def) = self.current.as_mut() {
+                    parse_prefix_into(def, e);
+                }
+                self.attach_raw(self.xml[start..end].to_string());
             }
             b"KeywordLists" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
                 if let Some(def) = self.current.as_mut() {
@@ -1505,10 +1714,29 @@ impl<'a> UdlParser<'a> {
                     .keyword_lists_children
                     .push(UdlKeywordListsChild::Comments);
             }
-            "Operators" | "Numbers" | "Delimiters" => {
+            "Operators"
+            | "Operators1"
+            | "Operators2"
+            | "Delimiters"
+            | "Numbers, prefix1"
+            | "Numbers, prefix2"
+            | "Numbers, prefixes"
+            | "Numbers, extras1"
+            | "Numbers, extras2"
+            | "Numbers, extras with prefixes"
+            | "Numbers, suffix1"
+            | "Numbers, suffix2"
+            | "Numbers, suffixes"
+            | "Numbers, range"
+            | "Numbers, additional" => {
+                apply_modeled_keyword_list(def, &name, trimmed);
                 def.preserved_xml
                     .keyword_lists_children
-                    .push(UdlKeywordListsChild::Raw(raw));
+                    .push(UdlKeywordListsChild::Named(name.clone()));
+                def.preserved_xml.keyword_attrs.push(UdlNamedAttrs {
+                    name: name.clone(),
+                    attrs,
+                });
             }
             _ => {
                 def.preserved_xml
@@ -1521,6 +1749,7 @@ impl<'a> UdlParser<'a> {
                 def.keywords.push((name, trimmed.to_string()));
             }
         }
+        let _ = raw;
     }
 
     fn attach_raw(&mut self, raw: String) {
@@ -1619,16 +1848,182 @@ fn udl_from_element(e: &quick_xml::events::BytesStart<'_>) -> UdlDef {
     UdlDef {
         name,
         extensions: parse_extensions(&ext),
-        keywords: Vec::new(),
-        comment_line: None,
-        comment_start: None,
-        comment_end: None,
-        styles: Vec::new(),
-        case_ignored: false,
         preserved_xml: UdlXmlExtras {
             userlang_attrs: attrs,
             ..UdlXmlExtras::default()
         },
+        ..UdlDef::default()
+    }
+}
+
+const MODELED_KEYWORD_LISTS: [&str; 10] = [
+    "Numbers, prefix1",
+    "Numbers, prefix2",
+    "Numbers, extras1",
+    "Numbers, extras2",
+    "Numbers, suffix1",
+    "Numbers, suffix2",
+    "Numbers, range",
+    "Operators1",
+    "Operators2",
+    "Delimiters",
+];
+
+fn keyword_class_index(class: &str) -> Option<usize> {
+    let lower = class.to_ascii_lowercase();
+    let digits = lower.strip_prefix("keywords")?;
+    let index = digits.parse::<usize>().ok()?;
+    (1..=8).contains(&index).then_some(index - 1)
+}
+
+fn is_prefix_keyword_attr(name: &str) -> bool {
+    keyword_class_index(name).is_some()
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "words1" | "words2" | "words3" | "words4"
+        )
+}
+
+fn parse_bool_attr(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "yes" | "true" | "1"
+    )
+}
+
+fn parse_global_into(def: &mut UdlDef, e: &quick_xml::events::BytesStart<'_>) {
+    def.case_ignored = xml_attr(e, b"caseIgnored").eq_ignore_ascii_case("yes");
+    def.preserved_xml.global_attrs = raw_attrs(e, &["caseIgnored"]);
+    def.preserved_xml.global_has_decimal_separator = def
+        .preserved_xml
+        .global_attrs
+        .iter()
+        .any(|attr| attr.name == "decimalSeparator");
+    if let Some(attr) = def
+        .preserved_xml
+        .global_attrs
+        .iter()
+        .find(|attr| attr.name == "decimalSeparator")
+        && let Ok(value) = attr.value.trim().parse::<u8>()
+    {
+        def.decimal_separator = value;
+    }
+    def.preserved_xml
+        .settings_children
+        .push(UdlSettingsChild::Global);
+}
+
+fn parse_prefix_into(def: &mut UdlDef, e: &quick_xml::events::BytesStart<'_>) {
+    let attrs = raw_attrs(e, &[]);
+    let mut flags = [false; 8];
+    for attr in &attrs {
+        if let Some(index) = keyword_class_index(&attr.name) {
+            flags[index] = parse_bool_attr(&attr.value);
+        } else if let Some(index) = matches_legacy_prefix_attr(&attr.name) {
+            flags[index] = parse_bool_attr(&attr.value);
+        }
+    }
+    def.keyword_prefix = flags;
+    def.preserved_xml.prefix_original = Some(flags);
+    def.preserved_xml.prefix_attrs = attrs;
+}
+
+fn matches_legacy_prefix_attr(name: &str) -> Option<usize> {
+    match name.to_ascii_lowercase().as_str() {
+        "words1" => Some(0),
+        "words2" => Some(1),
+        "words3" => Some(2),
+        "words4" => Some(3),
+        _ => None,
+    }
+}
+
+fn parse_operator_tokens(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    let inner = trimmed
+        .strip_prefix("((")
+        .and_then(|rest| rest.strip_suffix("))"))
+        .unwrap_or(trimmed);
+    inner.split_whitespace().map(str::to_string).collect()
+}
+
+fn apply_modeled_keyword_list(def: &mut UdlDef, name: &str, text: &str) {
+    match name {
+        "Operators" | "Operators1" => def.operators1 = parse_operator_tokens(text),
+        "Operators2" => def.operators2 = parse_operator_tokens(text),
+        "Numbers, prefix1" => def.number_prefix1 = parse_operator_tokens(text),
+        "Numbers, prefix2" | "Numbers, prefixes" => {
+            def.number_prefix2 = parse_operator_tokens(text)
+        }
+        "Numbers, extras1" => def.number_extras1 = parse_operator_tokens(text),
+        "Numbers, extras2" | "Numbers, extras with prefixes" => {
+            def.number_extras2 = parse_operator_tokens(text)
+        }
+        "Numbers, suffix1" => def.number_suffix1 = parse_operator_tokens(text),
+        "Numbers, suffix2" | "Numbers, suffixes" => {
+            def.number_suffix2 = parse_operator_tokens(text)
+        }
+        "Numbers, range" | "Numbers, additional" => def.number_range = parse_operator_tokens(text),
+        "Delimiters" => def.delimiters = parse_delimiter_entries(text),
+        _ => {}
+    }
+}
+
+fn parse_delimiter_entries(text: &str) -> Vec<UdlDelimiterEntry> {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut entries = Vec::new();
+    let mut i = 0;
+    while i < n {
+        while i < n && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        if i + 1 < n && chars[i].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
+            let code = (chars[i] as u8 - b'0') * 10 + (chars[i + 1] as u8 - b'0');
+            i += 2;
+            let raw = if i + 1 < n && chars[i] == '(' && chars[i + 1] == '(' {
+                let start = i;
+                i += 2;
+                while i + 1 < n && !(chars[i] == ')' && chars[i + 1] == ')') {
+                    i += 1;
+                }
+                if i + 1 < n {
+                    i += 2;
+                } else {
+                    i = n;
+                }
+                chars[start..i].iter().collect()
+            } else {
+                let start = i;
+                while i < n && !chars[i].is_whitespace() {
+                    i += 1;
+                }
+                chars[start..i].iter().collect()
+            };
+            entries.push(UdlDelimiterEntry { code, raw });
+        } else {
+            while i < n && !chars[i].is_whitespace() {
+                i += 1;
+            }
+        }
+    }
+    entries
+}
+
+fn delimiter_entry_tokens(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("((")
+        .and_then(|rest| rest.strip_suffix("))"))
+    {
+        inner.split_whitespace().map(str::to_string).collect()
+    } else if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        vec![trimmed.to_string()]
     }
 }
 
@@ -1804,6 +2199,180 @@ mod tests {
         let defs = UdlDef::parse(xml);
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].comment_line, None);
+    }
+
+    #[test]
+    fn parses_unmodeled_operators_numbers_delimiters_and_prefix() {
+        let defs = UdlDef::parse_strict(EXTENDED).unwrap();
+        let def = &defs[0];
+        assert_eq!(def.operators1, vec!["<", ">", "+", "-"]);
+        assert_eq!(def.number_prefix1, vec!["0x"]);
+        assert_eq!(def.decimal_separator, 0);
+        assert!(def.keyword_prefix_enabled("Keywords1"));
+        assert!(!def.keyword_prefix_enabled("Keywords2"));
+        assert_eq!(
+            def.delimiters,
+            vec![
+                UdlDelimiterEntry {
+                    code: 0,
+                    raw: "[".to_string()
+                },
+                UdlDelimiterEntry {
+                    code: 0,
+                    raw: "[".to_string()
+                },
+                UdlDelimiterEntry {
+                    code: 1,
+                    raw: "]".to_string()
+                },
+                UdlDelimiterEntry {
+                    code: 2,
+                    raw: "]".to_string()
+                },
+                UdlDelimiterEntry {
+                    code: 3,
+                    raw: "`".to_string()
+                },
+            ]
+        );
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["[", "["]);
+        assert_eq!(specs[0].escape, vec!["]"]);
+        assert_eq!(specs[0].close, vec!["]"]);
+        assert_eq!(specs[1].open, vec!["`"]);
+    }
+
+    #[test]
+    fn modeled_vocabulary_edits_roundtrip_and_keep_attrs() {
+        let xml = r#"<NotepadPlus><UserLang name="Rich" ext="rch" udlVersion="2.1">
+            <Settings>
+                <Global caseIgnored="no" decimalSeparator="1" customGlobal="g" />
+                <Prefix Keywords1="yes" customPrefix="p" />
+            </Settings>
+            <KeywordLists>
+                <Keywords name="Comments" customComments="c">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Numbers, prefix1">0x</Keywords>
+                <Keywords name="Numbers, prefix2" customNum="n">$</Keywords>
+                <Keywords name="Numbers, extras1">0123456789abcdef</Keywords>
+                <Keywords name="Numbers, extras2">_</Keywords>
+                <Keywords name="Numbers, suffix1">u</Keywords>
+                <Keywords name="Numbers, suffix2">l</Keywords>
+                <Keywords name="Numbers, range">..</Keywords>
+                <Keywords name="Operators1" customOps="o">&lt;&lt; + -</Keywords>
+                <Keywords name="Operators2">**</Keywords>
+                <Keywords name="Delimiters">00[ 01\ 02] 03` 04\ 05` 06** 07\ 08((EOL **))</Keywords>
+            </KeywordLists>
+            <Styles><WordsStyle name="DEFAULT" /></Styles>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.operators1, vec!["<<", "+", "-"]);
+        assert_eq!(def.operators2, vec!["**"]);
+        assert_eq!(def.number_prefix2, vec!["$"]);
+        assert_eq!(def.number_extras2, vec!["_"]);
+        assert_eq!(def.number_suffix2, vec!["l"]);
+        assert_eq!(def.number_range, vec![".."]);
+        assert_eq!(def.decimal_separator, 1);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[1].open, vec!["`"]);
+        assert_eq!(specs[1].escape, vec!["\\"]);
+        assert_eq!(specs[1].close, vec!["`"]);
+        assert_eq!(specs[2].open, vec!["**"]);
+        assert!(specs[2].close_at_eol);
+
+        def.set_keyword_prefix("Keywords1", false);
+        def.set_keyword_prefix("Keywords3", true);
+        assert!(!def.set_keyword_prefix("Bogus", true));
+        def.operators1.push("=>".to_string());
+        def.number_prefix1.push("0b".to_string());
+        def.delimiters.push(UdlDelimiterEntry {
+            code: 9,
+            raw: "~".to_string(),
+        });
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains("customPrefix=\"p\""));
+        assert!(xml_out.contains("Keywords1=\"no\""));
+        assert!(xml_out.contains("Keywords3=\"yes\""));
+        assert!(xml_out.contains("customOps=\"o\""));
+        assert!(xml_out.contains("customNum=\"n\""));
+        assert!(xml_out.contains("customComments=\"c\""));
+        assert!(xml_out.contains("customGlobal=\"g\""));
+        assert!(xml_out.contains("decimalSeparator=\"1\""));
+        assert!(xml_out.contains("name=\"Delimiters\">"));
+        assert!(xml_out.contains("09~"));
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.operators1, def.operators1);
+        assert_eq!(reparsed.operators2, def.operators2);
+        assert_eq!(reparsed.number_prefix1, def.number_prefix1);
+        assert_eq!(reparsed.number_prefix2, def.number_prefix2);
+        assert_eq!(reparsed.number_extras1, def.number_extras1);
+        assert_eq!(reparsed.number_extras2, def.number_extras2);
+        assert_eq!(reparsed.number_suffix1, def.number_suffix1);
+        assert_eq!(reparsed.number_suffix2, def.number_suffix2);
+        assert_eq!(reparsed.number_range, def.number_range);
+        assert_eq!(reparsed.delimiters, def.delimiters);
+        assert_eq!(reparsed.decimal_separator, def.decimal_separator);
+        assert_eq!(reparsed.keyword_prefix, def.keyword_prefix);
+        assert!(!reparsed.keyword_prefix_enabled("Keywords1"));
+        assert!(reparsed.keyword_prefix_enabled("Keywords3"));
+        // Unrelated original attributes are kept after edits.
+        let text = reparsed.to_xml();
+        assert!(text.contains("customOps=\"o\""));
+        assert!(text.contains("customNum=\"n\""));
+        assert!(text.contains("customPrefix=\"p\""));
+    }
+
+    #[test]
+    fn delimiter_multiline_and_eol_groups_parse() {
+        let xml = r#"<NotepadPlus><UserLang name="D" ext="d">
+            <KeywordLists>
+                <Keywords name="Delimiters">00![ 00[ 01\ 02] 02] 03``` 03` 03~~~ 04\ 05``` 05((EOL `)) 05~~~</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = &UdlDef::parse(xml)[0];
+        assert_eq!(def.delimiters.len(), 12);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["![", "["]);
+        assert_eq!(specs[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].close, vec!["]", "]"]);
+        assert_eq!(specs[1].open, vec!["```", "`", "~~~"]);
+        assert_eq!(specs[1].escape, vec!["\\"]);
+        assert_eq!(specs[1].close, vec!["```", "`", "~~~"]);
+        assert!(specs[1].close_at_eol);
+    }
+
+    #[test]
+    fn modeled_lists_and_prefix_serialize_for_new_definitions() {
+        let mut def = UdlDef::parse(SAMPLE)[0].clone();
+        assert!(def.set_keyword_prefix("Keywords2", true));
+        let reparsed = UdlDef::parse(&def.to_xml()).remove(0);
+        assert!(reparsed.keyword_prefix_enabled("Keywords2"));
+        assert!(!reparsed.keyword_prefix_enabled("Keywords1"));
+
+        let def = UdlDef {
+            name: "NewModeled".to_string(),
+            extensions: vec!["nmd".to_string()],
+            operators1: vec!["+".to_string()],
+            number_range: vec!["..".to_string()],
+            delimiters: vec![UdlDelimiterEntry {
+                code: 0,
+                raw: "[".to_string(),
+            }],
+            keyword_prefix: [true, false, false, false, false, false, false, false],
+            ..Default::default()
+        };
+        let xml = def.to_xml();
+        assert!(
+            xml.contains("name=\"Numbers, range\">..</Keywords>"),
+            "{xml}"
+        );
+        assert!(xml.contains("name=\"Operators1\">+</Keywords>"));
+        assert!(xml.contains("name=\"Delimiters\">00[</Keywords>"));
+        assert_eq!(xml.matches("<Prefix").count(), 1);
+        let reparsed = UdlDef::parse(&xml).remove(0);
+        assert_eq!(reparsed.operators1, vec!["+"]);
+        assert_eq!(reparsed.number_range, vec![".."]);
+        assert_eq!(reparsed.delimiters, def.delimiters);
+        assert!(reparsed.keyword_prefix_enabled("Keywords1"));
     }
 
     #[test]

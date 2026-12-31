@@ -2948,6 +2948,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Date => 0x00FF00,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
+        TokenKind::Delimiter(_) => 0x808080,
         TokenKind::QOperator => 0x808080,
         TokenKind::SqlPlus => 0x0000FF,
         TokenKind::SqlPlusPrompt => 0x808080,

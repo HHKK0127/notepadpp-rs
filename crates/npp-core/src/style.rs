@@ -150,6 +150,7 @@ impl LexerStyle {
         let mut styles = udl.styles.clone();
         for (i, style) in styles.iter_mut().enumerate() {
             style.style_id = i as u32;
+            style.keyword_class = udl_keyword_class(&style.name).map(str::to_string);
         }
         let mut lexer = LexerStyle {
             name: udl.name.clone(),
@@ -273,6 +274,22 @@ impl StyleTable {
 
     pub fn global(&self, name: &str) -> Option<&StyleDef> {
         self.global_by_name.get(name).map(|&i| &self.globals[i])
+    }
+}
+
+/// Map UDL keyword style names (`KEYWORDS1`…`KEYWORDS8`) onto the
+/// `TokenKind::keyword_class` labels used by the UDL lexer.
+fn udl_keyword_class(name: &str) -> Option<&'static str> {
+    match name {
+        "KEYWORDS1" => Some("instre1"),
+        "KEYWORDS2" => Some("instre2"),
+        "KEYWORDS3" => Some("type1"),
+        "KEYWORDS4" => Some("type2"),
+        "KEYWORDS5" => Some("type3"),
+        "KEYWORDS6" => Some("type4"),
+        "KEYWORDS7" => Some("type5"),
+        "KEYWORDS8" => Some("type6"),
+        _ => None,
     }
 }
 

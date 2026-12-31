@@ -84,15 +84,8 @@ impl NotepadApp {
             .and_then(|old| self.udl_table.all().iter().find(|d| d.name == old))
             .cloned()
             .unwrap_or_else(|| npp_core::udl::UdlDef {
-                name: String::new(),
-                extensions: Vec::new(),
-                keywords: Vec::new(),
-                comment_line: None,
-                comment_start: None,
-                comment_end: None,
-                styles: Vec::new(),
                 case_ignored: true,
-                preserved_xml: Default::default(),
+                ..Default::default()
             });
         def.name = name;
         def.extensions = extensions;

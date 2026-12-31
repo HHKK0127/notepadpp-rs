@@ -1275,9 +1275,16 @@
 ```text
 実装内容
 - `userDefineLang.xml`（複数 `<UserLang>` 可）と `udl/*.xml` を読み込み、拡張子一致で
-  文書へキーワード（Keywords1〜8）・行/ブロックコメント・スタイル・大文字小文字無視を
-  適用する（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`）。読み込み順は
-  `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
+  文書へキーワード（Keywords1〜8 をそれぞれ KEYWORDS1〜8 スタイルへ）・行/ブロックコメント・
+  スタイル・大文字小文字無視・Operators1/Operators2（旧 `Operators` 含む最長一致）・
+  Numbers（prefix1/2, extras1/2, suffix1/2, range, 旧名エイリアス, `<Global decimalSeparator>`
+  のドット/カンマ/両方）・Delimiters（`00`〜`23` の 8 グループ、エスケープ、`((EOL))` 終端、
+  複数行継続、`DELIMITERS1`〜`DELIMITERS8` スタイル）・`<Prefix KeywordsN="yes">` の
+  キーワード前方一致を適用する（`npp-core::udl`、`Lexer::for_udl`、`LexerStyle::from_udl`、
+  `TokenKind::Delimiter`）。Delimiters は 8 グループ・エスケープ・EOL 終端・複数行状態
+  （`LexState::udl_delimiter`）を解釈するが、コメント/文字列内へのデリミタ・キーワードの
+  入れ子（入れ子フラグ）、`Operators` と `Numbers` の同時最長比較の上流詳細までは再現しない。
+  読み込み順は `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
 - Language メニュー「Define your language…」の独自 GPUI モーダルで、読み込み済み UDL の
   一覧・削除・新規作成に加え、一覧をクリックして選択した既存 UDL の編集保存に対応する。
   編集フォームは名前・拡張子・Keywords1・行コメント・ブロックコメント開始/終了・
@@ -1299,9 +1306,25 @@
 - 未モデル XML の保持: `UdlXmlExtras` が `<UserLang>` 全体の未知属性（`darkModeTheme`・
   `udlVersion` 等）、`<Settings>` の未知属性と `<Prefix>` 等の子要素、`<Global>` の未知属性、
   `<KeywordLists>` / `<Keywords name="Comments">` の未知属性と 01/04 等の未使用コメント
-  マーカー、Operators/Numbers/Delimiters 等の未モデル `<Keywords>`、キーワードクラスと
+  マーカー、未モデルの `<Keywords>`（フォルダー/折りたたみ用リスト等）、キーワードクラスと
   `<WordsStyle>` の未知属性、`<Styles>` / `<UserLang>` 直下の未知要素・コメントを保持する。
-  既知フィールド（Name/Ext/Keywords/Comments/大文字小文字/スタイル色）は編集値で更新する。
+  Operators/Numbers/Delimiters と `<Prefix>` はモデル化し、XML から解釈してレクサー・
+  スタイルへ反映する。`<UserLang>` 内は編集・リネーム・エクスポート/インポートで保持し、
+  モデル化フィールドの編集（Operators1/2・Numbers 各リスト・Delimiters・decimalSeparator・
+  Prefix フラグ）は書き戻しへ反映する。既知フィールド（Name/Ext/Keywords/Comments/
+  大文字小文字/スタイル色/上記語彙）は編集値で更新する。
+- UDL マネージャの入力フォームは従来の名前・拡張子・Keywords1・行/ブロックコメント・
+  大文字小文字のみで、Operators/Numbers/Delimiters/Prefix のフォーム編集は未対応（XML の
+  読み込み反映とモデル API 経由の保存のみ）。
+- Delimiters は 8 グループのオープン/エスケープ/クローズと `((EOL))`・複数行継続を扱うが、
+  上流 LexUser の完全な入れ子（`nesting`、コメント/デリミタ内のキーワード・演算子・数値の
+  再帰判定、`SubGroup` の `EOL \`` のような複合グループの全互換）は再現しない。
+  Operators/Numbers は `((...))` グループと最長一致を扱うが、上流の複雑な数値状態
+  （prefix1/2 と extras/suffix の厳密な組み合わせ制約、negativePrefix、`fwdEnd` との境界）は
+  簡略化している。
+- `fold`（`foldCompact`・`allowFoldOfComments`・フォルダー/折りたたみ用キーワードリスト・
+  `<WordsStyle nesting>` 属性）、`forcePureLC`、`colorStyle` 等は保持のみでレクサー挙動へは
+  反映しない。複数部キーワード（`\v`/`\b` 区切り）は未対応。
 - モデル化された要素内の未知属性や未知要素はそのまま書き戻し、破壊的変更を避ける。
   ルート `<NotepadPlus>` の属性・XML 宣言/先頭コメント・ルート直下の外部要素
   （例: `<LexerType>`）・末尾は、ソースファイルのその場更新/削除/リネームで保持する
@@ -1311,13 +1334,15 @@
   由来の文字列を含む）をラウンドトリップで保持する。外部のルート兄弟要素は単一 UDL の
   エクスポートには持ち込まない。
 - 空の `udl/*.xml` は削除し、空の `userDefineLang.xml` はルート文書（外部要素があれば保持）を残す。
-- テスト: `cargo test -p npp-core udl::`（既存の解析・適用・削除・round-trip 回帰、
-  編集保存、リネーム/名前衝突/ファイル衝突、`userDefineLang.xml` 内更新、
-  インポート/エクスポート round-trip、不正 XML/拡張子なし/重複名拒否、トラバーサル防止、
-  読み込み優先順位、未知要素/属性/コメントマーカー保持の編集保存、BOM・CDATA・エンティティ
-  のラウンドトリップ、複数定義とルート外部要素の保持、リネーム時の保持）。UI バインディング
-  （ダイアログ表示・ファイルピッカー・タブ反映）は既存の GPUI アプリ側で、ロジックを
-  `npp-core` に切り出して単体テストしている。
+- テスト: `cargo test -p npp-core udl::` と `cargo test -p npp-core lexer::`（既存の解析・
+  適用・削除・round-trip 回帰、編集保存、リネーム/名前衝突/ファイル衝突、
+  `userDefineLang.xml` 内更新、インポート/エクスポート round-trip、不正 XML/拡張子なし/
+  重複名拒否、トラバーサル防止、読み込み優先順位、未知要素/属性/コメントマーカー保持の
+  編集保存、BOM・CDATA・エンティティのラウンドトリップ、複数定義とルート外部要素の保持、
+  リネーム時の保持、Operators/Numbers/Delimiters/Prefix の読み込み・トークン化・スタイル
+  解決・複数行デリミタ状態・編集保存ラウンドトリップ、既存 UDL キーワード/コメントの
+  回帰）。UI バインディング（ダイアログ表示・ファイルピッカー・タブ反映）は既存の
+  GPUI アプリ側で、ロジックを `npp-core` に切り出して単体テストしている。
 
 残差（未実装）
 - 上流 `UserDefineDialog` の全タブ（フォルダー/演算子/区切り/数値/スタイル色設定・
