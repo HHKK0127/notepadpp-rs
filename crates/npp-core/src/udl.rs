@@ -75,14 +75,18 @@ struct UdlNamedAttrs {
 }
 
 /// How a token in `<Keywords name="Comments">` maps to the model.
+///
+/// Each variant carries the original token string so repeated markers of the
+/// same kind survive untouched. Only the first marker of each kind is kept in
+/// sync with the `UdlDef::comment_*` fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UdlCommentMarker {
     /// `00<comment_line>` (edited via `UdlDef::comment_line`).
-    Line,
+    Line(String),
     /// `02<comment_start>` (edited via `UdlDef::comment_start`).
-    BlockStart,
+    BlockStart(String),
     /// `03<comment_end>` (edited via `UdlDef::comment_end`).
-    BlockEnd,
+    BlockEnd(String),
     /// Any other marker such as `01` or `04-->`, kept verbatim.
     Raw(String),
 }
@@ -255,6 +259,17 @@ impl UdlDef {
         if trimmed.is_empty() {
             self.keywords
                 .retain(|(name, _)| !name.eq_ignore_ascii_case(class));
+            // Drop the preserved element slot and its unknown attributes too,
+            // so a removed class does not leave orphaned XML behind.
+            self.preserved_xml
+                .keyword_lists_children
+                .retain(|child| match child {
+                    UdlKeywordListsChild::Class(name) => !name.eq_ignore_ascii_case(class),
+                    _ => true,
+                });
+            self.preserved_xml
+                .keyword_attrs
+                .retain(|entry| !entry.name.eq_ignore_ascii_case(class));
             return;
         }
         if let Some((_, existing)) = self
@@ -592,39 +607,51 @@ impl UdlDef {
 
     fn comments_text(&self) -> String {
         let mut tokens: Vec<String> = Vec::new();
-        let mut has_line = false;
-        let mut has_block_start = false;
-        let mut has_block_end = false;
+        let mut seen_line = false;
+        let mut seen_block_start = false;
+        let mut seen_block_end = false;
         for marker in &self.preserved_xml.comments_markers {
             match marker {
-                UdlCommentMarker::Line => {
-                    has_line = true;
-                    if let Some(line) = &self.comment_line {
-                        tokens.push(format!("00{line}"));
+                UdlCommentMarker::Line(raw) => {
+                    if seen_line {
+                        tokens.push(raw.clone());
+                    } else {
+                        seen_line = true;
+                        if let Some(line) = &self.comment_line {
+                            tokens.push(format!("00{line}"));
+                        }
                     }
                 }
-                UdlCommentMarker::BlockStart => {
-                    has_block_start = true;
-                    if let Some(start) = &self.comment_start {
-                        tokens.push(format!("02{start}"));
+                UdlCommentMarker::BlockStart(raw) => {
+                    if seen_block_start {
+                        tokens.push(raw.clone());
+                    } else {
+                        seen_block_start = true;
+                        if let Some(start) = &self.comment_start {
+                            tokens.push(format!("02{start}"));
+                        }
                     }
                 }
-                UdlCommentMarker::BlockEnd => {
-                    has_block_end = true;
-                    if let Some(end) = &self.comment_end {
-                        tokens.push(format!("03{end}"));
+                UdlCommentMarker::BlockEnd(raw) => {
+                    if seen_block_end {
+                        tokens.push(raw.clone());
+                    } else {
+                        seen_block_end = true;
+                        if let Some(end) = &self.comment_end {
+                            tokens.push(format!("03{end}"));
+                        }
                     }
                 }
                 UdlCommentMarker::Raw(raw) => tokens.push(raw.clone()),
             }
         }
-        if !has_line && let Some(line) = &self.comment_line {
+        if !seen_line && let Some(line) = &self.comment_line {
             tokens.push(format!("00{line}"));
         }
-        if !has_block_start && let Some(start) = &self.comment_start {
+        if !seen_block_start && let Some(start) = &self.comment_start {
             tokens.push(format!("02{start}"));
         }
-        if !has_block_end && let Some(end) = &self.comment_end {
+        if !seen_block_end && let Some(end) = &self.comment_end {
             tokens.push(format!("03{end}"));
         }
         tokens.join(" ")
@@ -859,9 +886,25 @@ pub fn defs_to_xml(defs: &[UdlDef]) -> String {
 }
 
 /// Escape XML special characters for attribute/text content.
+///
+/// Unresolved entity references are stored in the model wrapped in
+/// [`ENTITY_REF_OPEN`]/[`ENTITY_REF_CLOSE`] and emitted back as `&name;` so a
+/// round-trip does not double-escape unknown entities into `&amp;name;`.
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ENTITY_REF_OPEN {
+            out.push('&');
+            for next in chars.by_ref() {
+                if next == ENTITY_REF_CLOSE {
+                    break;
+                }
+                out.push(next);
+            }
+            out.push(';');
+            continue;
+        }
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -872,6 +915,76 @@ fn xml_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// Private-use delimiters marking an unresolved `&name;` reference in model
+/// strings (kept as-is on serialization instead of being escaped).
+const ENTITY_REF_OPEN: char = '\u{E000}';
+const ENTITY_REF_CLOSE: char = '\u{E001}';
+
+/// Encode an unresolved named XML entity reference for lossless round-trips.
+fn encode_entity_ref(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push(ENTITY_REF_OPEN);
+    out.push_str(name);
+    out.push(ENTITY_REF_CLOSE);
+    out
+}
+
+/// Decode XML text/attribute content, preserving unresolved entity references
+/// in [`encode_entity_ref`] form. Numeric character references and the five
+/// predefined XML entities are resolved.
+fn decode_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push_str(&rest[amp..]);
+            return out;
+        };
+        let body = &after[..semi];
+        if let Some(decoded) = decode_xml_entity(body) {
+            out.push_str(&decoded);
+        } else if is_xml_entity_name(body) {
+            out.push_str(&encode_entity_ref(body));
+        } else {
+            out.push('&');
+            out.push_str(body);
+            out.push(';');
+        }
+        rest = &after[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_xml_entity(body: &str) -> Option<String> {
+    if let Some(num) = body.strip_prefix('#') {
+        let value = match num.strip_prefix(['x', 'X']) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => num.parse::<u32>().ok()?,
+        };
+        return char::from_u32(value).map(|c| c.to_string());
+    }
+    match body {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" => Some("'".to_string()),
+        _ => None,
+    }
+}
+
+fn is_xml_entity_name(body: &str) -> bool {
+    let mut chars = body.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == ':')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 /// One definition written by an import.
@@ -1095,9 +1208,18 @@ impl UdlTable {
         Ok(imported)
     }
 
-    /// Write one UDL definition to `dest` as a Notepad++ UDL XML document.
+    /// Write one UDL definition to the user-chosen `dest` path as a Notepad++
+    /// UDL XML document. The path is used as given (the caller picks it from
+    /// a save dialog); default file names are sanitized by
+    /// [`Self::export_file_name`].
     pub fn export_udl(def: &UdlDef, dest: &Path) -> Result<(), UdlError> {
         def.validate()?;
+        if dest.file_name().is_none() {
+            return Err(UdlError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "export destination must include a file name",
+            )));
+        }
         crate::atomic::atomic_write_str(dest, &def.to_xml())?;
         Ok(())
     }
@@ -1345,6 +1467,8 @@ enum UdlParseCtx {
         attrs: Vec<UdlXmlAttr>,
         text: String,
         start: usize,
+        /// Legacy layout: `<Settings><Keywords name="Comments">`.
+        legacy: bool,
     },
     Styles,
     WordsStyle,
@@ -1364,6 +1488,7 @@ struct UdlParser<'a> {
     root_closed: bool,
     root_ended: bool,
     depth: usize,
+    canonical_comments_seen: bool,
 }
 
 impl<'a> UdlParser<'a> {
@@ -1379,6 +1504,7 @@ impl<'a> UdlParser<'a> {
             match event {
                 Ok(Event::Start(e)) => {
                     if self.strict {
+                        validate_element_attrs(&e)?;
                         if !self.saw_root {
                             if e.local_name().as_ref() != b"NotepadPlus" {
                                 return Err(UdlError::InvalidXml(
@@ -1397,6 +1523,7 @@ impl<'a> UdlParser<'a> {
                 }
                 Ok(Event::Empty(e)) => {
                     if self.strict {
+                        validate_element_attrs(&e)?;
                         if !self.saw_root {
                             if e.local_name().as_ref() != b"NotepadPlus" {
                                 return Err(UdlError::InvalidXml(
@@ -1414,6 +1541,19 @@ impl<'a> UdlParser<'a> {
                     self.handle_empty(&e, event_start, event_end);
                 }
                 Ok(Event::Text(e)) => {
+                    if self.strict && self.stack.is_empty() {
+                        let raw = &self.xml[event_start..event_end];
+                        if !raw.trim().is_empty() {
+                            let position = if self.root_ended || self.doc.root_started {
+                                "after </NotepadPlus>"
+                            } else {
+                                "before <NotepadPlus>"
+                            };
+                            return Err(UdlError::InvalidXml(format!(
+                                "unexpected non-whitespace text {position}"
+                            )));
+                        }
+                    }
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
                         let raw = e.decode().unwrap_or_default();
                         text.push_str(&raw);
@@ -1427,13 +1567,39 @@ impl<'a> UdlParser<'a> {
                     }
                 }
                 Ok(Event::GeneralRef(e)) => {
+                    let resolved = resolve_general_ref(&e);
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
-                        text.push_str(&resolve_general_ref(&e));
-                    } else if self.stack.is_empty() && self.root_ended {
-                        self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                        text.push_str(&resolved);
+                    } else if self.stack.is_empty() {
+                        if self.strict && !resolved.trim().is_empty() {
+                            let position = if self.root_ended || self.doc.root_started {
+                                "after </NotepadPlus>"
+                            } else {
+                                "before <NotepadPlus>"
+                            };
+                            return Err(UdlError::InvalidXml(format!(
+                                "unexpected non-whitespace text {position}"
+                            )));
+                        }
+                        if self.root_ended {
+                            self.doc.suffix.push_str(&self.xml[event_start..event_end]);
+                        }
                     }
                 }
                 Ok(Event::CData(e)) => {
+                    if self.stack.is_empty() {
+                        let raw = e.decode().unwrap_or_default();
+                        if self.strict && !raw.trim().is_empty() {
+                            let position = if self.root_ended || self.doc.root_started {
+                                "after </NotepadPlus>"
+                            } else {
+                                "before <NotepadPlus>"
+                            };
+                            return Err(UdlError::InvalidXml(format!(
+                                "unexpected non-whitespace text {position}"
+                            )));
+                        }
+                    }
                     if let Some(UdlParseCtx::Keywords { text, .. }) = self.stack.last_mut() {
                         let raw = e.decode().unwrap_or_default();
                         text.push_str(&raw);
@@ -1552,7 +1718,23 @@ impl<'a> UdlParser<'a> {
                     attrs,
                     text: String::new(),
                     start,
+                    legacy: false,
                 });
+            }
+            b"Keywords" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                let name = xml_attr(e, b"name");
+                if name == "Comments" {
+                    let attrs = raw_attrs(e, &["name"]);
+                    self.stack.push(UdlParseCtx::Keywords {
+                        name,
+                        attrs,
+                        text: String::new(),
+                        start,
+                        legacy: true,
+                    });
+                } else {
+                    self.stack.push(UdlParseCtx::Raw { start, depth: 0 });
+                }
             }
             b"Styles" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
                 if let Some(def) = self.current.as_mut() {
@@ -1632,7 +1814,17 @@ impl<'a> UdlParser<'a> {
                 let name = xml_attr(e, b"name");
                 let attrs = raw_attrs(e, &["name"]);
                 let raw = self.xml[start..end].to_string();
-                self.finish_keywords(name, attrs, String::new(), raw);
+                self.finish_keywords(name, attrs, String::new(), raw, false);
+            }
+            b"Keywords" if matches!(self.stack.last(), Some(UdlParseCtx::Settings)) => {
+                let name = xml_attr(e, b"name");
+                if name == "Comments" {
+                    let attrs = raw_attrs(e, &["name"]);
+                    let raw = self.xml[start..end].to_string();
+                    self.finish_keywords(name, attrs, String::new(), raw, true);
+                } else {
+                    self.attach_raw(self.xml[start..end].to_string());
+                }
             }
             b"Styles" if matches!(self.stack.last(), Some(UdlParseCtx::UserLang)) => {
                 if let Some(def) = self.current.as_mut() {
@@ -1685,9 +1877,10 @@ impl<'a> UdlParser<'a> {
                 attrs,
                 text,
                 start,
+                legacy,
             }) => {
                 let raw = self.xml[start..end].to_string();
-                self.finish_keywords(name, attrs, text, raw);
+                self.finish_keywords(name, attrs, text, raw, legacy);
             }
             Some(UdlParseCtx::UserLang) => {
                 if let Some(def) = self.current.take() {
@@ -1701,18 +1894,43 @@ impl<'a> UdlParser<'a> {
         }
     }
 
-    fn finish_keywords(&mut self, name: String, attrs: Vec<UdlXmlAttr>, text: String, raw: String) {
+    fn finish_keywords(
+        &mut self,
+        name: String,
+        attrs: Vec<UdlXmlAttr>,
+        text: String,
+        raw: String,
+        legacy: bool,
+    ) {
+        if !legacy && name == "Comments" {
+            self.canonical_comments_seen = true;
+        }
+        let canonical_comments_seen = self.canonical_comments_seen;
         let Some(def) = self.current.as_mut() else {
             return;
         };
         let trimmed = text.trim();
         match name.as_str() {
             "Comments" => {
-                def.preserved_xml.comments_attrs = attrs;
-                def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
-                def.preserved_xml
-                    .keyword_lists_children
-                    .push(UdlKeywordListsChild::Comments);
+                if legacy {
+                    // Legacy `<Settings><Keywords name="Comments">`: parse only
+                    // when no canonical `<KeywordLists>` copy was seen, and do
+                    // not keep the legacy element in `<Settings>`.
+                    if !canonical_comments_seen {
+                        def.preserved_xml.comments_attrs = attrs;
+                        def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
+                    }
+                } else {
+                    // Canonical layout wins over any earlier legacy copy.
+                    def.comment_line = None;
+                    def.comment_start = None;
+                    def.comment_end = None;
+                    def.preserved_xml.comments_attrs = attrs;
+                    def.preserved_xml.comments_markers = parse_comments_into(def, trimmed);
+                    def.preserved_xml
+                        .keyword_lists_children
+                        .push(UdlKeywordListsChild::Comments);
+                }
             }
             "Operators"
             | "Operators1"
@@ -1811,12 +2029,20 @@ fn parse_udl_document(xml: &str, strict: bool) -> Result<UdlDocument, UdlError> 
         root_closed: false,
         root_ended: false,
         depth: 0,
+        canonical_comments_seen: false,
     };
     parser.parse()
 }
 
 fn parse_udl_xml(xml: &str, strict: bool) -> Result<Vec<UdlDef>, UdlError> {
     Ok(parse_udl_document(xml, strict)?.into_defs())
+}
+
+fn validate_element_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<(), UdlError> {
+    for attr in e.attributes() {
+        attr.map_err(|err| UdlError::InvalidXml(format!("invalid attribute: {err}")))?;
+    }
+    Ok(())
 }
 
 fn raw_attrs(e: &quick_xml::events::BytesStart<'_>, skip: &[&str]) -> Vec<UdlXmlAttr> {
@@ -2038,7 +2264,7 @@ fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
         "gt" => ">".to_string(),
         "quot" => "\"".to_string(),
         "apos" => "'".to_string(),
-        other => format!("&{other};"),
+        other => encode_entity_ref(other),
     }
 }
 
@@ -2059,6 +2285,9 @@ pub fn parse_extensions(raw: &str) -> Vec<String> {
 /// Returns the token layout so unmodeled codes (`01`, `04` …) are preserved.
 fn parse_comments_into(def: &mut UdlDef, text: &str) -> Vec<UdlCommentMarker> {
     let mut markers = Vec::new();
+    let mut first_line = true;
+    let mut first_block_start = true;
+    let mut first_block_end = true;
     for entry in text.split_whitespace() {
         // The code is two ASCII characters; preserve entries whose second byte
         // is not a character boundary (e.g. a stray multibyte token) verbatim.
@@ -2070,16 +2299,25 @@ fn parse_comments_into(def: &mut UdlDef, text: &str) -> Vec<UdlCommentMarker> {
         let marker = marker.trim();
         match code {
             "00" if !marker.is_empty() => {
-                def.comment_line = Some(marker.to_string());
-                markers.push(UdlCommentMarker::Line);
+                if first_line {
+                    def.comment_line = Some(marker.to_string());
+                    first_line = false;
+                }
+                markers.push(UdlCommentMarker::Line(entry.to_string()));
             }
             "02" if !marker.is_empty() => {
-                def.comment_start = Some(marker.to_string());
-                markers.push(UdlCommentMarker::BlockStart);
+                if first_block_start {
+                    def.comment_start = Some(marker.to_string());
+                    first_block_start = false;
+                }
+                markers.push(UdlCommentMarker::BlockStart(entry.to_string()));
             }
             "03" if !marker.is_empty() => {
-                def.comment_end = Some(marker.to_string());
-                markers.push(UdlCommentMarker::BlockEnd);
+                if first_block_end {
+                    def.comment_end = Some(marker.to_string());
+                    first_block_end = false;
+                }
+                markers.push(UdlCommentMarker::BlockEnd(entry.to_string()));
             }
             _ => markers.push(UdlCommentMarker::Raw(entry.to_string())),
         }
@@ -2137,10 +2375,7 @@ fn xml_attr(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> String {
 
 fn attr_string(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
     let raw = String::from_utf8_lossy(&attr.value);
-    match quick_xml::escape::unescape(&raw) {
-        Ok(value) => value.into_owned(),
-        Err(_) => raw.into_owned(),
-    }
+    decode_xml_text(&raw)
 }
 
 #[cfg(test)]
@@ -3150,6 +3385,237 @@ mod tests {
         assert_eq!(table.all()[0].name, "New Name");
         assert_eq!(table.all()[0].keyword_class("Keywords1"), Some("new words"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_settings_comments_parse_and_normalize_to_keyword_lists() {
+        let dir = temp_dir("legacy-comments");
+        let main_path = dir.join("userDefineLang.xml");
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Legacy" ext="lgc" udlVersion="2.1">
+        <Settings>
+            <Global caseIgnored="no" />
+            <Keywords name="Comments" legacyAttr="k">00# 02/* 03*/</Keywords>
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Keywords1">foo bar</Keywords>
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="DEFAULT" />
+        </Styles>
+    </UserLang>
+</NotepadPlus>
+"#;
+        std::fs::write(&main_path, xml).unwrap();
+        let loaded = UdlTable::load_from_dir(&dir);
+        let def = loaded
+            .all()
+            .iter()
+            .find(|d| d.name == "Legacy")
+            .unwrap()
+            .clone();
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("/*"));
+        assert_eq!(def.comment_end.as_deref(), Some("*/"));
+
+        let mut edited = def.clone();
+        edited.comment_line = Some("//".to_string());
+        UdlTable::update_udl_in_dir(&dir, "Legacy", &edited).unwrap();
+        let saved = std::fs::read_to_string(&main_path).unwrap();
+        assert_eq!(
+            saved.matches("<Keywords name=\"Comments\"").count(),
+            1,
+            "legacy Comments must be emitted once:\n{saved}"
+        );
+        let settings_start = saved.find("<Settings").unwrap();
+        let settings_end = saved.find("</Settings>").unwrap();
+        assert!(
+            !saved[settings_start..settings_end].contains("Comments"),
+            "legacy Comments must be removed from Settings:\n{saved}"
+        );
+        assert!(
+            saved
+                .contains("<Keywords name=\"Comments\" legacyAttr=\"k\">00// 02/* 03*/</Keywords>"),
+            "{saved}"
+        );
+        let reloaded = UdlTable::load_from_dir(&dir);
+        let got = reloaded.all().iter().find(|d| d.name == "Legacy").unwrap();
+        assert_eq!(got.comment_line.as_deref(), Some("//"));
+        assert_eq!(got.comment_start.as_deref(), Some("/*"));
+        assert_eq!(got.comment_end.as_deref(), Some("*/"));
+        assert_eq!(got.keyword_class("Keywords1"), Some("foo bar"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A definition with only the legacy layout still normalizes.
+        let legacy_only = r#"<NotepadPlus>
+    <UserLang name="LegacyOnly" ext="lgo">
+        <Settings>
+            <Global caseIgnored="no" />
+            <Keywords name="Comments">00; 01</Keywords>
+        </Settings>
+    </UserLang>
+</NotepadPlus>"#;
+        let def = UdlDef::parse_strict(legacy_only).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some(";"));
+        let serialized = def.to_xml();
+        assert_eq!(serialized.matches("name=\"Comments\"").count(), 1);
+        assert!(serialized.contains("00; 01"));
+        assert!(
+            !serialized
+                [serialized.find("<Settings").unwrap()..serialized.find("</Settings>").unwrap()]
+                .contains("Keywords")
+        );
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line.as_deref(), Some(";"));
+        assert_eq!(reparsed.to_xml(), serialized);
+    }
+
+    #[test]
+    fn repeated_comment_markers_roundtrip_and_edit_first_only() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Markers" ext="mrk">
+        <Settings>
+            <Global caseIgnored="no" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00# 00## 00### 02/* 02&lt;!-- 03*/ 03--&gt;</Keywords>
+        </KeywordLists>
+        <Styles />
+    </UserLang>
+</NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("/*"));
+        assert_eq!(def.comment_end.as_deref(), Some("*/"));
+        let serialized = def.to_xml();
+        assert!(
+            serialized.contains("00# 00## 00### 02/* 02&lt;!-- 03*/ 03--&gt;"),
+            "{serialized}"
+        );
+        assert!(!serialized.contains("00### 00###"));
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap();
+        assert_eq!(reparsed, vec![def.clone()]);
+
+        def.comment_line = Some("//".to_string());
+        def.comment_start = Some("<#".to_string());
+        def.comment_end = Some("#>".to_string());
+        let edited = def.to_xml();
+        assert!(
+            edited.contains("00// 00## 00### 02&lt;# 02&lt;!-- 03#&gt; 03--&gt;"),
+            "{edited}"
+        );
+        let reparsed = UdlDef::parse_strict(&edited).unwrap();
+        assert_eq!(reparsed[0].comment_line.as_deref(), Some("//"));
+        assert_eq!(reparsed[0].to_xml(), edited);
+    }
+
+    #[test]
+    fn unresolved_entity_references_survive_roundtrip() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Entities" ext="ent" customLang="&foo;">
+        <Settings>
+            <Global caseIgnored="no" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00&amp; 02&lt;&lt; 03&gt;&gt;</Keywords>
+            <Keywords name="Keywords1">a &foo; b &amp; c</Keywords>
+            <Keywords name="Keywords2" customKeywords="&bar;">x</Keywords>
+        </KeywordLists>
+        <Styles />
+    </UserLang>
+</NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("&"));
+        let keywords = def.keyword_class("Keywords1").unwrap();
+        assert!(keywords.contains(&encode_entity_ref("foo")), "{keywords:?}");
+        assert!(!keywords.contains("&foo;"));
+        let serialized = def.to_xml();
+        assert!(serialized.contains("a &foo; b &amp; c"), "{serialized}");
+        assert!(!serialized.contains("&amp;foo;"), "{serialized}");
+        assert!(serialized.contains("customLang=\"&foo;\""), "{serialized}");
+        assert!(
+            serialized.contains("customKeywords=\"&bar;\""),
+            "{serialized}"
+        );
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap();
+        assert_eq!(reparsed, vec![def]);
+    }
+
+    #[test]
+    fn parse_strict_rejects_outside_text_and_invalid_attributes() {
+        let body = "<NotepadPlus><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>";
+        for bad in [
+            format!("junk{body}"),
+            format!("{body}junk"),
+            format!("<!---->junk{body}"),
+            "<NotepadPlus dup=\"1\" dup=\"2\"><UserLang name=\"X\" ext=\"x\" /></NotepadPlus>"
+                .to_string(),
+            "<NotepadPlus><UserLang name=X ext=\"x\" /></NotepadPlus>".to_string(),
+            "<NotepadPlus><UserLang name=\"X\" ext /></NotepadPlus>".to_string(),
+        ] {
+            assert!(
+                matches!(UdlDef::parse_strict(&bad), Err(UdlError::InvalidXml(_))),
+                "expected InvalidXml for {bad:?}"
+            );
+        }
+        // Whitespace and leading/trailing comments stay valid.
+        let good = format!("\n  <!-- header -->\n{body}\n<!-- footer -->\n");
+        assert!(matches!(UdlDef::parse_strict(&good), Ok(defs) if defs.len() == 1));
+    }
+
+    #[test]
+    fn export_writes_chosen_destination_and_validates_destination() {
+        let dir = temp_dir("export-path");
+        let mut def = UdlDef::parse(SAMPLE)[0].clone();
+        def.name = "../../Traversal Name".to_string();
+        let default_name = UdlTable::export_file_name(&def.name);
+        assert_eq!(
+            Path::new(&default_name).components().count(),
+            1,
+            "default export name must be a single safe component: {default_name}"
+        );
+        assert!(!default_name.contains('/') && !default_name.contains('\\'));
+        let out_dir = dir.join("chosen");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let dest = out_dir.join("custom.xml");
+        UdlTable::export_udl(&def, &dest).unwrap();
+        assert!(dest.exists());
+        let exported = UdlDef::parse_strict(&std::fs::read_to_string(&dest).unwrap()).unwrap();
+        assert_eq!(exported[0].name, def.name);
+        assert!(!dir.join("udl").exists());
+        assert!(matches!(
+            UdlTable::export_udl(&def, Path::new("")),
+            Err(UdlError::Io(_))
+        ));
+        assert!(matches!(
+            UdlTable::export_udl(&def, Path::new("..")),
+            Err(UdlError::Io(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_keyword_class_removes_orphaned_element_and_attributes() {
+        let xml = r#"<NotepadPlus>
+    <UserLang name="Cleared" ext="clr">
+        <KeywordLists>
+            <Keywords name="Comments">00#</Keywords>
+            <Keywords name="Keywords1" customKeywords="keep">one</Keywords>
+            <Keywords name="Keywords2" customKeywords="two">two</Keywords>
+        </KeywordLists>
+    </UserLang>
+</NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        def.set_keyword_class("Keywords1", "   ");
+        assert_eq!(def.keyword_class("Keywords1"), None);
+        assert_eq!(def.keyword_class("Keywords2"), Some("two"));
+        let serialized = def.to_xml();
+        assert!(!serialized.contains("name=\"Keywords1\""), "{serialized}");
+        assert!(!serialized.contains("keep"), "{serialized}");
+        assert!(serialized.contains("name=\"Keywords2\" customKeywords=\"two\">two</Keywords>"));
+        let reparsed = UdlDef::parse_strict(&serialized).unwrap().remove(0);
+        assert_eq!(reparsed.keyword_class("Keywords1"), None);
+        assert_eq!(reparsed.keyword_class("Keywords2"), Some("two"));
     }
 
     #[test]
