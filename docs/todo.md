@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 8a945e120247bb73b413f621e5424815c07eb1e3 -->
+<!-- hash: 65d62e3a39a51cfbc1eae146e7607b12660974af -->
 
 ## todo
 
@@ -12,13 +12,10 @@
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
-- [ ] `  #114.058` PDF 印刷の CFF/CFF2 フォント埋め込み対応
-- [ ] `  #114.059` Markdown 数式の TeX/KaTeX 互換残差を改善
-- [ ] `  #114.067` レビュー修正: リモート store/PBSZ-PROT/known_hosts/principal/zeroize
 - [ ] `  #114.069` エディタの行番号ラベルを実測シェイピングしてガター最大幅に反映
 - [ ] `  #114.070` UDL マネージャ UI で Operators/Numbers/Delimiters/Prefix を編集可能にする
+- [ ] `  #114.071` レビュー修正: PDF fsType No subsetting の尊重
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `#115.1.058` Markdown ソースレクサー残差（インデントコード・複数行 HTML タグ）対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -550,6 +547,10 @@
   > リモートストリーミングダウンロードを main へ統合 commit: e6a6914
 - [x] `  #114.057` UDL XML の未モデル要素・属性を保存時に保持
   > UDL XML 未モデル要素保持を main へ統合 commit: c0f547b
+- [x] `  #114.058` PDF 印刷の CFF/CFF2 フォント埋め込み対応
+  > PDF CFF/CFF2 埋め込み対応を main へ統合 commit: 0c26c46
+- [x] `  #114.059` Markdown 数式の TeX/KaTeX 互換残差を改善
+  > Markdown 数式 TeX/KaTeX 正規化を main へ統合 commit: d25dffc
 - [x] `  #114.060` UDL の未モデル要素（Operators/Numbers/Delimiters 等）を解釈へ反映
   > UDL の Operators/Numbers/Delimiters/Prefix 解釈を main へ統合 commit: ebdeb3f
 - [x] `  #114.061` 検索正規表現の branch reset (?|...) と条件付き再帰対応を調査・実装
@@ -564,6 +565,8 @@
   > エディタレビュー修正を main へ統合 commit: ed4c58d
 - [x] `  #114.066` レビュー修正: UDL Comments/エンティティ/strict パース等
   > UDL レビュー修正を main へ統合 commit: be614e3
+- [x] `  #114.067` レビュー修正: リモート store/PBSZ-PROT/known_hosts/principal/zeroize
+  > リモートのレビュー修正を main へ統合 commit: 699a353
 - [x] `  #114.068` レビュー修正: Tcl {::expand} 回帰と README Verilog 記述
   > Tcl {::expand} 修正と README Verilog 同期を main へ統合 commit: f40b93e
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
@@ -694,6 +697,8 @@
   > VB keywords2〜4 対応を main へ統合 commit: 958b36a
 - [x] `#115.1.057` Markdown ソースレクサーの色分けを拡充
   > Markdown ソースレクサー拡充を main へ統合 commit: ce67963
+- [x] `#115.1.058` Markdown ソースレクサー残差（インデントコード・複数行 HTML タグ）対応
+  > Markdown ソース残差対応を main へ統合 commit: f6ea7ed
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
