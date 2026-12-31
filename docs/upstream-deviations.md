@@ -64,12 +64,16 @@
   設定フォント名・スタイルをシステムの TrueType/CFF フォント（`fontdb` で探索、
   内蔵 SFNT パーサーで解析）として埋め込む。TrueType は `/Type0` + `/CIDFontType2`
   + `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`（テキストは
-  グリフ ID）。CFF1 はフォント全体を `/Type0` + `/CIDFontType0` + `/FontFile3` で
-  埋め込み、CID-keyed CFF は `/Subtype /CIDFontType0C` と CFF charset の CID
+  グリフ ID）。CFF1 は `/Type0` + `/CIDFontType0` + `/FontFile3` で埋め込み、
+  CID-keyed CFF は `/Subtype /CIDFontType0C` と CFF charset の CID
   （テキストコード・`/W`・`/ToUnicode` も CID）および一致する `/CIDSystemInfo`、
   name-keyed CFF は OTTO へ正規化した `/Subtype /OpenType`（CID = グリフ ID、
-  PDF 1.6。必要な場合だけヘッダーを 1.6 に上げる）を使う。CFF1 はサブセットせず
-  全体を埋め込む。OS/2 `fsType` の No subsetting（bit 8 / `0x0100`）が立つフォントは
+  PDF 1.6。必要な場合だけヘッダーを 1.6 に上げる）を使う。CFF1 は限定サブセット
+  （全グリフ ID/CID スロットを維持し、未使用グリフの Type 2 charstring だけを
+  `endchar` に置換。charset・FDSelect・Strings・Private/Subrs は保持）を試み、
+  name-keyed で使用 charstring が subr 呼び出し・hintmask・escaped operator・
+  `seac` を含む場合や非縮小時は全体を埋め込む（サブセット時は 6 文字タグ+`+`）。
+  OS/2 `fsType` の No subsetting（bit 8 / `0x0100`）が立つフォントは
   TrueType のサブセット処理と可変フォントの変動テーブル除去をスキップし、元フォント
   全体（可変テーブル含む）をサブセットタグなしで埋め込む。TTC（`ttcf`）は選択フェイス
   （`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み可能フェイス）のテーブル
@@ -246,7 +250,7 @@
   `/FontFile2` は使用グリフ（`.notdef`・複合グリフの構成要素を再帰的に含む）だけを
   残した TrueType サブセット（グリフ ID 維持、`post` 形式3、可能なら短縮 `loca`、
   6 文字サブセットタグ+`+`）を生成し、失敗時はフォント全体へフォールバックする。
-  CFF1 はフォント全体を `/CIDFontType0` + `/FontFile3` で埋め込み、CID-keyed CFF は
+  CFF1 は `/CIDFontType0` + `/FontFile3` で埋め込み、CID-keyed CFF は
   `/Subtype /CIDFontType0C` と CFF charset の CID（テキストコード・`/W`・
   `/ToUnicode` も CID）および一致する `/CIDSystemInfo`、name-keyed CFF は OTTO へ
   正規化した `/Subtype /OpenType`（CID = グリフ ID、PDF 1.6。必要な場合だけヘッダー
@@ -255,8 +259,13 @@
   検証し、supplement は非負整数（`u32`）のみ受理する。DICT は長さ 4 KiB・エントリ数
   1024 件を上限とし、Top DICT と FDArray 各 Font DICT の内容および Private
   (op 18) の size/offset が CFF 内に収まることを検証する。負値など範囲外や不正
-  オフセットは CFF 埋め込みを拒否してフォールバックする。CFF1 はサブセットせず
-  全体を埋め込む。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
+  オフセットは CFF 埋め込みを拒否してフォールバックする。CFF1 サブセットはグリフ
+  ID/CID スロットを維持したまま未使用 charstring を `endchar` に置換し、charset・
+  FDSelect・Strings・Private DICT（参照される Local Subrs INDEX を含む）は元の
+  内容を保持する。CID-keyed は構造を検証できて縮小する場合に適用し、name-keyed は
+  使用 charstring が subr 呼び出し・hintmask・escaped operator・`seac` を含まない
+  自己完結したものに限る（条件を満たさない場合や非縮小時は全体埋め込みへフォール
+  バック）。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
   できない場合は埋め込みを許可せず fail-closed とし（読み取れる fsType の
   No subsetting ビットは保持する）、埋め込み時は `fsType` の
   No subsetting（bit 8 / `0x0100`）が立つフォントは、TrueType のサブセット処理と
@@ -299,10 +308,14 @@
   （ascent 0.88em / descent 0.12em / line gap 0.2em）を使う。残差は、実際の
   Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
   こと、メトリクスを読めないフォントでは行送りが Type0 標準メトリクスになること、
-  CFF1 と `fsType` No subsetting のフォントはサブセットせずフォント全体を
-  埋め込むためファイルが大きくなること、TTC は選択フェイスを抽出して埋め込み
-  TTC コンテナ自体は埋め込まないこと、name-keyed CFF は OTTO へ正規化すること、
-  CFF2・可変 CFF は No subsetting でも埋め込み不可でフォールバックすること
+  CFF1 は限定サブセット（未使用 charstring の `endchar` 置換のみで、グリフスロット・
+  charset・FDSelect・Strings・Private/Subrs は保持）のため CID-keyed でも未使用
+  グリフ分以外の索引・サブルーチンは残ること、name-keyed で使用 charstring が subr・
+  hintmask・escaped operator・`seac` を含む場合や非縮小、`fsType` No subsetting の
+  フォントはフォント全体を埋め込むためファイルが大きくなること、TTC は選択フェイスを
+  抽出して埋め込み TTC コンテナ自体は埋め込まないこと、name-keyed CFF は OTTO へ
+  正規化すること、CFF2・可変 CFF は No subsetting でも埋め込み不可でフォールバック
+  すること
 ```
 
 ## 検索 / Find in Files
