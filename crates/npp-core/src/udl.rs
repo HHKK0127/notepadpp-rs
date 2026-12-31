@@ -1289,6 +1289,58 @@ impl UdlDef {
         }
     }
 
+    /// Upstream `<WordsStyle nesting="...">` bit mask for a style name.
+    ///
+    /// The value is read from the preserved style attributes, so editing and
+    /// rewriting the XML keeps it intact. Unset or unrecognised values yield
+    /// `0` (no nesting, matching the old lexer behaviour).
+    pub fn style_nesting_mask(&self, style_name: &str) -> u32 {
+        let normalized = style_name.to_ascii_uppercase();
+        let matches_name = |candidate: &str| {
+            let candidate = candidate.to_ascii_uppercase();
+            if candidate == normalized {
+                return true;
+            }
+            match normalized.as_str() {
+                "COMMENTS" => matches!(
+                    candidate.as_str(),
+                    "COMMENT" | "COMMENT BLOCK" | "BLOCK COMMENTS"
+                ),
+                "LINE COMMENTS" => matches!(candidate.as_str(), "LINE COMMENT" | "COMMENT LINE"),
+                name if name.starts_with("DELIMITERS") => {
+                    let suffix = &name["DELIMITERS".len()..];
+                    candidate == format!("DELIMITER{suffix}")
+                        || candidate == format!("DELIMINER{suffix}")
+                }
+                _ => false,
+            }
+        };
+        let Some(entry) = self
+            .preserved_xml
+            .style_attrs
+            .iter()
+            .find(|entry| matches_name(&entry.name))
+        else {
+            return 0;
+        };
+        let Some(attr) = entry
+            .attrs
+            .iter()
+            .find(|attr| attr.name.eq_ignore_ascii_case("nesting"))
+        else {
+            return 0;
+        };
+        let value = attr.value.trim();
+        if let Some(hex) = value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+        {
+            u32::from_str_radix(hex, 16).unwrap_or(0)
+        } else {
+            value.parse::<u32>().unwrap_or(0)
+        }
+    }
+
     /// Parsed rules for the eight delimiter groups (`00`…`23` codes), with
     /// model escapes decoded.
     pub fn delimiter_specs(&self) -> [UdlDelimiterSpec; 8] {

@@ -52,10 +52,14 @@ pub(in crate::lexer) fn match_udl_multipart_keyword(
     start: usize,
     rules: &UdlLexerRules,
     ignore_case: bool,
+    keyword_mask: u32,
 ) -> Option<(usize, TokenKind)> {
     let n = chars.len();
     let mut best: Option<(usize, TokenKind)> = None;
     for keyword in &rules.multipart_keywords {
+        if keyword_mask & super::udl_keyword_mask(keyword.keyword_index) == 0 {
+            continue;
+        }
         let Some(first) = keyword.parts.first() else {
             continue;
         };
@@ -567,6 +571,9 @@ impl Lexer {
         line: &str,
         mut state: LexState,
     ) -> (Vec<Token>, LexState) {
+        if self.udl_rules.is_some() {
+            return self.tokenize_udl(line, state);
+        }
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
         let initial_in_string = state.in_string;
@@ -1655,8 +1662,13 @@ impl Lexer {
             if is_ident_start(c) || dot_ident_start {
                 if let Some(rules) = self.udl_rules.as_deref()
                     && !rules.multipart_keywords.is_empty()
-                    && let Some((end, kind)) =
-                        match_udl_multipart_keyword(&chars, i, rules, self.case_ignored)
+                    && let Some((end, kind)) = match_udl_multipart_keyword(
+                        &chars,
+                        i,
+                        rules,
+                        self.case_ignored,
+                        super::UDL_ALL_KEYWORDS_MASK,
+                    )
                 {
                     tokens.push(Token::new(i, end, kind));
                     prev_value = false;

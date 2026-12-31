@@ -1,0 +1,753 @@
+//! User Defined Language lexer (upstream `LexUser.cxx` compatible subset).
+//!
+//! Extends the original line-based UDL tokenizer with LexUser's nesting stack:
+//! `<WordsStyle name="DELIMITERSn" nesting="...">`, `COMMENTS` and
+//! `LINE COMMENTS` nesting masks control which delimiters, comments,
+//! keywords, operators and numbers are recognised inside them, and nested
+//! delimiters/comments push frames that return to the enclosing state when
+//! closed. Numbers follow LexUser's `IsNumber` state machine (including
+//! negative prefixes, extras/suffix combinations and boundary checks).
+
+use super::code::{match_udl_delimiter_open, match_udl_multipart_keyword, match_udl_token};
+use super::*;
+
+/// Upstream LexUser `IsNumber` scanner for UDL numeric literals.
+impl Lexer {
+    pub(in crate::lexer) fn tokenize_udl(
+        &self,
+        line: &str,
+        mut state: LexState,
+    ) -> (Vec<Token>, LexState) {
+        let Some(rules) = self.udl_rules.as_deref() else {
+            return (Vec::new(), state);
+        };
+        let chars: Vec<char> = line.chars().collect();
+        let n = chars.len();
+
+        // Backwards compatibility with callers that only set the legacy
+        // `udl_delimiter` / `in_block_comment` fields.
+        if state.udl_frames.is_empty() {
+            if let Some(group) = state.udl_delimiter {
+                state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+            }
+            if state.in_block_comment {
+                state.udl_frames.push(UdlNestedFrame::Comment);
+            }
+        }
+
+        if n == 0 {
+            if let Some(UdlNestedFrame::Delimiter(group)) = state.udl_frames.last().copied()
+                && rules
+                    .delimiters
+                    .get((group as usize).saturating_sub(1))
+                    .is_some_and(|rule| rule.close_at_eol)
+            {
+                state.udl_frames.pop();
+            }
+            self.sync_udl_state(&mut state);
+            return (Vec::new(), state);
+        }
+
+        let mut tokens = Vec::new();
+        let mut i = 0usize;
+        while i < n {
+            let Some(frame) = state.udl_frames.last().copied() else {
+                i = self.step_udl_code(&chars, i, rules, &mut state, &mut tokens);
+                continue;
+            };
+            match frame {
+                UdlNestedFrame::Delimiter(group) => {
+                    let Some(rule) = rules.delimiters.get((group as usize).saturating_sub(1))
+                    else {
+                        state.udl_frames.pop();
+                        continue;
+                    };
+                    let kind = TokenKind::Delimiter(group);
+                    // First, check escape sequence (skip escape + one char).
+                    if let Some(len) = match_udl_token(&rule.escape, &chars, i, self.case_ignored) {
+                        let end = (i + len + 1).min(n);
+                        push_udl_token(&mut tokens, i, end, kind);
+                        i = end;
+                        continue;
+                    }
+                    // Second, check end of the current delimiter.
+                    if let Some(len) = match_udl_token(&rule.close, &chars, i, self.case_ignored) {
+                        let end = (i + len).min(n);
+                        push_udl_token(&mut tokens, i, end, kind);
+                        state.udl_frames.pop();
+                        i = end;
+                        continue;
+                    }
+                    // Third, check nested lexer constructs allowed by the
+                    // style's upstream `nesting` mask.
+                    if let Some(len) = self.udl_nested_step(
+                        &chars,
+                        i,
+                        rule.nesting,
+                        kind,
+                        rules,
+                        &mut state,
+                        &mut tokens,
+                    ) {
+                        i += len;
+                        continue;
+                    }
+                    push_udl_token(&mut tokens, i, i + 1, kind);
+                    i += 1;
+                }
+                UdlNestedFrame::Comment => {
+                    let kind = TokenKind::Comment;
+                    if let Some(close) = self.comment_end.as_deref()
+                        && !close.is_empty()
+                        && starts_with(&chars, i, close)
+                    {
+                        let end = (i + close.chars().count()).min(n);
+                        push_udl_token(&mut tokens, i, end, kind);
+                        state.udl_frames.pop();
+                        i = end;
+                        continue;
+                    }
+                    if let Some(len) = self.udl_nested_step(
+                        &chars,
+                        i,
+                        rules.comment_nesting,
+                        kind,
+                        rules,
+                        &mut state,
+                        &mut tokens,
+                    ) {
+                        i += len;
+                        continue;
+                    }
+                    push_udl_token(&mut tokens, i, i + 1, kind);
+                    i += 1;
+                }
+                UdlNestedFrame::LineComment => {
+                    let kind = TokenKind::CommentLine;
+                    if let Some(len) = self.udl_nested_step(
+                        &chars,
+                        i,
+                        rules.line_comment_nesting,
+                        kind,
+                        rules,
+                        &mut state,
+                        &mut tokens,
+                    ) {
+                        i += len;
+                        continue;
+                    }
+                    push_udl_token(&mut tokens, i, i + 1, kind);
+                    i += 1;
+                }
+            }
+        }
+
+        // Line comments end at end of line, together with anything nested in
+        // them. Delimiters configured with `((EOL))` close at line end too.
+        if let Some(pos) = state
+            .udl_frames
+            .iter()
+            .position(|frame| matches!(frame, UdlNestedFrame::LineComment))
+        {
+            state.udl_frames.truncate(pos);
+        }
+        while let Some(UdlNestedFrame::Delimiter(group)) = state.udl_frames.last().copied() {
+            if rules
+                .delimiters
+                .get((group as usize).saturating_sub(1))
+                .is_some_and(|rule| rule.close_at_eol)
+            {
+                state.udl_frames.pop();
+            } else {
+                break;
+            }
+        }
+        self.sync_udl_state(&mut state);
+        (tokens, state)
+    }
+
+    fn sync_udl_state(&self, state: &mut LexState) {
+        state.udl_delimiter = state.udl_frames.iter().rev().find_map(|frame| match frame {
+            UdlNestedFrame::Delimiter(group) => Some(*group),
+            _ => None,
+        });
+        state.in_block_comment = state
+            .udl_frames
+            .iter()
+            .any(|frame| matches!(frame, UdlNestedFrame::Comment));
+    }
+
+    /// One tokenization step in normal UDL code (no enclosing frame).
+    fn step_udl_code(
+        &self,
+        chars: &[char],
+        i: usize,
+        rules: &UdlLexerRules,
+        state: &mut LexState,
+        tokens: &mut Vec<Token>,
+    ) -> usize {
+        let n = chars.len();
+        let c = chars[i];
+        if is_udl_whitespace(c) {
+            return i + 1;
+        }
+
+        // Upstream `SCE_USER_STYLE_IDENTIFIER` checks IsNumber before anything
+        // else (simple digits are numbers even without configured rules).
+        if let Some(end) = self.scan_udl_number(rules, chars, i) {
+            push_udl_token(tokens, i, end, TokenKind::Number);
+            return end;
+        }
+
+        // Block comment open.
+        if let Some(open) = self.comment_start.as_deref()
+            && !open.is_empty()
+            && starts_with(chars, i, open)
+        {
+            let end = (i + open.chars().count()).min(n);
+            push_udl_token(tokens, i, end, TokenKind::Comment);
+            state.udl_frames.push(UdlNestedFrame::Comment);
+            return end;
+        }
+        // Line comment open (respecting forcePureLC).
+        if let Some(open) = self.comment_line.as_deref()
+            && !open.is_empty()
+            && self.udl_line_comment_allowed(chars, i)
+            && starts_with(chars, i, open)
+        {
+            let end = (i + open.chars().count()).min(n);
+            push_udl_token(tokens, i, end, TokenKind::CommentLine);
+            state.udl_frames.push(UdlNestedFrame::LineComment);
+            return end;
+        }
+        // Delimiter open (longest matching group).
+        if let Some((index, len)) =
+            match_udl_delimiter_open(chars, i, &rules.delimiters, self.case_ignored)
+        {
+            let end = (i + len).min(n);
+            let group = (index + 1) as u8;
+            push_udl_token(tokens, i, end, TokenKind::Delimiter(group));
+            state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+            return end;
+        }
+
+        // Identifiers, multipart keywords and single-word keywords.
+        if is_ident_start(c) {
+            if let Some((end, kind)) = match_udl_multipart_keyword(
+                chars,
+                i,
+                rules,
+                self.case_ignored,
+                UDL_ALL_KEYWORDS_MASK,
+            ) {
+                push_udl_token(tokens, i, end, kind);
+                return end;
+            }
+            let mut j = i + 1;
+            while j < n && is_ident_continue(chars[j]) {
+                j += 1;
+            }
+            let word: String = chars[i..j].iter().collect();
+            if let Some(kind) = self.udl_keyword_kind_for_word(&word, UDL_ALL_KEYWORDS_MASK) {
+                push_udl_token(tokens, i, j, kind);
+            }
+            return j;
+        }
+
+        // Operators.
+        if let Some(len) = match_udl_token(&rules.operators, chars, i, self.case_ignored) {
+            let end = (i + len).min(n);
+            push_udl_token(tokens, i, end, TokenKind::Operator);
+            return end;
+        }
+        i + 1
+    }
+
+    /// Recognize one nested construct inside a delimiter/comment frame.
+    #[allow(clippy::too_many_arguments)]
+    fn udl_nested_step(
+        &self,
+        chars: &[char],
+        pos: usize,
+        mask: u32,
+        outer_kind: TokenKind,
+        rules: &UdlLexerRules,
+        state: &mut LexState,
+        tokens: &mut Vec<Token>,
+    ) -> Option<usize> {
+        let n = chars.len();
+        if mask == 0 {
+            return None;
+        }
+
+        // Nested delimiter open (longest matching enabled group).
+        let mut best: Option<(usize, usize)> = None;
+        for (index, rule) in rules.delimiters.iter().enumerate() {
+            if mask & udl_delimiter_mask(index) == 0 || rule.is_empty() {
+                continue;
+            }
+            if let Some(len) = match_udl_token(&rule.open, chars, pos, self.case_ignored)
+                && best.is_none_or(|(_, best_len)| len > best_len)
+            {
+                best = Some((index, len));
+            }
+        }
+        if let Some((index, len)) = best {
+            let end = (pos + len).min(n);
+            let group = (index + 1) as u8;
+            push_udl_token(tokens, pos, end, TokenKind::Delimiter(group));
+            state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+            return Some(end - pos);
+        }
+
+        // Nested block comment.
+        if mask & UDL_MASK_COMMENT != 0
+            && let Some(open) = self.comment_start.as_deref()
+            && !open.is_empty()
+            && starts_with(chars, pos, open)
+        {
+            let end = (pos + open.chars().count()).min(n);
+            push_udl_token(tokens, pos, end, TokenKind::Comment);
+            state.udl_frames.push(UdlNestedFrame::Comment);
+            return Some(end - pos);
+        }
+        // Nested line comment.
+        if mask & UDL_MASK_COMMENT_LINE != 0
+            && self.udl_line_comment_allowed(chars, pos)
+            && let Some(open) = self.comment_line.as_deref()
+            && !open.is_empty()
+            && starts_with(chars, pos, open)
+        {
+            let end = (pos + open.chars().count()).min(n);
+            push_udl_token(tokens, pos, end, TokenKind::CommentLine);
+            state.udl_frames.push(UdlNestedFrame::LineComment);
+            return Some(end - pos);
+        }
+
+        // Nested keywords (multipart and single part).
+        if mask & UDL_ALL_KEYWORDS_MASK != 0
+            && let Some((end, kind)) = self.match_udl_keyword_in_frame(chars, pos, mask, rules)
+        {
+            push_udl_token(tokens, pos, end, kind);
+            return Some(end - pos);
+        }
+
+        // Nested operators (upstream recolors them as the enclosing state).
+        if mask & (UDL_MASK_OPERATORS1 | UDL_MASK_OPERATORS2) != 0
+            && let Some(len) = match_udl_token(&rules.operators, chars, pos, self.case_ignored)
+        {
+            let end = (pos + len).min(n);
+            push_udl_token(tokens, pos, end, outer_kind);
+            return Some(end - pos);
+        }
+
+        // Nested numbers (also kept in the enclosing state's style).
+        if mask & UDL_MASK_NUMBERS != 0
+            && let Some(end) = self.scan_udl_number(rules, chars, pos)
+        {
+            push_udl_token(tokens, pos, end, outer_kind);
+            return Some(end - pos);
+        }
+        None
+    }
+
+    fn match_udl_keyword_in_frame(
+        &self,
+        chars: &[char],
+        pos: usize,
+        mask: u32,
+        rules: &UdlLexerRules,
+    ) -> Option<(usize, TokenKind)> {
+        let n = chars.len();
+        if pos > 0 && is_ident_continue(chars[pos - 1]) && is_ident_continue(chars[pos]) {
+            return None;
+        }
+        if let Some(found) = match_udl_multipart_keyword(chars, pos, rules, self.case_ignored, mask)
+        {
+            return Some(found);
+        }
+        if !is_ident_start(chars[pos]) {
+            return None;
+        }
+        let mut j = pos + 1;
+        while j < n && is_ident_continue(chars[j]) {
+            j += 1;
+        }
+        let word: String = chars[pos..j].iter().collect();
+        self.udl_keyword_kind_for_word(&word, mask)
+            .map(|kind| (j, kind))
+    }
+
+    /// Keyword lookup restricted to the classes enabled by `keyword_mask`.
+    fn udl_keyword_kind_for_word(&self, word: &str, keyword_mask: u32) -> Option<TokenKind> {
+        let lookup = if self.case_ignored {
+            word.to_ascii_lowercase()
+        } else {
+            word.to_string()
+        };
+        let sets = [
+            &self.keywords,
+            &self.keywords2,
+            &self.types,
+            &self.types2,
+            &self.types3,
+            &self.types4,
+            &self.types5,
+            &self.types6,
+        ];
+        for (index, set) in sets.iter().enumerate() {
+            if keyword_mask & udl_keyword_mask(index) == 0 {
+                continue;
+            }
+            if set.contains(&lookup) {
+                return Some(udl_keyword_kind(index));
+            }
+        }
+        let rules = self.udl_rules.as_deref()?;
+        for (index, set) in sets.iter().enumerate() {
+            if keyword_mask & udl_keyword_mask(index) == 0 || !rules.keyword_prefix[index] {
+                continue;
+            }
+            if set
+                .iter()
+                .any(|keyword| lookup.starts_with(keyword.as_str()))
+            {
+                return Some(udl_keyword_kind(index));
+            }
+        }
+        None
+    }
+
+    /// Upstream LexUser `IsNumber` state machine.
+    fn scan_udl_number(
+        &self,
+        rules: &UdlLexerRules,
+        chars: &[char],
+        start: usize,
+    ) -> Option<usize> {
+        let number_rules = &rules.numbers;
+        let n = chars.len();
+        if start >= n {
+            return None;
+        }
+        let at = |offset: isize| -> char {
+            let index = start as isize + offset;
+            if index < 0 || index >= n as isize {
+                '\0'
+            } else {
+                chars[index as usize]
+            }
+        };
+        let is_digit = |ch: char| ch.is_ascii_digit();
+        let sep_allows = |ch: char| match number_rules.decimal_separator {
+            1 => ch == ',',
+            2 => ch == '.' || ch == ',',
+            _ => ch == '.',
+        };
+
+        let mut offset: usize = 0;
+        let mut has_dot = false;
+        let mut has_prefix1 = false;
+        let mut has_prefix2 = false;
+        let mut has_suffix1 = false;
+        let mut has_suffix2 = false;
+        let mut has_extras2 = false;
+        let mut has_range = false;
+        let mut has_exp = false;
+        let mut previous_was_range = false;
+
+        let first = at(0);
+        if sep_allows(first) && is_digit(at(1)) {
+            has_dot = true;
+            offset = 2;
+        } else {
+            // Prefix 2 (with upstream negative prefix list `-<token>`).
+            if let Some(len) =
+                match_udl_number_affix(&number_rules.prefix2, chars, start, self.case_ignored)
+            {
+                let after = start + len;
+                if let Some(skip) =
+                    match_udl_token(&number_rules.extras1, chars, after, self.case_ignored)
+                {
+                    offset += len + skip;
+                    has_prefix2 = true;
+                    has_exp = true;
+                } else if is_digit(at(len as isize)) {
+                    offset += len + 1;
+                    has_prefix2 = true;
+                    has_exp = true;
+                }
+            }
+            if !has_prefix2
+                && let Some(len) =
+                    match_udl_number_affix(&number_rules.prefix1, chars, start, self.case_ignored)
+            {
+                if is_digit(at(len as isize)) {
+                    offset += len + 1;
+                    has_prefix1 = true;
+                    has_exp = true;
+                } else if let Some(skip) =
+                    match_udl_token(&number_rules.extras1, chars, start + len, self.case_ignored)
+                {
+                    // Keep the repository's existing `0xFF` support for
+                    // prefix1 followed by extras1 (upstream requires a
+                    // decimal digit directly after prefix1).
+                    offset += len + skip;
+                    has_prefix1 = true;
+                    has_exp = true;
+                }
+            }
+            if !has_prefix1
+                && !has_prefix2
+                && let Some(len) =
+                    match_udl_number_affix(&number_rules.extras2, chars, start, self.case_ignored)
+            {
+                offset += len;
+                has_extras2 = true;
+                has_exp = true;
+            }
+        }
+
+        if offset == 0 {
+            if is_digit(first) {
+                offset = 1;
+            } else if (first == '-' || first == '+') && is_digit(at(1)) && !is_digit(at(-1)) {
+                offset = 2;
+            }
+            if offset == 0 {
+                return None;
+            }
+        }
+
+        loop {
+            let next = at(offset as isize);
+            if is_udl_number_whitespace(next)
+                || self.udl_number_boundary(rules, chars, start + offset)
+            {
+                if has_extras2 && !has_suffix1 {
+                    return None;
+                }
+                return Some(start + offset);
+            }
+
+            if !has_range
+                && let Some(len) = match_udl_token(
+                    &number_rules.range,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                if has_extras2 && !has_suffix1 {
+                    return None;
+                }
+                offset += len;
+                has_suffix1 = false;
+                has_suffix2 = false;
+                has_dot = false;
+                has_range = true;
+                has_exp = false;
+                has_extras2 = false;
+                previous_was_range = true;
+                continue;
+            }
+
+            if has_suffix2 {
+                return None;
+            }
+
+            // The prefix directly after a range must be matched before the
+            // prefix1/prefix2 extras branches (otherwise extras1 would eat
+            // the first digit of e.g. `0x1A..0x1F`).
+            if previous_was_range {
+                if let Some(len) = match_udl_token(
+                    &number_rules.prefix2,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                ) {
+                    offset += len;
+                    has_exp = false;
+                    has_prefix2 = true;
+                    continue;
+                }
+                if let Some(len) = match_udl_token(
+                    &number_rules.prefix1,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                ) {
+                    offset += len;
+                    has_exp = false;
+                    has_prefix1 = true;
+                    continue;
+                }
+            }
+
+            if has_prefix2
+                && let Some(len) = match_udl_token(
+                    &number_rules.extras1,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                offset += len;
+                continue;
+            }
+            // Repository-compatible prefix1 + extras1 (see start check).
+            if has_prefix1
+                && !has_prefix2
+                && let Some(len) = match_udl_token(
+                    &number_rules.extras1,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                offset += len;
+                continue;
+            }
+
+            if !has_suffix1
+                && !has_prefix2
+                && let Some(len) = match_udl_token(
+                    &number_rules.suffix1,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                offset += len;
+                has_extras2 = false;
+                has_suffix1 = true;
+                continue;
+            }
+            if !has_suffix1
+                && !has_prefix1
+                && !has_prefix2
+                && let Some(len) = match_udl_token(
+                    &number_rules.extras2,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                offset += len;
+                has_extras2 = true;
+                has_exp = true;
+                continue;
+            }
+
+            if !has_suffix2
+                && let Some(len) = match_udl_token(
+                    &number_rules.suffix2,
+                    chars,
+                    start + offset,
+                    self.case_ignored,
+                )
+            {
+                offset += len;
+                has_suffix2 = true;
+                continue;
+            }
+
+            if is_digit(next) {
+                offset += 1;
+                continue;
+            }
+
+            if !has_dot
+                && sep_allows(next)
+                && is_digit(at(offset as isize + 1))
+                && (is_digit(at(offset as isize - 1)) || previous_was_range)
+            {
+                offset += 2;
+                has_dot = true;
+                continue;
+            }
+
+            if !has_exp && matches!(next, 'e' | 'E') && is_digit(at(offset as isize - 1)) {
+                let ch_next = at(offset as isize + 1);
+                let ch_next_next = at(offset as isize + 2);
+                let advance = if is_digit(ch_next) {
+                    1
+                } else if (ch_next == '+' || ch_next == '-') && is_digit(ch_next_next) {
+                    2
+                } else {
+                    0
+                };
+                if advance > 0 {
+                    offset += advance;
+                    has_prefix2 = false;
+                    has_dot = false;
+                    has_exp = true;
+                    continue;
+                }
+            }
+
+            // Preserve the previous line-based lexer behaviour for the
+            // non-active decimal separator (e.g. `3.5` with comma decimals
+            // yields the number token `3` instead of dropping the digits).
+            if (next == '.' || next == ',') && !sep_allows(next) && offset > 0 {
+                return Some(start + offset);
+            }
+            return None;
+        }
+    }
+
+    /// Upstream `fwEndVectors` boundary check used by `IsNumber`.
+    fn udl_number_boundary(&self, rules: &UdlLexerRules, chars: &[char], index: usize) -> bool {
+        let Some(&ch) = chars.get(index) else {
+            return true;
+        };
+        if is_udl_number_whitespace(ch) {
+            return true;
+        }
+        let starts = |tokens: &[String]| tokens.iter().any(|token| token.starts_with(ch));
+        if starts(&rules.operators) {
+            return true;
+        }
+        for marker in [
+            self.comment_line.as_deref(),
+            self.comment_start.as_deref(),
+            self.comment_end.as_deref(),
+        ] {
+            if marker.is_some_and(|value| value.starts_with(ch)) {
+                return true;
+            }
+        }
+        rules.delimiters.iter().any(|rule| starts(&rule.close))
+    }
+}
+
+fn is_udl_number_whitespace(ch: char) -> bool {
+    (ch as u32) <= 0x20
+}
+
+fn match_udl_number_affix(
+    tokens: &[String],
+    chars: &[char],
+    pos: usize,
+    ignore_case: bool,
+) -> Option<usize> {
+    if chars.get(pos) == Some(&'-') {
+        match_udl_token(tokens, chars, pos + 1, ignore_case).map(|len| len + 1)
+    } else {
+        match_udl_token(tokens, chars, pos, ignore_case)
+    }
+}
+
+fn push_udl_token(tokens: &mut Vec<Token>, start: usize, end: usize, kind: TokenKind) {
+    if end <= start {
+        return;
+    }
+    if let Some(last) = tokens.last_mut()
+        && last.kind == kind
+        && last.end == start
+    {
+        last.end = end;
+        return;
+    }
+    tokens.push(Token::new(start, end, kind));
+}

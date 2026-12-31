@@ -359,3 +359,229 @@ fn udl_force_pure_lc_controls_line_comment_position() {
     assert!(has_line_comment(&lexer, "  \t# indented"));
     assert!(!has_line_comment(&lexer, "code # trailing"));
 }
+
+#[test]
+fn udl_nested_delimiters_follow_style_nesting_masks() {
+    let xml = r#"<NotepadPlus><UserLang name="Nest" ext="nst">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 01\ 02] 03( 04\ 05)</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="DELIMITERS1" nesting="3" />
+                <WordsStyle name="DELIMITERS2" nesting="0" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let line = "[a (b [c] d) e]";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    let texts = |kind: TokenKind| -> String {
+        tokens
+            .iter()
+            .filter(|token| token.kind == kind)
+            .map(|token| line[token.start..token.end].to_string())
+            .collect()
+    };
+    assert_eq!(texts(TokenKind::Delimiter(1)), "[a  e]");
+    // Group 2 has nesting=0, so `(b [c] d)` is one delimiter body.
+    assert_eq!(texts(TokenKind::Delimiter(2)), "(b [c] d)");
+    assert_eq!(state.udl_delimiter, None);
+
+    // Nested delimiters carry across lines and unwind one frame at a time.
+    let (_, state) = lexer.tokenize_line("[a (b", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+    assert_eq!(state.udl_frames.len(), 2);
+    let line2 = "c) d] tail";
+    let (tokens, state) = lexer.tokenize_line(line2, state);
+    assert_eq!(state.udl_delimiter, None);
+    assert!(state.udl_frames.is_empty());
+    assert!(tokens.iter().any(|token| {
+        token.kind == TokenKind::Delimiter(2) && &line2[token.start..token.end] == "c)"
+    }));
+    assert!(tokens.iter().any(|token| {
+        token.kind == TokenKind::Delimiter(1) && &line2[token.start..token.end] == " d]"
+    }));
+}
+
+#[test]
+fn udl_nested_keywords_operators_numbers_and_comments() {
+    // Keywords1 (0x400) + Operators1 (0x1000000) + Numbers (0x4000000).
+    let mask = 0x5000400u32;
+    let xml = format!(
+        r#"<NotepadPlus><UserLang name="NestedTokens" ext="ntk">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Operators1">++ -&gt;</Keywords>
+                <Keywords name="Delimiters">00[ 01\ 02]</Keywords>
+                <Keywords name="Keywords1">foo alpha</Keywords>
+                <Keywords name="Keywords2">bar</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="COMMENTS" nesting="{mask}" />
+                <WordsStyle name="LINE COMMENTS" nesting="{mask}" />
+                <WordsStyle name="DELIMITERS1" nesting="{mask}" />
+            </Styles>
+        </UserLang></NotepadPlus>"#
+    );
+    let def = crate::udl::UdlDef::parse_strict(&xml).unwrap().remove(0);
+    assert_eq!(def.style_nesting_mask("DELIMITERS1"), mask);
+    assert_eq!(def.style_nesting_mask("COMMENTS"), mask);
+    let lexer = Lexer::for_udl(&def);
+
+    let line = "x [alpha 42 ++ foo] y";
+    let tokens = tokens_of(&lexer, line);
+    assert!(
+        tokens.contains(&(TokenKind::Keyword, "alpha".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Keyword, "foo".to_string())),
+        "{tokens:?}"
+    );
+    // Upstream LexUser keeps operators/numbers in the enclosing delimiter
+    // style even when their nesting bits are enabled.
+    assert!(!tokens.iter().any(|(kind, _)| *kind == TokenKind::Number));
+    assert!(!tokens.iter().any(|(kind, _)| *kind == TokenKind::Operator));
+
+    // Keywords outside the enabled class mask are not promoted.
+    let line = "x [bar] y";
+    let tokens = tokens_of(&lexer, line);
+    assert!(
+        !tokens.contains(&(TokenKind::Keyword2, "bar".to_string())),
+        "{tokens:?}"
+    );
+
+    // Block comment content also honors its nesting mask.
+    let line = "/* alpha 42 ++ */ beta";
+    let tokens = tokens_of(&lexer, line);
+    assert!(
+        tokens.contains(&(TokenKind::Keyword, "alpha".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|(kind, text)| *kind == TokenKind::Comment && text.contains("42 ++")),
+        "{tokens:?}"
+    );
+
+    // Line comment content honors its nesting mask too.
+    let tokens = tokens_of(&lexer, "// alpha 42 ++");
+    assert!(
+        tokens.contains(&(TokenKind::CommentLine, "// ".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Keyword, "alpha".to_string())),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_nested_block_comments_and_compound_groups() {
+    // Comments style nesting bit 0x100 enables nested block comments.
+    let xml = r#"<NotepadPlus><UserLang name="NestComment" ext="ncm">
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Keywords1">after inner</Keywords>
+                <Keywords name="Delimiters">03` 04\ 05((EOL `))</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="COMMENTS" nesting="256" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    // `/* outer /* inner */ tail` leaves the outer comment open.
+    let (tokens, state) = lexer.tokenize_line("/* outer /* inner */ tail", LexState::default());
+    assert!(state.in_block_comment, "{tokens:?}");
+    assert!(!tokens.iter().any(|token| token.kind == TokenKind::Keyword));
+    let (tokens, state) = lexer.tokenize_line("*/ after", state);
+    assert!(!state.in_block_comment);
+    assert!(
+        tokens.iter().any(|token| token.kind == TokenKind::Keyword),
+        "{tokens:?}"
+    );
+    let line2 = "*/ after";
+    assert!(tokens.iter().any(|token| {
+        token.kind == TokenKind::Keyword && &line2[token.start..token.end] == "after"
+    }));
+
+    // Compound SubGroup `((EOL `))` closes on the backtick or at EOL.
+    let line = "x `code` y";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::Delimiter(2)
+                && &line[token.start..token.end] == "`code`"),
+        "{tokens:?}"
+    );
+    let (tokens, state) = lexer.tokenize_line("x `open", LexState::default());
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::Delimiter(2)
+                && token.start == 2
+                && token.end == 7),
+        "{tokens:?}"
+    );
+    let tokens = tokens_of(&lexer, "plain");
+    assert!(tokens.is_empty(), "{tokens:?}");
+}
+
+#[test]
+fn udl_numbers_follow_lexuser_rules() {
+    let xml = r#"<NotepadPlus><UserLang name="NumbersCompat" ext="num">
+            <Settings><Global caseIgnored="no" decimalSeparator="0" /></Settings>
+            <KeywordLists>
+                <Keywords name="Operators1">+ -&gt; *</Keywords>
+                <Keywords name="Numbers, prefix1">0x</Keywords>
+                <Keywords name="Numbers, prefix2">$</Keywords>
+                <Keywords name="Numbers, extras1">0123456789abcdefABCDEF_</Keywords>
+                <Keywords name="Numbers, extras2">k</Keywords>
+                <Keywords name="Numbers, suffix1">u s</Keywords>
+                <Keywords name="Numbers, suffix2">l</Keywords>
+                <Keywords name="Numbers, range">..</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    for number in [
+        "0xFFu", "-0x1F", "$FF", "-$FF", "-12", "12+34", "1..0x2", "1ks", "1l",
+    ] {
+        let tokens = tokens_of(&lexer, number);
+        assert!(
+            tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+            "{number:?} -> {tokens:?}"
+        );
+    }
+    // `12abc` is not a number: upstream IsNumber rejects trailing text that
+    // is neither a boundary (whitespace/operator/comment/delimiter) nor part
+    // of the configured number grammar.
+    let tokens = tokens_of(&lexer, "12abc");
+    assert!(
+        !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+        "{tokens:?}"
+    );
+    // extras2 without suffix1 is rejected at the boundary.
+    let tokens = tokens_of(&lexer, "1k");
+    assert!(
+        !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+        "{tokens:?}"
+    );
+    // Anything after suffix2 other than a range boundary rejects the number.
+    let tokens = tokens_of(&lexer, "1l2");
+    assert!(
+        !tokens
+            .iter()
+            .any(|(kind, text)| *kind == TokenKind::Number && text.starts_with('1')),
+        "{tokens:?}"
+    );
+}

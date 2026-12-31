@@ -21,6 +21,7 @@ mod code;
 pub mod langs;
 mod perl;
 mod php;
+mod udl;
 
 /// Kind of a token, used to pick a colour from the style table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1527,6 +1528,21 @@ pub struct LexState {
     /// User Defined Language: active delimiter group index + 1 (`1`..=`8`),
     /// `None` outside a delimiter.
     pub udl_delimiter: Option<u8>,
+    /// User Defined Language: nested delimiter/comment stack, outermost first.
+    /// Carries LexUser nesting state across lines.
+    pub udl_frames: Vec<UdlNestedFrame>,
+}
+
+/// One active User Defined Language nesting frame (upstream LexUser state
+/// stack entry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdlNestedFrame {
+    /// Inside delimiter group `1`..=`8`.
+    Delimiter(u8),
+    /// Inside a block comment.
+    Comment,
+    /// Inside a line comment (cleared at end of line).
+    LineComment,
 }
 
 impl LexState {
@@ -1624,6 +1640,7 @@ impl LexState {
         self.markdown_list_indent = None;
         self.markdown_list_indent_stack.clear();
         self.udl_delimiter = None;
+        self.udl_frames.clear();
     }
 }
 
@@ -1788,6 +1805,8 @@ struct UdlDelimiterRule {
     escape: Vec<String>,
     close: Vec<String>,
     close_at_eol: bool,
+    /// Upstream `WordsStyle` `nesting` bit mask for this delimiter style.
+    nesting: u32,
 }
 
 impl UdlDelimiterRule {
@@ -1834,6 +1853,25 @@ impl UdlNumberRules {
     }
 }
 
+/// Upstream LexUser nesting bit masks (`SCE_USER_MASK_NESTING_*`).
+const UDL_MASK_DELIMITER1: u32 = 0x1;
+const UDL_MASK_COMMENT: u32 = 0x100;
+const UDL_MASK_COMMENT_LINE: u32 = 0x200;
+const UDL_ALL_KEYWORDS_MASK: u32 = 0x0003_FC00;
+const UDL_MASK_OPERATORS1: u32 = 0x100_0000;
+const UDL_MASK_OPERATORS2: u32 = 0x200_0000;
+const UDL_MASK_NUMBERS: u32 = 0x400_0000;
+
+/// Nesting mask bit for keyword class `index` (`0` = Keywords1).
+fn udl_keyword_mask(index: usize) -> u32 {
+    0x400 << index
+}
+
+/// Nesting mask bit for delimiter group `index` (`0` = Delimiters1).
+fn udl_delimiter_mask(index: usize) -> u32 {
+    UDL_MASK_DELIMITER1 << index
+}
+
 #[derive(Debug, Clone)]
 struct UdlMultipartKeyword {
     parts: Vec<String>,
@@ -1850,6 +1888,9 @@ struct UdlLexerRules {
     keyword_prefix: [bool; 8],
     force_pure_lc: u8,
     multipart_keywords: Vec<UdlMultipartKeyword>,
+    /// Upstream `WordsStyle` `nesting` masks for comments / line comments.
+    comment_nesting: u32,
+    line_comment_nesting: u32,
 }
 
 impl UdlLexerRules {
@@ -1860,6 +1901,7 @@ impl UdlLexerRules {
             escape: specs[index].escape.clone(),
             close: specs[index].close.clone(),
             close_at_eol: specs[index].close_at_eol,
+            nesting: udl.style_nesting_mask(&format!("DELIMITERS{}", index + 1)),
         });
         let mut operators = udl.operators1();
         operators.extend(udl.operators2());
@@ -1879,6 +1921,8 @@ impl UdlLexerRules {
             keyword_prefix: udl.keyword_prefix,
             force_pure_lc: udl.force_pure_lc,
             multipart_keywords: Vec::new(),
+            comment_nesting: udl.style_nesting_mask("COMMENTS"),
+            line_comment_nesting: udl.style_nesting_mask("LINE COMMENTS"),
         }
     }
 
