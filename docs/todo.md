@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 85bfa47fbb17d20109690b01352d7e6fd19f3869 -->
+<!-- hash: 8a945e120247bb73b413f621e5424815c07eb1e3 -->
 
 ## todo
 
@@ -15,8 +15,10 @@
 - [ ] `  #114.058` PDF 印刷の CFF/CFF2 フォント埋め込み対応
 - [ ] `  #114.059` Markdown 数式の TeX/KaTeX 互換残差を改善
 - [ ] `  #114.067` レビュー修正: リモート store/PBSZ-PROT/known_hosts/principal/zeroize
-- [ ] `  #114.068` レビュー修正: Tcl {::expand} 回帰と README Verilog 記述
+- [ ] `  #114.069` エディタの行番号ラベルを実測シェイピングしてガター最大幅に反映
+- [ ] `  #114.070` UDL マネージャ UI で Operators/Numbers/Delimiters/Prefix を編集可能にする
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
+- [ ] `#115.1.058` Markdown ソースレクサー残差（インデントコード・複数行 HTML タグ）対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
@@ -562,6 +564,8 @@
   > エディタレビュー修正を main へ統合 commit: ed4c58d
 - [x] `  #114.066` レビュー修正: UDL Comments/エンティティ/strict パース等
   > UDL レビュー修正を main へ統合 commit: be614e3
+- [x] `  #114.068` レビュー修正: Tcl {::expand} 回帰と README Verilog 記述
+  > Tcl {::expand} 修正と README Verilog 同期を main へ統合 commit: f40b93e
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
