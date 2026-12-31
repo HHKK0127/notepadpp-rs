@@ -62,10 +62,14 @@
   （テキストコード・`/W`・`/ToUnicode` も CID）および一致する `/CIDSystemInfo`、
   name-keyed CFF は OTTO へ正規化した `/Subtype /OpenType`（CID = グリフ ID、
   PDF 1.6。必要な場合だけヘッダーを 1.6 に上げる）を使う。CFF1 はサブセットせず
-  全体を埋め込む。TTC（`ttcf`）は選択フェイス（`fontdb` のフェイス番号、PostScript
-  名一致、先頭の埋め込み可能フェイス）のテーブルを絶対オフセットから standalone
-  SFNT へ抽出して同じ方式で埋め込み、TrueType 可変フォントは `fvar`/`gvar` 等の
-  変動テーブルを除いた既定インスタンスとして埋め込む。CFF2・可変 CFF・壊れた CFF、
+  全体を埋め込む。OS/2 `fsType` の No subsetting（bit 8 / `0x0100`）が立つフォントは
+  TrueType のサブセット処理と可変フォントの変動テーブル除去をスキップし、元フォント
+  全体（可変テーブル含む）をサブセットタグなしで埋め込む。TTC（`ttcf`）は選択フェイス
+  （`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み可能フェイス）のテーブル
+  を絶対オフセットから standalone SFNT へ抽出して同じ方式で埋め込む（TTC コンテナ自体は
+  埋め込まず、No subsetting 時は抽出フェイスの全テーブルを保持）。TrueType 可変フォントは
+  `fvar`/`gvar` 等の変動テーブルを除いた既定インスタンスとして埋め込み、No subsetting 時は
+  変動テーブルを保持する。CFF2・可変 CFF・壊れた CFF、
   埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や
   未収録グリフは安全にフォールバックし、本文は標準 CJK
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
@@ -232,10 +236,14 @@
   `/Subtype /CIDFontType0C` と CFF charset の CID（テキストコード・`/W`・
   `/ToUnicode` も CID）および一致する `/CIDSystemInfo`、name-keyed CFF は OTTO へ
   正規化した `/Subtype /OpenType`（CID = グリフ ID、PDF 1.6。必要な場合だけヘッダー
-  を 1.6 へ上げる）を使う。CFF1 はサブセットせず全体を埋め込む。TTC は選択フェイス
-  （`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み可能フェイス）を絶対
-  オフセットから standalone SFNT へ抽出して埋め込み、TrueType 可変フォントは変動
-  テーブルを除いた既定インスタンスとして埋め込む。CFF2・可変 CFF・壊れた CFF・
+  を 1.6 へ上げる）を使う。CFF1 はサブセットせず全体を埋め込む。OS/2 `fsType` の
+  No subsetting（bit 8 / `0x0100`）が立つフォントは、TrueType のサブセット処理と
+  可変フォントの変動テーブル除去をスキップし、元フォント全体（可変テーブル含む）を
+  サブセットタグなしで埋め込む。TTC は選択フェイス（`fontdb` のフェイス番号、PostScript
+  名一致、先頭の埋め込み可能フェイス）を絶対オフセットから standalone SFNT へ抽出して
+  埋め込み（TTC コンテナ自体は埋め込まず、No subsetting 時は抽出フェイスの全テーブルを
+  保持）、TrueType 可変フォントは通常は変動テーブルを除いた既定インスタンスとして
+  埋め込み、No subsetting 時は変動テーブルを保持する。CFF2・可変 CFF・壊れた CFF・
   埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や
   未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
   `/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、ヘッダー/フッターは埋め込み
@@ -266,8 +274,10 @@
   （ascent 0.88em / descent 0.12em / line gap 0.2em）を使う。残差は、実際の
   Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
   こと、メトリクスを読めないフォントでは行送りが Type0 標準メトリクスになること、
-  CFF1 はサブセットせずフォント全体を埋め込むためファイルが大きくなること、
-  CFF2・可変 CFF は既定インスタンス化に未対応でフォールバックすること
+  CFF1 と `fsType` No subsetting のフォントはサブセットせずフォント全体を
+  埋め込むためファイルが大きくなること、TTC は選択フェイスを抽出して埋め込み
+  TTC コンテナ自体は埋め込まないこと、name-keyed CFF は OTTO へ正規化すること、
+  CFF2・可変 CFF は No subsetting でも埋め込み不可でフォールバックすること
 ```
 
 ## 検索 / Find in Files

@@ -24,8 +24,10 @@
 //! the face whose PostScript name matches the configured font, extract that
 //! face's tables into a standalone SFNT, and embed it like any other TrueType
 //! or CFF1 face. TrueType variable fonts are embedded as their default instance
-//! with variation tables removed; CFF2 and variable CFF outlines remain
-//! unembeddable and fall back safely.
+//! with variation tables removed, unless the OS/2 `fsType` sets the No
+//! subsetting bit (`0x0100`), in which case the full original font (including
+//! variation tables) is embedded unchanged and without a subset tag. CFF2 and
+//! variable CFF outlines remain unembeddable and fall back safely.
 //!
 //! Fonts that cannot be embedded (missing, CFF2/variable CFF, malformed CFF,
 //! embedding-restricted fonts, or broken TTC data) fall back safely:
@@ -1065,16 +1067,21 @@ struct EmbeddedFont {
     usage: EmbeddedFontUsage,
     /// Present when the embedded program is CFF1-based.
     cff: Option<EmbeddedCff>,
+    /// OS/2 `fsType` bit 8 (`0x0100`, No subsetting). When set, the original
+    /// font program is embedded whole and no subset tag is applied.
+    no_subsetting: bool,
 }
 
 impl EmbeddedFont {
     /// Parse and validate font data. TTC collections select the face matching
     /// `postscript_name` when present, otherwise the first embeddable face.
     /// TrueType variable fonts are embedded as their default instance with
-    /// variation tables removed. CFF1 fonts are embedded whole (name-keyed as
-    /// `/FontFile3 /Subtype /OpenType`, CID-keyed as `/CIDFontType0C`); CFF2
-    /// and variable CFF fonts return `None`, as do fonts whose license flags
-    /// forbid outline embedding.
+    /// variation tables removed unless `fsType` sets No subsetting (`0x0100`),
+    /// in which case the full original program including variation tables is
+    /// kept. CFF1 fonts are embedded whole (name-keyed as `/FontFile3
+    /// /Subtype /OpenType`, CID-keyed as `/CIDFontType0C`); CFF2 and variable
+    /// CFF fonts return `None`, as do fonts whose license flags forbid outline
+    /// embedding.
     fn from_bytes(data: Vec<u8>, postscript_name: &str) -> Option<Self> {
         if data.starts_with(b"ttcf") {
             let count = ttc_face_count(&data)?;
@@ -1105,6 +1112,7 @@ impl EmbeddedFont {
     }
 
     fn from_sfnt_bytes(mut data: Vec<u8>, postscript_name: &str) -> Option<Self> {
+        let no_subsetting = SfntFace::parse(&data)?.no_subsetting();
         let (cff, has_variation) = {
             let cff_table = {
                 let face = SfntFace::parse(&data)?;
@@ -1148,7 +1156,7 @@ impl EmbeddedFont {
                 (None, face.has_table(b"fvar") || face.has_table(b"gvar"))
             }
         };
-        if has_variation {
+        if has_variation && !no_subsetting {
             data = strip_variation_tables(&data)?;
         }
         let face = SfntFace::parse(&data)?;
@@ -1156,7 +1164,7 @@ impl EmbeddedFont {
             if !face.has_table(b"glyf")
                 || face.has_table(b"cff ")
                 || face.has_table(b"CFF2")
-                || face.has_table(b"fvar")
+                || (!no_subsetting && face.has_table(b"fvar"))
             {
                 return None;
             }
@@ -1207,6 +1215,7 @@ impl EmbeddedFont {
             glyphs: HashMap::new(),
             usage: EmbeddedFontUsage::default(),
             cff,
+            no_subsetting,
         })
     }
 }
@@ -1442,6 +1451,8 @@ fn strip_variation_tables(data: &[u8]) -> Option<Vec<u8>> {
 struct Os2Info {
     permissions_allowed: bool,
     outline_embedding_allowed: bool,
+    /// `fsType` bit 8 (`0x0100`): the font must not be subsetted.
+    no_subsetting: bool,
     italic: bool,
     use_typo_metrics: bool,
     typo_ascender: i16,
@@ -1472,10 +1483,12 @@ fn parse_os2_table(data: &[u8]) -> Option<Os2Info> {
         matches!(fs_type & 0xF, 0 | 4 | 8)
     };
     let outline_embedding_allowed = version <= 1 || fs_type & 0x0200 == 0;
+    let no_subsetting = fs_type & 0x0100 != 0;
     let fs_selection = be_u16(data, 62)?;
     Some(Os2Info {
         permissions_allowed,
         outline_embedding_allowed,
+        no_subsetting,
         italic: fs_selection & 0x0001 != 0,
         use_typo_metrics: version >= 4 && fs_selection & (1 << 7) != 0,
         typo_ascender: be_i16(data, 68)?,
@@ -1540,6 +1553,7 @@ struct SfntFace<'a> {
     #[cfg_attr(not(test), allow(dead_code))]
     loca_long: bool,
     embedding_allowed: bool,
+    no_subsetting: bool,
 }
 
 impl<'a> SfntFace<'a> {
@@ -1621,6 +1635,7 @@ impl<'a> SfntFace<'a> {
         let embedding_allowed = os2
             .as_ref()
             .is_none_or(|os2| os2.permissions_allowed && os2.outline_embedding_allowed);
+        let no_subsetting = os2.as_ref().is_some_and(|os2| os2.no_subsetting);
         let hmtx = sfnt_table(&tables, b"hmtx");
         let cmap = sfnt_table(&tables, b"cmap");
         let loca = sfnt_table(&tables, b"loca");
@@ -1644,11 +1659,16 @@ impl<'a> SfntFace<'a> {
             glyf,
             loca_long,
             embedding_allowed,
+            no_subsetting,
         })
     }
 
     fn has_table(&self, tag: &[u8; 4]) -> bool {
         self.tables.iter().any(|table| &table.tag == tag)
+    }
+
+    fn no_subsetting(&self) -> bool {
+        self.no_subsetting
     }
 
     fn table_data(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
@@ -2872,7 +2892,7 @@ fn emit_embedded_font(doc: &mut PdfDocument, font: &EmbeddedFont) -> usize {
     let file = doc.alloc();
     let to_unicode = doc.alloc();
     let used_gids: BTreeSet<u16> = font.usage.widths.keys().copied().collect();
-    let subset = if font.cff.is_none() {
+    let subset = if font.cff.is_none() && !font.no_subsetting {
         subset_truetype_font(&font.data, &used_gids)
     } else {
         None
@@ -4544,6 +4564,7 @@ mod tests {
             glyphs,
             usage: EmbeddedFontUsage::default(),
             cff: None,
+            no_subsetting: false,
         };
         PrintFonts {
             embedded: vec![font],
@@ -5741,6 +5762,31 @@ mod tests {
         build_standalone_sfnt(version, owned).expect("sfnt with fsType")
     }
 
+    fn test_add_os2_fs_type(data: &[u8], fs_type: u16) -> Vec<u8> {
+        let (version, tables) = parse_sfnt_tables(data).expect("sfnt tables");
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .filter(|table| &table.tag != b"OS/2")
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        let os2_source = test_sfnt_with_os2_typo_metrics(0, 4, false, 800, -200, 0);
+        let (_, os2_tables) = parse_sfnt_tables(&os2_source).expect("OS/2 source tables");
+        let mut os2 = os2_tables
+            .iter()
+            .find(|table| &table.tag == b"OS/2")
+            .expect("OS/2 table")
+            .data
+            .to_vec();
+        os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
+        owned.push((*b"OS/2", os2));
+        build_standalone_sfnt(version, owned).expect("sfnt with fsType")
+    }
+
+    fn test_used_font_columns(font: &mut EmbeddedFont, gid: u16, ch: char) {
+        font.usage.widths.insert(gid, 500);
+        font.usage.unicode.insert(gid, ch);
+    }
+
     /// Build a TrueType Collection v1.0 containing the given standalone SFNT
     /// faces, rewriting table offsets to absolute collection offsets.
     fn build_test_ttc(faces: &[Vec<u8>]) -> Vec<u8> {
@@ -5835,6 +5881,7 @@ mod tests {
                 unicode: BTreeMap::new(),
             },
             cff: None,
+            no_subsetting: false,
         }
     }
 
@@ -5857,6 +5904,13 @@ mod tests {
         malformed[os2..os2 + 2].copy_from_slice(&3u16.to_be_bytes());
         malformed[os2 + 8..os2 + 10].copy_from_slice(&0x0001u16.to_be_bytes());
         assert!(EmbeddedFont::from_bytes(malformed, &family).is_none());
+
+        // No subsetting alone still allows embedding; restricted + no
+        // subsetting remains rejected.
+        let no_subset = test_sfnt_with_fs_type(0x0100);
+        assert!(SfntFace::parse(&no_subset).expect("face").no_subsetting());
+        assert!(EmbeddedFont::from_bytes(no_subset, "NoSubset").is_some());
+        assert!(EmbeddedFont::from_bytes(test_sfnt_with_fs_type(0x0102), "Restricted").is_none());
     }
 
     #[test]
@@ -6081,6 +6135,92 @@ mod tests {
     }
 
     #[test]
+    fn os2_no_subsetting_embeds_full_font_without_subset_tag() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+            test_simple_glyph(40, 40, 140, 140),
+            test_simple_glyph(60, 60, 160, 160),
+        ];
+        let extra = || {
+            vec![
+                (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2), ('C', 3)])),
+                (*b"name", test_name_table("NoSubsetFont")),
+            ]
+        };
+        let normal_data =
+            test_add_os2_fs_type(&test_sfnt_with_extra_tables(&glyphs, extra()), 0x0000);
+        let no_subset_data =
+            test_add_os2_fs_type(&test_sfnt_with_extra_tables(&glyphs, extra()), 0x0100);
+        assert!(
+            !SfntFace::parse(&normal_data)
+                .expect("normal face")
+                .no_subsetting()
+        );
+        assert!(
+            SfntFace::parse(&no_subset_data)
+                .expect("no-subset face")
+                .no_subsetting()
+        );
+
+        let used = BTreeSet::from([1u16]);
+        let expected_subset = subset_truetype_font(&normal_data, &used).expect("subset");
+        assert!(expected_subset.len() < normal_data.len());
+
+        let mut normal =
+            EmbeddedFont::from_bytes(normal_data.clone(), "NoSubsetFont").expect("normal font");
+        assert!(!normal.no_subsetting);
+        assert_eq!(normal.data, normal_data);
+        test_used_font_columns(&mut normal, 1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &normal);
+        let normal_pdf = doc.finish("normal");
+        let normal_text = String::from_utf8_lossy(&normal_pdf);
+        let tag = subset_font_tag("NoSubsetFont", &used);
+        assert!(
+            normal_text.contains(&format!("/BaseFont /{tag}+NoSubsetFont")),
+            "{normal_text}"
+        );
+        assert!(
+            normal_text.contains(&format!("/Length1 {}", expected_subset.len())),
+            "{normal_text}"
+        );
+
+        let mut no_subset = EmbeddedFont::from_bytes(no_subset_data.clone(), "NoSubsetFont")
+            .expect("no-subset font");
+        assert!(no_subsetting_keeps_full_font(&no_subset, &no_subset_data));
+        test_used_font_columns(&mut no_subset, 1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &no_subset);
+        let pdf = doc.finish("no-subset");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/BaseFont /NoSubsetFont "), "{text}");
+        assert!(text.contains("/FontName /NoSubsetFont "), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("/Length1 {}", no_subset_data.len())),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("/Length1 {}", expected_subset.len())),
+            "{text}"
+        );
+        assert!(
+            pdf.windows(no_subset_data.len())
+                .any(|window| window == no_subset_data.as_slice())
+        );
+    }
+
+    fn no_subsetting_keeps_full_font(font: &EmbeddedFont, original: &[u8]) -> bool {
+        font.no_subsetting && font.data == original
+    }
+
+    #[test]
     fn name_keyed_cff_embeds_as_opentype_fontfile3() {
         let cff = test_cff1_table(3, false, &[]);
         let otto = test_sfnt_with_cff(
@@ -6266,6 +6406,112 @@ mod tests {
         variable_tables.push((*b"fvar", vec![0u8; 16]));
         let variable = build_standalone_sfnt(version, variable_tables).expect("variable CFF sfnt");
         assert!(EmbeddedFont::from_bytes(variable, "VarCff").is_none());
+    }
+
+    #[test]
+    fn cff_with_no_subsetting_embeds_full_program() {
+        let name_cff = test_cff1_table(3, false, &[]);
+        let name_otto = test_add_os2_fs_type(
+            &test_sfnt_with_cff(
+                "CffNoSubset",
+                name_cff,
+                &[('A', 1), ('B', 2)],
+                3,
+                u32::from_be_bytes(*b"OTTO"),
+            ),
+            0x0100,
+        );
+        let mut name_font =
+            EmbeddedFont::from_bytes(name_otto.clone(), "CffNoSubset").expect("name-keyed CFF");
+        assert!(name_font.cff.is_some());
+        assert!(name_font.no_subsetting);
+        assert_eq!(name_font.data, name_otto);
+        test_used_font_columns(&mut name_font, 1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &name_font);
+        let pdf = doc.finish("cff-no-subset");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.6\n"), "{text}");
+        assert!(
+            text.contains(&format!("/Subtype /OpenType /Length {}", name_otto.len())),
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{text}"
+        );
+        assert!(
+            pdf.windows(name_otto.len())
+                .any(|window| window == name_otto.as_slice())
+        );
+
+        let cid_cff = test_cff1_table(3, true, &[0, 5, 9]);
+        let cid_otto = test_add_os2_fs_type(
+            &test_sfnt_with_cff(
+                "CffCidNoSubset",
+                cid_cff.clone(),
+                &[('A', 1), ('B', 2)],
+                3,
+                u32::from_be_bytes(*b"OTTO"),
+            ),
+            0x0100,
+        );
+        let mut cid_font =
+            EmbeddedFont::from_bytes(cid_otto, "CffCidNoSubset").expect("CID-keyed CFF");
+        assert!(cid_font.cff.is_some());
+        assert!(cid_font.no_subsetting);
+        test_used_font_columns(&mut cid_font, 5, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &cid_font);
+        let pdf = doc.finish("cid-cff-no-subset");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Subtype /CIDFontType0C"), "{text}");
+        assert!(
+            text.contains(&format!("/Length1 {}", cid_cff.len())),
+            "{text}"
+        );
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{text}"
+        );
+        assert!(
+            pdf.windows(cid_cff.len())
+                .any(|window| window == cid_cff.as_slice())
+        );
+
+        // Variable CFF and CFF2 cannot be embedded safely even with No
+        // subsetting; they keep falling back.
+        let cff = test_cff1_table(3, false, &[]);
+        let otto = test_sfnt_with_cff(
+            "VarCffNoSubset",
+            cff,
+            &[('A', 1)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        let (version, tables) = parse_sfnt_tables(&otto).expect("tables");
+        let mut variable_tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        variable_tables.push((*b"fvar", vec![0u8; 16]));
+        let variable = build_standalone_sfnt(version, variable_tables).expect("variable CFF");
+        let variable = test_add_os2_fs_type(&variable, 0x0100);
+        assert!(EmbeddedFont::from_bytes(variable, "VarCffNoSubset").is_none());
+
+        let cff2_otto = test_add_os2_fs_type(&otto, 0x0100);
+        let (version, tables) = parse_sfnt_tables(&cff2_otto).expect("tables");
+        let mut cff2_tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        cff2_tables.push((*b"CFF2", vec![0u8; 4]));
+        let cff2 = build_standalone_sfnt(version, cff2_tables).expect("CFF2");
+        assert!(EmbeddedFont::from_bytes(cff2, "Cff2NoSubset").is_none());
     }
 
     #[test]
@@ -6737,6 +6983,112 @@ mod tests {
             vec![(*b"CFF2", vec![0u8; 4]), (*b"fvar", vec![0u8; 16])],
         );
         assert!(EmbeddedFont::from_bytes(cff2_variable, "Cff2Var").is_none());
+    }
+
+    #[test]
+    fn variable_truetype_with_no_subsetting_keeps_variation_tables() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(10, 10, 110, 110),
+            test_simple_glyph(20, 20, 120, 120),
+        ];
+        let mut fvar = vec![0u8; 16];
+        fvar[0..2].copy_from_slice(&1u16.to_be_bytes());
+        fvar[4..6].copy_from_slice(&16u16.to_be_bytes());
+        let variable_font = test_add_os2_fs_type(
+            &test_sfnt_with_extra_tables(
+                &glyphs,
+                vec![
+                    (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2)])),
+                    (*b"name", test_name_table("VarNoSubset")),
+                    (*b"fvar", fvar),
+                    (*b"gvar", vec![0u8; 8]),
+                ],
+            ),
+            0x0100,
+        );
+        let mut font = EmbeddedFont::from_bytes(variable_font.clone(), "VarNoSubset")
+            .expect("variable font with no subsetting");
+        assert!(font.no_subsetting);
+        assert_eq!(font.data, variable_font);
+        let face = SfntFace::parse(&font.data).expect("full variable font");
+        assert!(face.has_table(b"fvar"));
+        assert!(face.has_table(b"gvar"));
+        assert_eq!(face.glyph_index('A'), Some(1));
+        assert!(subset_truetype_font(&font.data, &BTreeSet::from([1u16])).is_some());
+
+        test_used_font_columns(&mut font, 1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &font);
+        let pdf = doc.finish("var-no-subset");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/BaseFont /VarNoSubset "), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("/Length1 {}", variable_font.len())),
+            "{text}"
+        );
+        assert!(
+            pdf.windows(variable_font.len())
+                .any(|window| window == variable_font.as_slice())
+        );
+    }
+
+    #[test]
+    fn ttc_no_subsetting_face_embeds_full_extracted_face() {
+        let glyphs = vec![
+            test_simple_glyph(0, 0, 100, 100),
+            test_simple_glyph(20, 20, 120, 120),
+            test_simple_glyph(40, 40, 140, 140),
+        ];
+        let face = test_add_os2_fs_type(
+            &test_sfnt_with_extra_tables(
+                &glyphs,
+                vec![
+                    (*b"cmap", test_cmap_table(&[('A', 1), ('B', 2), ('C', 3)])),
+                    (*b"name", test_name_table("NoSubsetTtc")),
+                ],
+            ),
+            0x0100,
+        );
+        let ttc = build_test_ttc(&[face]);
+        let extracted = extract_ttc_face(&ttc, 0).expect("extracted face");
+        let mut font = EmbeddedFont::from_bytes(ttc, "NoSubsetTtc").expect("no-subset TTC face");
+        assert!(font.no_subsetting);
+        assert_eq!(font.data, extracted);
+        let used = BTreeSet::from([1u16]);
+        let expected_subset =
+            subset_truetype_font(&extracted, &used).expect("TTC face would subset");
+        assert!(expected_subset.len() < extracted.len());
+        test_used_font_columns(&mut font, 1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &font);
+        let pdf = doc.finish("ttc-no-subset");
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/BaseFont /NoSubsetTtc "), "{text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("/Length1 {}", extracted.len())),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("/Length1 {}", expected_subset.len())),
+            "{text}"
+        );
+        assert!(
+            pdf.windows(extracted.len())
+                .any(|window| window == extracted.as_slice())
+        );
     }
 
     #[test]
