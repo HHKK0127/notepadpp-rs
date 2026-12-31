@@ -2228,14 +2228,16 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `latex-rust` 2.1.1 が解析できないよく使う TeX/KaTeX 構文は描画前に前処理で
   正規化する。数式内の単純なマクロ定義（`\newcommand`/`\renewcommand`/
   `\providecommand`（`*` 付きを含む）の引数なし・`[n]` の必須引数・
-  `[n][default]` の省略可能引数付き、`\def\name{body}`）は文書内の数式を
+  `[n][default]` の省略可能引数付き、`\def`/`\gdef` の引数なし・
+  `#1`〜`#9` 引数・区切り文字付き引数）は文書内の数式を
   順に解析して同一文書のインライン/ディスプレイ数式間で共有し、定義自体を
   除いて本文へ展開してから前処理する（`[n][default]` は呼び出し側の
   `[opt]` 省略時に default を使い、`[]` のネストとエスケープを扱う。
+  `\def`/`\gdef` の区切り引数は波括弧のネストとエスケープを考慮して分割する。
   `%` コメントは TeX 同様に除去し `\%` は保持。未定義マクロはそのまま、
-  再帰・相互参照・展開深さ/回数/出力長/引数長の上限超過・区切り引数の
-  `\def`・`\edef`/`\newenvironment`・不正/未終端の省略可能引数は無限ループ
-  せずコード表示へフォールバック）。前処理で正規化する内容は
+  再帰・相互参照・展開深さ/回数/出力長/引数長の上限超過・未対応の区切り
+  記法（先頭区切り・制御記号を含む区切り）・`\edef`/`\newenvironment`・
+  不正/未終端の引数は無限ループせずコード表示へフォールバック）。前処理で正規化する内容は
   （`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
   環境名 `align*`→`align`・`aligned*`→`aligned`・`gather*`/`gathered`→`gather`・
   `multline*`→`multline`・`equation*`/`displaymath`→`equation`・
@@ -2264,8 +2266,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
   `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
   フォールバックする。
-  残差: 完全な TeX/KaTeX 互換ではない。区切り引数 `\def`、`\edef`/`\gdef`/
-  `\xdef`/`\let`/`\newenvironment` 等（安全にコード表示へフォールバック）、
+  残差: 完全な TeX/KaTeX 互換ではない。`\edef`/`\xdef`/`\let`/
+  `\newenvironment` や先頭区切り・制御記号を含む `\def`/`\gdef` パラメータ
+  テキスト等（安全にコード表示へフォールバック）、
   `array` の位置指定 `[t]` 等や一覧外の環境・プリアンブル記法、一覧外の拡張矢印、
   `\overparen`/`\underbracket` の近似表示（伸縮する括弧ではなく `\overset{\frown}`/
   `\underbrace` 相当）、`\href` のリンク機能は持たずテキストのみ表示、

@@ -2738,12 +2738,21 @@ fn math_metrics_from_box(
 /// Deepest recursion when normalizing macro arguments that contain LaTeX.
 const MAX_MATH_NORMALIZE_DEPTH: usize = 16;
 
-/// A simple user macro definition such as `\newcommand{\R}{\mathbb{R}}`.
+/// A simple user macro definition such as `\newcommand{\R}{\mathbb{R}}` or
+/// `\def\pair#1,#2{#1+#2}`. `param_delimiters[i]` is the literal delimiter
+/// that terminates parameter `i + 1`; an empty string means an undelimited
+/// brace-group or single-token argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MathMacroDef {
-    params: usize,
+    param_delimiters: Vec<String>,
     optional_default: Option<String>,
     body: String,
+}
+
+impl MathMacroDef {
+    fn params(&self) -> usize {
+        self.param_delimiters.len()
+    }
 }
 
 /// User macros collected from math expressions.
@@ -2815,6 +2824,7 @@ fn may_define_math_macros(input: &str) -> bool {
         "\\renewcommand",
         "\\providecommand",
         "\\def",
+        "\\gdef",
     ]
     .iter()
     .any(|keyword| input.contains(keyword))
@@ -2978,10 +2988,10 @@ fn parse_math_macro_definitions(input: &str, table: &mut MathMacroTable) -> Opti
             "newcommand" | "renewcommand" | "providecommand" => {
                 i = parse_math_command_definition(input, end, name, table)?;
             }
-            "def" => {
+            "def" | "gdef" => {
                 i = parse_math_def_definition(input, end, table)?;
             }
-            "edef" | "gdef" | "xdef" | "newenvironment" | "renewenvironment" | "let" => {
+            "edef" | "xdef" | "newenvironment" | "renewenvironment" | "let" => {
                 // Unsupported definition forms fall back instead of rendering
                 // half-expanded math.
                 return None;
@@ -3055,7 +3065,7 @@ fn parse_math_command_definition(
         return None;
     }
     let def = MathMacroDef {
-        params,
+        param_delimiters: vec![String::new(); params],
         optional_default,
         body,
     };
@@ -3065,6 +3075,15 @@ fn parse_math_command_definition(
         table.defs.insert(name, def);
     }
     Some(close + 1)
+}
+
+/// TeX parameter texts may only delimit parameters with plain tokens; brace
+/// groups and control sequences are rejected so the caller falls back to code.
+fn validate_math_macro_delimiter(delimiter: &str) -> bool {
+    delimiter.len() <= MAX_MATH_MACRO_ARG_BYTES
+        && !delimiter
+            .chars()
+            .any(|ch| matches!(ch, '\\' | '{' | '}' | '#'))
 }
 
 fn parse_math_def_definition(
@@ -3082,25 +3101,114 @@ fn parse_math_def_definition(
     }
     let name_end = math_control_word_end(input, j);
     let name = input[j + 1..name_end].to_string();
-    let body_start = skip_ascii_whitespace(input, name_end);
-    if !input[body_start..].starts_with('{') {
-        // Delimited parameter texts such as `\def\foo#1{...}` are unsupported.
+    // TeX ignores spaces after the control word before the parameter text.
+    let mut cursor = skip_ascii_whitespace(input, name_end);
+    let mut param_delimiters: Vec<String> = Vec::new();
+    let mut delimiter = String::new();
+    let body_start = loop {
+        let ch = input[cursor..].chars().next()?;
+        match ch {
+            '{' => {
+                if let Some(last) = param_delimiters.last_mut() {
+                    *last = delimiter;
+                } else if !delimiter.is_empty() {
+                    // A literal prefix without parameters is unsupported.
+                    return None;
+                }
+                break cursor;
+            }
+            '}' => return None,
+            '#' => {
+                let digit_ch = input[cursor + 1..].chars().next()?;
+                let digit = digit_ch.to_digit(10)?;
+                if digit == 0 || digit as usize != param_delimiters.len() + 1 {
+                    return None;
+                }
+                if let Some(previous) = param_delimiters.last_mut() {
+                    *previous = delimiter;
+                } else if !delimiter.is_empty() {
+                    // Prefix delimiters before `#1` are unsupported.
+                    return None;
+                }
+                delimiter = String::new();
+                param_delimiters.push(String::new());
+                cursor += 1 + digit_ch.len_utf8();
+            }
+            '\\' => return None,
+            _ => {
+                if delimiter.len().saturating_add(ch.len_utf8()) > MAX_MATH_MACRO_ARG_BYTES {
+                    return None;
+                }
+                delimiter.push(ch);
+                cursor += ch.len_utf8();
+            }
+        }
+    };
+    if !param_delimiters
+        .iter()
+        .all(|delimiter| validate_math_macro_delimiter(delimiter))
+    {
         return None;
     }
     let close = find_matching_math_group(input, body_start)?;
     let body = input[body_start + 1..close].to_string();
-    if !validate_math_macro_body(&body, 0) {
+    if !validate_math_macro_body(&body, param_delimiters.len()) {
         return None;
     }
     table.defs.insert(
         name,
         MathMacroDef {
-            params: 0,
+            param_delimiters,
             optional_default: None,
             body,
         },
     );
     Some(close + 1)
+}
+
+/// Scan a delimited macro argument starting at `start`. The argument ends at
+/// the first literal `delimiter` outside brace groups, and the delimiter is
+/// consumed. Escaped tokens and nested brace groups are skipped as units.
+/// Unterminated arguments, unbalanced closing braces, and oversized arguments
+/// are rejected.
+fn scan_delimited_math_arg(input: &str, start: usize, delimiter: &str) -> Option<(usize, usize)> {
+    let mut cursor = start;
+    let mut depth = 0usize;
+    while cursor < input.len() {
+        if depth == 0 && input[cursor..].starts_with(delimiter) {
+            return Some((cursor, cursor + delimiter.len()));
+        }
+        if cursor.saturating_sub(start) > MAX_MATH_MACRO_ARG_BYTES {
+            return None;
+        }
+        let ch = input[cursor..].chars().next()?;
+        match ch {
+            '\\' => {
+                let token_start = cursor;
+                cursor += 1;
+                if let Some(next) = input[cursor..].chars().next() {
+                    if next.is_ascii_alphabetic() {
+                        cursor = math_control_word_end(input, token_start);
+                    } else {
+                        cursor += next.len_utf8();
+                    }
+                }
+            }
+            '{' => {
+                depth += 1;
+                cursor += 1;
+            }
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                cursor += 1;
+            }
+            _ => cursor += ch.len_utf8(),
+        }
+    }
+    None
 }
 
 fn expand_math_segment(
@@ -3144,10 +3252,10 @@ fn expand_math_segment(
         if budget.expansions > MAX_MATH_MACRO_EXPANSIONS {
             return None;
         }
-        let mut args = Vec::with_capacity(def.params);
+        let mut args = Vec::with_capacity(def.params());
         let mut total_arg_bytes = 0usize;
         let mut cursor = end;
-        let mandatory_params = if let Some(default) = &def.optional_default {
+        let first_mandatory = if let Some(default) = &def.optional_default {
             let opt_start = skip_ascii_whitespace(input, cursor);
             let arg = if input[opt_start..].starts_with('[') {
                 let close = find_closing_math_bracket(input, opt_start)?;
@@ -3164,35 +3272,40 @@ fn expand_math_segment(
                 return None;
             }
             args.push(arg.to_string());
-            def.params - 1
+            1
         } else {
-            def.params
+            0
         };
-        for _ in 0..mandatory_params {
+        for delimiter in def.param_delimiters.iter().skip(first_mandatory) {
             cursor = skip_ascii_whitespace(input, cursor);
             if cursor >= input.len() {
                 return None;
             }
-            let byte = input.as_bytes()[cursor];
-            let (arg_start, arg_end, next_cursor) = if byte == b'{' {
-                let close = find_matching_math_group(input, cursor)?;
-                (cursor + 1, close, close + 1)
-            } else if byte == b'\\' {
-                let next = input[cursor + 1..].chars().next()?;
-                if next.is_ascii_alphabetic() {
-                    let token_end = math_control_word_end(input, cursor);
-                    (cursor, token_end, token_end)
+            let (arg_start, arg_end, next_cursor) = if delimiter.is_empty() {
+                let byte = input.as_bytes()[cursor];
+                if byte == b'{' {
+                    let close = find_matching_math_group(input, cursor)?;
+                    (cursor + 1, close, close + 1)
+                } else if byte == b'\\' {
+                    let next = input[cursor + 1..].chars().next()?;
+                    if next.is_ascii_alphabetic() {
+                        let token_end = math_control_word_end(input, cursor);
+                        (cursor, token_end, token_end)
+                    } else {
+                        let token_end = cursor + 1 + next.len_utf8();
+                        (cursor, token_end, token_end)
+                    }
                 } else {
-                    let token_end = cursor + 1 + next.len_utf8();
+                    let arg = input[cursor..].chars().next()?;
+                    if arg == '}' || arg.is_whitespace() {
+                        return None;
+                    }
+                    let token_end = cursor + arg.len_utf8();
                     (cursor, token_end, token_end)
                 }
             } else {
-                let arg = input[cursor..].chars().next()?;
-                if arg == '}' || arg.is_whitespace() {
-                    return None;
-                }
-                let token_end = cursor + arg.len_utf8();
-                (cursor, token_end, token_end)
+                let (arg_end, next_cursor) = scan_delimited_math_arg(input, cursor, delimiter)?;
+                (cursor, arg_end, next_cursor)
             };
             let arg = &input[arg_start..arg_end];
             if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
@@ -6030,11 +6143,97 @@ mod tests {
         for input in [
             r"\newcommand{\loop}{\loop}\loop",
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
-            r"\def\foo#1{bar}\foo{x}",
+            r"\def\foo#2{bar}\foo{x}",
             r"\edef\foo{x}",
             r"\newenvironment{foo}{a}{b}",
             r"\newcommand{\f}[1]{#1}\f",
             r"\newcommand{\bad}[1]{#2}",
+        ] {
+            assert_eq!(expand_math_macros(input), None, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_def_with_parameters() {
+        let cases = [
+            (r"\def\foo#1{bar #1}\foo{x}", "bar x"),
+            (r"\gdef\foo#1{bar #1}\foo{x}", "bar x"),
+            (r"\def\pair#1#2{(#1,#2)}\pair{a}{b}", "(a,b)"),
+            (r"\def\sq#1{#1^2}\sq x", "x^2"),
+            (r"\def\swap#1#2{#2+#1}\swap{\alpha}{\beta}", r"\beta+\alpha"),
+            (r"\def\wrap#1{[#1]}\wrap{a{b}c}", "[a{b}c]"),
+            (r"\def\id#1{(#1)}\id{\frac{1}{2}}", r"(\frac{1}{2})"),
+            (r"\def\foo#1#2{#1-#2}\foo\alpha\beta", r"\alpha-\beta"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_def_with_delimited_parameters() {
+        let cases = [
+            (r"\def\pair#1,#2{(#1)(#2)}\pair a,b", "(a)(b)"),
+            (
+                r"\def\pair#1,#2{(#1,#2)}\pair\alpha,\beta",
+                r"(\alpha,\beta)",
+            ),
+            (r"\def\pair#1;#2|{(#1)(#2)}\pair x;y|", "(x)(y)"),
+            (r"\def\rest#1;{(#1)}\rest{a;b};", "({a;b})"),
+            (r"\def\rest#1;{(#1)}\rest a\,b;", r"(a\,b)"),
+            (r"\def\trim#1.{#1}\trim abc.", "abc"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_apply_limits_to_def_parameters() {
+        assert_eq!(expand_math_macros(r"\def\loop#1{\loop{#1}}\loop{x}"), None);
+        assert_eq!(expand_math_macros(r"\def\dup#1{\dup{#1#1}}\dup{x}"), None);
+        let oversized = format!(
+            r"\def\id#1{{#1}}\id{{{}}}",
+            "y".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized), None);
+        let oversized_delimited = format!(
+            r"\def\id#1,{{#1}}\id {},",
+            "z".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized_delimited), None);
+        let large = "w".repeat(MAX_MATH_MACRO_TOTAL_ARG_BYTES / 4);
+        let total_overflow = format!(
+            r"\def\five#1#2#3#4#5{{#1#2#3#4#5}}\five{{{}}}{{{}}}{{{}}}{{{}}}{{{}}}",
+            large, large, large, large, large
+        );
+        assert_eq!(expand_math_macros(&total_overflow), None);
+    }
+
+    #[test]
+    fn math_macros_reject_invalid_def_parameter_text_safely() {
+        for input in [
+            r"\def\foo#2{bar}\foo{x}",
+            r"\def\foo#0{bar}",
+            r"\def\foo#1#1{bar}",
+            r"\def\foo#1,",
+            r"\def\foo#1,{#2}\foo{a},",
+            r"\def\foo,#1{bar}\foo,a",
+            r"\def\foo#1{bar",
+            r"\def\foo#1,{bar}\foo{a}",
+            r"\def\foo#1\,{bar}",
+            r"\def\foo#1}{bar}",
+            r"\def\foo#1{bar#0}\foo{x}",
+            r"\def\foo#1{bar#2}\foo{x}",
+            r"\def\foo x{bar}",
         ] {
             assert_eq!(expand_math_macros(input), None, "input: {input}");
         }
@@ -6175,6 +6374,8 @@ mod tests {
             r"\newcommand{\v}{\bm{x}}\v",
             r"\newcommand{\pair}[2]{(#1,#2)}\pair{a}{b}",
             r"\newcommand{\pair}[2][d]{(#1,#2)}\pair{a}",
+            r"\def\foo#1{bar #1}\foo{x}",
+            r"\def\pair#1,#2{(#1,#2)}\pair a,b",
         ] {
             let svg = render_math_svg(&font, input, false, 0, body)
                 .unwrap_or_else(|| panic!("expected SVG for {input}"));
@@ -6184,7 +6385,8 @@ mod tests {
         for input in [
             r"\newcommand{\loop}{\loop}\loop",
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
-            r"\def\foo#1{bar}\foo{x}",
+            r"\def\foo#2{bar}\foo{x}",
+            r"\def\pair#1,{(#1)}\pair x",
             r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a]",
         ] {
             assert!(
