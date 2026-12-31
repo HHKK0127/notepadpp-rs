@@ -1762,13 +1762,37 @@
   Ctrl+0 で等倍フィットへリセット）ができ、ドラッグとクリック閉じを区別する。
   数式は `latex-rust` の SVG（未対応構文はコード表示。インライン数式は
   見出し h1〜h6 の文字サイズに追従して SVG を生成し、サイズ別にキャッシュする）、
+  `latex-rust` 2.1.1 が解析できないよく使う TeX/KaTeX 構文は描画前に前処理で
+  正規化する（`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
+  環境名 `align*`→`align`・`aligned*`→`aligned`・`gather*`/`gathered`→`gather`・
+  `multline*`→`multline`・`equation*`/`displaymath`→`equation`・
+  `cases*`/`dcases`→`cases`・`eqnarray`/`eqnarray*`→`array{rcl}`、
+  `\\[<dim>]`/`\\*` の行間・改ページ指定除去、`\lbrace`/`\rbrace`/`\lbrack`/`\rbrack`/
+  `\lparen`/`\rparen`、`\middle` 除去（後続区切りは通常サイズ）、
+  `\mathnormal`/`\mathord`/`\mathbin`/`\mathrel`/`\mathop`/`\mathopen`/`\mathclose`/
+  `\mathpunct`/`\mathinner`/`\mathclap`/`\mathllap`/`\mathrlap`/`\smash`/`\rlap`/`\llap`
+  の外側ラップ除去、`\thinspace`/`\medspace`/`\thickspace`/`\negthinspace`/
+  `\negmedspace`/`\negthickspace`/`\enspace`/`\space`/`\nobreakspace`、
+  `\argmax`/`\argmin`/`\bmod`/`\mod`/`\pmod`/`\pod`、`\degree`→`^{\circ}`、
+  `\operatorname*` の `*` 除去と `\operatorname{...}` 内の空白コマンド変換、`~`→`\ `）。
+  既に `latex-rust` が対応する `\text`/`\textrm`/`\mathbf`/`\operatorname`/
+  `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
+  `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
+  フォールバックする。
+  残差: 完全な TeX/KaTeX 互換ではない。`\newcommand`/`\def` 等のマクロ定義、
+  `alignat`/`alignat*`/`rcases`/`smallmatrix` 等の未対応環境、`array` プリアンブルの
+  `@{}`/`p{}` 等、`\overparen`/`\underbracket`、`\xRightarrow`/`\xleftrightarrow`
+  等の拡張矢印、`\href`/`\url`、`\eqref`、STIX Two Math にグリフの無い `\text{...}`
+  文字（CJK 等）、`\text{...}` 内の `$...$` 入れ子は未対応。色名は基本 8 色と
+  大文字小文字を区別する dvipsnames のみで、CSS 色名は `\textcolor[HTML]{...}` 等の
+  モデル指定が必要。`\pmod`/`\pod` は引数を `{...}` で囲む形のみ対応。
   混在行は数式 SVG のレイアウト寸法と明示行高から下マージンを計算して
   テキスト・数式・画像を共通ベースラインへ揃える（テキストのベースラインは
   代表的な font ascent/descent 比による近似）、
   コードフェンスは
   `npp-core` レクサーとスタイル上書きでハイライトする
   （`stylers.model.xml` に定義の無い言語は内蔵フォールバック色）。
-  完全な TeX/KaTeX 互換は残差。混在行のベースライン揃えは近似フォントメトリクスで
+  混在行のベースライン揃えは近似フォントメトリクスで
   実装済み（実ウィジェットのピクセル比較は行わず単体テストで検証）
 - Backup on save (.bak) / Auto-Completion 詳細（候補ソース、最小文字数、
   Enter 確定、ペア別自動挿入、パラメータヒント）を実装済み。パラメータヒントは

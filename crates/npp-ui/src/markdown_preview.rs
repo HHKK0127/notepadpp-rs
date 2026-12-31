@@ -2560,13 +2560,378 @@ fn math_metrics_from_box(
     })
 }
 
+/// Deepest recursion when normalizing macro arguments that contain LaTeX.
+const MAX_MATH_NORMALIZE_DEPTH: usize = 16;
+
+/// Normalize common TeX/KaTeX constructs that `latex-rust` does not parse.
+///
+/// Rewrites are limited to aliases and syntax that preserve mathematical
+/// meaning; commands `latex-rust` already supports are left untouched. Unknown
+/// or malformed input is passed through so the caller can fall back to code.
+fn normalize_math_latex(latex: &str) -> String {
+    normalize_math_latex_with_depth(latex, 0)
+}
+
+fn normalize_math_latex_with_depth(input: &str, depth: usize) -> String {
+    if depth >= MAX_MATH_NORMALIZE_DEPTH {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < input.len() {
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
+        if ch == '\\' {
+            if i + 1 >= bytes.len() {
+                out.push('\\');
+                i += 1;
+                continue;
+            }
+            let Some(next) = input[i + 1..].chars().next() else {
+                break;
+            };
+            if next.is_ascii_alphabetic() {
+                let mut end = i + 1 + next.len_utf8();
+                while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                let name = &input[i + 1..end];
+                match name {
+                    "begin" | "end" => {
+                        if let Some((rewritten, next_index)) =
+                            rewrite_math_environment(input, name, end)
+                        {
+                            out.push_str(&rewritten);
+                            i = next_index;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "operatorname" => {
+                        let mut j = end;
+                        let after_command = skip_ascii_whitespace(input, j);
+                        if input[after_command..].starts_with('*') {
+                            out.push_str(&input[j..after_command]);
+                            j = after_command + 1;
+                        }
+                        out.push_str("\\operatorname");
+                        let arg_start = skip_ascii_whitespace(input, j);
+                        if input[arg_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, arg_start)
+                        {
+                            out.push_str(&input[j..arg_start]);
+                            out.push('{');
+                            out.push_str(&normalize_operator_name(&input[arg_start + 1..close]));
+                            out.push('}');
+                            i = close + 1;
+                        } else {
+                            i = j;
+                        }
+                    }
+                    "pmod" | "pod" => {
+                        let arg_start = skip_ascii_whitespace(input, end);
+                        if input[arg_start..].starts_with('{')
+                            && let Some(close) = find_matching_math_group(input, arg_start)
+                        {
+                            let inner = normalize_math_latex_with_depth(
+                                &input[arg_start + 1..close],
+                                depth + 1,
+                            );
+                            if name == "pmod" {
+                                out.push_str("\\quad(\\operatorname{mod}\\ {");
+                            } else {
+                                out.push_str("\\quad({");
+                            }
+                            out.push_str(&inner);
+                            out.push_str("})");
+                            i = close + 1;
+                        } else {
+                            out.push_str(&input[i..end]);
+                            i = end;
+                        }
+                    }
+                    "textnormal" | "textup" | "textmd" => {
+                        out.push_str("\\text");
+                        i = push_raw_math_group_if_follows(input, end, &mut out).unwrap_or(end);
+                    }
+                    "smash" => {
+                        let mut j = end;
+                        if input[j..].starts_with('[')
+                            && let Some(close) = input[j + 1..].find(']').map(|k| j + 1 + k)
+                        {
+                            let option = &input[j + 1..close];
+                            if !option.is_empty()
+                                && option.len() <= 2
+                                && option.chars().all(|c| c.is_ascii_alphabetic())
+                            {
+                                j = close + 1;
+                            }
+                        }
+                        i = j;
+                    }
+                    "text" | "mbox" | "label" | "ref" | "tag" | "intertext" | "hspace" | "rule" => {
+                        out.push_str(&input[i..end]);
+                        i = push_raw_math_group_if_follows(input, end, &mut out).unwrap_or(end);
+                    }
+                    _ => {
+                        if let Some(replacement) = simple_math_command_replacement(name) {
+                            out.push_str(replacement);
+                        } else {
+                            out.push_str(&input[i..end]);
+                        }
+                        i = end;
+                    }
+                }
+                continue;
+            }
+            let next_end = i + 1 + next.len_utf8();
+            if next == '\\' {
+                out.push_str("\\\\");
+                i = next_end;
+                if input[i..].starts_with('*') {
+                    i += 1;
+                }
+                if input[i..].starts_with('[')
+                    && let Some(next_index) = math_dimension_bracket_end(input, i)
+                {
+                    i = next_index;
+                }
+            } else {
+                out.push('\\');
+                out.push(next);
+                i = next_end;
+            }
+            continue;
+        }
+        if ch == '~' {
+            out.push_str("\\ ");
+            i += 1;
+            continue;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn simple_math_command_replacement(name: &str) -> Option<&'static str> {
+    match name {
+        "bm" => Some("\\boldsymbol"),
+        "lbrace" => Some("\\{"),
+        "rbrace" => Some("\\}"),
+        "lbrack" => Some("["),
+        "rbrack" => Some("]"),
+        "lparen" => Some("("),
+        "rparen" => Some(")"),
+        "mathnormal" | "mathord" | "mathbin" | "mathrel" | "mathop" | "mathopen" | "mathclose"
+        | "mathpunct" | "mathinner" | "mathclap" | "mathllap" | "mathrlap" | "rlap" | "llap"
+        | "middle" => Some(""),
+        "thinspace" => Some("\\,"),
+        "medspace" => Some("\\:"),
+        "thickspace" => Some("\\;"),
+        "negthinspace" => Some("\\!"),
+        "negmedspace" => Some("\\hspace{-0.2222em}"),
+        "negthickspace" => Some("\\hspace{-0.2778em}"),
+        "enspace" => Some("\\hspace{0.5em}"),
+        "space" | "nobreakspace" => Some("\\ "),
+        "degree" => Some("^{\\circ}"),
+        "argmax" => Some("\\operatorname{argmax}"),
+        "argmin" => Some("\\operatorname{argmin}"),
+        "bmod" | "mod" => Some("\\operatorname{mod}"),
+        _ => None,
+    }
+}
+
+fn rewrite_math_environment(
+    input: &str,
+    command: &str,
+    after_command: usize,
+) -> Option<(String, usize)> {
+    let brace = skip_ascii_whitespace(input, after_command);
+    if !input[brace..].starts_with('{') {
+        return None;
+    }
+    let close = find_matching_math_group(input, brace)?;
+    let name = &input[brace + 1..close];
+    if matches!(name, "eqnarray" | "eqnarray*") {
+        let rewritten = if command == "begin" {
+            "\\begin{array}{rcl}".to_string()
+        } else {
+            "\\end{array}".to_string()
+        };
+        return Some((rewritten, close + 1));
+    }
+    let mapped = match name {
+        "align*" => "align",
+        "aligned*" => "aligned",
+        "gather*" | "gathered" | "gathered*" => "gather",
+        "multline*" => "multline",
+        "equation*" | "displaymath" => "equation",
+        "cases*" | "dcases" | "dcases*" => "cases",
+        _ => return None,
+    };
+    Some((format!("\\{command}{{{mapped}}}"), close + 1))
+}
+
+fn normalize_operator_name(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut i = 0;
+    while i < content.len() {
+        if content.as_bytes()[i] == b'\\' {
+            let rest = &content[i + 1..];
+            if let Some(next) = rest.chars().next() {
+                match next {
+                    ',' | ':' | ';' | ' ' => {
+                        out.push(' ');
+                        i += 1 + next.len_utf8();
+                        continue;
+                    }
+                    '!' => {
+                        i += 1 + next.len_utf8();
+                        continue;
+                    }
+                    _ => {}
+                }
+                if rest.starts_with("qquad")
+                    && !rest[6..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    out.push_str("    ");
+                    i += 6;
+                    continue;
+                }
+                if rest.starts_with("quad")
+                    && !rest[5..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+                {
+                    out.push_str("  ");
+                    i += 5;
+                    continue;
+                }
+            }
+        }
+        let Some(ch) = content[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn skip_ascii_whitespace(input: &str, mut index: usize) -> usize {
+    let bytes = input.as_bytes();
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t' | b'\n' | b'\r') {
+        index += 1;
+    }
+    index
+}
+
+/// Find the closing brace matching `input[open]` (`{`). Escaped braces such as
+/// `\{` do not affect nesting.
+fn find_matching_math_group(input: &str, open: usize) -> Option<usize> {
+    if input.as_bytes().get(open) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < input.len() {
+        let ch = input[i..].chars().next()?;
+        match ch {
+            '\\' => {
+                i += 1;
+                if i < input.len() {
+                    let next = input[i..].chars().next()?;
+                    i += next.len_utf8();
+                }
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn push_raw_math_group_if_follows(
+    input: &str,
+    after_command: usize,
+    out: &mut String,
+) -> Option<usize> {
+    let group_start = skip_ascii_whitespace(input, after_command);
+    if !input[group_start..].starts_with('{') {
+        return None;
+    }
+    let close = find_matching_math_group(input, group_start)?;
+    out.push_str(&input[after_command..=close]);
+    Some(close + 1)
+}
+
+/// Return the index after a valid `[<dimension>]` line-spacing argument that
+/// follows `\\`, or `None` when the bracket is ordinary content.
+fn math_dimension_bracket_end(input: &str, open: usize) -> Option<usize> {
+    if input.as_bytes().get(open) != Some(&b'[') {
+        return None;
+    }
+    let close_rel = input[open + 1..].find(']')?;
+    let close = open + 1 + close_rel;
+    let content = &input[open + 1..close];
+    if content.len() > 32
+        || content
+            .chars()
+            .any(|c| matches!(c, '\n' | '\r' | '{' | '}' | '\\'))
+    {
+        return None;
+    }
+    let content = content.trim();
+    if content.is_empty() {
+        return None;
+    }
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    if matches!(bytes[0], b'+' | b'-') {
+        i = 1;
+    }
+    let number_start = i;
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+        i += 1;
+    }
+    if i == number_start || !content[number_start..i].chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let unit = content[i..].trim();
+    matches!(
+        unit,
+        "em" | "ex" | "pt" | "bp" | "mu" | "cm" | "mm" | "in" | "pc" | "dd" | "cc" | "sp"
+    )
+    .then_some(close + 1)
+}
+
 fn layout_math_tree(
     font: &latex_rust::MathFont,
     latex: &str,
     display: bool,
     font_size: MathFontSize,
 ) -> Option<latex_rust::MathBox> {
-    let ast = latex_rust::parse(latex).ok()?;
+    let normalized = normalize_math_latex(latex);
+    if normalized.trim().is_empty() {
+        return None;
+    }
+    let ast = latex_rust::parse(&normalized).ok()?;
     let style = if display {
         latex_rust::MathStyle::Display
     } else {
@@ -4318,6 +4683,180 @@ mod tests {
         let colored = math_image(r"x^2+\alpha", false, 0xFFFFFF, body).expect("colored math image");
         assert!(!Arc::ptr_eq(&first, &colored));
         assert!(math_image(r"\frac{1}{", false, 0, body).is_none());
+    }
+
+    #[test]
+    fn math_normalizer_leaves_supported_latex_untouched() {
+        let supported = [
+            r"\frac{1}{2}",
+            r"\dfrac{1}{2}",
+            r"\tfrac{1}{2}",
+            r"\binom{n}{k}",
+            r"\text{hello world}",
+            r"\textrm{abc}",
+            r"\mathbf{x}",
+            r"\operatorname{argmax}",
+            r"\displaystyle \frac{1}{2}",
+            r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            r"\begin{cases} x & x>0 \\ -x & x\le 0 \end{cases}",
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}",
+            r"a \, b \; c \! d \quad e",
+            r"\left( \frac{1}{2} \right)",
+            r"\sum_{i=1}^n i",
+            r"\sqrt[3]{x}",
+            r"\mathbb{R}^n",
+        ];
+        for input in supported {
+            assert_eq!(normalize_math_latex(input), input, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_normalizer_rewrites_unsupported_constructs() {
+        let cases = [
+            (r"\bm{x}", r"\boldsymbol{x}"),
+            (r"\bm x", r"\boldsymbol x"),
+            (r"\textnormal{abc}", r"\text{abc}"),
+            (r"\textup{abc}", r"\text{abc}"),
+            (r"\textmd{abc}", r"\text{abc}"),
+            (r"\lbrace x \rbrace", r"\{ x \}"),
+            (r"\lbrack x \rbrack", r"[ x ]"),
+            (r"\lparen x \rparen", r"( x )"),
+            (r"\left( a \middle| b \right)", r"\left( a | b \right)"),
+            (r"\mathnormal{x}", r"{x}"),
+            (r"\mathrel{:=}", r"{:=}"),
+            (r"\mathbin{\cdot}", r"{\cdot}"),
+            (
+                r"\mathop{\mathrm{argmax}}\limits_{x}",
+                r"{\mathrm{argmax}}\limits_{x}",
+            ),
+            (r"\mathclap{x}", r"{x}"),
+            (r"\smash[b]{x}", r"{x}"),
+            (r"\smash{x}", r"{x}"),
+            (r"\rlap{x}", r"{x}"),
+            (r"\thinspace", r"\,"),
+            (r"\medspace", r"\:"),
+            (r"\thickspace", r"\;"),
+            (r"\negthinspace", r"\!"),
+            (r"\enspace", r"\hspace{0.5em}"),
+            (r"\space", r"\ "),
+            (r"\degree", r"^{\circ}"),
+            (r"\argmax_{x}", r"\operatorname{argmax}_{x}"),
+            (r"\argmin_{x}", r"\operatorname{argmin}_{x}"),
+            (r"a \bmod b", r"a \operatorname{mod} b"),
+            (r"\pmod{n}", r"\quad(\operatorname{mod}\ {n})"),
+            (r"\pod{n}", r"\quad({n})"),
+            (r"\operatorname*{arg\,max}", r"\operatorname{arg max}"),
+            (
+                r"\begin{align*} a &= b \\ c &= d \end{align*}",
+                r"\begin{align} a &= b \\ c &= d \end{align}",
+            ),
+            (
+                r"\begin{gather*} a \\ b \end{gather*}",
+                r"\begin{gather} a \\ b \end{gather}",
+            ),
+            (
+                r"\begin{gathered} a \\ b \end{gathered}",
+                r"\begin{gather} a \\ b \end{gather}",
+            ),
+            (
+                r"\begin{equation*} x \end{equation*}",
+                r"\begin{equation} x \end{equation}",
+            ),
+            (
+                r"\begin{multline*} a \\ b \end{multline*}",
+                r"\begin{multline} a \\ b \end{multline}",
+            ),
+            (
+                r"\begin{dcases} x & y \end{dcases}",
+                r"\begin{cases} x & y \end{cases}",
+            ),
+            (
+                r"\begin{eqnarray} a &=& b \end{eqnarray}",
+                r"\begin{array}{rcl} a &=& b \end{array}",
+            ),
+            (
+                r"\begin{eqnarray*} a &=& b \end{eqnarray*}",
+                r"\begin{array}{rcl} a &=& b \end{array}",
+            ),
+            (
+                r"\begin{aligned} a &= b \\[4pt] c &= d \end{aligned}",
+                r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            ),
+            (
+                r"\begin{aligned} a &= b \\* c &= d \end{aligned}",
+                r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            ),
+            (
+                r"\begin{aligned} a &= b \\[not_a_dim] c &= d \end{aligned}",
+                r"\begin{aligned} a &= b \\[not_a_dim] c &= d \end{aligned}",
+            ),
+            ("a~b", r"a\ b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_math_latex(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_normalizer_preserves_malformed_and_empty_input() {
+        for input in [
+            "",
+            "   ",
+            r"\\",
+            r"\frac{1}{",
+            r"\{ \}",
+            r"\~",
+            r"\begin{align*",
+        ] {
+            assert_eq!(normalize_math_latex(input), input, "input: {input}");
+        }
+        assert_eq!(
+            normalize_math_latex(r"\pmod{\thinspace n}"),
+            r"\quad(\operatorname{mod}\ {\, n})"
+        );
+        let deeply_nested = format!("{}x{}", r"\pmod{".repeat(40), "}".repeat(40));
+        assert!(!normalize_math_latex(&deeply_nested).is_empty());
+    }
+
+    #[test]
+    fn normalized_math_constructs_render_to_svg() {
+        let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
+        let body = math_font_size(false, None);
+        let renderable = [
+            r"\begin{align*} a &= b \\[4pt] c &= d \end{align*}",
+            r"\operatorname*{arg\,max}_{x} f(x)",
+            r"\bm{x} \in \mathbb{R}^n",
+            r"\left( a \middle| b \right)",
+            r"\pmod{n}",
+            r"\textnormal{rank}(A)",
+            r"90\degree",
+            r"\begin{eqnarray*} a &=& b \\ c &=& d \end{eqnarray*}",
+        ];
+        for input in renderable {
+            let svg = render_math_svg(&font, input, false, 0, body)
+                .unwrap_or_else(|| panic!("expected SVG for {input}"));
+            assert!(svg.contains("<svg"), "missing svg root for {input}");
+            assert!(svg.contains("<path"), "missing glyph paths for {input}");
+        }
+        for invalid in [
+            "",
+            "   ",
+            r"\\",
+            r"\frac{1}{",
+            r"\href{https://example.com}{x}",
+            r"\text{中文}",
+        ] {
+            assert!(
+                render_math_svg(&font, invalid, false, 0, body).is_none(),
+                "expected fallback for {invalid:?}"
+            );
+        }
+        let first = math_image(r"\begin{align*} a &= b \end{align*}", false, 0, body)
+            .expect("normalized math image");
+        let second = math_image(r"\begin{align*} a &= b \end{align*}", false, 0, body)
+            .expect("cached normalized math image");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
