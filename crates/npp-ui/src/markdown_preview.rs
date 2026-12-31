@@ -2647,10 +2647,13 @@ fn may_define_math_macros(input: &str) -> bool {
 }
 
 fn expand_latex_with_table(latex: &mut String, table: &mut MathMacroTable) {
-    if !may_define_math_macros(latex) {
+    // Check the comment-stripped text so a definition split by `%` cannot
+    // bypass the fast path and mutate `table` before failing.
+    let cleaned = strip_math_comments(latex);
+    if !may_define_math_macros(&cleaned) {
         // Without a definition command `parse_math_macro_definitions` never
         // mutates the table, so expansion can run without cloning it.
-        if let Some(expanded) = expand_math_with_table(latex, table) {
+        if let Some(expanded) = expand_cleaned_math_with_table(&cleaned, table) {
             *latex = expanded;
         }
         return;
@@ -2658,7 +2661,7 @@ fn expand_latex_with_table(latex: &mut String, table: &mut MathMacroTable) {
     // Work on a copy so malformed/unsupported definitions never leave partial
     // macros behind for later expressions.
     let mut trial = table.clone();
-    if let Some(expanded) = expand_math_with_table(latex, &mut trial) {
+    if let Some(expanded) = expand_cleaned_math_with_table(&cleaned, &mut trial) {
         *table = trial;
         *latex = expanded;
     }
@@ -2666,7 +2669,11 @@ fn expand_latex_with_table(latex: &mut String, table: &mut MathMacroTable) {
 
 fn expand_math_with_table(input: &str, table: &mut MathMacroTable) -> Option<String> {
     let cleaned = strip_math_comments(input);
-    let body = parse_math_macro_definitions(&cleaned, table)?;
+    expand_cleaned_math_with_table(&cleaned, table)
+}
+
+fn expand_cleaned_math_with_table(cleaned: &str, table: &mut MathMacroTable) -> Option<String> {
+    let body = parse_math_macro_definitions(cleaned, table)?;
     let mut out = String::with_capacity(body.len());
     let mut budget = MathMacroBudget { expansions: 0 };
     expand_math_segment(&body, table, 0, &mut out, &mut budget)?;
@@ -5316,6 +5323,34 @@ mod tests {
             r"\newcommand{\R}{\mathbf{R}}\newcommand{\bad}[1]{#2}\R"
         );
         assert_eq!(table.defs["R"].body, r"\mathbb{R}");
+    }
+
+    #[test]
+    fn math_macros_comment_split_definitions_do_not_poison_table() {
+        let mut table = MathMacroTable::default();
+        let mut split = String::from("\\newcom%x\nmand{\\R}{X}\\edef");
+        expand_latex_with_table(&mut split, &mut table);
+        assert_eq!(split, "\\newcom%x\nmand{\\R}{X}\\edef");
+        assert!(table.defs.is_empty());
+        let mut split_def = String::from("% comment\n\\de%x\nf\\R{X}\\edef");
+        expand_latex_with_table(&mut split_def, &mut table);
+        assert_eq!(split_def, "% comment\n\\de%x\nf\\R{X}\\edef");
+        assert!(table.defs.is_empty());
+        let mut later = String::from(r"\R");
+        expand_latex_with_table(&mut later, &mut table);
+        assert_eq!(later, r"\R");
+
+        let blocks = parse_markdown(
+            "$$\n\\newcom%x\nmand{\\R}{X}\\edef\n$$\n\n$\\R$ and $\\newcommand{\\R}{\\mathbb{R}}\\R$\n",
+        );
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec!["\\R", r"\mathbb{R}"]);
     }
 
     #[test]
