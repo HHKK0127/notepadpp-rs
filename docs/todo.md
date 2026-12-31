@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 2fe004493d3b8283d6025659350ff97b91f28365 -->
+<!-- hash: 2931e4f6644f31236971ef47aa50e8acff574d96 -->
 
 ## todo
 
@@ -14,7 +14,6 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
 - [ ] `  #114.075` レビュー修正: 暗号化ストアfail-closedとknown_hosts一致優先等
 - [ ] `  #114.076` レビュー修正: UDL エンティティ衝突/XML検証とPDF CFF補完
-- [ ] `  #114.077` レビュー修正: 行数変更時の字句キャッシュ状態ずれ
 - [ ] `  #114.078` レビュー修正: Markdown 演算子名パニックとTeXマクロ展開上限
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
@@ -582,6 +581,8 @@
   > FTPS PROT C 対応を main へ統合 commit: 30dda53
 - [x] `  #114.074` UDL マネージャで Keywords2〜8 を編集可能にする
   > UDL Keywords2〜8 編集対応を main へ統合 commit: e8b0338
+- [x] `  #114.077` レビュー修正: 行数変更時の字句キャッシュ状態ずれ
+  > 行数変更時の字句キャッシュ状態ずれ修正を main へ統合 commit: 6990a20
 - [x] `  #114.079` レビュー修正: branch reset クラス内 \p{...} の class_first
   > branch reset クラス内 \p{...} 等の class_first 修正と重複判定削除を main へ統合 commit: c7b0b49
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
