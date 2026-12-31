@@ -1983,8 +1983,16 @@ impl UdlLexerRules {
             multipart_keywords: Vec::new(),
             comment_nesting: udl.style_nesting_mask("COMMENTS"),
             line_comment_nesting: udl.style_nesting_mask("LINE COMMENTS"),
-            comment_line_continue: expand_udl_comment_markers(udl.comment_line_continue()),
-            comment_line_close: expand_udl_comment_markers(udl.comment_line_close()),
+            comment_line_continue: udl
+                .comment_line_continues()
+                .into_iter()
+                .flat_map(|marker| expand_udl_comment_markers(Some(marker)))
+                .collect(),
+            comment_line_close: udl
+                .comment_line_closes()
+                .into_iter()
+                .flat_map(|marker| expand_udl_comment_markers(Some(marker)))
+                .collect(),
         }
     }
 

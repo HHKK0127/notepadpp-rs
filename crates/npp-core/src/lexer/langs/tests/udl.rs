@@ -872,3 +872,141 @@ fn udl_upstream_comments_continue_and_close_early() {
         "{tokens:?}"
     );
 }
+
+#[test]
+fn udl_multiple_comment_continue_and_close_markers_apply() {
+    let xml = r#"<NotepadPlus><UserLang name="MultiComments" ext="mcm">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01\ 01^ 02! 02? 03&lt;!-- 04--&gt;</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    assert_eq!(def.comment_line_continues(), vec!["\\", "^"]);
+    assert_eq!(def.comment_line_closes(), vec!["!", "?"]);
+    let lexer = Lexer::for_udl(&def);
+
+    // The second `01` continuation marker continues the line comment.
+    let line = "x # note ^";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::CommentLine && t.start == 2),
+        "{tokens:?}"
+    );
+    let line = "next comment ? tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::CommentLine)
+            .map(|t| &line[t.start..t.end])
+            .collect::<Vec<_>>(),
+        vec!["next comment ?"]
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+    assert!(
+        !state
+            .udl_frames
+            .iter()
+            .any(|f| matches!(f, UdlNestedFrame::LineComment))
+    );
+
+    // The second `02` early-close marker also closes a line comment.
+    let line = "#note? tail";
+    let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::CommentLine)
+            .map(|t| &line[t.start..t.end])
+            .collect::<Vec<_>>(),
+        vec!["#note?"]
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_delimiter_form_roundtrip_keeps_candidates() {
+    let xml = r#"<NotepadPlus><UserLang name="EntryMeta" ext="emt">
+            <KeywordLists>
+                <Keywords name="Delimiters">00((A B)) 00C 01\ 02] 02}</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let mut edited = def.clone();
+    let form = crate::udl::UdlVocabularyForm::from_def(&edited);
+    form.apply_to(&mut edited).unwrap();
+    let reparsed = crate::udl::UdlDef::parse_strict(&edited.to_xml())
+        .unwrap()
+        .remove(0);
+    let lexer = Lexer::for_udl(&reparsed);
+
+    // Entries keep their own close token: A/B close on `]`, C closes on `}`.
+    let (_, state) = lexer.tokenize_line("B body }", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1));
+    let (tokens, state) = lexer.tokenize_line("] tail", state);
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 2),
+        "{tokens:?}"
+    );
+    let (_, state) = lexer.tokenize_line("C body }", LexState::default());
+    assert_eq!(state.udl_delimiter, None);
+}
+
+#[test]
+fn udl_delimiter_form_roundtrip_keeps_per_entry_eol() {
+    let xml = r#"<NotepadPlus><UserLang name="EntryEol" ext="eel">
+            <KeywordLists>
+                <Keywords name="Delimiters">03((EOL &lt;)) 03{ 05((EOL &gt;)) 05}</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let mut edited = def.clone();
+    let form = crate::udl::UdlVocabularyForm::from_def(&edited);
+    form.apply_to(&mut edited).unwrap();
+    let reparsed = crate::udl::UdlDef::parse_strict(&edited.to_xml())
+        .unwrap()
+        .remove(0);
+    let lexer = Lexer::for_udl(&reparsed);
+
+    // Entry 0 opens at EOL and closes at EOL.
+    let (_, state) = lexer.tokenize_line("plain", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+    let (tokens, state) = lexer.tokenize_line("body tail", state);
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(2) && t.end == 9),
+        "{tokens:?}"
+    );
+    // Entry 1 is an explicit `{ ... }` pair (its close has no EOL flag);
+    // after `}` the following word is plain code again.
+    let line = "{body}tail";
+    let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 6 && t.end == 10),
+        "{tokens:?}"
+    );
+    let (_, state) = lexer.tokenize_line("{body", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+}
