@@ -321,9 +321,13 @@ pub struct UdlDef {
 /// whitespace-separated; an empty field clears that class. Delimiters use
 /// `N: open | escape | close` groups separated by `;` (tokens containing `|`,
 /// `;` or `"`, and tokens starting with `((`, are double-quoted; `""` escapes
-/// a quote; delimiters cannot contain whitespace; and `EOL` in the close slot
-/// closes at end of line). Prefix lists `Keywords1`..`Keywords8` separated by
-/// whitespace or commas.
+/// a quote; delimiters cannot contain whitespace). `EOL` is accepted in every
+/// slot: open opens at end of line and continues on the next line, escape
+/// skips the first character of the next line, and close closes at end of
+/// line. The form flattens each slot across entries, so applying a changed
+/// form normalizes per-entry EOL ownership into one entry per group (an
+/// unchanged form keeps the original XML entries). Prefix lists
+/// `Keywords1`..`Keywords8` separated by whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
     pub keywords2: String,
@@ -1714,7 +1718,12 @@ impl UdlDef {
     }
 
     fn comments_text(&self) -> String {
-        let upstream = self.preserved_xml.comments_upstream_codes;
+        // Emitting modeled 01/02 line markers requires upstream numbering, so
+        // switch the block markers to 03/04 as well whenever either marker is
+        // present (even in a newly created or legacy-coded definition).
+        let upstream = self.preserved_xml.comments_upstream_codes
+            || self.comment_line_continue.is_some()
+            || self.comment_line_close.is_some();
         let mut tokens: Vec<String> = Vec::new();
         let mut seen_line = false;
         let mut seen_line_continue = false;
@@ -1786,16 +1795,29 @@ impl UdlDef {
         if !seen_line && let Some(line) = &self.comment_line {
             tokens.push(format!("00{line}"));
         }
-        if upstream
-            && !seen_line_continue
-            && let Some(cont) = &self.comment_line_continue
-        {
+        if !seen_line_continue && let Some(cont) = &self.comment_line_continue {
             tokens.push(format!("01{cont}"));
         }
-        if upstream
-            && !seen_line_close
-            && let Some(close) = &self.comment_line_close
-        {
+        if !seen_line_close && let Some(close) = &self.comment_line_close {
+            // A non-empty 02 alone is ambiguous with a legacy block opener
+            // (`02/*`); emit the bare 02 placeholder when no other emitted
+            // marker marks the output as upstream so a re-parse keeps `close`
+            // as a line closer.
+            let has_continue_signal = self
+                .comment_line_continue
+                .as_deref()
+                .is_some_and(|marker| !marker.is_empty());
+            let has_block_signal = self
+                .comment_start
+                .as_deref()
+                .is_some_and(|marker| !marker.is_empty())
+                && self
+                    .comment_end
+                    .as_deref()
+                    .is_some_and(|marker| !marker.is_empty());
+            if !has_continue_signal && !has_block_signal {
+                tokens.push("02".to_string());
+            }
             tokens.push(format!("02{close}"));
         }
         let start_code = if upstream { "03" } else { "02" };
@@ -4085,8 +4107,10 @@ fn is_udl_mirrored_comment_pair(open: &str, close: &str) -> bool {
 /// Decide how to interpret comment codes. Standard upstream files always emit
 /// bare `01`/`02` placeholders, `02((EOL))` line closers or non-empty `01`
 /// continuation markers; those unambiguously use upstream numbering. A
-/// non-empty `03`/`04` pair is treated as upstream unless `02`/`03` form a
-/// mirrored legacy block pair (which keeps existing legacy files intact).
+/// non-empty `03`/`04` pair is treated as upstream; when a non-empty `02`
+/// marker is also present, `03`/`04` must themselves form a mirrored pair
+/// (otherwise `02`/`03` is treated as a legacy block pair, keeping legacy
+/// files with a raw `04` intact).
 fn comments_use_upstream_codes(text: &str) -> bool {
     let mut upstream = false;
     let mut open_02: Option<&str> = None;
@@ -4115,10 +4139,13 @@ fn comments_use_upstream_codes(text: &str) -> bool {
     if upstream {
         return true;
     }
-    if let (Some(open03), Some(_), Some(open02)) = (open_03, open_04, open_02) {
-        return !is_udl_mirrored_comment_pair(open02, open03);
+    if let (Some(open03), Some(open04)) = (open_03, open_04) {
+        if open_02.is_some() {
+            return is_udl_mirrored_comment_pair(open03, open04);
+        }
+        return true;
     }
-    open_03.is_some() && open_04.is_some()
+    false
 }
 
 /// Parse the `Comments` list. Legacy code layout is `00` line, `02` block
@@ -7293,5 +7320,111 @@ mod tests {
         assert_eq!(def.comment_line_continue, None);
         assert_eq!(def.comment_line_close, None);
         assert!(def.to_xml().contains("00# 01 02/* 03*/ 04--&gt;"));
+    }
+
+    #[test]
+    fn legacy_non_mirrored_block_pair_with_raw_04_stays_legacy() {
+        let xml = r#"<NotepadPlus><UserLang name="LegacyRaw04" ext="lr4">
+            <KeywordLists>
+                <Keywords name="Comments">00# 02BEGIN 03END 04foo</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert!(!def.preserved_xml.comments_upstream_codes);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("BEGIN"));
+        assert_eq!(def.comment_end.as_deref(), Some("END"));
+        assert_eq!(def.comment_line_continue, None);
+        assert_eq!(def.comment_line_close, None);
+        let serialized = def.to_xml();
+        assert!(
+            serialized.contains("00# 02BEGIN 03END 04foo"),
+            "{serialized}"
+        );
+    }
+
+    #[test]
+    fn upstream_mirrored_pair_with_line_close_marker_stays_upstream() {
+        let xml = r#"<NotepadPlus><UserLang name="UpMirrored" ext="upm">
+            <KeywordLists>
+                <Keywords name="Comments">00# 02END 03&lt;!-- 04--&gt;</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert!(def.preserved_xml.comments_upstream_codes);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_line_close.as_deref(), Some("END"));
+        assert_eq!(def.comment_start.as_deref(), Some("<!--"));
+        assert_eq!(def.comment_end.as_deref(), Some("-->"));
+        assert!(def.to_xml().contains("00# 02END 03&lt;!-- 04--&gt;"));
+    }
+
+    #[test]
+    fn comment_continue_close_setters_serialize_for_default_and_legacy_defs() {
+        let mut def = UdlDef {
+            name: "Fresh".to_string(),
+            extensions: vec!["frsh".to_string()],
+            ..Default::default()
+        };
+        def.set_comment_line(Some("#".to_string()));
+        def.set_comment_line_continue(Some("\\".to_string()));
+        def.set_comment_line_close(Some("END".to_string()));
+        def.set_comment_start(Some("/*".to_string()));
+        def.set_comment_end(Some("*/".to_string()));
+        let xml = def.to_xml();
+        assert!(
+            xml.contains("00# 01\\ 02END 03/* 04*/"),
+            "fresh definition lost upstream comment markers: {xml}"
+        );
+        let parsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert!(parsed.preserved_xml.comments_upstream_codes);
+        assert_eq!(parsed.comment_line().as_deref(), Some("#"));
+        assert_eq!(parsed.comment_line_continue().as_deref(), Some("\\"));
+        assert_eq!(parsed.comment_line_close().as_deref(), Some("END"));
+        assert_eq!(parsed.comment_start().as_deref(), Some("/*"));
+        assert_eq!(parsed.comment_end().as_deref(), Some("*/"));
+        assert_eq!(parsed.to_xml(), xml);
+
+        // A close marker alone needs a bare 02 placeholder so the re-parse
+        // does not mistake the non-empty 02 for a legacy block opener.
+        let mut close_only = UdlDef {
+            name: "CloseOnly".to_string(),
+            extensions: vec!["cls".to_string()],
+            ..Default::default()
+        };
+        close_only.set_comment_line(Some("#".to_string()));
+        close_only.set_comment_line_close(Some("END".to_string()));
+        let close_xml = close_only.to_xml();
+        assert!(close_xml.contains("00# 02 02END"), "{close_xml}");
+        let reparsed = UdlDef::parse_strict(&close_xml).unwrap().remove(0);
+        assert!(reparsed.preserved_xml.comments_upstream_codes);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("#"));
+        assert_eq!(reparsed.comment_line_close().as_deref(), Some("END"));
+        assert_eq!(reparsed.comment_start, None);
+        assert_eq!(reparsed.to_xml(), close_xml);
+
+        let legacy_xml = r#"<NotepadPlus><UserLang name="LegacySet" ext="lgs">
+            <KeywordLists>
+                <Keywords name="Comments">00# 02/* 03*/ 04--&gt;</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let mut legacy = UdlDef::parse_strict(legacy_xml).unwrap().remove(0);
+        assert!(!legacy.preserved_xml.comments_upstream_codes);
+        legacy.set_comment_line_continue(Some("\\".to_string()));
+        legacy.set_comment_line_close(Some("END".to_string()));
+        let legacy_out = legacy.to_xml();
+        assert!(
+            legacy_out.contains("00# 03/* 04*/ 04--&gt; 01\\ 02END"),
+            "{legacy_out}"
+        );
+        let reparsed = UdlDef::parse_strict(&legacy_out).unwrap().remove(0);
+        assert!(reparsed.preserved_xml.comments_upstream_codes);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("#"));
+        assert_eq!(reparsed.comment_line_continue().as_deref(), Some("\\"));
+        assert_eq!(reparsed.comment_line_close().as_deref(), Some("END"));
+        assert_eq!(reparsed.comment_start().as_deref(), Some("/*"));
+        assert_eq!(reparsed.comment_end().as_deref(), Some("*/"));
+        assert_eq!(reparsed.to_xml(), legacy_out);
+        assert!(legacy_out.contains("04--&gt;"), "{legacy_out}");
     }
 }

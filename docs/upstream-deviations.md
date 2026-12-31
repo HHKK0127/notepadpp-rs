@@ -70,7 +70,8 @@
   name-keyed CFF は OTTO へ正規化した `/Subtype /OpenType`（CID = グリフ ID、
   PDF 1.6。必要な場合だけヘッダーを 1.6 に上げる）を使う。CFF1 は限定サブセット
   （全グリフ ID/CID スロットを維持し、未使用グリフの Type 2 charstring だけを
-  `endchar` に置換。charset・FDSelect・Strings・Private/Subrs は保持）を試み、
+  `endchar` に置換し、Top DICT の Encoding（op 16）は除去。charset・FDSelect・
+  Strings・Private/Subrs は保持）を試み、
   name-keyed で使用 charstring が subr 呼び出し・hintmask・escaped operator・
   `seac` を含む場合や非縮小時は全体を埋め込む（サブセット時は 6 文字タグ+`+`）。
   OS/2 `fsType` の No subsetting（bit 8 / `0x0100`）が立つフォントは
@@ -260,9 +261,9 @@
   1024 件を上限とし、Top DICT と FDArray 各 Font DICT の内容および Private
   (op 18) の size/offset が CFF 内に収まることを検証する。負値など範囲外や不正
   オフセットは CFF 埋め込みを拒否してフォールバックする。CFF1 サブセットはグリフ
-  ID/CID スロットを維持したまま未使用 charstring を `endchar` に置換し、charset・
-  FDSelect・Strings・Private DICT（参照される Local Subrs INDEX を含む）は元の
-  内容を保持する。CID-keyed は構造を検証できて縮小する場合に適用し、name-keyed は
+  ID/CID スロットを維持したまま未使用 charstring を `endchar` に置換し、Top DICT の
+  Encoding（op 16）を除去する。charset・FDSelect・Strings・Private DICT（参照される
+  Local Subrs INDEX を含む）は元の内容を保持する。CID-keyed は構造を検証できて縮小する場合に適用し、name-keyed は
   使用 charstring が subr 呼び出し・hintmask・escaped operator・`seac` を含まない
   自己完結したものに限る（条件を満たさない場合や非縮小時は全体埋め込みへフォール
   バック）。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
@@ -309,7 +310,8 @@
   Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
   こと、メトリクスを読めないフォントでは行送りが Type0 標準メトリクスになること、
   CFF1 は限定サブセット（未使用 charstring の `endchar` 置換のみで、グリフスロット・
-  charset・FDSelect・Strings・Private/Subrs は保持）のため CID-keyed でも未使用
+  charset・FDSelect・Strings・Private/Subrs は保持し、Top DICT の Encoding（op 16）は
+  除去）のため CID-keyed でも未使用
   グリフ分以外の索引・サブルーチンは残ること、name-keyed で使用 charstring が subr・
   hintmask・escaped operator・`seac` を含む場合や非縮小、`fsType` No subsetting の
   フォントはフォント全体を埋め込むためファイルが大きくなること、TTC は選択フェイスを
@@ -1615,19 +1617,21 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `<Settings><Keywords name="Comments">` も読み込んでモデルへ取り込み、書き戻し時は
   `<KeywordLists>` の正規位置へ 1 箇所だけ出力する（二重化しない）。canonical と legacy の
   優先判定は `<UserLang>` 定義ごとに行い、別定義の canonical コメントが後続定義の legacy を
-  隠さない。複数の `00`/`02`/`03`
-  マーカーは各トークンの原文を保持し、モデル（`comment_line` / `comment_start` /
-  `comment_end`）の編集を反映するのは各種類の最初の 1 件のみで、残りは原文を維持する。
-  モデル値が `None` の種類は同種マーカーを全件省略し（未使用の 01/04 等 Raw マーカーは
-  保持）、再パースで復活させない。未解決の `&foo;` エンティティ参照は専用の内部表現で保持し、
+  隠さない。複数の `00`/`01`/`02`/`03`/`04`
+  マーカーは各トークンの原文を保持し、上流形式の `01`/`02` は `comment_line_continue` /
+  `comment_line_close` としてモデル化し、旧形式の `02`/`03` はブロックコメント開始/終了として
+  解釈する。モデル（`comment_line` / `comment_line_continue` / `comment_line_close` /
+  `comment_start` / `comment_end`）の編集を反映するのは各種類の最初の 1 件のみで、残りは
+  原文を維持する。モデル値が `None` の種類は同種マーカーを全件省略し（旧形式および上流
+  形式以外の 01/04 等 Raw マーカーは保持）、再パースで復活させない。未解決の `&foo;` エンティティ参照は専用の内部表現で保持し、
   書き戻しで `&foo;` のまま出力する（`&amp;foo;` へ二重エスケープしない）。空にした
   キーワードクラスは未モデル属性と要素スロットも合わせて除去し、孤立した属性を残さない。
   元から空のキーワードクラスに空フォームを適用した場合は未変更として要素スロットと
   未モデル属性を保持する。
 - 未モデル XML の保持: `UdlXmlExtras` が `<UserLang>` 全体の未知属性（`darkModeTheme`・
   `udlVersion` 等）、`<Settings>` の未知属性と `<Prefix>` 等の子要素、`<Global>` の未知属性、
-  `<KeywordLists>` / `<Keywords name="Comments">` の未知属性と 01/04 等の未使用コメント
-  マーカー、未モデルの `<Keywords>`（フォルダー/折りたたみ用リスト等）、キーワードクラスと
+  `<KeywordLists>` / `<Keywords name="Comments">` の未知属性と旧形式および上流形式以外の
+  01/04 等の Raw コメントマーカー、未モデルの `<Keywords>`（フォルダー/折りたたみ用リスト等）、キーワードクラスと
   `<WordsStyle>` の未知属性、`<Styles>` / `<UserLang>` 直下の未知要素・コメントを保持する。
   Operators/Numbers/Delimiters と `<Prefix>` はモデル化し、XML から解釈してレクサー・
   スタイルへ反映する。`<UserLang>` 内は編集・リネーム・エクスポート/インポートで保持し、
@@ -1671,8 +1675,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
     上流の折りたたみ用フォルダー（FOLDERS_*）ビットは保持のみで不使用。
   - 上流 `Comments` は 00/01/02（行 open/continue/close）と 03/04（ブロック open/close）の
     番号差を検出して解釈する。検出は「非空の 01」「空または EOL 相当の 02」「非空の 03/04
-    組（ただし 02/03 が `/*`→`*/` 等の対向デリミタなら旧形式）」を条件とし、既存の旧形式
-    （00=行、02=ブロック開始、03=ブロック終了、04 等は Raw 保持）は維持する。そのため上流
+    組（02 も非空なら 03/04 が対向デリミタのときのみ上流とし、02/03 の旧形式対向デリミタや
+    非対向 02/03+04 は旧形式）」を条件とし、既存の旧形式（00=行、02=ブロック開始、
+    03=ブロック終了、04 等は Raw 保持）は維持する。そのため上流
     形式でも 01 が空・02 が通常文字列・03/04 が非空で 02/03 が既知の対に見える定義は旧形式
     として解釈されうる。01 の行継続（行末文字列一致）、02 の行内早期終了（行コメント中の
     一致位置で終了し後続を通常コードへ戻す）、02 の `((EOL))` 行末終了は最初のマーカー
