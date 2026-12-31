@@ -82,7 +82,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
 - ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
 - 設定（`npp-core::config`）
   - `Config` 構造体（serde）を JSON で読み書き（`$XDG_CONFIG_HOME/notepadpp-rs/config.json`、無ければ `~/.config/notepadpp-rs/config.json`。Windows では `%APPDATA%\notepadpp-rs\config.json`）
-  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）。`schema_version`（現行 `CONFIG_SCHEMA_VERSION = 3`）を保存し、旧ファイルでは欠落時に既定値で補う。v1 の右端マージン既定値（80）は v2 への移行時に 0 へ戻す
+  - `#[serde(default)]` により未知・欠落フィールドは既定値で読める（前方互換）。`schema_version`（現行 `CONFIG_SCHEMA_VERSION = 6`）を保存し、旧ファイルでは欠落時に既定値で補う。`schema_version` が無いファイルは v1 として移行する。v1→v2: 右端マージン既定値 80 を 0 へ。v2→v3: 旧既定値を上流に合わせてリセット（`backspace_unindent=false` / `scroll_beyond_last_line=true` / `auto_close_brackets=false` / `show_wrap_marker=false` / `auto_save_interval_secs=7`）。v3→v4: 非空の旧 `default_dir` を `open_save_dir=UserDefined` へ移行。v4→v5: `show_markdown_preview=false` へリセット。v5→v6: `hot_exit=true` へリセット（上流 Notepad++ の session snapshot 既定 ON に合わせる。v5 以前の設定に保存された明示 `false` も旧既定値として上書きし、v6 で保存した明示 `false` は保持する）
   - Notepad++ `config.xml` のサブセット相互変換 API（`Config::from_xml` / `Config::to_xml`。`TabSetting` / `NewDocDefaultSettings` / `ScintillaPrimaryView` / `DetectEncoding` / `MRU` / `DarkMode` / `Edge` 等）。アプリの保存先は `config.json` で、`config.xml` の自動読み込みは行わない
   - 新規文書へ既定 EOL・エンコーディング・言語を適用、最近使ったファイルを重複排除・件数上限付きで管理
   - ログ（`npp-core::logging`）

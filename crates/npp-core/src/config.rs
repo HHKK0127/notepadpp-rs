@@ -1274,6 +1274,11 @@ impl Config {
             // (RememberLastSession + periodic backups) by default. The old
             // port default prompted on quit, so migrate old configs to the
             // upstream-compatible Hot Exit default.
+            //
+            // This intentionally resets the stored value even when a pre-v6
+            // config explicitly saved `hot_exit: false`, treating it as the
+            // old default rather than an opt-out (the same old-default reset
+            // policy as v1..v5). Configs saved at v6 keep an explicit false.
             self.hot_exit = true;
         }
         self.tab_width = self.tab_width.clamp(1, 16);
@@ -2548,6 +2553,8 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         // Old schema files that saved the previous false default migrate on.
+        // This includes an explicit `hot_exit: false` written before v6,
+        // which is intentionally treated as the old default and reset.
         fs::write(&path, r#"{"schema_version":5,"hot_exit":false}"#).unwrap();
         let migrated = Config::load_from(&path).unwrap();
         assert!(migrated.hot_exit);

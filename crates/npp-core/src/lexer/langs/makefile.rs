@@ -344,7 +344,11 @@ pub(in crate::lexer) fn make_undefine_variables(
         }
         if j > name_start {
             let name: String = chars[name_start..j].iter().collect();
-            Arc::make_mut(&mut state.make_variables).remove(&name);
+            // Check before copy-on-write so undefining a missing variable does
+            // not clone a shared table only to discard the clone.
+            if state.make_variables.contains_key(&name) {
+                Arc::make_mut(&mut state.make_variables).remove(&name);
+            }
             if name == ".RECIPEPREFIX" {
                 state.make_recipe_prefix = None;
             }

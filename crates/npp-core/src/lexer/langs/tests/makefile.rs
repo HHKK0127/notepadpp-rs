@@ -583,6 +583,36 @@ fn makefile_question_assignment_keeps_existing_and_skips_cow() {
 }
 
 #[test]
+fn makefile_undefine_missing_skips_cow() {
+    let make = lexer("makefile");
+    let (_, state) = make.tokenize_line("A = first", LexState::default());
+
+    // Undefining a variable that is not defined is a no-op and must not
+    // trigger copy-on-write on a shared table.
+    let cloned = state.clone();
+    assert!(Arc::ptr_eq(&state.make_variables, &cloned.make_variables));
+    let (_, after) = make.tokenize_line("undefine MISSING", cloned);
+    assert_eq!(
+        after.make_variables.get("A").map(String::as_str),
+        Some("first")
+    );
+    assert!(
+        Arc::ptr_eq(&state.make_variables, &after.make_variables),
+        "missing-key undefine must not clone the shared variable table"
+    );
+
+    // Undefining an existing variable still removes it and detaches.
+    let cloned = state.clone();
+    let (_, removed) = make.tokenize_line("undefine A", cloned);
+    assert!(!removed.make_variables.contains_key("A"));
+    assert!(!Arc::ptr_eq(&state.make_variables, &removed.make_variables));
+    assert_eq!(
+        state.make_variables.get("A").map(String::as_str),
+        Some("first")
+    );
+}
+
+#[test]
 fn makefile_define_stack_clones_are_independent() {
     let make = lexer("makefile");
     let (_, state) = make.tokenize_line("define outer", LexState::default());

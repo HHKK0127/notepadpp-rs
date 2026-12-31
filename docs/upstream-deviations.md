@@ -36,6 +36,9 @@
   hot_exit=true（上流の _isSnapshotMode=true・_rememberLastSession=true 既定に相当。
   終了時に未保存タブをバックアップして次回起動時に復元）、remember_last_session=true、
   backup_on_save=false（上流 _backup=bak_none 相当）
+- config.json の schema_version は 6。v5 以前の設定は移行時に hot_exit を true へ
+  リセットして上流既定 ON へ合わせる（v5 以前に保存された明示 false も旧既定値として
+  上書きし、v6 で保存した明示 false は保持する）
 - config.xml: <GUIConfigs> ルート、RememberLastSession、ScintillaPrimaryView の
   whiteSpaceShow/eolShow/wrapSymbolShow/scrollBeyondLastLine/edgeMultiColumnPos/
   folderMarkStyle、TabBar GUIConfig（drawTopBar/reduce 含む）、DarkMode enableWindowsMode
