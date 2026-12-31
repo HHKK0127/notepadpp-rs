@@ -1998,8 +1998,18 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   principal ワイルドカード/大文字小文字・critical options・非ホスト証明書）・
   クライアント鍵 DER の zeroize・passive 欠落時の既定パッシブ・
   SFTP アクティブ拒否・クイック接続フォームのモード設定）。`cargo test -p npp-core remote::`
-  で実行。実 FTP/FTPS/SFTP サーバーとの接続テストおよびアクティブモードの
-  実サーバー/NAT 越え検証は未実施（Windows ビルドは CI で確認）。
+  で実行。実 FTP/FTPS/SFTP サーバー向けには環境変数ゲートの ignored 統合テスト雛形
+  `crates/npp-core/tests/remote_live.rs` を追加した（接続・一覧・アップロード・
+  `retrieve` と一時ファイルへの `download_to_file`・削除・パス検証。`NPP_REMOTE_TEST_
+  <FTP|FTPS|FTPSI|SFTP>_HOST` と `_USER` を必須、`_PORT`/`_PASSWORD`/`_DIR`/`_PASSIVE`
+  （FTP/FTPS/FTPSI、false で active モード）、FTPS の `_CA_CERT_PATH`/
+  `_ACCEPT_INVALID_CERTS`/`_CLIENT_CERT_PATH`/`_CLIENT_KEY_PATH`/`_CLIENT_KEY_PASSPHRASE`/
+  `_DATA_PROTECTION`、SFTP の `_KEY_PATH`/`_KEY_PASSPHRASE`/`_USE_SSH_AGENT` を環境変数
+  からのみ読み、未設定なら `--ignored` 指定時も外部接続せずスキップ、秘密情報はログ・
+  エラー・`Debug` に出さない。詳細は README のビルド節を参照）。通常の `cargo test` でも
+  ゲート・既定値・設定エラー・秘密情報マスクの単体テストを実行する。実サーバーでの
+  テスト実行およびアクティブモードの実サーバー/NAT 越え検証は未実施（Windows ビルドは
+  CI で確認）。
   FTPS クライアント認証での DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は
   未対応
 ```
