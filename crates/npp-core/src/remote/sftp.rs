@@ -22,9 +22,10 @@
 //! that key. ssh-agent certificate identities are also tried alongside plain
 //! identities.
 //!
-//! Host key verification uses `~/.ssh/known_hosts` via `russh` (including
-//! hashed hostnames because the `hash-sha1` feature is enabled). Changed host
-//! keys and unreadable or malformed `known_hosts` files are always rejected.
+//! Host key verification uses `~/.ssh/known_hosts` with OpenSSH-compatible
+//! entry parsing and pattern matching (tabs, repeated spaces, wildcards,
+//! negation, bracketed ports and hashed hostnames). Changed host keys and
+//! unreadable or malformed `known_hosts` files are always rejected.
 //! Keys matching a `@revoked` entry (including the signing CA key of a host
 //! certificate) are rejected before any known-key or `@cert-authority`
 //! match, without offering TOFU. A server host certificate is accepted only
@@ -51,10 +52,10 @@ use russh::client::{Config as SshConfig, Handle, Handler};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::certificate::CertType;
-use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
+use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns, Marker};
 use russh::keys::{
     Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
-    PublicKeyOrCertificate, check_known_hosts_path, load_secret_key,
+    PublicKeyOrCertificate, load_secret_key,
 };
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpError;
@@ -1406,7 +1407,8 @@ fn validate_host_certificate_at(
     }
 
     let mut ca_keys = Vec::new();
-    for entry in &entries {
+    for item in &entries {
+        let entry = &item.entry;
         if entry.marker() == Some(&Marker::CertAuthority)
             && known_hosts_patterns_match(entry.host_patterns(), host, port)
         {
@@ -1440,7 +1442,12 @@ fn validate_host_certificate_at(
         )));
     }
     let principals = certificate.valid_principals();
-    if !principals.is_empty() && !principals.iter().any(|principal| principal == host) {
+    let host_lower = host.trim().to_ascii_lowercase();
+    if !principals.is_empty()
+        && !principals.iter().any(|principal| {
+            wildcard_match(&principal.trim().to_ascii_lowercase(), host_lower.as_str())
+        })
+    {
         return Err(SftpClientError(format!(
             "Host key verification failed: host certificate for {host}:{port} is not valid for this host (principal mismatch)"
         )));
@@ -1542,6 +1549,12 @@ fn ensure_known_hosts_path_accessible(known_hosts_path: &Path) -> Result<(), Sft
     Ok(())
 }
 
+/// A parsed `known_hosts` entry together with its 1-based source line number.
+struct KnownHostsEntry {
+    line: usize,
+    entry: Entry,
+}
+
 /// Read and parse every entry of `known_hosts_path`, treating a missing file
 /// as empty. Unreadable files, unknown markers and malformed lines are errors
 /// that include the presented key details.
@@ -1550,7 +1563,7 @@ fn read_known_hosts_entries(
     port: u16,
     key: &PublicKey,
     known_hosts_path: &Path,
-) -> Result<Vec<Entry>, SftpClientError> {
+) -> Result<Vec<KnownHostsEntry>, SftpClientError> {
     ensure_known_hosts_path_accessible(known_hosts_path)?;
     let contents = match std::fs::read_to_string(known_hosts_path) {
         Ok(contents) => contents,
@@ -1564,15 +1577,28 @@ fn read_known_hosts_entries(
     };
     let info = host_key_info(host, port, key, known_hosts_path);
     let mut entries = Vec::new();
-    for entry in KnownHosts::new(&contents) {
-        let entry = entry.map_err(|error| {
+    for (index, raw_line) in contents.lines().enumerate() {
+        // Match the OpenSSH/ssh-key line rules: strip comments, ignore blank
+        // lines, then parse the whitespace-separated entry (tabs and runs of
+        // spaces are accepted).
+        let line = raw_line
+            .split_once('#')
+            .map_or(raw_line, |(before, _)| before)
+            .trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let entry = line.parse::<Entry>().map_err(|error| {
             SftpClientError(format!(
                 "Host key verification failed for {host}:{port} ({}): {}: {error}",
                 host_key_label(&info),
                 known_hosts_path.display()
             ))
         })?;
-        entries.push(entry);
+        entries.push(KnownHostsEntry {
+            line: index + 1,
+            entry,
+        });
     }
     Ok(entries)
 }
@@ -1581,8 +1607,9 @@ fn read_known_hosts_entries(
 ///
 /// Host patterns use the same matching rules as `@cert-authority` entries
 /// (plain, wildcard, negation, bracketed port and hashed hostnames).
-fn is_revoked_key(entries: &[Entry], host: &str, port: u16, key: &PublicKey) -> bool {
-    entries.iter().any(|entry| {
+fn is_revoked_key(entries: &[KnownHostsEntry], host: &str, port: u16, key: &PublicKey) -> bool {
+    entries.iter().any(|item| {
+        let entry = &item.entry;
         entry.marker() == Some(&Marker::Revoked)
             && known_hosts_patterns_match(entry.host_patterns(), host, port)
             && entry.public_key().key_data() == key.key_data()
@@ -1591,9 +1618,11 @@ fn is_revoked_key(entries: &[Entry], host: &str, port: u16, key: &PublicKey) -> 
 
 /// Classify `key` against the entries for `host:port` in `known_hosts_path`.
 ///
-/// Unreadable files, non-file paths, unknown markers and malformed known_hosts
-/// entries remain errors with the same wording as the original strict verifier.
-/// A `@revoked` match always rejects before any known-key match is considered.
+/// Plain entries are matched with the same OpenSSH pattern rules as
+/// `@cert-authority`/`@revoked` (wildcards, negation, bracketed ports, hashed
+/// hostnames). Unreadable files, non-file paths, unknown markers and malformed
+/// known_hosts entries remain errors. A `@revoked` match always rejects before
+/// any known-key match is considered.
 fn classify_known_host_key(
     host: &str,
     port: u16,
@@ -1605,17 +1634,31 @@ fn classify_known_host_key(
         let info = host_key_info(host, port, key, known_hosts_path);
         return Err(SftpClientError(revoked_host_key_message(&info)));
     }
-    match check_known_hosts_path(host, port, key, known_hosts_path) {
-        Ok(true) => Ok(KnownHostKeyStatus::Match),
-        Ok(false) => Ok(KnownHostKeyStatus::Unknown),
-        Err(russh::keys::Error::KeyChanged { line }) => Ok(KnownHostKeyStatus::Changed { line }),
-        Err(error) => {
-            let info = host_key_info(host, port, key, known_hosts_path);
-            Err(SftpClientError(format!(
-                "Host key verification failed for {host}:{port} ({}): {error}",
-                host_key_label(&info)
-            )))
+    let mut matched = false;
+    let mut changed_line = None;
+    for item in &entries {
+        let entry = &item.entry;
+        // Only plain entries establish a host key; marker entries are handled
+        // separately (`@revoked` above and `@cert-authority` for certificates).
+        if entry.marker().is_some() {
+            continue;
         }
+        if !known_hosts_patterns_match(entry.host_patterns(), host, port) {
+            continue;
+        }
+        let recorded = entry.public_key();
+        if recorded.key_data() == key.key_data() {
+            matched = true;
+        } else if recorded.algorithm() == key.algorithm() {
+            changed_line.get_or_insert(item.line);
+        }
+    }
+    if let Some(line) = changed_line {
+        Ok(KnownHostKeyStatus::Changed { line })
+    } else if matched {
+        Ok(KnownHostKeyStatus::Match)
+    } else {
+        Ok(KnownHostKeyStatus::Unknown)
     }
 }
 
@@ -1709,39 +1752,28 @@ fn ensure_known_hosts_parent(known_hosts_path: &Path) -> Result<(), SftpClientEr
     }
 }
 
-/// Scan plain (unhashed) known_hosts lines for the target host while holding
-/// the file lock. Returns `Ok(true)` when the same key is already recorded,
-/// `Err` for a different key of the same algorithm (changed key), and
-/// `Ok(false)` when no plain entry conflicts. Hashed entries were already
-/// checked by [`classify_known_host_key`] before taking the lock.
-fn scan_plain_known_hosts_entries(
+/// Scan `known_hosts` entries for the target host while holding the file lock.
+/// Returns `Ok(true)` when the same key is already recorded, `Err` for a
+/// different key of the same algorithm (changed key), and `Ok(false)` when no
+/// plain entry conflicts. Entries are matched with the same OpenSSH pattern
+/// rules as [`classify_known_host_key`] so wildcard, negated, bracketed-port
+/// and hashed entries stay consistent with the pre-lock classification.
+fn scan_known_hosts_entries_locked(
     contents: &str,
-    host_pattern: &str,
+    host: &str,
+    port: u16,
     key: &PublicKey,
     info: &HostKeyInfo,
 ) -> Result<bool, SftpClientError> {
     for (index, raw_line) in contents.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = raw_line
+            .split_once('#')
+            .map_or(raw_line, |(before, _)| before)
+            .trim_end();
+        if line.is_empty() {
             continue;
         }
-        let mut fields = line.split_whitespace();
-        let Some(hosts_field) = fields.next() else {
-            continue;
-        };
-        if !hosts_field
-            .split(',')
-            .any(|pattern| pattern == host_pattern)
-        {
-            continue;
-        }
-        let Some(_key_type) = fields.next() else {
-            continue;
-        };
-        let Some(key_base64) = fields.next() else {
-            continue;
-        };
-        let recorded = russh::keys::parse_public_key_base64(key_base64).map_err(|error| {
+        let entry = line.parse::<Entry>().map_err(|error| {
             SftpClientError(format!(
                 "Host key verification failed for {}:{} ({}): {error}",
                 info.host,
@@ -1749,7 +1781,13 @@ fn scan_plain_known_hosts_entries(
                 host_key_label(info)
             ))
         })?;
-        if recorded == *key {
+        if entry.marker().is_some()
+            || !known_hosts_patterns_match(entry.host_patterns(), host, port)
+        {
+            continue;
+        }
+        let recorded = entry.public_key();
+        if recorded.key_data() == key.key_data() {
             return Ok(true);
         }
         if recorded.algorithm() == key.algorithm() {
@@ -1824,7 +1862,7 @@ fn append_known_host_entry(
         ))
     })?;
     let text = String::from_utf8_lossy(&contents);
-    if scan_plain_known_hosts_entries(&text, &host_pattern, key, &info)? {
+    if scan_known_hosts_entries_locked(&text, host, port, key, &info)? {
         return Ok(());
     }
     let needs_newline = contents.last().is_some_and(|byte| *byte != b'\n');
@@ -2228,6 +2266,82 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("is marked @revoked"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn matches_plain_known_hosts_entries_with_tabs_spaces_wildcards_negation_and_ports() {
+        let key = parse_key(ED25519_KEY_A);
+
+        let path = temp_known_hosts(
+            "plain-tab",
+            &format!("example.test\tssh-ed25519\t{ED25519_KEY_A}\n"),
+        );
+        assert!(verify_known_host_key("example.test", 22, &key, &path).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "plain-spaces",
+            &format!("  example.test    ssh-ed25519    {ED25519_KEY_A}   comment\n"),
+        );
+        assert!(verify_known_host_key("example.test", 22, &key, &path).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "plain-wildcard",
+            &format!("*.example.test,!bad.example.test ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        assert!(verify_known_host_key("good.example.test", 22, &key, &path).is_ok());
+        let error = verify_known_host_key("bad.example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "plain-port-wildcard",
+            &format!("[*.example.test]:2222 ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        assert!(verify_known_host_key("good.example.test", 2222, &key, &path).is_ok());
+        let error = verify_known_host_key("good.example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Marker entries are not plain host keys.
+        let path = temp_known_hosts(
+            "plain-marker",
+            &certificate_authority_line("example.test", &test_private_key(TEST_ED25519_KEY)),
+        );
+        let error = verify_known_host_key("example.test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown server key"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Line numbers stay accurate across comments, blank lines and tabs.
+        let path = temp_known_hosts(
+            "plain-changed-line",
+            &format!("# comment\n\n  example.test\tssh-ed25519\t{ED25519_KEY_B}\n"),
+        );
+        assert_eq!(
+            classify_known_host_key("example.test", 22, &key, &path).unwrap(),
+            KnownHostKeyStatus::Changed { line: 3 }
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Approval is idempotent when a matching wildcard entry already exists.
+        let wildcard = format!("*.example.test ssh-ed25519 {ED25519_KEY_A}\n");
+        let path = temp_known_hosts("plain-wildcard-trust", &wildcard);
+        make_challenge("good.example.test", 22, ED25519_KEY_A, &path)
+            .trust()
+            .expect("wildcard entry already records the key");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), wildcard);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -3510,6 +3624,50 @@ AAAA
             &certificate_authority_line("example.test", &ca_key),
         );
         validate_host_certificate_at("example.test", 22, &any_host, &path, 150).unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn validates_host_certificate_principals_with_wildcards_and_ascii_case() {
+        let ca_key = test_private_key(TEST_ED25519_KEY);
+        let host_key = test_private_key(TEST_ECDSA_KEY);
+        let path = temp_known_hosts(
+            "cert-principal-wildcard",
+            &certificate_authority_line("*", &ca_key),
+        );
+        let wildcard = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["*.Example.Test"],
+            100,
+            200,
+            None,
+        );
+        validate_host_certificate_at("good.example.test", 22, &wildcard, &path, 150).unwrap();
+        validate_host_certificate_at("GOOD.EXAMPLE.TEST", 22, &wildcard, &path, 150).unwrap();
+        for rejected in ["example.test", "other.test"] {
+            let error = validate_host_certificate_at(rejected, 22, &wildcard, &path, 150)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("principal mismatch"), "{error}");
+        }
+
+        let exact = build_test_certificate(
+            &ca_key,
+            &host_key,
+            CertType::Host,
+            &["ExAmPlE.TeSt"],
+            100,
+            200,
+            None,
+        );
+        validate_host_certificate_at("example.test", 22, &exact, &path, 150).unwrap();
+        validate_host_certificate_at("EXAMPLE.TEST", 22, &exact, &path, 150).unwrap();
+        let error = validate_host_certificate_at("other.test", 22, &exact, &path, 150)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("principal mismatch"), "{error}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

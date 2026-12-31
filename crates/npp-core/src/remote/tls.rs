@@ -26,6 +26,7 @@ use rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
     ServerName, UnixTime,
 };
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{
     AlertDescription, ClientConfig, ClientConnection, DigitallySignedStruct, Error as RustlsError,
     InconsistentKeys, RootCertStore, SignatureScheme, StreamOwned,
@@ -114,17 +115,26 @@ pub(crate) fn build_context(
     };
     let config = match client_identity {
         Some((certs, key)) => {
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|error| match error {
-                    RustlsError::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
-                        "Client certificate and private key do not match".to_string()
-                    }
-                    RustlsError::InconsistentKeys(_) => {
-                        "Client certificate and private key are inconsistent".to_string()
-                    }
-                    other => format!("Client certificate authentication setup failed: {other}"),
-                })?
+            // Load the signing key directly from the zeroizing DER buffer instead
+            // of copying the private key into a plain `Vec` for rustls.
+            let key_der = match &key {
+                PemPrivateKeyDer::Pkcs1(bytes) => {
+                    PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes.as_slice()))
+                }
+                PemPrivateKeyDer::Pkcs8(bytes) => {
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.as_slice()))
+                }
+                PemPrivateKeyDer::Sec1(bytes) => {
+                    PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes.as_slice()))
+                }
+            };
+            let signing_key =
+                ring::sign::any_supported_type(&key_der).map_err(map_client_identity_error)?;
+            let certified_key = CertifiedKey::new(certs, signing_key);
+            certified_key
+                .keys_match()
+                .map_err(map_client_identity_error)?;
+            builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(certified_key)))
         }
         None => builder.with_no_client_auth(),
     };
@@ -134,6 +144,18 @@ pub(crate) fn build_context(
         server_name,
         host: host.to_string(),
     })
+}
+
+fn map_client_identity_error(error: RustlsError) -> String {
+    match error {
+        RustlsError::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+            "Client certificate and private key do not match".to_string()
+        }
+        RustlsError::InconsistentKeys(_) => {
+            "Client certificate and private key are inconsistent".to_string()
+        }
+        other => format!("Client certificate authentication setup failed: {other}"),
+    }
 }
 
 fn read_pem_file(path: &std::path::Path, label: &str) -> Result<String, String> {
@@ -151,7 +173,7 @@ fn read_pem_file(path: &std::path::Path, label: &str) -> Result<String, String> 
 
 fn load_client_identity(
     auth: FtpTlsClientAuth<'_>,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+) -> Result<(Vec<CertificateDer<'static>>, PemPrivateKeyDer), String> {
     let cert_path = crate::remote::normalize_client_cert_path(auth.cert_path)?;
     let key_path = crate::remote::normalize_client_key_path(auth.key_path)?;
     if cert_path.is_empty() || key_path.is_empty() {
@@ -173,18 +195,7 @@ fn load_client_identity(
             expanded_key.display()
         )
     })?;
-    let key_der = match key {
-        PemPrivateKeyDer::Pkcs1(bytes) => {
-            PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(bytes.as_slice().to_vec()))
-        }
-        PemPrivateKeyDer::Pkcs8(bytes) => {
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(bytes.as_slice().to_vec()))
-        }
-        PemPrivateKeyDer::Sec1(bytes) => {
-            PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(bytes.as_slice().to_vec()))
-        }
-    };
-    Ok((certs, key_der))
+    Ok((certs, key))
 }
 
 /// Parse one or more PEM certificate blocks (`-----BEGIN CERTIFICATE-----`).

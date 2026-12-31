@@ -40,7 +40,7 @@ use pkcs8::{
 };
 use ssh_key::PrivateKey;
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData, RsaKeypair};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const RSA_ENCRYPTION_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 const EC_PUBLIC_KEY_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
@@ -149,6 +149,24 @@ pub(super) enum PemPrivateKeyDer {
     Pkcs1(Zeroizing<Vec<u8>>),
     Pkcs8(Zeroizing<Vec<u8>>),
     Sec1(Zeroizing<Vec<u8>>),
+}
+
+impl PemPrivateKeyDer {
+    /// Borrow the DER-encoded key bytes without copying them into a plain buffer.
+    #[cfg(test)]
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Pkcs1(bytes) | Self::Pkcs8(bytes) | Self::Sec1(bytes) => bytes.as_slice(),
+        }
+    }
+}
+
+impl Zeroize for PemPrivateKeyDer {
+    fn zeroize(&mut self) {
+        match self {
+            Self::Pkcs1(bytes) | Self::Pkcs8(bytes) | Self::Sec1(bytes) => bytes.zeroize(),
+        }
+    }
 }
 
 /// Outcome of decoding an OpenSSH private key without exposing key details.

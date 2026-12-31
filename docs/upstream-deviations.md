@@ -1497,15 +1497,16 @@
   不正な組み合わせは接続 API が拒否する。暗黙的 TLS も TLS オプション検証の対象）
 - FTPS は明示的 TLS（RFC 4217: 平文バナー → AUTH TLS → 制御接続 TLS ハンドシェイク →
   PBSZ 0 → PROT P → USER/PASS を TLS 上で送信）と暗黙的 TLS（既定ポート 990:
-  接続直後に TLS ハンドシェイク → TLS 上のバナー → USER/PASS。暗黙的 TLS では
-  AUTH TLS/PBSZ/PROT を送信せず、サーバー側の PBSZ 0/PROT P 前提に従う）に対応し、
+  接続直後に TLS ハンドシェイク → TLS 上のバナー → USER/PASS → PBSZ 0 → PROT P を
+  送信して応答を検証。AUTH TLS は送信しない）に対応し、
   データ接続（LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
   フォールバックなし）。プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
   （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
   プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
   ~ 展開可）と client_key_path（秘密鍵 PEM/OpenSSH、~ 展開可）、必要なら
   client_key_passphrase（マスターパスワード未設定時は平文保存・設定時は暗号化保存、UI はマスク表示）を制御/データ両方の TLS 接続で
-  提示する（rustls の with_client_auth_cert）。秘密鍵は PEM の PKCS#8（PRIVATE KEY /
+  提示する（秘密鍵 DER は `Zeroizing` バッファから平文コピーせず ring の鍵ローダへ渡し、
+  証明書との一致検証後にクライアント証明書リゾルバへ登録する）。秘密鍵は PEM の PKCS#8（PRIVATE KEY /
   ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）と
   OpenSSH 秘密鍵形式（OPENSSH PRIVATE KEY、暗号化版とパスフレーズを含む）に対応し、
   OpenSSH の RSA/Ed25519/ECDSA (P-256/P-384) 鍵は PKCS#8/SEC1 DER へ変換して提示する
@@ -1617,10 +1618,12 @@
   スキップする（非 RSA identity があれば試行）。SSH_AUTH_SOCK 未設定/空・ソケット不在・
   identity なし・署名失敗・認証拒否は分かりやすいエラーで
   拒否し、パスワードはエラー/ログに含めない。Pageant は未対応
-- ホスト鍵検証: ~/.ssh/known_hosts（ハッシュ化ホスト名対応、russh の hash-sha1
-  フィーチャー有効）と照合し、一致した鍵のみ許可する。変更された鍵・読み取り不能/
-  破損した known_hosts・不明なマーカーや壊れた行は常に接続を拒否し、エラーに
-  鍵種別・SHA256 フィンガープリント・known_hosts パスを表示する。@revoked エントリ
+- ホスト鍵検証: ~/.ssh/known_hosts を OpenSSH 互換のパーサ（タブ・連続空白・
+  ワイルドカード・否定・ブラケット付きポート・ハッシュ化ホスト名）で読み、
+  通常鍵も @revoked/@cert-authority と同じパターン照合と鍵データ比較で照合して
+  一致した鍵のみ許可する。変更された鍵・読み取り不能/破損した known_hosts・
+  不明なマーカーや壊れた行は常に接続を拒否し、エラーに鍵種別・SHA256
+  フィンガープリント・known_hosts パスを表示する。@revoked エントリ
   （ハッシュ化ホスト名・ワイルドカード・否定・ブラケット付きポート指定に対応）に
   一致するホスト鍵は、既知ホスト一致や @cert-authority 検証より優先して拒否し、
   TOFU チャレンジを返さず known_hosts も変更しない。ホスト証明書では証明書の
@@ -1629,7 +1632,8 @@
   一致する @cert-authority エントリの CA 鍵（ハッシュ化ホスト名対応、HMAC-SHA1 は
   hmac クレート）による署名検証、有効期間 [valid_after, valid_before) の現在時刻
   照合、ホスト証明書種別（CertType::Host）、ホスト principal（空 principals は
-  全ホスト有効、指定時は完全一致）、未知の critical options の拒否をすべて満たす
+  全ホスト有効、指定時はホスト名を ASCII 小文字化したうえで `*`/`?` ワイルドカード
+  と大文字小文字を無視したパターン照合）、未知の critical options の拒否をすべて満たす
   場合のみ接続を許可する（ssh-key の Certificate::verify_signature と known_hosts
   パーサを使用）。CA 不一致・署名不正・期限切れ/未到来・principal 不一致・
   critical options 付き・非ホスト証明書・@cert-authority なしは鍵種別と
@@ -1675,13 +1679,15 @@
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
   モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
-  PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・TLS データ接続と AUTH TLS/PBSZ/
-  PROT/FEAT 不送出、独自 CA 検証成功、accept_invalid_certs、検証失敗/ホスト名不一致、
+  PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・ログイン後 PBSZ 0/PROT P・TLS
+  データ接続と AUTH TLS/FEAT 不送出・PBSZ/PROT 応答拒否、独自 CA 検証成功、
+  accept_invalid_certs、検証失敗/ホスト名不一致、
   AUTH TLS 拒否、クライアント証明書要求/検証（明示的/暗黙的 TLS の正常提示、OpenSSH
   秘密鍵の RSA/ECDSA/Ed25519 と暗号化 OpenSSH 鍵の復号、証明書なし/不受信の失敗、
   カスタム CA 併用、不在/不正 PEM/不正 OpenSSH/非対応鍵種別/不一致鍵/パスフレーズ
   未指定・誤り、暗号化 PKCS#8 と従来 PEM 鍵の復号、クライアント認証の FTP/SFTP 拒否、
-  Debug マスク）、平文 FTP 回帰、ストリーミングダウンロード（チャンク境界・上限制御/
+  Debug マスク）、平文 FTP 回帰、STOR 書き込み失敗時の即時エラー・原因保持・
+  データ接続クローズと制御セッション継続、ストリーミングダウンロード（チャンク境界・上限制御/
   上限超過時の一時ファイル削除と FTP 制御セッション同期・アクティブ/パッシブ・FTPS
   ストリーミング・シンボリックリンク拒否・キャッシュ 0700/0600・パス検証）、
   FTP/FTPS のパッシブ/アクティブ両モードの
@@ -1705,7 +1711,9 @@
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP/FTPS での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・暗黙的 TLS の CA 検証/検証失敗/
   SFTP 資格情報拒否・パス処理・FTP 一覧パース・
-  SFTP 属性/時刻変換・known_hosts の一致/未知/変更・確認付き TOFU（鍵種別/SHA256
+  SFTP 属性/時刻変換・known_hosts の一致/未知/変更（タブ・連続空白・ワイルドカード/
+  否定・ブラケット付きポート・ハッシュ化ホスト名・マーカー付きエントリ非流用・
+  行番号維持）・確認付き TOFU（鍵種別/SHA256
   フィンガープリント表示文字列、承認後の追記と再検証、拒否時不変、重複防止、
   変更鍵拒否、末尾改行補完、書き込み失敗時拒否、ハッシュ化エントリ保持、危険
   ホスト名拒否、Unix パーミッション）・known_hosts の @revoked 拒否（平文鍵・
@@ -1714,7 +1722,8 @@
   指定/暗号化鍵との併用/不一致・非ユーザー証明書・壊れた証明書の拒否・
   ホスト証明書の @cert-authority 検証（一致・ハッシュ化ホスト名・ワイルドカード/
   否定・ポート指定・未信頼 CA・平文鍵エントリ非流用・期限切れ・principal 不一致・
-  critical options・非ホスト証明書）・passive 欠落時の既定パッシブ・
+  principal ワイルドカード/大文字小文字・critical options・非ホスト証明書）・
+  クライアント鍵 DER の zeroize・passive 欠落時の既定パッシブ・
   SFTP アクティブ拒否・クイック接続フォームのモード設定）。`cargo test -p npp-core remote::`
   で実行。実 FTP/FTPS/SFTP サーバーとの接続テストおよびアクティブモードの
   実サーバー/NAT 越え検証は未実施（Windows ビルドは CI で確認）。

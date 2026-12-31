@@ -116,7 +116,8 @@ pub enum RemoteProtocol {
     /// Explicit FTPS (AUTH TLS on the control connection, PROT P for data).
     Ftps,
     /// Implicit FTPS (TLS handshake immediately after TCP connect, default
-    /// port 990, TLS data connections; AUTH TLS is not used).
+    /// port 990, TLS data connections; AUTH TLS is not used, while PBSZ 0 /
+    /// PROT P are negotiated after login).
     Ftpsi,
     /// SFTP over SSH (password, private key or user certificate, or ssh-agent
     /// authentication).
@@ -479,10 +480,11 @@ pub struct FtpSession {
 
 impl FtpSession {
     /// Connect and log in to the server. For explicit FTPS, upgrades the
-    /// control connection with AUTH TLS and negotiates PBSZ 0 / PROT P. For
-    /// implicit FTPS, performs the TLS handshake immediately after TCP connect
-    /// (the server assumes PBSZ 0 / PROT P) and does not send AUTH TLS. Both
-    /// FTPS modes apply TLS to every data connection.
+    /// control connection with AUTH TLS and negotiates PBSZ 0 / PROT P before
+    /// login. For implicit FTPS, performs the TLS handshake immediately after
+    /// TCP connect, does not send AUTH TLS, and negotiates PBSZ 0 / PROT P
+    /// after login (RFC 4217). Both FTPS modes apply TLS to every data
+    /// connection.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let protocol = conn.protocol_kind()?;
         let (client_cert_path, client_key_path, client_key_passphrase) =
@@ -561,6 +563,11 @@ impl FtpSession {
             return Err(format!("Login failed: {resp}"));
         }
         session.authenticated = true;
+        // Implicit FTPS still negotiates RFC 4217 data protection explicitly
+        // after login, like explicit FTPS does after the AUTH TLS upgrade.
+        if protocol == RemoteProtocol::Ftpsi {
+            session.negotiate_data_protection()?;
+        }
         // Set binary mode.
         session.send_command("TYPE I")?;
         let _ = session.read_response()?;
@@ -592,6 +599,13 @@ impl FtpSession {
         };
         let upgraded = tls::wrap_tls(plain, context, "FTPS control TLS handshake")?;
         self.reader = BufReader::new(upgraded);
+        self.negotiate_data_protection()
+    }
+
+    /// Negotiate RFC 4217 private data protection: PBSZ 0 followed by PROT P.
+    /// Used by explicit FTPS after the AUTH TLS upgrade and by implicit FTPS
+    /// after login.
+    fn negotiate_data_protection(&mut self) -> Result<(), String> {
         self.send_command("PBSZ 0")?;
         let pbsz = self.read_response()?;
         if !pbsz.starts_with('2') {
@@ -730,24 +744,26 @@ impl FtpSession {
             .inspect_err(|_| {
                 let _ = self.read_final_transfer_response("STOR");
             })?;
-        let write_ok = data_conn
-            .write_all(data)
-            .map_err(|e| format!("Upload failed: {e}"))
-            .is_ok();
-        if write_ok {
-            let _ = data_conn
-                .shutdown_write()
-                .map_err(|e| format!("Shutdown failed: {e}"));
+        let mut errors = Vec::new();
+        if let Err(error) = data_conn.write_all(data) {
+            errors.push(format!("Upload failed: {error}"));
         }
+        // Close the data connection before waiting for the final response on
+        // both success and failure so the server observes EOF immediately
+        // instead of waiting for the 30 second data timeout.
+        if let Err(error) = data_conn.shutdown_write() {
+            errors.push(format!("Shutdown failed: {error}"));
+        }
+        drop(data_conn);
         // Always drain the final control response so the session stays in
         // sync, even when the data transfer itself failed partway.
-        let transfer_ok = self.read_final_transfer_response("STOR").is_ok();
-        if write_ok && transfer_ok {
+        if let Err(error) = self.read_final_transfer_response("STOR") {
+            errors.push(error);
+        }
+        if errors.is_empty() {
             Ok(())
-        } else if !write_ok {
-            Err("Upload failed".to_string())
         } else {
-            Err("STOR final response not OK".to_string())
+            Err(errors.join("; "))
         }
     }
 
@@ -2877,6 +2893,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         reject_auth_tls: bool,
         implicit_tls: bool,
         reject_active_mode: bool,
+        reject_pbsz: bool,
+        reject_prot: bool,
+        abort_store: bool,
         client_ca_b64: Option<&'static str>,
         retr_payload: Vec<u8>,
     }
@@ -2887,6 +2906,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 reject_auth_tls: false,
                 implicit_tls: false,
                 reject_active_mode: false,
+                reject_pbsz: false,
+                reject_prot: false,
+                abort_store: false,
                 client_ca_b64: None,
                 retr_payload: b"hello".to_vec(),
             }
@@ -2897,6 +2919,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
     struct MockFtpTranscript {
         stored: Vec<u8>,
         verbs: Vec<String>,
+        commands: Vec<String>,
         pasv_requests: usize,
         epsv_requests: usize,
         port_requests: usize,
@@ -2962,8 +2985,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
 
     /// Like [`spawn_mock_ftp_server`], but when `implicit_tls` is true the
     /// server performs the TLS handshake immediately on accept, sends the
-    /// banner over TLS, protects data connections without AUTH/TLS/PBSZ/PROT
-    /// and rejects those explicit handshake commands.
+    /// banner over TLS, rejects AUTH/FEAT, and expects PBSZ 0 / PROT P after
+    /// login (real implicit FTPS server behavior) before protecting data
+    /// connections with TLS.
     fn spawn_mock_ftp_server_with_mode(
         cert_b64: &'static str,
         key_b64: &'static str,
@@ -3026,6 +3050,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 reject_auth_tls,
                 implicit_tls,
                 reject_active_mode: false,
+                reject_pbsz: false,
+                reject_prot: false,
+                abort_store: false,
                 client_ca_b64,
                 retr_payload,
             },
@@ -3057,10 +3084,11 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             let mut protected = false;
             let mut transcript = MockFtpTranscript::default();
             let mut active_target: Option<SocketAddr> = None;
+            let mut logged_in = false;
+            let mut pbsz_done = false;
             let mut ctl = if options.implicit_tls {
                 let tls = accept_mock_tls(tcp, config.clone())?;
                 tls_config = Some(config.clone());
-                protected = true;
                 Some(MockControl::Tls(Box::new(tls)))
             } else {
                 Some(MockControl::Plain(tcp))
@@ -3072,8 +3100,12 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 if !verb.is_empty() {
                     transcript.verbs.push(verb.to_string());
                 }
-                if options.implicit_tls && matches!(verb, "AUTH" | "PBSZ" | "PROT" | "FEAT") {
+                transcript.commands.push(line.clone());
+                if options.implicit_tls && matches!(verb, "AUTH" | "FEAT") {
                     return Err(format!("unexpected explicit TLS command: {line}"));
+                }
+                if options.implicit_tls && matches!(verb, "PBSZ" | "PROT") && !logged_in {
+                    return Err(format!("{verb} before login: {line}"));
                 }
                 match verb {
                     "AUTH" if upper == "AUTH TLS" => {
@@ -3092,17 +3124,31 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                         tls_config = Some(config.clone());
                         ctl = Some(MockControl::Tls(Box::new(tls)));
                     }
-                    "PBSZ" => ctl.as_mut().unwrap().write_line("200 PBSZ ok"),
+                    "PBSZ" => {
+                        if options.reject_pbsz {
+                            ctl.as_mut().unwrap().write_line("503 PBSZ rejected");
+                        } else if upper == "PBSZ 0" {
+                            pbsz_done = true;
+                            ctl.as_mut().unwrap().write_line("200 PBSZ ok");
+                        } else {
+                            ctl.as_mut().unwrap().write_line("501 Bad PBSZ");
+                        }
+                    }
                     "PROT" => {
-                        if upper == "PROT P" {
+                        if options.reject_prot {
+                            ctl.as_mut().unwrap().write_line("534 PROT P rejected");
+                        } else if upper == "PROT P" && pbsz_done {
                             protected = true;
                             ctl.as_mut().unwrap().write_line("200 PROT P ok");
                         } else {
-                            ctl.as_mut().unwrap().write_line("534 PROT rejected");
+                            ctl.as_mut().unwrap().write_line("503 PROT rejected");
                         }
                     }
                     "USER" => ctl.as_mut().unwrap().write_line("331 Password required"),
-                    "PASS" => ctl.as_mut().unwrap().write_line("230 Logged in"),
+                    "PASS" => {
+                        logged_in = true;
+                        ctl.as_mut().unwrap().write_line("230 Logged in");
+                    }
                     "TYPE" => ctl.as_mut().unwrap().write_line("200 Type set"),
                     "CWD" => ctl.as_mut().unwrap().write_line("250 CWD ok"),
                     "PWD" => ctl.as_mut().unwrap().write_line("257 \"/sub\""),
@@ -3180,6 +3226,13 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                         data_tcp
                             .set_write_timeout(Some(Duration::from_secs(5)))
                             .ok();
+                        if options.abort_store && verb == "STOR" {
+                            // Abort the upload by closing the data connection
+                            // immediately and sending the final error response.
+                            drop(data_tcp);
+                            ctl.as_mut().unwrap().write_line("426 Transfer aborted");
+                            continue;
+                        }
                         let mut data = if protected {
                             let Some(config) = tls_config.clone() else {
                                 return Err("TLS config missing".to_string());
@@ -3432,7 +3485,90 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         session.quit();
         let transcript = handle.join().unwrap().unwrap();
         assert_eq!(transcript.stored, b"uploaded");
+        let pass = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PASS")
+            .expect("login must be sent");
+        let pbsz = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PBSZ")
+            .expect("implicit FTPS must send PBSZ");
+        let prot = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PROT")
+            .expect("implicit FTPS must send PROT");
+        assert!(pass < pbsz && pbsz < prot, "{:?}", transcript.verbs);
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT P")
+        );
+        assert!(!transcript.verbs.iter().any(|verb| verb == "AUTH"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn implicit_ftps_reports_pbsz_and_prot_rejections() {
+        let (addr, handle) = spawn_mock_ftp_server_full(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            MockFtpOptions {
+                implicit_tls: true,
+                reject_pbsz: true,
+                ..MockFtpOptions::default()
+            },
+        );
+        let conn = ftpsi_profile(addr.port(), String::new(), true);
+        let error = connect_error(&conn);
+        assert!(error.contains("PBSZ failed"), "{error}");
+        assert!(error.contains("503"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let transcript = handle.join().unwrap().unwrap();
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(!transcript.verbs.iter().any(|verb| verb == "PROT"));
+
+        let (addr, handle) = spawn_mock_ftp_server_full(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            MockFtpOptions {
+                implicit_tls: true,
+                reject_prot: true,
+                ..MockFtpOptions::default()
+            },
+        );
+        let conn = ftpsi_profile(addr.port(), String::new(), true);
+        let error = connect_error(&conn);
+        assert!(error.contains("PROT P failed"), "{error}");
+        assert!(error.contains("534"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let transcript = handle.join().unwrap().unwrap();
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT P")
+        );
     }
 
     #[test]
@@ -4135,6 +4271,63 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         .unwrap_err();
         assert!(error.contains("unexpected peer"), "{error}");
         connector.join().unwrap();
+    }
+
+    #[test]
+    fn store_write_failure_closes_data_connection_and_preserves_error() {
+        let (addr, handle) = spawn_mock_ftp_server_full(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            MockFtpOptions {
+                abort_store: true,
+                ..MockFtpOptions::default()
+            },
+        );
+        let conn = plain_ftp_connection(addr.port());
+        let mut session = RemoteSession::connect(&conn).expect("plain FTP connect");
+        let payload = vec![b'x'; 8 * 1024 * 1024];
+        let started = Instant::now();
+        let error = session.store("/fail.bin", &payload).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "store failure must not wait for the data timeout: {elapsed:?}"
+        );
+        assert!(error.contains("Upload failed"), "{error}");
+        assert!(error.contains("426"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        // The final response was drained, so the control session stays usable.
+        session.delete("/hello.txt").unwrap();
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert!(transcript.verbs.iter().any(|verb| verb == "STOR"));
+        assert_eq!(transcript.stored, Vec::<u8>::new());
+    }
+
+    #[test]
+    fn ftps_client_key_der_is_zeroized_on_explicit_zeroize() {
+        use zeroize::Zeroize;
+
+        let pkcs8_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{FTPS_CLIENT_KEY_B64}\n-----END PRIVATE KEY-----\n"
+        );
+        let cases = [
+            ("pkcs8", pkcs8_pem.as_str()),
+            ("openssh", FTPS_OPENSSH_ED25519_KEY),
+        ];
+        for (label, contents) in cases {
+            let mut key =
+                super::sftp_key::load_tls_client_key_der(Path::new("client.key"), contents, None)
+                    .unwrap_or_else(|error| panic!("load {label} key: {error}"))
+                    .expect("private key DER");
+            assert!(!key.as_bytes().is_empty(), "{label}");
+            assert!(key.as_bytes().iter().any(|&byte| byte != 0), "{label}");
+            key.zeroize();
+            assert!(
+                key.as_bytes().iter().all(|&byte| byte == 0),
+                "{label} DER must be zeroized"
+            );
+        }
     }
 
     #[test]
