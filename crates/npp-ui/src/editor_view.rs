@@ -652,6 +652,11 @@ struct LexCache {
     /// later lines (LaTeX command optional-argument and YAML flow-key
     /// lookahead).
     lookahead_deps: Vec<(usize, usize)>,
+    /// Inclusive line range whose tokens may differ from the previous cached
+    /// document version after the latest edit, including lookahead dependents
+    /// and downstream lines whose lexer end state changed. `None` when a full
+    /// re-tokenization is required or no incremental range was computed.
+    changed_lines: Option<RangeInclusive<usize>>,
 }
 
 /// First line that must be re-tokenized after a change at `change_line`,
@@ -670,7 +675,30 @@ fn lex_cache_keep_line(
     keep
 }
 
+/// Number of following lines consulted while tokenizing a line (LaTeX
+/// optional-argument lookahead and YAML flow-key lookahead).
+fn lex_state_lookahead_span(state: &LexState) -> usize {
+    state.latex_lookahead_span.max(state.yaml_lookahead_span) as usize
+}
+
+/// Record a lookahead dependency for `line_idx` so later edits inside the
+/// inspected span rewind tokenization to this line.
+fn record_lex_lookahead_dep(next: &LexState, line_idx: usize, deps: &mut Vec<(usize, usize)>) {
+    let span = lex_state_lookahead_span(next);
+    if span > 0 {
+        deps.push((line_idx, line_idx + span));
+    }
+}
+
 /// Synchronise cached lexer line states with the document version/language.
+///
+/// For a single edit (`version` one ahead of the cached version), the changed
+/// line range and lookahead dependents are re-tokenized, then tokenization
+/// continues downstream until the new line-start state matches the cached
+/// state again. That downstream extent is stored in [`LexCache::changed_lines`]
+/// so line-width and wrap caches also refresh lines whose syntax colours or
+/// bold/italic runs changed (for example after opening or closing a multi-line
+/// comment or string).
 fn sync_lex_cache_identity(
     state: &EditorState,
     lex_cache: &mut LexCache,
@@ -684,21 +712,122 @@ fn sync_lex_cache_identity(
         lex_cache.version = u64::MAX;
         lex_cache.states.clear();
         lex_cache.lookahead_deps.clear();
+        lex_cache.changed_lines = None;
     }
     let version = state.version();
-    if lex_cache.version != version {
-        lex_cache.version = version;
-        lex_cache.change_line = state.change_line();
-        lex_cache.lexer = udl
-            .map(Lexer::for_udl)
-            .or_else(|| Lexer::for_language(language));
-        let keep = lex_cache_keep_line(
-            lex_cache.states.len(),
-            lex_cache.change_line,
-            &lex_cache.lookahead_deps,
-        );
-        lex_cache.states.truncate(keep);
-        lex_cache.lookahead_deps.retain(|&(line, _)| line < keep);
+    if lex_cache.version == version {
+        return;
+    }
+    let previous_version = lex_cache.version;
+    lex_cache.version = version;
+    lex_cache.change_line = state.change_line();
+    lex_cache.lexer = udl
+        .map(Lexer::for_udl)
+        .or_else(|| Lexer::for_language(language));
+    lex_cache.changed_lines = None;
+    if previous_version == u64::MAX || previous_version.wrapping_add(1) != version {
+        lex_cache.states.clear();
+        lex_cache.lookahead_deps.clear();
+        return;
+    }
+    let line_count = state.line_count();
+    let change_line = state.change_line();
+    let change_end_line = state.change_end_line();
+    if line_count == 0 || change_line > change_end_line || change_end_line >= line_count {
+        lex_cache.states.clear();
+        lex_cache.lookahead_deps.clear();
+        return;
+    }
+    if lex_cache.lexer.is_none() {
+        lex_cache.states.clear();
+        lex_cache.lookahead_deps.clear();
+        lex_cache.changed_lines = Some(change_line..=change_end_line);
+        return;
+    }
+
+    let old_states = std::mem::take(&mut lex_cache.states);
+    let old_deps = std::mem::take(&mut lex_cache.lookahead_deps);
+    let keep = lex_cache_keep_line(old_states.len(), change_line, &old_deps);
+    let mut new_states: Vec<LexState> = old_states[..keep].to_vec();
+    let mut new_deps: Vec<(usize, usize)> = old_deps
+        .iter()
+        .copied()
+        .filter(|&(line, _)| line < keep)
+        .collect();
+    let mut recompute_end = change_end_line;
+    let lexer = lex_cache.lexer.as_ref().expect("lexer presence checked");
+    let mut line_idx = keep;
+    while line_idx < line_count {
+        if line_idx > change_end_line && old_states.len() >= line_idx {
+            let old_start = if line_idx == 0 {
+                LexState::default()
+            } else {
+                old_states[line_idx - 1].clone()
+            };
+            let new_start = new_states.last().cloned().unwrap_or_default();
+            if old_start == new_start {
+                for &dep in &old_deps {
+                    if dep.0 >= line_idx {
+                        new_deps.push(dep);
+                    }
+                }
+                new_states.extend(old_states[line_idx..].iter().cloned());
+                recompute_end = line_idx - 1;
+                break;
+            }
+        }
+        let text = state.line(line_idx).unwrap_or_default();
+        let start_state = new_states.last().cloned().unwrap_or_default();
+        let (_, next) = lexer.tokenize_line_with_lookahead(&text, start_state, |offset| {
+            state.line(line_idx + 1 + offset)
+        });
+        record_lex_lookahead_dep(&next, line_idx, &mut new_deps);
+        new_states.push(next);
+        recompute_end = line_idx;
+        line_idx += 1;
+    }
+    lex_cache.states = new_states;
+    lex_cache.lookahead_deps = new_deps;
+    if keep < line_count && recompute_end >= keep {
+        lex_cache.changed_lines = Some(keep..=recompute_end.min(line_count - 1));
+    }
+}
+
+/// Effective line range to refresh in an incremental width/wrap cache after a
+/// single edit: the edited lines plus lookahead dependents and downstream
+/// lines whose lexer end state changed. Falls back to `text_changed` when
+/// styling is disabled or the lexer change range is unavailable.
+fn lex_cache_effective_change_range(
+    state: &EditorState,
+    lex_cache: &mut LexCache,
+    language: npp_core::Language,
+    udl_rev: u64,
+    udl: Option<&npp_core::udl::UdlDef>,
+    styling_allowed: bool,
+    text_changed: RangeInclusive<usize>,
+) -> RangeInclusive<usize> {
+    if !styling_allowed {
+        return text_changed;
+    }
+    sync_lex_cache_identity(state, lex_cache, language, udl_rev, udl);
+    let Some(lex_changed) = lex_cache.changed_lines.clone() else {
+        return text_changed;
+    };
+    let line_count = state.line_count();
+    if line_count == 0
+        || *lex_changed.start() > *lex_changed.end()
+        || *lex_changed.end() >= line_count
+    {
+        return text_changed;
+    }
+    let start = (*text_changed.start()).min(*lex_changed.start());
+    let end = (*text_changed.end())
+        .max(*lex_changed.end())
+        .min(line_count - 1);
+    if start <= end {
+        start..=end
+    } else {
+        text_changed
     }
 }
 
@@ -734,9 +863,7 @@ fn lex_tokens_for_line(
         let (tokens, next) = lexer.tokenize_line_with_lookahead(&text, start_state, |offset| {
             state.line(line_idx + 1 + offset)
         });
-        if next.latex_lookahead_span > 0 {
-            lookahead_deps.push((line_idx, line_idx + next.latex_lookahead_span as usize));
-        }
+        record_lex_lookahead_dep(&next, line_idx, lookahead_deps);
         if line_idx == line {
             captured = Some(tokens);
         }
@@ -837,8 +964,10 @@ fn style_spans_from_run_segments(segments: &[RunSeg]) -> Vec<StyleSpan> {
 }
 
 /// Measured style spans for `text`, built from the same paint-run segments
-/// (`resolve_run_segments`) as `build_line_runs` so shaping boundaries match
-/// colour, background, underline and bold/italic changes exactly.
+/// (`resolve_run_segments`) as `build_line_runs`. Spans keep colour, explicit
+/// background, underline and bold/italic for painting; shaped-run grouping
+/// ignores background-only boundaries (matching GPUI's font-run grouping) via
+/// [`RunKey::same_shaping_run`] in `text_metrics`.
 fn style_spans_from_tokens(
     text: &str,
     tokens: &[Token],
@@ -1007,6 +1136,7 @@ impl Default for LexCache {
             lexer: None,
             states: Vec::new(),
             lookahead_deps: Vec::new(),
+            changed_lines: None,
         }
     }
 }
@@ -2269,6 +2399,24 @@ impl EditorView {
         let language = self.state.language();
         let udl_rev = self.udl_rev;
         let styling_allowed = self.large_file_policy.styling_allowed;
+        let text_changed = {
+            let lo = self.state.change_line().min(line_count - 1);
+            let hi = self.state.change_end_line().min(line_count - 1);
+            lo.min(hi)..=hi.max(lo)
+        };
+        let changed_range = if reuse {
+            lex_cache_effective_change_range(
+                &self.state,
+                &mut self.lex_cache,
+                language,
+                udl_rev,
+                self.udl.as_ref(),
+                styling_allowed,
+                text_changed,
+            )
+        } else {
+            text_changed
+        };
         let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
         let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
@@ -2298,9 +2446,10 @@ impl EditorView {
                 .line_width_cache
                 .take()
                 .expect("reuse requires cached widths");
-            let lo = state.change_line().min(line_count - 1);
-            let hi = state.change_end_line().min(line_count - 1);
-            cache.update_range(lo.min(hi)..hi.max(lo) + 1, &mut measure);
+            cache.update_range(
+                *changed_range.start()..*changed_range.end() + 1,
+                &mut measure,
+            );
             cache.key = key;
             let max_width = cache.max_width;
             self.line_width_cache = Some(cache);
@@ -2750,18 +2899,37 @@ impl EditorView {
         let available_width = self.wrap_available_width();
         let tab_width = self.state.tab_width();
         let word_wrap = self.word_wrap;
-        let incremental = self.wrap_cache.as_ref().and_then(|cache| {
-            incremental_wrap_change_range(
-                cache,
-                &key,
-                line_count,
-                self.state.change_line(),
-                self.state.change_end_line(),
-            )
-        });
         let language = self.state.language();
         let udl_rev = self.udl_rev;
         let styling_allowed = self.large_file_policy.styling_allowed;
+        let incremental = self
+            .wrap_cache
+            .as_ref()
+            .and_then(|cache| {
+                incremental_wrap_change_range(
+                    cache,
+                    &key,
+                    line_count,
+                    self.state.change_line(),
+                    self.state.change_end_line(),
+                )
+            })
+            .map(|text_changed| {
+                lex_cache_effective_change_range(
+                    &self.state,
+                    &mut self.lex_cache,
+                    language,
+                    udl_rev,
+                    self.udl.as_ref(),
+                    styling_allowed,
+                    text_changed,
+                )
+            })
+            .filter(|changed| {
+                self.wrap_cache.as_ref().is_some_and(|cache| {
+                    can_incrementally_update_wrap_cache(cache, &key, line_count, changed)
+                })
+            });
         let tables = LineStyleTables::new(language, self.udl.as_ref(), &self.style_overrides);
         let styles = tables.syntax_styles(&self.style_overrides);
         let state = &self.state;
@@ -2938,37 +3106,14 @@ impl EditorView {
             return vec![Vec::new(); last.saturating_sub(first) + 1];
         }
         let language = self.state.language();
-        let version = self.state.version();
-        let change_line = self.state.change_line();
         let udl_rev = self.udl_rev;
-        if self.lex_cache.language != language || self.lex_cache.udl_rev != udl_rev {
-            self.lex_cache.language = language;
-            self.lex_cache.udl_rev = udl_rev;
-            self.lex_cache.version = u64::MAX;
-            self.lex_cache.states.clear();
-            self.lex_cache.lookahead_deps.clear();
-        }
-        if self.lex_cache.version != version {
-            self.lex_cache.version = version;
-            self.lex_cache.change_line = change_line;
-            self.lex_cache.lexer = self
-                .udl
-                .as_ref()
-                .map(Lexer::for_udl)
-                .or_else(|| Lexer::for_language(language));
-            // `states[k]` is the state at the end of line k, so the state for
-            // the changed line itself is no longer valid. A line whose
-            // lookahead reached the changed line must be re-tokenized too.
-            let keep = lex_cache_keep_line(
-                self.lex_cache.states.len(),
-                change_line,
-                &self.lex_cache.lookahead_deps,
-            );
-            self.lex_cache.states.truncate(keep);
-            self.lex_cache
-                .lookahead_deps
-                .retain(|&(line, _)| line < keep);
-        }
+        sync_lex_cache_identity(
+            &self.state,
+            &mut self.lex_cache,
+            language,
+            udl_rev,
+            self.udl.as_ref(),
+        );
 
         let editor_state = &self.state;
         let LexCache {
@@ -2990,10 +3135,7 @@ impl EditorView {
             let (tokens, next) = lexer.tokenize_line_with_lookahead(&line, state, |offset| {
                 editor_state.line(line_idx + 1 + offset)
             });
-            let lookahead_span = next.latex_lookahead_span.max(next.yaml_lookahead_span);
-            if lookahead_span > 0 {
-                lookahead_deps.push((line_idx, line_idx + lookahead_span as usize));
-            }
+            record_lex_lookahead_dep(&next, line_idx, lookahead_deps);
             if line_idx >= first {
                 fresh[line_idx - first] = Some(tokens);
             }
@@ -6881,7 +7023,9 @@ struct RunSeg {
 ///
 /// Both painting and measurement use this shared builder, so runs split on
 /// foreground colour, explicit background, bold/italic and the IME underline
-/// in exactly the same places.
+/// in exactly the same places for paint attributes. When shaping measured
+/// runs, `text_metrics` keeps background-only differences in one glyph run
+/// because GPUI ignores `background_color` when grouping font runs.
 fn resolve_run_segments(
     text: &str,
     tokens: &[Token],
@@ -7742,6 +7886,234 @@ mod tests {
         assert_eq!(lex_cache_keep_line(5, 4, &[(2, 4), (0, 1)]), 2);
         assert_eq!(lex_cache_keep_line(5, 4, &[(2, 3), (0, 1)]), 4);
         assert_eq!(lex_cache_keep_line(5, 4, &[(1, 4), (2, 4)]), 1);
+    }
+
+    #[test]
+    fn lex_cache_rewinds_yaml_lookahead_dependents() {
+        use npp_core::TokenKind;
+        let mut state =
+            EditorState::from_document(npp_core::Document::from_text("[a,\n b,\n c]: value"));
+        state.set_language_by_name("yaml");
+        let language = state.language();
+        let mut lex = LexCache::default();
+        let mut initial_line0 = Vec::new();
+        for line in 0..3 {
+            let tokens = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, line);
+            if line == 0 {
+                initial_line0 = tokens;
+            }
+        }
+        // The block-level flow sequence start consults the closing line to
+        // decide whether it is a mapping key; the YAML lookahead span must be
+        // recorded alongside LaTeX lookahead.
+        assert_eq!(lex.lookahead_deps, vec![(0, 2)]);
+        assert!(
+            initial_line0
+                .iter()
+                .any(|token| token.kind == TokenKind::Identifier),
+            "{initial_line0:?}"
+        );
+
+        // Removing the key separator changes line 0's key/value decision via
+        // lookahead into line 2, so the effective range must rewind to line 0.
+        let (line_start, line_end) = state.line_char_range(2).expect("line 2");
+        state.replace_chars(line_start + 3, line_end, "");
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 2..=2);
+        assert_eq!(effective, 0..=2);
+        let new_line0 = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, 0);
+        assert!(
+            new_line0
+                .iter()
+                .any(|token| token.kind == TokenKind::String),
+            "{new_line0:?}"
+        );
+    }
+
+    #[test]
+    fn lex_cache_extends_change_range_for_downstream_lexer_state() {
+        use npp_core::TokenKind;
+        let mut state =
+            EditorState::from_document(npp_core::Document::from_text("/*\ninside\n*/\noutside"));
+        state.set_language_by_name("cpp");
+        let language = state.language();
+        let mut lex = LexCache::default();
+        let mut initial_line3 = Vec::new();
+        for line in 0..4 {
+            let tokens = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, line);
+            if line == 3 {
+                initial_line3 = tokens;
+            }
+        }
+        assert!(
+            initial_line3
+                .iter()
+                .all(|token| token.kind != TokenKind::Comment),
+            "{initial_line3:?}"
+        );
+
+        // Removing the closing `*/` leaves the block comment open, changing
+        // line 3's tokens even though only line 2's text changed.
+        let (line_start, line_end) = state.line_char_range(2).expect("line 2");
+        state.replace_chars(line_start, line_end, "");
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 2..=2);
+        assert_eq!(effective, 2..=3);
+        let new_line3 = lex_tokens_for_line(&state, &mut lex, language, 0, None, true, 3);
+        assert!(
+            new_line3
+                .iter()
+                .any(|token| token.kind == TokenKind::Comment),
+            "{new_line3:?}"
+        );
+    }
+
+    struct BoldWidthSource {
+        normal: f32,
+        bold: f32,
+    }
+
+    impl GraphemeWidthSource for BoldWidthSource {
+        fn grapheme_width(&mut self, _grapheme: &str) -> f32 {
+            self.normal
+        }
+
+        fn styled_grapheme_width(&mut self, _grapheme: &str, style: GlyphStyle) -> f32 {
+            if style.bold { self.bold } else { self.normal }
+        }
+    }
+
+    #[test]
+    fn edit_propagating_lex_state_updates_width_and_wrap_caches() {
+        let _guard = theme::theme_test_lock();
+        theme::apply(npp_core::config::ThemeMode::Light, false);
+        use npp_core::{StyleOverride, TokenKind, UserStyles};
+        let mut state =
+            EditorState::from_document(npp_core::Document::from_text("/*\ninside\n*/\noutside"));
+        state.set_language_by_name("cpp");
+        let language = state.language();
+        let tab_width = state.tab_width();
+        let line_count = state.line_count();
+        let cpp_table = StyleTable::embedded()
+            .lexer("cpp")
+            .expect("cpp styles")
+            .clone();
+        let comment_style = cpp_table
+            .style_for_kind(TokenKind::Comment)
+            .expect("comment style")
+            .name
+            .clone();
+        let mut overrides_map = std::collections::HashMap::new();
+        overrides_map.insert(
+            comment_style,
+            StyleOverride {
+                font_style: Some(1),
+                ..Default::default()
+            },
+        );
+        let mut user_styles = UserStyles::new();
+        user_styles.insert("cpp".to_string(), overrides_map);
+        let mut lexer_style = cpp_table;
+        lexer_style.apply_overrides(&user_styles["cpp"]);
+        let styles = SyntaxStyles::new(Some(&lexer_style), None);
+        let mut lex = LexCache::default();
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = BoldWidthSource {
+            normal: 8.0,
+            bold: 12.0,
+        };
+        let measure = |state: &EditorState,
+                       line: usize,
+                       lex: &mut LexCache,
+                       metrics: &mut TextMetrics,
+                       source: &mut BoldWidthSource|
+         -> (f32, Vec<(usize, usize)>) {
+            let text = state.line(line).unwrap_or_default();
+            let tokens = lex_tokens_for_line(state, lex, language, 0, None, true, line);
+            let line_start = state.line_char_range(line).map(|(s, _)| s).unwrap_or(0);
+            let spans = style_spans_from_tokens(&text, &tokens, &styles, None, line_start);
+            let width = metrics.measure_line_styled(&text, tab_width, &spans, source);
+            let rows = metrics.wrap_line_styled(&text, 60.0, tab_width, &spans, source);
+            (width, rows)
+        };
+
+        let mut width_cache = LineWidthCache::new(
+            LineWidthKey::new(state.version(), "TestFont", 14.0, tab_width, 0),
+            line_count,
+            |line| measure(&state, line, &mut lex, &mut metrics, &mut source).0,
+        );
+        approx(width_cache.widths[3], 56.0);
+        let mut rows = Vec::new();
+        let mut line_start = Vec::with_capacity(line_count + 1);
+        for line in 0..line_count {
+            line_start.push(rows.len());
+            let (_, line_rows) = measure(&state, line, &mut lex, &mut metrics, &mut source);
+            for (start, end) in line_rows {
+                rows.push((line, start, end));
+            }
+        }
+        line_start.push(rows.len());
+        let mut wrap_cache = WrapCache {
+            key: WrapKey::new(
+                state.version(),
+                60.0,
+                "TestFont",
+                14.0,
+                tab_width,
+                true,
+                0,
+                0,
+            ),
+            rows,
+            line_start,
+        };
+        assert_eq!(wrap_cache.line_rows(3).len(), 1);
+
+        let (line_start_char, line_end_char) = state.line_char_range(2).expect("line 2");
+        state.replace_chars(line_start_char, line_end_char, "");
+        assert_eq!((state.change_line(), state.change_end_line()), (2, 2));
+        let effective =
+            lex_cache_effective_change_range(&state, &mut lex, language, 0, None, true, 2..=2);
+        assert_eq!(effective, 2..=3);
+
+        let width_key = LineWidthKey::new(state.version(), "TestFont", 14.0, tab_width, 0);
+        assert!(can_incrementally_update_line_widths(
+            &width_cache,
+            &width_key,
+            line_count
+        ));
+        width_cache.update_range(*effective.start()..*effective.end() + 1, |line| {
+            measure(&state, line, &mut lex, &mut metrics, &mut source).0
+        });
+        width_cache.key = width_key;
+        approx(width_cache.widths[3], 84.0);
+
+        let wrap_key = WrapKey::new(
+            state.version(),
+            60.0,
+            "TestFont",
+            14.0,
+            tab_width,
+            true,
+            0,
+            0,
+        );
+        assert!(can_incrementally_update_wrap_cache(
+            &wrap_cache,
+            &wrap_key,
+            line_count,
+            &effective
+        ));
+        let mut requested = Vec::new();
+        assert!(wrap_cache.update_lines(wrap_key, effective, |line| {
+            requested.push(line);
+            measure(&state, line, &mut lex, &mut metrics, &mut source).1
+        }));
+        assert_eq!(requested, vec![2, 3]);
+        assert!(wrap_cache.line_rows(3).len() > 1);
+        theme::apply(npp_core::config::ThemeMode::Light, false);
     }
 
     #[test]

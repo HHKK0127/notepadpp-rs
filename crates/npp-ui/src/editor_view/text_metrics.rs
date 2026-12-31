@@ -30,22 +30,36 @@ pub(crate) fn normalized_tab_width(tab_width: usize) -> usize {
 ///
 /// The tab jumps to the next multiple of `space_width * tab_width`, matching
 /// Scintilla's `NextTabstopPos` (`EditView.cxx`): a tab at an exact stop
-/// advances one full tab width. Non-finite offsets and widths are sanitized.
+/// advances one full tab width. The calculation uses `f64` and treats a ratio
+/// within [`TAB_STOP_EPSILON`] of an integer as that stop, so accumulated
+/// `f32` advances (for example eight spaces whose sum lands a fraction of a
+/// pixel below the tab stop) do not turn a full tab into a near-zero move.
+/// Non-finite offsets and widths are sanitized.
 pub(crate) fn tab_advance_px(x: f32, space_width: f32, tab_width: usize) -> f32 {
     let space = sanitize_width(space_width);
-    let tab = space * normalized_tab_width(tab_width) as f32;
+    let tab = space as f64 * normalized_tab_width(tab_width) as f64;
     if !tab.is_finite() || tab <= 0.0 {
         return 0.0;
     }
-    let x = sanitize_width(x);
-    let stop = ((x / tab).floor() + 1.0) * tab;
-    let advance = stop - x;
-    if advance.is_finite() && advance > 0.0 {
-        advance
+    let x = sanitize_width(x) as f64;
+    let ratio = x / tab;
+    let nearest = ratio.round();
+    let stop_index = if (ratio - nearest).abs() <= TAB_STOP_EPSILON {
+        nearest
     } else {
-        tab
+        ratio.floor()
+    };
+    let advance = (stop_index + 1.0) * tab - x;
+    if advance.is_finite() && advance > 0.0 {
+        advance as f32
+    } else {
+        tab as f32
     }
 }
+
+/// Ratio tolerance for recognizing an accumulated `f32` offset as sitting on a
+/// tab stop rather than immediately before it.
+const TAB_STOP_EPSILON: f64 = 1e-4;
 
 /// Number of digits reserved by a fixed-width line-number margin.
 pub(crate) const FIXED_LINE_NUMBER_DIGITS: usize = 5;
@@ -74,20 +88,29 @@ impl GlyphStyle {
     }
 }
 
-/// Paint-run attributes that split shaped runs even when the font emphasis
-/// matches.
+/// Paint-run attributes split into shaped runs and paint-only attributes.
 ///
 /// The paint path splits runs on colour, explicit background and underline as
-/// well as bold/italic, so shaping kerning and ligatures stop at those
-/// boundaries too. `color` is the final foreground RGB passed to the shaper
+/// well as bold/italic. GPUI ignores `background_color` when grouping glyphs
+/// into shaping (font) runs, so only `color` and `underline` split measured
+/// shaping: kerning and ligatures continue across a background-only boundary.
+/// `color` is the final foreground RGB passed to the shaper
 /// (`theme::editor_fg()` for default runs), `background` is the explicit
-/// syntax background before theme adaptation (the value used when merging
-/// runs), and `underline` marks IME-underlined runs.
+/// syntax background before theme adaptation retained for painting, and
+/// `underline` marks IME-underlined runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct RunKey {
     pub(crate) color: u32,
     pub(crate) background: Option<u32>,
     pub(crate) underline: bool,
+}
+
+impl RunKey {
+    /// Whether two runs are shaped together by GPUI. Background colour is a
+    /// paint attribute only and does not split font runs.
+    fn same_shaping_run(self, other: Self) -> bool {
+        self.color == other.color && self.underline == other.underline
+    }
 }
 
 /// A character range carrying a uniform [`GlyphStyle`] and [`RunKey`].
@@ -390,9 +413,10 @@ impl TextMetrics {
 
     /// Resolve the per-grapheme advances of `text`, honoring the styled runs
     /// described by `spans`. Consecutive non-tab graphemes with the same glyph
-    /// style and run key are shaped as one run when the source supports it,
-    /// matching the paint path's run boundaries so kerning and ligatures are
-    /// preserved; tabs remain relative advances resolved by the caller.
+    /// style and shaping run key (foreground colour and underline, ignoring the
+    /// paint-only background colour) are shaped as one run when the source
+    /// supports it, matching GPUI's font-run boundaries so kerning and ligatures
+    /// are preserved; tabs remain relative advances resolved by the caller.
     fn styled_advances(
         &mut self,
         text: &str,
@@ -435,7 +459,7 @@ impl TextMetrics {
             while j < graphemes.len()
                 && !graphemes[j].4
                 && graphemes[j].2 == style
-                && graphemes[j].3 == run
+                && graphemes[j].3.same_shaping_run(run)
             {
                 j += 1;
             }
@@ -516,8 +540,42 @@ impl TextMetrics {
         self.wrap_line_styled(text, available_width, tab_width, &[], source)
     }
 
+    /// Width of the character range `start_grapheme..end_grapheme` when shaped
+    /// as its own row, matching the paint path's per-row shaping. `bytes` and
+    /// `chars` are grapheme boundary tables with length `graphemes + 1`.
+    #[allow(clippy::too_many_arguments)]
+    fn measure_row_range_styled(
+        &mut self,
+        text: &str,
+        spans: &[StyleSpan],
+        bytes: &[usize],
+        chars: &[usize],
+        start_grapheme: usize,
+        end_grapheme: usize,
+        tab_width: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> f32 {
+        if start_grapheme >= end_grapheme {
+            return 0.0;
+        }
+        let slice = &text[bytes[start_grapheme]..bytes[end_grapheme]];
+        let row_spans = slice_style_spans(spans, chars[start_grapheme], chars[end_grapheme]);
+        let advances = self.styled_advances(slice, &row_spans, source);
+        let mut x = 0.0;
+        for advance in advances {
+            x += self.advance_of(x, advance, tab_width);
+        }
+        x
+    }
+
     /// Split `text` into visual-row character ranges using bold/italic style
     /// spans for measured advances.
+    ///
+    /// Row boundaries are verified (and extended when possible) with each
+    /// candidate row range shaped independently, just like the paint path
+    /// shapes a visual row. This keeps ligatures/kerning split across a row
+    /// boundary from inheriting a zero-width advance from the previous row.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn wrap_line_styled(
         &mut self,
         text: &str,
@@ -531,41 +589,71 @@ impl TextMetrics {
         }
         const EPSILON: f32 = 0.001;
         let available = sanitize_width(available_width);
-        let advances = self.styled_advances(text, spans, source);
-        let mut clusters: Vec<(usize, bool, GraphemeAdvance)> = Vec::new();
-        let mut char_end = 0usize;
-        for (grapheme, advance) in text.graphemes(true).zip(advances) {
-            char_end += grapheme.chars().count();
-            let whitespace = grapheme.chars().all(char::is_whitespace);
-            clusters.push((char_end, whitespace, advance));
+        let mut bytes = Vec::new();
+        let mut chars = Vec::new();
+        let mut whitespace = Vec::new();
+        let mut char_pos = 0usize;
+        for (byte_start, grapheme) in text.grapheme_indices(true) {
+            bytes.push(byte_start);
+            chars.push(char_pos);
+            whitespace.push(grapheme.chars().all(char::is_whitespace));
+            char_pos += grapheme.chars().count();
         }
+        bytes.push(text.len());
+        chars.push(char_pos);
+        let grapheme_count = whitespace.len();
+        // Whole-line advances are only used to propose a first boundary; the
+        // final boundary is always confirmed with the row-shaped range below.
+        let line_advances = self.styled_advances(text, spans, source);
         let mut rows = Vec::new();
         let mut start = 0usize;
-        while start < clusters.len() {
+        while start < grapheme_count {
             let mut x = 0.0f32;
-            let mut fit = start;
-            while fit < clusters.len() {
-                let advance = self.advance_of(x, clusters[fit].2, tab_width);
-                if fit > start && x + advance > available + EPSILON {
+            let mut hint = start;
+            while hint < grapheme_count {
+                let advance = line_advances
+                    .get(hint)
+                    .copied()
+                    .map(|advance| self.advance_of(x, advance, tab_width))
+                    .unwrap_or(0.0);
+                if hint > start && x + advance > available + EPSILON {
                     break;
                 }
                 x += advance;
-                fit += 1;
+                hint += 1;
             }
-            let end = if fit < clusters.len() {
+            let mut fit = hint.max(start + 1).min(grapheme_count);
+            while fit > start + 1
+                && self.measure_row_range_styled(
+                    text, spans, &bytes, &chars, start, fit, tab_width, source,
+                ) > available + EPSILON
+            {
+                fit -= 1;
+            }
+            while fit < grapheme_count {
+                let extended = fit + 1;
+                let width = self.measure_row_range_styled(
+                    text, spans, &bytes, &chars, start, extended, tab_width, source,
+                );
+                if width <= available + EPSILON {
+                    fit = extended;
+                } else {
+                    break;
+                }
+            }
+            let end = if fit < grapheme_count {
                 (start + 1..=fit)
                     .rev()
                     .find(|&boundary| {
-                        clusters[boundary - 1].1
-                            && !clusters[boundary].1
-                            && clusters[start..boundary].iter().any(|c| !c.1)
+                        whitespace[boundary - 1]
+                            && !whitespace[boundary]
+                            && whitespace[start..boundary].iter().any(|&is_ws| !is_ws)
                     })
                     .unwrap_or(fit)
             } else {
                 fit
             };
-            let start_char = if start == 0 { 0 } else { clusters[start - 1].0 };
-            rows.push((start_char, clusters[end - 1].0));
+            rows.push((chars[start], chars[end]));
             start = end;
         }
         rows
@@ -684,19 +772,73 @@ pub(crate) fn line_number_measure_label(line_count: usize, dynamic_width: bool) 
     }
 }
 
+/// Widest label among line numbers `1..=max_number` using proportional digit
+/// advances. A leading digit cannot be zero; shorter labels use the widest
+/// leading digit and remaining digit, while labels with the maximum digit
+/// count are bounded by `max_number` (for example with `1` narrower than `9`,
+/// the widest label for `111` can be `99` or `109`, not just `111`).
+fn widest_number_label_width(max_number: usize, digit_widths: &[f32; 10]) -> f32 {
+    let max_digit_width = digit_widths[0..10].iter().copied().fold(0.0f32, f32::max);
+    let leading_width = digit_widths[1..=9].iter().copied().fold(0.0f32, f32::max);
+    let text = max_number.max(1).to_string();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut best = 0.0f32;
+    for shorter_len in 1..len {
+        let width = leading_width + (shorter_len.saturating_sub(1)) as f32 * max_digit_width;
+        best = best.max(sanitize_width(width));
+    }
+    let mut prefix = 0.0f32;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let current = (byte - b'0') as usize;
+        let min_digit = if index == 0 { 1 } else { 0 };
+        let remaining = (len - index - 1) as f32;
+        for &width in digit_widths.iter().take(current).skip(min_digit) {
+            let candidate = prefix + width + remaining * max_digit_width;
+            best = best.max(sanitize_width(candidate));
+        }
+        prefix += digit_widths[current];
+    }
+    best.max(sanitize_width(prefix))
+}
+
+/// Widest fixed-width number label for `digits` reserved columns using
+/// proportional digit advances (no leading zero).
+fn widest_fixed_label_width(digits: usize, digit_widths: &[f32; 10]) -> f32 {
+    let max_digit_width = digit_widths[0..10].iter().copied().fold(0.0f32, f32::max);
+    let leading_width = digit_widths[1..=9].iter().copied().fold(0.0f32, f32::max);
+    sanitize_width(leading_width + digits.saturating_sub(1) as f32 * max_digit_width)
+}
+
 /// Total gutter width from the measured number label, number padding, minimum
 /// number area, fold-marker strip and optional bookmark strip.
 ///
-/// Non-finite or negative dimensions are treated as zero.
+/// The number label width is the widest valid label for the configured
+/// capacity/dynamic range, not merely the string of the maximum line number,
+/// so proportional digits cannot make the gutter too narrow. Non-finite or
+/// negative dimensions are treated as zero.
 pub(crate) fn line_number_gutter_width(
     layout: &GutterLayout,
-    measure_label: impl FnOnce(&str) -> f32,
+    mut measure_label: impl FnMut(&str) -> f32,
 ) -> f32 {
     if !layout.show_line_numbers {
         return 0.0;
     }
+    let max_number = layout.line_count.max(1);
     let label = line_number_measure_label(layout.line_count, layout.dynamic_width);
-    let label_width = sanitize_width(measure_label(&label));
+    let mut label_width = sanitize_width(measure_label(&label));
+    let digit_widths: [f32; 10] = std::array::from_fn(|digit| {
+        let bytes = [b'0' + digit as u8];
+        let text = std::str::from_utf8(&bytes).expect("ASCII digit is valid UTF-8");
+        sanitize_width(measure_label(text))
+    });
+    let widest_width = if layout.dynamic_width {
+        widest_number_label_width(max_number, &digit_widths)
+    } else {
+        let digits = max_number.to_string().len().max(FIXED_LINE_NUMBER_DIGITS);
+        widest_fixed_label_width(digits, &digit_widths)
+    };
+    label_width = label_width.max(widest_width);
     let number_area = (label_width + sanitize_width(layout.number_padding))
         .max(sanitize_width(layout.min_number_width));
     let bookmark = if layout.bookmark_visible {
@@ -1133,6 +1275,25 @@ mod tests {
     }
 
     #[test]
+    fn tab_advance_ignores_accumulated_f32_rounding_near_stops() {
+        let space = 3.0722299_f32;
+        let tab = space * 8.0;
+        // Eight accumulated space advances land a fraction of a pixel below
+        // the exact stop in f32.
+        let mut x = 0.0f32;
+        for _ in 0..8 {
+            x += space;
+        }
+        assert!(x < tab);
+        // The tab must still jump a full tab width to the following stop,
+        // not take the tiny remaining gap to this stop.
+        approx(tab_advance_px(x, space, 8), tab);
+        approx(tab_advance_px(tab, space, 8), tab);
+        // A clearly sub-stop position keeps its exact remaining advance.
+        approx(tab_advance_px(tab * 0.5, space, 8), tab * 0.5);
+    }
+
+    #[test]
     fn measures_wide_and_combining_clusters() {
         let mut metrics = TextMetrics::new(8.0, 8.0);
         let mut source =
@@ -1558,6 +1719,26 @@ mod tests {
         // Documents exceeding the reserved digits still grow.
         let fixed_large = line_number_gutter_width(&gutter_layout(100_000, false), measure);
         approx(fixed_large, 12.0 + 14.0 + 60.0);
+    }
+
+    #[test]
+    fn gutter_width_uses_widest_label_for_proportional_digits() {
+        let mut metrics = TextMetrics::new(8.0, 8.0);
+        let mut source = MapSource::new(&[("0", 4.0), ("1", 4.0), ("9", 10.0)]);
+        metrics.preload_digits(&mut source);
+        let measure = |label: &str| metrics.digit_label_width(label);
+        // With line_count=111 the raw maximum label "111" is only 12px, while
+        // "99" is 20px; the gutter must size for the widest label in 1..=111.
+        approx(metrics.digit_label_width("111"), 12.0);
+        approx(metrics.digit_label_width("99"), 20.0);
+        let dynamic = line_number_gutter_width(&gutter_layout(111, true), measure);
+        // number area = widest label 20 + padding 12 = 32
+        approx(dynamic, 12.0 + 14.0 + 32.0);
+
+        // Fixed width reserves five digits using the widest digit width
+        // (9 = 10px) in every position: 5 * 10 + padding 12.
+        let fixed = line_number_gutter_width(&gutter_layout(111, false), measure);
+        approx(fixed, 12.0 + 14.0 + (5.0 * 10.0 + 12.0));
     }
 
     #[test]
@@ -2212,7 +2393,51 @@ mod tests {
     }
 
     #[test]
-    fn paint_run_boundaries_split_shaping_for_colour_background_and_underline() {
+    fn wrap_reshapes_each_row_range_for_ligature_boundaries() {
+        let mut metrics = TextMetrics::new(6.0, 7.0);
+        let mut source = StyledSource::new()
+            .normal(&[("f", 7.0), ("i", 7.0)])
+            .shaped("fi", GlyphStyle::NORMAL, &[10.0, 0.0])
+            .shaped("fif", GlyphStyle::NORMAL, &[10.0, 0.0, 7.0]);
+        // "fi" fits as one ligature row; the trailing "f" wraps.
+        assert_eq!(
+            metrics.wrap_line("fif", 10.0, 4, &mut source),
+            vec![(0, 2), (2, 3)]
+        );
+        // At 8px the first row can only hold "f" (7px), and the next row must
+        // shape the leading "i" on its own (7px), not reuse the zero-width
+        // second advance of the split "fi" ligature.
+        assert_eq!(
+            metrics.wrap_line("fif", 8.0, 4, &mut source),
+            vec![(0, 1), (1, 2), (2, 3)]
+        );
+        // The shaped advances of the next row match standalone shaping.
+        approx(metrics.measure_line("i", 4, &mut source), 7.0);
+
+        // A row that starts with "x" followed by a split ligature: the whole
+        // line's ligature advance says "xf" does not fit, but once "xf" is
+        // shaped as its own row (no ligature with "i") it fits at 15px.
+        let mut with_x = StyledSource::new()
+            .normal(&[("f", 7.0), ("i", 7.0), ("x", 7.0)])
+            .shaped("fi", GlyphStyle::NORMAL, &[10.0, 0.0])
+            .shaped("xfi", GlyphStyle::NORMAL, &[7.0, 10.0, 0.0])
+            .shaped("xf", GlyphStyle::NORMAL, &[7.0, 7.0]);
+        assert_eq!(
+            metrics.wrap_line("xfi", 15.0, 4, &mut with_x),
+            vec![(0, 2), (2, 3)]
+        );
+        // Wrapping with a ligature entirely within a row still uses it.
+        let mut row_source = StyledSource::new()
+            .normal(&[("a", 8.0), ("f", 7.0), ("i", 7.0), (" ", 8.0)])
+            .shaped("fi", GlyphStyle::NORMAL, &[10.0, 0.0]);
+        assert_eq!(
+            metrics.wrap_line("a fi", 20.0, 4, &mut row_source),
+            vec![(0, 2), (2, 4)]
+        );
+    }
+
+    #[test]
+    fn paint_run_boundaries_split_shaping_for_colour_and_underline_not_background() {
         let mut metrics = TextMetrics::new(5.0, 6.0);
         let mut source = StyledSource::new()
             .normal(&[("A", 10.0), ("V", 10.0)])
@@ -2297,47 +2522,77 @@ mod tests {
             2
         );
 
-        // Background and underline changes also break the run even when the
-        // colour and emphasis match.
-        for changed in [
-            RunKey {
-                background: Some(0xEEEEEE),
-                ..base
+        // Background-only changes stay in the same GPUI font run, so shaping
+        // kerning/ligatures continue across the background boundary. The
+        // background remains on the span as a paint attribute.
+        let background_split = [
+            StyleSpan {
+                start: 0,
+                end: 1,
+                style: bold,
+                run: base,
             },
-            RunKey {
-                underline: true,
-                ..base
+            StyleSpan {
+                start: 1,
+                end: 2,
+                style: bold,
+                run: RunKey {
+                    background: Some(0xEEEEEE),
+                    ..base
+                },
             },
-        ] {
-            let spans = [
-                StyleSpan {
-                    start: 0,
-                    end: 1,
-                    style: bold,
-                    run: base,
+        ];
+        assert_eq!(background_split[1].run.background, Some(0xEEEEEE));
+        approx(
+            metrics.measure_line_styled("AV", 4, &background_split, &mut source),
+            12.0,
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("AV", 15.0, 4, &background_split, &mut source),
+            vec![(0, 2)]
+        );
+        let (x, advance) =
+            metrics.caret_geometry_styled("AV", 1, 4, &background_split, &mut source);
+        approx(x, 8.0);
+        approx(advance, 4.0);
+        assert_eq!(
+            metrics.char_col_at_x_styled("AV", 14.0, 4, &background_split, &mut source),
+            2
+        );
+
+        // Underline changes still break the shaped run even when colour and
+        // emphasis match.
+        let underline_split = [
+            StyleSpan {
+                start: 0,
+                end: 1,
+                style: bold,
+                run: base,
+            },
+            StyleSpan {
+                start: 1,
+                end: 2,
+                style: bold,
+                run: RunKey {
+                    underline: true,
+                    ..base
                 },
-                StyleSpan {
-                    start: 1,
-                    end: 2,
-                    style: bold,
-                    run: changed,
-                },
-            ];
-            approx(
-                metrics.measure_line_styled("AV", 4, &spans, &mut source),
-                20.0,
-            );
-            assert_eq!(
-                metrics.wrap_line_styled("AV", 15.0, 4, &spans, &mut source),
-                vec![(0, 1), (1, 2)]
-            );
-            let (x, _) = metrics.caret_geometry_styled("AV", 1, 4, &spans, &mut source);
-            approx(x, 10.0);
-            assert_eq!(
-                metrics.char_col_at_x_styled("AV", 14.0, 4, &spans, &mut source),
-                1
-            );
-        }
+            },
+        ];
+        approx(
+            metrics.measure_line_styled("AV", 4, &underline_split, &mut source),
+            20.0,
+        );
+        assert_eq!(
+            metrics.wrap_line_styled("AV", 15.0, 4, &underline_split, &mut source),
+            vec![(0, 1), (1, 2)]
+        );
+        let (x, _) = metrics.caret_geometry_styled("AV", 1, 4, &underline_split, &mut source);
+        approx(x, 10.0);
+        assert_eq!(
+            metrics.char_col_at_x_styled("AV", 14.0, 4, &underline_split, &mut source),
+            1
+        );
     }
 
     #[test]
