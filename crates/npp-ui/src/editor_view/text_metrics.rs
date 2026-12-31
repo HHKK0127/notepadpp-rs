@@ -52,9 +52,17 @@ pub(crate) fn tab_advance_px(x: f32, space_width: f32, tab_width: usize) -> f32 
     };
     let advance = (stop_index + 1.0) * tab - x;
     if advance.is_finite() && advance > 0.0 {
-        advance as f32
+        let converted = advance as f32;
+        if converted.is_finite() && converted > 0.0 {
+            return converted;
+        }
+        return 0.0;
+    }
+    let fallback = tab as f32;
+    if fallback.is_finite() && fallback > 0.0 {
+        fallback
     } else {
-        tab as f32
+        0.0
     }
 }
 
@@ -639,6 +647,160 @@ impl TextMetrics {
         x
     }
 
+    /// Whether `start_grapheme..end_grapheme` fits in `limit` pixels when
+    /// shaped as its own row. A single-grapheme row is always accepted so
+    /// wrapping terminates even when the grapheme is wider than the row.
+    #[allow(clippy::too_many_arguments)]
+    fn row_range_fits(
+        &mut self,
+        text: &str,
+        spans: &[StyleSpan],
+        bytes: &[usize],
+        chars: &[usize],
+        start_grapheme: usize,
+        end_grapheme: usize,
+        limit: f32,
+        tab_width: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> bool {
+        end_grapheme <= start_grapheme + 1
+            || self.measure_row_range_styled(
+                text,
+                spans,
+                bytes,
+                chars,
+                start_grapheme,
+                end_grapheme,
+                tab_width,
+                source,
+            ) <= limit
+    }
+
+    /// Refine a candidate row end using independently row-shaped widths.
+    ///
+    /// Line-wide advances are only a hint because shaping a row can differ at
+    /// ligature/kerning boundaries. Search outward from the hint with
+    /// exponential steps and finish with a binary search, so an inaccurate
+    /// hint costs O(log(range)) row shapes instead of a linear rescan.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_row_end(
+        &mut self,
+        text: &str,
+        spans: &[StyleSpan],
+        bytes: &[usize],
+        chars: &[usize],
+        grapheme_count: usize,
+        start_grapheme: usize,
+        candidate: usize,
+        limit: f32,
+        tab_width: usize,
+        source: &mut impl GraphemeWidthSource,
+    ) -> usize {
+        let min_end = start_grapheme + 1;
+        let candidate = candidate.clamp(min_end, grapheme_count);
+        if self.row_range_fits(
+            text,
+            spans,
+            bytes,
+            chars,
+            start_grapheme,
+            candidate,
+            limit,
+            tab_width,
+            source,
+        ) {
+            let mut low = candidate;
+            if low < grapheme_count {
+                let mut high = None;
+                let mut step = 1usize;
+                loop {
+                    let probe = low.saturating_add(step).min(grapheme_count);
+                    if !self.row_range_fits(
+                        text,
+                        spans,
+                        bytes,
+                        chars,
+                        start_grapheme,
+                        probe,
+                        limit,
+                        tab_width,
+                        source,
+                    ) {
+                        high = Some(probe);
+                        break;
+                    }
+                    low = probe;
+                    if low == grapheme_count {
+                        break;
+                    }
+                    step = step.saturating_mul(2);
+                }
+                if let Some(mut high) = high {
+                    while high - low > 1 {
+                        let mid = low + (high - low) / 2;
+                        if self.row_range_fits(
+                            text,
+                            spans,
+                            bytes,
+                            chars,
+                            start_grapheme,
+                            mid,
+                            limit,
+                            tab_width,
+                            source,
+                        ) {
+                            low = mid;
+                        } else {
+                            high = mid;
+                        }
+                    }
+                }
+            }
+            return low;
+        }
+
+        // `min_end` is always accepted, so a failing candidate is above it.
+        let mut high = candidate;
+        let mut step = 1usize;
+        let mut low = loop {
+            let probe = candidate.saturating_sub(step).max(min_end);
+            if self.row_range_fits(
+                text,
+                spans,
+                bytes,
+                chars,
+                start_grapheme,
+                probe,
+                limit,
+                tab_width,
+                source,
+            ) {
+                break probe;
+            }
+            high = probe;
+            step = step.saturating_mul(2);
+        };
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if self.row_range_fits(
+                text,
+                spans,
+                bytes,
+                chars,
+                start_grapheme,
+                mid,
+                limit,
+                tab_width,
+                source,
+            ) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
     /// Split `text` into visual-row character ranges using bold/italic style
     /// spans for measured advances.
     ///
@@ -693,25 +855,19 @@ impl TextMetrics {
                 x += advance;
                 hint += 1;
             }
-            let mut fit = hint.max(start + 1).min(grapheme_count);
-            while fit > start + 1
-                && self.measure_row_range_styled(
-                    text, spans, &bytes, &chars, start, fit, tab_width, source,
-                ) > available + EPSILON
-            {
-                fit -= 1;
-            }
-            while fit < grapheme_count {
-                let extended = fit + 1;
-                let width = self.measure_row_range_styled(
-                    text, spans, &bytes, &chars, start, extended, tab_width, source,
-                );
-                if width <= available + EPSILON {
-                    fit = extended;
-                } else {
-                    break;
-                }
-            }
+            let candidate = hint.max(start + 1).min(grapheme_count);
+            let fit = self.refine_row_end(
+                text,
+                spans,
+                &bytes,
+                &chars,
+                grapheme_count,
+                start,
+                candidate,
+                available + EPSILON,
+                tab_width,
+                source,
+            );
             let end = if fit < grapheme_count {
                 (start + 1..=fit)
                     .rev()
@@ -1557,6 +1713,17 @@ mod tests {
         assert_eq!(wrapped_zero, vec![(0, 1), (1, 2), (2, 3)]);
         let wrapped_extreme = metrics.wrap_line("a\tb", 10.0, usize::MAX, &mut source);
         assert_eq!(wrapped_extreme, vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn tab_advance_stays_finite_when_f32_conversion_overflows() {
+        // space_width * tab_width fits in f64 but converting to f32 overflows.
+        assert_eq!(tab_advance_px(0.0, f32::MAX, 256), 0.0);
+        assert_eq!(tab_advance_px(f32::MAX, f32::MAX, 4), 0.0);
+        // Finite results near the f32 limit remain finite.
+        let advance = tab_advance_px(0.0, f32::MAX, 1);
+        assert!(advance.is_finite());
+        assert!(advance > 0.0);
     }
 
     #[test]
@@ -2719,6 +2886,29 @@ mod tests {
             metrics.wrap_line("a fi", 20.0, 4, &mut row_source),
             vec![(0, 2), (2, 4)]
         );
+    }
+
+    #[test]
+    fn wrap_refines_inaccurate_line_hints_with_logarithmic_probes() {
+        let text = "a".repeat(120);
+        let mut metrics = TextMetrics::new(10.0, 10.0);
+        // The line-wide shaping reports 1px per "a", so the hint allows 50
+        // graphemes, while row-range shaping falls back to 10px per "a" and
+        // fits only 5 graphemes per row.
+        let mut source = StyledSource::new().normal(&[("a", 10.0)]).shaped(
+            &text,
+            GlyphStyle::NORMAL,
+            &[1.0; 120],
+        );
+        let rows = metrics.wrap_line_styled(&text, 50.0, 4, &[], &mut source);
+        assert_eq!(rows.len(), 24);
+        assert_eq!(rows[0], (0, 5));
+        assert_eq!(rows[23], (115, 120));
+        // Linear shrinking across every row would need well over 1000
+        // row-range shaped probes; the exponential/binary refinement stays
+        // close to O(rows * log(row span)).
+        let probes: usize = source.shaped_calls.values().sum();
+        assert!(probes < 600, "unexpected shaped probe count: {probes}");
     }
 
     #[test]

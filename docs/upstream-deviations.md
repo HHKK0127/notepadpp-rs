@@ -161,7 +161,8 @@
   タブ文字自身のランで決まる。太字/斜体ならそのスタイルの実測スペース幅）と
   有効タブ幅から共有の `styled_tab_advance_px` で次のタブストップを計算し、
   描画と計測で一致させる。タブストップは f64 と整数近傍の許容誤差（1e-4）で
-  計算し、f32 累積誤差で停止直前に見える場合も停止位置として扱う。タブ幅
+  計算し、f32 累積誤差で停止直前に見える場合も停止位置として扱う。f64 から f32 への
+  変換結果が非有限になる極端な入力では 0 を返し、inf を返さない。タブ幅
   0/極端値は 1..=256 に正規化し、可視カラム基準で次のタブストップまで進む。
   計測は描画と共有する `resolve_run_segments` が作る描画ラン（前景色・背景色・
   下線・太字/斜体の変化で分割）ごとに、描画の `TextRun` と同じフォント（太字・
@@ -203,7 +204,8 @@
   折り返しの行分割も同じスタイル別実測送り幅・有効タブ幅のタブストップ・利用可能な
   エディタ幅（ビューポート幅 - ガター - 縦スクロールバー）で行い、折り返し候補の
   各可視行範囲は描画と同じ範囲ごとに `StyleSpan` をスライスして個別シェーピングし、
-  収まる境界を確認・拡張する（境界で分断されたリガチャ/カーニングも次行先頭で
+  行全体の送り幅から得た候補境界を指数探索と二分探索で確認・補正する（候補が外れても
+  行範囲シェーピングは O(log(行長)) 回。境界で分断されたリガチャ/カーニングも次行先頭で
   単独シェーピング時の幅になる）。空白
   （スペース/タブ/Unicode 空白）の直後を優先して語を次行へ送る（Scintilla の
   word wrap 相当）。行頭空白は語と一緒に残し、空白のみの行を作らない。
@@ -1297,14 +1299,16 @@
   （MarkdownCodeBlock、LexState::markdown_indented_code で継続行・内部空行を保持）、
   バックスラッシュエスケープ（MarkdownEscape）を色分けする。インデントコードブロックは
   CommonMark に合わせて段落を中断せず、前後の空行・見出しや水平線などのブロック境界で
-  開始し、リストの内容インデント（LexState::markdown_list_indent、単一レベル追跡）を
-  考慮してリスト継続行を誤判定しない。ネストしたリストやブロック引用内のリストは
-  単一レベル追跡の近似で、インデントコード開始には直前が段落でないことに加え空白行
-  またはブロック境界が必要。上流 LexMarkdown.cxx 自体はインデントコードブロックと
+  開始し、リストの内容インデント（LexState::markdown_list_indent /
+  markdown_list_indent_stack、ネストしたリストはスタックで外側インデントと整合）を
+  考慮してリスト継続行を誤判定しない。空白行は複数行 HTML タグ状態を閉じ、
+  複数行 HTML コメント終端行は段落状態をリセットし、インデントコード行は Setext
+  見出しの前内容に数えない。ブロック引用内のリストは引き続き近似で、インデントコード
+  開始には直前が段落でないことに加え空白行またはブロック境界が必要。上流 LexMarkdown.cxx 自体はインデントコードブロックと
   埋め込み HTML を対象外とするため、これらは本移植の独自拡張。複数行状態は LexState
   （markdown_fence / markdown_indented_code / markdown_html_tag / markdown_html_comment /
-  markdown_prev_content / markdown_prev_paragraph / markdown_list_indent）に保持し、
-  reset_embedded_code_state でクリアする。stylers.model.xml に markdown の WordsStyle 表が
+  markdown_prev_content / markdown_prev_paragraph / markdown_list_indent /
+  markdown_list_indent_stack）に保持し、reset_embedded_code_state でクリアする。stylers.model.xml に markdown の WordsStyle 表が
   無いため、TokenKind::style_names() は上流スタイル名候補（CODE BLOCK / BLOCK QUOTE /
   ULIST ITEM / OLIST ITEM / HRULE / LINK / STRIKEOUT 等）と既存名フォールバックを持ち、
   エディター・印刷 PDF・Markdown プレビューのコードフェンスで共通の内蔵フォールバック色
