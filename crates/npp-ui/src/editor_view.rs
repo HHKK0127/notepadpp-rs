@@ -5686,39 +5686,24 @@ impl EditorView {
 
 // ---- folding -------------------------------------------------------------
 
-/// Foldable regions `(start_line, end_line)` derived from indentation. A line
-/// starts a region when the next non-blank line is more indented; the region
-/// ends at the last following line that is still more indented than it.
 /// Compute fold regions from per-line indentation (O(n)).
 ///
 /// A region starts at a non-blank line `i` with indent `base` and ends at the
 /// last non-blank line whose indent is `> base` before a line with indent
 /// `<= base` (or the end of the document).
 fn compute_fold_regions(indents: &[Option<usize>]) -> Vec<(usize, usize)> {
-    let n = indents.len();
     let mut regions = Vec::new();
     // Stack of (start_line, indent) for regions still open.
     let mut stack: Vec<(usize, usize)> = Vec::new();
-
-    let last_non_blank = |from: usize| -> Option<usize> {
-        let mut e = from;
-        loop {
-            if indents.get(e).copied().flatten().is_some() {
-                return Some(e);
-            }
-            if e == 0 {
-                return None;
-            }
-            e -= 1;
-        }
-    };
+    // Most recent non-blank line before the current one (avoids O(n^2) rescans).
+    let mut last_non_blank: Option<usize> = None;
 
     for (i, ind) in indents.iter().enumerate() {
         let Some(ind) = *ind else { continue };
         while let Some(&(start, base)) = stack.last() {
             if ind <= base {
                 stack.pop();
-                if let Some(end) = last_non_blank(i.saturating_sub(1))
+                if let Some(end) = last_non_blank
                     && end > start
                 {
                     regions.push((start, end));
@@ -5728,13 +5713,14 @@ fn compute_fold_regions(indents: &[Option<usize>]) -> Vec<(usize, usize)> {
             }
         }
         stack.push((i, ind));
+        last_non_blank = Some(i);
     }
     // Close regions still open at the end of the document.
-    for (start, _) in stack.into_iter().rev() {
-        if let Some(end) = last_non_blank(n.saturating_sub(1))
-            && end > start
-        {
-            regions.push((start, end));
+    if let Some(end) = last_non_blank {
+        for (start, _) in stack.into_iter().rev() {
+            if end > start {
+                regions.push((start, end));
+            }
         }
     }
     regions.sort_unstable();
@@ -7503,6 +7489,9 @@ mod tests {
             "a\n  b\n    c\n  d\ne",
             "\n\n  x\n    y\n",
             "no indent at all",
+            "a\n  b\n    c\n\nd",
+            "a\n  b\n    c\n\n\n\n",
+            "a\n  b\n\n\n    c\n  d\n    e\n\n",
         ];
         for sample in samples {
             let raw: Vec<String> = sample.split('\n').map(str::to_string).collect();
@@ -7540,6 +7529,39 @@ mod tests {
         let doc = lines("a:\n    b\n\n    c\nd:");
         let regions = compute_fold_regions(&doc);
         assert!(regions.contains(&(0, 3)));
+    }
+
+    #[test]
+    fn fold_regions_close_unclosed_stack_at_trailing_blanks() {
+        // Increasing indentation left open at EOF plus many trailing blank lines.
+        let mut lines_vec: Vec<Option<usize>> = (0..8).map(|d| Some(d + 1)).collect();
+        lines_vec.extend(std::iter::repeat_n(None, 200));
+        let regions = compute_fold_regions(&lines_vec);
+        // Every start except the last line closes at line 7 (the last non-blank).
+        assert_eq!(regions.len(), 7);
+        for (start, end) in regions {
+            assert_eq!(end, 7);
+            assert!(start < end);
+        }
+    }
+
+    #[test]
+    fn fold_regions_blank_heavy_document_matches_reference() {
+        // Deep indent increase, long blank gaps, then a dedent to column 0.
+        let mut lines_vec: Vec<Option<usize>> = Vec::new();
+        lines_vec.push(Some(0));
+        for depth in 1..=6 {
+            lines_vec.push(Some(depth));
+            lines_vec.extend(std::iter::repeat_n(None, 50));
+        }
+        lines_vec.push(Some(0));
+        lines_vec.extend(std::iter::repeat_n(None, 100));
+        let regions = compute_fold_regions(&lines_vec);
+        // All open regions (indents 0..=5) close at the last deeper non-blank
+        // line (index 256) before the column-0 line at index 307.
+        let starts = [0usize, 1, 52, 103, 154, 205];
+        let expected: Vec<(usize, usize)> = starts.iter().map(|s| (*s, 256)).collect();
+        assert_eq!(regions, expected);
     }
 
     #[test]

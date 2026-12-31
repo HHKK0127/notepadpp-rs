@@ -1477,7 +1477,7 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   isFoldIndentationBased）。
 - 本移植のレクサーは行単位トークナイザで fold level を出力せず、UI の
   compute_fold_regions が文書全体の行インデントから領域を算出する
-  （crates/npp-ui/src/editor_view.rs:3028-3040, 5682-5737）。全言語・UDL 共通で
+  （crates/npp-ui/src/editor_view.rs:3030-3040, 5690-5729）。全言語・UDL 共通で
   同じ方式。MATLAB の LexState::matlab_fold_level は classdef / arguments の
   字句スコープ判定用で、エディタの折りたたみには使わない。
 決定の理由:
