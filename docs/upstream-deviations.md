@@ -2063,6 +2063,70 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   未対応
 ```
 
+## クリップボード（照合済み: 2026-12-31）
+
+```text
+上流 Notepad++ の仕様（~/src/notepad-plus-plus-upstream）
+- コピー/カットはプレーンテキストのみ:
+  NppCommands.cpp:495-540 が WM_CUT / WM_COPY / SCI_COPYALLOWLINE を実行し、
+  リッチ形式（HTML/RTF）を生成するコピー処理は無い。
+  矩形選択コピーの列フラグは Windows 専用の "MSDEVColumnSelect" 形式
+  （ScintillaEditView.cpp:4913-4915、FindReplaceDlg.cpp:5418）。
+- HTML/RTF 形式が使われるのは Paste Special の貼り付け側だけ:
+  Notepad_plus.rc:597-605 に Paste HTML Content / Paste RTF Content /
+  Copy Binary Content / Cut Binary Content / Paste Binary Content。
+  NppCommands.cpp:895-917 が CF_HTML ("HTML Format") または
+  CF_RTF ("Rich Text Format") を RegisterClipboardFormat で開き、
+  取得した生データを SCI_REPLACESEL でそのままテキスト挿入する
+  （HTML/RTF の解析・描画や、HTML/RTF 形式へのコピーはしない）。
+  clipboardFormats.h:21-23 に CF_HTML / CF_RTF / CF_NPPTEXTLEN の定義。
+- したがって「上流準拠のコピー」はプレーンテキストであり、移植版の通常
+  コピー/カット/ペースト/クリップボード履歴（最大 30 件）もプレーンテキスト。
+
+移植版の実装と GPUI 0.3.0 の制約
+- crates/npp-ui/src/rich_clipboard.rs:
+  エディタのコピー/カット時に、プレーンテキストを維持したまま
+  GPUI の ClipboardString::metadata へ版付き JSON
+  { version: 1, html, rtf } を載せる（ClipboardItem::new_string_with_json_metadata）。
+  HTML は UTF-8 の <pre> 文書、RTF は \rtf1 の等幅テキスト文書へ
+  &, <, >, ", ', \, {, }, CR/LF/タブ, 非 ASCII（UTF-16 \uN?）をエスケープして生成。
+  256 KiB 超の選択と空文字列はメタデータを付けずプレーンテキストのみ。
+  clipboard history（app::CLIP_HISTORY）と貼り付けは従来どおり item.text() のみを使う。
+  text_input のコピー/カットも従来どおりプレーンテキストのみ。
+- GPUI 0.3.0 の ClipboardItem / ClipboardEntry / ClipboardString / metadata:
+  gpui-0.3.0/src/platform.rs:3332-3520,3785-3845。
+  entries は String / Image / ExternalPaths の列だが、metadata を持てるのは
+  単一 String エントリ時のみで、metadata は公開 API では不透明な String。
+- プラットフォーム実装が公開する形式（レジストリの gpui_platform_* 0.3.0）:
+  - Windows (gpui_platform_windows-0.3.0/src/clipboard.rs:27-30,180-199):
+    CF_UNICODETEXT と GPUI 専用の "GPUI internal metadata" /
+    "GPUI internal text hash" のみ書き込む。ネイティブの
+    "HTML Format" / "Rich Text Format" 形式は書き込まない。
+  - Linux Wayland (gpui_platform_linux-0.3.0/src/linux/wayland/clipboard.rs:20-22,98-118、
+    同 wayland/client.rs:1484-1508):
+    外部へ提供する MIME は text/plain;charset=utf-8 / UTF8_STRING / text/plain と
+    自プロセス識別の pid/<pid> のみ。metadata は自プロセスが所有者の間だけ
+    保持され、外部アプリへは渡らない。
+  - Linux X11 (gpui_platform_linux-0.3.0/src/linux/x11/client.rs:1849-1877、
+    同 x11/clipboard.rs:1027-1073):
+    set_text で UTF8_STRING 等のテキストのみ公開し、clipboard_item を
+    自プロセス内キャッシュとして保持。metadata は他アプリから読めない。
+  - macOS (gpui_platform_macos-0.3.0/src/pasteboard.rs:27,52-55,205-224):
+    public.utf8-plain-text と GPUI 専用の "zed-metadata" 等の非公開型のみ。
+- 結論: 外部アプリへ本当の HTML/RTF を渡すリッチコピーは GPUI 0.3.0 の
+  公開 API では実現できない。現状のメタデータは GPUI 利用アプリ/自プロセス間の
+  内部ペイロードであり、外部アプリにはプレーンテキストだけが見える。
+
+残差
+- 外部アプリ向けの HTML Format / Rich Text Format / text/html / text/rtf 公開は
+  未対応（GPUI にプラットフォーム別クリップボード形式の API が無い）。
+  GPUI やバックエンドへ形式別 API が追加された場合に置き換える。
+- 上流の Paste Special（Paste HTML Content / Paste RTF Content、
+  Copy/Cut/Paste Binary Content）と "MSDEVColumnSelect" 列フラグは未移植。
+  これらも GPUI の公開 API では任意のネイティブクリップボード形式を
+  読み書きできないため、現状はプレーンテキストのコピー/ペーストのみ。
+```
+
 ## 意図的な独自差分
 
 ```text

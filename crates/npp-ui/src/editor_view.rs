@@ -21,13 +21,13 @@ use self::text_metrics::{
 };
 
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
-    FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels,
-    Point, Render, ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Styled, StyledText,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClickEvent, Context, CursorStyle, Div, Element, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks, FontStyle, FontWeight,
+    GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Style, Styled, StyledText, TextAlign, TextRun,
+    UTF16Selection, UnderlineStyle, Window, actions, div, fill, point, prelude::*, px, relative,
+    rgb, rgba, size,
 };
 use npp_core::config::HighlightActiveLineMode;
 use npp_core::{
@@ -4189,7 +4189,7 @@ impl EditorView {
         if text.is_empty() {
             return;
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        cx.write_to_clipboard(crate::rich_clipboard::clipboard_item_for_text(&text));
         let mut history = crate::app::CLIP_HISTORY
             .lock()
             .unwrap_or_else(|e| e.into_inner());

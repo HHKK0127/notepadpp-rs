@@ -62,7 +62,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - ダーティタブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
 - ドラッグ＆ドロップでファイルを開く
 - 対応済み: スクロールバーのドラッグ / トラッククリック（M16）、word wrap 本体（M7）
-- 残差: クリップボードのリッチ化（現状はプレーンテキストのみ）
+- クリップボード: コピー/カット/ペースト/履歴はプレーンテキスト。上流 Notepad++ のコピーも WM_COPY / SCI_COPY のプレーンテキストで、HTML/RTF は Paste Special の貼り付け専用（`NppCommands.cpp:895-917`）。本移植は `npp-ui::rich_clipboard` で GPUI の `ClipboardItem` メタデータに版付き JSON（HTML/RTF スニペット、256 KiB 上限）を併載するが、GPUI 0.3.0 のバックエンドは HTML Format / Rich Text Format / text/html / text/rtf を公開しないため外部アプリへはプレーンテキストのみ。残差: 外部向けリッチ形式コピー、上流の Paste HTML/RTF Content・Binary Content・`MSDEVColumnSelect`（詳細は `docs/upstream-deviations.md`「クリップボード」）
 
 ### M2: 検索・置換・移動（完了。インクリメンタル検索・検索マーク・ブックマークは M9 で実装）
 - `npp-core::find`: リテラル / 正規表現（`fancy-regex`: 先読み・後読み・後方参照・`\K` 対応、Boost.Regex の `\Q...\E`・`\g`/相対後方参照・絶対/相対再帰・クラスエスケープ・`\N{name}`・`\X`・未知エスケープ・`\p{In...}`/`\P{In...}` ブロック/スクリプト名・branch reset `(?|...)`（非反復限定、論理番号マッピング）を正規化）、大文字小文字、単語単位、ループ、選択範囲内、後方検索

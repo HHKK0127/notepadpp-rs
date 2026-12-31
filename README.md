@@ -22,6 +22,7 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 - Markdown preview, document map, function list/outline, column editor, macro record/play
 - Compare, print to PDF (with print settings), FTP/FTPS/SFTP remote file browser (FTPS: explicit and implicit TLS with certificate/hostname verification, optional custom CA or explicit insecure override, and optional client certificate authentication with PEM or OpenSSH keys; SFTP: password, OpenSSH/PEM/PKCS#8 key file with optional passphrase, OpenSSH user certificate (`-cert.pub`), or ssh-agent including certificate identities; known_hosts verification with `@revoked` rejection, `@cert-authority` host certificates and explicit TOFU confirmation; optional master-password encryption of saved connection credentials with PBKDF2-HMAC-SHA256 + AES-256-GCM; env-gated `#[ignore]` live-server integration test skeleton in `crates/npp-core/tests/remote_live.rs`, see the Japanese build section)
 - Built-in plugins (7) and a Rust/C-ABI plugin API; `npp-mcp` MCP server for AI agents
+- Clipboard: plain-text copy/cut/paste and history (30 entries) are preserved. Editor copies also attach escaped HTML/RTF snippets as GPUI clipboard metadata (`npp-ui::rich_clipboard`); GPUI 0.3.0 does not publish native HTML/RTF clipboard flavors, so external apps receive plain text only (see `docs/upstream-deviations.md`)
 
 See [docs/porting-plan.md](docs/porting-plan.md) for the roadmap and the Japanese
 sections below for details.
@@ -76,6 +77,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - 文字コードタグ（`# coding: utf-8` / `encoding:` / `charset:`）で読み込みエンコーディングを指定（BOM があるときは無効）
   - `.LOG` で始まるファイルの検出（`npp-core::filevars::is_log_file`）
 - Undo / Redo、コピー・カット・ペースト、単語移動、PageUp/Down、ドキュメント先頭/末尾移動
+  - コピー/カットはプレーンテキストと履歴（最大 30 件）を従来どおり維持しつつ、GPUI の `ClipboardItem` メタデータに HTML/RTF スニペット（版付き JSON、エスケープ生成、256 KiB 上限）を併載（`npp-ui::rich_clipboard`）。上流 Notepad++ のコピーも WM_COPY/SCI_COPY のプレーンテキストで、HTML/RTF は Paste Special の貼り付け専用。GPUI 0.3.0 は HTML Format / Rich Text Format / text/html / text/rtf を公開しないため、外部アプリへはプレーンテキストのみ渡る（詳細と残差は `docs/upstream-deviations.md`「クリップボード」）
 - 未保存タブを閉じるときの確認ダイアログ（Save / Don't Save / Cancel）
 - ファイル読み込み（CLI 引数 / Open ダイアログ / ドラッグ＆ドロップ）、保存（Save / Save As）
 - 設定（`npp-core::config`）
