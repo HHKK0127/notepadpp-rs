@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 6fe0cbd534acdec4c316fa58a5bfc504ca0e4e66 -->
+<!-- hash: f92b4d425de7520a823902966184e2613ac31992 -->
 
 ## todo
 
@@ -12,6 +12,7 @@
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
+  > 2026-12-31〜2027-01-01: Hot Exit 既定 ON（CONFIG_SCHEMA_VERSION 6、上流 session snapshot 既定に整合）、Markdown TeX 残差正規化・混在行 GPUI 実測ベースライン・マクロ上限修正、PDF CFF 境界/OS2 fail-closed・フォールバックメトリクス監査、リモート fail-closed/known_hosts/PROT C/統合テスト雛形、UDL 残差（レイアウト/コメント/未知子要素/PUA/VT-BS/入れ子）等を main へ統合。残差・タスクは docs/upstream-deviations.md と tsumugi を参照。
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
@@ -22,6 +23,9 @@
 
 ## in_progress
 
+- [ ] `  #114.104` レビュー修正: クリップボード HTML 制御文字と docs 整合
+- [ ] `  #114.105` Markdown TeX 残差: 省略可能引数付きマクロ定義の展開
+- [ ] `  #114.106` PDF 残差: CFF1 サブセット化・CFF2/可変 CFF の扱い調査と実装判断
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
@@ -54,6 +58,9 @@
   > 並行 3 タスクを main へ統合: #115.1.29 YAML 複数行フロー複合キー・複数行ブロック明示キー (3176276)、#115.1.30 LaTeX 専用レクサー (ad94b68)、#115.1.31 VB 専用レクサー (3514298)。第三者レビュー指摘対応 (c3973cf, 9fd7791): LaTeX の複数行任意引数で継続行の特殊文字を検査して通常解析へ復帰、不正タグのエラー範囲を不正位置までに限定して残りを継続解析、区切り文字のない行末 `\verb` と `\verb*` の扱いを上流に合わせて明記、VB の Identifier 解決が他言語表の IDENTIFIER を変えない回帰テスト追加、テスト属性重複除去、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: YAML 明示キー本体の値継続行インデント追跡・ブロック行頭の複数行フローシーケンス値のキー候補ヒューリスティック、LaTeX の fold・コマンド行末越しの任意引数先読み・継続行不成立時の開始行トークンロールバック、VB の複数行文字列オプション・fold・STRING EOL 専用 WordsStyle。
   > 並行 4 タスクを main へ統合: #115.1.32 MATLAB 専用レクサー (eee9798)、#115.1.33 Fortran 専用レクサー (ef69017)、#115.1.34 Lua 専用レクサー (a9eeef3)、#115.1.35 Erlang 専用レクサー (a9d03ba)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): Fortran 自由形式の `& ! comment` 継続・空行/コメント行を挟む継続・固定形式列 73 の指令を修正し、文字列内の `!` は内容として扱うよう回帰修正。Erlang の終端引用符を連続バックスラッシュの偶数/奇数で判定し `2#`/`16#` の桁なしを Error に修正。README/docs の専用レクサー一覧・残差を更新。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: YAML 明示キー本体の値継続行インデント追跡、LaTeX の fold・任意引数先読み、MATLAB の fold・Octave モード、Fortran の fold、Lua の fold・STRING EOL 専用 WordsStyle、Erlang の fold と一部上流癖の簡略化、VB の複数行文字列・fold。
   > 並行 3 タスクを main へ統合: #115.1.37 VHDL 専用レクサー (2f41c95)、#115.1.36 Tcl 専用レクサー (654289c)、#115.1.38 Verilog 専用レクサー (4eca50c)。第三者レビュー指摘対応 (d2f905b): Verilog の `always @(*)` / `@ (*)` 感度リストを属性と誤認しない文脈判定、空 `(*)` 除外、属性内文字列の `*)` を考慮した閉じ判定、README の TokenKind/トークナイザ説明と docs の Verilog 数値差分を更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: VHDL の fold・符号付き指数拡張、Tcl の fold・WORD IN QUOTE 非出力・subParen 行またぎ非保持・波括弧非複数行状態、Verilog の fold・プリプロセッサ追跡・keywords3〜5・小数/符号付き指数の1トークン化・STRING EOL/ATTRIBUTE の WordsStyle 欠如。
+  > 2026-12-31〜2027-01-01: レクサー分割（mod.rs 37k行→mod.rs/code.rs/bash.rb等+langs/配下へ分割）、Makefile .RECIPEPREFIX/define 継続・COW/展開上限/循環検出、Tcl コメント内 \# 数値、Erlang 異常系、UDL 複数部キーワード・forcePureLC・未知子要素保持・Delimiters 入れ子/複合グループ/Numbers 状態機械・Numbers/Operators 未設定フォールバック修正、Windows CI テストジョブとプラグインビルド修正、クリップボード HTML/RTF metadata 等を main 0256043 以降へ統合。残差は docs/upstream-deviations.md を参照（主に言語別 fold は共通インデント方式の意図的差分、UDL の一部複合/残差、CFF/他言語細部）。
+- [ ] `#115.1.067` レビュー修正: UDL 符号付き数値と未設定時フォールバック・旧実装整理
+- [ ] `#115.1.068` UDL 残差: Delimiters open/escape EOL・個別 close 対応と Comments 残差
 
 ## done
 
@@ -634,6 +641,8 @@
   > Windows CI のプラグインビルドと dynamic_load テスト探索修正を main へ統合 commit: c38121d
 - [x] `  #114.102` クリップボードのリッチ化（候補 F）の調査・対応
   > クリップボード HTML/RTF メタデータ付与と GPUI 制約文書化を main へ統合 commit: 4d5149a
+- [x] `  #114.103` レビュー修正: README schema 版数・hot_exit 移行方針・Makefile undefine COW
+  > README schema 版数更新・hot_exit 移行方針明記・Makefile undefine COW 修正を main へ統合 commit: c7c9611
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
