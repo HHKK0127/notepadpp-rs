@@ -1257,8 +1257,9 @@ pub struct MakeDefineFrame {
     /// Variable name following `define`, if one was present.
     pub name: String,
     /// Collected body text with trailing-backslash logical continuations
-    /// joined like GNU make.
-    pub body: String,
+    /// joined like GNU make. Shared copy-on-write so per-line state clones are
+    /// O(1) even while the body grows.
+    pub body: Arc<String>,
 }
 
 /// Lexer state carried from one line to the next.
@@ -1392,10 +1393,11 @@ pub struct LexState {
     /// backslashes, so this line continues the recipe.
     pub make_recipe_continue: bool,
     /// Makefile: tracked simple variable values used to expand assignment
-    /// values such as `.RECIPEPREFIX = $(TAB)` and `define` bodies.
-    pub make_variables: BTreeMap<String, String>,
+    /// values such as `.RECIPEPREFIX = $(TAB)` and `define` bodies. Shared
+    /// copy-on-write so per-line state clones are O(1).
+    pub make_variables: Arc<BTreeMap<String, String>>,
     /// Makefile: open `define` blocks, outermost first, with their names and
-    /// accumulated body text.
+    /// accumulated body text (shared via [`MakeDefineFrame::body`]).
     pub make_define_stack: Vec<MakeDefineFrame>,
     /// Makefile: the previous `define` body line ended with an odd number of
     /// backslashes, so this line continues the same logical line.
@@ -1567,7 +1569,7 @@ impl LexState {
         self.make_define_depth = 0;
         self.make_recipe_prefix = None;
         self.make_recipe_continue = false;
-        self.make_variables.clear();
+        Arc::make_mut(&mut self.make_variables).clear();
         self.make_define_stack.clear();
         self.make_define_continue = false;
         self.batch_continued_line = false;
@@ -6346,7 +6348,7 @@ impl Lexer {
                     let name = make_define_name(&chars, word_end, end);
                     state.make_define_stack.push(MakeDefineFrame {
                         name,
-                        body: String::new(),
+                        body: Arc::new(String::new()),
                     });
                     scan_make_rest(&chars, word_end, end, &mut tokens);
                 } else {
@@ -6355,11 +6357,10 @@ impl Lexer {
                     let frame = state.make_define_stack.pop().unwrap_or_default();
                     if !frame.name.is_empty() {
                         let value = frame.body;
-                        state
-                            .make_variables
-                            .insert(frame.name.clone(), value.clone());
+                        Arc::make_mut(&mut state.make_variables)
+                            .insert(frame.name.clone(), value.as_str().to_string());
                         if frame.name == ".RECIPEPREFIX" {
-                            let expanded = expand_make_value(&value, &state.make_variables, 0);
+                            let expanded = expand_make_value(&value, &state.make_variables);
                             state.make_recipe_prefix = expanded.chars().next();
                         }
                     }
@@ -6440,7 +6441,7 @@ impl Lexer {
                 let name = make_define_name(&chars, i, end);
                 state.make_define_stack.push(MakeDefineFrame {
                     name,
-                    body: String::new(),
+                    body: Arc::new(String::new()),
                 });
                 define_header = true;
             } else if control_word == "endef" {
@@ -11392,20 +11393,21 @@ fn scan_make_define_keyword(
 /// and surrounding whitespace collapse to a single space); otherwise lines
 /// are separated by a newline.
 fn append_make_define_body(frame: &mut MakeDefineFrame, text: &str, was_continued: bool) {
+    let body = Arc::make_mut(&mut frame.body);
     if was_continued {
-        if frame.body.ends_with('\\') {
-            frame.body.pop();
+        if body.ends_with('\\') {
+            body.pop();
         }
-        while frame.body.ends_with(' ') || frame.body.ends_with('\t') {
-            frame.body.pop();
+        while body.ends_with(' ') || body.ends_with('\t') {
+            body.pop();
         }
-        frame.body.push(' ');
-        frame.body.push_str(text.trim_start_matches([' ', '\t']));
+        body.push(' ');
+        body.push_str(text.trim_start_matches([' ', '\t']));
     } else {
-        if !frame.body.is_empty() {
-            frame.body.push('\n');
+        if !body.is_empty() {
+            body.push('\n');
         }
-        frame.body.push_str(text);
+        body.push_str(text);
     }
 }
 
@@ -11464,12 +11466,61 @@ fn is_make_simple_variable_name(name: &str) -> bool {
         })
 }
 
+/// Maximum nesting depth of one make variable expansion.
+const MAKE_EXPAND_MAX_DEPTH: usize = 8;
+/// Maximum number of recursive expansion calls for one variable expansion.
+const MAKE_EXPAND_MAX_CALLS: usize = 256;
+/// Maximum number of bytes emitted across one variable expansion.
+const MAKE_EXPAND_MAX_BYTES: usize = 64 * 1024;
+
+/// Bounded state shared by all recursive calls of one make variable
+/// expansion. It caps recursion depth, total calls and emitted bytes, and
+/// tracks the variables currently being expanded to stop cycles.
+struct MakeExpandContext<'a> {
+    variables: &'a BTreeMap<String, String>,
+    active: Vec<String>,
+    calls: usize,
+    bytes: usize,
+}
+
+fn push_make_expanded_char(out: &mut String, ch: char, ctx: &mut MakeExpandContext<'_>) -> bool {
+    if ctx.bytes >= MAKE_EXPAND_MAX_BYTES {
+        return false;
+    }
+    ctx.bytes += ch.len_utf8();
+    out.push(ch);
+    true
+}
+
+fn push_make_expanded_str(out: &mut String, text: &str, ctx: &mut MakeExpandContext<'_>) -> bool {
+    for ch in text.chars() {
+        if !push_make_expanded_char(out, ch, ctx) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Expand simple `$(VAR)` / `${VAR}` references using tracked make variable
-/// values (including recursively defined variables), bounded against cycles.
-fn expand_make_value(value: &str, variables: &BTreeMap<String, String>, depth: usize) -> String {
-    if depth >= 8 {
+/// values (including recursively defined variables). Expansion is bounded by
+/// [`MAKE_EXPAND_MAX_DEPTH`], [`MAKE_EXPAND_MAX_CALLS`] and
+/// [`MAKE_EXPAND_MAX_BYTES`], and active-set cycle detection stops
+/// self/mutual references.
+fn expand_make_value(value: &str, variables: &BTreeMap<String, String>) -> String {
+    let mut ctx = MakeExpandContext {
+        variables,
+        active: Vec::new(),
+        calls: 0,
+        bytes: 0,
+    };
+    expand_make_value_inner(value, &mut ctx, 0)
+}
+
+fn expand_make_value_inner(value: &str, ctx: &mut MakeExpandContext<'_>, depth: usize) -> String {
+    if depth >= MAKE_EXPAND_MAX_DEPTH || ctx.calls >= MAKE_EXPAND_MAX_CALLS {
         return String::new();
     }
+    ctx.calls += 1;
     let chars: Vec<char> = value.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -11477,18 +11528,33 @@ fn expand_make_value(value: &str, variables: &BTreeMap<String, String>, depth: u
         if chars[i] == '$' && i + 1 < chars.len() && matches!(chars[i + 1], '(' | '{') {
             let (ref_end, closed) = scan_make_reference(&chars, i, chars.len());
             if !closed {
-                out.extend(chars[i..].iter());
+                for &ch in &chars[i..] {
+                    if !push_make_expanded_char(&mut out, ch, ctx) {
+                        return out;
+                    }
+                }
                 break;
             }
             let inner: String = chars[i + 2..ref_end - 1].iter().collect();
-            let expanded_name = expand_make_value(inner.trim(), variables, depth + 1);
-            if let Some(replacement) = variables.get(expanded_name.trim()) {
-                out.push_str(&expand_make_value(replacement, variables, depth + 1));
+            let expanded_name = expand_make_value_inner(inner.trim(), ctx, depth + 1);
+            let name = expanded_name.trim();
+            if !name.is_empty()
+                && !ctx.active.iter().any(|active| active == name)
+                && let Some(replacement) = ctx.variables.get(name)
+            {
+                ctx.active.push(name.to_string());
+                let expanded = expand_make_value_inner(replacement, ctx, depth + 1);
+                ctx.active.pop();
+                if !push_make_expanded_str(&mut out, &expanded, ctx) {
+                    return out;
+                }
             }
             i = ref_end;
             continue;
         }
-        out.push(chars[i]);
+        if !push_make_expanded_char(&mut out, chars[i], ctx) {
+            return out;
+        }
         i += 1;
     }
     out
@@ -11499,24 +11565,27 @@ fn expand_make_value(value: &str, variables: &BTreeMap<String, String>, depth: u
 fn apply_make_assignment(state: &mut LexState, name: &str, op: &str, raw_value: String) {
     match op {
         "?=" => {
-            if state.make_variables.contains_key(name) {
+            let variables = Arc::make_mut(&mut state.make_variables);
+            if variables.contains_key(name) {
                 return;
             }
-            state.make_variables.insert(name.to_string(), raw_value);
+            variables.insert(name.to_string(), raw_value);
         }
         "+=" => {
-            let entry = state.make_variables.entry(name.to_string()).or_default();
+            let entry = Arc::make_mut(&mut state.make_variables)
+                .entry(name.to_string())
+                .or_default();
             if !entry.is_empty() && !raw_value.is_empty() {
                 entry.push(' ');
             }
             entry.push_str(&raw_value);
         }
         ":=" | "::=" | ":::=" => {
-            let expanded = expand_make_value(&raw_value, &state.make_variables, 0);
-            state.make_variables.insert(name.to_string(), expanded);
+            let expanded = expand_make_value(&raw_value, &state.make_variables);
+            Arc::make_mut(&mut state.make_variables).insert(name.to_string(), expanded);
         }
         "=" => {
-            state.make_variables.insert(name.to_string(), raw_value);
+            Arc::make_mut(&mut state.make_variables).insert(name.to_string(), raw_value);
         }
         _ => return,
     }
@@ -11525,7 +11594,7 @@ fn apply_make_assignment(state: &mut LexState, name: &str, op: &str, raw_value: 
             let variables = &state.make_variables;
             variables
                 .get(name)
-                .map(|value| expand_make_value(value, variables, 0))
+                .map(|value| expand_make_value(value, variables))
                 .and_then(|value| value.chars().next())
         };
         state.make_recipe_prefix = prefix;
@@ -11555,7 +11624,7 @@ fn make_undefine_variables(chars: &[char], start: usize, end: usize, state: &mut
         }
         if j > name_start {
             let name: String = chars[name_start..j].iter().collect();
-            state.make_variables.remove(&name);
+            Arc::make_mut(&mut state.make_variables).remove(&name);
             if name == ".RECIPEPREFIX" {
                 state.make_recipe_prefix = None;
             }
@@ -23101,6 +23170,63 @@ mod tests {
     }
 
     #[test]
+    fn udl_multipart_keywords_longest_match_same_prefix_and_cross_class() {
+        let xml = r#"<NotepadPlus><UserLang name="Overlap" ext="ovl">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Keywords1">"a b" "a b c"</Keywords>
+                <Keywords name="Keywords2">"a b c d"</Keywords>
+                <Keywords name="Keywords3">p\vq p\bq</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+        let lexer = Lexer::for_udl(&def);
+        let token_text = |line: &str, tokens: &[Token], kind: TokenKind| -> Vec<String> {
+            tokens
+                .iter()
+                .filter(|token| token.kind == kind)
+                .map(|token| line[token.start..token.end].to_string())
+                .collect()
+        };
+
+        // Same first part: `a b c` wins over `a b` within one class.
+        let line = "a b c!";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(token_text(line, &tokens, TokenKind::Keyword), vec!["a b c"]);
+
+        // Cross-class competition: the longer `a b c d` (Keywords2) wins over
+        // `a b` and `a b c` (Keywords1).
+        let line = "a b c d";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Keyword2),
+            vec!["a b c d"]
+        );
+        assert!(token_text(line, &tokens, TokenKind::Keyword).is_empty());
+
+        // A partial identifier continuation rejects the longer keyword and
+        // falls back to the shorter valid match.
+        let line = "a b cx";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(token_text(line, &tokens, TokenKind::Keyword), vec!["a b"]);
+
+        // `\v` accepts vertical whitespace separators; `\b` accepts only
+        // horizontal whitespace.
+        let line = "p\u{000B}q";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(
+            token_text(line, &tokens, TokenKind::Type),
+            vec!["p\u{000B}q"]
+        );
+        let line = "p q";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(token_text(line, &tokens, TokenKind::Type), vec!["p q"]);
+        let line = "p\tq";
+        let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+        assert_eq!(token_text(line, &tokens, TokenKind::Type), vec!["p\tq"]);
+    }
+
+    #[test]
     fn udl_force_pure_lc_controls_line_comment_position() {
         fn parse(value: Option<&str>) -> crate::udl::UdlDef {
             let attr = value
@@ -29241,6 +29367,91 @@ mod tests {
     }
 
     #[test]
+    fn makefile_recursive_variable_expansion_is_bounded() {
+        let make = lexer("makefile");
+
+        // Self-reference stops instead of recursing until the depth cap.
+        let (_, state) = make.tokenize_line("A = $(A)", LexState::default());
+        let (_, state) = make.tokenize_line("B := $(A)", state);
+        assert_eq!(state.make_variables.get("B").map(String::as_str), Some(""));
+
+        // Mutual reference stops as well.
+        let (_, state) = make.tokenize_line("X = $(Y)", LexState::default());
+        let (_, state) = make.tokenize_line("Y = $(X)", state);
+        let (_, state) = make.tokenize_line("Z := $(X)", state);
+        assert_eq!(state.make_variables.get("Z").map(String::as_str), Some(""));
+
+        // A `.RECIPEPREFIX` self-reference through `=` must terminate and
+        // leave the default tab prefix.
+        let (_, state) =
+            make.tokenize_line(".RECIPEPREFIX = $(.RECIPEPREFIX)b", LexState::default());
+        assert_eq!(
+            state
+                .make_variables
+                .get(".RECIPEPREFIX")
+                .map(String::as_str),
+            Some("$(.RECIPEPREFIX)b")
+        );
+        assert_eq!(state.make_recipe_prefix, Some('b'));
+
+        // Branching references expand at most MAX_BYTES and MAX_CALLS.
+        let (_, mut state) = make.tokenize_line("V0 = x", LexState::default());
+        for level in 1..=12 {
+            let previous = level - 1;
+            let line = format!(
+                "V{level} = $(V{previous}) $(V{previous}) $(V{previous}) $(V{previous}) $(V{previous}) $(V{previous}) $(V{previous}) $(V{previous})"
+            );
+            let (_, next) = make.tokenize_line(&line, state);
+            state = next;
+        }
+        let (_, state) = make.tokenize_line("BIG := $(V12)", state);
+        assert!(
+            state
+                .make_variables
+                .get("BIG")
+                .is_some_and(|value| value.len() <= MAKE_EXPAND_MAX_BYTES),
+            "{:?}",
+            state.make_variables.get("BIG").map(String::len)
+        );
+        let (_, state) = make.tokenize_line(".RECIPEPREFIX = $(V12)", state);
+        assert!(state.make_recipe_prefix.is_some());
+
+        // Repeated `:=` references to a wide variable do not hang either.
+        let (_, state) = make.tokenize_line("D1 = a a a a a a a a", LexState::default());
+        let (_, state) = make.tokenize_line(
+            "D2 := $(D1) $(D1) $(D1) $(D1) $(D1) $(D1) $(D1) $(D1)",
+            state,
+        );
+        let wide = "$(D2) ".repeat(64);
+        let line = format!("D3 := {wide}");
+        let (_, state) = make.tokenize_line(&line, state);
+        assert!(
+            state
+                .make_variables
+                .get("D3")
+                .is_some_and(|value| value.len() <= MAKE_EXPAND_MAX_BYTES)
+        );
+    }
+
+    #[test]
+    fn makefile_state_clones_share_variable_and_define_storage() {
+        let make = lexer("makefile");
+        let (_, state) = make.tokenize_line("A = value", LexState::default());
+        let (_, state) = make.tokenize_line("define BODY", state);
+        let (_, state) = make.tokenize_line("line", state);
+        let cloned = state.clone();
+        assert!(Arc::ptr_eq(&state.make_variables, &cloned.make_variables));
+        assert!(Arc::ptr_eq(
+            &state.make_define_stack[0].body,
+            &cloned.make_define_stack[0].body
+        ));
+        // Mutating one clone leaves the other unchanged (copy-on-write).
+        let (_, mutated) = make.tokenize_line("more", cloned);
+        assert_eq!(state.make_define_stack[0].body.as_str(), "line");
+        assert_eq!(mutated.make_define_stack[0].body.as_str(), "line\nmore");
+    }
+
+    #[test]
     fn makefile_define_body_continuation_joins_logical_lines() {
         let make = lexer("makefile");
         let (_, state) = make.tokenize_line("define BODY", LexState::default());
@@ -29492,10 +29703,10 @@ mod tests {
             make_define_depth: 2,
             make_recipe_prefix: Some('>'),
             make_recipe_continue: true,
-            make_variables: BTreeMap::from([("TAB".to_string(), ">".to_string())]),
+            make_variables: Arc::new(BTreeMap::from([("TAB".to_string(), ">".to_string())])),
             make_define_stack: vec![MakeDefineFrame {
                 name: "RP".to_string(),
-                body: ">".to_string(),
+                body: Arc::new(">".to_string()),
             }],
             make_define_continue: true,
             ..LexState::default()
