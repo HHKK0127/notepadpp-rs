@@ -161,10 +161,18 @@ impl Localization {
             ("remote.data_mode", "Data mode"),
             ("remote.passive_mode", "Passive"),
             ("remote.active_mode", "Active"),
+            ("remote.data_protection", "Data protection"),
+            ("remote.data_protection_private", "PROT P (encrypted)"),
+            ("remote.data_protection_clear", "PROT C (plaintext)"),
             (
                 "remote.insecure_tls_warning",
                 "Warning: certificate and host name verification are disabled. \
                  Only use this for FTPS servers you trust; the connection is vulnerable to interception.",
+            ),
+            (
+                "remote.clear_data_warning",
+                "Warning: PROT C sends file data over an unencrypted data connection. \
+                 Only use this for FTPS servers you trust; transferred files are vulnerable to interception.",
             ),
             ("remote.connect", "Connect"),
             ("remote.up", "Up"),

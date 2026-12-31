@@ -1503,6 +1503,8 @@
   クライアント鍵パスフレーズ（マスク表示）、
   証明書検証を無効化するトグル（accept_invalid_certs、有効時は赤色の警告を表示）、
   FTP/FTPS データ転送モード（パッシブ（既定）/アクティブ）のトグルを入力できる。
+  FTPS データ保護は PROT P（既定、暗号化データ）と PROT C（制御接続は TLS のまま
+  データ接続は平文 TCP）を明示選択でき、PROT C 選択時は UI に警告を表示する。
   プロトコル切替時にカスタムポートは保持し、プロファイル一覧に
   プロトコル://ホスト:ポート を表示する。SFTP 選択時はデータ転送モードを
   パッシブ（既定）へ戻し、SFTP でアクティブモードを指定した場合は保存・接続前に拒否する
@@ -1523,10 +1525,11 @@
   Debug は *** にマスク）、暗号文・導出鍵・パスワードをエラー/Debug/ログに出さない。
   暗号化解除は正しいマスターパスワードを要求し、解除時のみ平文配列へ書き戻す。
   protocol/port/key_path/key_passphrase/use_ssh_agent/ca_cert_path/accept_invalid_certs/
-  client_cert_path/client_key_path/client_key_passphrase/passive
+  client_cert_path/client_key_path/client_key_passphrase/passive/data_protection
   が欠落した旧プロファイルは FTP/21・空の鍵パス・空のパスフレーズ・
   use_ssh_agent=false・空の CA パス・accept_invalid_certs=false・空のクライアント
-  証明書/鍵/パスフレーズ・passive=true（パッシブ）として読む。
+  証明書/鍵/パスフレーズ・passive=true（パッシブ）・data_protection="private"
+  （PROT P）として読む。
   壊れたエントリがあっても他のプロファイルは保持する。クイック接続の
   ポート/remote_dir 欄が空のときは同名既存プロファイル（同一プロトコル）の値を
   維持し、それ以外は既定値（ポート 21/990/22、/）を使う。鍵ファイル欄・鍵パスフレーズ欄
@@ -1539,22 +1542,27 @@
   証明書パス/クライアント秘密鍵パス、FTP/FTPS（明示・暗黙）での鍵ファイル指定・
   鍵パスフレーズ指定・ssh-agent 有効、FTP/SFTP での
   ca_cert_path/accept_invalid_certs/client_cert_path/client_key_path/
-  client_key_passphrase 指定は保存・接続前に拒否する。FTPS のクライアント証明書認証は
+  client_key_passphrase 指定は保存・接続前に拒否する。FTP/SFTP での PROT C
+  （data_protection="clear"）指定も保存・接続前に拒否する。FTPS のクライアント証明書認証は
   証明書と秘密鍵の両方が必須で、片方のみ・パスフレーズのみ・制御文字を含むパス・
   ディレクトリ指定も拒否する。鍵ファイル・CA 証明書・クライアント証明書/秘密鍵の
   存在・読み込み可否は接続時に確認する（プロファイル一覧からの
   直接接続でも FTP/FTPS の鍵パス/パスフレーズ/agent 指定や TLS オプションの
   不正な組み合わせは接続 API が拒否する。暗黙的 TLS も TLS オプション検証の対象）
 - FTPS は明示的 TLS（RFC 4217: 平文バナー → AUTH TLS → 制御接続 TLS ハンドシェイク →
-  PBSZ 0 → PROT P → USER/PASS を TLS 上で送信）と暗黙的 TLS（既定ポート 990:
-  接続直後に TLS ハンドシェイク → TLS 上のバナー → USER/PASS → PBSZ 0 → PROT P を
-  送信して応答を検証。AUTH TLS は送信しない）に対応し、
-  データ接続（LIST/RETR/STOR）もすべて TLS で保護する（PROT P 固定、PROT C/データ平文
-  フォールバックなし）。プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
+  PBSZ 0 → 選択した PROT P/PROT C → USER/PASS を TLS 上で送信）と暗黙的 TLS
+  （既定ポート 990: 接続直後に TLS ハンドシェイク → TLS 上のバナー → USER/PASS →
+  PBSZ 0 → 選択した PROT P/PROT C を送信して応答を検証。AUTH TLS は送信しない）に対応する。
+  データ保護はプロファイルの data_protection（"private"（既定・欠落時も private）= PROT P、
+  "clear" = PROT C）とクイック接続 UI で選択でき、サーバーの PROT 応答は 200 を要求して
+  拒否時は明確なエラーにする。PROT P はデータ接続（LIST/RETR/STOR）をすべて TLS で保護し、
+  PROT C は制御接続を TLS のまま維持してデータ接続を平文 TCP で行う（UI に警告表示、
+  暗黙的フォールバックはしない）。FTP/SFTP での PROT C は保存・接続前に拒否する。
+  プロトコル値は明示的 TLS が ftps/ftpes、暗黙的 TLS が ftpsi
   （ftps_implicit/ftps-implicit も読込可）。FTPS のクライアント証明書認証に対応し、
   プロファイルの client_cert_path（クライアント証明書チェーン PEM、複数証明書可・
   ~ 展開可）と client_key_path（秘密鍵 PEM/OpenSSH、~ 展開可）、必要なら
-  client_key_passphrase（マスターパスワード未設定時は平文保存・設定時は暗号化保存、UI はマスク表示）を制御/データ両方の TLS 接続で
+  client_key_passphrase（マスターパスワード未設定時は平文保存・設定時は暗号化保存、UI はマスク表示）を制御 TLS 接続と PROT P のデータ TLS 接続で
   提示する（秘密鍵 DER は `Zeroizing` バッファから平文コピーせず ring の鍵ローダへ渡し、
   証明書との一致検証後にクライアント証明書リゾルバへ登録する）。秘密鍵は PEM の PKCS#8（PRIVATE KEY /
   ENCRYPTED PRIVATE KEY）・PKCS#1 RSA（RSA PRIVATE KEY）・SEC1 EC（EC PRIVATE KEY）と
@@ -1583,8 +1591,8 @@
   接続は拒否する。バインド失敗・PORT/EPRT 拒否・待ち受けタイムアウト・想定外ピア・
   データ接続失敗は区別したエラーにする。各転送（LIST/RETR/STOR）ごとに新しい
   待ち受けソケットと PORT/EPRT を用意する。FTPS（明示的・暗黙的）のアクティブモードでも
-  データ接続を TLS（PROT P 固定）で保護し、TCP 接続の向きによらず TLS ハンドシェイクは
-  FTP クライアント側から開始する（RFC 4217）。SFTP でのアクティブモード指定は
+  選択したデータ保護（PROT P は TLS、PROT C は平文 TCP）を適用し、PROT P では
+  TCP 接続の向きによらず TLS ハンドシェイクを FTP クライアント側から開始する（RFC 4217）。SFTP でのアクティブモード指定は
   保存・接続前に拒否する。パスワード等の秘密情報はアクティブモードのエラーや Debug
   出力にも含めない。アクティブモードはサーバーからクライアントの待ち受けポートへの
   到達性が必要で、NAT/ファイアウォール環境では追加設定なしに利用できない
@@ -1721,16 +1729,19 @@
   のみ）。クライアント証明書認証（PEM 秘密鍵の PKCS#8/PKCS#1/SEC1 と暗号化 PEM/
   PKCS#8 復号、OpenSSH 秘密鍵の RSA/Ed25519/ECDSA P-256/P-384 と暗号化 OpenSSH 鍵の
   復号）に対応済み。FTP/FTPS のデータ接続は既定のパッシブ（IPv4 は PASV、IPv6 制御
-  接続は EPSV）とアクティブ（IPv4 は PORT、IPv6 は EPRT |2|、FTPS でもデータは TLS）を
-  プロファイルの passive と UI から切り替えられる。SFTP でのアクティブ指定は
-  保存・接続前に拒否する。PROT C（平文データ）、証明書失効確認（CRL/OCSP）の対話的
-  取得、DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応。
+  接続は EPSV）とアクティブ（IPv4 は PORT、IPv6 は EPRT |2|、FTPS の PROT P では
+  データも TLS、PROT C では平文 TCP）をプロファイルの passive と UI から切り替えられる。SFTP でのアクティブ指定は
+  保存・接続前に拒否する。データ保護は PROT P（既定）と PROT C（平文データ、UI 警告付き）を
+  選択できる（上流 NppFTP は UTCP に SetDataSecure を持つが UI では FTPS 常に PROT P を
+  使うため、PROT C の明示選択は本ポートの RFC 4217 準拠拡張）。証明書失効確認
+  （CRL/OCSP）の対話的取得、DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応。
   FTP は平文も引き続き選択できる。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
   モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
-  PROT P・TLS データ接続、暗黙的 TLS の接続直後 TLS・ログイン後 PBSZ 0/PROT P・TLS
-  データ接続と AUTH TLS/FEAT 不送出・PBSZ/PROT 応答拒否、独自 CA 検証成功、
+  PROT P・TLS データ接続、PROT C の制御 TLS・平文データ接続と PROT 応答検証/拒否、
+  暗黙的 TLS の接続直後 TLS・ログイン後 PBSZ 0/PROT P・PROT C・TLS/平文データ接続と
+  AUTH TLS/FEAT 不送出・PBSZ/PROT 応答拒否、独自 CA 検証成功、
   accept_invalid_certs、検証失敗/ホスト名不一致、
   AUTH TLS 拒否、クライアント証明書要求/検証（明示的/暗黙的 TLS の正常提示、OpenSSH
   秘密鍵の RSA/ECDSA/Ed25519 と暗号化 OpenSSH 鍵の復号、証明書なし/不受信の失敗、

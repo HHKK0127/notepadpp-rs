@@ -39,6 +39,7 @@ struct QuickConnectForm {
     client_key_path_text: String,
     client_key_passphrase: String,
     passive: bool,
+    data_protection: npp_core::remote::FtpDataProtection,
 }
 
 impl QuickConnectForm {
@@ -74,6 +75,10 @@ impl QuickConnectForm {
                 &self.client_key_passphrase,
             )?;
         npp_core::remote::validate_ftp_data_mode(self.protocol, self.passive)?;
+        let data_protection = npp_core::remote::validate_ftps_data_protection(
+            self.protocol,
+            self.data_protection.as_str(),
+        )?;
         Ok(npp_core::remote::RemoteConnection {
             name: self.name.clone(),
             host: self.host.clone(),
@@ -91,6 +96,7 @@ impl QuickConnectForm {
             client_key_path,
             client_key_passphrase,
             passive: self.passive,
+            data_protection: data_protection.as_str().to_string(),
         })
     }
 }
@@ -351,6 +357,9 @@ impl NotepadApp {
         if protocol == npp_core::remote::RemoteProtocol::Sftp {
             self.remote_passive = true;
         }
+        if !protocol.uses_tls() {
+            self.remote_data_protection = npp_core::remote::FtpDataProtection::Private;
+        }
         let current = self.remote_port_input.read(cx).value().to_string();
         let next = npp_core::remote::port_text_after_protocol_switch(&current, previous, protocol);
         if next != current {
@@ -517,6 +526,7 @@ impl NotepadApp {
                 .value()
                 .to_string(),
             passive: self.remote_passive,
+            data_protection: self.remote_data_protection,
         };
         let mut conns = self.remote_connections.clone();
         let existing = conns.iter().find(|c| c.name == form.name).cloned();
@@ -556,6 +566,7 @@ impl NotepadApp {
                 self.remote_client_key_input
                     .update(cx, |input, cx| input.set_value(client_key_path, cx));
                 self.remote_passive = conn.passive;
+                self.remote_data_protection = conn.data_protection_kind().unwrap_or_default();
                 self.remote_status =
                     loc_format(self.loc.get("remote.saved_connection"), &[&conn.name]);
                 self.remote_connect(&conn, cx);
@@ -1006,6 +1017,52 @@ impl NotepadApp {
                             )
                         },
                     )
+                    .when(self.remote_protocol.uses_tls(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .w(px(60.0))
+                                        .child(self.loc.get("remote.data_protection").to_string()),
+                                )
+                                .child(toggle_chip(
+                                    self.loc.get("remote.data_protection_private").to_string(),
+                                    "remote-prot-p",
+                                    self.remote_data_protection
+                                        == npp_core::remote::FtpDataProtection::Private,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.remote_data_protection =
+                                            npp_core::remote::FtpDataProtection::Private;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(toggle_chip(
+                                    self.loc.get("remote.data_protection_clear").to_string(),
+                                    "remote-prot-c",
+                                    self.remote_data_protection
+                                        == npp_core::remote::FtpDataProtection::Clear,
+                                    cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                        this.remote_data_protection =
+                                            npp_core::remote::FtpDataProtection::Clear;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(
+                            self.remote_data_protection
+                                == npp_core::remote::FtpDataProtection::Clear,
+                            |d| {
+                                d.child(
+                                    div().text_xs().text_color(rgb(theme::spell_error())).child(
+                                        self.loc.get("remote.clear_data_warning").to_string(),
+                                    ),
+                                )
+                            },
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -1227,6 +1284,7 @@ mod tests {
             client_key_path_text: String::new(),
             client_key_passphrase: String::new(),
             passive: true,
+            data_protection: npp_core::remote::FtpDataProtection::Private,
         }
     }
 
@@ -1314,6 +1372,7 @@ mod tests {
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
             passive: true,
+            data_protection: "private".to_string(),
         };
         let kept = sftp_form("", "", "")
             .to_connection(Some(&existing))
@@ -1567,5 +1626,52 @@ mod tests {
         };
         assert!(error.contains("Active FTP mode"), "{error}");
         assert!(!error.contains("secret"), "{error}");
+    }
+
+    #[test]
+    fn quick_connect_form_builds_ftps_prot_c_and_rejects_it_for_ftp_or_sftp() {
+        let default = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftps,
+            ..sftp_form("", "/", "")
+        }
+        .to_connection(None)
+        .expect("default FTPS form");
+        assert_eq!(default.data_protection, "private");
+        assert_eq!(
+            default.data_protection_kind().unwrap(),
+            npp_core::remote::FtpDataProtection::Private
+        );
+
+        let mut form = QuickConnectForm {
+            protocol: npp_core::remote::RemoteProtocol::Ftps,
+            data_protection: npp_core::remote::FtpDataProtection::Clear,
+            ..sftp_form("", "/", "")
+        };
+        let explicit = form.to_connection(None).expect("explicit FTPS PROT C");
+        assert_eq!(explicit.protocol, "ftps");
+        assert_eq!(explicit.data_protection, "clear");
+        assert_eq!(
+            explicit.data_protection_kind().unwrap(),
+            npp_core::remote::FtpDataProtection::Clear
+        );
+
+        form.protocol = npp_core::remote::RemoteProtocol::Ftpsi;
+        let implicit = form.to_connection(None).expect("implicit FTPS PROT C");
+        assert_eq!(implicit.protocol, "ftpsi");
+        assert_eq!(implicit.port, 990);
+        assert_eq!(implicit.data_protection, "clear");
+
+        for protocol in [
+            npp_core::remote::RemoteProtocol::Ftp,
+            npp_core::remote::RemoteProtocol::Sftp,
+        ] {
+            form.protocol = protocol;
+            let error = match form.to_connection(None) {
+                Ok(_) => panic!("PROT C must be rejected for {protocol:?}"),
+                Err(error) => error,
+            };
+            assert!(error.contains("only supported for FTPS"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 }

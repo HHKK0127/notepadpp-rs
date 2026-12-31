@@ -1,7 +1,8 @@
 //! Remote file access: FTP/FTPS/SFTP connection management.
 //!
 //! Supports connecting to FTP servers (plain, explicit FTPS, and implicit FTPS
-//! with TLS on the control and data connections) and SFTP (SSH) servers,
+//! with TLS on the control connection and selectable PROT P or PROT C data
+//! protection) and SFTP (SSH) servers,
 //! listing directories, and uploading/downloading/deleting files. FTP and FTPS
 //! support passive data connections (PASV/EPSV, the default) and active data
 //! connections (PORT for IPv4, EPRT for IPv6). SFTP uses
@@ -113,11 +114,12 @@ pub enum RemoteProtocol {
     /// Plain FTP (not FTPS).
     #[default]
     Ftp,
-    /// Explicit FTPS (AUTH TLS on the control connection, PROT P for data).
+    /// Explicit FTPS (AUTH TLS on the control connection, PROT P or PROT C
+    /// for data).
     Ftps,
     /// Implicit FTPS (TLS handshake immediately after TCP connect, default
-    /// port 990, TLS data connections; AUTH TLS is not used, while PBSZ 0 /
-    /// PROT P are negotiated after login).
+    /// port 990; AUTH TLS is not used, while PBSZ 0 / PROT P or PROT C are
+    /// negotiated after login).
     Ftpsi,
     /// SFTP over SSH (password, private key or user certificate, or ssh-agent
     /// authentication).
@@ -175,6 +177,50 @@ impl RemoteProtocol {
     /// (implicit FTPS) instead of an explicit AUTH TLS upgrade.
     pub fn is_implicit_tls(self) -> bool {
         matches!(self, Self::Ftpsi)
+    }
+}
+
+/// FTPS data connection protection level (RFC 4217 `PROT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FtpDataProtection {
+    /// `PROT P`: the data connection is protected by TLS (default).
+    #[default]
+    Private,
+    /// `PROT C`: the data connection is plaintext while the control
+    /// connection stays protected by TLS.
+    Clear,
+}
+
+impl FtpDataProtection {
+    /// Parse a profile's `data_protection` value. Empty values default to
+    /// [`Self::Private`] (`PROT P`) for backward compatibility.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "private" | "prot_p" | "prot-p" | "p" => Ok(Self::Private),
+            "clear" | "prot_c" | "prot-c" | "c" => Ok(Self::Clear),
+            other => Err(format!("Unsupported FTPS data protection: {other}")),
+        }
+    }
+
+    /// Canonical lowercase value stored in connection profiles.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Clear => "clear",
+        }
+    }
+
+    /// RFC 4217 `PROT` command for this protection level.
+    pub fn command(self) -> &'static str {
+        match self {
+            Self::Private => "PROT P",
+            Self::Clear => "PROT C",
+        }
+    }
+
+    /// Whether data connections must be wrapped in TLS.
+    pub fn protects_data(self) -> bool {
+        matches!(self, Self::Private)
     }
 }
 
@@ -239,6 +285,12 @@ pub struct RemoteConnection {
     /// active mode (PORT for IPv4, EPRT for IPv6). Rejected for SFTP.
     #[serde(default = "default_passive_true")]
     pub passive: bool,
+    /// FTPS data connection protection: "private" (`PROT P`, TLS-protected
+    /// data, default) or "clear" (`PROT C`, plaintext data with a TLS
+    /// control connection). Missing fields default to "private" for
+    /// backward compatibility; "clear" is rejected for FTP/SFTP.
+    #[serde(default = "default_data_protection_private")]
+    pub data_protection: String,
 }
 
 impl RemoteConnection {
@@ -246,10 +298,19 @@ impl RemoteConnection {
     pub fn protocol_kind(&self) -> Result<RemoteProtocol, String> {
         RemoteProtocol::parse(&self.protocol)
     }
+
+    /// Resolve the profile's FTPS data protection, rejecting unknown values.
+    pub fn data_protection_kind(&self) -> Result<FtpDataProtection, String> {
+        FtpDataProtection::parse(&self.data_protection)
+    }
 }
 
 fn default_passive_true() -> bool {
     true
+}
+
+fn default_data_protection_private() -> String {
+    "private".to_string()
 }
 
 impl std::fmt::Debug for RemoteConnection {
@@ -288,6 +349,12 @@ impl std::fmt::Debug for RemoteConnection {
                 },
             )
             .field("passive", &self.passive)
+            .field(
+                "data_protection",
+                &FtpDataProtection::parse(&self.data_protection)
+                    .map(FtpDataProtection::as_str)
+                    .unwrap_or(self.data_protection.as_str()),
+            )
             .finish()
     }
 }
@@ -328,6 +395,7 @@ impl Default for RemoteConnection {
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
             passive: true,
+            data_protection: default_data_protection_private(),
         }
     }
 }
@@ -474,17 +542,21 @@ pub struct FtpSession {
     /// Whether data connections use passive mode (PASV/EPSV) or active mode
     /// (PORT/EPRT).
     passive: bool,
+    /// Negotiated FTPS data protection (`PROT P` or `PROT C`).
+    data_protection: FtpDataProtection,
     /// TLS context for the control and data connections (FTPS only).
     tls: Option<FtpTlsContext>,
 }
 
 impl FtpSession {
     /// Connect and log in to the server. For explicit FTPS, upgrades the
-    /// control connection with AUTH TLS and negotiates PBSZ 0 / PROT P before
-    /// login. For implicit FTPS, performs the TLS handshake immediately after
-    /// TCP connect, does not send AUTH TLS, and negotiates PBSZ 0 / PROT P
-    /// after login (RFC 4217). Both FTPS modes apply TLS to every data
-    /// connection.
+    /// control connection with AUTH TLS and negotiates PBSZ 0 / PROT P or
+    /// PROT C before login. For implicit FTPS, performs the TLS handshake
+    /// immediately after TCP connect, does not send AUTH TLS, and negotiates
+    /// PBSZ 0 / PROT P or PROT C after login (RFC 4217). With `PROT P` (the
+    /// default) both FTPS modes apply TLS to every data connection; with
+    /// `PROT C` the control connection stays TLS but data connections are
+    /// plaintext.
     pub fn connect(conn: &RemoteConnection) -> Result<Self, String> {
         let protocol = conn.protocol_kind()?;
         let (client_cert_path, client_key_path, client_key_passphrase) =
@@ -494,6 +566,7 @@ impl FtpSession {
                 &conn.client_key_path,
                 &conn.client_key_passphrase,
             )?;
+        let data_protection = validate_ftps_data_protection(protocol, &conn.data_protection)?;
         validate_ftp_data_mode(protocol, conn.passive)?;
         let tls_context = if protocol.uses_tls() {
             Some(tls::build_context(
@@ -538,6 +611,7 @@ impl FtpSession {
             local_addr,
             protocol,
             passive: conn.passive,
+            data_protection,
             tls: tls_context.clone(),
         };
         // Read the banner (for implicit FTPS it arrives inside TLS).
@@ -566,7 +640,7 @@ impl FtpSession {
         // Implicit FTPS still negotiates RFC 4217 data protection explicitly
         // after login, like explicit FTPS does after the AUTH TLS upgrade.
         if protocol == RemoteProtocol::Ftpsi {
-            session.negotiate_data_protection()?;
+            session.negotiate_data_protection(data_protection)?;
         }
         // Set binary mode.
         session.send_command("TYPE I")?;
@@ -579,7 +653,7 @@ impl FtpSession {
     }
 
     /// Negotiate explicit TLS on the control connection (RFC 4217):
-    /// AUTH TLS, TLS handshake, PBSZ 0 and PROT P (protected data channel).
+    /// AUTH TLS, TLS handshake, PBSZ 0 and PROT P / PROT C.
     fn upgrade_control_to_tls(&mut self, context: &FtpTlsContext) -> Result<(), String> {
         self.send_command("AUTH TLS")?;
         let response = self.read_response()?;
@@ -599,22 +673,24 @@ impl FtpSession {
         };
         let upgraded = tls::wrap_tls(plain, context, "FTPS control TLS handshake")?;
         self.reader = BufReader::new(upgraded);
-        self.negotiate_data_protection()
+        let protection = self.data_protection;
+        self.negotiate_data_protection(protection)
     }
 
-    /// Negotiate RFC 4217 private data protection: PBSZ 0 followed by PROT P.
-    /// Used by explicit FTPS after the AUTH TLS upgrade and by implicit FTPS
-    /// after login.
-    fn negotiate_data_protection(&mut self) -> Result<(), String> {
+    /// Negotiate RFC 4217 data protection: PBSZ 0 followed by the selected
+    /// `PROT P` (private) or `PROT C` (clear). Used by explicit FTPS after
+    /// the AUTH TLS upgrade and by implicit FTPS after login.
+    fn negotiate_data_protection(&mut self, protection: FtpDataProtection) -> Result<(), String> {
         self.send_command("PBSZ 0")?;
         let pbsz = self.read_response()?;
         if !pbsz.starts_with('2') {
             return Err(format!("PBSZ failed: {pbsz}"));
         }
-        self.send_command("PROT P")?;
+        let command = protection.command();
+        self.send_command(command)?;
         let prot = self.read_response()?;
         if !prot.starts_with("200") {
-            return Err(format!("PROT P failed: {prot}"));
+            return Err(format!("{command} failed: {prot}"));
         }
         Ok(())
     }
@@ -828,10 +904,11 @@ impl FtpSession {
             .map_err(|e| format!("Send failed: {e}"))
     }
 
-    /// Open a data connection (plain for FTP, TLS-wrapped for FTPS PROT P) and
-    /// apply the standard 30 second read/write timeouts. In active mode the
-    /// server connects to our listener; the TLS handshake is still initiated
-    /// by the FTP client (RFC 4217) regardless of which side opened TCP.
+    /// Open a data connection (plain for FTP and FTPS `PROT C`, TLS-wrapped
+    /// for FTPS `PROT P`) and apply the standard 30 second read/write
+    /// timeouts. In active mode the server connects to our listener; the TLS
+    /// handshake is still initiated by the FTP client (RFC 4217) regardless
+    /// of which side opened TCP.
     fn open_data_stream(&self, endpoint: DataEndpoint, label: &str) -> Result<FtpStream, String> {
         let stream = match endpoint {
             DataEndpoint::Passive(target) => {
@@ -847,9 +924,11 @@ impl FtpSession {
         };
         let _ = stream.set_read_timeout(Some(FTP_IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(FTP_IO_TIMEOUT));
-        match self.tls.as_ref() {
-            Some(context) => tls::wrap_tls(stream, context, &format!("{label} data TLS handshake")),
-            None => Ok(FtpStream::plain(stream)),
+        match (self.tls.as_ref(), self.data_protection) {
+            (Some(context), FtpDataProtection::Private) => {
+                tls::wrap_tls(stream, context, &format!("{label} data TLS handshake"))
+            }
+            _ => Ok(FtpStream::plain(stream)),
         }
     }
 
@@ -1188,6 +1267,21 @@ fn home_directory_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Validate the FTPS data protection setting for a protocol. Empty or
+/// "private" (`PROT P`, TLS-protected data) is the default for all protocols;
+/// "clear" (`PROT C`, plaintext data) is only accepted for explicit and
+/// implicit FTPS and is rejected for FTP/SFTP before saving or connecting.
+pub fn validate_ftps_data_protection(
+    protocol: RemoteProtocol,
+    data_protection_text: &str,
+) -> Result<FtpDataProtection, String> {
+    let protection = FtpDataProtection::parse(data_protection_text)?;
+    if !protocol.uses_tls() && protection == FtpDataProtection::Clear {
+        return Err("PROT C (clear data protection) is only supported for FTPS".to_string());
+    }
+    Ok(protection)
+}
+
 /// Validate FTPS certificate options for a protocol. CA file paths and the
 /// insecure verification override are only accepted for FTPS; for plain FTP
 /// and SFTP they are rejected before saving or connecting.
@@ -1375,6 +1469,7 @@ fn validate_remote_profile(conn: &RemoteConnection) -> Result<RemoteProtocol, St
         &conn.client_key_path,
         &conn.client_key_passphrase,
     )?;
+    let _ = validate_ftps_data_protection(protocol, &conn.data_protection)?;
     validate_ftp_data_mode(protocol, conn.passive)?;
     Ok(protocol)
 }
@@ -1809,6 +1904,7 @@ mod tests {
             local_addr: None,
             protocol: RemoteProtocol::Ftp,
             passive: true,
+            data_protection: FtpDataProtection::Private,
             tls: None,
         };
         (session, handle)
@@ -1922,6 +2018,7 @@ mod tests {
         assert_eq!(legacy.key_path, "");
         assert_eq!(legacy.key_passphrase, "");
         assert!(!legacy.use_ssh_agent);
+        assert_eq!(legacy.data_protection, "private");
 
         let sftp: RemoteConnection = serde_json::from_str(
             r#"{"name":"ssh","host":"example.com","port":2222,"username":"u","password":"p","remote_dir":"/srv","protocol":"sftp","key_path":"/home/u/.ssh/id_ed25519","key_passphrase":"key secret"}"#,
@@ -2265,6 +2362,17 @@ mod tests {
                 remote_dir: "/pub".to_string(),
                 protocol: "ftp".to_string(),
                 passive: false,
+                ..RemoteConnection::default()
+            },
+            RemoteConnection {
+                name: "ftps-clear".to_string(),
+                host: "ftps.example.com".to_string(),
+                port: 21,
+                username: "user".to_string(),
+                password: "pass".to_string(),
+                remote_dir: "/pub".to_string(),
+                protocol: "ftps".to_string(),
+                data_protection: "clear".to_string(),
                 ..RemoteConnection::default()
             },
             RemoteConnection {
@@ -2895,6 +3003,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         reject_active_mode: bool,
         reject_pbsz: bool,
         reject_prot: bool,
+        reject_prot_c: bool,
         abort_store: bool,
         client_ca_b64: Option<&'static str>,
         retr_payload: Vec<u8>,
@@ -2908,6 +3017,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 reject_active_mode: false,
                 reject_pbsz: false,
                 reject_prot: false,
+                reject_prot_c: false,
                 abort_store: false,
                 client_ca_b64: None,
                 retr_payload: b"hello".to_vec(),
@@ -2920,6 +3030,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         stored: Vec<u8>,
         verbs: Vec<String>,
         commands: Vec<String>,
+        control_tls: bool,
+        data_tls_connections: usize,
+        data_plain_connections: usize,
         pasv_requests: usize,
         epsv_requests: usize,
         port_requests: usize,
@@ -2963,8 +3076,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
     }
 
     /// Spawn a local mock FTP server that supports explicit TLS (AUTH TLS,
-    /// PBSZ 0, PROT P), passive (PASV/EPSV) and active (PORT/EPRT) data
-    /// connections. Returns the address and a handle yielding the transcript.
+    /// PBSZ 0, PROT P / PROT C), passive (PASV/EPSV) and active (PORT/EPRT)
+    /// data connections. Returns the address and a handle yielding the
+    /// transcript.
     fn spawn_mock_ftp_server(
         cert_b64: &'static str,
         key_b64: &'static str,
@@ -2985,9 +3099,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
 
     /// Like [`spawn_mock_ftp_server`], but when `implicit_tls` is true the
     /// server performs the TLS handshake immediately on accept, sends the
-    /// banner over TLS, rejects AUTH/FEAT, and expects PBSZ 0 / PROT P after
-    /// login (real implicit FTPS server behavior) before protecting data
-    /// connections with TLS.
+    /// banner over TLS, rejects AUTH/FEAT, and expects PBSZ 0 / PROT P or
+    /// PROT C after login (real implicit FTPS server behavior) before
+    /// protecting or clearing data connections.
     fn spawn_mock_ftp_server_with_mode(
         cert_b64: &'static str,
         key_b64: &'static str,
@@ -3052,6 +3166,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 reject_active_mode: false,
                 reject_pbsz: false,
                 reject_prot: false,
+                reject_prot_c: false,
                 abort_store: false,
                 client_ca_b64,
                 retr_payload,
@@ -3089,6 +3204,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             let mut ctl = if options.implicit_tls {
                 let tls = accept_mock_tls(tcp, config.clone())?;
                 tls_config = Some(config.clone());
+                transcript.control_tls = true;
                 Some(MockControl::Tls(Box::new(tls)))
             } else {
                 Some(MockControl::Plain(tcp))
@@ -3122,6 +3238,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                         };
                         let tls = accept_mock_tls(stream, config.clone())?;
                         tls_config = Some(config.clone());
+                        transcript.control_tls = true;
                         ctl = Some(MockControl::Tls(Box::new(tls)));
                     }
                     "PBSZ" => {
@@ -3140,6 +3257,13 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                         } else if upper == "PROT P" && pbsz_done {
                             protected = true;
                             ctl.as_mut().unwrap().write_line("200 PROT P ok");
+                        } else if upper == "PROT C" && pbsz_done {
+                            if options.reject_prot_c {
+                                ctl.as_mut().unwrap().write_line("534 PROT C rejected");
+                            } else {
+                                protected = false;
+                                ctl.as_mut().unwrap().write_line("200 PROT C ok");
+                            }
                         } else {
                             ctl.as_mut().unwrap().write_line("503 PROT rejected");
                         }
@@ -3237,8 +3361,10 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                             let Some(config) = tls_config.clone() else {
                                 return Err("TLS config missing".to_string());
                             };
+                            transcript.data_tls_connections += 1;
                             MockControl::Tls(Box::new(accept_mock_tls(data_tcp, config)?))
                         } else {
+                            transcript.data_plain_connections += 1;
                             MockControl::Plain(data_tcp)
                         };
                         match verb {
@@ -3338,6 +3464,7 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
             client_key_path: String::new(),
             client_key_passphrase: String::new(),
             passive: true,
+            data_protection: "private".to_string(),
         }
     }
 
@@ -3374,6 +3501,327 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
         session.quit();
         let transcript = handle.join().unwrap().unwrap();
         assert_eq!(transcript.stored, b"uploaded");
+        assert!(transcript.control_tls);
+        assert_eq!(transcript.data_tls_connections, 3);
+        assert_eq!(transcript.data_plain_connections, 0);
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT P")
+        );
+        assert!(
+            !transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT C")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_data_protection_parse_validate_and_profile_roundtrip() {
+        use RemoteProtocol::{Ftp, Ftps, Ftpsi, Sftp};
+        assert_eq!(FtpDataProtection::default(), FtpDataProtection::Private);
+        assert_eq!(FtpDataProtection::Private.as_str(), "private");
+        assert_eq!(FtpDataProtection::Clear.as_str(), "clear");
+        assert_eq!(FtpDataProtection::Private.command(), "PROT P");
+        assert_eq!(FtpDataProtection::Clear.command(), "PROT C");
+        assert!(FtpDataProtection::Private.protects_data());
+        assert!(!FtpDataProtection::Clear.protects_data());
+        for value in [
+            "", "private", "PRIVATE", "private ", "prot_p", "prot-p", "p",
+        ] {
+            assert_eq!(
+                FtpDataProtection::parse(value).unwrap(),
+                FtpDataProtection::Private,
+                "{value:?}"
+            );
+        }
+        for value in ["clear", "CLEAR", " clear ", "prot_c", "prot-c", "c"] {
+            assert_eq!(
+                FtpDataProtection::parse(value).unwrap(),
+                FtpDataProtection::Clear,
+                "{value:?}"
+            );
+        }
+        let error = FtpDataProtection::parse("bogus").unwrap_err();
+        assert!(
+            error.contains("Unsupported FTPS data protection"),
+            "{error}"
+        );
+
+        assert_eq!(
+            validate_ftps_data_protection(Ftps, "").unwrap(),
+            FtpDataProtection::Private
+        );
+        assert_eq!(
+            validate_ftps_data_protection(Ftps, "clear").unwrap(),
+            FtpDataProtection::Clear
+        );
+        assert_eq!(
+            validate_ftps_data_protection(Ftpsi, "prot_c").unwrap(),
+            FtpDataProtection::Clear
+        );
+        assert_eq!(
+            validate_ftps_data_protection(Ftp, "private").unwrap(),
+            FtpDataProtection::Private
+        );
+        assert_eq!(
+            validate_ftps_data_protection(Sftp, "").unwrap(),
+            FtpDataProtection::Private
+        );
+        for protocol in [Ftp, Sftp] {
+            let error = validate_ftps_data_protection(protocol, "clear").unwrap_err();
+            assert!(error.contains("only supported for FTPS"), "{error}");
+        }
+        assert!(validate_ftps_data_protection(Ftps, "bogus").is_err());
+
+        let legacy: RemoteConnection =
+            serde_json::from_str(r#"{"name":"old","host":"example.com"}"#).unwrap();
+        assert_eq!(legacy.data_protection, "private");
+        assert_eq!(
+            legacy.data_protection_kind().unwrap(),
+            FtpDataProtection::Private
+        );
+        let clear: RemoteConnection = serde_json::from_str(
+            r#"{"name":"c","host":"example.com","protocol":"ftps","data_protection":"clear"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            clear.data_protection_kind().unwrap(),
+            FtpDataProtection::Clear
+        );
+        let roundtrip = serde_json::to_string(&clear).unwrap();
+        assert_eq!(
+            serde_json::from_str::<RemoteConnection>(&roundtrip).unwrap(),
+            clear
+        );
+        let debug = format!("{clear:?}");
+        assert!(debug.contains("data_protection: \"clear\""), "{debug}");
+
+        // Connection APIs reject clear data protection for FTP/SFTP before
+        // any network I/O and keep secrets out of the error.
+        for protocol in ["ftp", "sftp"] {
+            let conn = RemoteConnection {
+                name: "bad".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                username: "u".to_string(),
+                password: "secret-password".to_string(),
+                remote_dir: "/".to_string(),
+                protocol: protocol.to_string(),
+                data_protection: "clear".to_string(),
+                ..RemoteConnection::default()
+            };
+            let error = connect_error(&conn);
+            assert!(error.contains("only supported for FTPS"), "{error}");
+            assert!(!error.contains("secret-password"), "{error}");
+            let error = match RemoteSession::connect_interactive(&conn) {
+                Ok(_) => panic!("interactive connect unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.contains("only supported for FTPS"), "{error}");
+            assert!(!error.contains("secret-password"), "{error}");
+        }
+    }
+
+    #[test]
+    fn ftps_explicit_prot_c_keeps_control_tls_and_uses_plain_data() {
+        let dir = ftps_temp_dir("prot-c-explicit");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) = spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false);
+        let mut conn = ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        conn.data_protection = "clear".to_string();
+        let mut session = RemoteSession::connect(&conn).expect("explicit FTPS PROT C connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftps);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        let mut streamed = Vec::new();
+        session
+            .download_to_writer("/hello.txt", &mut streamed, DownloadOptions::in_memory())
+            .unwrap();
+        assert_eq!(streamed, b"hello");
+        session.store("/stored.txt", b"uploaded-clear").unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"uploaded-clear");
+        assert!(transcript.control_tls);
+        assert_eq!(transcript.data_tls_connections, 0);
+        assert_eq!(transcript.data_plain_connections, 4);
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT C")
+        );
+        assert!(
+            !transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT P")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_prot_c_reports_server_rejection_without_leaking_secrets() {
+        let (addr, handle) = spawn_mock_ftp_server_full(
+            FTPS_TEST_CERT_B64,
+            FTPS_TEST_KEY_B64,
+            MockFtpOptions {
+                reject_prot_c: true,
+                ..MockFtpOptions::default()
+            },
+        );
+        let mut conn = ftps_profile(addr.port(), String::new(), true);
+        conn.data_protection = "clear".to_string();
+        let error = connect_error(&conn);
+        assert!(error.contains("PROT C failed"), "{error}");
+        assert!(error.contains("534"), "{error}");
+        assert!(!error.contains("secret-password"), "{error}");
+        let transcript = handle.join().unwrap().unwrap();
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT C")
+        );
+    }
+
+    #[test]
+    fn implicit_ftps_prot_c_negotiates_after_login_and_uses_plain_data() {
+        let dir = ftps_temp_dir("prot-c-implicit");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        let (addr, handle) =
+            spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true);
+        let mut conn = ftpsi_profile(addr.port(), ca.to_string_lossy().into_owned(), false);
+        conn.data_protection = "clear".to_string();
+        let mut session = RemoteSession::connect(&conn).expect("implicit FTPS PROT C connect");
+        assert_eq!(session.protocol(), RemoteProtocol::Ftpsi);
+        let files = session.list().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "hello.txt");
+        assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+        session
+            .store("/stored.txt", b"uploaded-implicit-clear")
+            .unwrap();
+        session.mkdir("/newdir").unwrap();
+        session.rmdir("/newdir").unwrap();
+        session.delete("/hello.txt").unwrap();
+        session.cwd("/sub").unwrap();
+        assert_eq!(session.pwd(), "/sub");
+        session.quit();
+        let transcript = handle.join().unwrap().unwrap();
+        assert_eq!(transcript.stored, b"uploaded-implicit-clear");
+        assert!(transcript.control_tls);
+        assert_eq!(transcript.data_tls_connections, 0);
+        assert_eq!(transcript.data_plain_connections, 3);
+        let pass = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PASS")
+            .expect("login must be sent");
+        let pbsz = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PBSZ")
+            .expect("implicit FTPS must send PBSZ");
+        let prot = transcript
+            .verbs
+            .iter()
+            .position(|verb| verb == "PROT")
+            .expect("implicit FTPS must send PROT");
+        assert!(pass < pbsz && pbsz < prot, "{:?}", transcript.verbs);
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PBSZ 0")
+        );
+        assert!(
+            transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT C")
+        );
+        assert!(
+            !transcript
+                .commands
+                .iter()
+                .any(|command| command == "PROT P")
+        );
+        assert!(!transcript.verbs.iter().any(|verb| verb == "AUTH"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ftps_active_mode_prot_c_uses_plain_data_for_explicit_and_implicit() {
+        let dir = ftps_temp_dir("prot-c-active");
+        let ca = write_cert_pem(&dir, "ca.pem", FTPS_TEST_CA_B64);
+        for implicit in [false, true] {
+            let (addr, handle) = if implicit {
+                spawn_mock_ftp_server_with_mode(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false, true)
+            } else {
+                spawn_mock_ftp_server(FTPS_TEST_CERT_B64, FTPS_TEST_KEY_B64, false)
+            };
+            let mut conn = if implicit {
+                ftpsi_profile(addr.port(), ca.to_string_lossy().into_owned(), false)
+            } else {
+                ftps_profile(addr.port(), ca.to_string_lossy().into_owned(), false)
+            };
+            conn.passive = false;
+            conn.data_protection = "clear".to_string();
+            let mut session = RemoteSession::connect(&conn).expect("active FTPS PROT C connect");
+            let files = session.list().unwrap();
+            assert_eq!(files[0].name, "hello.txt");
+            assert_eq!(session.retrieve("/hello.txt").unwrap(), b"hello");
+            session.store("/active-clear.txt", b"active-clear").unwrap();
+            session.delete("/hello.txt").unwrap();
+            session.mkdir("/newdir").unwrap();
+            session.rmdir("/newdir").unwrap();
+            session.cwd("/sub").unwrap();
+            assert_eq!(session.pwd(), "/sub");
+            session.quit();
+            let transcript = handle.join().unwrap().unwrap();
+            assert_eq!(transcript.stored, b"active-clear");
+            assert!(transcript.control_tls);
+            assert_eq!(transcript.data_tls_connections, 0);
+            assert_eq!(transcript.data_plain_connections, 3);
+            assert!(transcript.port_requests >= 3);
+            assert_eq!(transcript.pasv_requests, 0);
+            assert!(
+                transcript
+                    .commands
+                    .iter()
+                    .any(|command| command == "PROT C")
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3513,6 +3961,9 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
                 .iter()
                 .any(|command| command == "PROT P")
         );
+        assert!(transcript.control_tls);
+        assert_eq!(transcript.data_tls_connections, 3);
+        assert_eq!(transcript.data_plain_connections, 0);
         assert!(!transcript.verbs.iter().any(|verb| verb == "AUTH"));
         let _ = fs::remove_dir_all(&dir);
     }

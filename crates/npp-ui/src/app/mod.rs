@@ -331,6 +331,7 @@ pub struct NotepadApp {
     remote_use_ssh_agent: bool,
     remote_accept_invalid_certs: bool,
     remote_passive: bool,
+    remote_data_protection: npp_core::remote::FtpDataProtection,
     remote_files: Vec<npp_core::remote::RemoteFile>,
     remote_status: String,
     /// Decrypted remote connection profiles cached while the panel is open.
@@ -617,6 +618,7 @@ impl NotepadApp {
             remote_use_ssh_agent: false,
             remote_accept_invalid_certs: false,
             remote_passive: true,
+            remote_data_protection: npp_core::remote::FtpDataProtection::Private,
             remote_files: Vec::new(),
             remote_status: String::new(),
             remote_connections: Vec::new(),
