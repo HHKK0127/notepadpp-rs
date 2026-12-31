@@ -54,15 +54,20 @@
   $(LONG_DATE) / $(TIME) 展開）、行番号、フォームフィード改ページ、ページ範囲指定
   （上流 Printer.cpp の PD_PAGENUMS 相当、ヘッダー/フッターのページ番号は元のページ番号）を反映。
   本文はエディタフォント（`PrintContext::font_family`）、ヘッダー/フッターは
-  設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` で探索、
-  内蔵 SFNT パーサーで解析）として埋め込む（`/Type0` + `/CIDFontType2` +
-  `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`、テキストは
-  グリフ ID）。TTC（`ttcf`）は選択フェイス（`fontdb` のフェイス番号、PostScript
+  設定フォント名・スタイルをシステムの TrueType/CFF フォント（`fontdb` で探索、
+  内蔵 SFNT パーサーで解析）として埋め込む。TrueType は `/Type0` + `/CIDFontType2`
+  + `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode`（テキストは
+  グリフ ID）。CFF1 はフォント全体を `/Type0` + `/CIDFontType0` + `/FontFile3` で
+  埋め込み、CID-keyed CFF は `/Subtype /CIDFontType0C` と CFF charset の CID
+  （テキストコード・`/W`・`/ToUnicode` も CID）および一致する `/CIDSystemInfo`、
+  name-keyed CFF は OTTO へ正規化した `/Subtype /OpenType`（CID = グリフ ID、
+  PDF 1.6。必要な場合だけヘッダーを 1.6 に上げる）を使う。CFF1 はサブセットせず
+  全体を埋め込む。TTC（`ttcf`）は選択フェイス（`fontdb` のフェイス番号、PostScript
   名一致、先頭の埋め込み可能フェイス）のテーブルを絶対オフセットから standalone
   SFNT へ抽出して同じ方式で埋め込み、TrueType 可変フォントは `fvar`/`gvar` 等の
-  変動テーブルを除いた既定インスタンスとして埋め込む。CFF/CFF2 フォント・埋め込み
-  制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や未収録
-  グリフは安全にフォールバックし、本文は標準 CJK
+  変動テーブルを除いた既定インスタンスとして埋め込む。CFF2・可変 CFF・壊れた CFF、
+  埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や
+  未収録グリフは安全にフォールバックし、本文は標準 CJK
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
   ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
   （Helvetica/Times/Courier 系 + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、
@@ -206,17 +211,22 @@
   ウィンドウでグレースケール描画のまま（上流の編集ビュー限定
   `SCI_SETFONTQUALITY` とは適用範囲が異なる）
 - 本文は `PrintContext::font_family` のエディタフォント、ヘッダー/フッターは
-  設定フォント名・スタイルをシステムの TrueType フォント（`fontdb` 探索 +
-  内蔵 SFNT パーサー解析）として `/CIDFontType2` + `/FontFile2` +
-  `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` で埋め込み、グリフ ID で描画する。
+  設定フォント名・スタイルをシステムの TrueType/CFF フォント（`fontdb` 探索 +
+  内蔵 SFNT パーサー解析）として埋め込む。TrueType は `/CIDFontType2` +
+  `/FontFile2` + `/CIDToGIDMap /Identity` + `/W` + `/ToUnicode` でグリフ ID 描画し、
   `/FontFile2` は使用グリフ（`.notdef`・複合グリフの構成要素を再帰的に含む）だけを
   残した TrueType サブセット（グリフ ID 維持、`post` 形式3、可能なら短縮 `loca`、
   6 文字サブセットタグ+`+`）を生成し、失敗時はフォント全体へフォールバックする。
-  TTC は選択フェイス（`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み
-  可能フェイス）を絶対オフセットから standalone SFNT へ抽出して埋め込み、TrueType
-  可変フォントは変動テーブルを除いた既定インスタンスとして埋め込む。CFF/CFF2
-  フォント・埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・
-  未検出や未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
+  CFF1 はフォント全体を `/CIDFontType0` + `/FontFile3` で埋め込み、CID-keyed CFF は
+  `/Subtype /CIDFontType0C` と CFF charset の CID（テキストコード・`/W`・
+  `/ToUnicode` も CID）および一致する `/CIDSystemInfo`、name-keyed CFF は OTTO へ
+  正規化した `/Subtype /OpenType`（CID = グリフ ID、PDF 1.6。必要な場合だけヘッダー
+  を 1.6 へ上げる）を使う。CFF1 はサブセットせず全体を埋め込む。TTC は選択フェイス
+  （`fontdb` のフェイス番号、PostScript 名一致、先頭の埋め込み可能フェイス）を絶対
+  オフセットから standalone SFNT へ抽出して埋め込み、TrueType 可変フォントは変動
+  テーブルを除いた既定インスタンスとして埋め込む。CFF2・可変 CFF・壊れた CFF・
+  埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や
+  未収録グリフはフォールバックし、本文は標準 CJK Type0（`/HeiseiMin-W3`、
   `/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、ヘッダー/フッターは埋め込み
   フォントに無い Latin-1 を標準 PDF Type1 フォント（Helvetica / Times / Courier 系
   + Bold/Italic、ASCII/Latin-1 は WinAnsiEncoding）、その他を CJK Type0 で描画する。
@@ -238,15 +248,15 @@
   CJK Type0 の幅（ASCII/Latin-1 は Times-Roman AFM の比例幅、CJK/Hangul/かな
   全角は 1em、半角カナは 0.5em、結合文字・書式制御・異体字セレクタは 0、その他
   非 ASCII は 1em、0..=1000 クランプ）で計測し、埋め込み本文フォント自体が
-  使えない場合（CFF/CFF2/埋め込み制限/壊れた TTC/未検出 → CJK Type0）も同じ
-  幅モデルを使う。フォールバック本文の行送りは、読み取り可能な設定フォントの
+  使えない場合（CFF2/可変 CFF/壊れた CFF/埋め込み制限/壊れた TTC/未検出 → CJK Type0）
+  も同じ幅モデルを使う。フォールバック本文の行送りは、読み取り可能な設定フォントの
   SFNT メトリクス（TTC フェイスや CFF の SFNT メトリクスを含む。ascent/descent/
   lineGap、負値 0・1em 上限）を優先し、読めない場合は Type0 標準メトリクス
   （ascent 0.88em / descent 0.12em / line gap 0.2em）を使う。残差は、実際の
   Type0 フォント（`/HeiseiMin-W3`）の個別グリフ幅ではなく決定的な近似幅である
-  こと、CFF/CFF2・壊れた TTC・未検出などメトリクスを読めないフォントでは行送りが
-  Type0 標準メトリクスになること、CFF/CFF2 の CFF 埋め込みは未対応でフォールバック
-  すること
+  こと、メトリクスを読めないフォントでは行送りが Type0 標準メトリクスになること、
+  CFF1 はサブセットせずフォント全体を埋め込むためファイルが大きくなること、
+  CFF2・可変 CFF は既定インスタンス化に未対応でフォールバックすること
 ```
 
 ## 検索 / Find in Files

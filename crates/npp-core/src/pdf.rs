@@ -11,13 +11,23 @@
 //! component glyphs), `/Identity-H`, `/CIDToGIDMap /Identity`, `/W` advance widths
 //! and a `/ToUnicode` CMap; text is written as 2-byte glyph IDs.
 //!
+//! CFF1 outline fonts (OTTO or any SFNT containing a `CFF ` table) are embedded
+//! whole as `/Type0` + `/CIDFontType0` with `/FontFile3`. CID-keyed CFF tables
+//! use `/Subtype /CIDFontType0C`, map content codes and `/W` through the CFF
+//! charset CID, and carry a matching `/CIDSystemInfo` (PDF 1.4). Name-keyed CFF
+//! fonts embed the normalized OTTO program with `/Subtype /OpenType` and
+//! CID = glyph ID, which requires PDF 1.6 (the header version is raised only
+//! when such a font is used). CFF fonts are not subset: the full font program
+//! is kept to avoid rewriting Type 2 charstrings and `seac` references.
+//!
 //! TrueType Collection (`ttcf`) files select the face reported by `fontdb`, or
 //! the face whose PostScript name matches the configured font, extract that
 //! face's tables into a standalone SFNT, and embed it like any other TrueType
-//! face. TrueType variable fonts are embedded as their default instance with
-//! variation tables removed; CFF/CFF2 outlines remain unembeddable.
+//! or CFF1 face. TrueType variable fonts are embedded as their default instance
+//! with variation tables removed; CFF2 and variable CFF outlines remain
+//! unembeddable and fall back safely.
 //!
-//! Fonts that cannot be embedded (missing, CFF/CFF2 outlines,
+//! Fonts that cannot be embedded (missing, CFF2/variable CFF, malformed CFF,
 //! embedding-restricted fonts, or broken TTC data) fall back safely:
 //! body text uses the standard CJK `/Type0` font (`/HeiseiMin-W3`) with
 //! UTF-16BE hex strings, and header/footer text maps the configured
@@ -40,7 +50,7 @@
 //! (screen colours); the white-page modes keep a plain white background for
 //! tokens. Header/footer text always prints black on the white page.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -595,9 +605,9 @@ fn system_font_database() -> &'static fontdb::Database {
 /// Usage recorded while rendering content streams for an embedded font.
 #[derive(Default)]
 struct EmbeddedFontUsage {
-    /// CID (glyph ID) -> advance width in 1/1000 em.
+    /// PDF glyph code (glyph ID or CFF CID) -> advance width in 1/1000 em.
     widths: BTreeMap<u16, u16>,
-    /// CID (glyph ID) -> first Unicode scalar used for this glyph.
+    /// PDF glyph code -> first Unicode scalar used for this glyph.
     unicode: BTreeMap<u16, char>,
 }
 
@@ -628,7 +638,413 @@ fn scaled_font_vertical_metrics(face: &SfntFace<'_>) -> Option<(i32, i32, i32)> 
     Some((ascent, descent, line_gap))
 }
 
-/// A validated, embedded TrueType font program.
+/// CFF `ROS` (character collection) data from a CID-keyed Top DICT.
+struct CffCidSystemInfo {
+    registry: String,
+    ordering: String,
+    supplement: i32,
+}
+
+/// Parsed CFF1 metadata needed for PDF embedding.
+struct CffInfo {
+    is_cid: bool,
+    cid_by_gid: Option<Vec<u16>>,
+    cid_system_info: Option<CffCidSystemInfo>,
+}
+
+/// PDF embedding details for a CFF1 outline font.
+struct EmbeddedCff {
+    cid_keyed: bool,
+    /// CID for each glyph ID (CID-keyed CFF only; empty for name-keyed).
+    cid_by_gid: Vec<u16>,
+    /// Bare CFF table for `/FontFile3 /Subtype /CIDFontType0C`.
+    cid_program: Option<Vec<u8>>,
+    cid_system_info: Option<CffCidSystemInfo>,
+}
+
+fn cff_index_at<'a>(data: &'a [u8], pos: &mut usize) -> Option<Vec<&'a [u8]>> {
+    let start = *pos;
+    let count = be_u16(data, start)? as usize;
+    *pos = start.checked_add(2)?;
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let offset_size = *data.get(*pos)? as usize;
+    *pos = pos.checked_add(1)?;
+    if !(1..=4).contains(&offset_size) {
+        return None;
+    }
+    let offsets_len = count.checked_add(1)?.checked_mul(offset_size)?;
+    let offsets_start = *pos;
+    let offsets_end = offsets_start.checked_add(offsets_len)?;
+    if offsets_end > data.len() {
+        return None;
+    }
+    let read_offset = |index: usize| -> Option<usize> {
+        let at = offsets_start.checked_add(index.checked_mul(offset_size)?)?;
+        let mut value = 0u32;
+        for byte in data.get(at..at.checked_add(offset_size)?)? {
+            value = value.checked_mul(256)?.checked_add(u32::from(*byte))?;
+        }
+        usize::try_from(value).ok()
+    };
+    if read_offset(0)? != 1 {
+        return None;
+    }
+    let last = read_offset(count)?;
+    if last == 0 {
+        return None;
+    }
+    let data_start = offsets_end;
+    let data_end = data_start.checked_add(last.checked_sub(1)?)?;
+    if data_end > data.len() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(count);
+    let mut previous = 1;
+    for index in 1..=count {
+        let current = read_offset(index)?;
+        if current < previous {
+            return None;
+        }
+        let item_start = data_start.checked_add(previous.checked_sub(1)?)?;
+        let item_end = data_start.checked_add(current.checked_sub(1)?)?;
+        items.push(data.get(item_start..item_end)?);
+        previous = current;
+    }
+    *pos = data_end;
+    Some(items)
+}
+
+fn cff_parse_dict_entries(data: &[u8]) -> Option<Vec<(u16, Vec<f64>)>> {
+    let mut entries = Vec::new();
+    let mut operands: Vec<f64> = Vec::new();
+    let mut index = 0usize;
+    while index < data.len() {
+        let b0 = *data.get(index)?;
+        index += 1;
+        match b0 {
+            0..=21 => {
+                let op = if b0 == 12 {
+                    let b1 = *data.get(index)?;
+                    index += 1;
+                    1200 + u16::from(b1)
+                } else {
+                    u16::from(b0)
+                };
+                entries.push((op, std::mem::take(&mut operands)));
+            }
+            28 => {
+                let bytes = data.get(index..index.checked_add(2)?)?;
+                index += 2;
+                operands.push(f64::from(i16::from_be_bytes([bytes[0], bytes[1]])));
+            }
+            29 => {
+                let bytes = data.get(index..index.checked_add(4)?)?;
+                index += 4;
+                let value = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                operands.push(f64::from(value));
+            }
+            30 => {
+                let mut done = false;
+                while !done {
+                    let byte = *data.get(index)?;
+                    index += 1;
+                    let high = byte >> 4;
+                    let low = byte & 0x0F;
+                    if high == 0x0F || low == 0x0F {
+                        done = true;
+                    }
+                }
+                operands.push(f64::NAN);
+            }
+            b1 @ 32..=246 => operands.push(f64::from(b1) - 139.0),
+            b1 @ 247..=250 => {
+                let b2 = *data.get(index)?;
+                index += 1;
+                operands.push(f64::from((u16::from(b1) - 247) * 256 + u16::from(b2) + 108));
+            }
+            b1 @ 251..=254 => {
+                let b2 = *data.get(index)?;
+                index += 1;
+                operands.push(-f64::from(
+                    (u16::from(b1) - 251) * 256 + u16::from(b2) + 108,
+                ));
+            }
+            _ => return None,
+        }
+        if operands.len() > 48 {
+            return None;
+        }
+    }
+    if !operands.is_empty() {
+        return None;
+    }
+    Some(entries)
+}
+
+fn cff_dict_integer(value: f64) -> Option<i64> {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    if value < i64::MIN as f64 || value > i64::MAX as f64 {
+        return None;
+    }
+    Some(value as i64)
+}
+
+fn cff_dict_offset(operands: &[f64]) -> Option<usize> {
+    let [value] = operands else {
+        return None;
+    };
+    usize::try_from(cff_dict_integer(*value)?).ok()
+}
+
+fn parse_cff_charset(data: &[u8], offset: usize, num_glyphs: usize) -> Option<Vec<u16>> {
+    if num_glyphs == 0 {
+        return None;
+    }
+    let format = *data.get(offset)?;
+    let mut pos = offset.checked_add(1)?;
+    let mut entries = Vec::with_capacity(num_glyphs);
+    entries.push(0u16);
+    match format {
+        0 => {
+            let needed = (num_glyphs - 1).checked_mul(2)?;
+            let bytes = data.get(pos..pos.checked_add(needed)?)?;
+            let (chunks, _) = bytes.as_chunks::<2>();
+            for chunk in chunks {
+                entries.push(u16::from_be_bytes(*chunk));
+            }
+        }
+        1 => {
+            while entries.len() < num_glyphs {
+                let bytes = data.get(pos..pos.checked_add(3)?)?;
+                pos += 3;
+                let first = u16::from_be_bytes([bytes[0], bytes[1]]);
+                let left = usize::from(bytes[2]);
+                for delta in 0..=left {
+                    let cid = usize::from(first).checked_add(delta)?;
+                    let cid = u16::try_from(cid).ok()?;
+                    if entries.len() >= num_glyphs {
+                        return None;
+                    }
+                    entries.push(cid);
+                }
+            }
+        }
+        2 => {
+            while entries.len() < num_glyphs {
+                let bytes = data.get(pos..pos.checked_add(4)?)?;
+                pos += 4;
+                let first = u16::from_be_bytes([bytes[0], bytes[1]]);
+                let left = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+                for delta in 0..=left {
+                    let cid = usize::from(first).checked_add(delta)?;
+                    let cid = u16::try_from(cid).ok()?;
+                    if entries.len() >= num_glyphs {
+                        return None;
+                    }
+                    entries.push(cid);
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(entries)
+}
+
+fn validate_cff_fd_select(
+    data: &[u8],
+    offset: usize,
+    num_glyphs: usize,
+    fd_count: usize,
+) -> Option<()> {
+    let format = *data.get(offset)?;
+    match format {
+        0 => {
+            let start = offset.checked_add(1)?;
+            let slice = data.get(start..start.checked_add(num_glyphs)?)?;
+            if slice.iter().any(|&fd| usize::from(fd) >= fd_count) {
+                return None;
+            }
+        }
+        3 => {
+            let mut pos = offset.checked_add(1)?;
+            let range_count = be_u16(data, pos)? as usize;
+            pos += 2;
+            if range_count == 0 {
+                return None;
+            }
+            let mut previous = None;
+            for index in 0..range_count {
+                let first = be_u16(data, pos)? as usize;
+                pos += 2;
+                let fd = *data.get(pos)? as usize;
+                pos += 1;
+                if index == 0 && first != 0 {
+                    return None;
+                }
+                if let Some(prev) = previous
+                    && first <= prev
+                {
+                    return None;
+                }
+                if first >= num_glyphs || fd >= fd_count {
+                    return None;
+                }
+                previous = Some(first);
+            }
+            let sentinel = be_u16(data, pos)? as usize;
+            if sentinel != num_glyphs {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn cff_resolve_sid(sid: u16, strings: &[&[u8]]) -> Option<String> {
+    // SIDs 0..=390 are predefined standard strings; ROS names are custom.
+    let index = usize::from(sid).checked_sub(391)?;
+    let bytes = strings.get(index)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut name = String::with_capacity(bytes.len());
+    for &byte in *bytes {
+        if !(0x20..=0x7E).contains(&byte) {
+            return None;
+        }
+        name.push(char::from(byte));
+    }
+    Some(name)
+}
+
+/// Parse a CFF1 table just deeply enough to validate its structure and read
+/// CID-keyed metadata. CFF2 and malformed tables return `None` so callers
+/// fall back safely.
+fn parse_cff1(data: &[u8], expected_glyphs: u16) -> Option<CffInfo> {
+    let major = *data.first()?;
+    let header_size = usize::from(*data.get(2)?);
+    let off_size = *data.get(3)?;
+    if major != 1 || header_size < 4 || header_size > data.len() || !(1..=4).contains(&off_size) {
+        return None;
+    }
+    let mut pos = header_size;
+    let names = cff_index_at(data, &mut pos)?;
+    if names.is_empty() {
+        return None;
+    }
+    let top_dicts = cff_index_at(data, &mut pos)?;
+    if top_dicts.len() != 1 {
+        return None;
+    }
+    let strings = cff_index_at(data, &mut pos)?;
+    let _global_subrs = cff_index_at(data, &mut pos)?;
+    let entries = cff_parse_dict_entries(top_dicts[0])?;
+    let mut charstrings_offset = None;
+    let mut charset_offset = None;
+    let mut encoding_offset = None;
+    let mut ros = None;
+    let mut fd_array_offset = None;
+    let mut fd_select_offset = None;
+    for (op, operands) in entries {
+        match op {
+            15 => charset_offset = Some(cff_dict_offset(&operands)?),
+            16 => encoding_offset = Some(cff_dict_offset(&operands)?),
+            17 => charstrings_offset = Some(cff_dict_offset(&operands)?),
+            18 => {
+                let [size, offset] = operands.as_slice() else {
+                    return None;
+                };
+                let _ = (cff_dict_integer(*size)?, cff_dict_integer(*offset)?);
+            }
+            1230 => {
+                let [registry, ordering, supplement] = operands.as_slice() else {
+                    return None;
+                };
+                let registry = u16::try_from(cff_dict_integer(*registry)?).ok()?;
+                let ordering = u16::try_from(cff_dict_integer(*ordering)?).ok()?;
+                let supplement = i32::try_from(cff_dict_integer(*supplement)?).ok()?;
+                ros = Some((registry, ordering, supplement));
+            }
+            1236 => fd_array_offset = Some(cff_dict_offset(&operands)?),
+            1237 => fd_select_offset = Some(cff_dict_offset(&operands)?),
+            _ => {}
+        }
+    }
+    let charstrings_offset = charstrings_offset?;
+    if charstrings_offset == 0 || charstrings_offset >= data.len() {
+        return None;
+    }
+    let mut charstrings_pos = charstrings_offset;
+    let char_strings = cff_index_at(data, &mut charstrings_pos)?;
+    if char_strings.len() != usize::from(expected_glyphs) {
+        return None;
+    }
+    let num_glyphs = usize::from(expected_glyphs);
+    let charset_offset = charset_offset.unwrap_or(0);
+    if let Some(encoding_offset) = encoding_offset
+        && encoding_offset > 1
+        && encoding_offset >= data.len()
+    {
+        return None;
+    }
+    if let Some((registry_sid, ordering_sid, supplement)) = ros {
+        if charset_offset <= 2 {
+            return None;
+        }
+        let cids = parse_cff_charset(data, charset_offset, num_glyphs)?;
+        if cids.first() != Some(&0) {
+            return None;
+        }
+        let mut seen = HashSet::with_capacity(cids.len());
+        for &cid in &cids {
+            if !seen.insert(cid) {
+                return None;
+            }
+        }
+        let fd_array_offset = fd_array_offset?;
+        let fd_select_offset = fd_select_offset?;
+        if fd_array_offset == 0
+            || fd_array_offset >= data.len()
+            || fd_select_offset == 0
+            || fd_select_offset >= data.len()
+        {
+            return None;
+        }
+        let mut fd_array_pos = fd_array_offset;
+        let fd_array = cff_index_at(data, &mut fd_array_pos)?;
+        if fd_array.is_empty() {
+            return None;
+        }
+        validate_cff_fd_select(data, fd_select_offset, num_glyphs, fd_array.len())?;
+        let registry = cff_resolve_sid(registry_sid, &strings)?;
+        let ordering = cff_resolve_sid(ordering_sid, &strings)?;
+        Some(CffInfo {
+            is_cid: true,
+            cid_by_gid: Some(cids),
+            cid_system_info: Some(CffCidSystemInfo {
+                registry,
+                ordering,
+                supplement,
+            }),
+        })
+    } else {
+        if charset_offset > 2 {
+            let _ = parse_cff_charset(data, charset_offset, num_glyphs)?;
+        }
+        Some(CffInfo {
+            is_cid: false,
+            cid_by_gid: None,
+            cid_system_info: None,
+        })
+    }
+}
+
+/// A validated, embedded TrueType or CFF font program.
 struct EmbeddedFont {
     base_name: String,
     data: Vec<u8>,
@@ -642,18 +1058,23 @@ struct EmbeddedFont {
     italic_angle: f32,
     bbox: [i32; 4],
     flags: u32,
-    /// Cached mapping of char -> (glyph ID, advance width in 1/1000 em).
+    /// Cached mapping of char -> (PDF glyph code, advance width in 1/1000 em).
+    /// The PDF glyph code is the glyph ID for TrueType and name-keyed CFF
+    /// OpenType fonts, and the CFF charset CID for CID-keyed CFF fonts.
     glyphs: HashMap<char, Option<(u16, u16)>>,
     usage: EmbeddedFontUsage,
+    /// Present when the embedded program is CFF1-based.
+    cff: Option<EmbeddedCff>,
 }
 
 impl EmbeddedFont {
     /// Parse and validate font data. TTC collections select the face matching
-    /// `postscript_name` when present, otherwise the first embeddable TrueType
-    /// face. TrueType variable fonts are embedded as their default instance
-    /// with variation tables removed. Returns `None` for formats that cannot be
-    /// embedded as `/FontFile2` (CFF/CFF2, missing `glyf`, or fonts whose
-    /// license flags forbid outline embedding).
+    /// `postscript_name` when present, otherwise the first embeddable face.
+    /// TrueType variable fonts are embedded as their default instance with
+    /// variation tables removed. CFF1 fonts are embedded whole (name-keyed as
+    /// `/FontFile3 /Subtype /OpenType`, CID-keyed as `/CIDFontType0C`); CFF2
+    /// and variable CFF fonts return `None`, as do fonts whose license flags
+    /// forbid outline embedding.
     fn from_bytes(data: Vec<u8>, postscript_name: &str) -> Option<Self> {
         if data.starts_with(b"ttcf") {
             let count = ttc_face_count(&data)?;
@@ -684,24 +1105,65 @@ impl EmbeddedFont {
     }
 
     fn from_sfnt_bytes(mut data: Vec<u8>, postscript_name: &str) -> Option<Self> {
-        {
-            let face = SfntFace::parse(&data)?;
-            if !face.has_table(b"glyf") || face.has_table(b"cff ") || face.has_table(b"CFF2") {
-                return None;
+        let (cff, has_variation) = {
+            let cff_table = {
+                let face = SfntFace::parse(&data)?;
+                if face.has_table(b"CFF2") {
+                    return None;
+                }
+                if let Some(table) = face.table_data(b"cff ") {
+                    if face.has_table(b"fvar") || face.has_table(b"gvar") {
+                        return None;
+                    }
+                    Some(table.to_vec())
+                } else {
+                    if !face.has_table(b"glyf") {
+                        return None;
+                    }
+                    None
+                }
+            };
+            if let Some(cff_table) = cff_table {
+                let face = SfntFace::parse(&data)?;
+                let cff_info = parse_cff1(&cff_table, face.number_of_glyphs())?;
+                drop(face);
+                let version = u32::from_be_bytes(*b"OTTO");
+                if be_u32(&data, 0)? != version {
+                    let (_, tables) = parse_sfnt_tables(&data)?;
+                    let owned = tables
+                        .iter()
+                        .map(|table| (table.tag, table.data.to_vec()))
+                        .collect();
+                    data = build_standalone_sfnt(version, owned)?;
+                }
+                let embedded_cff = EmbeddedCff {
+                    cid_keyed: cff_info.is_cid,
+                    cid_by_gid: cff_info.cid_by_gid.unwrap_or_default(),
+                    cid_program: cff_info.is_cid.then_some(cff_table),
+                    cid_system_info: cff_info.cid_system_info,
+                };
+                (Some(embedded_cff), false)
+            } else {
+                let face = SfntFace::parse(&data)?;
+                (None, face.has_table(b"fvar") || face.has_table(b"gvar"))
             }
-        }
-        let has_variation = {
-            let face = SfntFace::parse(&data)?;
-            face.has_table(b"fvar") || face.has_table(b"gvar")
         };
         if has_variation {
             data = strip_variation_tables(&data)?;
         }
         let face = SfntFace::parse(&data)?;
-        if !face.has_table(b"glyf")
-            || face.has_table(b"cff ")
+        if cff.is_none() {
+            if !face.has_table(b"glyf")
+                || face.has_table(b"cff ")
+                || face.has_table(b"CFF2")
+                || face.has_table(b"fvar")
+            {
+                return None;
+            }
+        } else if !face.has_table(b"cff ")
             || face.has_table(b"CFF2")
             || face.has_table(b"fvar")
+            || face.has_table(b"gvar")
         {
             return None;
         }
@@ -715,7 +1177,7 @@ impl EmbeddedFont {
         let scale = |value: i32| -> i32 { (value as f32 * 1000.0 / units_per_em).round() as i32 };
         let bbox = face.global_bounding_box();
         let cap_height = face.capital_height().unwrap_or_else(|| face.ascender());
-        let mut flags = 4; // Symbolic: glyph IDs are mapped through Identity-H.
+        let mut flags = 4; // Symbolic: glyph codes are mapped through Identity-H.
         if face.is_monospaced() {
             flags |= 1; // FixedPitch.
         }
@@ -744,6 +1206,7 @@ impl EmbeddedFont {
             flags,
             glyphs: HashMap::new(),
             usage: EmbeddedFontUsage::default(),
+            cff,
         })
     }
 }
@@ -1186,6 +1649,13 @@ impl<'a> SfntFace<'a> {
 
     fn has_table(&self, tag: &[u8; 4]) -> bool {
         self.tables.iter().any(|table| &table.tag == tag)
+    }
+
+    fn table_data(&self, tag: &[u8; 4]) -> Option<&'a [u8]> {
+        self.tables
+            .iter()
+            .find(|table| &table.tag == tag)
+            .map(|table| table.data)
     }
 
     fn units_per_em(&self) -> u16 {
@@ -1788,9 +2258,9 @@ impl PrintFonts {
         format!("F{}", 4 + index)
     }
 
-    /// Resolve `ch` to its glyph ID and advance width in 1/1000 em without
-    /// recording PDF font usage, so layout measurement does not leak glyphs
-    /// from unselected pages into `/FontFile2` subsets.
+    /// Resolve `ch` to its PDF glyph code and advance width in 1/1000 em
+    /// without recording PDF font usage, so layout measurement does not leak
+    /// glyphs from unselected pages into `/FontFile2` subsets.
     fn glyph_metrics(&mut self, index: usize, ch: char) -> Option<(u16, u16)> {
         let font = &mut self.embedded[index];
         if let Some(cached) = font.glyphs.get(&ch) {
@@ -1802,11 +2272,15 @@ impl PrintFonts {
                 if glyph_id == 0 {
                     return None;
                 }
+                let code = match &font.cff {
+                    Some(cff) if cff.cid_keyed => *cff.cid_by_gid.get(usize::from(glyph_id))?,
+                    _ => glyph_id,
+                };
                 let advance = face.glyph_hor_advance(glyph_id).unwrap_or(0);
                 let width = ((advance as f32 * 1000.0) / units_per_em)
                     .round()
                     .clamp(0.0, 65535.0) as u16;
-                Some((glyph_id, width))
+                Some((code, width))
             }),
             None => None,
         };
@@ -1814,14 +2288,15 @@ impl PrintFonts {
         parsed
     }
 
-    /// Map `ch` to a glyph ID, recording its width and Unicode mapping for
-    /// `/W` and `/ToUnicode`. Returns `None` when the font has no glyph.
+    /// Map `ch` to its PDF glyph code (glyph ID or CFF CID), recording its
+    /// width and Unicode mapping for `/W` and `/ToUnicode`. Returns `None`
+    /// when the font has no glyph.
     fn glyph(&mut self, index: usize, ch: char) -> Option<u16> {
-        let (glyph_id, width) = self.glyph_metrics(index, ch)?;
+        let (glyph_code, width) = self.glyph_metrics(index, ch)?;
         let font = &mut self.embedded[index];
-        font.usage.widths.entry(glyph_id).or_insert(width);
-        font.usage.unicode.entry(glyph_id).or_insert(ch);
-        Some(glyph_id)
+        font.usage.widths.entry(glyph_code).or_insert(width);
+        font.usage.unicode.entry(glyph_code).or_insert(ch);
+        Some(glyph_code)
     }
 
     /// Measure one character with the embedded font when it covers `ch`, then
@@ -2273,12 +2748,26 @@ fn measure_text_width(
 /// PDF document builder with dynamically assigned object numbers.
 struct PdfDocument {
     objects: Vec<Vec<u8>>,
+    version: &'static str,
 }
 
 impl PdfDocument {
     fn new() -> Self {
         Self {
             objects: Vec::new(),
+            version: "1.4",
+        }
+    }
+
+    fn require_pdf_version(&mut self, version: &'static str) {
+        let rank = |value: &str| {
+            value
+                .strip_prefix("1.")
+                .and_then(|minor| minor.parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        if rank(version) > rank(self.version) {
+            self.version = version;
         }
     }
 
@@ -2293,7 +2782,8 @@ impl PdfDocument {
 
     fn finish(self, title: &str) -> Vec<u8> {
         let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        out.extend_from_slice(format!("%PDF-{}\n", self.version).as_bytes());
+        out.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
         let mut offsets = Vec::with_capacity(self.objects.len());
         for (index, body) in self.objects.iter().enumerate() {
             offsets.push(out.len());
@@ -2382,33 +2872,87 @@ fn emit_embedded_font(doc: &mut PdfDocument, font: &EmbeddedFont) -> usize {
     let file = doc.alloc();
     let to_unicode = doc.alloc();
     let used_gids: BTreeSet<u16> = font.usage.widths.keys().copied().collect();
-    let subset = subset_truetype_font(&font.data, &used_gids);
-    let name = match &subset {
-        Some(_) => format!(
+    let subset = if font.cff.is_none() {
+        subset_truetype_font(&font.data, &used_gids)
+    } else {
+        None
+    };
+    let name = match (&font.cff, &subset) {
+        (None, Some(_)) => format!(
             "{}+{}",
             subset_font_tag(&font.base_name, &used_gids),
             font.base_name
         ),
-        None => font.base_name.clone(),
+        _ => font.base_name.clone(),
     };
-    let program = subset.as_deref().unwrap_or(&font.data);
+    let program: &[u8] = match &font.cff {
+        Some(cff) if cff.cid_keyed => cff.cid_program.as_deref().unwrap_or(&font.data),
+        Some(_) => &font.data,
+        None => subset.as_deref().unwrap_or(&font.data),
+    };
     let widths = format_cid_widths(&font.usage.widths);
+    let (cid_subtype, cid_system_info, cid_to_gid) = match &font.cff {
+        Some(cff) if cff.cid_keyed => {
+            let system = cff
+                .cid_system_info
+                .as_ref()
+                .map(|info| {
+                    format!(
+                        "/Registry ({}) /Ordering ({}) /Supplement {}",
+                        escape(&info.registry),
+                        escape(&info.ordering),
+                        info.supplement
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "/Registry (Adobe) /Ordering (Identity) /Supplement 0".to_string()
+                });
+            ("CIDFontType0", system, false)
+        }
+        Some(_) => {
+            // Whole OpenType CFF embedding (FontFile3/OpenType) requires PDF 1.6.
+            doc.require_pdf_version("1.6");
+            (
+                "CIDFontType0",
+                "/Registry (Adobe) /Ordering (Identity) /Supplement 0".to_string(),
+                false,
+            )
+        }
+        None => (
+            "CIDFontType2",
+            "/Registry (Adobe) /Ordering (Identity) /Supplement 0".to_string(),
+            true,
+        ),
+    };
+    let cid_to_gid_entry = if cid_to_gid {
+        " /CIDToGIDMap /Identity"
+    } else {
+        ""
+    };
     doc.set(
         cidfont,
         format!(
-            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{name} \
-             /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> \
-             /FontDescriptor {descriptor} 0 R /CIDToGIDMap /Identity /DW 1000 \
+            "<< /Type /Font /Subtype /{cid_subtype} /BaseFont /{name} \
+             /CIDSystemInfo << {cid_system_info} >> \
+             /FontDescriptor {descriptor} 0 R{cid_to_gid_entry} /DW 1000 \
              /W [{widths}] >>"
         )
         .into_bytes(),
     );
+    let (font_file_key, font_file_dict) = match &font.cff {
+        Some(cff) if cff.cid_keyed => (
+            "FontFile3",
+            format!("/Subtype /CIDFontType0C /Length1 {}", program.len()),
+        ),
+        Some(_) => ("FontFile3", "/Subtype /OpenType".to_string()),
+        None => ("FontFile2", format!("/Length1 {}", program.len())),
+    };
     doc.set(
         descriptor,
         format!(
             "<< /Type /FontDescriptor /FontName /{name} /Flags {} \
              /FontBBox [{} {} {} {}] /ItalicAngle {:.2} /Ascent {} /Descent {} \
-             /CapHeight {} /StemV 80 /FontFile2 {file} 0 R >>",
+             /CapHeight {} /StemV 80 /{font_file_key} {file} 0 R >>",
             font.flags,
             font.bbox[0],
             font.bbox[1],
@@ -2421,10 +2965,7 @@ fn emit_embedded_font(doc: &mut PdfDocument, font: &EmbeddedFont) -> usize {
         )
         .into_bytes(),
     );
-    doc.set(
-        file,
-        stream_body(&format!("/Length1 {}", program.len()), program),
-    );
+    doc.set(file, stream_body(&font_file_dict, program));
     doc.set(
         to_unicode,
         stream_body("", build_to_unicode_cmap(&font.usage.unicode).as_bytes()),
@@ -4002,6 +4543,7 @@ mod tests {
             flags: 4,
             glyphs,
             usage: EmbeddedFontUsage::default(),
+            cff: None,
         };
         PrintFonts {
             embedded: vec![font],
@@ -4991,6 +5533,199 @@ mod tests {
         build_standalone_sfnt(version, owned).expect("sfnt with extra tables")
     }
 
+    fn test_cff_dict_int(value: i32) -> Vec<u8> {
+        let mut out = vec![29u8];
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+
+    fn test_cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        if items.is_empty() {
+            return out;
+        }
+        let data_len: usize = items.iter().map(Vec::len).sum();
+        let last_offset = 1usize.checked_add(data_len).expect("index size");
+        let offset_size = if last_offset <= 0xFF {
+            1usize
+        } else if last_offset <= 0xFFFF {
+            2
+        } else if last_offset <= 0xFF_FFFF {
+            3
+        } else {
+            4
+        };
+        out.push(offset_size as u8);
+        let write_offset = |out: &mut Vec<u8>, value: usize| {
+            let bytes = (value as u32).to_be_bytes();
+            out.extend_from_slice(&bytes[4 - offset_size..]);
+        };
+        let mut offset = 1usize;
+        write_offset(&mut out, offset);
+        for item in items {
+            offset += item.len();
+            write_offset(&mut out, offset);
+        }
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    fn test_cff_charstring(width: u16) -> Vec<u8> {
+        let mut out = vec![28u8];
+        out.extend_from_slice(&(width as i16).to_be_bytes());
+        out.push(14);
+        out
+    }
+
+    fn test_cff_top_dict(
+        charset_offset: usize,
+        charstrings_offset: usize,
+        private: Option<(usize, usize)>,
+        cid: Option<(u16, u16, i32, usize, usize)>,
+    ) -> Vec<u8> {
+        let mut dict = Vec::new();
+        dict.extend_from_slice(&test_cff_dict_int(charset_offset as i32));
+        dict.push(15);
+        if let Some((size, offset)) = private {
+            dict.extend_from_slice(&test_cff_dict_int(size as i32));
+            dict.extend_from_slice(&test_cff_dict_int(offset as i32));
+            dict.push(18);
+        }
+        dict.extend_from_slice(&test_cff_dict_int(charstrings_offset as i32));
+        dict.push(17);
+        if let Some((registry, ordering, supplement, fd_array_offset, fd_select_offset)) = cid {
+            dict.extend_from_slice(&test_cff_dict_int(i32::from(registry)));
+            dict.extend_from_slice(&test_cff_dict_int(i32::from(ordering)));
+            dict.extend_from_slice(&test_cff_dict_int(supplement));
+            dict.extend_from_slice(&[12, 30]);
+            dict.extend_from_slice(&test_cff_dict_int(fd_array_offset as i32));
+            dict.extend_from_slice(&[12, 36]);
+            dict.extend_from_slice(&test_cff_dict_int(fd_select_offset as i32));
+            dict.extend_from_slice(&[12, 37]);
+        }
+        dict
+    }
+
+    fn test_cff1_table(glyph_count: usize, cid_keyed: bool, cids: &[u16]) -> Vec<u8> {
+        assert!(glyph_count >= 1);
+        let header = vec![1u8, 0, 4, 1];
+        let name_index = test_cff_index(&[b"TestCff".to_vec()]);
+        let strings: Vec<Vec<u8>> = if cid_keyed {
+            vec![b"Adobe".to_vec(), b"Identity".to_vec()]
+        } else {
+            Vec::new()
+        };
+        let string_index = test_cff_index(&strings);
+        let global_subrs = vec![0u8, 0];
+        let charstrings: Vec<Vec<u8>> = (0..glyph_count)
+            .map(|gid| test_cff_charstring(500 + gid as u16))
+            .collect();
+        let charstrings_index = test_cff_index(&charstrings);
+        let mut charset = Vec::new();
+        if cid_keyed {
+            assert_eq!(cids.len(), glyph_count);
+            charset.push(0u8);
+            for &cid in &cids[1..] {
+                charset.extend_from_slice(&cid.to_be_bytes());
+            }
+        } else {
+            charset.push(0u8);
+            for gid in 1..glyph_count {
+                charset.extend_from_slice(&(gid as u16).to_be_bytes());
+            }
+        }
+        let mut private = Vec::new();
+        private.extend_from_slice(&test_cff_dict_int(500));
+        private.push(20);
+        private.extend_from_slice(&test_cff_dict_int(0));
+        private.push(21);
+        let top_placeholder = if cid_keyed {
+            test_cff_top_dict(0, 0, None, Some((391, 392, 0, 0, 0)))
+        } else {
+            test_cff_top_dict(0, 0, Some((private.len(), 0)), None)
+        };
+        let top_index_placeholder = test_cff_index(std::slice::from_ref(&top_placeholder));
+        let prefix_len = header.len()
+            + name_index.len()
+            + top_index_placeholder.len()
+            + string_index.len()
+            + global_subrs.len();
+        let charset_offset = prefix_len;
+        let charstrings_offset = charset_offset + charset.len();
+        let private_offset = charstrings_offset + charstrings_index.len();
+        let mut fd_array = Vec::new();
+        let mut fd_select = Vec::new();
+        let mut fd_array_offset = 0usize;
+        let mut fd_select_offset = 0usize;
+        if cid_keyed {
+            let mut font_dict = Vec::new();
+            font_dict.extend_from_slice(&test_cff_dict_int(private.len() as i32));
+            font_dict.extend_from_slice(&test_cff_dict_int(private_offset as i32));
+            font_dict.push(18);
+            fd_array = test_cff_index(&[font_dict]);
+            fd_array_offset = private_offset + private.len();
+            fd_select_offset = fd_array_offset + fd_array.len();
+            fd_select.push(0u8);
+            fd_select.resize(1 + glyph_count, 0u8);
+        }
+        let top = if cid_keyed {
+            test_cff_top_dict(
+                charset_offset,
+                charstrings_offset,
+                None,
+                Some((391, 392, 0, fd_array_offset, fd_select_offset)),
+            )
+        } else {
+            test_cff_top_dict(
+                charset_offset,
+                charstrings_offset,
+                Some((private.len(), private_offset)),
+                None,
+            )
+        };
+        assert_eq!(top.len(), top_placeholder.len());
+        let top_index = test_cff_index(&[top]);
+        assert_eq!(top_index.len(), top_index_placeholder.len());
+        let mut out = Vec::new();
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&name_index);
+        out.extend_from_slice(&top_index);
+        out.extend_from_slice(&string_index);
+        out.extend_from_slice(&global_subrs);
+        out.extend_from_slice(&charset);
+        out.extend_from_slice(&charstrings_index);
+        out.extend_from_slice(&private);
+        out.extend_from_slice(&fd_array);
+        out.extend_from_slice(&fd_select);
+        out
+    }
+
+    fn test_sfnt_with_cff(
+        postscript: &str,
+        cff: Vec<u8>,
+        mappings: &[(char, u16)],
+        glyph_count: usize,
+        sfnt_version: u32,
+    ) -> Vec<u8> {
+        let glyphs: Vec<Vec<u8>> = (0..glyph_count)
+            .map(|_| test_simple_glyph(0, 0, 100, 100))
+            .collect();
+        let base = build_test_sfnt(&glyphs, true);
+        let (_, tables) = parse_sfnt_tables(&base).expect("base tables");
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .filter(|table| table.tag != *b"glyf" && table.tag != *b"loca")
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        owned.push((*b"cff ", cff));
+        owned.push((*b"cmap", test_cmap_table(mappings)));
+        owned.push((*b"name", test_name_table(postscript)));
+        build_standalone_sfnt(sfnt_version, owned).expect("cff sfnt")
+    }
+
     fn test_sfnt_with_fs_type(fs_type: u16) -> Vec<u8> {
         let base = test_sfnt_with_os2_typo_metrics(0, 4, false, 800, -200, 0);
         let (version, tables) = parse_sfnt_tables(&base).expect("base tables");
@@ -5099,6 +5834,7 @@ mod tests {
                 widths,
                 unicode: BTreeMap::new(),
             },
+            cff: None,
         }
     }
 
@@ -5342,6 +6078,211 @@ mod tests {
                 .any(|line| line.contains("/BaseFont /") && line.contains('+'))
         );
         assert!(s.contains(&format!("/Length1 {}", font_data.len())));
+    }
+
+    #[test]
+    fn name_keyed_cff_embeds_as_opentype_fontfile3() {
+        let cff = test_cff1_table(3, false, &[]);
+        let otto = test_sfnt_with_cff(
+            "CffName",
+            cff,
+            &[('A', 1), ('B', 2)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        let font = EmbeddedFont::from_bytes(otto.clone(), "CffName").expect("name-keyed CFF");
+        assert!(font.cff.as_ref().is_some_and(|cff| !cff.cid_keyed));
+        let mut fonts = PrintFonts {
+            embedded: vec![font],
+            body: Some(0),
+            ..PrintFonts::default()
+        };
+        assert_eq!(fonts.glyph_metrics(0, 'A'), Some((1, 501)));
+        assert_eq!(fonts.glyph_metrics(0, 'B'), Some((2, 502)));
+        assert_eq!(fonts.glyph_metrics(0, '漢'), None);
+        fonts.embedded[0].usage.widths.insert(1, 501);
+        fonts.embedded[0].usage.unicode.insert(1, 'A');
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &fonts.embedded[0]);
+        let pdf = doc.finish("cff-open");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.starts_with("%PDF-1.6\n"), "{s}");
+        assert!(s.contains("/Subtype /CIDFontType0 /"), "{s}");
+        assert!(!s.contains("/Subtype /CIDFontType2"), "{s}");
+        assert!(!s.contains("/CIDToGIDMap"), "{s}");
+        assert!(
+            s.contains(&format!("/Subtype /OpenType /Length {}", otto.len())),
+            "{s}"
+        );
+        assert!(!s.contains("/FontFile2"), "{s}");
+        assert!(s.contains("/W [1 [501]]"), "{s}");
+        assert!(s.contains("<0001> <0041>"), "{s}");
+        assert!(s.contains("/BaseFont /CffName "), "{s}");
+        assert!(
+            !s.lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{s}"
+        );
+        assert!(
+            pdf.windows(otto.len())
+                .any(|window| window == otto.as_slice())
+        );
+    }
+
+    #[test]
+    fn cid_keyed_cff_embeds_bare_table_with_cid_codes_and_widths() {
+        let cff = test_cff1_table(3, true, &[0, 5, 9]);
+        let otto = test_sfnt_with_cff(
+            "CffCid",
+            cff.clone(),
+            &[('A', 1), ('B', 2)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        let font = EmbeddedFont::from_bytes(otto, "CffCid").expect("CID-keyed CFF");
+        assert!(font.cff.as_ref().is_some_and(|cff| cff.cid_keyed));
+        let mut fonts = PrintFonts {
+            embedded: vec![font],
+            body: Some(0),
+            ..PrintFonts::default()
+        };
+        assert_eq!(fonts.glyph_metrics(0, 'A'), Some((5, 501)));
+        assert_eq!(fonts.glyph_metrics(0, 'B'), Some((9, 502)));
+        assert_eq!(fonts.glyph_metrics(0, '漢'), None);
+        let settings = PrintSettings {
+            line_numbers: false,
+            ..PrintSettings::default()
+        };
+        let g = PageGeometry::new_with_fonts(&settings, 1, Some(&mut fonts));
+        let pages = layout_pages("AB漢", &settings, &g, &mut fonts, None);
+        let content = content_stream(
+            &pages[0],
+            1,
+            "t",
+            &PrintContext::default(),
+            &settings,
+            &g,
+            &mut fonts,
+        );
+        let content = String::from_utf8_lossy(&content);
+        assert!(content.contains("<00050009> Tj"), "{content}");
+        assert!(content.contains("/F1 10 Tf"), "{content}");
+        assert!(content.contains(&hex_text("漢")), "{content}");
+        let mut doc = PdfDocument::new();
+        emit_embedded_font(&mut doc, &fonts.embedded[0]);
+        let pdf = doc.finish("cid-cff");
+        let s = String::from_utf8_lossy(&pdf);
+        assert!(s.starts_with("%PDF-1.4\n"), "{s}");
+        assert!(s.contains("/Subtype /CIDFontType0 /"), "{s}");
+        assert!(!s.contains("/Subtype /CIDFontType2"), "{s}");
+        assert!(!s.contains("/CIDToGIDMap"), "{s}");
+        assert!(s.contains("/Subtype /CIDFontType0C"), "{s}");
+        assert!(s.contains(&format!("/Length1 {}", cff.len())), "{s}");
+        assert!(
+            s.contains("/Registry (Adobe) /Ordering (Identity) /Supplement 0"),
+            "{s}"
+        );
+        assert!(s.contains("/W [5 [501] 9 [502]]"), "{s}");
+        assert!(s.contains("<0005> <0041>"), "{s}");
+        assert!(s.contains("<0009> <0042>"), "{s}");
+        assert!(
+            !s.lines()
+                .any(|line| line.contains("/BaseFont /") && line.contains('+')),
+            "{s}"
+        );
+        assert!(
+            pdf.windows(cff.len())
+                .any(|window| window == cff.as_slice())
+        );
+    }
+
+    #[test]
+    fn ttf_container_with_cff_table_normalizes_to_otto() {
+        let cff = test_cff1_table(3, false, &[]);
+        let ttf_cff = test_sfnt_with_cff("TtfCff", cff, &[('A', 1), ('B', 2)], 3, 0x0001_0000);
+        let font = EmbeddedFont::from_bytes(ttf_cff, "TtfCff").expect("CFF in TTF container");
+        assert!(font.data.starts_with(b"OTTO"), "SFNT version normalized");
+        let face = SfntFace::parse(&font.data).expect("normalized face");
+        assert_eq!(face.glyph_index('A'), Some(1));
+        assert!(font.cff.is_some());
+    }
+
+    #[test]
+    fn malformed_and_cff2_and_variable_cff_fall_back() {
+        let cff = test_cff1_table(3, false, &[]);
+        let otto = test_sfnt_with_cff(
+            "CffOk",
+            cff.clone(),
+            &[('A', 1)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        assert!(EmbeddedFont::from_bytes(otto.clone(), "CffOk").is_some());
+
+        let truncated = test_sfnt_with_cff(
+            "CffTrunc",
+            cff[..4].to_vec(),
+            &[('A', 1)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        assert!(EmbeddedFont::from_bytes(truncated, "CffTrunc").is_none());
+
+        let mismatch = test_sfnt_with_cff(
+            "CffMismatch",
+            cff.clone(),
+            &[('A', 1)],
+            2,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        assert!(EmbeddedFont::from_bytes(mismatch, "CffMismatch").is_none());
+
+        let cid = test_cff1_table(3, true, &[0, 5, 9]);
+        let mut bad_cid = cid;
+        bad_cid.truncate(bad_cid.len() / 2);
+        let cid_otto = test_sfnt_with_cff(
+            "CffBadCid",
+            bad_cid,
+            &[('A', 1)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        assert!(EmbeddedFont::from_bytes(cid_otto, "CffBadCid").is_none());
+
+        let (version, tables) = parse_sfnt_tables(&otto).expect("tables");
+        let mut cff2_tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        cff2_tables.push((*b"CFF2", vec![0u8; 4]));
+        let cff2 = build_standalone_sfnt(version, cff2_tables).expect("CFF2 sfnt");
+        assert!(EmbeddedFont::from_bytes(cff2, "Cff2").is_none());
+
+        let (version, tables) = parse_sfnt_tables(&otto).expect("tables");
+        let mut variable_tables: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        variable_tables.push((*b"fvar", vec![0u8; 16]));
+        let variable = build_standalone_sfnt(version, variable_tables).expect("variable CFF sfnt");
+        assert!(EmbeddedFont::from_bytes(variable, "VarCff").is_none());
+    }
+
+    #[test]
+    fn ttc_extracts_cff_face_and_embeds_it() {
+        let cff = test_cff1_table(3, false, &[]);
+        let face = test_sfnt_with_cff(
+            "TtcCffValid",
+            cff,
+            &[('A', 1), ('B', 2)],
+            3,
+            u32::from_be_bytes(*b"OTTO"),
+        );
+        let ttc = build_test_ttc(&[face]);
+        let font = EmbeddedFont::from_bytes(ttc, "TtcCffValid").expect("CFF TTC face");
+        assert!(font.cff.is_some());
+        assert!(!font.data.starts_with(b"ttcf"));
+        assert_eq!(font.base_name, "TtcCffValid");
     }
 
     #[test]
