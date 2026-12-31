@@ -2742,6 +2742,7 @@ const MAX_MATH_NORMALIZE_DEPTH: usize = 16;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MathMacroDef {
     params: usize,
+    optional_default: Option<String>,
     body: String,
 }
 
@@ -3029,10 +3030,20 @@ fn parse_math_command_definition(
         }
         params = raw.parse().ok()?;
         j = skip_ascii_whitespace(input, close + 1);
-        if input[j..].starts_with('[') {
-            // Optional default arguments are not supported.
+    }
+    let mut optional_default = None;
+    if input[j..].starts_with('[') {
+        // A default is only valid after a positive parameter count.
+        if params == 0 {
             return None;
         }
+        let close = find_closing_math_bracket(input, j)?;
+        let default = input[j + 1..close].to_string();
+        if default.len() > MAX_MATH_MACRO_ARG_BYTES {
+            return None;
+        }
+        optional_default = Some(default);
+        j = skip_ascii_whitespace(input, close + 1);
     }
     j = skip_ascii_whitespace(input, j);
     if !input[j..].starts_with('{') {
@@ -3043,7 +3054,11 @@ fn parse_math_command_definition(
     if !validate_math_macro_body(&body, params) {
         return None;
     }
-    let def = MathMacroDef { params, body };
+    let def = MathMacroDef {
+        params,
+        optional_default,
+        body,
+    };
     if command == "providecommand" {
         table.defs.entry(name).or_insert(def);
     } else {
@@ -3077,7 +3092,14 @@ fn parse_math_def_definition(
     if !validate_math_macro_body(&body, 0) {
         return None;
     }
-    table.defs.insert(name, MathMacroDef { params: 0, body });
+    table.defs.insert(
+        name,
+        MathMacroDef {
+            params: 0,
+            optional_default: None,
+            body,
+        },
+    );
     Some(close + 1)
 }
 
@@ -3125,7 +3147,28 @@ fn expand_math_segment(
         let mut args = Vec::with_capacity(def.params);
         let mut total_arg_bytes = 0usize;
         let mut cursor = end;
-        for _ in 0..def.params {
+        let mandatory_params = if let Some(default) = &def.optional_default {
+            let opt_start = skip_ascii_whitespace(input, cursor);
+            let arg = if input[opt_start..].starts_with('[') {
+                let close = find_closing_math_bracket(input, opt_start)?;
+                cursor = close + 1;
+                &input[opt_start + 1..close]
+            } else {
+                default.as_str()
+            };
+            if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
+                return None;
+            }
+            total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
+            if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
+                return None;
+            }
+            args.push(arg.to_string());
+            def.params - 1
+        } else {
+            def.params
+        };
+        for _ in 0..mandatory_params {
             cursor = skip_ascii_whitespace(input, cursor);
             if cursor >= input.len() {
                 return None;
@@ -3875,12 +3918,14 @@ fn find_matching_math_group(input: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Find the unescaped `]` closing an optional argument whose braces may nest.
+/// Find the unescaped `]` closing an optional argument whose braces and
+/// brackets may nest.
 fn find_closing_math_bracket(input: &str, open: usize) -> Option<usize> {
     if input.as_bytes().get(open) != Some(&b'[') {
         return None;
     }
     let mut brace_depth = 0usize;
+    let mut bracket_depth = 1usize;
     let mut i = open + 1;
     while i < input.len() {
         let ch = input[i..].chars().next()?;
@@ -3897,7 +3942,13 @@ fn find_closing_math_bracket(input: &str, open: usize) -> Option<usize> {
             '}' => {
                 brace_depth = brace_depth.checked_sub(1)?;
             }
-            ']' if brace_depth == 0 => return Some(i),
+            '[' if brace_depth == 0 => bracket_depth += 1,
+            ']' if brace_depth == 0 => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+                if bracket_depth == 0 {
+                    return Some(i);
+                }
+            }
             _ => {}
         }
         i += ch.len_utf8();
@@ -5805,6 +5856,139 @@ mod tests {
     }
 
     #[test]
+    fn math_macros_expand_optional_default_arguments() {
+        let cases = [
+            (r"\newcommand{\pair}[2][d]{(#1,#2)}\pair{a}", "(d,a)"),
+            (r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[o]{a}", "(o,a)"),
+            (r"\newcommand{\pair}[2][d]{(#1,#2)}\pair [o] {a}", "(o,a)"),
+            (r"\newcommand*{\pair}[2][d]{(#1,#2)}\pair{a}", "(d,a)"),
+            (r"\renewcommand{\pair}[2][d]{(#1,#2)}\pair[o]{a}", "(o,a)"),
+            (r"\providecommand{\pair}[2][d]{(#1,#2)}\pair{a}", "(d,a)"),
+            (r"\newcommand{\foo}[1][d]{#1}\foo", "d"),
+            (r"\newcommand{\foo}[1][d]{#1}\foo[o]", "o"),
+            (r"\newcommand{\foo}[1][]{x#1y}\foo", "xy"),
+            (
+                r"\newcommand{\triple}[3][d]{(#1,#2,#3)}\triple[o]{a}{b}",
+                "(o,a,b)",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_handle_nested_and_escaped_optional_arguments() {
+        let cases = [
+            (r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[[x]]{a}", "([x],a)"),
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a\]b]{c}",
+                r"(a\]b,c)",
+            ),
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[{a]b}]{c}",
+                "({a]b},c)",
+            ),
+            (r"\newcommand{\pair}[2][[d]]{(#1,#2)}\pair{a}", "([d],a)"),
+            (r"\newcommand{\pair}[2][d\]]{(#1,#2)}\pair{a}", r"(d\],a)"),
+            (r"\newcommand{\foo}[1][{[d]}]{#1}\foo", "{[d]}"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_nested_optional_arguments() {
+        let cases = [
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\newcommand{\wrap}[1]{\pair[#1]{z}}\wrap{x}",
+                "(x,z)",
+            ),
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\newcommand{\w}{w}\pair[\w]{a}",
+                "(w,a)",
+            ),
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\newcommand{\id}[1]{#1}\pair[\id{a}]{b}",
+                "(a,b)",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_reject_malformed_optional_arguments_safely() {
+        for input in [
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[d{a}",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a]{b",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a]",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[]",
+            r"\newcommand{\pair}[2][d]{(#1,#2",
+            r"\newcommand{\pair}[0][d]{x}\pair",
+            r"\newcommand{\pair}[1][d]{#2}\pair{a}",
+            r"\newcommand{\pair}[2][d][x]{#1#2}\pair{a}",
+            r"\newcommand{\pair}[x][d]{#1}\pair{a}",
+            r"\newcommand{\pair}[2][a}b]{(#1,#2)}\pair{a}",
+            r"\newcommand{\pair}[2][{a]{(#1,#2)}\pair{a}",
+        ] {
+            assert_eq!(expand_math_macros(input), None, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_macros_apply_limits_to_optional_arguments() {
+        assert_eq!(
+            expand_math_macros(r"\newcommand{\loop}[1][x]{\loop[#1]}\loop"),
+            None
+        );
+        assert_eq!(
+            expand_math_macros(r"\newcommand{\a}[1][x]{\b[#1]}\newcommand{\b}[1][x]{\a[#1]}\a"),
+            None
+        );
+        assert_eq!(
+            expand_math_macros(r"\newcommand{\dup}[1][x]{\dup[#1#1]}\dup"),
+            None
+        );
+        let oversized_opt = format!(
+            r"\newcommand{{\id}}[1][d]{{#1}}\id[{}]",
+            "y".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized_opt), None);
+        let oversized_default = format!(
+            r"\newcommand{{\id}}[1][{}]{{#1}}\id",
+            "z".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized_default), None);
+        let large = "w".repeat(MAX_MATH_MACRO_TOTAL_ARG_BYTES / 4);
+        let total_overflow = format!(
+            r"\newcommand{{\five}}[5][{large}]{{#1#2#3#4#5}}\five{{{}}}{{{}}}{{{}}}{{{}}}",
+            large, large, large, large
+        );
+        assert_eq!(expand_math_macros(&total_overflow), None);
+        let default_output = format!(
+            r"\newcommand{{\big}}[1][{}]{{#1#1#1#1#1}}\big",
+            "q".repeat(MAX_MATH_MACRO_ARG_BYTES)
+        );
+        assert_eq!(expand_math_macros(&default_output), None);
+    }
+
+    #[test]
     fn math_macros_support_renewcommand_and_providecommand() {
         let cases = [
             (r"\newcommand{\x}{a}\renewcommand{\x}{b}\x", "b"),
@@ -5849,7 +6033,6 @@ mod tests {
             r"\def\foo#1{bar}\foo{x}",
             r"\edef\foo{x}",
             r"\newenvironment{foo}{a}{b}",
-            r"\newcommand{\bad}[2][x]{#1}",
             r"\newcommand{\f}[1]{#1}\f",
             r"\newcommand{\bad}[1]{#2}",
         ] {
@@ -5965,6 +6148,25 @@ mod tests {
     }
 
     #[test]
+    fn math_macros_share_optional_definitions_across_document_math() {
+        let blocks = parse_markdown(
+            "$$\n\\newcommand{\\pair}[2][d]{(#1,#2)}\\pair{a}\n$$\n\nInline $\\pair[o]{b}$.\n",
+        );
+        match &blocks[0] {
+            MdBlock::Math { latex } => assert_eq!(latex.trim(), "(d,a)"),
+            other => panic!("expected display math, got {other:?}"),
+        }
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec!["(o,b)"]);
+    }
+
+    #[test]
     fn macro_math_renders_through_normalizer_and_rejects_recursion() {
         let font = latex_rust::MathFont::stix_two_math().expect("STIX Two Math");
         let body = math_font_size(false, None);
@@ -5972,6 +6174,7 @@ mod tests {
             r"\newcommand{\R}{\mathbb{R}}\R^n",
             r"\newcommand{\v}{\bm{x}}\v",
             r"\newcommand{\pair}[2]{(#1,#2)}\pair{a}{b}",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair{a}",
         ] {
             let svg = render_math_svg(&font, input, false, 0, body)
                 .unwrap_or_else(|| panic!("expected SVG for {input}"));
@@ -5982,6 +6185,7 @@ mod tests {
             r"\newcommand{\loop}{\loop}\loop",
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
             r"\def\foo#1{bar}\foo{x}",
+            r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a]",
         ] {
             assert!(
                 render_math_svg(&font, input, false, 0, body).is_none(),
