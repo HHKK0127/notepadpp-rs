@@ -2027,8 +2027,16 @@ struct DataUriCache {
 
 const DATA_URI_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 static DATA_URI_CACHE: OnceLock<Mutex<DataUriCache>> = OnceLock::new();
+#[cfg(test)]
+static DATA_URI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn parse_data_uri_image(src: &str) -> Option<Arc<DataUriImage>> {
+    // The cache is process-global; serialize cache-mutating tests so one
+    // test's eviction cannot race another test's cache-reuse assertion.
+    #[cfg(test)]
+    let _test_guard = DATA_URI_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let trimmed = src.trim();
     let cache = DATA_URI_CACHE.get_or_init(|| Mutex::new(DataUriCache::default()));
     if let Some(cached) = cache
