@@ -1,19 +1,67 @@
 //! Loads the example dynamic plugin when it has been built.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Returns target directories to search, most specific first.
+///
+/// `CARGO_TARGET_DIR` overrides cargo's default `target` directory, and custom
+/// `build.target-dir` config is not exported to tests, so the test binary's
+/// own location (somewhere under `<target>/<profile>/`) is also consulted.
+fn candidate_target_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR").filter(|dir| !dir.is_empty()) {
+        let dir = PathBuf::from(dir);
+        if dir.is_absolute() {
+            push(dir);
+        } else {
+            if let Ok(cwd) = std::env::current_dir() {
+                push(cwd.join(&dir));
+            }
+            push(root.join(&dir));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if matches!(
+                ancestor.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            ) {
+                if let Some(target_dir) = ancestor.parent() {
+                    push(target_dir.to_path_buf());
+                }
+                break;
+            }
+        }
+    }
+
+    push(root.join("target"));
+    dirs
+}
 
 #[test]
 fn loads_example_plugin_from_target() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest.parent().unwrap().parent().unwrap();
-    let candidates = [
-        root.join("target/debug/libnpp_plugin_reverse.so"),
-        root.join("target/release/libnpp_plugin_reverse.so"),
-        root.join("target/debug/libnpp_plugin_reverse.dylib"),
-        root.join("target/release/libnpp_plugin_reverse.dylib"),
-        root.join("target/debug/npp_plugin_reverse.dll"),
-        root.join("target/release/npp_plugin_reverse.dll"),
+    let file_names = [
+        "libnpp_plugin_reverse.so",
+        "libnpp_plugin_reverse.dylib",
+        "npp_plugin_reverse.dll",
     ];
+    let mut candidates = Vec::new();
+    for target_dir in candidate_target_dirs(root) {
+        for profile in ["debug", "release"] {
+            for file_name in file_names {
+                candidates.push(target_dir.join(profile).join(file_name));
+            }
+        }
+    }
     let Some(src) = candidates.into_iter().find(|p| p.exists()) else {
         eprintln!("skipping: build npp-plugin-reverse first");
         return;

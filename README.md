@@ -240,7 +240,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   - プラグイン拡充: 内蔵 7 種（Whitespace / Sort / Case / Line Tools / Statistics / Encode-Decode / Join-Split）。選択範囲を `PluginContext` で受け渡し
   - バックエンド（X11 / Windows 対応）
     - 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 実環境（WSLg Xwayland `DISPLAY=:0`、`--features x11`）でウィンドウ表示・キー入力・Ctrl+S 保存を確認済み（CI に `x11-build` ジョブあり）
-    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-build`（`windows-latest`）でコンパイル検証・`.exe` 成果物アップロード、`windows-test`（`windows-latest`）で `cargo test --locked --workspace --features windows` を実行する。`#[cfg(unix)]` の Unix 専用テスト（0600/0700 パーミッション・シンボリックリンク・Unix ソケット・非 UTF-8 パス等）は Windows では除外され、パス区切りや `%APPDATA%` / `%LOCALAPPDATA%` を考慮した移植可能なテストを検証する。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
+    - `--features windows` で Windows ビルド（`gpui/windows-manifest` + `gpui/font-kit`、`gpui_platform` は `target_os` で自動選択）。CI の `windows-build`（`windows-latest`）でコンパイル検証・`.exe` 成果物アップロード、`windows-test`（`windows-latest`）で `npp-plugin-reverse` をビルドしてから `cargo test --locked --workspace --features windows` を実行する。`#[cfg(unix)]` の Unix 専用テスト（0600/0700 パーミッション・シンボリックリンク・Unix ソケット・非 UTF-8 パス等）は Windows では除外され、パス区切りや `%APPDATA%` / `%LOCALAPPDATA%` を考慮した移植可能なテストを検証する。Windows 実機で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済み
     - Windows IPC は TCP 127.0.0.1 ループバックで Unix ドメインソケット相当の通信を実現。ポート/トークンは `%LOCALAPPDATA%\notepadpp-rs\run` に保存し、ファイル ACL を現在ユーザーと SYSTEM に限定する。接続時に HMAC-SHA256 チャレンジ・レスポンスで相互認証してからパスやペイロードを送信し、トークンは OS の CSPRNG で生成。終了時にポートファイルを削除
     - 旧バージョンのインスタンスが起動中のままアップデートした場合は IPC の保存先/プロトコルが変わるため、旧インスタンスを終了してから新しいバージョンを起動する
     - Windows 用インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`）で生成する。管理者権限不要のユーザー単位インストール（`%LOCALAPPDATA%\Programs\notepadpp-rs`、スタートメニュー/デスクトップのショートカット、関連付け、アンインストーラ）。EXE にはアイコン（`packaging/windows/notepadpp-rs.ico`）とバージョン情報を埋め込み、リリースビルドは GUI サブシステムで起動する。全ユーザー向けのシステム関連付けは `packaging/windows/notepadpp-rs-assoc.reg`（管理者権限、`C:\Program Files\notepadpp-rs` 想定）
@@ -392,6 +392,7 @@ cargo test -p npp-core --test remote_live remote::ftp_live_roundtrip -- --ignore
 CI の `windows-build` / `windows-test` ジョブと同じ手順です（Visual Studio Build Tools の C コンパイラを含む Rust の MSVC ツールチェーンを使用）。
 
 ```powershell
+cargo build --locked -p npp-plugin-reverse
 cargo build --locked --features windows -p npp-app
 cargo test --locked --workspace --features windows
 ```
@@ -516,7 +517,7 @@ cargo deb
 - `.github/workflows/release.yml` は `v*` タグで tarball をビルドし、GitHub Release に添付します（`workflow_dispatch` でも実行可）。
 - `[profile.release]` は opt-level 3 / LTO fat / codegen-units 1 / strip。`cargo build --release` のバイナリは約 25MB です。
 - `--version` / `--help` に対応しています。
-- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブも含みます。
+- CI は `.github/workflows/ci.yml` で `cargo fmt` / `cargo build` / `cargo test` / `cargo clippy` と `cargo deny check`（`deny.toml`。ライセンス・RustSec advisories・ban・source 検査）を実行します。X11（`--features x11`）と Windows（`--features windows`）のビルド検証ジョブ（`x11-build` / `windows-build`）に加え、Windows で移植可能なワークスペーステストを実行する `windows-test` ジョブも含みます。
 - ローカル検証: `cargo deny check`（cargo-deny が必要）、`cargo check --manifest-path fuzz/Cargo.toml`（fuzz ターゲット: `find_search` / `lexer_outline` / `udl_parse`。実行は `cargo fuzz run <target>`）。MSRV は Rust 1.89（`Cargo.toml` の `rust-version`）。
 - Windows: `cargo build --release --features windows -p npp-app` でビルドし、`packaging\windows\notepadpp-rs.iss` を Inno Setup 6 (`ISCC.exe`) でコンパイルして `target\installer\notepadpp-rs-setup-<version>.exe` を生成します（管理者権限不要のユーザー単位インストール、アイコン付きショートカット、関連付け、アンインストーラ）。`release.yml` の `windows-package` ジョブで CI 上のリリースビルド・インストーラ・`.exe` アップロードも自動化しています。
 - Windows 実機（Windows 11 / WSL2 ホスト）で GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs\config.json`）を確認済みです。コード署名は未対応です。

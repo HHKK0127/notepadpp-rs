@@ -106,7 +106,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 自動保存・クラッシュ復旧（`npp-core::backup`）: 未保存文書を一定間隔で `~/.config/notepadpp-rs/backup/` に JSON 退避し、クラッシュ後の起動時に復旧。復旧内容はセッションへ保存し、保存済み/クリーンなタブのバックアップは削除。設定で有効/無効・間隔を指定（上流既定と同じく有効・7 秒）。別インスタンスが稼働中または `--new-instance` のウィンドウは共有セッション/バックアップを読み書きしない
 - X11 バックエンド: 既定は Wayland のみ。`--features x11` で X11 も有効化（`gpui/x11` + `gpui_platform/x11`、`libxkbcommon-x11-dev` が必要）。既定ビルドは起動確認済み。X11 実環境（WSLg Xwayland `DISPLAY=:0`）で `--features x11` ビルドを起動し、ウィンドウ表示（`notepadpp-rs` ウィンドウ）・キー入力・Ctrl+S によるファイル保存を確認済み（CI にビルド検証ジョブあり）
 - パッケージング: `[profile.release]`（opt-level 3 / LTO fat / codegen-units 1 / strip）で `cargo build --release` が約 25MB。GitHub Actions CI（`.github/workflows/ci.yml`）で fmt / build / test。README に release / `cargo-deb` / AppImage の手順。`--version` / `--help` 対応
-- 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）
+- 対応（M13 で追加）: 動的プラグイン読み込み（C ABI `npp_plugin_vtable`、`plugins/reverse` 同梱）、Win32 / X11 の CI ビルド検証（`ci.yml` の `windows-build` / `x11-build` が success）、Windows ワークスペーステスト（`windows-test`。`npp-plugin-reverse` をビルドして `dynamic_load` テストを実行）
 - 追加検証: Windows 実機で `.exe` の GUI 起動・ファイル表示・設定保存（`%APPDATA%\notepadpp-rs`）を確認。ユーザー単位インストーラは Inno Setup（`packaging/windows/notepadpp-rs.iss`、アイコン・バージョン情報埋め込み）で生成。関連付けテンプレート `.reg` も同梱
 
 ### M7: 持ち越し機能（完了）
