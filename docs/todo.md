@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: dbf5cd29b3a20a5ea6739c0b1dd9942385421056 -->
+<!-- hash: e8597302d847d26a42e8018d5955d7d2c0e45717 -->
 
 ## todo
 
@@ -12,7 +12,6 @@
   > 並行 4 タスクを main へ統合: #114.21 印刷 PDF の非等幅フォント実測幅ベース折り返し・行送り (5d63777, c3973cf)、#114.22 Markdown 拡大画像ビューアのパン・ホイールズーム (805c567)、#114.23 SFTP OpenSSH 秘密鍵ファイル認証 (e3876a9, c3973cf)。第三者レビュー指摘対応: PDF は行番号ガターと本文を分離し、行番号を実測幅で右揃え・本文開始 x を margin_left+gutter_advance に固定・折り返し幅と背景矩形を同一基準へ統一 (複数桁行番号・非等幅フォントのテスト追加)。SFTP は RemoteSession::connect で FTP+key_path を接続前に拒否し、RSA ユーザー鍵は rsa-sha2 必須（レガシー ssh-rsa のみのサーバーは明示エラー、非 RSA では server-sig-algs 待ちを実施しない）。README に Markdown ビューアのパン/ズーム/Ctrl+=/-/0/リセットを追記。cargo fmt/clippy clean、cargo test --workspace 763 passed、deny/audit clean。残差: PDF の未収録グリフ/CJK Type0 フォールバックは近似幅・既定行送り、単語境界折り返しは未対応。SFTP の ssh-agent・パスフレーズ付き鍵復号・FTPS/TLS・TOFU・実サーバー接続試験は未対応。Markdown 拡大画像の GUI 実操作テストは未追加。
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
-- [ ] `  #114.099` レビュー修正: fold O(n²) 解消とドキュメント更新
 - [ ] `  #114.102` クリップボードのリッチ化（候補 F）の調査・対応
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
 - [ ] `#115.1.065` UDL 残差: Delimiters 入れ子と Operators/Numbers の厳密互換
@@ -629,6 +628,8 @@
   > Markdown 混在行ベースラインの GPUI 実測化を main へ統合 commit: bfce448
 - [x] `  #114.098` リモート実サーバー統合テストの env ゲート雛形を追加
   > リモート実サーバー統合テストの env ゲート雛形を main へ統合 commit: 751f2fc
+- [x] `  #114.099` レビュー修正: fold O(n²) 解消とドキュメント更新
+  > fold 計算の O(n²) を O(n) 化し docs 行番号を更新 commit: d9e1319
 - [x] `  #114.100` レビュー修正: remote_live 秘密値伏字の重なり漏洩
   > remote_live の秘密値伏字を長い順に置換し重なり漏洩を修正 commit: 8a3fd54
 - [x] `  #114.101` レビュー修正: Windows CI のプラグインビルドとテスト探索
