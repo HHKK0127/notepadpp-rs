@@ -152,26 +152,6 @@ pub(in crate::lexer) fn match_udl_token(
     best
 }
 
-pub(in crate::lexer) fn match_udl_delimiter_open(
-    chars: &[char],
-    pos: usize,
-    delimiters: &[UdlDelimiterRule; 8],
-    ignore_case: bool,
-) -> Option<(usize, usize)> {
-    let mut best: Option<(usize, usize)> = None;
-    for (index, rule) in delimiters.iter().enumerate() {
-        if rule.is_empty() {
-            continue;
-        }
-        if let Some(len) = match_udl_token(&rule.open, chars, pos, ignore_case)
-            && best.is_none_or(|(_, best_len)| len > best_len)
-        {
-            best = Some((index, len));
-        }
-    }
-    best
-}
-
 pub(in crate::lexer) fn scan_number(chars: &[char], i: usize) -> usize {
     let n = chars.len();
     let mut j = i;

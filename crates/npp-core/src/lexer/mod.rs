@@ -1531,17 +1531,21 @@ pub struct LexState {
     /// User Defined Language: nested delimiter/comment stack, outermost first.
     /// Carries LexUser nesting state across lines.
     pub udl_frames: Vec<UdlNestedFrame>,
+    /// User Defined Language: the first character of this line is escaped by
+    /// an upstream `((EOL ...))` escape entry at the previous line end.
+    pub udl_skip_next_char: bool,
 }
 
 /// One active User Defined Language nesting frame (upstream LexUser state
 /// stack entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UdlNestedFrame {
-    /// Inside delimiter group `1`..=`8`.
-    Delimiter(u8),
+    /// Inside delimiter group `1`..=`8` (`entry` is the upstream open entry
+    /// index used to select that entry's escape/close lists).
+    Delimiter { group: u8, entry: usize },
     /// Inside a block comment.
     Comment,
-    /// Inside a line comment (cleared at end of line).
+    /// Inside a line comment (cleared at end of line unless continued).
     LineComment,
 }
 
@@ -1641,6 +1645,7 @@ impl LexState {
         self.markdown_list_indent_stack.clear();
         self.udl_delimiter = None;
         self.udl_frames.clear();
+        self.udl_skip_next_char = false;
     }
 }
 
@@ -1800,18 +1805,30 @@ fn verilog_allupper_keywords_enabled() -> bool {
 }
 
 #[derive(Debug, Clone, Default)]
-struct UdlDelimiterRule {
+struct UdlDelimiterEntryRule {
     open: Vec<String>,
     escape: Vec<String>,
     close: Vec<String>,
+    open_at_eol: bool,
+    escape_at_eol: bool,
     close_at_eol: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UdlDelimiterRule {
+    /// Per-open-entry rules aligned by upstream entry number.
+    entries: Vec<UdlDelimiterEntryRule>,
     /// Upstream `WordsStyle` `nesting` bit mask for this delimiter style.
     nesting: u32,
 }
 
 impl UdlDelimiterRule {
     fn is_empty(&self) -> bool {
-        self.open.is_empty()
+        self.entries.is_empty()
+    }
+
+    fn entry(&self, index: usize) -> Option<&UdlDelimiterEntryRule> {
+        self.entries.get(index).or_else(|| self.entries.first())
     }
 }
 
@@ -1896,16 +1913,50 @@ struct UdlLexerRules {
     /// Upstream `WordsStyle` `nesting` masks for comments / line comments.
     comment_nesting: u32,
     line_comment_nesting: u32,
+    /// Upstream `Comments` line continuation (`01`) literal markers.
+    comment_line_continue: Vec<String>,
+    /// Upstream `Comments` early line-comment close (`02`) literal markers.
+    comment_line_close: Vec<String>,
+}
+
+fn expand_udl_comment_markers(raw: Option<String>) -> Vec<String> {
+    let Some(text) = raw else {
+        return Vec::new();
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let parts: Vec<String> = if let Some(inner) = trimmed
+        .strip_prefix("((")
+        .and_then(|rest| rest.strip_suffix("))"))
+    {
+        inner.split_whitespace().map(str::to_string).collect()
+    } else {
+        vec![trimmed.to_string()]
+    };
+    parts
+        .into_iter()
+        .filter(|token| !crate::udl::is_udl_eol_token(token))
+        .collect()
 }
 
 impl UdlLexerRules {
     fn from_udl(udl: &crate::udl::UdlDef) -> Self {
         let specs = udl.delimiter_specs();
         let delimiters = std::array::from_fn(|index| UdlDelimiterRule {
-            open: specs[index].open.clone(),
-            escape: specs[index].escape.clone(),
-            close: specs[index].close.clone(),
-            close_at_eol: specs[index].close_at_eol,
+            entries: specs[index]
+                .entries
+                .iter()
+                .map(|entry| UdlDelimiterEntryRule {
+                    open: entry.open.clone(),
+                    escape: entry.escape.clone(),
+                    close: entry.close.clone(),
+                    open_at_eol: entry.open_at_eol,
+                    escape_at_eol: entry.escape_at_eol,
+                    close_at_eol: entry.close_at_eol,
+                })
+                .collect(),
             nesting: udl.style_nesting_mask(&format!("DELIMITERS{}", index + 1)),
         });
         let operators1 = udl.operators1();
@@ -1932,6 +1983,8 @@ impl UdlLexerRules {
             multipart_keywords: Vec::new(),
             comment_nesting: udl.style_nesting_mask("COMMENTS"),
             line_comment_nesting: udl.style_nesting_mask("LINE COMMENTS"),
+            comment_line_continue: expand_udl_comment_markers(udl.comment_line_continue()),
+            comment_line_close: expand_udl_comment_markers(udl.comment_line_close()),
         }
     }
 

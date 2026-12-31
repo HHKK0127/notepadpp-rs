@@ -132,11 +132,15 @@ struct UdlNamedAttrs {
 enum UdlCommentMarker {
     /// `00<comment_line>` (edited via `UdlDef::comment_line`).
     Line(String),
-    /// `02<comment_start>` (edited via `UdlDef::comment_start`).
+    /// Upstream `01<continue>` line-comment continuation marker.
+    LineContinue(String),
+    /// Upstream `02<close>` early line-comment closer.
+    LineClose(String),
+    /// Legacy `02<comment_start>` / upstream `03<comment_start>`.
     BlockStart(String),
-    /// `03<comment_end>` (edited via `UdlDef::comment_end`).
+    /// Legacy `03<comment_end>` / upstream `04<comment_end>`.
     BlockEnd(String),
-    /// Any other marker such as `01` or `04-->`, kept verbatim.
+    /// Any other marker (blank codes, legacy `01`/`04`, …), kept verbatim.
     Raw(String),
 }
 
@@ -158,17 +162,41 @@ pub struct UdlDelimiterEntry {
     pub raw: String,
 }
 
+/// One upstream open-entry of a delimiter group (an open code occurrence with
+/// the matching escape/close entries selected by its entry number).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UdlDelimiterEntrySpec {
+    /// Alternative opening tokens for this entry (`((A B))` holds both).
+    pub open: Vec<String>,
+    /// Escape tokens selected for this open entry.
+    pub escape: Vec<String>,
+    /// Close tokens selected for this open entry.
+    pub close: Vec<String>,
+    /// `((EOL ...))` in the open entry opens the delimiter at line end.
+    pub open_at_eol: bool,
+    /// `((EOL ...))` in the escape entry escapes the next line's first char.
+    pub escape_at_eol: bool,
+    /// `((EOL ...))` in the close entry closes the delimiter at line end.
+    pub close_at_eol: bool,
+}
+
 /// Parsed delimiter rule for one of the eight UDL delimiter groups.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UdlDelimiterSpec {
-    /// Opening sequences.
+    /// Opening sequences (flattened across entries for compatibility).
     pub open: Vec<String>,
-    /// Escape sequences (skip the escape and the next character).
+    /// Escape sequences (flattened across entries for compatibility).
     pub escape: Vec<String>,
-    /// Closing sequences.
+    /// Closing sequences (flattened across entries for compatibility).
     pub close: Vec<String>,
+    /// A `((EOL))` marker opens the delimiter at end of line.
+    pub open_at_eol: bool,
+    /// A `((EOL))` marker escapes the first character of the next line.
+    pub escape_at_eol: bool,
     /// A `((EOL))` marker closes the delimiter at end of line.
     pub close_at_eol: bool,
+    /// Per-open-entry rules aligned by upstream open entry index.
+    pub entries: Vec<UdlDelimiterEntrySpec>,
 }
 
 /// Child order/layout of `<Settings>`.
@@ -222,6 +250,11 @@ pub struct UdlXmlExtras {
     keyword_attrs: Vec<UdlNamedAttrs>,
     comments_attrs: Vec<UdlXmlAttr>,
     comments_markers: Vec<UdlCommentMarker>,
+    /// Whether the `<Keywords name="Comments">` codes follow upstream
+    /// `LexUser` numbering (`00`/`01`/`02` line open/continue/close,
+    /// `03`/`04` block open/close) instead of the legacy repository layout
+    /// (`00` line, `02`/`03` block open/close).
+    comments_upstream_codes: bool,
     comments_children: Vec<UdlInlineChild>,
     styles_attrs: Vec<UdlXmlAttr>,
     styles_children: Vec<UdlStylesChild>,
@@ -238,8 +271,13 @@ pub struct UdlDef {
     pub keywords: Vec<(String, String)>,
     /// Line comment opener (`00`), if any.
     pub comment_line: Option<String>,
-    /// Block comment opener (`02`) / closer (`03`), if any.
+    /// Upstream line-comment continuation marker (`01`), if any.
+    pub comment_line_continue: Option<String>,
+    /// Upstream early line-comment closer (`02`), if any.
+    pub comment_line_close: Option<String>,
+    /// Block comment opener (legacy `02` / upstream `03`), if any.
     pub comment_start: Option<String>,
+    /// Block comment closer (legacy `03` / upstream `04`), if any.
     pub comment_end: Option<String>,
     /// Per-token styles (name + colours).
     pub styles: Vec<StyleDef>,
@@ -364,6 +402,7 @@ impl UdlVocabularyForm {
 
         let old_specs = def.delimiter_specs();
         let new_specs = delimiter_specs_from_entries(&delimiters);
+        let delimiters_changed = !delimiter_specs_flat_eq(&old_specs, &new_specs);
         for (class, words) in [
             ("Keywords2", keywords2),
             ("Keywords3", keywords3),
@@ -411,7 +450,7 @@ impl UdlVocabularyForm {
             .collect();
         def.decimal_separator = decimal_separator;
         def.keyword_prefix = keyword_prefix;
-        if new_specs != old_specs {
+        if delimiters_changed {
             // Keep entries outside the modeled `00`..`23` group range intact.
             let extra: Vec<UdlDelimiterEntry> = def
                 .delimiters
@@ -992,34 +1031,24 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
         }
         let base = (group - 1) * 3;
         let mut entries = Vec::new();
-        for token in &slots[0] {
-            entries.push(UdlDelimiterEntry {
-                code: base,
-                raw: encode_delimiter_entry_raw(token),
-            });
-        }
-        for token in &slots[1] {
-            entries.push(UdlDelimiterEntry {
-                code: base + 1,
-                raw: encode_delimiter_entry_raw(token),
-            });
-        }
-        let mut close_at_eol = false;
-        for token in &slots[2] {
-            if token == "EOL" {
-                close_at_eol = true;
-            } else {
+        for (slot, tokens) in slots.iter().enumerate() {
+            let mut at_eol = false;
+            for token in tokens {
+                if token == "EOL" {
+                    at_eol = true;
+                } else {
+                    entries.push(UdlDelimiterEntry {
+                        code: base + slot as u8,
+                        raw: encode_delimiter_entry_raw(token),
+                    });
+                }
+            }
+            if at_eol {
                 entries.push(UdlDelimiterEntry {
-                    code: base + 2,
-                    raw: encode_delimiter_entry_raw(token),
+                    code: base + slot as u8,
+                    raw: "((EOL))".to_string(),
                 });
             }
-        }
-        if close_at_eol {
-            entries.push(UdlDelimiterEntry {
-                code: base + 2,
-                raw: "((EOL))".to_string(),
-            });
         }
         if entries.is_empty() {
             return Err(UdlFieldError::new(
@@ -1070,22 +1099,30 @@ pub fn format_udl_delimiter_groups(entries: &[UdlDelimiterEntry]) -> String {
         if spec.open.is_empty()
             && spec.escape.is_empty()
             && spec.close.is_empty()
+            && !spec.open_at_eol
+            && !spec.escape_at_eol
             && !spec.close_at_eol
         {
             continue;
         }
-        let open = spec
+        let mut open_parts: Vec<String> = spec
             .open
             .iter()
             .map(|token| format_udl_delimiter_token(token))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let escape = spec
+            .collect();
+        if spec.open_at_eol {
+            open_parts.push("EOL".to_string());
+        }
+        let open = open_parts.join(" ");
+        let mut escape_parts: Vec<String> = spec
             .escape
             .iter()
             .map(|token| format_udl_delimiter_token(token))
-            .collect::<Vec<_>>()
-            .join(" ");
+            .collect();
+        if spec.escape_at_eol {
+            escape_parts.push("EOL".to_string());
+        }
+        let escape = escape_parts.join(" ");
         let mut close_parts: Vec<String> = spec
             .close
             .iter()
@@ -1192,6 +1229,20 @@ impl UdlDef {
         self.comment_line.as_deref().map(unescape_model_literal)
     }
 
+    /// Line-comment continuation marker (`01`) with model escapes decoded.
+    pub fn comment_line_continue(&self) -> Option<String> {
+        self.comment_line_continue
+            .as_deref()
+            .map(unescape_model_literal)
+    }
+
+    /// Early line-comment closer (`02`) with model escapes decoded.
+    pub fn comment_line_close(&self) -> Option<String> {
+        self.comment_line_close
+            .as_deref()
+            .map(unescape_model_literal)
+    }
+
     /// Block comment opener as edited by callers (model escapes decoded).
     pub fn comment_start(&self) -> Option<String> {
         self.comment_start.as_deref().map(unescape_model_literal)
@@ -1205,6 +1256,16 @@ impl UdlDef {
     /// Set the line comment marker, re-escaping model marker characters.
     pub fn set_comment_line(&mut self, marker: Option<String>) {
         self.comment_line = marker.map(|value| encode_model_public(&value));
+    }
+
+    /// Set the line-comment continuation marker.
+    pub fn set_comment_line_continue(&mut self, marker: Option<String>) {
+        self.comment_line_continue = marker.map(|value| encode_model_public(&value));
+    }
+
+    /// Set the early line-comment closer marker.
+    pub fn set_comment_line_close(&mut self, marker: Option<String>) {
+        self.comment_line_close = marker.map(|value| encode_model_public(&value));
     }
 
     /// Set the block comment opener, re-escaping model marker characters.
@@ -1349,6 +1410,11 @@ impl UdlDef {
             spec.open = decode_model_token_list(&spec.open);
             spec.escape = decode_model_token_list(&spec.escape);
             spec.close = decode_model_token_list(&spec.close);
+            for entry in &mut spec.entries {
+                entry.open = decode_model_token_list(&entry.open);
+                entry.escape = decode_model_token_list(&entry.escape);
+                entry.close = decode_model_token_list(&entry.close);
+            }
         }
         specs
     }
@@ -1648,8 +1714,11 @@ impl UdlDef {
     }
 
     fn comments_text(&self) -> String {
+        let upstream = self.preserved_xml.comments_upstream_codes;
         let mut tokens: Vec<String> = Vec::new();
         let mut seen_line = false;
+        let mut seen_line_continue = false;
+        let mut seen_line_close = false;
         let mut seen_block_start = false;
         let mut seen_block_end = false;
         for marker in &self.preserved_xml.comments_markers {
@@ -1665,6 +1734,28 @@ impl UdlDef {
                         tokens.push(format!("00{line}"));
                     }
                 }
+                UdlCommentMarker::LineContinue(raw) => {
+                    let Some(cont) = &self.comment_line_continue else {
+                        continue;
+                    };
+                    if seen_line_continue {
+                        tokens.push(raw.clone());
+                    } else {
+                        seen_line_continue = true;
+                        tokens.push(format!("01{cont}"));
+                    }
+                }
+                UdlCommentMarker::LineClose(raw) => {
+                    let Some(close) = &self.comment_line_close else {
+                        continue;
+                    };
+                    if seen_line_close {
+                        tokens.push(raw.clone());
+                    } else {
+                        seen_line_close = true;
+                        tokens.push(format!("02{close}"));
+                    }
+                }
                 UdlCommentMarker::BlockStart(raw) => {
                     let Some(start) = &self.comment_start else {
                         continue;
@@ -1673,7 +1764,8 @@ impl UdlDef {
                         tokens.push(raw.clone());
                     } else {
                         seen_block_start = true;
-                        tokens.push(format!("02{start}"));
+                        let code = if upstream { "03" } else { "02" };
+                        tokens.push(format!("{code}{start}"));
                     }
                 }
                 UdlCommentMarker::BlockEnd(raw) => {
@@ -1684,7 +1776,8 @@ impl UdlDef {
                         tokens.push(raw.clone());
                     } else {
                         seen_block_end = true;
-                        tokens.push(format!("03{end}"));
+                        let code = if upstream { "04" } else { "03" };
+                        tokens.push(format!("{code}{end}"));
                     }
                 }
                 UdlCommentMarker::Raw(raw) => tokens.push(raw.clone()),
@@ -1693,11 +1786,25 @@ impl UdlDef {
         if !seen_line && let Some(line) = &self.comment_line {
             tokens.push(format!("00{line}"));
         }
+        if upstream
+            && !seen_line_continue
+            && let Some(cont) = &self.comment_line_continue
+        {
+            tokens.push(format!("01{cont}"));
+        }
+        if upstream
+            && !seen_line_close
+            && let Some(close) = &self.comment_line_close
+        {
+            tokens.push(format!("02{close}"));
+        }
+        let start_code = if upstream { "03" } else { "02" };
+        let end_code = if upstream { "04" } else { "03" };
         if !seen_block_start && let Some(start) = &self.comment_start {
-            tokens.push(format!("02{start}"));
+            tokens.push(format!("{start_code}{start}"));
         }
         if !seen_block_end && let Some(end) = &self.comment_end {
-            tokens.push(format!("03{end}"));
+            tokens.push(format!("{end_code}{end}"));
         }
         tokens.join(" ")
     }
@@ -3455,6 +3562,8 @@ impl<'a> UdlParser<'a> {
                 } else {
                     // Canonical layout wins over any earlier legacy copy.
                     def.comment_line = None;
+                    def.comment_line_continue = None;
+                    def.comment_line_close = None;
                     def.comment_start = None;
                     def.comment_end = None;
                     def.preserved_xml.comments_attrs = attrs;
@@ -3831,26 +3940,88 @@ fn delimiter_entry_tokens(raw: &str) -> Vec<String> {
     }
 }
 
-fn delimiter_specs_from_entries(entries: &[UdlDelimiterEntry]) -> [UdlDelimiterSpec; 8] {
-    let mut specs: [UdlDelimiterSpec; 8] = std::array::from_fn(|_| UdlDelimiterSpec::default());
+pub(crate) fn is_udl_eol_token(token: &str) -> bool {
+    matches!(token, "EOL" | "\n" | "\r" | "\r\n")
+}
+
+/// Expand one delimiter slot of a group into upstream entry order. An entry
+/// whose value only contains `EOL` attaches to the preceding entry so form
+/// formatting (`... EOL`) round-trips the same entry pairing.
+fn delimiter_slot_entries(
+    entries: &[UdlDelimiterEntry],
+    group: usize,
+    slot: u8,
+) -> Vec<(Vec<String>, bool)> {
+    let mut out: Vec<(Vec<String>, bool)> = Vec::new();
     for entry in entries {
-        let group = (entry.code / 3) as usize;
-        if group >= specs.len() {
+        if (entry.code / 3) as usize != group || entry.code % 3 != slot {
             continue;
         }
-        let tokens = delimiter_entry_tokens(&entry.raw);
-        match entry.code % 3 {
-            0 => specs[group].open.extend(tokens),
-            1 => specs[group].escape.extend(tokens),
-            _ => {
-                for token in tokens {
-                    if matches!(token.as_str(), "EOL" | "\n" | "\r" | "\r\n") {
-                        specs[group].close_at_eol = true;
-                    } else if !token.is_empty() {
-                        specs[group].close.push(token);
-                    }
-                }
+        let mut tokens = Vec::new();
+        let mut at_eol = false;
+        for token in delimiter_entry_tokens(&entry.raw) {
+            if is_udl_eol_token(&token) {
+                at_eol = true;
+            } else if !token.is_empty() {
+                tokens.push(token);
             }
+        }
+        if tokens.is_empty() && at_eol {
+            if let Some(last) = out.last_mut() {
+                last.1 = true;
+            } else {
+                out.push((Vec::new(), true));
+            }
+        } else {
+            out.push((tokens, at_eol));
+        }
+    }
+    out
+}
+
+/// Compare the flat delimiter form fields used by `UdlVocabularyForm`.
+/// Per-open-entry pairing in `entries` is intentionally ignored so an
+/// unchanged form keeps the original XML entries intact.
+fn delimiter_specs_flat_eq(left: &[UdlDelimiterSpec; 8], right: &[UdlDelimiterSpec; 8]) -> bool {
+    left.iter().zip(right).all(|(a, b)| {
+        a.open == b.open
+            && a.escape == b.escape
+            && a.close == b.close
+            && a.open_at_eol == b.open_at_eol
+            && a.escape_at_eol == b.escape_at_eol
+            && a.close_at_eol == b.close_at_eol
+    })
+}
+
+fn delimiter_specs_from_entries(entries: &[UdlDelimiterEntry]) -> [UdlDelimiterSpec; 8] {
+    let mut specs: [UdlDelimiterSpec; 8] = std::array::from_fn(|_| UdlDelimiterSpec::default());
+    for (group, spec) in specs.iter_mut().enumerate() {
+        let opens = delimiter_slot_entries(entries, group, 0);
+        let escapes = delimiter_slot_entries(entries, group, 1);
+        let closes = delimiter_slot_entries(entries, group, 2);
+        for (tokens, at_eol) in &opens {
+            spec.open.extend(tokens.clone());
+            spec.open_at_eol |= *at_eol;
+        }
+        for (tokens, at_eol) in &escapes {
+            spec.escape.extend(tokens.clone());
+            spec.escape_at_eol |= *at_eol;
+        }
+        for (tokens, at_eol) in &closes {
+            spec.close.extend(tokens.clone());
+            spec.close_at_eol |= *at_eol;
+        }
+        for (index, (open, open_at_eol)) in opens.iter().enumerate() {
+            let escape = escapes.get(index).or_else(|| escapes.first());
+            let close = closes.get(index).or_else(|| closes.first());
+            spec.entries.push(UdlDelimiterEntrySpec {
+                open: open.clone(),
+                escape: escape.map(|(tokens, _)| tokens.clone()).unwrap_or_default(),
+                close: close.map(|(tokens, _)| tokens.clone()).unwrap_or_default(),
+                open_at_eol: *open_at_eol,
+                escape_at_eol: escape.is_some_and(|(_, at_eol)| *at_eol),
+                close_at_eol: close.is_some_and(|(_, at_eol)| *at_eol),
+            });
         }
     }
     specs
@@ -3869,11 +4040,100 @@ pub fn parse_extensions(raw: &str) -> Vec<String> {
     out
 }
 
-/// Parse the `Comments` list: `00<line> 01<end> 02<block-start> 03<block-end>`.
-/// Returns the token layout so unmodeled codes (`01`, `04` …) are preserved.
+fn is_udl_eol_comment_marker(marker: &str) -> bool {
+    if is_udl_eol_token(marker) {
+        return true;
+    }
+    let Some(inner) = marker
+        .strip_prefix("((")
+        .and_then(|rest| rest.strip_suffix("))"))
+    else {
+        return false;
+    };
+    let mut tokens = inner.split_whitespace().peekable();
+    tokens.peek().is_some() && tokens.all(is_udl_eol_token)
+}
+
+/// Whether a legacy block-comment pair looks like mirrored delimiters
+/// (`/* */`, `<< >>`, `<!-- -->`, …). Used only to disambiguate the
+/// overlapping legacy (`02`/`03`) and upstream (`03`/`04`) comment codes.
+fn is_udl_mirrored_comment_pair(open: &str, close: &str) -> bool {
+    if (open == "<!--" && close == "-->") || (open == "(*" && close == "*)") {
+        return true;
+    }
+    let open_chars: Vec<char> = open.chars().collect();
+    let close_chars: Vec<char> = close.chars().collect();
+    if open_chars.len() != close_chars.len() || open_chars.is_empty() {
+        return false;
+    }
+    open_chars
+        .iter()
+        .zip(close_chars.iter().rev())
+        .all(|(a, b)| match a {
+            '(' => *b == ')',
+            ')' => *b == '(',
+            '[' => *b == ']',
+            ']' => *b == '[',
+            '{' => *b == '}',
+            '}' => *b == '{',
+            '<' => *b == '>',
+            '>' => *b == '<',
+            other => other == b,
+        })
+}
+
+/// Decide how to interpret comment codes. Standard upstream files always emit
+/// bare `01`/`02` placeholders, `02((EOL))` line closers or non-empty `01`
+/// continuation markers; those unambiguously use upstream numbering. A
+/// non-empty `03`/`04` pair is treated as upstream unless `02`/`03` form a
+/// mirrored legacy block pair (which keeps existing legacy files intact).
+fn comments_use_upstream_codes(text: &str) -> bool {
+    let mut upstream = false;
+    let mut open_02: Option<&str> = None;
+    let mut open_03: Option<&str> = None;
+    let mut open_04: Option<&str> = None;
+    for entry in text.split_whitespace() {
+        if !entry.is_char_boundary(2) {
+            continue;
+        }
+        let (code, marker) = entry.split_at(2);
+        let marker = marker.trim();
+        match code {
+            "01" if !marker.is_empty() => upstream = true,
+            "02" => {
+                if marker.is_empty() || is_udl_eol_comment_marker(marker) {
+                    upstream = true;
+                } else if open_02.is_none() {
+                    open_02 = Some(marker);
+                }
+            }
+            "03" if !marker.is_empty() && open_03.is_none() => open_03 = Some(marker),
+            "04" if !marker.is_empty() && open_04.is_none() => open_04 = Some(marker),
+            _ => {}
+        }
+    }
+    if upstream {
+        return true;
+    }
+    if let (Some(open03), Some(_), Some(open02)) = (open_03, open_04, open_02) {
+        return !is_udl_mirrored_comment_pair(open02, open03);
+    }
+    open_03.is_some() && open_04.is_some()
+}
+
+/// Parse the `Comments` list. Legacy code layout is `00` line, `02` block
+/// start, `03` block end; unambiguous upstream layout is `00`/`01`/`02` line
+/// open/continue/close and `03`/`04` block open/close. Returns the token
+/// layout so blank and unmodeled codes are preserved.
 fn parse_comments_into(def: &mut UdlDef, text: &str) -> Vec<UdlCommentMarker> {
+    let upstream = comments_use_upstream_codes(text);
+    def.preserved_xml.comments_upstream_codes = upstream;
+    def.comment_line_continue = None;
+    def.comment_line_close = None;
     let mut markers = Vec::new();
     let mut first_line = true;
+    let mut first_line_continue = true;
+    let mut first_line_close = true;
     let mut first_block_start = true;
     let mut first_block_end = true;
     for entry in text.split_whitespace() {
@@ -3885,6 +4145,47 @@ fn parse_comments_into(def: &mut UdlDef, text: &str) -> Vec<UdlCommentMarker> {
         }
         let (code, marker) = entry.split_at(2);
         let marker = marker.trim();
+        if upstream {
+            match code {
+                "00" if !marker.is_empty() => {
+                    if first_line {
+                        def.comment_line = Some(marker.to_string());
+                        first_line = false;
+                    }
+                    markers.push(UdlCommentMarker::Line(entry.to_string()));
+                }
+                "01" if !marker.is_empty() => {
+                    if first_line_continue {
+                        def.comment_line_continue = Some(marker.to_string());
+                        first_line_continue = false;
+                    }
+                    markers.push(UdlCommentMarker::LineContinue(entry.to_string()));
+                }
+                "02" if !marker.is_empty() => {
+                    if first_line_close {
+                        def.comment_line_close = Some(marker.to_string());
+                        first_line_close = false;
+                    }
+                    markers.push(UdlCommentMarker::LineClose(entry.to_string()));
+                }
+                "03" if !marker.is_empty() => {
+                    if first_block_start {
+                        def.comment_start = Some(marker.to_string());
+                        first_block_start = false;
+                    }
+                    markers.push(UdlCommentMarker::BlockStart(entry.to_string()));
+                }
+                "04" if !marker.is_empty() => {
+                    if first_block_end {
+                        def.comment_end = Some(marker.to_string());
+                        first_block_end = false;
+                    }
+                    markers.push(UdlCommentMarker::BlockEnd(entry.to_string()));
+                }
+                _ => markers.push(UdlCommentMarker::Raw(entry.to_string())),
+            }
+            continue;
+        }
         match code {
             "00" if !marker.is_empty() => {
                 if first_line {
@@ -6889,5 +7190,108 @@ mod tests {
         assert_eq!(patterns[2].parts, vec!["three", "four"]);
         assert_eq!(patterns[3].parts, vec!["x", "y"]);
         assert_eq!(patterns[4].parts, vec!["plain"]);
+    }
+
+    #[test]
+    fn upstream_comment_codes_parse_roundtrip_and_edit() {
+        let xml = r#"<NotepadPlus><UserLang name="UpComments" ext="upc">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01\ 02((EOL)) 03&lt;!-- 04--&gt;</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_line_continue.as_deref(), Some("\\"));
+        assert_eq!(def.comment_line_close.as_deref(), Some("((EOL))"));
+        assert_eq!(def.comment_start.as_deref(), Some("<!--"));
+        assert_eq!(def.comment_end.as_deref(), Some("-->"));
+        assert!(def.preserved_xml.comments_upstream_codes);
+        let xml_out = def.to_xml();
+        assert!(
+            xml_out.contains("00# 01\\ 02((EOL)) 03&lt;!-- 04--&gt;"),
+            "{xml_out}"
+        );
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("#"));
+        assert_eq!(reparsed.comment_line_continue().as_deref(), Some("\\"));
+        assert_eq!(reparsed.comment_line_close().as_deref(), Some("((EOL))"));
+        assert_eq!(reparsed.comment_start.as_deref(), Some("<!--"));
+        assert_eq!(reparsed.comment_end.as_deref(), Some("-->"));
+        assert!(reparsed.preserved_xml.comments_upstream_codes);
+        assert_eq!(reparsed.to_xml(), xml_out);
+
+        def.comment_line = Some("//".to_string());
+        def.comment_line_continue = Some("\\".to_string());
+        def.comment_line_close = Some("END".to_string());
+        def.comment_start = Some("<#".to_string());
+        def.comment_end = Some("#>".to_string());
+        let edited = def.to_xml();
+        assert!(
+            edited.contains("00// 01\\ 02END 03&lt;# 04#&gt;"),
+            "{edited}"
+        );
+        let reparsed = UdlDef::parse_strict(&edited).unwrap().remove(0);
+        assert_eq!(reparsed.comment_line().as_deref(), Some("//"));
+        assert_eq!(reparsed.comment_line_continue().as_deref(), Some("\\"));
+        assert_eq!(reparsed.comment_line_close().as_deref(), Some("END"));
+        assert_eq!(reparsed.comment_start.as_deref(), Some("<#"));
+        assert_eq!(reparsed.comment_end.as_deref(), Some("#>"));
+        assert_eq!(reparsed.to_xml(), edited);
+    }
+
+    #[test]
+    fn delimiter_entries_align_per_open_and_parse_slot_eol() {
+        let xml = r#"<NotepadPlus><UserLang name="Entries" ext="ent">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 00{ 01\ 02] 02} 03((EOL &lt;)) 05&gt; 06[ 07((EOL \)) 08]</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].entries.len(), 2);
+        assert_eq!(specs[0].entries[0].open, vec!["["]);
+        assert_eq!(specs[0].entries[0].close, vec!["]"]);
+        assert_eq!(specs[0].entries[1].open, vec!["{"]);
+        assert_eq!(specs[0].entries[1].close, vec!["}"]);
+        // Missing per-entry escape falls back to the first escape entry.
+        assert_eq!(specs[0].entries[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].entries[1].escape, vec!["\\"]);
+        // EOL in open/escape slots is parsed as a flag, not a literal token.
+        assert!(specs[1].open_at_eol);
+        assert_eq!(specs[1].entries[0].open, vec!["<"]);
+        assert_eq!(specs[1].entries[0].close, vec![">"]);
+        assert!(specs[2].escape_at_eol);
+        assert_eq!(specs[2].entries[0].open, vec!["["]);
+        assert_eq!(specs[2].entries[0].escape, vec!["\\"]);
+        assert_eq!(specs[2].entries[0].close, vec!["]"]);
+
+        // The flat compatibility fields remain available for callers/forms.
+        assert_eq!(specs[0].open, vec!["[", "{"]);
+        assert_eq!(specs[0].close, vec!["]", "}"]);
+        assert_eq!(specs[2].escape, vec!["\\"]);
+
+        // A form round-trip preserves single-entry slot EOL flags.
+        let mut roundtrip = def.clone();
+        let form = UdlVocabularyForm::from_def(&def);
+        assert!(form.delimiters.contains("EOL"), "{}", form.delimiters);
+        form.apply_to(&mut roundtrip).unwrap();
+        assert_eq!(roundtrip.delimiter_specs(), specs);
+    }
+
+    #[test]
+    fn ambiguous_legacy_comment_codes_stay_legacy() {
+        let xml = r#"<NotepadPlus><UserLang name="LegacyAmb" ext="lga">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01 02/* 03*/ 04--&gt;</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        assert!(!def.preserved_xml.comments_upstream_codes);
+        assert_eq!(def.comment_line.as_deref(), Some("#"));
+        assert_eq!(def.comment_start.as_deref(), Some("/*"));
+        assert_eq!(def.comment_end.as_deref(), Some("*/"));
+        assert_eq!(def.comment_line_continue, None);
+        assert_eq!(def.comment_line_close, None);
+        assert!(def.to_xml().contains("00# 01 02/* 03*/ 04--&gt;"));
     }
 }

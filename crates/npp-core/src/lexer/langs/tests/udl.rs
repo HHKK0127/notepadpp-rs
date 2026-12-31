@@ -706,3 +706,169 @@ fn udl_unconfigured_numbers_operators_and_quotes_use_generic_fallback() {
         "{texts:?}"
     );
 }
+
+#[test]
+fn udl_delimiter_per_open_entry_close_and_eol_slots() {
+    let xml = r#"<NotepadPlus><UserLang name="EntryClose" ext="ecs">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 00{ 01\ 02] 02}</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    // Each open entry uses its own close: `[` closes only on `]`, `{` only on `}`.
+    let (tokens, state) = lexer.tokenize_line("[a}", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1), "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::Delimiter(1) && token.end == 3),
+        "{tokens:?}"
+    );
+    let (tokens, state) = lexer.tokenize_line("b]", state);
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|token| token.kind == TokenKind::Delimiter(1))
+    );
+    let (_, state) = lexer.tokenize_line("{a}", LexState::default());
+    assert_eq!(state.udl_delimiter, None);
+    // Missing per-entry escape falls back to the first escape entry.
+    let (_, state) = lexer.tokenize_line("{a\\}b}", LexState::default());
+    assert_eq!(state.udl_delimiter, None);
+
+    // `((EOL <))` in the open slot opens the delimiter at line end.
+    let xml = r#"<NotepadPlus><UserLang name="EolOpen" ext="eol">
+            <KeywordLists>
+                <Keywords name="Delimiters">03((EOL &lt;)) 05&gt;</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (tokens, state) = lexer.tokenize_line("plain", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+    assert!(!tokens.iter().any(|t| t.kind == TokenKind::Delimiter(2)));
+    let (tokens, state) = lexer.tokenize_line("body>tail", state);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(2) && t.end == 5),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 5),
+        "{tokens:?}"
+    );
+    // The EOL alternative also matches at the end of a line that ended in code.
+    assert_eq!(state.udl_delimiter, Some(2));
+
+    // `((EOL \))` in the escape slot skips the first character of the next line.
+    let xml = r#"<NotepadPlus><UserLang name="EolEscape" ext="eoe">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 01((EOL \)) 02]</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (_, state) = lexer.tokenize_line("[keep", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1));
+    assert!(state.udl_skip_next_char);
+    let (tokens, state) = lexer.tokenize_line("]tail", state);
+    assert_eq!(state.udl_delimiter, Some(1));
+    assert!(
+        tokens.iter().all(|t| t.kind == TokenKind::Delimiter(1)),
+        "{tokens:?}"
+    );
+    assert!(!tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+    let (_, state) = lexer.tokenize_line("z]", state);
+    assert_eq!(state.udl_delimiter, None);
+}
+
+#[test]
+fn udl_upstream_comments_continue_and_close_early() {
+    let xml = r#"<NotepadPlus><UserLang name="UpComments" ext="upc">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01\ 02! 03&lt;!-- 04--&gt;</Keywords>
+                <Keywords name="Keywords1">code tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    assert_eq!(def.comment_line_continue().as_deref(), Some("\\"));
+    assert_eq!(def.comment_line_close().as_deref(), Some("!"));
+    let lexer = Lexer::for_udl(&def);
+
+    // Upstream `03`/`04` block comments work.
+    let line = "<!-- block --> tail";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert!(!state.in_block_comment);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Comment && t.start == 0 && t.end == 14),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+
+    // `01` continues a line comment to the next line.
+    let line = "x # note \\";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::CommentLine && t.start == 2),
+        "{tokens:?}"
+    );
+    let line = "next comment ! tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::CommentLine)
+            .map(|t| &line[t.start..t.end])
+            .collect::<Vec<_>>(),
+        vec!["next comment !"]
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| { t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail" }),
+        "{tokens:?}"
+    );
+    assert!(
+        !state
+            .udl_frames
+            .iter()
+            .any(|f| matches!(f, UdlNestedFrame::LineComment))
+    );
+
+    // `02` closes a line comment early within the same line.
+    let line = "#note! tail";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(state.udl_frames.len(), 0);
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|t| t.kind == TokenKind::CommentLine)
+            .map(|t| &line[t.start..t.end])
+            .collect::<Vec<_>>(),
+        vec!["#note!"]
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| { t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail" }),
+        "{tokens:?}"
+    );
+}

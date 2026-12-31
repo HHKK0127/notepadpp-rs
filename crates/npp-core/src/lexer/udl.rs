@@ -8,10 +8,7 @@
 //! closed. Numbers follow LexUser's `IsNumber` state machine (including
 //! negative prefixes, extras/suffix combinations and boundary checks).
 
-use super::code::{
-    match_udl_delimiter_open, match_udl_multipart_keyword, match_udl_token, scan_number,
-    scan_udl_suffix,
-};
+use super::code::{match_udl_multipart_keyword, match_udl_token, scan_number, scan_udl_suffix};
 use super::*;
 
 /// Upstream LexUser `IsNumber` scanner for UDL numeric literals.
@@ -31,28 +28,18 @@ impl Lexer {
         // `udl_delimiter` / `in_block_comment` fields.
         if state.udl_frames.is_empty() {
             if let Some(group) = state.udl_delimiter {
-                state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+                state
+                    .udl_frames
+                    .push(UdlNestedFrame::Delimiter { group, entry: 0 });
             }
             if state.in_block_comment {
                 state.udl_frames.push(UdlNestedFrame::Comment);
             }
         }
 
-        if n == 0 {
-            if let Some(UdlNestedFrame::Delimiter(group)) = state.udl_frames.last().copied()
-                && rules
-                    .delimiters
-                    .get((group as usize).saturating_sub(1))
-                    .is_some_and(|rule| rule.close_at_eol)
-            {
-                state.udl_frames.pop();
-            }
-            self.sync_udl_state(&mut state);
-            return (Vec::new(), state);
-        }
-
         let mut tokens = Vec::new();
         let mut i = 0usize;
+        let skip_next_char = std::mem::take(&mut state.udl_skip_next_char);
         // Continue a C-like string/char literal opened on a previous line.
         if let Some(quote) = state.in_string {
             let (end, closed) = self.scan_string_body(&chars, 0, quote, false);
@@ -67,28 +54,50 @@ impl Lexer {
                 state.in_string = None;
             }
         }
+        // An upstream `((EOL ...))` escape entry at the previous EOL skips
+        // exactly one character at the start of this line.
+        if i == 0 && skip_next_char && n > 0 {
+            match state.udl_frames.last().copied() {
+                Some(UdlNestedFrame::Delimiter { group, .. }) => {
+                    push_udl_token(&mut tokens, 0, 1, TokenKind::Delimiter(group));
+                    i = 1;
+                }
+                Some(UdlNestedFrame::Comment) => {
+                    push_udl_token(&mut tokens, 0, 1, TokenKind::Comment);
+                    i = 1;
+                }
+                Some(UdlNestedFrame::LineComment) => {
+                    push_udl_token(&mut tokens, 0, 1, TokenKind::CommentLine);
+                    i = 1;
+                }
+                None => {}
+            }
+        }
         while i < n {
             let Some(frame) = state.udl_frames.last().copied() else {
                 i = self.step_udl_code(&chars, i, rules, &mut state, &mut tokens);
                 continue;
             };
             match frame {
-                UdlNestedFrame::Delimiter(group) => {
-                    let Some(rule) = rules.delimiters.get((group as usize).saturating_sub(1))
-                    else {
+                UdlNestedFrame::Delimiter { group, entry } => {
+                    let Some((rule, entry_rule)) = udl_frame_entry(rules, group, entry) else {
                         state.udl_frames.pop();
                         continue;
                     };
                     let kind = TokenKind::Delimiter(group);
                     // First, check escape sequence (skip escape + one char).
-                    if let Some(len) = match_udl_token(&rule.escape, &chars, i, self.case_ignored) {
+                    if let Some(len) =
+                        match_udl_token(&entry_rule.escape, &chars, i, self.case_ignored)
+                    {
                         let end = (i + len + 1).min(n);
                         push_udl_token(&mut tokens, i, end, kind);
                         i = end;
                         continue;
                     }
-                    // Second, check end of the current delimiter.
-                    if let Some(len) = match_udl_token(&rule.close, &chars, i, self.case_ignored) {
+                    // Second, check end of the current delimiter entry.
+                    if let Some(len) =
+                        match_udl_token(&entry_rule.close, &chars, i, self.case_ignored)
+                    {
                         let end = (i + len).min(n);
                         push_udl_token(&mut tokens, i, end, kind);
                         state.udl_frames.pop();
@@ -141,6 +150,15 @@ impl Lexer {
                 }
                 UdlNestedFrame::LineComment => {
                     let kind = TokenKind::CommentLine;
+                    if let Some(len) =
+                        match_udl_token(&rules.comment_line_close, &chars, i, self.case_ignored)
+                    {
+                        let end = (i + len).min(n);
+                        push_udl_token(&mut tokens, i, end, kind);
+                        state.udl_frames.pop();
+                        i = end;
+                        continue;
+                    }
                     if let Some(len) = self.udl_nested_step(
                         &chars,
                         i,
@@ -160,23 +178,65 @@ impl Lexer {
         }
 
         // Line comments end at end of line, together with anything nested in
-        // them. Delimiters configured with `((EOL))` close at line end too.
+        // them, unless an upstream line-continuation marker ends the line.
+        let mut continued_line_comment = false;
         if let Some(pos) = state
             .udl_frames
             .iter()
             .position(|frame| matches!(frame, UdlNestedFrame::LineComment))
         {
-            state.udl_frames.truncate(pos);
-        }
-        while let Some(UdlNestedFrame::Delimiter(group)) = state.udl_frames.last().copied() {
-            if rules
-                .delimiters
-                .get((group as usize).saturating_sub(1))
-                .is_some_and(|rule| rule.close_at_eol)
+            let top_line_comment = pos + 1 == state.udl_frames.len();
+            if top_line_comment
+                && udl_line_comment_continues(
+                    &chars,
+                    &rules.comment_line_continue,
+                    self.case_ignored,
+                )
             {
-                state.udl_frames.pop();
+                continued_line_comment = true;
             } else {
+                state.udl_frames.truncate(pos);
+            }
+        }
+        if !continued_line_comment {
+            // Delimiters configured with `((EOL))` close at line end, or
+            // escape the first character of the next line.
+            let mut closed_at_eol = false;
+            while let Some(UdlNestedFrame::Delimiter { group, entry }) =
+                state.udl_frames.last().copied()
+            {
+                let Some((_, entry_rule)) = udl_frame_entry(rules, group, entry) else {
+                    state.udl_frames.pop();
+                    continue;
+                };
+                if entry_rule.escape_at_eol {
+                    state.udl_skip_next_char = true;
+                    break;
+                }
+                if entry_rule.close_at_eol {
+                    state.udl_frames.pop();
+                    closed_at_eol = true;
+                    continue;
+                }
                 break;
+            }
+            if !closed_at_eol {
+                let (can_open, allowed_mask) = match state.udl_frames.last().copied() {
+                    None => (true, None),
+                    Some(UdlNestedFrame::Comment) => {
+                        let mask = rules.comment_nesting;
+                        (mask & 0xff != 0, Some(mask))
+                    }
+                    _ => (false, None),
+                };
+                if can_open
+                    && let Some((group, entry)) = find_udl_eol_open(&rules.delimiters, allowed_mask)
+                {
+                    state.udl_frames.push(UdlNestedFrame::Delimiter {
+                        group: (group + 1) as u8,
+                        entry,
+                    });
+                }
             }
         }
         self.sync_udl_state(&mut state);
@@ -185,7 +245,7 @@ impl Lexer {
 
     fn sync_udl_state(&self, state: &mut LexState) {
         state.udl_delimiter = state.udl_frames.iter().rev().find_map(|frame| match frame {
-            UdlNestedFrame::Delimiter(group) => Some(*group),
+            UdlNestedFrame::Delimiter { group, .. } => Some(*group),
             _ => None,
         });
         state.in_block_comment = state
@@ -238,14 +298,21 @@ impl Lexer {
             state.udl_frames.push(UdlNestedFrame::LineComment);
             return end;
         }
-        // Delimiter open (longest matching group).
-        if let Some((index, len)) =
-            match_udl_delimiter_open(chars, i, &rules.delimiters, self.case_ignored)
+        // Delimiter open (longest matching entry across all groups).
+        if let Some((index, entry, len)) =
+            match_udl_delimiter_open_entry(chars, i, &rules.delimiters, self.case_ignored, None)
         {
             let end = (i + len).min(n);
             let group = (index + 1) as u8;
+            let close_at_eol = rules.delimiters[index]
+                .entry(entry)
+                .is_some_and(|rule| rule.close_at_eol);
             push_udl_token(tokens, i, end, TokenKind::Delimiter(group));
-            state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+            if !(end >= n && close_at_eol) {
+                state
+                    .udl_frames
+                    .push(UdlNestedFrame::Delimiter { group, entry });
+            }
             return end;
         }
 
@@ -334,23 +401,20 @@ impl Lexer {
             return None;
         }
 
-        // Nested delimiter open (longest matching enabled group).
-        let mut best: Option<(usize, usize)> = None;
-        for (index, rule) in rules.delimiters.iter().enumerate() {
-            if mask & udl_delimiter_mask(index) == 0 || rule.is_empty() {
-                continue;
-            }
-            if let Some(len) = match_udl_token(&rule.open, chars, pos, self.case_ignored)
-                && best.is_none_or(|(_, best_len)| len > best_len)
-            {
-                best = Some((index, len));
-            }
-        }
-        if let Some((index, len)) = best {
+        // Nested delimiter open (longest matching enabled entry).
+        if let Some((index, entry, len)) = match_udl_delimiter_open_entry(
+            chars,
+            pos,
+            &rules.delimiters,
+            self.case_ignored,
+            Some(mask),
+        ) {
             let end = (pos + len).min(n);
             let group = (index + 1) as u8;
             push_udl_token(tokens, pos, end, TokenKind::Delimiter(group));
-            state.udl_frames.push(UdlNestedFrame::Delimiter(group));
+            state
+                .udl_frames
+                .push(UdlNestedFrame::Delimiter { group, entry });
             return Some(end - pos);
         }
 
@@ -807,8 +871,90 @@ impl Lexer {
                 return true;
             }
         }
-        rules.delimiters.iter().any(|rule| starts(&rule.close))
+        rules.delimiters.iter().any(|rule| {
+            rule.entries
+                .iter()
+                .any(|entry| entry.close.iter().any(|token| token.starts_with(ch)))
+        })
     }
+}
+
+fn match_udl_delimiter_open_entry(
+    chars: &[char],
+    pos: usize,
+    delimiters: &[UdlDelimiterRule; 8],
+    ignore_case: bool,
+    allowed_mask: Option<u32>,
+) -> Option<(usize, usize, usize)> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (index, rule) in delimiters.iter().enumerate() {
+        if allowed_mask.is_some_and(|mask| mask & udl_delimiter_mask(index) == 0) {
+            continue;
+        }
+        if rule.is_empty() {
+            continue;
+        }
+        for (entry_index, entry) in rule.entries.iter().enumerate() {
+            if let Some(len) = match_udl_token(&entry.open, chars, pos, ignore_case)
+                && best.is_none_or(|(_, _, best_len)| len > best_len)
+            {
+                best = Some((index, entry_index, len));
+            }
+        }
+    }
+    best
+}
+
+fn find_udl_eol_open(
+    delimiters: &[UdlDelimiterRule; 8],
+    allowed_mask: Option<u32>,
+) -> Option<(usize, usize)> {
+    for (index, rule) in delimiters.iter().enumerate() {
+        if allowed_mask.is_some_and(|mask| mask & udl_delimiter_mask(index) == 0) {
+            continue;
+        }
+        for (entry_index, entry) in rule.entries.iter().enumerate() {
+            if entry.open_at_eol {
+                return Some((index, entry_index));
+            }
+        }
+    }
+    None
+}
+
+fn udl_frame_entry(
+    rules: &UdlLexerRules,
+    group: u8,
+    entry: usize,
+) -> Option<(&UdlDelimiterRule, &UdlDelimiterEntryRule)> {
+    let index = (group as usize).checked_sub(1)?;
+    let rule = rules.delimiters.get(index)?;
+    let entry_rule = rule.entry(entry)?;
+    Some((rule, entry_rule))
+}
+
+fn udl_line_comment_continues(chars: &[char], markers: &[String], ignore_case: bool) -> bool {
+    let end = if chars.last() == Some(&'\r') {
+        chars.len().saturating_sub(1)
+    } else {
+        chars.len()
+    };
+    markers.iter().any(|marker| {
+        let needle: Vec<char> = marker.chars().collect();
+        if needle.is_empty() || needle.len() > end {
+            return false;
+        }
+        chars[end - needle.len()..end]
+            .iter()
+            .zip(&needle)
+            .all(|(actual, expected)| {
+                if ignore_case {
+                    actual.eq_ignore_ascii_case(expected)
+                } else {
+                    actual == expected
+                }
+            })
+    })
 }
 
 fn is_udl_number_whitespace(ch: char) -> bool {
