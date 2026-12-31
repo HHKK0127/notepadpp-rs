@@ -9,6 +9,7 @@
 //!
 //! All offsets in this module are UTF-8 byte offsets into the searched text.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use fancy_regex::{Captures, Regex, RegexBuilder, RegexInput};
@@ -416,7 +417,7 @@ fn normalize_boost_group(
 /// Normalize the Boost.Regex ECMAScript syntax that Notepad++ accepts but
 /// `fancy-regex` rejects or interprets with a different meaning. Constructs
 /// already supported with the same semantics are passed through unchanged.
-fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
+fn normalize_boost_regex_core(pattern: &str) -> Result<String, FindError> {
     if !pattern.contains('\\') && !pattern.contains("(?") {
         return Ok(pattern.to_owned());
     }
@@ -915,14 +916,1148 @@ fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
     Ok(out)
 }
 
-fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> {
+/// Mapping from Boost's logical capture numbers (where branch reset `(?|...)`
+/// alternatives reuse the same numbers) to `fancy-regex`'s physical capture
+/// numbers, plus the same mapping for named captures.
+#[derive(Debug, Clone, Default)]
+struct BranchResetCaptureMap {
+    logical_to_physical: Vec<Vec<usize>>,
+    name_to_physical: HashMap<String, Vec<usize>>,
+}
+
+/// Whether `pattern` contains an actual branch reset group outside character
+/// classes, `\Q...\E` quotes and `(?#...)` comments.
+fn pattern_has_branch_reset(pattern: &str) -> bool {
+    if !pattern.contains("(?|") {
+        return false;
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut class_depth = 0usize;
+    let mut class_first = false;
+    while i < pattern.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= pattern.len() {
+                break;
+            }
+            let esc = bytes[i + 1];
+            if class_depth > 0 {
+                class_first = false;
+                i += 2;
+                continue;
+            }
+            if esc == b'Q' {
+                let mut j = i + 2;
+                while j < pattern.len() {
+                    let ch = pattern[j..].chars().next().unwrap();
+                    if ch == '\\' {
+                        if j + 1 >= pattern.len() {
+                            j = pattern.len();
+                            break;
+                        }
+                        let next = pattern[j + 1..].chars().next().unwrap();
+                        if next == 'E' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    } else {
+                        j += ch.len_utf8();
+                    }
+                }
+                i = j;
+                continue;
+            }
+            if !esc.is_ascii() {
+                i += 1;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            class_depth += 1;
+            class_first = true;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if class_depth > 0 {
+                if class_first {
+                    class_first = false;
+                } else {
+                    class_depth -= 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if class_depth > 0 {
+            if class_first && b == b'^' {
+                i += 1;
+                continue;
+            }
+            class_first = false;
+            let ch = pattern[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if pattern[i..].starts_with("(?#") {
+            let mut j = i + 3;
+            while j < pattern.len() {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(pattern.len());
+                } else if bytes[j] == b')' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if pattern[i..].starts_with("(?|") {
+            return true;
+        }
+        let ch = pattern[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
+/// Whether the quantifier at the start of `rest` can execute its atom more
+/// than once. Returns `false` for optional/fixed-zero-or-one quantifiers.
+fn quantifier_repeats(rest: &str) -> bool {
+    let bytes = rest.as_bytes();
+    match bytes.first() {
+        Some(b'*') | Some(b'+') => true,
+        Some(b'?') => false,
+        Some(b'{') => {
+            let mut j = 1usize;
+            let min_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let min = if j > min_start {
+                rest[min_start..j].parse::<usize>().ok()
+            } else {
+                None
+            };
+            if j < bytes.len() && bytes[j] == b'}' {
+                return min.is_some_and(|m| m > 1);
+            }
+            if j < bytes.len() && bytes[j] == b',' {
+                j += 1;
+                let max_start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'}' {
+                    if j == max_start {
+                        return true;
+                    }
+                    return rest[max_start..j].parse::<usize>().map_or(true, |m| m > 1);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Length of a Boost recursion/subroutine extension at the start of `rest`
+/// (`(?R)`, `(?N)`, `(?+N)`, `(?-N)`, `(?&name)`), if any.
+fn boost_recursion_ext_len(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if rest.starts_with("(?R)") {
+        return Some(4);
+    }
+    if bytes.starts_with(b"(?+") || bytes.starts_with(b"(?-") {
+        let mut j = 3usize;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > 3 && bytes.get(j) == Some(&b')') {
+            return Some(j + 1);
+        }
+    }
+    if bytes.starts_with(b"(?") && bytes.get(2).is_some_and(|b| b.is_ascii_digit()) {
+        let mut j = 2usize;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b')') {
+            return Some(j + 1);
+        }
+    }
+    if let Some(after) = rest.strip_prefix("(?&")
+        && let Some(close) = after.find(')')
+    {
+        let name = &after[..close];
+        if !name.is_empty() && !name.contains('(') {
+            return Some(3 + close + 1);
+        }
+    }
+    None
+}
+
+enum BranchResetFrame {
+    Group {
+        contains_branch_reset: bool,
+    },
+    ConditionExpr {
+        contains_branch_reset: bool,
+    },
+    BranchReset {
+        base_logical: usize,
+        max_logical: usize,
+        snapshot_active: HashMap<usize, Vec<usize>>,
+        accumulated: HashMap<usize, Vec<usize>>,
+    },
+}
+
+struct BranchResetRewriter<'a> {
+    pattern: &'a str,
+    bytes: &'a [u8],
+    out: String,
+    logical_count: usize,
+    physical_count: usize,
+    active: HashMap<usize, Vec<usize>>,
+    names: HashMap<String, Vec<usize>>,
+    names_in_branch_reset: HashSet<String>,
+    frames: Vec<BranchResetFrame>,
+    has_branch_reset: bool,
+    has_recursion: bool,
+    class_depth: usize,
+    class_first: bool,
+}
+
+impl<'a> BranchResetRewriter<'a> {
+    fn new(pattern: &'a str) -> Self {
+        Self {
+            pattern,
+            bytes: pattern.as_bytes(),
+            out: String::with_capacity(pattern.len()),
+            logical_count: 0,
+            physical_count: 0,
+            active: HashMap::new(),
+            names: HashMap::new(),
+            names_in_branch_reset: HashSet::new(),
+            frames: Vec::new(),
+            has_branch_reset: false,
+            has_recursion: false,
+            class_depth: 0,
+            class_first: false,
+        }
+    }
+
+    fn in_branch_reset(&self) -> bool {
+        self.frames
+            .iter()
+            .any(|frame| matches!(frame, BranchResetFrame::BranchReset { .. }))
+    }
+
+    fn mark_parent_contains_branch_reset(&mut self) {
+        if let Some(frame) = self.frames.last_mut() {
+            match frame {
+                BranchResetFrame::Group {
+                    contains_branch_reset,
+                }
+                | BranchResetFrame::ConditionExpr {
+                    contains_branch_reset,
+                } => *contains_branch_reset = true,
+                BranchResetFrame::BranchReset { .. } => {}
+            }
+        }
+    }
+
+    fn register_capture(&mut self, name: Option<&str>) -> Result<(), FindError> {
+        self.logical_count += 1;
+        self.physical_count += 1;
+        let logical = self.logical_count;
+        let physical = self.physical_count;
+        self.active.insert(logical, vec![physical]);
+        if let Some(name) = name {
+            let entry = self.names.entry(name.to_string()).or_default();
+            if let Some(other) = entry.iter().find(|&&existing| existing != logical) {
+                return Err(FindError::InvalidRegex(format!(
+                    "capture group name '{name}' is reused for group {other} and group {logical} across a branch reset group"
+                )));
+            }
+            if !entry.contains(&logical) {
+                entry.push(logical);
+            }
+            if self.in_branch_reset() {
+                self.names_in_branch_reset.insert(name.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn physicals_for_logical(&self, logical: usize) -> Vec<usize> {
+        self.active.get(&logical).cloned().unwrap_or_default()
+    }
+
+    fn physicals_for_name(&self, name: &str) -> Vec<usize> {
+        let mut physicals = Vec::new();
+        if let Some(logicals) = self.names.get(name) {
+            for logical in logicals {
+                if let Some(list) = self.active.get(logical) {
+                    for &physical in list {
+                        if !physicals.contains(&physical) {
+                            physicals.push(physical);
+                        }
+                    }
+                }
+            }
+        }
+        physicals
+    }
+
+    fn format_backref(&self, physicals: &[usize]) -> String {
+        if physicals.len() == 1 {
+            return format!("\\k<{}>", physicals[0]);
+        }
+        let mut out = String::from("(?:");
+        for (index, physical) in physicals.iter().enumerate() {
+            if index > 0 {
+                out.push('|');
+            }
+            out.push_str(&format!("\\k<{physical}>"));
+        }
+        out.push(')');
+        out
+    }
+
+    /// Rewrite an absolute numeric backreference to `logical` if its physical
+    /// group list differs from the identity `[logical]`. Returns `None` when
+    /// the original spelling is still valid and can be left for the core
+    /// normalizer.
+    fn rewrite_absolute_backref(&self, logical: usize) -> Option<String> {
+        let physicals = self.physicals_for_logical(logical);
+        if physicals.is_empty() {
+            return None;
+        }
+        if physicals.len() == 1 && physicals[0] == logical {
+            return None;
+        }
+        Some(self.format_backref(&physicals))
+    }
+
+    fn rewrite_relative_backref(&self, offset: usize) -> Result<String, FindError> {
+        let logical = boost_relative_backref_target(self.logical_count, offset)?;
+        let physicals = self.physicals_for_logical(logical);
+        if physicals.is_empty() {
+            return Err(FindError::InvalidRegex(format!(
+                "relative backreference refers to group {logical}, which is not available here"
+            )));
+        }
+        Ok(self.format_backref(&physicals))
+    }
+
+    fn check_no_repeat_after(&self, mut pos: usize, what: &str) -> Result<(), FindError> {
+        loop {
+            if pos < self.bytes.len() {
+                let ch = self.pattern[pos..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    pos += ch.len_utf8();
+                    continue;
+                }
+            }
+            if self.pattern[pos..].starts_with("(?#") {
+                let mut j = pos + 3;
+                while j < self.bytes.len() {
+                    if self.bytes[j] == b'\\' {
+                        j = (j + 2).min(self.bytes.len());
+                    } else if self.bytes[j] == b')' {
+                        j += 1;
+                        break;
+                    } else {
+                        j += 1;
+                    }
+                }
+                pos = j;
+                continue;
+            }
+            break;
+        }
+        if quantifier_repeats(&self.pattern[pos..]) {
+            return Err(FindError::InvalidRegex(format!(
+                "{what} is repeated; branch reset groups (?|...) are only supported when matched at most once"
+            )));
+        }
+        Ok(())
+    }
+
+    fn copy_quoted_sequence(&mut self, start: usize) -> usize {
+        let mut j = start + 2;
+        while j < self.pattern.len() {
+            let ch = self.pattern[j..].chars().next().unwrap();
+            if ch == '\\' {
+                if j + 1 >= self.pattern.len() {
+                    j = self.pattern.len();
+                    break;
+                }
+                let next = self.pattern[j + 1..].chars().next().unwrap();
+                if next == 'E' {
+                    j += 2;
+                    break;
+                }
+                j += 1;
+            } else {
+                j += ch.len_utf8();
+            }
+        }
+        j
+    }
+
+    fn scan_g_escape(&mut self, start: usize) -> Result<usize, FindError> {
+        let bytes = self.bytes;
+        if start + 2 < self.pattern.len() && bytes[start + 2].is_ascii_digit() {
+            let mut j = start + 2;
+            while j < self.pattern.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits = &self.pattern[start + 2..j];
+            if let Ok(logical) = digits.parse::<usize>()
+                && let Some(replacement) = self.rewrite_absolute_backref(logical)
+            {
+                self.out.push_str(&replacement);
+            } else {
+                self.out.push_str(&self.pattern[start..j]);
+            }
+            return Ok(j);
+        }
+        if start + 2 < self.pattern.len() && bytes[start + 2] == b'-' {
+            let mut j = start + 3;
+            while j < self.pattern.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start + 3 {
+                let digits = &self.pattern[start + 3..j];
+                let offset = digits.parse::<usize>().map_err(|_| {
+                    FindError::InvalidRegex(format!(
+                        "relative backreference offset -{digits} is out of range"
+                    ))
+                })?;
+                let replacement = self.rewrite_relative_backref(offset)?;
+                self.out.push_str(&replacement);
+                return Ok(j);
+            }
+        }
+        if start + 2 < self.pattern.len() && matches!(bytes[start + 2], b'{' | b'<' | b'\'') {
+            let open = bytes[start + 2];
+            let close = match open {
+                b'{' => b'}',
+                b'<' => b'>',
+                _ => b'\'',
+            };
+            if let Some(rel) = self.pattern[start + 3..].find(close as char) {
+                let close_idx = start + 3 + rel;
+                let content = &self.pattern[start + 3..close_idx];
+                if !content.is_empty()
+                    && content.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(logical) = content.parse::<usize>()
+                {
+                    if let Some(replacement) = self.rewrite_absolute_backref(logical) {
+                        self.out.push_str(&replacement);
+                    } else {
+                        self.out.push_str(&self.pattern[start..=close_idx]);
+                    }
+                    return Ok(close_idx + 1);
+                }
+                let relative = content.len() > 1
+                    && content.starts_with('-')
+                    && content[1..].bytes().all(|b| b.is_ascii_digit());
+                if relative {
+                    let digits = &content[1..];
+                    let offset = digits.parse::<usize>().map_err(|_| {
+                        FindError::InvalidRegex(format!(
+                            "relative backreference offset -{digits} is out of range"
+                        ))
+                    })?;
+                    let replacement = self.rewrite_relative_backref(offset)?;
+                    self.out.push_str(&replacement);
+                    return Ok(close_idx + 1);
+                }
+                if !content.is_empty() && self.names_in_branch_reset.contains(content) {
+                    let physicals = self.physicals_for_name(content);
+                    if !physicals.is_empty() {
+                        self.out.push_str(&self.format_backref(&physicals));
+                        return Ok(close_idx + 1);
+                    }
+                }
+                self.out.push_str(&self.pattern[start..=close_idx]);
+                return Ok(close_idx + 1);
+            }
+        }
+        self.out.push('\\');
+        self.out.push('g');
+        Ok(start + 2)
+    }
+
+    fn scan_k_escape(&mut self, start: usize) -> Result<usize, FindError> {
+        let bytes = self.bytes;
+        if start + 2 < self.pattern.len() && bytes[start + 2] == b'-' {
+            let mut j = start + 3;
+            while j < self.pattern.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start + 3 {
+                let digits = &self.pattern[start + 3..j];
+                let offset = digits.parse::<usize>().map_err(|_| {
+                    FindError::InvalidRegex(format!(
+                        "relative backreference offset -{digits} is out of range"
+                    ))
+                })?;
+                let replacement = self.rewrite_relative_backref(offset)?;
+                self.out.push_str(&replacement);
+                return Ok(j);
+            }
+        }
+        if start + 2 < self.pattern.len() && matches!(bytes[start + 2], b'{' | b'<' | b'\'') {
+            let open = bytes[start + 2];
+            let close = match open {
+                b'{' => b'}',
+                b'<' => b'>',
+                _ => b'\'',
+            };
+            if let Some(rel) = self.pattern[start + 3..].find(close as char) {
+                let close_idx = start + 3 + rel;
+                let content = &self.pattern[start + 3..close_idx];
+                let relative = content.len() > 1
+                    && content.starts_with('-')
+                    && content[1..].bytes().all(|b| b.is_ascii_digit());
+                if relative {
+                    let digits = &content[1..];
+                    let offset = digits.parse::<usize>().map_err(|_| {
+                        FindError::InvalidRegex(format!(
+                            "relative backreference offset -{digits} is out of range"
+                        ))
+                    })?;
+                    let replacement = self.rewrite_relative_backref(offset)?;
+                    self.out.push_str(&replacement);
+                    return Ok(close_idx + 1);
+                }
+                if !content.is_empty()
+                    && content.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(logical) = content.parse::<usize>()
+                {
+                    if let Some(replacement) = self.rewrite_absolute_backref(logical) {
+                        self.out.push_str(&replacement);
+                    } else {
+                        self.out.push_str(&self.pattern[start..=close_idx]);
+                    }
+                    return Ok(close_idx + 1);
+                }
+                if !content.is_empty() && self.names_in_branch_reset.contains(content) {
+                    let physicals = self.physicals_for_name(content);
+                    if !physicals.is_empty() {
+                        self.out.push_str(&self.format_backref(&physicals));
+                        return Ok(close_idx + 1);
+                    }
+                }
+                self.out.push_str(&self.pattern[start..=close_idx]);
+                return Ok(close_idx + 1);
+            }
+        }
+        self.out.push('\\');
+        self.out.push('k');
+        Ok(start + 2)
+    }
+
+    fn scan_escape(&mut self, start: usize) -> Result<usize, FindError> {
+        if start + 1 >= self.pattern.len() {
+            self.out.push('\\');
+            return Ok(start + 1);
+        }
+        let bytes = self.bytes;
+        let esc = bytes[start + 1];
+        if !esc.is_ascii() {
+            self.out.push('\\');
+            return Ok(start + 1);
+        }
+        match esc {
+            b'Q' => {
+                let end = self.copy_quoted_sequence(start);
+                self.out.push_str(&self.pattern[start..end]);
+                Ok(end)
+            }
+            b'g' => self.scan_g_escape(start),
+            b'k' => self.scan_k_escape(start),
+            b'1'..=b'9' => {
+                let mut j = start + 1;
+                while j < self.pattern.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let digits = &self.pattern[start + 1..j];
+                if let Ok(logical) = digits.parse::<usize>()
+                    && let Some(replacement) = self.rewrite_absolute_backref(logical)
+                {
+                    self.out.push_str(&replacement);
+                    return Ok(j);
+                }
+                self.out.push_str(&self.pattern[start..j]);
+                Ok(j)
+            }
+            b'c' => {
+                let end = if start + 2 < self.pattern.len() && bytes[start + 2].is_ascii() {
+                    start + 3
+                } else {
+                    start + 2
+                };
+                self.out.push_str(&self.pattern[start..end]);
+                Ok(end)
+            }
+            b'p' | b'P' | b'N' | b'x' | b'u' | b'U' => {
+                if start + 2 < self.pattern.len()
+                    && bytes[start + 2] == b'{'
+                    && let Some(rel) = self.pattern[start + 3..].find('}')
+                {
+                    let end = start + 3 + rel + 1;
+                    self.out.push_str(&self.pattern[start..end]);
+                    return Ok(end);
+                }
+                self.out.push_str(&self.pattern[start..start + 2]);
+                Ok(start + 2)
+            }
+            _ => {
+                self.out.push_str(&self.pattern[start..start + 2]);
+                Ok(start + 2)
+            }
+        }
+    }
+
+    fn handle_named_capture(
+        &mut self,
+        start: usize,
+        name_offset: usize,
+        delimiter: char,
+    ) -> Result<usize, FindError> {
+        let name_start = start + name_offset;
+        let Some(rel) = self.pattern[name_start..].find(delimiter) else {
+            return Err(FindError::InvalidRegex(
+                "unterminated named capture group".to_string(),
+            ));
+        };
+        let close = name_start + rel;
+        let name = &self.pattern[name_start..close];
+        if name.is_empty() {
+            return Err(FindError::InvalidRegex(
+                "empty capture group name".to_string(),
+            ));
+        }
+        let inside = self.in_branch_reset();
+        self.register_capture(Some(name))?;
+        self.frames.push(BranchResetFrame::Group {
+            contains_branch_reset: false,
+        });
+        if inside {
+            // Branch-reset named groups are turned into plain numbered groups so
+            // fancy-regex cannot resolve duplicate names to a single branch.
+            self.out.push('(');
+        } else {
+            self.out.push_str(&self.pattern[start..=close]);
+        }
+        Ok(close + 1)
+    }
+
+    fn handle_named_backref_extension(&mut self, start: usize) -> Result<usize, FindError> {
+        let name_start = start + 4;
+        let Some(rel) = self.pattern[name_start..].find(')') else {
+            return Err(FindError::InvalidRegex(
+                "unterminated (?P=name) backreference".to_string(),
+            ));
+        };
+        let close = name_start + rel;
+        let name = &self.pattern[name_start..close];
+        if self.names_in_branch_reset.contains(name) {
+            let physicals = self.physicals_for_name(name);
+            if !physicals.is_empty() {
+                self.out.push_str(&self.format_backref(&physicals));
+                return Ok(close + 1);
+            }
+        }
+        self.out.push_str(&self.pattern[start..=close]);
+        Ok(close + 1)
+    }
+
+    fn handle_conditional(&mut self, start: usize) -> Result<usize, FindError> {
+        let target_start = start + 3;
+        if target_start >= self.pattern.len() {
+            return Err(FindError::InvalidRegex(
+                "unterminated conditional group".to_string(),
+            ));
+        }
+        if self.pattern[start..].starts_with("(?(R") {
+            let next = self.bytes.get(start + 4).copied();
+            if matches!(next, Some(b')' | b'&')) || next.is_some_and(|b| b.is_ascii_digit()) {
+                return Err(FindError::InvalidRegex(
+                    "recursive conditions (?(R...)) are not supported".to_string(),
+                ));
+            }
+        }
+        let first = self.pattern[target_start..].chars().next().unwrap();
+        if first == '\'' || first == '<' {
+            let close_quote = if first == '\'' { '\'' } else { '>' };
+            let after_open = target_start + 1;
+            let Some(rel) = self.pattern[after_open..].find(close_quote) else {
+                return Err(FindError::InvalidRegex(
+                    "unterminated conditional group name".to_string(),
+                ));
+            };
+            let close_q = after_open + rel;
+            if !self.pattern[close_q + 1..].starts_with(')') {
+                return Err(FindError::InvalidRegex(
+                    "malformed conditional group target".to_string(),
+                ));
+            }
+            let name = &self.pattern[after_open..close_q];
+            let end = close_q + 2;
+            let mut rewritten = None;
+            if self.names_in_branch_reset.contains(name) {
+                let physicals = self.physicals_for_name(name);
+                if physicals.len() == 1 {
+                    rewritten = Some(physicals[0].to_string());
+                } else if physicals.len() > 1 {
+                    return Err(FindError::InvalidRegex(format!(
+                        "conditional on branch reset group '{name}' with multiple capture slots is not supported"
+                    )));
+                }
+            }
+            if let Some(physical) = rewritten {
+                self.out.push_str("(?(");
+                self.out.push_str(&physical);
+                self.out.push(')');
+            } else {
+                self.out.push_str(&self.pattern[start..end]);
+            }
+            self.frames.push(BranchResetFrame::Group {
+                contains_branch_reset: false,
+            });
+            return Ok(end);
+        }
+        if first == '+' || first == '-' || first.is_ascii_digit() {
+            let mut j = target_start;
+            let sign = match self.bytes[j] {
+                b'+' => {
+                    j += 1;
+                    Some(b'+')
+                }
+                b'-' => {
+                    j += 1;
+                    Some(b'-')
+                }
+                _ => None,
+            };
+            let digits_start = j;
+            while j < self.pattern.len() && self.bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start && self.bytes.get(j) == Some(&b')') {
+                let digits = &self.pattern[digits_start..j];
+                let amount = digits.parse::<usize>().map_err(|_| {
+                    FindError::InvalidRegex(format!(
+                        "conditional group reference {digits} is out of range"
+                    ))
+                })?;
+                let logical_i128 = match sign {
+                    Some(b'+') => self.logical_count as i128 + amount as i128,
+                    Some(b'-') => self.logical_count as i128 + 1 - amount as i128,
+                    _ => amount as i128,
+                };
+                let logical = usize::try_from(logical_i128)
+                    .ok()
+                    .filter(|&v| v > 0)
+                    .ok_or_else(|| {
+                        FindError::InvalidRegex(
+                            "conditional group reference is out of range".to_string(),
+                        )
+                    })?;
+                let end = j + 1;
+                let physicals = self.physicals_for_logical(logical);
+                if physicals.is_empty() {
+                    return Err(FindError::InvalidRegex(format!(
+                        "conditional group reference {logical} cannot be resolved with branch reset groups"
+                    )));
+                }
+                if physicals.len() > 1 {
+                    return Err(FindError::InvalidRegex(format!(
+                        "conditional on branch reset group {logical} with multiple capture slots is not supported"
+                    )));
+                }
+                let physical = physicals[0];
+                if sign.is_none() && physical == logical {
+                    self.out.push_str(&self.pattern[start..end]);
+                } else {
+                    self.out.push_str("(?(");
+                    self.out.push_str(&physical.to_string());
+                    self.out.push(')');
+                }
+                self.frames.push(BranchResetFrame::Group {
+                    contains_branch_reset: false,
+                });
+                return Ok(end);
+            }
+        }
+        // Condition is an arbitrary expression such as `(?((?=...))...)`.
+        self.out.push_str("(?(");
+        self.frames.push(BranchResetFrame::Group {
+            contains_branch_reset: false,
+        });
+        self.frames.push(BranchResetFrame::ConditionExpr {
+            contains_branch_reset: false,
+        });
+        Ok(target_start)
+    }
+
+    fn handle_open_paren(&mut self, start: usize) -> Result<usize, FindError> {
+        if start + 1 >= self.pattern.len() {
+            self.out.push('(');
+            return Ok(start + 1);
+        }
+        if self.bytes[start + 1] != b'?' {
+            self.register_capture(None)?;
+            self.frames.push(BranchResetFrame::Group {
+                contains_branch_reset: false,
+            });
+            self.out.push('(');
+            return Ok(start + 1);
+        }
+        let rest = &self.pattern[start..];
+        if rest.starts_with("(?#") {
+            let mut j = start + 3;
+            while j < self.pattern.len() {
+                if self.bytes[j] == b'\\' {
+                    j = (j + 2).min(self.pattern.len());
+                } else if self.bytes[j] == b')' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            self.out.push_str(&self.pattern[start..j]);
+            return Ok(j);
+        }
+        if rest.starts_with("(?|") {
+            self.has_branch_reset = true;
+            self.frames.push(BranchResetFrame::BranchReset {
+                base_logical: self.logical_count,
+                max_logical: 0,
+                snapshot_active: self.active.clone(),
+                accumulated: HashMap::new(),
+            });
+            self.out.push_str("(?:");
+            return Ok(start + 3);
+        }
+        if rest.starts_with("(?(") {
+            return self.handle_conditional(start);
+        }
+        if rest.starts_with("(?P<") {
+            return self.handle_named_capture(start, 4, '>');
+        }
+        if rest.starts_with("(?P=") {
+            return self.handle_named_backref_extension(start);
+        }
+        if rest.starts_with("(?P>") {
+            self.has_recursion = true;
+            let Some(rel) = self.pattern[start + 4..].find(')') else {
+                return Err(FindError::InvalidRegex(
+                    "unterminated subroutine call".to_string(),
+                ));
+            };
+            let end = start + 4 + rel + 1;
+            self.out.push_str(&self.pattern[start..end]);
+            return Ok(end);
+        }
+        if rest.starts_with("(?'") {
+            return self.handle_named_capture(start, 3, '\'');
+        }
+        if rest.starts_with("(?<") && !rest.starts_with("(?<=") && !rest.starts_with("(?<!") {
+            return self.handle_named_capture(start, 3, '>');
+        }
+        if let Some(len) = boost_recursion_ext_len(rest) {
+            self.has_recursion = true;
+            self.out.push_str(&self.pattern[start..start + len]);
+            return Ok(start + len);
+        }
+        self.frames.push(BranchResetFrame::Group {
+            contains_branch_reset: false,
+        });
+        self.out.push('(');
+        Ok(start + 1)
+    }
+
+    fn handle_close_paren(&mut self, start: usize) -> Result<usize, FindError> {
+        match self.frames.pop() {
+            Some(BranchResetFrame::ConditionExpr {
+                contains_branch_reset,
+            }) => {
+                self.out.push(')');
+                if contains_branch_reset {
+                    self.mark_parent_contains_branch_reset();
+                }
+            }
+            Some(BranchResetFrame::Group {
+                contains_branch_reset,
+            }) => {
+                self.out.push(')');
+                let next = start + 1;
+                if contains_branch_reset {
+                    self.check_no_repeat_after(next, "a group containing a branch reset")?;
+                    self.mark_parent_contains_branch_reset();
+                }
+            }
+            Some(BranchResetFrame::BranchReset {
+                base_logical,
+                mut max_logical,
+                snapshot_active,
+                mut accumulated,
+            }) => {
+                let current = self.logical_count.saturating_sub(base_logical);
+                if current > max_logical {
+                    max_logical = current;
+                }
+                for (logical, physicals) in &self.active {
+                    if *logical > base_logical {
+                        let entry = accumulated.entry(*logical).or_default();
+                        for &physical in physicals {
+                            if !entry.contains(&physical) {
+                                entry.push(physical);
+                            }
+                        }
+                    }
+                }
+                self.logical_count = base_logical + max_logical;
+                self.active = snapshot_active;
+                for (logical, physicals) in accumulated {
+                    if logical > base_logical {
+                        self.active.insert(logical, physicals);
+                    }
+                }
+                self.out.push(')');
+                let next = start + 1;
+                self.check_no_repeat_after(next, "a branch reset group")?;
+                self.mark_parent_contains_branch_reset();
+            }
+            None => {
+                self.out.push(')');
+            }
+        }
+        Ok(start + 1)
+    }
+
+    fn handle_alt_bar(&mut self, start: usize) -> Result<usize, FindError> {
+        let base = match self.frames.last() {
+            Some(BranchResetFrame::BranchReset { base_logical, .. }) => *base_logical,
+            _ => {
+                self.out.push('|');
+                return Ok(start + 1);
+            }
+        };
+        let current = self.logical_count.saturating_sub(base);
+        let branch_entries: Vec<(usize, Vec<usize>)> = self
+            .active
+            .iter()
+            .filter(|(logical, _)| **logical > base)
+            .map(|(logical, physicals)| (*logical, physicals.clone()))
+            .collect();
+        let snapshot = match self.frames.last_mut() {
+            Some(BranchResetFrame::BranchReset {
+                max_logical,
+                snapshot_active,
+                accumulated,
+                ..
+            }) => {
+                if current > *max_logical {
+                    *max_logical = current;
+                }
+                for (logical, physicals) in branch_entries {
+                    let entry = accumulated.entry(logical).or_default();
+                    for physical in physicals {
+                        if !entry.contains(&physical) {
+                            entry.push(physical);
+                        }
+                    }
+                }
+                snapshot_active.clone()
+            }
+            _ => unreachable!(),
+        };
+        self.active = snapshot;
+        self.logical_count = base;
+        self.out.push('|');
+        Ok(start + 1)
+    }
+
+    fn rewrite(mut self) -> Result<(String, BranchResetCaptureMap), FindError> {
+        let mut i = 0usize;
+        while i < self.pattern.len() {
+            let b = self.bytes[i];
+            if self.class_depth > 0 {
+                if b == b'[' {
+                    self.class_depth += 1;
+                    self.class_first = true;
+                    self.out.push('[');
+                    i += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    if i + 1 >= self.pattern.len() {
+                        self.out.push('\\');
+                        i += 1;
+                        continue;
+                    }
+                    let esc = self.bytes[i + 1];
+                    if esc.is_ascii()
+                        && matches!(esc, b'p' | b'P' | b'N' | b'x' | b'u' | b'U')
+                        && i + 2 < self.pattern.len()
+                        && self.bytes[i + 2] == b'{'
+                        && let Some(rel) = self.pattern[i + 3..].find('}')
+                    {
+                        let end = i + 3 + rel + 1;
+                        self.out.push_str(&self.pattern[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    if esc.is_ascii() && esc == b'c' && i + 2 < self.pattern.len() {
+                        self.out.push_str(&self.pattern[i..i + 3]);
+                        i += 3;
+                        self.class_first = false;
+                        continue;
+                    }
+                    self.out.push_str(&self.pattern[i..i + 2]);
+                    i += 2;
+                    self.class_first = false;
+                    continue;
+                }
+                if b == b']' {
+                    if self.class_first {
+                        self.out.push(']');
+                        self.class_first = false;
+                        i += 1;
+                        continue;
+                    }
+                    self.class_depth -= 1;
+                    self.out.push(']');
+                    i += 1;
+                    continue;
+                }
+                if self.class_first && b == b'^' {
+                    self.out.push('^');
+                    i += 1;
+                    continue;
+                }
+                self.class_first = false;
+                let ch = self.pattern[i..].chars().next().unwrap();
+                self.out.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            if b == b'\\' {
+                i = self.scan_escape(i)?;
+                continue;
+            }
+            if b == b'[' {
+                self.class_depth += 1;
+                self.class_first = true;
+                self.out.push('[');
+                i += 1;
+                continue;
+            }
+            if b == b']' {
+                self.out.push(']');
+                i += 1;
+                continue;
+            }
+            if b == b'(' {
+                i = self.handle_open_paren(i)?;
+                continue;
+            }
+            if b == b')' {
+                i = self.handle_close_paren(i)?;
+                continue;
+            }
+            if b == b'|' {
+                i = self.handle_alt_bar(i)?;
+                continue;
+            }
+            let ch = self.pattern[i..].chars().next().unwrap();
+            self.out.push(ch);
+            i += ch.len_utf8();
+        }
+        if self.has_branch_reset && self.has_recursion {
+            return Err(FindError::InvalidRegex(
+                "branch reset groups (?|...) cannot be combined with recursion or subroutine calls"
+                    .to_string(),
+            ));
+        }
+        let mut logical_to_physical = vec![Vec::new(); self.logical_count + 1];
+        for (logical, slot) in logical_to_physical.iter_mut().enumerate().skip(1) {
+            if let Some(physicals) = self.active.get(&logical) {
+                *slot = physicals.clone();
+            }
+        }
+        let mut name_to_physical = HashMap::new();
+        for (name, logicals) in &self.names {
+            let mut physicals = Vec::new();
+            for logical in logicals {
+                if let Some(list) = self.active.get(logical) {
+                    for &physical in list {
+                        if !physicals.contains(&physical) {
+                            physicals.push(physical);
+                        }
+                    }
+                }
+            }
+            name_to_physical.insert(name.clone(), physicals);
+        }
+        Ok((
+            self.out,
+            BranchResetCaptureMap {
+                logical_to_physical,
+                name_to_physical,
+            },
+        ))
+    }
+}
+
+fn normalize_boost_regex_with_map(
+    pattern: &str,
+) -> Result<(String, Option<BranchResetCaptureMap>), FindError> {
+    if pattern_has_branch_reset(pattern) {
+        let (rewritten, map) = BranchResetRewriter::new(pattern).rewrite()?;
+        let normalized = normalize_boost_regex_core(&rewritten)?;
+        Ok((normalized, Some(map)))
+    } else {
+        Ok((normalize_boost_regex_core(pattern)?, None))
+    }
+}
+
+/// Normalize Boost.Regex syntax for `fancy-regex` (see
+/// [`normalize_boost_regex_core`] and the branch reset translation in
+/// [`normalize_boost_regex_with_map`]).
+#[cfg(test)]
+fn normalize_boost_regex(pattern: &str) -> Result<String, FindError> {
+    normalize_boost_regex_with_map(pattern).map(|(pattern, _)| pattern)
+}
+
+struct CompiledSearchRegex {
+    regex: Regex,
+    capture_map: Option<BranchResetCaptureMap>,
+}
+
+fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<CompiledSearchRegex, FindError> {
     if pattern.is_empty() {
         return Err(FindError::EmptyPattern);
     }
-    let body = if opts.regex {
-        normalize_boost_regex(pattern)?
+    let (body, capture_map) = if opts.regex {
+        normalize_boost_regex_with_map(pattern)?
     } else {
-        regex::escape(pattern)
+        (regex::escape(pattern), None)
     };
     // `fancy-regex` delegates plain patterns to its `regex-automata` fast
     // path and switches to a backtracking engine for look-around,
@@ -933,11 +2068,12 @@ fn build_regex(pattern: &str, opts: &SearchOptions) -> Result<Regex, FindError> 
     // Unicode word boundaries that don't match between CJK characters (they
     // are all word characters).  Instead, [`is_whole_word_match`] is applied
     // after the regex match to do a character-class boundary check.
-    RegexBuilder::new(&body)
+    let regex = RegexBuilder::new(&body)
         .case_insensitive(!opts.match_case)
         .multi_line(true)
         .build()
-        .map_err(|e| FindError::InvalidRegex(e.to_string()))
+        .map_err(|e| FindError::InvalidRegex(e.to_string()))?;
+    Ok(CompiledSearchRegex { regex, capture_map })
 }
 
 fn regex_runtime_error(err: fancy_regex::Error) -> FindError {
@@ -974,7 +2110,45 @@ fn find_cap_ref(replacement: &str) -> Option<(&str, usize)> {
 /// Expand `$0` / `$1` / `$name` / `${name}` / `$$` in `replacement` using
 /// `captures`, matching the replacement semantics of the old `regex`-crate
 /// implementation (in particular, `$1円` is group 1 followed by `円`).
-fn expand_captures(captures: &Captures<'_, str>, replacement: &str, dst: &mut String) {
+fn lookup_capture<'t>(
+    captures: &Captures<'t, str>,
+    capture_map: Option<&BranchResetCaptureMap>,
+    name: &str,
+) -> Option<&'t str> {
+    if let Ok(index) = name.parse::<usize>() {
+        if index == 0 {
+            return captures.get(0).map(|m| m.as_str());
+        }
+        if let Some(map) = capture_map {
+            let physicals = map.logical_to_physical.get(index)?;
+            for &physical in physicals {
+                if let Some(m) = captures.get(physical) {
+                    return Some(m.as_str());
+                }
+            }
+            return None;
+        }
+        return captures.get(index).map(|m| m.as_str());
+    }
+    if let Some(map) = capture_map
+        && let Some(physicals) = map.name_to_physical.get(name)
+    {
+        for &physical in physicals {
+            if let Some(m) = captures.get(physical) {
+                return Some(m.as_str());
+            }
+        }
+        return None;
+    }
+    captures.name(name).map(|m| m.as_str())
+}
+
+fn expand_captures(
+    captures: &Captures<'_, str>,
+    capture_map: Option<&BranchResetCaptureMap>,
+    replacement: &str,
+    dst: &mut String,
+) {
     let mut rest = replacement;
     while !rest.is_empty() {
         let Some(dollar) = rest.find('$') else {
@@ -990,13 +2164,8 @@ fn expand_captures(captures: &Captures<'_, str>, replacement: &str, dst: &mut St
         }
         match find_cap_ref(rest) {
             Some((name, end)) => {
-                let found = if let Ok(index) = name.parse::<usize>() {
-                    captures.get(index)
-                } else {
-                    captures.name(name)
-                };
-                if let Some(m) = found {
-                    dst.push_str(m.as_str());
+                if let Some(text) = lookup_capture(captures, capture_map, name) {
+                    dst.push_str(text);
                 }
                 rest = &rest[end..];
             }
@@ -1744,10 +2913,10 @@ pub fn find_all(
         }
         return Ok(folded_matches(haystack, pattern, opts, range));
     }
-    let re = build_regex(pattern, opts)?;
+    let compiled = build_regex(pattern, opts)?;
     let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
     let mut out = Vec::new();
-    for item in re.find_iter_input(input) {
+    for item in compiled.regex.find_iter_input(input) {
         let m = item.map_err(regex_runtime_error)?;
         let start = m.start();
         let end = m.end();
@@ -1778,10 +2947,10 @@ pub fn find_next(
         }
         folded_matches(haystack, pattern, opts, range)
     } else {
-        let re = build_regex(pattern, opts)?;
+        let compiled = build_regex(pattern, opts)?;
         let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
         let mut out = Vec::new();
-        for item in re.find_iter_input(input) {
+        for item in compiled.regex.find_iter_input(input) {
             let m = item.map_err(regex_runtime_error)?;
             let start = m.start();
             let end = m.end();
@@ -1858,13 +3027,13 @@ pub fn replace_all(
         out.push_str(&haystack[hi..]);
         return Ok((out, count));
     }
-    let re = build_regex(pattern, opts)?;
+    let compiled = build_regex(pattern, opts)?;
     let input = RegexInput::new(&haystack[..hi]).range(lo..hi);
     let mut replaced = String::with_capacity(hi - lo);
     let mut last = lo;
     let mut count = 0usize;
     if opts.regex {
-        for item in re.captures_iter_input(input) {
+        for item in compiled.regex.captures_iter_input(input) {
             let caps = item.map_err(regex_runtime_error)?;
             let Some(m) = caps.get(0) else {
                 continue;
@@ -1875,12 +3044,17 @@ pub fn replace_all(
             }
             let start = last.max(start);
             replaced.push_str(&haystack[last..start]);
-            expand_captures(&caps, replacement, &mut replaced);
+            expand_captures(
+                &caps,
+                compiled.capture_map.as_ref(),
+                replacement,
+                &mut replaced,
+            );
             last = end.max(start);
             count += 1;
         }
     } else {
-        for item in re.find_iter_input(input) {
+        for item in compiled.regex.find_iter_input(input) {
             let m = item.map_err(regex_runtime_error)?;
             let (start, end) = (m.start(), m.end());
             if opts.whole_word && !is_whole_word_match(haystack, start, end) {
@@ -2406,12 +3580,7 @@ mod tests {
     fn boost_unsupported_group_forms_are_explicit_errors() {
         let mut o = opts();
         o.regex = true;
-        for pattern in [
-            r"(a)(?(R)b|c)",
-            r"(a)(?(R1)b|c)",
-            r"(a)(?(R&a)b|c)",
-            r"(?|a)(b)",
-        ] {
+        for pattern in [r"(a)(?(R)b|c)", r"(a)(?(R1)b|c)", r"(a)(?(R&a)b|c)"] {
             let err = find_all("ab", pattern, &o, None).unwrap_err();
             assert!(
                 matches!(err, FindError::InvalidRegex(_)),
@@ -2423,6 +3592,125 @@ mod tests {
         assert_eq!(m.len(), 1);
         let m = find_all("ab", r"(a)(?:b|c)", &o, None).unwrap();
         assert_eq!(m.len(), 1);
+    }
+
+    #[test]
+    fn branch_reset_shares_capture_numbers_and_replacement_slots() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        assert_eq!(
+            normalize_boost_regex(r"(?|(a)|(b))").unwrap(),
+            r"(?:(a)|(b))"
+        );
+        let m = find_all("foo bar", r"(?|(foo)|(bar))", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("foo bar", r"(?|(foo)|(bar))", "[$1]", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("[foo] [bar]", 2));
+
+        // `$1` and `$2` follow the logical numbering shared by both branches.
+        let (out, n) = replace_all(
+            "12-34 ab:cd",
+            r"(?|(\d+)-(\d+)|(\w+):(\w+))",
+            "$1/$2",
+            &o,
+            None,
+        )
+        .unwrap();
+        assert_eq!((out.as_str(), n), ("12/34 ab/cd", 2));
+
+        // Groups before and after the branch reset keep their Boost numbers.
+        let (out, n) = replace_all("xay xby", r"(x)(?|(a)|(b))(y)", "$1$2$3", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("xay xby", 2));
+
+        // A logical group missing from one branch stays unmatched there.
+        let (out, n) = replace_all("ab c", r"(?|(a)(b)|(c))", "<$1><$2>", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("<a><b> <c><>", 2));
+
+        // Optional repetition (at most one execution) is safe and mapped.
+        let (out, n) = replace_all("ac bc c", r"(?|(a)|(b))?c", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b ", 3));
+    }
+
+    #[test]
+    fn branch_reset_backrefs_names_and_nesting() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        // Backreference after a branch reset selects the branch that matched.
+        let m = find_all("aa bb", r"(?|(a)|(b))\1", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aa bb", r"(?|(a)|(b))\1", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // A backreference inside a branch refers to that branch's slot.
+        let (out, n) = replace_all("aa bb", r"(?|(a)\1|(b)\1)", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // Relative backrefs use the logical group count.
+        let m = find_all("xaa ybb", r"(?|(x)|(y))(?|(a)|(b))\g{-1}", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        // Named groups share a logical number across branches.
+        let m = find_all("aa bb", r"(?|(?<w>a)|(?<w>b))\k<w>", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aa bb", r"(?|(?<w>a)|(?<w>b))\k<w>", "${w}", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        let (out, n) = replace_all("aa bb", r"(?|(?<w>a)|(?<w>b))(?P=w)", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        let (out, n) = replace_all("aa bb", r"(?|(a)|(b))\g{1}", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // Different names on the same logical group resolve to that group's slot.
+        let (out, n) = replace_all("a b", r"(?|(?<x>a)|(?<y>b))", "${x}", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a b", 2));
+        // Nested branch resets keep both levels of logical numbering.
+        let pattern = r"(?|((?|(a)|(b)))c|(d)e)";
+        let (out, n) = replace_all("ac de", pattern, "$1/$2", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("a/a d/", 2));
+        // `(?|` inside \Q...\E stays literal and does not break branch parsing.
+        let m = find_all("(?| b", r"(?|(\Q(?|\E)|(b))", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("(?| b", r"(?|(\Q(?|\E)|(b))", "[$1]", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("[(?|] [b]", 2));
+    }
+
+    #[test]
+    fn branch_reset_conditionals_and_physical_rewrites() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+        // `(?(2)...)` is rewritten to the physical group after the branch reset.
+        let m = find_all("aX! bY!", r"(?|(a)|(b))(X|Y)(?(2)!)", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        assert!(m.iter().all(|m| m.end - m.start == 3), "{m:?}");
+        // Assertion-style conditions keep their internal groups intact.
+        let m = find_all("aX bY", r"(?|(a)|(b))(?((?=X))X|Y)", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+    }
+
+    #[test]
+    fn branch_reset_unsupported_forms_are_explicit_errors() {
+        let mut o = opts();
+        o.regex = true;
+        for pattern in [
+            r"(?|(a)|(b))+",
+            r"(?:(?|(a)|(b)))+",
+            r"(?|(a)|(b))*",
+            r"(?|(a)|(b)){2}",
+            r"(?|(a)|(b))(?1)",
+            r"(?|(?<x>a)|(b))(?R)",
+            r"(?|(a)|(b))(?P>x)",
+            r"(?|(a)|(b))(?(1)x|y)",
+            r"(?|(?<x>a)|(b))(?(<x>)x|y)",
+            r"(?|(?<x>a)|(?<y>b))(?<y>c)",
+            r"(?|(a)|(b))(?(R)c|d)",
+        ] {
+            let err = find_all("ab", pattern, &o, None).unwrap_err();
+            assert!(
+                matches!(err, FindError::InvalidRegex(_)),
+                "{pattern}: {err:?}"
+            );
+        }
+        // A malformed branch reset is still rejected as an invalid regex.
+        let err = find_all("a", r"(?|(a)", &o, None).unwrap_err();
+        assert!(matches!(err, FindError::InvalidRegex(_)), "{err:?}");
     }
 
     #[test]
@@ -2615,6 +3903,36 @@ mod tests {
         .unwrap();
         assert_eq!(result.total, 2);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "--");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_and_replace_in_files_support_branch_reset() {
+        let dir = std::env::temp_dir().join(format!("npp-fif-branch-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.txt");
+        std::fs::write(&path, "aa\nbb\n").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            match_case: true,
+            ..SearchOptions::default()
+        };
+        let found = find_in_files(&dir, r"(?|(a)|(b))\1", &opts, 100, 100).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let result = replace_in_files_filtered_with_options(
+            &dir,
+            r"(?|(a)|(b))\1",
+            "[$1]",
+            &opts,
+            &FileFilter::parse(""),
+            WalkOptions::default(),
+            &[],
+            100,
+        )
+        .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[a]\n[b]\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
