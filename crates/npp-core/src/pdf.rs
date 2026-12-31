@@ -718,7 +718,16 @@ fn cff_index_at<'a>(data: &'a [u8], pos: &mut usize) -> Option<Vec<&'a [u8]>> {
     Some(items)
 }
 
+/// Maximum CFF DICT size and entry count accepted by [`cff_parse_dict_entries`].
+/// Real Top/Private/Font DICTs are far smaller; these caps prevent malicious
+/// fonts from amplifying memory with long operator or operand runs.
+const CFF_MAX_DICT_LEN: usize = 4096;
+const CFF_MAX_DICT_ENTRIES: usize = 1024;
+
 fn cff_parse_dict_entries(data: &[u8]) -> Option<Vec<(u16, Vec<f64>)>> {
+    if data.len() > CFF_MAX_DICT_LEN {
+        return None;
+    }
     let mut entries = Vec::new();
     let mut operands: Vec<f64> = Vec::new();
     let mut index = 0usize;
@@ -734,6 +743,9 @@ fn cff_parse_dict_entries(data: &[u8]) -> Option<Vec<(u16, Vec<f64>)>> {
                 } else {
                     u16::from(b0)
                 };
+                if entries.len() >= CFF_MAX_DICT_ENTRIES {
+                    return None;
+                }
                 entries.push((op, std::mem::take(&mut operands)));
             }
             28 => {
@@ -800,6 +812,20 @@ fn cff_dict_offset(operands: &[f64]) -> Option<usize> {
         return None;
     };
     usize::try_from(cff_dict_integer(*value)?).ok()
+}
+
+/// Validate a CFF Private DICT operand pair (`size`, `offset`) and ensure the
+/// referenced bytes are in range and parse as a bounded DICT.
+fn validate_cff_private_dict(data: &[u8], operands: &[f64]) -> Option<()> {
+    let [size, offset] = operands else {
+        return None;
+    };
+    let size = usize::try_from(cff_dict_integer(*size)?).ok()?;
+    let offset = usize::try_from(cff_dict_integer(*offset)?).ok()?;
+    let end = offset.checked_add(size)?;
+    let slice = data.get(offset..end)?;
+    let _ = cff_parse_dict_entries(slice)?;
+    Some(())
 }
 
 fn parse_cff_charset(data: &[u8], offset: usize, num_glyphs: usize) -> Option<Vec<u16>> {
@@ -907,8 +933,405 @@ fn validate_cff_fd_select(
     Some(())
 }
 
+/// CFF1 predefined standard strings (SIDs 0..=390, Appendix A of the CFF spec).
+const CFF_STANDARD_STRINGS: [&str; 391] = [
+    ".notdef",
+    "space",
+    "exclam",
+    "quotedbl",
+    "numbersign",
+    "dollar",
+    "percent",
+    "ampersand",
+    "quoteright",
+    "parenleft",
+    "parenright",
+    "asterisk",
+    "plus",
+    "comma",
+    "hyphen",
+    "period",
+    "slash",
+    "zero",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "colon",
+    "semicolon",
+    "less",
+    "equal",
+    "greater",
+    "question",
+    "at",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "bracketleft",
+    "backslash",
+    "bracketright",
+    "asciicircum",
+    "underscore",
+    "quoteleft",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "k",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z",
+    "braceleft",
+    "bar",
+    "braceright",
+    "asciitilde",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "fraction",
+    "yen",
+    "florin",
+    "section",
+    "currency",
+    "quotesingle",
+    "quotedblleft",
+    "guillemotleft",
+    "guilsinglleft",
+    "guilsinglright",
+    "fi",
+    "fl",
+    "endash",
+    "dagger",
+    "daggerdbl",
+    "periodcentered",
+    "paragraph",
+    "bullet",
+    "quotesinglbase",
+    "quotedblbase",
+    "quotedblright",
+    "guillemotright",
+    "ellipsis",
+    "perthousand",
+    "questiondown",
+    "grave",
+    "acute",
+    "circumflex",
+    "tilde",
+    "macron",
+    "breve",
+    "dotaccent",
+    "dieresis",
+    "ring",
+    "cedilla",
+    "hungarumlaut",
+    "ogonek",
+    "caron",
+    "emdash",
+    "AE",
+    "ordfeminine",
+    "Lslash",
+    "Oslash",
+    "OE",
+    "ordmasculine",
+    "ae",
+    "dotlessi",
+    "lslash",
+    "oslash",
+    "oe",
+    "germandbls",
+    "onesuperior",
+    "logicalnot",
+    "mu",
+    "trademark",
+    "Eth",
+    "onehalf",
+    "plusminus",
+    "Thorn",
+    "onequarter",
+    "divide",
+    "brokenbar",
+    "degree",
+    "thorn",
+    "threequarters",
+    "twosuperior",
+    "registered",
+    "minus",
+    "eth",
+    "multiply",
+    "threesuperior",
+    "copyright",
+    "Aacute",
+    "Acircumflex",
+    "Adieresis",
+    "Agrave",
+    "Aring",
+    "Atilde",
+    "Ccedilla",
+    "Eacute",
+    "Ecircumflex",
+    "Edieresis",
+    "Egrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Igrave",
+    "Ntilde",
+    "Oacute",
+    "Ocircumflex",
+    "Odieresis",
+    "Ograve",
+    "Otilde",
+    "Scaron",
+    "Uacute",
+    "Ucircumflex",
+    "Udieresis",
+    "Ugrave",
+    "Yacute",
+    "Ydieresis",
+    "Zcaron",
+    "aacute",
+    "acircumflex",
+    "adieresis",
+    "agrave",
+    "aring",
+    "atilde",
+    "ccedilla",
+    "eacute",
+    "ecircumflex",
+    "edieresis",
+    "egrave",
+    "iacute",
+    "icircumflex",
+    "idieresis",
+    "igrave",
+    "ntilde",
+    "oacute",
+    "ocircumflex",
+    "odieresis",
+    "ograve",
+    "otilde",
+    "scaron",
+    "uacute",
+    "ucircumflex",
+    "udieresis",
+    "ugrave",
+    "yacute",
+    "ydieresis",
+    "zcaron",
+    "exclamsmall",
+    "Hungarumlautsmall",
+    "dollaroldstyle",
+    "dollarsuperior",
+    "ampersandsmall",
+    "Acutesmall",
+    "parenleftsuperior",
+    "parenrightsuperior",
+    "twodotenleader",
+    "onedotenleader",
+    "zerooldstyle",
+    "oneoldstyle",
+    "twooldstyle",
+    "threeoldstyle",
+    "fouroldstyle",
+    "fiveoldstyle",
+    "sixoldstyle",
+    "sevenoldstyle",
+    "eightoldstyle",
+    "nineoldstyle",
+    "commasuperior",
+    "threequartersemdash",
+    "periodsuperior",
+    "questionsmall",
+    "asuperior",
+    "bsuperior",
+    "centsuperior",
+    "dsuperior",
+    "esuperior",
+    "isuperior",
+    "lsuperior",
+    "msuperior",
+    "nsuperior",
+    "osuperior",
+    "rsuperior",
+    "ssuperior",
+    "tsuperior",
+    "ff",
+    "ffi",
+    "ffl",
+    "parenleftinferior",
+    "parenrightinferior",
+    "Circumflexsmall",
+    "hyphensuperior",
+    "Gravesmall",
+    "Asmall",
+    "Bsmall",
+    "Csmall",
+    "Dsmall",
+    "Esmall",
+    "Fsmall",
+    "Gsmall",
+    "Hsmall",
+    "Ismall",
+    "Jsmall",
+    "Ksmall",
+    "Lsmall",
+    "Msmall",
+    "Nsmall",
+    "Osmall",
+    "Psmall",
+    "Qsmall",
+    "Rsmall",
+    "Ssmall",
+    "Tsmall",
+    "Usmall",
+    "Vsmall",
+    "Wsmall",
+    "Xsmall",
+    "Ysmall",
+    "Zsmall",
+    "colonmonetary",
+    "onefitted",
+    "rupiah",
+    "Tildesmall",
+    "exclamdownsmall",
+    "centoldstyle",
+    "Lslashsmall",
+    "Scaronsmall",
+    "Zcaronsmall",
+    "Dieresissmall",
+    "Brevesmall",
+    "Caronsmall",
+    "Dotaccentsmall",
+    "Macronsmall",
+    "figuredash",
+    "hypheninferior",
+    "Ogoneksmall",
+    "Ringsmall",
+    "Cedillasmall",
+    "questiondownsmall",
+    "oneeighth",
+    "threeeighths",
+    "fiveeighths",
+    "seveneighths",
+    "onethird",
+    "twothirds",
+    "zerosuperior",
+    "foursuperior",
+    "fivesuperior",
+    "sixsuperior",
+    "sevensuperior",
+    "eightsuperior",
+    "ninesuperior",
+    "zeroinferior",
+    "oneinferior",
+    "twoinferior",
+    "threeinferior",
+    "fourinferior",
+    "fiveinferior",
+    "sixinferior",
+    "seveninferior",
+    "eightinferior",
+    "nineinferior",
+    "centinferior",
+    "dollarinferior",
+    "periodinferior",
+    "commainferior",
+    "Agravesmall",
+    "Aacutesmall",
+    "Acircumflexsmall",
+    "Atildesmall",
+    "Adieresissmall",
+    "Aringsmall",
+    "AEsmall",
+    "Ccedillasmall",
+    "Egravesmall",
+    "Eacutesmall",
+    "Ecircumflexsmall",
+    "Edieresissmall",
+    "Igravesmall",
+    "Iacutesmall",
+    "Icircumflexsmall",
+    "Idieresissmall",
+    "Ethsmall",
+    "Ntildesmall",
+    "Ogravesmall",
+    "Oacutesmall",
+    "Ocircumflexsmall",
+    "Otildesmall",
+    "Odieresissmall",
+    "OEsmall",
+    "Oslashsmall",
+    "Ugravesmall",
+    "Uacutesmall",
+    "Ucircumflexsmall",
+    "Udieresissmall",
+    "Yacutesmall",
+    "Thornsmall",
+    "Ydieresissmall",
+    "001.000",
+    "001.001",
+    "001.002",
+    "001.003",
+    "Black",
+    "Bold",
+    "Book",
+    "Light",
+    "Medium",
+    "Regular",
+    "Roman",
+    "Semibold",
+];
+
 fn cff_resolve_sid(sid: u16, strings: &[&[u8]]) -> Option<String> {
-    // SIDs 0..=390 are predefined standard strings; ROS names are custom.
+    if let Some(&standard) = CFF_STANDARD_STRINGS.get(usize::from(sid)) {
+        return Some(standard.to_string());
+    }
     let index = usize::from(sid).checked_sub(391)?;
     let bytes = strings.get(index)?;
     if bytes.is_empty() {
@@ -957,12 +1380,7 @@ fn parse_cff1(data: &[u8], expected_glyphs: u16) -> Option<CffInfo> {
             15 => charset_offset = Some(cff_dict_offset(&operands)?),
             16 => encoding_offset = Some(cff_dict_offset(&operands)?),
             17 => charstrings_offset = Some(cff_dict_offset(&operands)?),
-            18 => {
-                let [size, offset] = operands.as_slice() else {
-                    return None;
-                };
-                let _ = (cff_dict_integer(*size)?, cff_dict_integer(*offset)?);
-            }
+            18 => validate_cff_private_dict(data, &operands)?,
             1230 => {
                 let [registry, ordering, supplement] = operands.as_slice() else {
                     return None;
@@ -1021,6 +1439,17 @@ fn parse_cff1(data: &[u8], expected_glyphs: u16) -> Option<CffInfo> {
         let fd_array = cff_index_at(data, &mut fd_array_pos)?;
         if fd_array.is_empty() {
             return None;
+        }
+        for font_dict in &fd_array {
+            let font_dict_entries = cff_parse_dict_entries(font_dict)?;
+            if font_dict_entries.is_empty() {
+                return None;
+            }
+            for (op, operands) in font_dict_entries {
+                if op == 18 {
+                    validate_cff_private_dict(data, &operands)?;
+                }
+            }
         }
         validate_cff_fd_select(data, fd_select_offset, num_glyphs, fd_array.len())?;
         let registry = cff_resolve_sid(registry_sid, &strings)?;
@@ -1601,7 +2030,15 @@ impl<'a> SfntFace<'a> {
         if num_glyphs == 0 {
             return None;
         }
-        let os2 = sfnt_table(&tables, b"OS/2").and_then(parse_os2_table);
+        let os2_table = sfnt_table(&tables, b"OS/2");
+        let os2 = os2_table.and_then(parse_os2_table);
+        let os2_malformed = os2_table.is_some() && os2.is_none();
+        let os2_fs_type = os2_table.and_then(|table| {
+            if table.len() < 10 {
+                return None;
+            }
+            be_u16(table, 8)
+        });
         let post = sfnt_table(&tables, b"post").and_then(parse_post_table);
         let italic_angle = post.as_ref().map(|p| p.italic_angle).unwrap_or(0.0);
         let monospaced = post.as_ref().is_some_and(|p| p.monospaced);
@@ -1632,10 +2069,19 @@ impl<'a> SfntFace<'a> {
             None => (hhea_ascender, hhea_descender, hhea_line_gap),
         };
         let italic = os2.as_ref().is_some_and(|os2| os2.italic) || italic_angle != 0.0;
-        let embedding_allowed = os2
+        // A present but unparseable OS/2 table must fail closed rather than
+        // granting embedding permission or dropping the No subsetting bit.
+        let embedding_allowed = if os2_malformed {
+            false
+        } else {
+            os2.as_ref()
+                .is_none_or(|os2| os2.permissions_allowed && os2.outline_embedding_allowed)
+        };
+        let no_subsetting = os2
             .as_ref()
-            .is_none_or(|os2| os2.permissions_allowed && os2.outline_embedding_allowed);
-        let no_subsetting = os2.as_ref().is_some_and(|os2| os2.no_subsetting);
+            .map(|os2| os2.no_subsetting)
+            .or_else(|| os2_malformed.then(|| os2_fs_type.is_some_and(|fs| fs & 0x0100 != 0)))
+            .unwrap_or(false);
         let hmtx = sfnt_table(&tables, b"hmtx");
         let cmap = sfnt_table(&tables, b"cmap");
         let loca = sfnt_table(&tables, b"loca");
@@ -5612,6 +6058,10 @@ mod tests {
         charstrings_offset_override: Option<usize>,
         fd_array_offset_override: Option<usize>,
         fd_select_offset_override: Option<usize>,
+        ros_sids: Option<(u16, u16)>,
+        private_override: Option<(i32, i32)>,
+        fd_private_override: Option<(i32, i32)>,
+        fd_dicts_override: Option<Vec<Vec<u8>>>,
     }
 
     fn test_cff_charset(cids: &[u16], format: u8) -> Vec<u8> {
@@ -5690,15 +6140,15 @@ mod tests {
     fn test_cff_top_dict(
         charset_offset: usize,
         charstrings_offset: usize,
-        private: Option<(usize, usize)>,
+        private: Option<(i32, i32)>,
         cid: Option<(u16, u16, i32, usize, usize)>,
     ) -> Vec<u8> {
         let mut dict = Vec::new();
         dict.extend_from_slice(&test_cff_dict_int(charset_offset as i32));
         dict.push(15);
         if let Some((size, offset)) = private {
-            dict.extend_from_slice(&test_cff_dict_int(size as i32));
-            dict.extend_from_slice(&test_cff_dict_int(offset as i32));
+            dict.extend_from_slice(&test_cff_dict_int(size));
+            dict.extend_from_slice(&test_cff_dict_int(offset));
             dict.push(18);
         }
         dict.extend_from_slice(&test_cff_dict_int(charstrings_offset as i32));
@@ -5750,10 +6200,16 @@ mod tests {
         private.push(20);
         private.extend_from_slice(&test_cff_dict_int(0));
         private.push(21);
+        let (ros_registry, ros_ordering) = options.ros_sids.unwrap_or((391, 392));
         let top_placeholder = if cid_keyed {
-            test_cff_top_dict(0, 0, None, Some((391, 392, options.supplement, 0, 0)))
+            test_cff_top_dict(
+                0,
+                0,
+                None,
+                Some((ros_registry, ros_ordering, options.supplement, 0, 0)),
+            )
         } else {
-            test_cff_top_dict(0, 0, Some((private.len(), 0)), None)
+            test_cff_top_dict(0, 0, Some((private.len() as i32, 0)), None)
         };
         let top_index_placeholder = test_cff_index(std::slice::from_ref(&top_placeholder));
         let prefix_len = header.len()
@@ -5776,14 +6232,24 @@ mod tests {
         let mut fd_array_offset = 0usize;
         let mut fd_select_offset = 0usize;
         if cid_keyed {
-            let mut font_dicts = Vec::with_capacity(fd_count);
-            for _ in 0..fd_count {
-                let mut font_dict = Vec::new();
-                font_dict.extend_from_slice(&test_cff_dict_int(private.len() as i32));
-                font_dict.extend_from_slice(&test_cff_dict_int(private_offset as i32));
-                font_dict.push(18);
-                font_dicts.push(font_dict);
-            }
+            let (fd_private_size, fd_private_offset) = options
+                .fd_private_override
+                .unwrap_or((private.len() as i32, private_offset as i32));
+            let font_dicts: Vec<Vec<u8>> = if let Some(override_dicts) = &options.fd_dicts_override
+            {
+                assert_eq!(override_dicts.len(), fd_count);
+                override_dicts.clone()
+            } else {
+                let mut font_dicts = Vec::with_capacity(fd_count);
+                for _ in 0..fd_count {
+                    let mut font_dict = Vec::new();
+                    font_dict.extend_from_slice(&test_cff_dict_int(fd_private_size));
+                    font_dict.extend_from_slice(&test_cff_dict_int(fd_private_offset));
+                    font_dict.push(18);
+                    font_dicts.push(font_dict);
+                }
+                font_dicts
+            };
             fd_array = test_cff_index(&font_dicts);
             fd_array_offset = private_offset + private.len();
             fd_select_offset = fd_array_offset + fd_array.len();
@@ -5811,18 +6277,21 @@ mod tests {
                 top_charstrings_offset,
                 None,
                 Some((
-                    391,
-                    392,
+                    ros_registry,
+                    ros_ordering,
                     options.supplement,
                     top_fd_array_offset,
                     top_fd_select_offset,
                 )),
             )
         } else {
+            let top_private = options
+                .private_override
+                .unwrap_or((private.len() as i32, private_offset as i32));
             test_cff_top_dict(
                 top_charset_offset,
                 top_charstrings_offset,
-                Some((private.len(), private_offset)),
+                Some(top_private),
                 None,
             )
         };
@@ -5903,6 +6372,31 @@ mod tests {
         os2[8..10].copy_from_slice(&fs_type.to_be_bytes());
         owned.push((*b"OS/2", os2));
         build_standalone_sfnt(version, owned).expect("sfnt with fsType")
+    }
+
+    fn test_sfnt_with_os2_table(os2: &[u8]) -> Vec<u8> {
+        let source = test_sfnt_with_os2_typo_metrics(0, 0, false, 800, -200, 0);
+        let (version, tables) = parse_sfnt_tables(&source).expect("OS/2 source tables");
+        let mut owned: Vec<([u8; 4], Vec<u8>)> = tables
+            .iter()
+            .map(|table| (table.tag, table.data.to_vec()))
+            .collect();
+        for (tag, data) in &mut owned {
+            if tag == b"OS/2" {
+                *data = os2.to_vec();
+            }
+        }
+        build_standalone_sfnt(version, owned).expect("sfnt with custom OS/2")
+    }
+
+    fn test_os2_table_bytes(data: &[u8]) -> Vec<u8> {
+        let (_, tables) = parse_sfnt_tables(data).expect("sfnt tables");
+        tables
+            .iter()
+            .find(|table| &table.tag == b"OS/2")
+            .expect("OS/2 table")
+            .data
+            .to_vec()
     }
 
     fn test_used_font_columns(font: &mut EmbeddedFont, gid: u16, ch: char) {
@@ -6690,6 +7184,190 @@ mod tests {
                 "truncated CFF at {len} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn cff_dict_entries_enforce_length_and_entry_limits() {
+        let boundary = [32u8, 32, 32, 0].repeat(CFF_MAX_DICT_ENTRIES);
+        assert_eq!(boundary.len(), CFF_MAX_DICT_LEN);
+        let entries = cff_parse_dict_entries(&boundary).expect("boundary DICT");
+        assert_eq!(entries.len(), CFF_MAX_DICT_ENTRIES);
+
+        let mut too_long = boundary;
+        too_long.push(0);
+        assert!(cff_parse_dict_entries(&too_long).is_none());
+
+        let entry_boundary = vec![0u8; CFF_MAX_DICT_ENTRIES];
+        assert_eq!(
+            cff_parse_dict_entries(&entry_boundary)
+                .expect("entry boundary DICT")
+                .len(),
+            CFF_MAX_DICT_ENTRIES
+        );
+        let too_many_entries = vec![0u8; CFF_MAX_DICT_ENTRIES + 1];
+        assert!(cff_parse_dict_entries(&too_many_entries).is_none());
+
+        let malicious = vec![0u8; 1 << 20];
+        assert!(cff_parse_dict_entries(&malicious).is_none());
+    }
+
+    #[test]
+    fn cff_resolve_sid_resolves_standard_and_custom_strings() {
+        assert_eq!(cff_resolve_sid(0, &[]).as_deref(), Some(".notdef"));
+        assert_eq!(cff_resolve_sid(388, &[]).as_deref(), Some("Regular"));
+        assert_eq!(cff_resolve_sid(390, &[]).as_deref(), Some("Semibold"));
+        assert_eq!(
+            cff_resolve_sid(391, &[b"Custom".as_slice()]).as_deref(),
+            Some("Custom")
+        );
+        assert!(cff_resolve_sid(391, &[]).is_none());
+        assert!(cff_resolve_sid(392, &[b"OnlyOne".as_slice()]).is_none());
+
+        let standard_ros = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                strings: Some(Vec::new()),
+                ros_sids: Some((388, 389)),
+                ..Default::default()
+            },
+        );
+        let info = parse_cff1(&standard_ros, 3).expect("standard SID ROS");
+        let ros = info.cid_system_info.expect("ROS info");
+        assert_eq!(ros.registry, "Regular");
+        assert_eq!(ros.ordering, "Roman");
+    }
+
+    #[test]
+    fn cff_rejects_invalid_private_and_fd_array_dicts() {
+        for (size, offset) in [
+            (1_000_000, 0),
+            (1, 1_000_000),
+            (-1, 0),
+            (0, -1),
+            (i32::MAX, i32::MAX),
+        ] {
+            let name_keyed = test_cff1_table_with(
+                3,
+                false,
+                &[],
+                TestCffOptions {
+                    private_override: Some((size, offset)),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                parse_cff1(&name_keyed, 3).is_none(),
+                "name-keyed private ({size}, {offset}) must be rejected"
+            );
+
+            let cid_keyed = test_cff1_table_with(
+                3,
+                true,
+                &[0, 5, 9],
+                TestCffOptions {
+                    fd_private_override: Some((size, offset)),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                parse_cff1(&cid_keyed, 3).is_none(),
+                "FD private ({size}, {offset}) must be rejected"
+            );
+        }
+
+        let valid_fd = || {
+            let mut dict = test_cff_dict_int(0);
+            dict.extend_from_slice(&test_cff_dict_int(0));
+            dict.push(18);
+            dict
+        };
+        let valid_override = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                fd_values: vec![0, 1, 0],
+                fd_dicts_override: Some(vec![valid_fd(), valid_fd()]),
+                ..Default::default()
+            },
+        );
+        assert!(parse_cff1(&valid_override, 3).is_some());
+
+        let mut invalid_fd = test_cff_dict_int(1_000_000);
+        invalid_fd.extend_from_slice(&test_cff_dict_int(0));
+        invalid_fd.push(18);
+        let invalid_override = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                fd_values: vec![0, 1, 0],
+                fd_dicts_override: Some(vec![valid_fd(), invalid_fd]),
+                ..Default::default()
+            },
+        );
+        assert!(parse_cff1(&invalid_override, 3).is_none());
+
+        for malformed in [vec![18u8], vec![32u8], vec![18u8, 32u8]] {
+            let cff = test_cff1_table_with(
+                3,
+                true,
+                &[0, 5, 9],
+                TestCffOptions {
+                    fd_dicts_override: Some(vec![malformed]),
+                    ..Default::default()
+                },
+            );
+            assert!(parse_cff1(&cff, 3).is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_os2_table_fails_closed_for_embedding() {
+        let base = test_sfnt_with_os2_typo_metrics(0, 0, false, 800, -200, 0);
+        assert!(EmbeddedFont::from_bytes(base.clone(), "Os2Ok").is_some());
+        let os2 = test_os2_table_bytes(&base);
+
+        let mut unknown_version = os2.clone();
+        unknown_version[0..2].copy_from_slice(&6u16.to_be_bytes());
+        let unknown_font = test_sfnt_with_os2_table(&unknown_version);
+        let unknown_face = SfntFace::parse(&unknown_font).expect("unknown version face");
+        assert!(!unknown_face.embedding_allowed);
+        assert!(EmbeddedFont::from_bytes(unknown_font, "Os2Unknown").is_none());
+
+        let mut unknown_no_subset = unknown_version.clone();
+        unknown_no_subset[8..10].copy_from_slice(&0x0100u16.to_be_bytes());
+        let no_subset_font = test_sfnt_with_os2_table(&unknown_no_subset);
+        let no_subset_face = SfntFace::parse(&no_subset_font).expect("no-subset face");
+        assert!(!no_subset_face.embedding_allowed);
+        assert!(no_subset_face.no_subsetting());
+        assert!(EmbeddedFont::from_bytes(no_subset_font, "Os2UnknownNoSubset").is_none());
+
+        let mut unknown_restricted = unknown_version;
+        unknown_restricted[8..10].copy_from_slice(&0x0002u16.to_be_bytes());
+        let restricted_font = test_sfnt_with_os2_table(&unknown_restricted);
+        assert!(EmbeddedFont::from_bytes(restricted_font, "Os2UnknownRestricted").is_none());
+
+        let mut short_no_subset = os2[..10].to_vec();
+        short_no_subset[8..10].copy_from_slice(&0x0100u16.to_be_bytes());
+        let short_font = test_sfnt_with_os2_table(&short_no_subset);
+        let short_face = SfntFace::parse(&short_font).expect("short OS/2 face");
+        assert!(!short_face.embedding_allowed);
+        assert!(short_face.no_subsetting());
+        assert!(EmbeddedFont::from_bytes(short_font, "Os2ShortNoSubset").is_none());
+
+        let mut short_restricted = os2[..10].to_vec();
+        short_restricted[8..10].copy_from_slice(&0x0002u16.to_be_bytes());
+        let short_restricted_font = test_sfnt_with_os2_table(&short_restricted);
+        assert!(EmbeddedFont::from_bytes(short_restricted_font, "Os2ShortRestricted").is_none());
+
+        let truncated = test_sfnt_with_os2_table(&os2[..4]);
+        let truncated_face = SfntFace::parse(&truncated).expect("truncated OS/2 face");
+        assert!(!truncated_face.embedding_allowed);
+        assert!(!truncated_face.no_subsetting());
+        assert!(EmbeddedFont::from_bytes(truncated, "Os2Truncated").is_none());
     }
 
     #[test]

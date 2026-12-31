@@ -70,7 +70,8 @@
   埋め込まず、No subsetting 時は抽出フェイスの全テーブルを保持）。TrueType 可変フォントは
   `fvar`/`gvar` 等の変動テーブルを除いた既定インスタンスとして埋め込み、No subsetting 時は
   変動テーブルを保持する。CFF2・可変 CFF・壊れた CFF、
-  埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・壊れた TTC・未検出や
+  埋め込み制限（OS/2 `fsType` の Restricted / bitmap-only）・解析不能な OS/2
+  （fail-closed）・壊れた TTC・未検出や
   未収録グリフは安全にフォールバックし、本文は標準 CJK
   Type0（`/HeiseiMin-W3`、`/Encoding /UniJIS-UTF16-H`、`/CIDFontType0`）、
   ヘッダー/フッターは埋め込みフォントに無い Latin-1 を標準 PDF Type1 フォント
@@ -239,9 +240,14 @@
   `/ToUnicode` も CID）および一致する `/CIDSystemInfo`、name-keyed CFF は OTTO へ
   正規化した `/Subtype /OpenType`（CID = グリフ ID、PDF 1.6。必要な場合だけヘッダー
   を 1.6 へ上げる）を使う。CFF パーサは charset format 0/1/2・FDSelect format 0/3・
-  ROS の registry/ordering 文字列と supplement を検証し、supplement は非負整数（`u32`）
-  のみ受理して負値など範囲外や不正オフセットは CFF 埋め込みを拒否してフォールバックする。
-  CFF1 はサブセットせず全体を埋め込む。OS/2 `fsType` の
+  ROS の registry/ordering 文字列（標準 SID 0..=390 と custom strings）と supplement を
+  検証し、supplement は非負整数（`u32`）のみ受理する。DICT は長さ 4 KiB・エントリ数
+  1024 件を上限とし、Top DICT と FDArray 各 Font DICT の内容および Private
+  (op 18) の size/offset が CFF 内に収まることを検証する。負値など範囲外や不正
+  オフセットは CFF 埋め込みを拒否してフォールバックする。CFF1 はサブセットせず
+  全体を埋め込む。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
+  できない場合は埋め込みを許可せず fail-closed とし（読み取れる fsType の
+  No subsetting ビットは保持する）、埋め込み時は `fsType` の
   No subsetting（bit 8 / `0x0100`）が立つフォントは、TrueType のサブセット処理と
   可変フォントの変動テーブル除去をスキップし、元フォント全体（可変テーブル含む）を
   サブセットタグなしで埋め込む。TTC は選択フェイス（`fontdb` のフェイス番号、PostScript
