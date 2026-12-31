@@ -2582,6 +2582,8 @@ struct MathMacroTable {
 const MAX_MATH_MACRO_DEPTH: usize = 16;
 const MAX_MATH_MACRO_EXPANSIONS: usize = 512;
 const MAX_MATH_MACRO_OUTPUT_BYTES: usize = 64 * 1024;
+const MAX_MATH_MACRO_ARG_BYTES: usize = 16 * 1024;
+const MAX_MATH_MACRO_TOTAL_ARG_BYTES: usize = 64 * 1024;
 
 struct MathMacroBudget {
     expansions: usize,
@@ -2632,7 +2634,27 @@ fn expand_runs_math_macros(runs: &mut [Run], table: &mut MathMacroTable) {
     }
 }
 
+/// Cheap conservative check for any command that can mutate the macro table.
+fn may_define_math_macros(input: &str) -> bool {
+    [
+        "\\newcommand",
+        "\\renewcommand",
+        "\\providecommand",
+        "\\def",
+    ]
+    .iter()
+    .any(|keyword| input.contains(keyword))
+}
+
 fn expand_latex_with_table(latex: &mut String, table: &mut MathMacroTable) {
+    if !may_define_math_macros(latex) {
+        // Without a definition command `parse_math_macro_definitions` never
+        // mutates the table, so expansion can run without cloning it.
+        if let Some(expanded) = expand_math_with_table(latex, table) {
+            *latex = expanded;
+        }
+        return;
+    }
     // Work on a copy so malformed/unsupported definitions never leave partial
     // macros behind for later expressions.
     let mut trial = table.clone();
@@ -2921,6 +2943,7 @@ fn expand_math_segment(
             return None;
         }
         let mut args = Vec::with_capacity(def.params);
+        let mut total_arg_bytes = 0usize;
         let mut cursor = end;
         for _ in 0..def.params {
             cursor = skip_ascii_whitespace(input, cursor);
@@ -2928,20 +2951,17 @@ fn expand_math_segment(
                 return None;
             }
             let byte = input.as_bytes()[cursor];
-            if byte == b'{' {
+            let (arg_start, arg_end, next_cursor) = if byte == b'{' {
                 let close = find_matching_math_group(input, cursor)?;
-                args.push(input[cursor + 1..close].to_string());
-                cursor = close + 1;
+                (cursor + 1, close, close + 1)
             } else if byte == b'\\' {
                 let next = input[cursor + 1..].chars().next()?;
                 if next.is_ascii_alphabetic() {
                     let token_end = math_control_word_end(input, cursor);
-                    args.push(input[cursor..token_end].to_string());
-                    cursor = token_end;
+                    (cursor, token_end, token_end)
                 } else {
                     let token_end = cursor + 1 + next.len_utf8();
-                    args.push(input[cursor..token_end].to_string());
-                    cursor = token_end;
+                    (cursor, token_end, token_end)
                 }
             } else {
                 let arg = input[cursor..].chars().next()?;
@@ -2949,37 +2969,47 @@ fn expand_math_segment(
                     return None;
                 }
                 let token_end = cursor + arg.len_utf8();
-                args.push(arg.to_string());
-                cursor = token_end;
+                (cursor, token_end, token_end)
+            };
+            let arg = &input[arg_start..arg_end];
+            if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
+                return None;
             }
+            total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
+            if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
+                return None;
+            }
+            args.push(arg.to_string());
+            cursor = next_cursor;
         }
-        let substituted = substitute_math_macro_body(&def.body, &args)?;
+        let substituted =
+            substitute_math_macro_body(&def.body, &args, MAX_MATH_MACRO_OUTPUT_BYTES)?;
         expand_math_segment(&substituted, table, depth + 1, out, budget)?;
         i = cursor;
     }
     Some(())
 }
 
-fn substitute_math_macro_body(body: &str, args: &[String]) -> Option<String> {
-    let mut out = String::with_capacity(body.len());
+fn substitute_math_macro_body(body: &str, args: &[String], max_bytes: usize) -> Option<String> {
+    let mut out = String::with_capacity(body.len().min(max_bytes));
     let mut i = 0;
     while i < body.len() {
         let ch = body[i..].chars().next()?;
         if ch == '\\' {
-            out.push('\\');
+            let start = i;
             i += 1;
             if i < body.len() {
                 let next = body[i..].chars().next()?;
-                out.push(next);
                 i += next.len_utf8();
             }
+            macro_push_limited(&mut out, &body[start..i], max_bytes)?;
             continue;
         }
         if ch == '#' {
             i += 1;
             let next = body[i..].chars().next()?;
             if next == '#' {
-                out.push('#');
+                macro_push_limited(&mut out, "#", max_bytes)?;
                 i += 1;
                 continue;
             }
@@ -2987,18 +3017,22 @@ fn substitute_math_macro_body(body: &str, args: &[String]) -> Option<String> {
             if digit == 0 || digit as usize > args.len() {
                 return None;
             }
-            out.push_str(&args[digit as usize - 1]);
+            macro_push_limited(&mut out, &args[digit as usize - 1], max_bytes)?;
             i += next.len_utf8();
             continue;
         }
-        out.push(ch);
+        macro_push_limited(&mut out, ch.encode_utf8(&mut [0u8; 4]), max_bytes)?;
         i += ch.len_utf8();
     }
     Some(out)
 }
 
 fn macro_push(out: &mut String, text: &str) -> Option<()> {
-    if out.len() + text.len() > MAX_MATH_MACRO_OUTPUT_BYTES {
+    macro_push_limited(out, text, MAX_MATH_MACRO_OUTPUT_BYTES)
+}
+
+fn macro_push_limited(out: &mut String, text: &str, max_bytes: usize) -> Option<()> {
+    if out.len().saturating_add(text.len()) > max_bytes {
         return None;
     }
     out.push_str(text);
@@ -3237,24 +3271,24 @@ fn normalize_operator_name(content: &str) -> String {
                     }
                     _ => {}
                 }
-                if rest.starts_with("qquad")
-                    && !rest[6..]
-                        .chars()
+                if let Some(after) = rest.strip_prefix("qquad")
+                    && !after
+                        .bytes()
                         .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic())
+                        .is_some_and(|b| b.is_ascii_alphabetic())
                 {
                     out.push_str("    ");
-                    i += 6;
+                    i += 1 + "qquad".len();
                     continue;
                 }
-                if rest.starts_with("quad")
-                    && !rest[5..]
-                        .chars()
+                if let Some(after) = rest.strip_prefix("quad")
+                    && !after
+                        .bytes()
                         .next()
-                        .is_some_and(|c| c.is_ascii_alphabetic())
+                        .is_some_and(|b| b.is_ascii_alphabetic())
                 {
                     out.push_str("  ");
-                    i += 5;
+                    i += 1 + "quad".len();
                     continue;
                 }
             }
@@ -5233,6 +5267,58 @@ mod tests {
     }
 
     #[test]
+    fn math_macros_reject_exponential_argument_amplification_and_oversized_args() {
+        assert_eq!(
+            expand_math_macros(r"\newcommand{\dup}[1]{\dup{#1#1}}\dup{x}"),
+            None
+        );
+        let amplified = format!(
+            r"\newcommand{{\dup}}[1]{{\dup{{#1#1}}}}\dup{{{}}}",
+            "x".repeat(4096)
+        );
+        assert_eq!(expand_math_macros(&amplified), None);
+        let oversized_arg = format!(
+            r"\newcommand{{\id}}[1]{{#1}}\id{{{}}}",
+            "y".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized_arg), None);
+        let large_args: Vec<String> = (0..5)
+            .map(|_| "z".repeat(MAX_MATH_MACRO_TOTAL_ARG_BYTES / 4))
+            .collect();
+        let total_arg_overflow = format!(
+            r"\newcommand{{\five}}[5]{{#1#2#3#4#5}}\five{{{}}}{{{}}}{{{}}}{{{}}}{{{}}}",
+            large_args[0], large_args[1], large_args[2], large_args[3], large_args[4]
+        );
+        assert_eq!(expand_math_macros(&total_arg_overflow), None);
+        let args = vec!["abc".to_string()];
+        assert_eq!(substitute_math_macro_body("#1#1", &args, 5), None);
+        assert_eq!(
+            substitute_math_macro_body("#1#1", &args, 6).as_deref(),
+            Some("abcabc")
+        );
+    }
+
+    #[test]
+    fn math_macros_keep_table_safe_without_clone_fast_path() {
+        let mut table = MathMacroTable::default();
+        let mut definition = String::from(r"\newcommand{\R}{\mathbb{R}}");
+        expand_latex_with_table(&mut definition, &mut table);
+        assert!(definition.is_empty());
+        assert!(table.defs.contains_key("R"));
+        let mut plain = String::from("x % comment\n+ y");
+        expand_latex_with_table(&mut plain, &mut table);
+        assert_eq!(plain, "x + y");
+        assert_eq!(table.defs.len(), 1);
+        let mut assigned = String::from(r"\newcommand{\R}{\mathbf{R}}\newcommand{\bad}[1]{#2}\R");
+        expand_latex_with_table(&mut assigned, &mut table);
+        assert_eq!(
+            assigned,
+            r"\newcommand{\R}{\mathbf{R}}\newcommand{\bad}[1]{#2}\R"
+        );
+        assert_eq!(table.defs["R"].body, r"\mathbb{R}");
+    }
+
+    #[test]
     fn math_macros_expand_across_inline_and_display_math_in_a_document() {
         let blocks = parse_markdown(
             "$$\n\\newcommand{\\vec}[1]{\\mathbf{#1}}\\vec{v}\n$$\n\nInline $\\vec{w} + 1$ and $\\newcommand{\\R}{\\mathbb{R}}\\R$.\n",
@@ -5397,6 +5483,21 @@ mod tests {
                 r"\begin{aligned} a &= b \\[not_a_dim] c &= d \end{aligned}",
             ),
             ("a~b", r"a\ b"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_math_latex(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_normalizer_handles_quad_operator_names_safely() {
+        let cases = [
+            (r"\operatorname{\quad}", r"\operatorname{  }"),
+            (r"\operatorname{\qquad}", r"\operatorname{    }"),
+            (r"\operatorname{\quad x}", r"\operatorname{   x}"),
+            (r"\operatorname{\quadα}", r"\operatorname{  α}"),
+            (r"\operatorname{\quadx}", r"\operatorname{\quadx}"),
+            (r"\operatorname{\qquadx}", r"\operatorname{\qquadx}"),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_math_latex(input), expected, "input: {input}");
