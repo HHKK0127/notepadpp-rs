@@ -343,6 +343,9 @@ pub struct NotepadApp {
     remote_status: String,
     /// Decrypted remote connection profiles cached while the panel is open.
     remote_connections: Vec<npp_core::remote::RemoteConnection>,
+    /// Whether loading the connection store failed; saving is refused until a
+    /// reload succeeds so an empty or stale cache cannot overwrite profiles.
+    remote_connections_load_failed: bool,
     /// In-memory master password used to encrypt/decrypt `remote-connections.json`.
     remote_master_password: Option<npp_core::remote::MasterPassword>,
     /// Master password prompt input (masked).
@@ -643,6 +646,7 @@ impl NotepadApp {
             remote_files: Vec::new(),
             remote_status: String::new(),
             remote_connections: Vec::new(),
+            remote_connections_load_failed: false,
             remote_master_password: None,
             remote_master_password_input: cx.new(|cx| {
                 let mut input = TextInput::new(

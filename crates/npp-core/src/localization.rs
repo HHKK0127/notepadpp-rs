@@ -168,6 +168,10 @@ impl Localization {
                 "Encryption removed; remote connections will be saved in plain text",
             ),
             ("remote.store_error", "Remote connection store error: {}"),
+            (
+                "remote.store_load_failed",
+                "Cannot save connections until the store is reloaded successfully",
+            ),
             ("remote.insecure_tls", "Allow invalid certs"),
             ("remote.data_mode", "Data mode"),
             ("remote.passive_mode", "Passive"),

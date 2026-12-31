@@ -156,10 +156,11 @@ impl NotepadApp {
                 self.remote_open = !self.remote_open;
                 if self.remote_open {
                     self.remote_status.clear();
-                    self.remote_reload_connections();
+                    self.remote_reload_connections(cx);
                 } else {
                     self.remote_host_key_prompt = None;
                     self.remote_connections.clear();
+                    self.remote_connections_load_failed = false;
                     self.remote_clear_master_password(cx);
                 }
                 cx.notify();

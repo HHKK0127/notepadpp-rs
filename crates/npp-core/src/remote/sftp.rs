@@ -1461,10 +1461,13 @@ fn validate_host_certificate_at(
 /// Match a `known_hosts` host pattern list against `host:port`.
 ///
 /// Non-default ports use OpenSSH's `[host]:port` lookup name, matching the
-/// plain-key verification performed by `russh`.
+/// plain-key verification performed by `russh`. Host names, patterns and
+/// hashed-host inputs are matched ASCII case-insensitively like OpenSSH
+/// (`match_hostname` and `match_maybe_hashed` lowercase the host).
 fn known_hosts_patterns_match(patterns: &HostPatterns, host: &str, port: u16) -> bool {
+    let host = host.to_ascii_lowercase();
     let host_port = if port == 22 {
-        host.to_string()
+        host
     } else {
         format!("[{host}]:{port}")
     };
@@ -1476,7 +1479,8 @@ fn known_hosts_patterns_match(patterns: &HostPatterns, host: &str, port: u16) ->
                     Some(rest) => (true, rest),
                     None => (false, pattern.as_str()),
                 };
-                if wildcard_match(pattern, &host_port) {
+                let pattern = pattern.to_ascii_lowercase();
+                if wildcard_match(&pattern, &host_port) {
                     if negated {
                         return false;
                     }
@@ -2144,6 +2148,7 @@ mod tests {
         let path = temp_known_hosts("hashed", HASHED_LINE);
         let hashed = parse_key(HASHED_KEY);
         assert!(verify_known_host_key("example.com", 22, &hashed, &path).is_ok());
+        assert!(verify_known_host_key("EXAMPLE.COM", 22, &hashed, &path).is_ok());
 
         let challenge = make_challenge("other.test", 22, ED25519_KEY_A, &path);
         challenge.trust().expect("append plain entry");
@@ -3918,6 +3923,58 @@ AAAA
         assert!(wildcard_match("*", "anything"));
         assert!(!wildcard_match("a*c", "abcd"));
         assert!(!wildcard_match("abc", "ab"));
+    }
+
+    #[test]
+    fn matches_known_hosts_case_insensitively_including_hashed_and_revoked() {
+        let patterns: HostPatterns = "*.EXAMPLE.TEST,!BAD.example.test".parse().unwrap();
+        assert!(known_hosts_patterns_match(
+            &patterns,
+            "Good.Example.Test",
+            22
+        ));
+        assert!(!known_hosts_patterns_match(
+            &patterns,
+            "Bad.Example.Test",
+            22
+        ));
+
+        let port_patterns: HostPatterns = "[*.EXAMPLE.TEST]:2222".parse().unwrap();
+        assert!(known_hosts_patterns_match(
+            &port_patterns,
+            "Good.Example.Test",
+            2222
+        ));
+        assert!(!known_hosts_patterns_match(
+            &port_patterns,
+            "Good.Example.Test",
+            22
+        ));
+
+        let hashed: HostPatterns = "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak="
+            .parse()
+            .unwrap();
+        assert!(known_hosts_patterns_match(&hashed, "EXAMPLE.COM", 22));
+        assert!(!known_hosts_patterns_match(&hashed, "EXAMPLE.COM", 2222));
+
+        let key = parse_key(ED25519_KEY_A);
+        let path = temp_known_hosts(
+            "case-plain",
+            &format!("EXAMPLE.TEST ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        assert!(verify_known_host_key("example.test", 22, &key, &path).is_ok());
+        assert!(verify_known_host_key("Example.Test", 22, &key, &path).is_ok());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        let path = temp_known_hosts(
+            "case-revoked",
+            &format!("@revoked *.EXAMPLE.TEST ssh-ed25519 {ED25519_KEY_A}\n"),
+        );
+        let error = verify_known_host_key("Bad.Example.Test", 22, &key, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is marked @revoked"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     #[test]

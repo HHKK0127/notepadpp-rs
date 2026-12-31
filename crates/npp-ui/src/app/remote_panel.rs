@@ -119,6 +119,58 @@ fn clear_remote_master_password_state(
     *master_password = None;
 }
 
+/// Mark the cached profile list unusable after a store load failure. The
+/// cache is cleared so an empty or stale list cannot overwrite profiles, and
+/// an authentication failure discards any retained master password.
+fn record_remote_connections_load_failure(
+    connections: &mut Vec<npp_core::remote::RemoteConnection>,
+    load_failed: &mut bool,
+    master_password: &mut Option<npp_core::remote::MasterPassword>,
+    error: &npp_core::remote::ConnectionStoreError,
+) {
+    connections.clear();
+    *load_failed = true;
+    if matches!(
+        error,
+        npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted
+    ) {
+        clear_remote_master_password_state(master_password);
+    }
+}
+
+/// Store a freshly loaded profile list and clear the load-failure state.
+fn record_remote_connections_load_success(
+    connections: &mut Vec<npp_core::remote::RemoteConnection>,
+    load_failed: &mut bool,
+    loaded: Vec<npp_core::remote::RemoteConnection>,
+) {
+    *connections = loaded;
+    *load_failed = false;
+}
+
+/// Whether the panel may save a profile for the current load state.
+fn remote_connection_save_allowed(load_failed: bool) -> bool {
+    !load_failed
+}
+
+/// Apply a saved profile's protocol and FTPS data-protection selection to the
+/// quick-connect form so connecting from the saved list keeps the PROT C
+/// plaintext-data warning visible for that profile.
+fn apply_saved_connection_protection(
+    connection: &npp_core::remote::RemoteConnection,
+    protocol: &mut npp_core::remote::RemoteProtocol,
+    data_protection: &mut npp_core::remote::FtpDataProtection,
+) {
+    if let Ok(profile_protocol) = connection.protocol_kind() {
+        *protocol = profile_protocol;
+    }
+    *data_protection = if protocol.uses_tls() {
+        connection.data_protection_kind().unwrap_or_default()
+    } else {
+        npp_core::remote::FtpDataProtection::Private
+    };
+}
+
 impl NotepadApp {
     /// Clear the in-memory master password and masked input so closing the
     /// remote panel locks the store and discards any unsent password input.
@@ -414,14 +466,28 @@ impl NotepadApp {
 
     /// Reload saved profiles into the panel cache. Encrypted stores require the
     /// in-memory master password; errors are shown without secret material.
-    pub(super) fn remote_reload_connections(&mut self) {
+    pub(super) fn remote_reload_connections(&mut self, cx: &mut Context<Self>) {
         match npp_core::remote::load_connections_with_password(self.remote_master_password.as_ref())
         {
-            Ok(loaded) => {
-                self.remote_connections = loaded.connections;
-            }
+            Ok(loaded) => record_remote_connections_load_success(
+                &mut self.remote_connections,
+                &mut self.remote_connections_load_failed,
+                loaded.connections,
+            ),
             Err(error) => {
-                self.remote_connections.clear();
+                let discard_password = matches!(
+                    error,
+                    npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted
+                );
+                record_remote_connections_load_failure(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    &mut self.remote_master_password,
+                    &error,
+                );
+                if discard_password {
+                    self.remote_clear_master_password(cx);
+                }
                 self.remote_status = self.remote_store_error_message(&error);
             }
         }
@@ -446,8 +512,13 @@ impl NotepadApp {
         };
         match npp_core::remote::load_connections_with_password(Some(&password)) {
             Ok(loaded) => {
-                if loaded.encrypted {
-                    self.remote_connections = loaded.connections;
+                let encrypted = loaded.encrypted;
+                record_remote_connections_load_success(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    loaded.connections,
+                );
+                if encrypted {
                     self.remote_master_password = Some(password);
                     self.remote_master_password_input
                         .update(cx, |input, cx| input.set_value(String::new(), cx));
@@ -457,11 +528,10 @@ impl NotepadApp {
                         .to_string();
                 } else {
                     match npp_core::remote::save_connections_with_password(
-                        &loaded.connections,
+                        &self.remote_connections,
                         Some(&password),
                     ) {
                         Ok(()) => {
-                            self.remote_connections = loaded.connections;
                             self.remote_master_password = Some(password);
                             self.remote_master_password_input
                                 .update(cx, |input, cx| input.set_value(String::new(), cx));
@@ -478,6 +548,19 @@ impl NotepadApp {
                 }
             }
             Err(error) => {
+                let discard_password = matches!(
+                    error,
+                    npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted
+                );
+                record_remote_connections_load_failure(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    &mut self.remote_master_password,
+                    &error,
+                );
+                if discard_password {
+                    self.remote_clear_master_password(cx);
+                }
                 let message = self.remote_store_error_message(&error);
                 self.remote_status = message;
             }
@@ -506,7 +589,11 @@ impl NotepadApp {
         };
         match result {
             Ok(connections) => {
-                self.remote_connections = connections;
+                record_remote_connections_load_success(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    connections,
+                );
                 self.remote_master_password = None;
                 self.remote_status = self
                     .loc
@@ -514,6 +601,12 @@ impl NotepadApp {
                     .to_string();
             }
             Err(error) => {
+                record_remote_connections_load_failure(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    &mut self.remote_master_password,
+                    &error,
+                );
                 let message = self.remote_store_error_message(&error);
                 self.remote_status = message;
             }
@@ -523,6 +616,11 @@ impl NotepadApp {
 
     /// Save the quick-connect form as a connection profile.
     pub(super) fn remote_save_connection(&mut self, cx: &mut Context<Self>) {
+        if !remote_connection_save_allowed(self.remote_connections_load_failed) {
+            self.remote_status = self.loc.get("remote.store_load_failed").to_string();
+            cx.notify();
+            return;
+        }
         let host = self.remote_host_input.read(cx).value().trim().to_string();
         if host.is_empty() {
             self.remote_status = self.loc.get("remote.enter_host").to_string();
@@ -560,8 +658,24 @@ impl NotepadApp {
         let conns = match npp_core::remote::load_connections_with_password(
             self.remote_master_password.as_ref(),
         ) {
-            Ok(loaded) => loaded.connections,
+            Ok(loaded) => {
+                self.remote_connections_load_failed = false;
+                loaded.connections
+            }
             Err(error) => {
+                let discard_password = matches!(
+                    error,
+                    npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted
+                );
+                record_remote_connections_load_failure(
+                    &mut self.remote_connections,
+                    &mut self.remote_connections_load_failed,
+                    &mut self.remote_master_password,
+                    &error,
+                );
+                if discard_password {
+                    self.remote_clear_master_password(cx);
+                }
                 let message = self.remote_store_error_message(&error);
                 self.remote_status = message;
                 cx.notify();
@@ -643,6 +757,11 @@ impl NotepadApp {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::hover_bg())))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        apply_saved_connection_protection(
+                            &conn_clone,
+                            &mut this.remote_protocol,
+                            &mut this.remote_data_protection,
+                        );
                         this.remote_connect(&conn_clone, cx);
                     }))
                     .child(label)
@@ -732,6 +851,7 @@ impl NotepadApp {
                 this.remote_open = false;
                 this.remote_host_key_prompt = None;
                 this.remote_connections.clear();
+                this.remote_connections_load_failed = false;
                 this.remote_clear_master_password(cx);
                 cx.notify();
             }))
@@ -1200,6 +1320,7 @@ impl NotepadApp {
                                     this.remote_session = None;
                                     this.remote_files.clear();
                                     this.remote_connections.clear();
+                                    this.remote_connections_load_failed = false;
                                     this.remote_host_key_prompt = None;
                                     this.remote_clear_master_password(cx);
                                     this.remote_open = false;
@@ -1750,5 +1871,93 @@ mod tests {
         clear_remote_master_password_state(&mut password);
         assert!(password.is_none());
         assert!(!format!("{password:?}").contains("correct-password"));
+    }
+
+    #[test]
+    fn failed_connection_load_blocks_saves_and_discards_password_on_auth_failure() {
+        let mut connections = vec![npp_core::remote::RemoteConnection {
+            name: "existing".to_string(),
+            ..npp_core::remote::RemoteConnection::default()
+        }];
+        let mut load_failed = false;
+        let mut password = Some(npp_core::remote::MasterPassword::new("correct-password").unwrap());
+        assert!(remote_connection_save_allowed(load_failed));
+
+        let error = npp_core::remote::ConnectionStoreError::WrongMasterPasswordOrCorrupted;
+        record_remote_connections_load_failure(
+            &mut connections,
+            &mut load_failed,
+            &mut password,
+            &error,
+        );
+        assert!(connections.is_empty());
+        assert!(load_failed);
+        assert!(!remote_connection_save_allowed(load_failed));
+        assert!(password.is_none());
+        assert!(!format!("{password:?}").contains("correct-password"));
+
+        // Other load errors also clear the cache and block saving but keep a
+        // password that was not rejected by authentication.
+        let mut password = Some(npp_core::remote::MasterPassword::new("other-password").unwrap());
+        let error = npp_core::remote::ConnectionStoreError::Io(std::io::Error::other("read"));
+        record_remote_connections_load_failure(
+            &mut connections,
+            &mut load_failed,
+            &mut password,
+            &error,
+        );
+        assert!(connections.is_empty());
+        assert!(load_failed);
+        assert!(password.is_some());
+
+        // A successful reload clears the failure and re-enables saving.
+        let restored = vec![npp_core::remote::RemoteConnection {
+            name: "reloaded".to_string(),
+            ..npp_core::remote::RemoteConnection::default()
+        }];
+        record_remote_connections_load_success(
+            &mut connections,
+            &mut load_failed,
+            restored.clone(),
+        );
+        assert_eq!(connections, restored);
+        assert!(!load_failed);
+        assert!(remote_connection_save_allowed(load_failed));
+    }
+
+    #[test]
+    fn saved_profile_protection_updates_form_for_prot_c_warning() {
+        use npp_core::remote::{FtpDataProtection, RemoteConnection, RemoteProtocol};
+
+        let mut protocol = RemoteProtocol::Ftp;
+        let mut protection = FtpDataProtection::Private;
+        let clear_ftps = RemoteConnection {
+            protocol: "ftps".to_string(),
+            data_protection: "clear".to_string(),
+            ..RemoteConnection::default()
+        };
+        apply_saved_connection_protection(&clear_ftps, &mut protocol, &mut protection);
+        assert_eq!(protocol, RemoteProtocol::Ftps);
+        assert_eq!(protection, FtpDataProtection::Clear);
+        assert!(protocol.uses_tls());
+        assert_eq!(protection, FtpDataProtection::Clear);
+
+        let implicit_private = RemoteConnection {
+            protocol: "ftpsi".to_string(),
+            data_protection: "private".to_string(),
+            ..RemoteConnection::default()
+        };
+        apply_saved_connection_protection(&implicit_private, &mut protocol, &mut protection);
+        assert_eq!(protocol, RemoteProtocol::Ftpsi);
+        assert_eq!(protection, FtpDataProtection::Private);
+
+        let sftp_clear = RemoteConnection {
+            protocol: "sftp".to_string(),
+            data_protection: "clear".to_string(),
+            ..RemoteConnection::default()
+        };
+        apply_saved_connection_protection(&sftp_clear, &mut protocol, &mut protection);
+        assert_eq!(protocol, RemoteProtocol::Sftp);
+        assert_eq!(protection, FtpDataProtection::Private);
     }
 }
