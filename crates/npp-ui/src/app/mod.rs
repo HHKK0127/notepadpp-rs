@@ -289,6 +289,19 @@ pub struct NotepadApp {
     udl_comment_start_input: gpui::Entity<TextInput>,
     udl_comment_end_input: gpui::Entity<TextInput>,
     udl_case_ignored: bool,
+    /// Vocabulary inputs (operators, numbers, delimiters, keyword prefixes).
+    udl_operators1_input: gpui::Entity<TextInput>,
+    udl_operators2_input: gpui::Entity<TextInput>,
+    udl_number_prefix1_input: gpui::Entity<TextInput>,
+    udl_number_prefix2_input: gpui::Entity<TextInput>,
+    udl_number_extras1_input: gpui::Entity<TextInput>,
+    udl_number_extras2_input: gpui::Entity<TextInput>,
+    udl_number_suffix1_input: gpui::Entity<TextInput>,
+    udl_number_suffix2_input: gpui::Entity<TextInput>,
+    udl_number_range_input: gpui::Entity<TextInput>,
+    udl_decimal_separator_input: gpui::Entity<TextInput>,
+    udl_delimiters_input: gpui::Entity<TextInput>,
+    udl_keyword_prefix_input: gpui::Entity<TextInput>,
     /// Status message inside the UDL dialog.
     udl_status: String,
     /// Whether the document statistics dialog is open.
@@ -555,6 +568,32 @@ impl NotepadApp {
             udl_comment_end_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_comment_end").to_string(), cx)),
             udl_case_ignored: true,
+            udl_operators1_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_operators").to_string(), cx)),
+            udl_operators2_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_operators").to_string(), cx)),
+            udl_number_prefix1_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_prefix").to_string(), cx)),
+            udl_number_prefix2_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_prefix").to_string(), cx)),
+            udl_number_extras1_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_extras").to_string(), cx)),
+            udl_number_extras2_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_extras").to_string(), cx)),
+            udl_number_suffix1_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_suffix").to_string(), cx)),
+            udl_number_suffix2_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_suffix").to_string(), cx)),
+            udl_number_range_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_number_range").to_string(), cx)),
+            udl_decimal_separator_input: cx.new(|cx| {
+                TextInput::new(loc.get("placeholder.udl_decimal_separator").to_string(), cx)
+            }),
+            udl_delimiters_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_delimiters").to_string(), cx)),
+            udl_keyword_prefix_input: cx.new(|cx| {
+                TextInput::new(loc.get("placeholder.udl_keyword_prefix").to_string(), cx)
+            }),
             udl_status: String::new(),
             stats_open: false,
             ui_lang_open: false,
@@ -937,6 +976,42 @@ impl NotepadApp {
                 "placeholder.udl_comment_start",
             ),
             (&self.udl_comment_end_input, "placeholder.udl_comment_end"),
+            (&self.udl_operators1_input, "placeholder.udl_operators"),
+            (&self.udl_operators2_input, "placeholder.udl_operators"),
+            (
+                &self.udl_number_prefix1_input,
+                "placeholder.udl_number_prefix",
+            ),
+            (
+                &self.udl_number_prefix2_input,
+                "placeholder.udl_number_prefix",
+            ),
+            (
+                &self.udl_number_extras1_input,
+                "placeholder.udl_number_extras",
+            ),
+            (
+                &self.udl_number_extras2_input,
+                "placeholder.udl_number_extras",
+            ),
+            (
+                &self.udl_number_suffix1_input,
+                "placeholder.udl_number_suffix",
+            ),
+            (
+                &self.udl_number_suffix2_input,
+                "placeholder.udl_number_suffix",
+            ),
+            (&self.udl_number_range_input, "placeholder.udl_number_range"),
+            (
+                &self.udl_decimal_separator_input,
+                "placeholder.udl_decimal_separator",
+            ),
+            (&self.udl_delimiters_input, "placeholder.udl_delimiters"),
+            (
+                &self.udl_keyword_prefix_input,
+                "placeholder.udl_keyword_prefix",
+            ),
             (&self.remote_host_input, "placeholder.remote_host"),
             (&self.remote_port_input, "placeholder.remote_port"),
             (&self.remote_dir_input, "placeholder.remote_dir"),

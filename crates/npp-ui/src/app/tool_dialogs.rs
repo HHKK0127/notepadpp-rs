@@ -27,6 +27,22 @@ impl NotepadApp {
             .update(cx, |i, cx| i.set_value("", cx));
         self.udl_comment_end_input
             .update(cx, |i, cx| i.set_value("", cx));
+        for input in [
+            &self.udl_operators1_input,
+            &self.udl_operators2_input,
+            &self.udl_number_prefix1_input,
+            &self.udl_number_prefix2_input,
+            &self.udl_number_extras1_input,
+            &self.udl_number_extras2_input,
+            &self.udl_number_suffix1_input,
+            &self.udl_number_suffix2_input,
+            &self.udl_number_range_input,
+            &self.udl_decimal_separator_input,
+            &self.udl_delimiters_input,
+            &self.udl_keyword_prefix_input,
+        ] {
+            input.update(cx, |i, cx| i.set_value("", cx));
+        }
         self.udl_case_ignored = true;
     }
 
@@ -49,6 +65,31 @@ impl NotepadApp {
         self.udl_comment_end_input.update(cx, |i, cx| {
             i.set_value(def.comment_end.clone().unwrap_or_default(), cx)
         });
+        let vocab = npp_core::udl::UdlVocabularyForm::from_def(def);
+        self.udl_operators1_input
+            .update(cx, |i, cx| i.set_value(vocab.operators1, cx));
+        self.udl_operators2_input
+            .update(cx, |i, cx| i.set_value(vocab.operators2, cx));
+        self.udl_number_prefix1_input
+            .update(cx, |i, cx| i.set_value(vocab.number_prefix1, cx));
+        self.udl_number_prefix2_input
+            .update(cx, |i, cx| i.set_value(vocab.number_prefix2, cx));
+        self.udl_number_extras1_input
+            .update(cx, |i, cx| i.set_value(vocab.number_extras1, cx));
+        self.udl_number_extras2_input
+            .update(cx, |i, cx| i.set_value(vocab.number_extras2, cx));
+        self.udl_number_suffix1_input
+            .update(cx, |i, cx| i.set_value(vocab.number_suffix1, cx));
+        self.udl_number_suffix2_input
+            .update(cx, |i, cx| i.set_value(vocab.number_suffix2, cx));
+        self.udl_number_range_input
+            .update(cx, |i, cx| i.set_value(vocab.number_range, cx));
+        self.udl_decimal_separator_input
+            .update(cx, |i, cx| i.set_value(vocab.decimal_separator, cx));
+        self.udl_delimiters_input
+            .update(cx, |i, cx| i.set_value(vocab.delimiters, cx));
+        self.udl_keyword_prefix_input
+            .update(cx, |i, cx| i.set_value(vocab.keyword_prefix, cx));
         self.udl_case_ignored = def.case_ignored;
         self.udl_status.clear();
         cx.notify();
@@ -78,6 +119,24 @@ impl NotepadApp {
         let comment_line = non_empty(self.udl_comment_line_input.read(cx).value().to_string());
         let comment_start = non_empty(self.udl_comment_start_input.read(cx).value().to_string());
         let comment_end = non_empty(self.udl_comment_end_input.read(cx).value().to_string());
+        let vocabulary = npp_core::udl::UdlVocabularyForm {
+            operators1: self.udl_operators1_input.read(cx).value().to_string(),
+            operators2: self.udl_operators2_input.read(cx).value().to_string(),
+            number_prefix1: self.udl_number_prefix1_input.read(cx).value().to_string(),
+            number_prefix2: self.udl_number_prefix2_input.read(cx).value().to_string(),
+            number_extras1: self.udl_number_extras1_input.read(cx).value().to_string(),
+            number_extras2: self.udl_number_extras2_input.read(cx).value().to_string(),
+            number_suffix1: self.udl_number_suffix1_input.read(cx).value().to_string(),
+            number_suffix2: self.udl_number_suffix2_input.read(cx).value().to_string(),
+            number_range: self.udl_number_range_input.read(cx).value().to_string(),
+            delimiters: self.udl_delimiters_input.read(cx).value().to_string(),
+            decimal_separator: self
+                .udl_decimal_separator_input
+                .read(cx)
+                .value()
+                .to_string(),
+            keyword_prefix: self.udl_keyword_prefix_input.read(cx).value().to_string(),
+        };
         let old_name = self.udl_editing_old_name.clone();
         let mut def = old_name
             .as_deref()
@@ -94,6 +153,11 @@ impl NotepadApp {
         def.comment_end = comment_end;
         def.case_ignored = self.udl_case_ignored;
         def.set_keyword_class("Keywords1", &keywords);
+        if let Err(e) = vocabulary.apply_to(&mut def) {
+            self.udl_status = loc_format(self.loc.get("udl.invalid_field"), &[&e.to_string()]);
+            cx.notify();
+            return;
+        }
         let result = match &old_name {
             Some(old) => npp_core::udl::UdlTable::update_udl(old, &def),
             None => npp_core::udl::UdlTable::create_udl(&def),
@@ -379,6 +443,24 @@ impl NotepadApp {
                 .overflow_hidden()
                 .child(input)
         };
+        let field_row = |label: String, input: gpui::Entity<TextInput>, id: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(div().w(px(140.0)).child(label))
+                .child(
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .h(px(text_input::INPUT_HEIGHT))
+                        .border_1()
+                        .border_color(rgb(theme::chrome_border()))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .child(input),
+                )
+        };
         let form_header = match &self.udl_editing_old_name {
             Some(old) => loc_format(self.loc.get("udl.editing"), &[old]),
             None => self.loc.get("udl.new").to_string(),
@@ -406,8 +488,8 @@ impl NotepadApp {
                     .on_click(cx.listener(|_, _: &ClickEvent, _window, cx| {
                         cx.stop_propagation();
                     }))
-                    .w(px(560.0))
-                    .max_h(px(680.0))
+                    .w(px(640.0))
+                    .max_h(px(720.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -450,103 +532,190 @@ impl NotepadApp {
                     )
                     .child(
                         div()
+                            .id("udl-form")
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.name").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.name").to_string()),
+                                    )
+                                    .child(input_box(self.udl_name_input.clone(), "udl-name")),
                             )
-                            .child(input_box(self.udl_name_input.clone(), "udl-name")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.extensions").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.extensions").to_string()),
+                                    )
+                                    .child(input_box(self.udl_ext_input.clone(), "udl-ext")),
                             )
-                            .child(input_box(self.udl_ext_input.clone(), "udl-ext")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.keywords").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.keywords").to_string()),
+                                    )
+                                    .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
                             )
-                            .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.comment_line").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.comment_line").to_string()),
+                                    )
+                                    .child(input_box(
+                                        self.udl_comment_line_input.clone(),
+                                        "udl-comment-line",
+                                    )),
                             )
-                            .child(input_box(
-                                self.udl_comment_line_input.clone(),
-                                "udl-comment-line",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.comment_start").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.comment_start").to_string()),
+                                    )
+                                    .child(input_box(
+                                        self.udl_comment_start_input.clone(),
+                                        "udl-comment-start",
+                                    )),
                             )
-                            .child(input_box(
-                                self.udl_comment_start_input.clone(),
-                                "udl-comment-start",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.comment_end").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.comment_end").to_string()),
+                                    )
+                                    .child(input_box(
+                                        self.udl_comment_end_input.clone(),
+                                        "udl-comment-end",
+                                    )),
                             )
-                            .child(input_box(
-                                self.udl_comment_end_input.clone(),
-                                "udl-comment-end",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .w(px(110.0))
-                                    .child(self.loc.get("udl.case_ignored").to_string()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(110.0))
+                                            .child(self.loc.get("udl.case_ignored").to_string()),
+                                    )
+                                    .child(toggle_switch(
+                                        "udl-case-ignored",
+                                        self.udl_case_ignored,
+                                        cx.listener(|this, _: &ClickEvent, _w, cx| {
+                                            this.udl_case_ignored = !this.udl_case_ignored;
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
-                            .child(toggle_switch(
-                                "udl-case-ignored",
-                                self.udl_case_ignored,
-                                cx.listener(|this, _: &ClickEvent, _w, cx| {
-                                    this.udl_case_ignored = !this.udl_case_ignored;
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::text_muted()))
+                                    .child(self.loc.get("udl.help_operators_numbers").to_string()),
+                            )
+                            .child(field_row(
+                                self.loc.get("udl.operators1").to_string(),
+                                self.udl_operators1_input.clone(),
+                                "udl-ops1",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.operators2").to_string(),
+                                self.udl_operators2_input.clone(),
+                                "udl-ops2",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_prefix1").to_string(),
+                                self.udl_number_prefix1_input.clone(),
+                                "udl-num-prefix1",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_prefix2").to_string(),
+                                self.udl_number_prefix2_input.clone(),
+                                "udl-num-prefix2",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_extras1").to_string(),
+                                self.udl_number_extras1_input.clone(),
+                                "udl-num-extras1",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_extras2").to_string(),
+                                self.udl_number_extras2_input.clone(),
+                                "udl-num-extras2",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_suffix1").to_string(),
+                                self.udl_number_suffix1_input.clone(),
+                                "udl-num-suffix1",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_suffix2").to_string(),
+                                self.udl_number_suffix2_input.clone(),
+                                "udl-num-suffix2",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.number_range").to_string(),
+                                self.udl_number_range_input.clone(),
+                                "udl-num-range",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.decimal_separator").to_string(),
+                                self.udl_decimal_separator_input.clone(),
+                                "udl-decimal-separator",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.delimiters").to_string(),
+                                self.udl_delimiters_input.clone(),
+                                "udl-delimiters",
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::text_muted()))
+                                    .child(self.loc.get("udl.help_delimiters").to_string()),
+                            )
+                            .child(field_row(
+                                self.loc.get("udl.keyword_prefix").to_string(),
+                                self.udl_keyword_prefix_input.clone(),
+                                "udl-keyword-prefix",
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::text_muted()))
+                                    .child(self.loc.get("udl.help_prefix").to_string()),
+                            ),
                     )
                     .children((!self.udl_status.is_empty()).then(|| {
                         crate::components::Banner::new()

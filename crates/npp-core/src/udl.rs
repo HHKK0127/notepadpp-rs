@@ -60,6 +60,40 @@ impl From<std::io::Error> for UdlError {
     }
 }
 
+/// Validation error for one vocabulary field in the UDL manager form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdlFieldError {
+    field: &'static str,
+    message: String,
+}
+
+impl UdlFieldError {
+    fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+
+    /// Form field that failed validation (for example `"Operators1"`).
+    pub fn field(&self) -> &'static str {
+        self.field
+    }
+
+    /// English reason; the UI wraps it with localized framing.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for UdlFieldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for UdlFieldError {}
+
 /// One preserved XML attribute (decoded value; re-escaped on write).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UdlXmlAttr {
@@ -221,6 +255,432 @@ pub struct UdlDef {
     pub preserved_xml: UdlXmlExtras,
 }
 
+/// Text fields for the vocabulary section of the UDL manager form.
+///
+/// Token lists (`Operators*`, `Numbers*`) are whitespace-separated; an empty
+/// field clears the list. Delimiters use `N: open | escape | close` groups
+/// separated by `;` (tokens containing `|`, `;`, `"` or spaces are
+/// double-quoted, `""` escapes a quote, and `EOL` in the close slot closes at
+/// end of line). Prefix lists `Keywords1`..`Keywords8` separated by
+/// whitespace or commas.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UdlVocabularyForm {
+    pub operators1: String,
+    pub operators2: String,
+    pub number_prefix1: String,
+    pub number_prefix2: String,
+    pub number_extras1: String,
+    pub number_extras2: String,
+    pub number_suffix1: String,
+    pub number_suffix2: String,
+    pub number_range: String,
+    pub delimiters: String,
+    pub decimal_separator: String,
+    pub keyword_prefix: String,
+}
+
+impl UdlVocabularyForm {
+    /// Build the form strings from an installed definition.
+    pub fn from_def(def: &UdlDef) -> Self {
+        Self {
+            operators1: format_udl_token_list(&def.operators1),
+            operators2: format_udl_token_list(&def.operators2),
+            number_prefix1: format_udl_token_list(&def.number_prefix1),
+            number_prefix2: format_udl_token_list(&def.number_prefix2),
+            number_extras1: format_udl_token_list(&def.number_extras1),
+            number_extras2: format_udl_token_list(&def.number_extras2),
+            number_suffix1: format_udl_token_list(&def.number_suffix1),
+            number_suffix2: format_udl_token_list(&def.number_suffix2),
+            number_range: format_udl_token_list(&def.number_range),
+            delimiters: format_udl_delimiter_groups(&def.delimiters),
+            decimal_separator: def.decimal_separator.to_string(),
+            keyword_prefix: format_udl_keyword_prefix(&def.keyword_prefix),
+        }
+    }
+
+    /// Parse and validate every vocabulary field, then apply them atomically.
+    ///
+    /// Nothing is modified when any field is invalid. Cleared token lists and
+    /// prefix flags follow the `Keywords1` convention: empty means remove.
+    pub fn apply_to(&self, def: &mut UdlDef) -> Result<(), UdlFieldError> {
+        let operators1 = parse_udl_token_list("Operators1", &self.operators1)?;
+        let operators2 = parse_udl_token_list("Operators2", &self.operators2)?;
+        let number_prefix1 = parse_udl_token_list("Numbers prefix1", &self.number_prefix1)?;
+        let number_prefix2 = parse_udl_token_list("Numbers prefix2", &self.number_prefix2)?;
+        let number_extras1 = parse_udl_token_list("Numbers extras1", &self.number_extras1)?;
+        let number_extras2 = parse_udl_token_list("Numbers extras2", &self.number_extras2)?;
+        let number_suffix1 = parse_udl_token_list("Numbers suffix1", &self.number_suffix1)?;
+        let number_suffix2 = parse_udl_token_list("Numbers suffix2", &self.number_suffix2)?;
+        let number_range = parse_udl_token_list("Numbers range", &self.number_range)?;
+        let delimiters = parse_udl_delimiter_groups(&self.delimiters)?;
+        let decimal_separator = parse_udl_decimal_separator(&self.decimal_separator)?;
+        let keyword_prefix = parse_udl_keyword_prefix(&self.keyword_prefix)?;
+
+        let old_specs = def.delimiter_specs();
+        let new_specs = delimiter_specs_from_entries(&delimiters);
+        def.operators1 = operators1;
+        def.operators2 = operators2;
+        def.number_prefix1 = number_prefix1;
+        def.number_prefix2 = number_prefix2;
+        def.number_extras1 = number_extras1;
+        def.number_extras2 = number_extras2;
+        def.number_suffix1 = number_suffix1;
+        def.number_suffix2 = number_suffix2;
+        def.number_range = number_range;
+        def.decimal_separator = decimal_separator;
+        def.keyword_prefix = keyword_prefix;
+        if new_specs != old_specs {
+            // Keep entries outside the modeled `00`..`23` group range intact.
+            let extra: Vec<UdlDelimiterEntry> = def
+                .delimiters
+                .iter()
+                .filter(|entry| entry.code >= 24)
+                .cloned()
+                .collect();
+            def.delimiters = delimiters;
+            def.delimiters.extend(extra);
+        }
+        Ok(())
+    }
+}
+
+/// Split whitespace-separated operator or number tokens, rejecting duplicates.
+pub fn parse_udl_token_list(field: &'static str, raw: &str) -> Result<Vec<String>, UdlFieldError> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in raw.split_whitespace() {
+        if tokens.iter().any(|existing| existing == token) {
+            return Err(UdlFieldError::new(
+                field,
+                format!("duplicate token \"{token}\""),
+            ));
+        }
+        tokens.push(token.to_string());
+    }
+    Ok(tokens)
+}
+
+/// Render a token list as the whitespace-separated form value.
+pub fn format_udl_token_list(tokens: &[String]) -> String {
+    tokens.join(" ")
+}
+
+/// Parse `<Global decimalSeparator>` (`0` dot, `1` comma, `2` both).
+pub fn parse_udl_decimal_separator(raw: &str) -> Result<u8, UdlFieldError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(0);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "." | "dot" => Ok(0),
+        "1" | "," | "comma" => Ok(1),
+        "2" | ".," | ",." | "both" => Ok(2),
+        other => Err(UdlFieldError::new(
+            "Decimal separator",
+            format!("invalid value \"{other}\" (expected 0=dot, 1=comma or 2=both)"),
+        )),
+    }
+}
+
+/// Parse the Prefix field: `Keywords1`..`Keywords8` separated by whitespace or commas.
+pub fn parse_udl_keyword_prefix(raw: &str) -> Result<[bool; 8], UdlFieldError> {
+    let mut flags = [false; 8];
+    for part in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        if part.is_empty() {
+            continue;
+        }
+        let lower = part.to_ascii_lowercase();
+        let Some(digits) = lower.strip_prefix("keywords") else {
+            return Err(UdlFieldError::new(
+                "Prefix",
+                format!("invalid keyword class \"{part}\" (expected Keywords1..Keywords8)"),
+            ));
+        };
+        let Ok(index) = digits.parse::<usize>() else {
+            return Err(UdlFieldError::new(
+                "Prefix",
+                format!("invalid keyword class \"{part}\" (expected Keywords1..Keywords8)"),
+            ));
+        };
+        if !(1..=8).contains(&index) {
+            return Err(UdlFieldError::new(
+                "Prefix",
+                format!("keyword class \"{part}\" is out of range (Keywords1..Keywords8)"),
+            ));
+        }
+        if flags[index - 1] {
+            return Err(UdlFieldError::new(
+                "Prefix",
+                format!("duplicate keyword class \"Keywords{index}\""),
+            ));
+        }
+        flags[index - 1] = true;
+    }
+    Ok(flags)
+}
+
+/// Render enabled prefix keyword classes (`Keywords1 Keywords3`).
+pub fn format_udl_keyword_prefix(flags: &[bool; 8]) -> String {
+    flags
+        .iter()
+        .enumerate()
+        .filter(|(_, enabled)| **enabled)
+        .map(|(index, _)| format!("Keywords{}", index + 1))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Split a delimiter form string on `separator` outside double quotes.
+fn split_udl_quoted_parts(input: &str, separator: char) -> Result<Vec<String>, UdlFieldError> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quote = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            current.push('"');
+            if in_quote {
+                if chars.peek() == Some(&'"') {
+                    current.push(chars.next().expect("peeked quote"));
+                } else {
+                    in_quote = false;
+                }
+            } else {
+                in_quote = true;
+            }
+        } else if c == separator && !in_quote {
+            parts.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    if in_quote {
+        return Err(UdlFieldError::new(
+            "Delimiters",
+            "unterminated quoted token",
+        ));
+    }
+    parts.push(current);
+    Ok(parts)
+}
+
+/// Tokenize one delimiter slot, honoring `"..."` quotes and `""` escapes.
+fn parse_udl_delimiter_slot_tokens(input: &str) -> Result<Vec<String>, UdlFieldError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut in_quote = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quote {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quote = false;
+                }
+            } else {
+                current.push(c);
+            }
+        } else if c == '"' {
+            in_quote = true;
+            in_token = true;
+        } else if c.is_whitespace() {
+            if in_token {
+                if current.is_empty() {
+                    return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
+                }
+                tokens.push(std::mem::take(&mut current));
+                in_token = false;
+            }
+        } else {
+            current.push(c);
+            in_token = true;
+        }
+    }
+    if in_quote {
+        return Err(UdlFieldError::new(
+            "Delimiters",
+            "unterminated quoted token",
+        ));
+    }
+    if in_token {
+        if current.is_empty() {
+            return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
+        }
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+/// Parse delimiter groups (`1: open | escape | close ; ...`) into XML entries.
+pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, UdlFieldError> {
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut segments = split_udl_quoted_parts(raw, ';')?;
+    if segments
+        .last()
+        .is_some_and(|segment| segment.trim().is_empty())
+    {
+        segments.pop();
+    }
+    let mut groups: Vec<(u8, Vec<UdlDelimiterEntry>)> = Vec::new();
+    for segment in segments {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            return Err(UdlFieldError::new("Delimiters", "empty delimiter group"));
+        }
+        let Some((id_part, body)) = trimmed.split_once(':') else {
+            return Err(UdlFieldError::new(
+                "Delimiters",
+                format!("group \"{trimmed}\" must start with a number 1-8 followed by ':'"),
+            ));
+        };
+        let id_text = id_part.trim();
+        let group: u8 = id_text.parse().map_err(|_| {
+            UdlFieldError::new(
+                "Delimiters",
+                format!("invalid group number \"{id_text}\" (expected 1-8)"),
+            )
+        })?;
+        if !(1..=8).contains(&group) {
+            return Err(UdlFieldError::new(
+                "Delimiters",
+                format!("delimiter group {group} is out of range (1-8)"),
+            ));
+        }
+        if groups.iter().any(|(existing, _)| *existing == group) {
+            return Err(UdlFieldError::new(
+                "Delimiters",
+                format!("duplicate delimiter group {group}"),
+            ));
+        }
+        let parts = split_udl_quoted_parts(body, '|')?;
+        if parts.len() > 3 {
+            return Err(UdlFieldError::new(
+                "Delimiters",
+                format!("group {group} has more than 3 slots (open | escape | close)"),
+            ));
+        }
+        let mut slots = [Vec::new(), Vec::new(), Vec::new()];
+        for (slot, part) in parts.iter().enumerate() {
+            let tokens = parse_udl_delimiter_slot_tokens(part)?;
+            for token in tokens {
+                if token.chars().any(char::is_whitespace) {
+                    return Err(UdlFieldError::new(
+                        "Delimiters",
+                        format!("delimiter token \"{token}\" cannot contain whitespace"),
+                    ));
+                }
+                if token.starts_with("((") {
+                    return Err(UdlFieldError::new(
+                        "Delimiters",
+                        format!("delimiter token \"{token}\" cannot start with '(('"),
+                    ));
+                }
+                slots[slot].push(token);
+            }
+        }
+        let base = (group - 1) * 3;
+        let mut entries = Vec::new();
+        for token in &slots[0] {
+            entries.push(UdlDelimiterEntry {
+                code: base,
+                raw: token.clone(),
+            });
+        }
+        for token in &slots[1] {
+            entries.push(UdlDelimiterEntry {
+                code: base + 1,
+                raw: token.clone(),
+            });
+        }
+        let mut close_at_eol = false;
+        for token in &slots[2] {
+            if token == "EOL" {
+                close_at_eol = true;
+            } else {
+                entries.push(UdlDelimiterEntry {
+                    code: base + 2,
+                    raw: token.clone(),
+                });
+            }
+        }
+        if close_at_eol {
+            entries.push(UdlDelimiterEntry {
+                code: base + 2,
+                raw: "((EOL))".to_string(),
+            });
+        }
+        if entries.is_empty() {
+            return Err(UdlFieldError::new(
+                "Delimiters",
+                format!("delimiter group {group} is empty"),
+            ));
+        }
+        groups.push((group, entries));
+    }
+    groups.sort_by_key(|(group, _)| *group);
+    Ok(groups
+        .into_iter()
+        .flat_map(|(_, entries)| entries)
+        .collect())
+}
+
+fn format_udl_delimiter_token(token: &str) -> String {
+    if token.is_empty()
+        || token
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '|' | ';' | '"'))
+    {
+        format!("\"{}\"", token.replace('"', "\"\""))
+    } else {
+        token.to_string()
+    }
+}
+
+/// Render modeled delimiter entries as `N: open | escape | close` groups.
+pub fn format_udl_delimiter_groups(entries: &[UdlDelimiterEntry]) -> String {
+    let specs = delimiter_specs_from_entries(entries);
+    let mut groups: Vec<String> = Vec::new();
+    for (index, spec) in specs.iter().enumerate() {
+        if spec.open.is_empty()
+            && spec.escape.is_empty()
+            && spec.close.is_empty()
+            && !spec.close_at_eol
+        {
+            continue;
+        }
+        let open = spec
+            .open
+            .iter()
+            .map(|token| format_udl_delimiter_token(token))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let escape = spec
+            .escape
+            .iter()
+            .map(|token| format_udl_delimiter_token(token))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut close_parts: Vec<String> = spec
+            .close
+            .iter()
+            .map(|token| format_udl_delimiter_token(token))
+            .collect();
+        if spec.close_at_eol {
+            close_parts.push("EOL".to_string());
+        }
+        groups.push(format!(
+            "{}: {open} | {escape} | {}",
+            index + 1,
+            close_parts.join(" ")
+        ));
+    }
+    groups.join(" ; ")
+}
+
 impl UdlDef {
     /// Parse every `<UserLang>` in a UDL XML document (lenient).
     pub fn parse(xml: &str) -> Vec<UdlDef> {
@@ -316,28 +776,7 @@ impl UdlDef {
 
     /// Parsed rules for the eight delimiter groups (`00`…`23` codes).
     pub fn delimiter_specs(&self) -> [UdlDelimiterSpec; 8] {
-        let mut specs: [UdlDelimiterSpec; 8] = std::array::from_fn(|_| UdlDelimiterSpec::default());
-        for entry in &self.delimiters {
-            let group = (entry.code / 3) as usize;
-            if group >= specs.len() {
-                continue;
-            }
-            let tokens = delimiter_entry_tokens(&entry.raw);
-            match entry.code % 3 {
-                0 => specs[group].open.extend(tokens),
-                1 => specs[group].escape.extend(tokens),
-                _ => {
-                    for token in tokens {
-                        if matches!(token.as_str(), "EOL" | "\n" | "\r" | "\r\n") {
-                            specs[group].close_at_eol = true;
-                        } else if !token.is_empty() {
-                            specs[group].close.push(token);
-                        }
-                    }
-                }
-            }
-        }
-        specs
+        delimiter_specs_from_entries(&self.delimiters)
     }
 
     /// Serialize this definition to Notepad++ `userDefineLang.xml` format so it
@@ -2253,6 +2692,31 @@ fn delimiter_entry_tokens(raw: &str) -> Vec<String> {
     }
 }
 
+fn delimiter_specs_from_entries(entries: &[UdlDelimiterEntry]) -> [UdlDelimiterSpec; 8] {
+    let mut specs: [UdlDelimiterSpec; 8] = std::array::from_fn(|_| UdlDelimiterSpec::default());
+    for entry in entries {
+        let group = (entry.code / 3) as usize;
+        if group >= specs.len() {
+            continue;
+        }
+        let tokens = delimiter_entry_tokens(&entry.raw);
+        match entry.code % 3 {
+            0 => specs[group].open.extend(tokens),
+            1 => specs[group].escape.extend(tokens),
+            _ => {
+                for token in tokens {
+                    if matches!(token.as_str(), "EOL" | "\n" | "\r" | "\r\n") {
+                        specs[group].close_at_eol = true;
+                    } else if !token.is_empty() {
+                        specs[group].close.push(token);
+                    }
+                }
+            }
+        }
+    }
+    specs
+}
+
 fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> String {
     if let Ok(Some(ch)) = e.resolve_char_ref() {
         return ch.to_string();
@@ -3645,5 +4109,305 @@ mod tests {
         assert!(serialized.contains("a &lt; b &amp; c"));
         let reparsed = UdlDef::parse_strict(&serialized).unwrap();
         assert_eq!(reparsed, vec![def]);
+    }
+
+    #[test]
+    fn vocabulary_token_decimal_and_prefix_fields_validate() {
+        assert_eq!(
+            parse_udl_token_list("Operators1", "  + - << ").unwrap(),
+            vec!["+", "-", "<<"]
+        );
+        assert_eq!(
+            format_udl_token_list(&["+".to_string(), "<<".to_string()]),
+            "+ <<"
+        );
+        assert!(parse_udl_token_list("Operators1", "").unwrap().is_empty());
+        let err = parse_udl_token_list("Operators1", "+ +").unwrap_err();
+        assert_eq!(err.field(), "Operators1");
+        assert!(err.to_string().contains("duplicate token"));
+        assert!(parse_udl_token_list("Numbers range", ".. ..").is_err());
+
+        assert_eq!(parse_udl_decimal_separator("").unwrap(), 0);
+        assert_eq!(parse_udl_decimal_separator("0").unwrap(), 0);
+        assert_eq!(parse_udl_decimal_separator(".").unwrap(), 0);
+        assert_eq!(parse_udl_decimal_separator("1").unwrap(), 1);
+        assert_eq!(parse_udl_decimal_separator("comma").unwrap(), 1);
+        assert_eq!(parse_udl_decimal_separator("2").unwrap(), 2);
+        assert_eq!(parse_udl_decimal_separator("both").unwrap(), 2);
+        assert!(parse_udl_decimal_separator("3").is_err());
+        assert!(parse_udl_decimal_separator("dot,comma").is_err());
+
+        assert_eq!(parse_udl_keyword_prefix("").unwrap(), [false; 8]);
+        let flags = parse_udl_keyword_prefix("keywords1, Keywords3\nKeywords8").unwrap();
+        assert_eq!(
+            format_udl_keyword_prefix(&flags),
+            "Keywords1 Keywords3 Keywords8"
+        );
+        assert!(parse_udl_keyword_prefix("Keywords9").is_err());
+        assert!(parse_udl_keyword_prefix("Keywords0").is_err());
+        assert!(parse_udl_keyword_prefix("KeywordsX").is_err());
+        assert!(parse_udl_keyword_prefix("Other").is_err());
+        let err = parse_udl_keyword_prefix("Keywords1 Keywords1").unwrap_err();
+        assert!(err.to_string().contains("duplicate keyword class"));
+    }
+
+    #[test]
+    fn vocabulary_delimiters_format_and_parse_roundtrip() {
+        let raw = r"00[ 01\ 02] 03` 04\ 05` 06** 07\ 08((EOL **))";
+        let entries = parse_delimiter_entries(raw);
+        let formatted = format_udl_delimiter_groups(&entries);
+        assert_eq!(
+            formatted,
+            r"1: [ | \ | ] ; 2: ` | \ | ` ; 3: ** | \ | ** EOL"
+        );
+        let parsed = parse_udl_delimiter_groups(&formatted).unwrap();
+        assert_eq!(
+            delimiter_specs_from_entries(&parsed),
+            delimiter_specs_from_entries(&entries)
+        );
+
+        let quoted = parse_udl_delimiter_groups(r#"1: { | \ | } ; 2: "|" | ";" | EOL"#).unwrap();
+        let specs = delimiter_specs_from_entries(&quoted);
+        assert_eq!(specs[0].open, vec!["{"]);
+        assert_eq!(specs[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].close, vec!["}"]);
+        assert_eq!(specs[1].open, vec!["|"]);
+        assert_eq!(specs[1].escape, vec![";"]);
+        assert!(specs[1].close.is_empty());
+        assert!(specs[1].close_at_eol);
+        let rendered = format_udl_delimiter_groups(&quoted);
+        assert_eq!(rendered, r#"1: { | \ | } ; 2: "|" | ";" | EOL"#);
+        assert_eq!(
+            delimiter_specs_from_entries(&parse_udl_delimiter_groups(&rendered).unwrap()),
+            specs
+        );
+
+        // Quoted double quote survives a round-trip (`""` escape).
+        let quote_token = parse_udl_delimiter_groups(r#"1: "a""b" | | "a""b""#).unwrap();
+        let quote_specs = delimiter_specs_from_entries(&quote_token);
+        assert_eq!(quote_specs[0].open, vec!["a\"b"]);
+        assert_eq!(quote_specs[0].close, vec!["a\"b"]);
+        assert_eq!(
+            delimiter_specs_from_entries(
+                &parse_udl_delimiter_groups(&format_udl_delimiter_groups(&quote_token)).unwrap()
+            ),
+            quote_specs
+        );
+
+        assert!(parse_udl_delimiter_groups("").unwrap().is_empty());
+        assert_eq!(
+            parse_udl_delimiter_groups("1: [ | \\ | ] ;").unwrap(),
+            parse_udl_delimiter_groups("1: [ | \\ | ]").unwrap()
+        );
+        // Multiple (including repeated) tokens per slot are preserved.
+        let multi = parse_udl_delimiter_groups("1: ![ [ | \\ | ] ]").unwrap();
+        let multi_specs = delimiter_specs_from_entries(&multi);
+        assert_eq!(multi_specs[0].open, vec!["![", "["]);
+        assert_eq!(multi_specs[0].close, vec!["]", "]"]);
+    }
+
+    #[test]
+    fn vocabulary_delimiters_reject_invalid_input() {
+        for (input, expected) in [
+            ("[ | \\ | ]", "must start with a number"),
+            ("x: [ | | ]", "invalid group number"),
+            ("0: [ | | ]", "out of range"),
+            ("9: [ | | ]", "out of range"),
+            ("1: [ | | ] ; 1: ( | | )", "duplicate delimiter group"),
+            ("1: [ | \\ | ] | extra", "more than 3 slots"),
+            ("1: [ | \\ | \"unterminated", "unterminated quoted token"),
+            ("1: | |", "is empty"),
+            ("1: [ | | ] ; ; 2: ( | | )", "empty delimiter group"),
+            ("1: \"a b\" | | ]", "cannot contain whitespace"),
+            ("1: (( | | ))", "cannot start with '(('"),
+        ] {
+            let err = parse_udl_delimiter_groups(input).unwrap_err();
+            assert_eq!(err.field(), "Delimiters");
+            assert!(err.to_string().contains(expected), "{input:?} -> {err}");
+        }
+    }
+
+    const VOCAB_XML: &str = r#"<NotepadPlus><UserLang name="Rich" ext="rch" udlVersion="2.1">
+        <Settings>
+            <Global caseIgnored="no" decimalSeparator="1" customGlobal="g" />
+            <Prefix Keywords1="yes" customPrefix="p" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments" customComments="c">00// 01 02/* 03*/</Keywords>
+            <Keywords name="Numbers, prefix1">0x</Keywords>
+            <Keywords name="Numbers, prefix2" customNum="n">$</Keywords>
+            <Keywords name="Numbers, extras1">0123456789abcdef</Keywords>
+            <Keywords name="Numbers, extras2">_</Keywords>
+            <Keywords name="Numbers, suffix1">u</Keywords>
+            <Keywords name="Numbers, suffix2">l</Keywords>
+            <Keywords name="Numbers, range">..</Keywords>
+            <Keywords name="Operators1" customOps="o">&lt;&lt; + -</Keywords>
+            <Keywords name="Operators2">**</Keywords>
+            <Keywords name="Delimiters">00[ 01\ 02] 03` 04\ 05` 06** 07\ 08((EOL **))</Keywords>
+        </KeywordLists>
+        <Styles><WordsStyle name="DEFAULT" /></Styles>
+    </UserLang></NotepadPlus>"#;
+
+    #[test]
+    fn vocabulary_form_loads_and_applies_existing_values() {
+        let mut def = UdlDef::parse_strict(VOCAB_XML).unwrap().remove(0);
+        let original_delimiters = def.delimiters.clone();
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.operators1, "<< + -");
+        assert_eq!(form.operators2, "**");
+        assert_eq!(form.number_prefix1, "0x");
+        assert_eq!(form.number_prefix2, "$");
+        assert_eq!(form.number_extras1, "0123456789abcdef");
+        assert_eq!(form.number_extras2, "_");
+        assert_eq!(form.number_suffix1, "u");
+        assert_eq!(form.number_suffix2, "l");
+        assert_eq!(form.number_range, "..");
+        assert_eq!(form.decimal_separator, "1");
+        assert_eq!(form.keyword_prefix, "Keywords1");
+        assert_eq!(
+            form.delimiters,
+            r"1: [ | \ | ] ; 2: ` | \ | ` ; 3: ** | \ | ** EOL"
+        );
+
+        // Re-applying the unchanged form keeps the exact original entries.
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged.delimiters, original_delimiters);
+        let unchanged_xml = unchanged.to_xml();
+        assert!(unchanged_xml.contains("customOps=\"o\""));
+        assert!(unchanged_xml.contains("customNum=\"n\""));
+        assert!(unchanged_xml.contains("customPrefix=\"p\""));
+        assert!(unchanged_xml.contains("customGlobal=\"g\""));
+        assert!(unchanged_xml.contains("customComments=\"c\""));
+
+        let edited = UdlVocabularyForm {
+            operators1: "=> <<".to_string(),
+            operators2: String::new(),
+            number_prefix1: "0x 0b".to_string(),
+            number_prefix2: String::new(),
+            number_extras1: "0123456789abcdef".to_string(),
+            number_extras2: "_".to_string(),
+            number_suffix1: "u".to_string(),
+            number_suffix2: "l".to_string(),
+            number_range: "..".to_string(),
+            delimiters: r"1: { | \ | } ; 4: /* | | */ EOL".to_string(),
+            decimal_separator: "2".to_string(),
+            keyword_prefix: "Keywords2 Keywords4".to_string(),
+        };
+        edited.apply_to(&mut def).unwrap();
+        assert_eq!(def.operators1, vec!["=>", "<<"]);
+        assert!(def.operators2.is_empty());
+        assert_eq!(def.number_prefix1, vec!["0x", "0b"]);
+        assert!(def.number_prefix2.is_empty());
+        assert_eq!(def.decimal_separator, 2);
+        assert_eq!(
+            def.keyword_prefix,
+            [false, true, false, true, false, false, false, false]
+        );
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["{"]);
+        assert_eq!(specs[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].close, vec!["}"]);
+        assert_eq!(specs[3].open, vec!["/*"]);
+        assert_eq!(specs[3].close, vec!["*/"]);
+        assert!(specs[3].close_at_eol);
+
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains("customOps=\"o\""));
+        assert!(xml_out.contains("customNum=\"n\""));
+        assert!(xml_out.contains("customPrefix=\"p\""));
+        assert!(xml_out.contains("customGlobal=\"g\""));
+        assert!(xml_out.contains("customComments=\"c\""));
+        assert!(xml_out.contains("decimalSeparator=\"2\""));
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.operators1, def.operators1);
+        assert_eq!(reparsed.operators2, def.operators2);
+        assert_eq!(reparsed.number_prefix1, def.number_prefix1);
+        assert_eq!(reparsed.number_prefix2, def.number_prefix2);
+        assert_eq!(reparsed.number_extras1, def.number_extras1);
+        assert_eq!(reparsed.number_extras2, def.number_extras2);
+        assert_eq!(reparsed.number_suffix1, def.number_suffix1);
+        assert_eq!(reparsed.number_suffix2, def.number_suffix2);
+        assert_eq!(reparsed.number_range, def.number_range);
+        assert_eq!(reparsed.decimal_separator, def.decimal_separator);
+        assert_eq!(reparsed.keyword_prefix, def.keyword_prefix);
+        assert_eq!(reparsed.delimiter_specs(), def.delimiter_specs());
+    }
+
+    #[test]
+    fn vocabulary_form_empty_clears_fields_and_invalid_is_atomic() {
+        let mut def = UdlDef::parse_strict(VOCAB_XML).unwrap().remove(0);
+        let before = def.clone();
+        let mut invalid = UdlVocabularyForm::from_def(&def);
+        invalid.operators1 = "+ +".to_string();
+        invalid.keyword_prefix = "Keywords1".to_string();
+        let err = invalid.apply_to(&mut def).unwrap_err();
+        assert_eq!(err.field(), "Operators1");
+        assert_eq!(def, before);
+
+        let cleared = UdlVocabularyForm {
+            decimal_separator: "  ".to_string(),
+            ..UdlVocabularyForm::default()
+        };
+        cleared.apply_to(&mut def).unwrap();
+        assert!(def.operators1.is_empty());
+        assert!(def.operators2.is_empty());
+        assert!(def.number_prefix1.is_empty());
+        assert!(def.number_prefix2.is_empty());
+        assert!(def.number_extras1.is_empty());
+        assert!(def.number_extras2.is_empty());
+        assert!(def.number_suffix1.is_empty());
+        assert!(def.number_suffix2.is_empty());
+        assert!(def.number_range.is_empty());
+        assert!(def.delimiters.is_empty());
+        assert_eq!(def.decimal_separator, 0);
+        assert_eq!(def.keyword_prefix, [false; 8]);
+        let reparsed = UdlDef::parse_strict(&def.to_xml()).unwrap().remove(0);
+        assert!(reparsed.operators1.is_empty());
+        assert!(reparsed.delimiters.is_empty());
+        assert_eq!(reparsed.decimal_separator, 0);
+        assert_eq!(reparsed.keyword_prefix, [false; 8]);
+        let cleared_xml = def.to_xml();
+        assert!(cleared_xml.contains("customOps=\"o\""));
+        assert!(cleared_xml.contains("customPrefix=\"p\""));
+    }
+
+    #[test]
+    fn vocabulary_form_saves_through_table_update_and_export() {
+        let dir = temp_dir("vocab-table");
+        let original = UdlDef::parse_strict(VOCAB_XML).unwrap().remove(0);
+        UdlTable::create_udl_in_dir(&dir, &original).unwrap();
+        let mut loaded = UdlTable::load_from_dir(&dir).all()[0].clone();
+        let mut form = UdlVocabularyForm::from_def(&loaded);
+        form.operators1 = "=> +".to_string();
+        form.number_extras2 = "xyz".to_string();
+        form.delimiters = r"1: { | \ | } ; 2: ` | | ` EOL".to_string();
+        form.keyword_prefix = "Keywords1 Keywords8".to_string();
+        form.decimal_separator = "2".to_string();
+        form.apply_to(&mut loaded).unwrap();
+        UdlTable::update_udl_in_dir(&dir, &original.name, &loaded).unwrap();
+
+        let table = UdlTable::load_from_dir(&dir);
+        let got = &table.all()[0];
+        assert_eq!(got.operators1, vec!["=>", "+"]);
+        assert_eq!(got.number_extras2, vec!["xyz"]);
+        assert_eq!(got.decimal_separator, 2);
+        assert!(got.keyword_prefix_enabled("Keywords1"));
+        assert!(got.keyword_prefix_enabled("Keywords8"));
+        let specs = got.delimiter_specs();
+        assert_eq!(specs[0].open, vec!["{"]);
+        assert_eq!(specs[0].close, vec!["}"]);
+        assert_eq!(specs[1].open, vec!["`"]);
+        assert_eq!(specs[1].close, vec!["`"]);
+        assert!(specs[1].close_at_eol);
+        let source = std::fs::read_to_string(dir.join("udl").join("Rich.xml")).unwrap();
+        assert!(source.contains("customOps=\"o\""));
+        assert!(source.contains("customNum=\"n\""));
+
+        let export = dir.join("export.xml");
+        UdlTable::export_udl(got, &export).unwrap();
+        let exported = UdlDef::parse_strict(&std::fs::read_to_string(&export).unwrap()).unwrap();
+        assert_eq!(exported, vec![got.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
