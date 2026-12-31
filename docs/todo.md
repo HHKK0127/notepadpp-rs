@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 93664505996bf8fda26772103450b458d30ee483 -->
+<!-- hash: f2c0e7ecc3e488d99be1e41a3ca37fabe45a5e30 -->
 
 ## todo
 
@@ -644,6 +644,8 @@
   > Markdown TeX 省略可能引数付きマクロ定義の展開を main へ統合 commit: 33fc393
 - [x] `  #114.106` PDF 残差: CFF1 サブセット化・CFF2/可変 CFF の扱い調査と実装判断
   > PDF CFF1 限定サブセット化と CFF2/可変 CFF フォールバック文書化を main へ統合 commit: 8a55335
+- [x] `  #114.107` Windows CI 修正: remote FTPS/active テストの失敗解消
+  > Windows CI の remote FTPS/active テスト失敗修正を main へ統合 commit: a694dd8
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
