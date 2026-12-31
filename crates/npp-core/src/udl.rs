@@ -651,22 +651,55 @@ fn parse_udl_keyword_pattern(token: &str) -> Option<UdlKeywordPattern> {
     Some(UdlKeywordPattern { parts, separators })
 }
 
-/// Format a keyword class as whitespace-separated words for the form.
+/// Normalize actual VT/BS characters inside one raw keyword token to the
+/// explicit `\v`/`\b` escapes used by the XML quotes. Existing backslash
+/// escapes are kept intact so `\v`/`\b` are not double-escaped.
+fn normalize_udl_keyword_separators(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '\u{000B}' => out.push_str("\\v"),
+            '\u{0008}' => out.push_str("\\b"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Format a keyword class as whitespace-separated words for the form. Actual
+/// VT/BS characters are shown as their `\v`/`\b` escapes so the form value
+/// round-trips through [`parse_udl_keyword_words`].
 fn format_udl_keyword_words(words: Option<String>) -> String {
     words
-        .map(|text| split_udl_keyword_raw_tokens(&text).join(" "))
+        .map(|text| {
+            split_udl_keyword_raw_tokens(&text)
+                .into_iter()
+                .map(|token| normalize_udl_keyword_separators(&token))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .unwrap_or_default()
 }
 
 /// Parse one keyword class field as whitespace-separated words, rejecting
 /// duplicates and control characters. Quoted multi-part keyword phrases stay
-/// one form token.
+/// one form token, and actual VT/BS characters are normalized to `\v`/`\b`.
 pub fn parse_udl_keyword_words(
     field: &'static str,
     raw: &str,
 ) -> Result<Vec<String>, UdlFieldError> {
     let mut tokens: Vec<String> = Vec::new();
-    for token in split_udl_keyword_raw_tokens(raw) {
+    for token in split_udl_keyword_raw_tokens(raw)
+        .into_iter()
+        .map(|token| normalize_udl_keyword_separators(&token))
+    {
         if tokens.iter().any(|existing| existing == &token) {
             return Err(UdlFieldError::new(
                 field,
@@ -6254,5 +6287,85 @@ mod tests {
         .remove(0);
         assert_eq!(absent.force_pure_lc, 0);
         assert!(!absent.to_xml().contains("forcePureLC"));
+    }
+
+    #[test]
+    fn vocabulary_form_normalizes_actual_vt_bs_on_roundtrip() {
+        let mut def = UdlDef::parse_strict(KEYWORD_CLASSES_XML).unwrap().remove(0);
+        def.set_keyword_class("Keywords2", "one\u{000B}two three\u{0008}four");
+        let original_patterns =
+            parse_udl_keyword_patterns(&def.keyword_class("Keywords2").unwrap());
+
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, r"one\vtwo three\bfour");
+        let mut applied = def.clone();
+        form.apply_to(&mut applied).unwrap();
+        assert_eq!(
+            applied.keyword_class("Keywords2").as_deref(),
+            Some(r"one\vtwo three\bfour")
+        );
+        assert_eq!(
+            parse_udl_keyword_patterns(&applied.keyword_class("Keywords2").unwrap()),
+            original_patterns
+        );
+        let xml_out = applied.to_xml();
+        assert!(xml_out.contains(r"one\vtwo three\bfour"), "{xml_out}");
+        assert!(xml_out.contains("customKeywords=\"k2\""), "{xml_out}");
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords2").as_deref(),
+            Some(r"one\vtwo three\bfour")
+        );
+
+        // Actual VT/BS pasted into a form field are accepted as explicit escapes.
+        let mut form = UdlVocabularyForm::from_def(&applied);
+        form.keywords3 = "alpha\u{000B}beta gamma\u{0008}delta".to_string();
+        form.apply_to(&mut applied).unwrap();
+        assert_eq!(
+            applied.keyword_class("Keywords3").as_deref(),
+            Some(r"alpha\vbeta gamma\bdelta")
+        );
+    }
+
+    #[test]
+    fn vocabulary_form_loads_edits_and_saves_explicit_vt_bs_escapes() {
+        let xml = r#"<NotepadPlus><UserLang name="Esc" ext="esc" udlVersion="2.1">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Keywords2">one\vtwo 'a b' three\bfour "quoted phrase"</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let mut def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(
+            form.keywords2,
+            r#"one\vtwo 'a b' three\bfour "quoted phrase""#
+        );
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged, def);
+
+        let mut edited = form;
+        edited.keywords2 = r#"one\vtwo 'a b' three\bfour "x y" plain"#.to_string();
+        edited.apply_to(&mut def).unwrap();
+        assert_eq!(
+            def.keyword_class("Keywords2").as_deref(),
+            Some(r#"one\vtwo 'a b' three\bfour "x y" plain"#)
+        );
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains(r"one\vtwo"), "{xml_out}");
+        assert!(xml_out.contains(r"three\bfour"), "{xml_out}");
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(
+            reparsed.keyword_class("Keywords2"),
+            def.keyword_class("Keywords2")
+        );
+        let patterns = parse_udl_keyword_patterns(&reparsed.keyword_class("Keywords2").unwrap());
+        assert_eq!(patterns.len(), 5);
+        assert_eq!(patterns[0].parts, vec!["one", "two"]);
+        assert_eq!(patterns[1].parts, vec!["a", "b"]);
+        assert_eq!(patterns[2].parts, vec!["three", "four"]);
+        assert_eq!(patterns[3].parts, vec!["x", "y"]);
+        assert_eq!(patterns[4].parts, vec!["plain"]);
     }
 }
