@@ -1167,10 +1167,6 @@ fn pattern_has_branch_reset(pattern: &str) -> bool {
                 i = j;
                 continue;
             }
-            if !esc.is_ascii() {
-                i += 1;
-                continue;
-            }
             i += 2;
             continue;
         }
@@ -2167,6 +2163,7 @@ impl<'a> BranchResetRewriter<'a> {
                         let end = i + 3 + rel + 1;
                         self.out.push_str(&self.pattern[i..end]);
                         i = end;
+                        self.class_first = false;
                         continue;
                     }
                     if esc == b'c' && i + 2 < self.pattern.len() && self.bytes[i + 2].is_ascii() {
@@ -4055,6 +4052,45 @@ mod tests {
         assert_eq!(m.len(), 2, "{m:?}");
         let (out, n) = replace_all("aあ bあ", r"(?|(a)|(b))[あ]", "$1", &o, None).unwrap();
         assert_eq!((out.as_str(), n), ("a b", 2));
+    }
+
+    #[test]
+    fn branch_reset_class_leading_escapes_close_class_and_keep_capture_map() {
+        let mut o = opts();
+        o.regex = true;
+        o.match_case = true;
+
+        // A class whose first element is a braced escape must still close at
+        // `]`, so the surrounding group and branch-reset alternatives parse.
+        let m = find_all("aα b", r"(?|(a[\p{InGreek}])|(b))", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("aα b", r"(?|(a[\p{InGreek}])|(b))", "<$1>", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("<aα> <b>", 2));
+
+        // Capture numbering and `$1`/`$2` stay aligned across both branches
+        // for each leading escape form.
+        for (class, sample) in [
+            (r"[\p{InGreek}]", "α"),
+            (r"[\P{InGreek}]", "A"),
+            (r"[\N{period}]", "."),
+            (r"[\x{3B1}]", "α"),
+            (r"[\u]", "A"),
+            (r"[\U]", "a"),
+        ] {
+            let pattern = format!(r"(?|(a{class})({class})|(b)(c))");
+            let text = format!("a{sample}{sample} bc");
+            let m = find_all(&text, &pattern, &o, None).unwrap();
+            assert_eq!(m.len(), 2, "{class}: {m:?}");
+            let expected = format!("a{sample}/{sample} b/c");
+            let (out, n) = replace_all(&text, &pattern, "$1/$2", &o, None).unwrap();
+            assert_eq!((out.as_str(), n), (expected.as_str(), 2), "{class}");
+        }
+
+        // Backreferences use the shared logical group after the class closes.
+        let m = find_all("αα bb", r"(?|([\p{InGreek}])|(b))\1", &o, None).unwrap();
+        assert_eq!(m.len(), 2, "{m:?}");
+        let (out, n) = replace_all("αα bb", r"(?|([\p{InGreek}])|(b))\1", "$1", &o, None).unwrap();
+        assert_eq!((out.as_str(), n), ("α b", 2));
     }
 
     #[test]
