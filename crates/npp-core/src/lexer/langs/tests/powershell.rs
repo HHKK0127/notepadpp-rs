@@ -20,6 +20,16 @@ fn powershell_comments_and_doc_keywords() {
             (TokenKind::Comment, "# tail".to_string()),
         ]
     );
+    // Upstream only checks `#region` / `#endregion` in its fold pass; the
+    // colorizer treats them like any other `#` line comment.
+    assert_eq!(
+        tokens_of(&ps, "#region Setup"),
+        vec![(TokenKind::Comment, "#region Setup".to_string())]
+    );
+    assert_eq!(
+        tokens_of(&ps, "  #endregion"),
+        vec![(TokenKind::Comment, "#endregion".to_string())]
+    );
     assert_eq!(
         tokens_of(&ps, "<# stream #>"),
         vec![(TokenKind::CommentStream, "<# stream #>".to_string())]

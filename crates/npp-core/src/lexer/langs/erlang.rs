@@ -61,18 +61,32 @@ pub(in crate::lexer) fn erlang_quote_token_kind(quote_state: ErlangQuoteState) -
     }
 }
 
+/// Result of scanning an Erlang quoted literal.
+pub(in crate::lexer) enum ErlangQuoteScan {
+    /// The scan reached the closing quote or the end of the line.
+    Finished {
+        end: usize,
+        closed: bool,
+        state: ErlangQuoteState,
+    },
+    /// A quoted atom/node name contained a second `@`. Upstream flushes the
+    /// characters before that `@` with the current state and resets to
+    /// DEFAULT at the `@`, so lexing resumes just after `at`.
+    NodeNameSplit { at: usize },
+}
+
 /// Scan an Erlang quoted literal starting at `content_start` (just after the
 /// opening quote for a fresh literal, or `0` when resuming on a later line).
 ///
 /// A closing quote is escaped only when preceded by an odd number of
 /// consecutive backslashes (e.g. `"C:\\"` closes correctly). A quoted atom
-/// switches to a quoted node name when it contains `@`. Returns the token end
-/// index, whether it closed on this line, and the effective literal state.
+/// switches to a quoted node name when it contains `@`; a second `@` in
+/// `NODE_NAME_QUOTED` ends the literal early as in `LexErlang`.
 pub(in crate::lexer) fn scan_erlang_quoted(
     chars: &[char],
     content_start: usize,
     mut quote_state: ErlangQuoteState,
-) -> (usize, bool, ErlangQuoteState) {
+) -> ErlangQuoteScan {
     let n = chars.len();
     let quote = if quote_state == ErlangQuoteState::String {
         '"'
@@ -84,10 +98,18 @@ pub(in crate::lexer) fn scan_erlang_quoted(
     while j < n {
         let ch = chars[j];
         if ch == quote && backslashes % 2 == 0 {
-            return (j + 1, true, quote_state);
+            return ErlangQuoteScan::Finished {
+                end: j + 1,
+                closed: true,
+                state: quote_state,
+            };
         }
-        if quote_state == ErlangQuoteState::Atom && ch == '@' {
-            quote_state = ErlangQuoteState::NodeName;
+        if ch == '@' {
+            if quote_state == ErlangQuoteState::Atom {
+                quote_state = ErlangQuoteState::NodeName;
+            } else if quote_state == ErlangQuoteState::NodeName {
+                return ErlangQuoteScan::NodeNameSplit { at: j };
+            }
         }
         if ch == '\\' {
             backslashes += 1;
@@ -96,7 +118,51 @@ pub(in crate::lexer) fn scan_erlang_quoted(
         }
         j += 1;
     }
-    (n, false, quote_state)
+    ErlangQuoteScan::Finished {
+        end: n,
+        closed: false,
+        state: quote_state,
+    }
+}
+
+/// Emit a freshly opened `'...'` atom/node-name literal at `quote_start`.
+///
+/// `split_kind` is the style upstream's state has leaked into the literal
+/// when a second `@` splits it (`Error` normally, `ModuleName` right after a
+/// module prefix). Returns the index at which lexing should resume, or `None`
+/// when an unterminated literal consumed the rest of the line.
+pub(in crate::lexer) fn push_erlang_quoted_atom(
+    chars: &[char],
+    quote_start: usize,
+    split_kind: TokenKind,
+    tokens: &mut Vec<Token>,
+    state: &mut LexState,
+) -> Option<usize> {
+    match scan_erlang_quoted(chars, quote_start + 1, ErlangQuoteState::Atom) {
+        ErlangQuoteScan::Finished {
+            end,
+            closed,
+            state: effective,
+        } => {
+            tokens.push(Token::new(
+                quote_start,
+                end,
+                erlang_quote_token_kind(effective),
+            ));
+            if closed {
+                Some(end)
+            } else {
+                state.erlang_quote = Some(effective);
+                None
+            }
+        }
+        ErlangQuoteScan::NodeNameSplit { at } => {
+            if at > quote_start {
+                tokens.push(Token::new(quote_start, at, split_kind));
+            }
+            Some(at + 1)
+        }
+    }
 }
 
 /// Scan an Erlang numeral starting at `start` (a digit or a sign followed by
@@ -207,15 +273,28 @@ impl Lexer {
 
         // Continue a quoted literal carried over from the previous line.
         if let Some(quote) = state.erlang_quote.take() {
-            let (end, closed, effective) = scan_erlang_quoted(&chars, 0, quote);
-            if end > 0 {
-                tokens.push(Token::new(0, end, erlang_quote_token_kind(effective)));
+            match scan_erlang_quoted(&chars, 0, quote) {
+                ErlangQuoteScan::Finished {
+                    end,
+                    closed,
+                    state: effective,
+                } => {
+                    if end > 0 {
+                        tokens.push(Token::new(0, end, erlang_quote_token_kind(effective)));
+                    }
+                    if !closed {
+                        state.erlang_quote = Some(effective);
+                        return (tokens, state);
+                    }
+                    i = end;
+                }
+                ErlangQuoteScan::NodeNameSplit { at } => {
+                    if at > 0 {
+                        tokens.push(Token::new(0, at, TokenKind::Error));
+                    }
+                    i = at + 1;
+                }
             }
-            if !closed {
-                state.erlang_quote = Some(effective);
-                return (tokens, state);
-            }
-            i = end;
         }
 
         while i < n {
@@ -229,8 +308,14 @@ impl Lexer {
                 break;
             }
             if ch == '"' {
-                let (end, closed, effective) =
-                    scan_erlang_quoted(&chars, i + 1, ErlangQuoteState::String);
+                let ErlangQuoteScan::Finished {
+                    end,
+                    closed,
+                    state: effective,
+                } = scan_erlang_quoted(&chars, i + 1, ErlangQuoteState::String)
+                else {
+                    unreachable!("strings never split on @");
+                };
                 tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
                 if !closed {
                     state.erlang_quote = Some(effective);
@@ -253,19 +338,24 @@ impl Lexer {
                 continue;
             }
             if ch == '\'' {
-                let (end, closed, effective) =
-                    scan_erlang_quoted(&chars, i + 1, ErlangQuoteState::Atom);
-                tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
-                if !closed {
-                    state.erlang_quote = Some(effective);
+                if let Some(next) =
+                    push_erlang_quoted_atom(&chars, i, TokenKind::Error, &mut tokens, &mut state)
+                {
+                    i = next;
+                    continue;
                 }
-                i = end;
-                continue;
+                return (tokens, state);
             }
             if ch == '?' {
                 if chars.get(i + 1) == Some(&'\'') {
-                    let (end, closed, effective) =
-                        scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Macro);
+                    let ErlangQuoteScan::Finished {
+                        end,
+                        closed,
+                        state: effective,
+                    } = scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Macro)
+                    else {
+                        unreachable!("quoted macros never split on @");
+                    };
                     tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
                     if !closed {
                         state.erlang_quote = Some(effective);
@@ -288,8 +378,14 @@ impl Lexer {
             }
             if ch == '#' {
                 if chars.get(i + 1) == Some(&'\'') {
-                    let (end, closed, effective) =
-                        scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Record);
+                    let ErlangQuoteScan::Finished {
+                        end,
+                        closed,
+                        state: effective,
+                    } = scan_erlang_quoted(&chars, i + 2, ErlangQuoteState::Record)
+                    else {
+                        unreachable!("quoted records never split on @");
+                    };
                     tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
                     if !closed {
                         state.erlang_quote = Some(effective);
@@ -355,51 +451,99 @@ impl Lexer {
                 continue;
             }
             if ch.is_ascii_lowercase() {
-                let start = i;
+                // Reproduce LexErlang's ATOM_UNQUOTED / NODE_NAME_UNQUOTED
+                // state machine: `seg_start` is the current unstyled segment,
+                // `j` the next character to examine, and `flush_kind` the
+                // style left over from `MODULES` when a second `@` ends a
+                // node name (normally UNKNOWN/Error).
+                let mut seg_start = i;
                 let mut j = i + 1;
-                while j < n && is_erlang_word_char(chars[j]) {
-                    j += 1;
-                }
-                let mut node = false;
-                if j < n && chars[j] == '@' {
-                    node = true;
-                    j += 1;
-                    while j < n && (is_erlang_word_char(chars[j]) || chars[j] == '@') {
-                        j += 1;
+                let mut in_node = false;
+                let mut flush_kind = TokenKind::Error;
+                loop {
+                    if j >= n {
+                        let kind = if in_node {
+                            TokenKind::NodeName
+                        } else {
+                            let word: String = chars[seg_start..n].iter().collect();
+                            self.classify_erlang_atom(&word, None)
+                        };
+                        tokens.push(Token::new(seg_start, n, kind));
+                        i = n;
+                        break;
                     }
-                }
-                if !node
-                    && j < n
-                    && chars[j] == ':'
-                    && chars
-                        .get(j + 1)
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '\'')
-                {
-                    tokens.push(Token::new(start, j + 1, TokenKind::ModuleName));
-                    i = j + 1;
-                    if chars.get(i) == Some(&'\'') {
+                    let current = chars[j];
+                    if in_node {
+                        if current == '@' {
+                            tokens.push(Token::new(seg_start, j, flush_kind));
+                            i = j + 1;
+                            break;
+                        }
+                        if !is_erlang_word_char(current) {
+                            tokens.push(Token::new(seg_start, j, TokenKind::NodeName));
+                            i = j;
+                            break;
+                        }
+                        j += 1;
                         continue;
                     }
-                    let word_start = i;
-                    while i < n && is_erlang_word_char(chars[i]) {
-                        i += 1;
+                    if current == '@' {
+                        in_node = true;
+                        j += 1;
+                        continue;
                     }
-                    if i > word_start {
-                        let word: String = chars[word_start..i].iter().collect();
-                        let kind = self.classify_erlang_atom(&word, chars.get(i).copied());
-                        tokens.push(Token::new(word_start, i, kind));
+                    if current == ':' {
+                        let next_pos = j + 1;
+                        if chars.get(next_pos) == Some(&' ') {
+                            // Upstream leaves the state at UNKNOWN and clears
+                            // the parse state, so the rest of the line stays
+                            // `UNKNOWN: ERROR`.
+                            tokens.push(Token::new(seg_start, n, TokenKind::Error));
+                            i = n;
+                            break;
+                        }
+                        let next_char = chars.get(next_pos).copied();
+                        if next_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '\'') {
+                            tokens.push(Token::new(seg_start, j + 1, TokenKind::ModuleName));
+                            if next_char == Some('\'') {
+                                let resumed = push_erlang_quoted_atom(
+                                    &chars,
+                                    next_pos,
+                                    TokenKind::ModuleName,
+                                    &mut tokens,
+                                    &mut state,
+                                );
+                                match resumed {
+                                    Some(next) => {
+                                        i = next;
+                                        break;
+                                    }
+                                    None => return (tokens, state),
+                                }
+                            }
+                            // Upstream's `Forward()` consumes the first
+                            // character after the colon without processing
+                            // it, but keeps it in the next segment.
+                            seg_start = next_pos;
+                            flush_kind = TokenKind::ModuleName;
+                            j = next_pos + 1;
+                            continue;
+                        }
+                        // Non-space, non-alphanumeric/non-quote followers
+                        // (e.g. `foo:@bar`, `foo::bar`) skip the colon and
+                        // the following character without ending the atom.
+                        j = next_pos + 1;
+                        continue;
                     }
-                    continue;
+                    if !is_erlang_word_char(current) {
+                        let word: String = chars[seg_start..j].iter().collect();
+                        let kind = self.classify_erlang_atom(&word, chars.get(j).copied());
+                        tokens.push(Token::new(seg_start, j, kind));
+                        i = j;
+                        break;
+                    }
+                    j += 1;
                 }
-                if node {
-                    tokens.push(Token::new(start, j, TokenKind::NodeName));
-                    i = j;
-                    continue;
-                }
-                let word: String = chars[start..j].iter().collect();
-                let kind = self.classify_erlang_atom(&word, chars.get(j).copied());
-                tokens.push(Token::new(start, j, kind));
-                i = j;
                 continue;
             }
             if is_erlang_operator(ch) {

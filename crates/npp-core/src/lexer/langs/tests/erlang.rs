@@ -528,6 +528,130 @@ fn erlang_directives_and_operators() {
 }
 
 #[test]
+fn erlang_upstream_atom_and_node_edge_cases() {
+    let erlang = lexer("erlang");
+    // A second `@` ends a quoted node name early in LexErlang: the part up
+    // to the `@` is UNKNOWN, the `@` is default, and normal lexing resumes.
+    assert_eq!(
+        tokens_of(&erlang, "'a@b@c'"),
+        vec![
+            (TokenKind::Error, "'a@b".to_string()),
+            (TokenKind::Atom, "c".to_string()),
+            (TokenKind::AtomQuoted, "'".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "'a@b@c@d'"),
+        vec![
+            (TokenKind::Error, "'a@b".to_string()),
+            (TokenKind::NodeName, "c@d".to_string()),
+            (TokenKind::AtomQuoted, "'".to_string()),
+        ]
+    );
+    // Quoted macros and records do not treat `@` specially.
+    assert_eq!(
+        tokens_of(&erlang, "?'a@b@c'"),
+        vec![(TokenKind::MacroQuoted, "?'a@b@c'".to_string())]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "#'a@b@c'"),
+        vec![(TokenKind::RecordQuoted, "#'a@b@c'".to_string())]
+    );
+    for (line, expected) in [
+        (
+            "a@b@c",
+            vec![
+                (TokenKind::Error, "a@b".to_string()),
+                (TokenKind::Atom, "c".to_string()),
+            ],
+        ),
+        (
+            "a@b@c@d",
+            vec![
+                (TokenKind::Error, "a@b".to_string()),
+                (TokenKind::NodeName, "c@d".to_string()),
+            ],
+        ),
+        (
+            "a@@b",
+            vec![
+                (TokenKind::Error, "a@".to_string()),
+                (TokenKind::Atom, "b".to_string()),
+            ],
+        ),
+    ] {
+        assert_eq!(tokens_of(&erlang, line), expected, "{line}");
+    }
+    // `atom: ` leaves upstream's parser in UNKNOWN for the rest of the line.
+    assert_eq!(
+        tokens_of(&erlang, "foo: bar"),
+        vec![(TokenKind::Error, "foo: bar".to_string())]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "X = foo: bar % note"),
+        vec![
+            (TokenKind::Variable, "X".to_string()),
+            (TokenKind::Operator, "=".to_string()),
+            (TokenKind::Error, "foo: bar % note".to_string()),
+        ]
+    );
+    // Module prefixes keep upstream's skipped character and atom state.
+    assert_eq!(
+        tokens_of(&erlang, "foo:bar"),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::Atom, "bar".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:1"),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::Atom, "1".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:bar@baz"),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::NodeName, "bar@baz".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:bar@baz@qux"),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::ModuleName, "bar@baz".to_string()),
+            (TokenKind::Atom, "qux".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:'a@b@c'"),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::ModuleName, "'a@b".to_string()),
+            (TokenKind::Atom, "c".to_string()),
+            (TokenKind::AtomQuoted, "'".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:"),
+        vec![(TokenKind::Atom, "foo:".to_string())]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:@bar"),
+        vec![(TokenKind::Atom, "foo:@bar".to_string())]
+    );
+    assert_eq!(
+        tokens_of(&erlang, "foo:(bar)"),
+        vec![
+            (TokenKind::Atom, "foo:(bar".to_string()),
+            (TokenKind::Operator, ")".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn erlang_multiline_state_and_unterminated_literals() {
     let erlang = lexer("erlang");
     let (tokens, state) = erlang.tokenize_line("\"line1", LexState::default());

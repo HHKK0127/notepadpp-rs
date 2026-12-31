@@ -962,8 +962,11 @@
   type3 → USER KEYWORDS）を色分けする。単一引用符・二重引用符文字列も上流同様に行を
   またいで状態を保持する。スコープ付き変数 $env:PATH は上流が : で分断するのに対し
   1 つの VARIABLE にまとめる独自拡張。同梱モデルでは type3 が空のため USER KEYWORDS は
-  語彙追加時のみ発火する。上流の折りたたみ（fold）は本方針（「折りたたみ（fold）
-  方針」参照）により共通インデント折りたたみを使い、region コメントは対象外
+  語彙追加時のみ発火する。`#region` / `#endregion` は上流 `ColourisePowerShellDoc`
+  では特別扱いされず通常の `#` 行コメント（COMMENT）であり、上流 `FoldPowerShellDoc`
+  が `fold.comment` 有効時に折りたたみレベルを増減するだけなので、レクサー色分けの
+  追加実装は不要（本移植でも通常の COMMENTS トークン）。上流の折りたたみ（fold）は
+  本方針（「折りたたみ（fold）方針」参照）により共通インデント折りたたみを使う
 - Diff: LexerKind::Diff / tokenize_diff を追加し、上流 LexDiff の StyleForLine と同じ
   行単位・無状態の判定で diff / Index: （COMMAND）、--- / +++ / *** / ==== / ? ヘッダ
   （HEADER、--- / +++ / *** の数値かつ / を含まない位置行は POSITION）、@@ ... @@ や
@@ -1153,6 +1156,15 @@
   不正な基数・基数直後の不正桁・桁のない基数表記
   （2# 等）・不完全な指数・
   後にマクロ/レコードが続かない ? / # は Error（UNKNOWN: ERROR）にする。
+  ATOM_UNQUOTED / NODE_NAME_UNQUOTED / ATOM_QUOTED / NODE_NAME_QUOTED の状態遷移は
+  上流の異常系も再現する: @ を複数含むノード名（'a@b@c' や a@b@c の2個目の @ で
+  手前を UNKNOWN/Error として切り離し、@ の後ろから再解析）と引用アトム
+  （'a@b@c' は Error "'a@b" + Atom "c"、末尾の ' は新しい未閉引用として扱う）、
+  ノード名の2個目の @ でモジュール名状態（MODULES）が残る場合は同じく ModuleName で
+  切り離す、モジュール名直後の文字を上流同様に読み飛ばす（foo:bar@baz の NodeName、
+  foo:@bar の Atom 全体など）、`foo: bar` のコロン+空白では行末まで Error
+  （UNKNOWN）にする。ATOM_UNQUOTED / NODE_NAME_UNQUOTED の語境界・関数名判定も
+  上流と同じく現在セグメントで行う。
   複数行の文字列・引用アトム・引用マクロ・引用レコードは LexState::erlang_quote
   （ErlangQuoteState）で次行へ持ち越し、reset_embedded_code_state でクリアする。
   TokenKind に CommentFunction / CommentModule / Atom / AtomQuoted / Record /
@@ -1161,11 +1173,11 @@
   DEFAULT COMMENT、Error の末尾に UNKNOWN: ERROR を追加する。npp-ui::markdown_preview
   のフォールバック色にも新規トークンを追加する。
   残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
-  共通インデント折りたたみ。@ を複数含む引用アトムやノード名
-  （'a@b@c' / a@b@c の途中切り詰め）や foo: bar の UNKNOWN 化等の異常系は
-  通常トークンへフォールバックする。
+  共通インデント折りたたみ。`foo: bar` の UNKNOWN は上流では行末を越えて後続行にも
+  残るが、行単位トークナイザでは対象行の行末までを Error とする。
   未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
-  字句スタイルで出力し erlang_quote を持ち越す
+  字句スタイルで出力し erlang_quote を持ち越す（`'a@b@c'` のような2個目の @ の後ろに
+  現れる未閉の `'` も同様）。
 - VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs/mod.rs の KIND_OVERRIDES
   で割り当てる。上流 LexVHDL に従い、-- 行コメント（COMMENT）、--! 行コメント
   （COMMENT LINE BANG）、/* ... */ ブロックコメント（COMMENT BLOCK）、"..." 文字列
@@ -1390,9 +1402,11 @@
   MATLAB の折りたたみは本方針の共通インデント方式で、Octave モードは matlab 言語のグローバル切替（Config::matlab_octave_mode）として上流 ColouriseOctaveDoc 相当の差分を実装済みだが、独立言語ではなく Octave 専用キーワード表・スタイル表は持たない。上流 line state の 8 ビット折り返しレベルは再現せず i32 で保持、未終端文字列は上流同様にエラー専用スタイルを持たない。
   Fortran は STRING EOL の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）。
   Lua は STRING EOL の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）。
-  Erlang は折りたたみが本方針の共通インデント方式で、@ を複数含む引用アトムやノード名、
-  foo: bar の UNKNOWN 化等の異常系は通常トークンへフォールバックする（単独の
-  + / -、符号付き指数、コメントの @... 検出は上流の挙動を再現済み）。
+  Erlang は折りたたみが本方針の共通インデント方式で、単独の + / -、符号付き指数、
+  コメントの @... 検出、@ を複数含む引用アトム/ノード名の2個目 @ での切り離し、
+  `foo: bar` の行末まで UNKNOWN 化は上流の挙動を再現済み。残差は `foo: bar` の
+  UNKNOWN が上流では後続行に及ぶ点と、未閉の引用リテラルを字句スタイルで出力して
+  erlang_quote を持ち越す点。
   VHDL の折りたたみは本方針の共通インデント方式（符号付き指数は上流同様に数値・演算子・数値へ分割）。
   Tcl は折りたたみが本方針の共通インデント方式で、上流で到達しない WORD IN QUOTE を出力しない。
   subParen は ( が行末のとき次行へ引き継ぐ（上流の ( 二重フォワードを再現）。
