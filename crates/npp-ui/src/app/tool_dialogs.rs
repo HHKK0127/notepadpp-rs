@@ -28,6 +28,13 @@ impl NotepadApp {
         self.udl_comment_end_input
             .update(cx, |i, cx| i.set_value("", cx));
         for input in [
+            &self.udl_keywords2_input,
+            &self.udl_keywords3_input,
+            &self.udl_keywords4_input,
+            &self.udl_keywords5_input,
+            &self.udl_keywords6_input,
+            &self.udl_keywords7_input,
+            &self.udl_keywords8_input,
             &self.udl_operators1_input,
             &self.udl_operators2_input,
             &self.udl_number_prefix1_input,
@@ -66,6 +73,20 @@ impl NotepadApp {
             i.set_value(def.comment_end.clone().unwrap_or_default(), cx)
         });
         let vocab = npp_core::udl::UdlVocabularyForm::from_def(def);
+        self.udl_keywords2_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords2, cx));
+        self.udl_keywords3_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords3, cx));
+        self.udl_keywords4_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords4, cx));
+        self.udl_keywords5_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords5, cx));
+        self.udl_keywords6_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords6, cx));
+        self.udl_keywords7_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords7, cx));
+        self.udl_keywords8_input
+            .update(cx, |i, cx| i.set_value(vocab.keywords8, cx));
         self.udl_operators1_input
             .update(cx, |i, cx| i.set_value(vocab.operators1, cx));
         self.udl_operators2_input
@@ -120,6 +141,13 @@ impl NotepadApp {
         let comment_start = non_empty(self.udl_comment_start_input.read(cx).value().to_string());
         let comment_end = non_empty(self.udl_comment_end_input.read(cx).value().to_string());
         let vocabulary = npp_core::udl::UdlVocabularyForm {
+            keywords2: self.udl_keywords2_input.read(cx).value().to_string(),
+            keywords3: self.udl_keywords3_input.read(cx).value().to_string(),
+            keywords4: self.udl_keywords4_input.read(cx).value().to_string(),
+            keywords5: self.udl_keywords5_input.read(cx).value().to_string(),
+            keywords6: self.udl_keywords6_input.read(cx).value().to_string(),
+            keywords7: self.udl_keywords7_input.read(cx).value().to_string(),
+            keywords8: self.udl_keywords8_input.read(cx).value().to_string(),
             operators1: self.udl_operators1_input.read(cx).value().to_string(),
             operators2: self.udl_operators2_input.read(cx).value().to_string(),
             number_prefix1: self.udl_number_prefix1_input.read(cx).value().to_string(),
@@ -573,6 +601,47 @@ impl NotepadApp {
                                             .child(self.loc.get("udl.keywords").to_string()),
                                     )
                                     .child(input_box(self.udl_keywords_input.clone(), "udl-kw")),
+                            )
+                            .child(field_row(
+                                self.loc.get("udl.keywords2").to_string(),
+                                self.udl_keywords2_input.clone(),
+                                "udl-kw2",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords3").to_string(),
+                                self.udl_keywords3_input.clone(),
+                                "udl-kw3",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords4").to_string(),
+                                self.udl_keywords4_input.clone(),
+                                "udl-kw4",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords5").to_string(),
+                                self.udl_keywords5_input.clone(),
+                                "udl-kw5",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords6").to_string(),
+                                self.udl_keywords6_input.clone(),
+                                "udl-kw6",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords7").to_string(),
+                                self.udl_keywords7_input.clone(),
+                                "udl-kw7",
+                            ))
+                            .child(field_row(
+                                self.loc.get("udl.keywords8").to_string(),
+                                self.udl_keywords8_input.clone(),
+                                "udl-kw8",
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::text_muted()))
+                                    .child(self.loc.get("udl.help_keywords").to_string()),
                             )
                             .child(
                                 div()

@@ -285,6 +285,13 @@ pub struct NotepadApp {
     udl_name_input: gpui::Entity<TextInput>,
     udl_ext_input: gpui::Entity<TextInput>,
     udl_keywords_input: gpui::Entity<TextInput>,
+    udl_keywords2_input: gpui::Entity<TextInput>,
+    udl_keywords3_input: gpui::Entity<TextInput>,
+    udl_keywords4_input: gpui::Entity<TextInput>,
+    udl_keywords5_input: gpui::Entity<TextInput>,
+    udl_keywords6_input: gpui::Entity<TextInput>,
+    udl_keywords7_input: gpui::Entity<TextInput>,
+    udl_keywords8_input: gpui::Entity<TextInput>,
     udl_comment_line_input: gpui::Entity<TextInput>,
     udl_comment_start_input: gpui::Entity<TextInput>,
     udl_comment_end_input: gpui::Entity<TextInput>,
@@ -561,6 +568,20 @@ impl NotepadApp {
             udl_ext_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_extensions").to_string(), cx)),
             udl_keywords_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords2_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords3_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords4_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords5_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords6_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords7_input: cx
+                .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
+            udl_keywords8_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_keywords").to_string(), cx)),
             udl_comment_line_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.udl_comment_line").to_string(), cx)),

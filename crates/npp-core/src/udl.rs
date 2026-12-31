@@ -258,13 +258,21 @@ pub struct UdlDef {
 /// Text fields for the vocabulary section of the UDL manager form.
 ///
 /// Token lists (`Operators*`, `Numbers*`) are whitespace-separated; an empty
-/// field clears the list. Delimiters use `N: open | escape | close` groups
-/// separated by `;` (tokens containing `|`, `;`, `"` or spaces are
-/// double-quoted, `""` escapes a quote, and `EOL` in the close slot closes at
-/// end of line). Prefix lists `Keywords1`..`Keywords8` separated by
-/// whitespace or commas.
+/// field clears the list. Keyword classes `Keywords2`..`Keywords8` are also
+/// whitespace-separated; an empty field clears that class. Delimiters use
+/// `N: open | escape | close` groups separated by `;` (tokens containing `|`,
+/// `;`, `"` or spaces are double-quoted, `""` escapes a quote, and `EOL` in
+/// the close slot closes at end of line). Prefix lists `Keywords1`..`Keywords8`
+/// separated by whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
+    pub keywords2: String,
+    pub keywords3: String,
+    pub keywords4: String,
+    pub keywords5: String,
+    pub keywords6: String,
+    pub keywords7: String,
+    pub keywords8: String,
     pub operators1: String,
     pub operators2: String,
     pub number_prefix1: String,
@@ -283,6 +291,13 @@ impl UdlVocabularyForm {
     /// Build the form strings from an installed definition.
     pub fn from_def(def: &UdlDef) -> Self {
         Self {
+            keywords2: format_udl_keyword_words(def.keyword_class("Keywords2")),
+            keywords3: format_udl_keyword_words(def.keyword_class("Keywords3")),
+            keywords4: format_udl_keyword_words(def.keyword_class("Keywords4")),
+            keywords5: format_udl_keyword_words(def.keyword_class("Keywords5")),
+            keywords6: format_udl_keyword_words(def.keyword_class("Keywords6")),
+            keywords7: format_udl_keyword_words(def.keyword_class("Keywords7")),
+            keywords8: format_udl_keyword_words(def.keyword_class("Keywords8")),
             operators1: format_udl_token_list(&def.operators1),
             operators2: format_udl_token_list(&def.operators2),
             number_prefix1: format_udl_token_list(&def.number_prefix1),
@@ -300,9 +315,18 @@ impl UdlVocabularyForm {
 
     /// Parse and validate every vocabulary field, then apply them atomically.
     ///
-    /// Nothing is modified when any field is invalid. Cleared token lists and
-    /// prefix flags follow the `Keywords1` convention: empty means remove.
+    /// Nothing is modified when any field is invalid. Cleared token lists,
+    /// keyword classes `Keywords2`..`Keywords8` and prefix flags follow the
+    /// `Keywords1` convention: empty means remove. Unchanged keyword classes
+    /// are left untouched (including their original XML spacing/attributes).
     pub fn apply_to(&self, def: &mut UdlDef) -> Result<(), UdlFieldError> {
+        let keywords2 = parse_udl_keyword_words("Keywords2", &self.keywords2)?;
+        let keywords3 = parse_udl_keyword_words("Keywords3", &self.keywords3)?;
+        let keywords4 = parse_udl_keyword_words("Keywords4", &self.keywords4)?;
+        let keywords5 = parse_udl_keyword_words("Keywords5", &self.keywords5)?;
+        let keywords6 = parse_udl_keyword_words("Keywords6", &self.keywords6)?;
+        let keywords7 = parse_udl_keyword_words("Keywords7", &self.keywords7)?;
+        let keywords8 = parse_udl_keyword_words("Keywords8", &self.keywords8)?;
         let operators1 = parse_udl_token_list("Operators1", &self.operators1)?;
         let operators2 = parse_udl_token_list("Operators2", &self.operators2)?;
         let number_prefix1 = parse_udl_token_list("Numbers prefix1", &self.number_prefix1)?;
@@ -318,6 +342,17 @@ impl UdlVocabularyForm {
 
         let old_specs = def.delimiter_specs();
         let new_specs = delimiter_specs_from_entries(&delimiters);
+        for (class, words) in [
+            ("Keywords2", keywords2),
+            ("Keywords3", keywords3),
+            ("Keywords4", keywords4),
+            ("Keywords5", keywords5),
+            ("Keywords6", keywords6),
+            ("Keywords7", keywords7),
+            ("Keywords8", keywords8),
+        ] {
+            apply_udl_keyword_words(def, class, &words);
+        }
         def.operators1 = operators1;
         def.operators2 = operators2;
         def.number_prefix1 = number_prefix1;
@@ -342,6 +377,50 @@ impl UdlVocabularyForm {
         }
         Ok(())
     }
+}
+
+/// Format a keyword class as whitespace-separated words for the form.
+fn format_udl_keyword_words(words: Option<&str>) -> String {
+    words
+        .map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+/// Parse one keyword class field as whitespace-separated words, rejecting
+/// duplicates and control characters.
+pub fn parse_udl_keyword_words(
+    field: &'static str,
+    raw: &str,
+) -> Result<Vec<String>, UdlFieldError> {
+    let tokens = parse_udl_token_list(field, raw)?;
+    if let Some(token) = tokens
+        .iter()
+        .find(|token| token.chars().any(char::is_control))
+    {
+        return Err(UdlFieldError::new(
+            field,
+            format!("keyword \"{token}\" contains control characters"),
+        ));
+    }
+    Ok(tokens)
+}
+
+/// Replace a keyword class only when its word list actually changed so an
+/// unchanged form keeps the original XML text and attributes intact.
+fn apply_udl_keyword_words(def: &mut UdlDef, class: &str, words: &[String]) {
+    let unchanged = match def.keyword_class(class) {
+        Some(existing) => {
+            !words.is_empty()
+                && existing
+                    .split_whitespace()
+                    .eq(words.iter().map(String::as_str))
+        }
+        None => words.is_empty(),
+    };
+    if unchanged {
+        return;
+    }
+    def.set_keyword_class(class, &words.join(" "));
 }
 
 /// Split whitespace-separated operator or number tokens, rejecting duplicates.
@@ -4293,6 +4372,7 @@ mod tests {
             delimiters: r"1: { | \ | } ; 4: /* | | */ EOL".to_string(),
             decimal_separator: "2".to_string(),
             keyword_prefix: "Keywords2 Keywords4".to_string(),
+            ..UdlVocabularyForm::default()
         };
         edited.apply_to(&mut def).unwrap();
         assert_eq!(def.operators1, vec!["=>", "<<"]);
@@ -4409,5 +4489,240 @@ mod tests {
         let exported = UdlDef::parse_strict(&std::fs::read_to_string(&export).unwrap()).unwrap();
         assert_eq!(exported, vec![got.clone()]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const KEYWORD_CLASSES_XML: &str = r#"<NotepadPlus><UserLang name="Classes" ext="cls" udlVersion="2.1">
+        <Settings>
+            <Global caseIgnored="no" />
+            <Prefix Keywords2="yes" />
+        </Settings>
+        <KeywordLists>
+            <Keywords name="Comments">00// 01</Keywords>
+            <Keywords name="Keywords1">one two</Keywords>
+            <Keywords name="Keywords2" customKeywords="k2">alpha beta</Keywords>
+            <Keywords name="Keywords3" customKeywords="k3">gamma</Keywords>
+            <Keywords name="Keywords4">delta  epsilon</Keywords>
+            <Keywords name="Keywords5">zeta</Keywords>
+            <Keywords name="Keywords6">eta</Keywords>
+            <Keywords name="Keywords7">theta</Keywords>
+            <Keywords name="Keywords8" customKeywords="k8">iota  kappa</Keywords>
+            <Keywords name="Folders" customFold="fold">keep</Keywords>
+            <!-- keep-comment -->
+        </KeywordLists>
+        <Styles>
+            <WordsStyle name="KEYWORDS1" fgColor="0000FF" />
+            <WordsStyle name="KEYWORDS2" fgColor="110000" />
+            <WordsStyle name="KEYWORDS3" fgColor="220000" />
+            <WordsStyle name="KEYWORDS4" fgColor="330000" />
+            <WordsStyle name="KEYWORDS5" fgColor="440000" />
+            <WordsStyle name="KEYWORDS6" fgColor="550000" />
+            <WordsStyle name="KEYWORDS7" fgColor="660000" />
+            <WordsStyle name="KEYWORDS8" fgColor="770000" />
+        </Styles>
+    </UserLang></NotepadPlus>"#;
+
+    #[test]
+    fn vocabulary_form_loads_and_edits_keyword_classes_2_to_8() {
+        let mut def = UdlDef::parse_strict(KEYWORD_CLASSES_XML).unwrap().remove(0);
+        let form = UdlVocabularyForm::from_def(&def);
+        assert_eq!(form.keywords2, "alpha beta");
+        assert_eq!(form.keywords3, "gamma");
+        // Whitespace is normalized in the form while the XML keeps its text.
+        assert_eq!(form.keywords4, "delta epsilon");
+        assert_eq!(form.keywords5, "zeta");
+        assert_eq!(form.keywords6, "eta");
+        assert_eq!(form.keywords7, "theta");
+        assert_eq!(form.keywords8, "iota kappa");
+
+        let mut edited = form.clone();
+        edited.keywords2 = "omega sigma".to_string();
+        edited.keywords3.clear();
+        edited.keywords4 = "delta  epsilon".to_string();
+        edited.keywords8 = "iota kappa lambda".to_string();
+        edited.apply_to(&mut def).unwrap();
+
+        assert_eq!(def.keyword_class("Keywords1"), Some("one two"));
+        assert_eq!(def.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(def.keyword_class("Keywords3"), None);
+        // Unchanged class keeps its original XML spacing and attributes.
+        assert_eq!(def.keyword_class("Keywords4"), Some("delta  epsilon"));
+        assert_eq!(def.keyword_class("Keywords5"), Some("zeta"));
+        assert_eq!(def.keyword_class("Keywords6"), Some("eta"));
+        assert_eq!(def.keyword_class("Keywords7"), Some("theta"));
+        assert_eq!(def.keyword_class("Keywords8"), Some("iota kappa lambda"));
+
+        let xml_out = def.to_xml();
+        assert!(xml_out.contains("customKeywords=\"k2\""), "{xml_out}");
+        assert!(!xml_out.contains("name=\"Keywords3\""), "{xml_out}");
+        assert!(!xml_out.contains("customKeywords=\"k3\""), "{xml_out}");
+        assert!(
+            xml_out.contains("name=\"Keywords4\">delta  epsilon</Keywords>"),
+            "{xml_out}"
+        );
+        assert!(xml_out.contains("customKeywords=\"k8\""), "{xml_out}");
+        assert!(xml_out.contains("customFold=\"fold\""), "{xml_out}");
+        assert!(xml_out.contains("<!-- keep-comment -->"), "{xml_out}");
+        for n in 1..=8 {
+            assert!(
+                xml_out.contains(&format!("name=\"KEYWORDS{n}\"")),
+                "missing KEYWORDS{n} style:\n{xml_out}"
+            );
+        }
+        let reparsed = UdlDef::parse_strict(&xml_out).unwrap().remove(0);
+        assert_eq!(reparsed.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(reparsed.keyword_class("Keywords3"), None);
+        assert_eq!(reparsed.to_xml(), xml_out);
+    }
+
+    #[test]
+    fn vocabulary_keyword_classes_validate_and_clear_atomically() {
+        let mut def = UdlDef::parse_strict(KEYWORD_CLASSES_XML).unwrap().remove(0);
+        let before = def.clone();
+        let mut invalid = UdlVocabularyForm::from_def(&def);
+        invalid.keywords2 = "omega sigma".to_string();
+        invalid.keywords8 = "iota iota".to_string();
+        let err = invalid.apply_to(&mut def).unwrap_err();
+        assert_eq!(err.field(), "Keywords8");
+        assert!(err.to_string().contains("duplicate token"), "{err}");
+        assert_eq!(def, before);
+
+        let mut invalid = UdlVocabularyForm::from_def(&def);
+        invalid.keywords5 = "ok \u{0001}bad".to_string();
+        let err = invalid.apply_to(&mut def).unwrap_err();
+        assert_eq!(err.field(), "Keywords5");
+        assert!(err.to_string().contains("control characters"), "{err}");
+        assert_eq!(def, before);
+
+        let err = parse_udl_keyword_words("Keywords2", "alpha alpha").unwrap_err();
+        assert_eq!(err.field(), "Keywords2");
+
+        let cleared = UdlVocabularyForm::default();
+        cleared.apply_to(&mut def).unwrap();
+        for class in [
+            "Keywords2",
+            "Keywords3",
+            "Keywords4",
+            "Keywords5",
+            "Keywords6",
+            "Keywords7",
+            "Keywords8",
+        ] {
+            assert_eq!(def.keyword_class(class), None, "{class}");
+        }
+        assert_eq!(def.keyword_class("Keywords1"), Some("one two"));
+        assert_eq!(def.keyword_class("Folders"), Some("keep"));
+        let cleared_xml = def.to_xml();
+        for n in 2..=8 {
+            assert!(
+                !cleared_xml.contains(&format!("name=\"Keywords{n}\"")),
+                "{cleared_xml}"
+            );
+        }
+        assert!(!cleared_xml.contains("customKeywords="), "{cleared_xml}");
+        assert!(cleared_xml.contains("customFold=\"fold\""), "{cleared_xml}");
+        assert!(
+            cleared_xml.contains("<!-- keep-comment -->"),
+            "{cleared_xml}"
+        );
+        assert!(cleared_xml.contains("name=\"KEYWORDS8\""), "{cleared_xml}");
+    }
+
+    #[test]
+    fn vocabulary_keyword_classes_roundtrip_through_table_export_and_import() {
+        let dir = temp_dir("kw-roundtrip");
+        let source_dir = dir.join("source");
+        let import_dir = dir.join("import");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let original = UdlDef::parse_strict(KEYWORD_CLASSES_XML).unwrap().remove(0);
+        UdlTable::create_udl_in_dir(&source_dir, &original).unwrap();
+
+        let mut loaded = UdlTable::load_from_dir(&source_dir).all()[0].clone();
+        let mut form = UdlVocabularyForm::from_def(&loaded);
+        form.keywords2 = "omega sigma".to_string();
+        form.keywords3.clear();
+        form.keywords4 = "delta2".to_string();
+        form.keywords5 = "zeta2".to_string();
+        form.keywords6 = "eta2".to_string();
+        form.keywords7 = "theta2".to_string();
+        form.keywords8 = "iota kappa lambda".to_string();
+        form.apply_to(&mut loaded).unwrap();
+        UdlTable::update_udl_in_dir(&source_dir, &original.name, &loaded).unwrap();
+
+        let table = UdlTable::load_from_dir(&source_dir);
+        let got = table.all()[0].clone();
+        assert_eq!(got.keyword_class("Keywords1"), Some("one two"));
+        assert_eq!(got.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(got.keyword_class("Keywords3"), None);
+        assert_eq!(got.keyword_class("Keywords4"), Some("delta2"));
+        assert_eq!(got.keyword_class("Keywords5"), Some("zeta2"));
+        assert_eq!(got.keyword_class("Keywords6"), Some("eta2"));
+        assert_eq!(got.keyword_class("Keywords7"), Some("theta2"));
+        assert_eq!(got.keyword_class("Keywords8"), Some("iota kappa lambda"));
+        assert_eq!(got.keyword_class("Folders"), Some("keep"));
+
+        let export = dir.join("export.xml");
+        UdlTable::export_udl(&got, &export).unwrap();
+        let exported_text = std::fs::read_to_string(&export).unwrap();
+        assert!(exported_text.contains("customKeywords=\"k2\""));
+        assert!(exported_text.contains("customKeywords=\"k8\""));
+        assert!(exported_text.contains("customFold=\"fold\""));
+        assert!(exported_text.contains("<!-- keep-comment -->"));
+        assert!(exported_text.contains("name=\"KEYWORDS8\""));
+        let exported = UdlDef::parse_strict(&exported_text).unwrap();
+        assert_eq!(exported, vec![got.clone()]);
+
+        UdlTable::import_udl_file_in_dir(&import_dir, &export).unwrap();
+        let imported = UdlTable::load_from_dir(&import_dir);
+        assert_eq!(imported.all().len(), 1);
+        let imported_def = imported.all()[0].clone();
+        assert_eq!(imported_def.keyword_class("Keywords2"), Some("omega sigma"));
+        assert_eq!(
+            imported_def.keyword_class("Keywords8"),
+            Some("iota kappa lambda")
+        );
+        assert_eq!(imported_def.keyword_class("Folders"), Some("keep"));
+        assert_eq!(imported_def, got);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vocabulary_keyword_classes_resolve_to_lexer_kinds_and_styles() {
+        let mut def = UdlDef::parse_strict(KEYWORD_CLASSES_XML).unwrap().remove(0);
+        let mut form = UdlVocabularyForm::from_def(&def);
+        form.keywords2 = "kw2".to_string();
+        form.keywords3 = "kw3".to_string();
+        form.keywords4 = "kw4".to_string();
+        form.keywords5 = "kw5".to_string();
+        form.keywords6 = "kw6".to_string();
+        form.keywords7 = "kw7".to_string();
+        form.keywords8 = "kw8".to_string();
+        form.apply_to(&mut def).unwrap();
+
+        let lexer = crate::lexer::Lexer::for_udl(&def);
+        let line = "one kw2 kw3 kw4 kw5 kw6 kw7 kw8";
+        let (tokens, _) = lexer.tokenize_line(line, crate::lexer::LexState::default());
+        let styles = crate::style::LexerStyle::from_udl(&def);
+        let cases = [
+            (crate::lexer::TokenKind::Keyword, "one", "KEYWORDS1"),
+            (crate::lexer::TokenKind::Keyword2, "kw2", "KEYWORDS2"),
+            (crate::lexer::TokenKind::Type, "kw3", "KEYWORDS3"),
+            (crate::lexer::TokenKind::Type2, "kw4", "KEYWORDS4"),
+            (crate::lexer::TokenKind::Type3, "kw5", "KEYWORDS5"),
+            (crate::lexer::TokenKind::Type4, "kw6", "KEYWORDS6"),
+            (crate::lexer::TokenKind::Type5, "kw7", "KEYWORDS7"),
+            (crate::lexer::TokenKind::Type6, "kw8", "KEYWORDS8"),
+        ];
+        for (kind, word, style_name) in cases {
+            assert!(
+                tokens
+                    .iter()
+                    .any(|token| { token.kind == kind && &line[token.start..token.end] == word }),
+                "missing {kind:?} token for {word} in {tokens:?}"
+            );
+            assert_eq!(
+                styles.style_for_kind(kind).map(|style| style.name.as_str()),
+                Some(style_name)
+            );
+        }
     }
 }

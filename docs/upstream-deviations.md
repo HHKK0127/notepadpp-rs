@@ -1379,21 +1379,23 @@
   読み込み順は `userDefineLang.xml` → `udl/*.xml`（ファイル名昇順）で、`by_extension` は先勝ち。
 - Language メニュー「Define your language…」の独自 GPUI モーダルで、読み込み済み UDL の
   一覧・削除・新規作成に加え、一覧をクリックして選択した既存 UDL の編集保存に対応する。
-  編集フォームは名前・拡張子・Keywords1・行コメント・ブロックコメント開始/終了・
+  編集フォームは名前・拡張子・Keywords1〜8・行コメント・ブロックコメント開始/終了・
   大文字小文字無視に加え、Operators1/2、Numbers（prefix1/2・extras1/2・suffix1/2・
   range・decimalSeparator）、Delimiters、Prefix（Keywords1..8）を編集できる。
-  Operators/Numbers は空白区切りのトークン、Delimiters は `N: open | escape | close`
+  Keywords2〜8 はクラスごとに空白区切りの単語で入力し、WordsStyle `KEYWORDS2`〜
+  `KEYWORDS8` と対応する。Operators/Numbers も空白区切りのトークン、Delimiters は
+  `N: open | escape | close`
   を `;` で区切ったグループ（N=1..8、`EOL` で行末終了、`| ; "` を含むトークンは
   二重引用符で引用）、Prefix は `Keywords1..Keywords8` の空白/カンマ区切り、
   decimalSeparator は `0=dot, 1=comma, 2=both`（`.`, `,`, `both` 等も受理）で入力し、
   各欄のプレースホルダとヘルプ、検証エラーバナーを表示する。空欄は既存の Keywords1 と
-  同様にクリアとして扱い、不正値（Operators/Numbers の重複トークン・重複グループや
-  Prefix クラス・範囲外のグループ番号や decimalSeparator・引用符未終端・空グループ・
-  3 スロット超・空白を含むトークン等）は
+  同様にクリアとして扱い、不正値（Keywords2〜8 の重複単語・制御文字、Operators/Numbers
+  の重複トークン・重複グループや Prefix クラス・範囲外のグループ番号や
+  decimalSeparator・引用符未終端・空グループ・3 スロット超・空白を含むトークン等）は
   保存せずエラーにする（`UdlVocabularyForm::from_def` / `apply_to`、検証は原子的で
   失敗時に定義を変更しない）。フォームを変更せず保存した場合も元の Delimiters エントリと
-  モデル化済みの値・未モデル属性を保持し、選択中 UDL の他のキーワードクラスとスタイルは
-  保持する。
+  モデル化済みの値・未変更のキーワードクラスの原文/未モデル属性を保持し、選択中 UDL の
+  他のキーワードクラスとスタイルは保持する。
 - 保存先と衝突処理: 新規作成は `udl/<sanitized name>.xml`（同名 UDL が既にあれば
   `DuplicateName`、拡張子なしは `MissingExtension`）。既存 UDL の編集は
   `userDefineLang.xml` の定義なら同ファイル内で更新し、`udl/*.xml` の定義なら元のファイルを
@@ -1461,6 +1463,8 @@
   リネーム時の保持、Operators/Numbers/Delimiters/Prefix の読み込み・トークン化・スタイル
   解決・複数行デリミタ状態・編集保存ラウンドトリップ、`UdlVocabularyForm` の各入力形式の
   パース/保存/round-trip と不正値（重複・範囲外・未終端など）の原子的拒否、空欄クリア、
+  Keywords2〜8 の読み込み・編集保存・空欄クリア・重複/制御文字拒否・未変更クラスの原文と
+  属性保持・エクスポート/インポートのラウンドトリップ・KEYWORDS2〜8 スタイル解決、
   既存 UDL キーワード/コメントの
   回帰、レガシー `<Settings><Keywords name="Comments">` の取り込みと正規配置への一本化解消、
   複数コメントマーカーの原文保持と初回のみの編集同期、未解決 `&foo;` 参照の保持、strict の
@@ -1472,13 +1476,14 @@
 残差（未実装）
 - 上流 `UserDefineDialog` の全タブ（フォルダー/スタイル色設定・「Save As」複製・
   テーマ連動の darkModeTheme 等）は再現せず、独自 GPUI UI のサブセット
-  （名前・拡張子・Keywords1・コメント・大文字小文字無視・Operators1/2・Numbers 各リスト・
+  （名前・拡張子・Keywords1〜8・コメント・大文字小文字無視・Operators1/2・Numbers 各リスト・
   decimalSeparator・Delimiters グループ・Prefix）。Delimiters/Numbers の入力は
   上流のタブ別エディタではなくテキスト形式。
 - 未モデル XML（折りたたみ・`<WordsStyle nesting>`・`forcePureLC`・`colorStyle` 等）は
   保持のみで、レクサーや UI へ反映する解釈は行わない。Operators/Numbers/Delimiters・
   `<Prefix>` は XML から解釈してレクサー・スタイルへ反映し、UDL マネージャのフォームから
-  編集して書き戻しへ反映する。Keywords2〜8 の語彙はフォームでは編集せず XML の値を保持する。
+  編集して書き戻しへ反映する。Keywords2〜8 もフォームから編集して書き戻しへ反映する
+  （未変更クラスは原文と属性を保持）。
 - モデル化した `<Keywords>` / `<WordsStyle>` の直下にネストした未知子要素は保持対象外
   （未知属性は保持する）。
 - ルート直下の外部要素・XML 宣言/先頭コメントの保持はソースファイルのその場更新・削除・
