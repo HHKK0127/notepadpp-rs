@@ -2749,16 +2749,22 @@ struct MathMacroDef {
     body: String,
 }
 
-impl MathMacroDef {
-    fn params(&self) -> usize {
-        self.param_delimiters.len()
-    }
+/// A simple environment definition such as
+/// `\newenvironment{boxed}[1]{#1}{\ldots}`. Arguments are parsed from the
+/// `\begin{name}` invocation with the same rules as [`MathMacroDef`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MathEnvironmentDef {
+    param_delimiters: Vec<String>,
+    optional_default: Option<String>,
+    begin: String,
+    end: String,
 }
 
-/// User macros collected from math expressions.
+/// User macros and environments collected from math expressions.
 #[derive(Clone, Debug, Default)]
 struct MathMacroTable {
     defs: HashMap<String, MathMacroDef>,
+    envs: HashMap<String, MathEnvironmentDef>,
 }
 
 /// Safety limits for macro expansion; exceeding any limit falls back to code.
@@ -2767,6 +2773,7 @@ const MAX_MATH_MACRO_EXPANSIONS: usize = 512;
 const MAX_MATH_MACRO_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_MATH_MACRO_ARG_BYTES: usize = 16 * 1024;
 const MAX_MATH_MACRO_TOTAL_ARG_BYTES: usize = 64 * 1024;
+const MAX_MATH_ENVIRONMENT_NAME_BYTES: usize = 64;
 
 struct MathMacroBudget {
     expansions: usize,
@@ -2825,6 +2832,8 @@ fn may_define_math_macros(input: &str) -> bool {
         "\\providecommand",
         "\\def",
         "\\gdef",
+        "\\let",
+        "\\newenvironment",
     ]
     .iter()
     .any(|keyword| input.contains(keyword))
@@ -2991,7 +3000,13 @@ fn parse_math_macro_definitions(input: &str, table: &mut MathMacroTable) -> Opti
             "def" | "gdef" => {
                 i = parse_math_def_definition(input, end, table)?;
             }
-            "edef" | "xdef" | "newenvironment" | "renewenvironment" | "let" => {
+            "let" => {
+                i = parse_math_let_definition(input, end, table)?;
+            }
+            "newenvironment" => {
+                i = parse_math_environment_definition(input, end, table)?;
+            }
+            "edef" | "xdef" | "renewenvironment" => {
                 // Unsupported definition forms fall back instead of rendering
                 // half-expanded math.
                 return None;
@@ -3015,7 +3030,7 @@ fn parse_math_command_definition(
     if input[j..].starts_with('*') {
         j = skip_ascii_whitespace(input, j + 1);
     }
-    let (name, mut j) = if input[j..].starts_with('{') {
+    let (name, j) = if input[j..].starts_with('{') {
         let close = find_matching_math_group(input, j)?;
         let name = parse_math_macro_name(&input[j + 1..close])?;
         (name, close + 1)
@@ -3029,7 +3044,32 @@ fn parse_math_command_definition(
     } else {
         return None;
     };
-    j = skip_ascii_whitespace(input, j);
+    let (params, optional_default, j) = parse_math_definition_arg_spec(input, j)?;
+    if !input[j..].starts_with('{') {
+        return None;
+    }
+    let close = find_matching_math_group(input, j)?;
+    let body = input[j + 1..close].to_string();
+    if !validate_math_macro_body(&body, params) {
+        return None;
+    }
+    let def = MathMacroDef {
+        param_delimiters: vec![String::new(); params],
+        optional_default,
+        body,
+    };
+    if command == "providecommand" {
+        table.defs.entry(name).or_insert(def);
+    } else {
+        table.defs.insert(name, def);
+    }
+    Some(close + 1)
+}
+
+/// Parse the optional `[n]` / `[n][default]` argument specification shared by
+/// `\newcommand`-family commands and `\newenvironment`.
+fn parse_math_definition_arg_spec(input: &str, j: usize) -> Option<(usize, Option<String>, usize)> {
+    let mut j = skip_ascii_whitespace(input, j);
     let mut params = 0usize;
     if input[j..].starts_with('[') {
         let close_rel = input[j + 1..].find(']')?;
@@ -3055,26 +3095,104 @@ fn parse_math_command_definition(
         optional_default = Some(default);
         j = skip_ascii_whitespace(input, close + 1);
     }
-    j = skip_ascii_whitespace(input, j);
+    Some((params, optional_default, skip_ascii_whitespace(input, j)))
+}
+
+/// Parse a control word (`\name`) starting at `start`.
+fn parse_math_control_word_at(input: &str, start: usize) -> Option<(String, usize)> {
+    if !input[start..].starts_with('\\') {
+        return None;
+    }
+    let first = input[start + 1..].chars().next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let end = math_control_word_end(input, start);
+    Some((input[start + 1..end].to_string(), end))
+}
+
+/// Parse `\let\alias=\target` / `\let\alias\target`. The target must be a
+/// control word; a defined target copies its definition, otherwise the alias
+/// expands to the target command name (unknown macros stay untouched later).
+fn parse_math_let_definition(
+    input: &str,
+    after_command: usize,
+    table: &mut MathMacroTable,
+) -> Option<usize> {
+    let mut j = skip_ascii_whitespace(input, after_command);
+    let (alias, alias_end) = parse_math_control_word_at(input, j)?;
+    j = skip_ascii_whitespace(input, alias_end);
+    if input[j..].starts_with('=') {
+        j = skip_ascii_whitespace(input, j + 1);
+    }
+    let (target, target_end) = parse_math_control_word_at(input, j)?;
+    let def = match table.defs.get(&target) {
+        Some(existing) => existing.clone(),
+        None => MathMacroDef {
+            param_delimiters: Vec::new(),
+            optional_default: None,
+            body: format!("\\{target}"),
+        },
+    };
+    table.defs.insert(alias, def);
+    Some(skip_ascii_whitespace(input, target_end))
+}
+
+fn parse_math_environment_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty()
+        || name.len() > MAX_MATH_ENVIRONMENT_NAME_BYTES
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'*' | b'-' | b'_' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Parse `\newenvironment{name}[n][default]{begin}{end}`. Arguments are
+/// accepted from `\begin{name}` like `\newcommand`; the end body takes no
+/// parameters (LaTeX also forbids using them there).
+fn parse_math_environment_definition(
+    input: &str,
+    after_command: usize,
+    table: &mut MathMacroTable,
+) -> Option<usize> {
+    let j = skip_ascii_whitespace(input, after_command);
     if !input[j..].starts_with('{') {
         return None;
     }
     let close = find_matching_math_group(input, j)?;
-    let body = input[j + 1..close].to_string();
-    if !validate_math_macro_body(&body, params) {
+    let name = parse_math_environment_name(&input[j + 1..close])?;
+    let (params, optional_default, mut j) = parse_math_definition_arg_spec(input, close + 1)?;
+    if !input[j..].starts_with('{') {
         return None;
     }
-    let def = MathMacroDef {
-        param_delimiters: vec![String::new(); params],
-        optional_default,
-        body,
-    };
-    if command == "providecommand" {
-        table.defs.entry(name).or_insert(def);
-    } else {
-        table.defs.insert(name, def);
+    let begin_close = find_matching_math_group(input, j)?;
+    let begin = input[j + 1..begin_close].to_string();
+    if !validate_math_macro_body(&begin, params) {
+        return None;
     }
-    Some(close + 1)
+    j = skip_ascii_whitespace(input, begin_close + 1);
+    if !input[j..].starts_with('{') {
+        return None;
+    }
+    let end_close = find_matching_math_group(input, j)?;
+    let end = input[j + 1..end_close].to_string();
+    if !validate_math_macro_body(&end, 0) {
+        return None;
+    }
+    table.envs.insert(
+        name,
+        MathEnvironmentDef {
+            param_delimiters: vec![String::new(); params],
+            optional_default,
+            begin,
+            end,
+        },
+    );
+    Some(end_close + 1)
 }
 
 /// TeX parameter texts may only delimit parameters with plain tokens; brace
@@ -3243,6 +3361,23 @@ fn expand_math_segment(
         }
         let end = math_control_word_end(input, i);
         let name = &input[i + 1..end];
+        if name == "begin" {
+            match expand_math_environment(input, end, table, depth, out, budget) {
+                Ok(Some(next_index)) => {
+                    i = next_index;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(()) => return None,
+            }
+        }
+        if name == "end"
+            && let Some((env_name, _)) = parse_math_environment_name_group(input, end)
+            && table.envs.contains_key(env_name)
+        {
+            // A registered environment end without its begin is malformed.
+            return None;
+        }
         let Some(def) = table.defs.get(name) else {
             macro_push(out, &input[i..end])?;
             i = end;
@@ -3252,78 +3387,196 @@ fn expand_math_segment(
         if budget.expansions > MAX_MATH_MACRO_EXPANSIONS {
             return None;
         }
-        let mut args = Vec::with_capacity(def.params());
-        let mut total_arg_bytes = 0usize;
-        let mut cursor = end;
-        let first_mandatory = if let Some(default) = &def.optional_default {
-            let opt_start = skip_ascii_whitespace(input, cursor);
-            let arg = if input[opt_start..].starts_with('[') {
-                let close = find_closing_math_bracket(input, opt_start)?;
-                cursor = close + 1;
-                &input[opt_start + 1..close]
-            } else {
-                default.as_str()
-            };
-            if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
-                return None;
-            }
-            total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
-            if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
-                return None;
-            }
-            args.push(arg.to_string());
-            1
-        } else {
-            0
-        };
-        for delimiter in def.param_delimiters.iter().skip(first_mandatory) {
-            cursor = skip_ascii_whitespace(input, cursor);
-            if cursor >= input.len() {
-                return None;
-            }
-            let (arg_start, arg_end, next_cursor) = if delimiter.is_empty() {
-                let byte = input.as_bytes()[cursor];
-                if byte == b'{' {
-                    let close = find_matching_math_group(input, cursor)?;
-                    (cursor + 1, close, close + 1)
-                } else if byte == b'\\' {
-                    let next = input[cursor + 1..].chars().next()?;
-                    if next.is_ascii_alphabetic() {
-                        let token_end = math_control_word_end(input, cursor);
-                        (cursor, token_end, token_end)
-                    } else {
-                        let token_end = cursor + 1 + next.len_utf8();
-                        (cursor, token_end, token_end)
-                    }
-                } else {
-                    let arg = input[cursor..].chars().next()?;
-                    if arg == '}' || arg.is_whitespace() {
-                        return None;
-                    }
-                    let token_end = cursor + arg.len_utf8();
-                    (cursor, token_end, token_end)
-                }
-            } else {
-                let (arg_end, next_cursor) = scan_delimited_math_arg(input, cursor, delimiter)?;
-                (cursor, arg_end, next_cursor)
-            };
-            let arg = &input[arg_start..arg_end];
-            if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
-                return None;
-            }
-            total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
-            if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
-                return None;
-            }
-            args.push(arg.to_string());
-            cursor = next_cursor;
-        }
+        let (args, cursor) = parse_math_macro_args(
+            input,
+            end,
+            &def.param_delimiters,
+            def.optional_default.as_deref(),
+        )?;
         let substituted =
             substitute_math_macro_body(&def.body, &args, MAX_MATH_MACRO_OUTPUT_BYTES)?;
         expand_math_segment(&substituted, table, depth + 1, out, budget)?;
         i = cursor;
     }
     Some(())
+}
+
+/// Parse arguments for a macro or environment invocation starting at `cursor`.
+/// Returns the collected arguments and the index after the consumed input.
+fn parse_math_macro_args(
+    input: &str,
+    mut cursor: usize,
+    param_delimiters: &[String],
+    optional_default: Option<&str>,
+) -> Option<(Vec<String>, usize)> {
+    let mut args = Vec::with_capacity(param_delimiters.len());
+    let mut total_arg_bytes = 0usize;
+    let first_mandatory = if let Some(default) = optional_default {
+        let opt_start = skip_ascii_whitespace(input, cursor);
+        let arg = if input[opt_start..].starts_with('[') {
+            let close = find_closing_math_bracket(input, opt_start)?;
+            cursor = close + 1;
+            &input[opt_start + 1..close]
+        } else {
+            default
+        };
+        if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
+            return None;
+        }
+        total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
+        if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
+            return None;
+        }
+        args.push(arg.to_string());
+        1
+    } else {
+        0
+    };
+    for delimiter in param_delimiters.iter().skip(first_mandatory) {
+        cursor = skip_ascii_whitespace(input, cursor);
+        if cursor >= input.len() {
+            return None;
+        }
+        let (arg_start, arg_end, next_cursor) = if delimiter.is_empty() {
+            let byte = input.as_bytes()[cursor];
+            if byte == b'{' {
+                let close = find_matching_math_group(input, cursor)?;
+                (cursor + 1, close, close + 1)
+            } else if byte == b'\\' {
+                let next = input[cursor + 1..].chars().next()?;
+                if next.is_ascii_alphabetic() {
+                    let token_end = math_control_word_end(input, cursor);
+                    (cursor, token_end, token_end)
+                } else {
+                    let token_end = cursor + 1 + next.len_utf8();
+                    (cursor, token_end, token_end)
+                }
+            } else {
+                let arg = input[cursor..].chars().next()?;
+                if arg == '}' || arg.is_whitespace() {
+                    return None;
+                }
+                let token_end = cursor + arg.len_utf8();
+                (cursor, token_end, token_end)
+            }
+        } else {
+            let (arg_end, next_cursor) = scan_delimited_math_arg(input, cursor, delimiter)?;
+            (cursor, arg_end, next_cursor)
+        };
+        let arg = &input[arg_start..arg_end];
+        if arg.len() > MAX_MATH_MACRO_ARG_BYTES {
+            return None;
+        }
+        total_arg_bytes = total_arg_bytes.saturating_add(arg.len());
+        if total_arg_bytes > MAX_MATH_MACRO_TOTAL_ARG_BYTES {
+            return None;
+        }
+        args.push(arg.to_string());
+        cursor = next_cursor;
+    }
+    Some((args, cursor))
+}
+
+/// Expand `\begin{name}...\end{name}` for a registered environment. Returns
+/// `Ok(None)` when the environment is not defined (normal command handling),
+/// `Err(())` for malformed or unterminated environments so the caller falls
+/// back to code.
+fn expand_math_environment(
+    input: &str,
+    after_begin: usize,
+    table: &MathMacroTable,
+    depth: usize,
+    out: &mut String,
+    budget: &mut MathMacroBudget,
+) -> Result<Option<usize>, ()> {
+    let brace = skip_ascii_whitespace(input, after_begin);
+    if !input[brace..].starts_with('{') {
+        return Ok(None);
+    }
+    let Some(close) = find_matching_math_group(input, brace) else {
+        return Ok(None);
+    };
+    let env_name = input[brace + 1..close].trim();
+    let Some(env) = table.envs.get(env_name) else {
+        return Ok(None);
+    };
+    budget.expansions += 1;
+    if budget.expansions > MAX_MATH_MACRO_EXPANSIONS {
+        return Err(());
+    }
+    let (args, cursor) = parse_math_macro_args(
+        input,
+        close + 1,
+        &env.param_delimiters,
+        env.optional_default.as_deref(),
+    )
+    .ok_or(())?;
+    let (content_end, next_index) =
+        find_matching_math_environment_end(input, cursor, env_name).ok_or(())?;
+    let begin =
+        substitute_math_macro_body(&env.begin, &args, MAX_MATH_MACRO_OUTPUT_BYTES).ok_or(())?;
+    expand_math_segment(&begin, table, depth + 1, out, budget).ok_or(())?;
+    expand_math_segment(&input[cursor..content_end], table, depth, out, budget).ok_or(())?;
+    let end = substitute_math_macro_body(&env.end, &[], MAX_MATH_MACRO_OUTPUT_BYTES).ok_or(())?;
+    expand_math_segment(&end, table, depth + 1, out, budget).ok_or(())?;
+    Ok(Some(next_index))
+}
+
+/// Parse `{name}` after `\begin` / `\end`, returning the trimmed name and the
+/// index after the closing brace.
+fn parse_math_environment_name_group(input: &str, after_command: usize) -> Option<(&str, usize)> {
+    let brace = skip_ascii_whitespace(input, after_command);
+    if !input[brace..].starts_with('{') {
+        return None;
+    }
+    let close = find_matching_math_group(input, brace)?;
+    Some((input[brace + 1..close].trim(), close + 1))
+}
+
+/// Find the matching `\end{name}` for a `\begin{name}` whose content starts at
+/// `start`. Nested environments with the same name are tracked; other
+/// environments are ignored. Returns the offset of the matching `\end` and
+/// the index after its `{name}` group.
+fn find_matching_math_environment_end(
+    input: &str,
+    start: usize,
+    name: &str,
+) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < input.len() {
+        let ch = input[i..].chars().next()?;
+        if ch != '\\' {
+            i += ch.len_utf8();
+            continue;
+        }
+        if i + 1 >= input.len() {
+            return None;
+        }
+        let next = input[i + 1..].chars().next()?;
+        if !next.is_ascii_alphabetic() {
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        let end = math_control_word_end(input, i);
+        let command = &input[i + 1..end];
+        if (command == "begin" || command == "end")
+            && let Some((env_name, after_group)) = parse_math_environment_name_group(input, end)
+            && env_name == name
+        {
+            if command == "begin" {
+                depth += 1;
+            } else if depth == 0 {
+                return Some((i, after_group));
+            } else {
+                depth -= 1;
+            }
+            i = after_group;
+            continue;
+        }
+        i = end;
+    }
+    None
 }
 
 fn substitute_math_macro_body(body: &str, args: &[String], max_bytes: usize) -> Option<String> {
@@ -6145,7 +6398,7 @@ mod tests {
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
             r"\def\foo#2{bar}\foo{x}",
             r"\edef\foo{x}",
-            r"\newenvironment{foo}{a}{b}",
+            r"\renewenvironment{foo}{a}{b}",
             r"\newcommand{\f}[1]{#1}\f",
             r"\newcommand{\bad}[1]{#2}",
         ] {
@@ -6272,6 +6525,212 @@ mod tests {
     }
 
     #[test]
+    fn math_macros_expand_let_aliases() {
+        let cases = [
+            (r"\let\R=\mathbb\R{R}", r"\mathbb{R}"),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\let\RR=\R\RR^2",
+                r"\mathbb{R}^2",
+            ),
+            (r"\newcommand{\R}{\mathbb{R}}\let\RR\R\RR", r"\mathbb{R}"),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\let\RR = \R \RR",
+                r"\mathbb{R}",
+            ),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\let\A=\R\let\B=\A\B",
+                r"\mathbb{R}",
+            ),
+            (
+                r"\newcommand{\pair}[2]{(#1,#2)}\let\p=\pair\p{a}{b}",
+                "(a,b)",
+            ),
+            (
+                r"\newcommand{\pair}[2][d]{(#1,#2)}\let\p=\pair\p[o]{a}",
+                "(o,a)",
+            ),
+            (r"\let\foo=\bar\foo", r"\bar"),
+            (r"\let\empty=\R", ""),
+            (r"\newcommand{\R}{a}\let\A=\R\renewcommand{\R}{b}\A\R", "ab"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_reject_let_cycles_and_malformed_syntax() {
+        for input in [
+            r"\let\a=\b\let\b=\a\a",
+            r"\let\a=\a\a",
+            r"\newcommand{\a}{\b}\let\b=\a\b",
+            r"\let",
+            r"\let\a",
+            r"\let\a=",
+            r"\let\a=&",
+            r"\let\a x",
+            r"\let\a=\ ",
+            r"\let\a == \b\a",
+            r"\let\a = ",
+        ] {
+            assert_eq!(expand_math_macros(input), None, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_macros_expand_simple_newenvironment() {
+        let cases = [
+            (
+                r"\newenvironment{boxed}{[}{]}\begin{boxed}x\end{boxed}",
+                "[x]",
+            ),
+            (
+                r"\newenvironment{boxed}{[}{]}\begin{boxed}\end{boxed}",
+                "[]",
+            ),
+            (
+                r"\newenvironment{wrap}[1]{\left(#1\right)}{}\begin{wrap}x\end{wrap}",
+                r"\left(x\right)",
+            ),
+            (
+                r"\newenvironment{box}[2]{[#1|#2]}{}\begin{box}{a}{b}\end{box}",
+                "[a|b]",
+            ),
+            (
+                r"\newenvironment{box}[2][d]{(#1,#2)}{}\begin{box}{a}\end{box}",
+                "(d,a)",
+            ),
+            (
+                r"\newenvironment{box}[2][d]{(#1,#2)}{}\begin{box}[o]{a}\end{box}",
+                "(o,a)",
+            ),
+            (r"\newenvironment{sq}[1]{#1^2}{}\begin{sq}x\end{sq}", "x^2"),
+            (
+                r"\newenvironment{my-env*}{a}{b}\begin{my-env*}x\end{my-env*}",
+                "axb",
+            ),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\newenvironment{box}{[}{]}\begin{box}\R\end{box}",
+                r"[\mathbb{R}]",
+            ),
+            (
+                r"\newenvironment{outer}{<}{>}\newenvironment{inner}{[}{]}\begin{outer}a\begin{inner}b\end{inner}c\end{outer}",
+                "<a[b]c>",
+            ),
+            (
+                r"\newenvironment{same}{a}{b}\begin{same}x\begin{same}y\end{same}z\end{same}",
+                "axaybzb",
+            ),
+            (
+                r"\newcommand{\L}{[}\newenvironment{box}{\L}{]}\begin{box}x\end{box}",
+                "[x]",
+            ),
+            (
+                "\\newenvironment{box}{a% comment\n}{b}\\begin{box}x\\end{box}",
+                "axb",
+            ),
+            (
+                r"\newenvironment{foo}{a}{b}\begin{bar}x\end{bar}",
+                r"\begin{bar}x\end{bar}",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn math_macros_reject_malformed_newenvironment_safely() {
+        for input in [
+            r"\newenvironment{foo}{a}",
+            r"\newenvironment{foo}{a}{b",
+            r"\newenvironment{foo}{a}{b}\begin{foo}x",
+            r"\newenvironment{foo}{a}{b}\begin{foo}",
+            r"\newenvironment{foo}{a}{b}\end{foo}",
+            r"\newenvironment{foo}{a}{b}\begin{foo}\begin{foo}x\end{foo}",
+            r"\newenvironment{foo}{a}{b}\begin{foo}x\end{foo}\end{foo}",
+            r"\newenvironment{foo}{a}{#1}\begin{foo}x\end{foo}",
+            r"\newenvironment{foo}[1]{#2}{}\begin{foo}x\end{foo}",
+            r"\newenvironment{foo}[1]{#1}{}\begin{foo}",
+            r"\newenvironment{}{a}{b}\begin{}x\end{}",
+            r"\newenvironment{bad name}{a}{b}",
+            r"\newenvironment{foo}[x]{a}{b}",
+            r"\newenvironment{foo}[0][d]{a}{b}",
+            r"\newenvironment{foo}[1]{#1}{#1}\begin{foo}x\end{foo}",
+            r"\newenvironment{loop}{\begin{loop}}{}\begin{loop}\end{loop}",
+        ] {
+            assert_eq!(expand_math_macros(input), None, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_macros_apply_limits_to_newenvironment_arguments() {
+        let oversized = format!(
+            r"\newenvironment{{id}}[1]{{#1}}{{}}\begin{{id}}{{{}}}\end{{id}}",
+            "y".repeat(MAX_MATH_MACRO_ARG_BYTES + 1)
+        );
+        assert_eq!(expand_math_macros(&oversized), None);
+        let large = "w".repeat(MAX_MATH_MACRO_TOTAL_ARG_BYTES / 4);
+        let total_overflow = format!(
+            r"\newenvironment{{five}}[5]{{#1#2#3#4#5}}{{}}\begin{{five}}{{{}}}{{{}}}{{{}}}{{{}}}{{{}}}\end{{five}}",
+            large, large, large, large, large
+        );
+        assert_eq!(expand_math_macros(&total_overflow), None);
+        let default_output = format!(
+            r"\newenvironment{{big}}[1][{}]{{#1#1#1#1#1}}{{}}\begin{{big}}\end{{big}}",
+            "q".repeat(MAX_MATH_MACRO_ARG_BYTES)
+        );
+        assert_eq!(expand_math_macros(&default_output), None);
+    }
+
+    #[test]
+    fn math_macros_keep_table_safe_for_let_and_newenvironment_failures() {
+        let mut table = MathMacroTable::default();
+        let mut bad_let = String::from(r"\let\R");
+        expand_latex_with_table(&mut bad_let, &mut table);
+        assert_eq!(bad_let, r"\let\R");
+        assert!(table.defs.is_empty());
+        let mut bad_env = String::from(r"\newenvironment{box}{a}{b}\begin{box}x");
+        expand_latex_with_table(&mut bad_env, &mut table);
+        assert_eq!(bad_env, r"\newenvironment{box}{a}{b}\begin{box}x");
+        assert!(table.envs.is_empty());
+        let mut ok_env = String::from(r"\newenvironment{box}{[}{]}\begin{box}x\end{box}");
+        expand_latex_with_table(&mut ok_env, &mut table);
+        assert_eq!(ok_env, "[x]");
+        assert!(table.envs.contains_key("box"));
+        let mut ok_let = String::from(r"\let\A=\mathbb\A{R}");
+        expand_latex_with_table(&mut ok_let, &mut table);
+        assert_eq!(ok_let, r"\mathbb{R}");
+    }
+
+    #[test]
+    fn math_macros_share_let_and_newenvironment_across_document_math() {
+        let blocks = parse_markdown(
+            "$$\n\\let\\RR=\\mathbb\n\\RR{R}\n$$\n\nInline $\\newenvironment{box}{[}{]}\\begin{box}x\\end{box}$.\n",
+        );
+        match &blocks[0] {
+            MdBlock::Math { latex } => assert_eq!(latex.trim(), r"\mathbb{R}"),
+            other => panic!("expected display math, got {other:?}"),
+        }
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec!["[x]"]);
+    }
+
+    #[test]
     fn math_macros_keep_table_safe_without_clone_fast_path() {
         let mut table = MathMacroTable::default();
         let mut definition = String::from(r"\newcommand{\R}{\mathbb{R}}");
@@ -6376,6 +6835,10 @@ mod tests {
             r"\newcommand{\pair}[2][d]{(#1,#2)}\pair{a}",
             r"\def\foo#1{bar #1}\foo{x}",
             r"\def\pair#1,#2{(#1,#2)}\pair a,b",
+            r"\let\R=\mathbb\R{R}",
+            r"\newcommand{\R}{\mathbb{R}}\let\RR=\R\RR^n",
+            r"\newenvironment{box}{[}{]}\begin{box}x\end{box}",
+            r"\newenvironment{box}[1]{(#1)^2}{}\begin{box}{x}\end{box}",
         ] {
             let svg = render_math_svg(&font, input, false, 0, body)
                 .unwrap_or_else(|| panic!("expected SVG for {input}"));
@@ -6388,6 +6851,8 @@ mod tests {
             r"\def\foo#2{bar}\foo{x}",
             r"\def\pair#1,{(#1)}\pair x",
             r"\newcommand{\pair}[2][d]{(#1,#2)}\pair[a]",
+            r"\let\a=\b\let\b=\a\a",
+            r"\newenvironment{box}{a}{b}\begin{box}x",
         ] {
             assert!(
                 render_math_svg(&font, input, false, 0, body).is_none(),
