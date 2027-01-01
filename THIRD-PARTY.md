@@ -57,6 +57,13 @@ notices vary by theme:
 The upstream `stylers.model.xml` bundled as the `Default` theme is covered by
 the Notepad++ section above.
 
+These theme files are not relicensed by this project: each file's own header
+terms remain authoritative, and the project's GPL-3.0-or-later license does
+not override them. In particular, `DansLeRuSH-Dark.xml` carries a
+Creative Commons BY-NC-SA 3.0 (NonCommercial) notice, while
+`DarkModeDefault.xml` and `Zenburn.xml` carry GPL-2.0 terms; downstream users
+who redistribute the themes should check that those terms fit their use.
+
 ---
 
 ## GNU General Public License v3 (or later) — zed `crates/ui`
