@@ -1181,21 +1181,31 @@
   ノード名の2個目の @ でモジュール名状態（MODULES）が残る場合は同じく ModuleName で
   切り離す、モジュール名直後の文字を上流同様に読み飛ばす（foo:bar@baz の NodeName、
   foo:@bar の Atom 全体など）、`foo: bar` のコロン+空白では行末まで Error
-  （UNKNOWN）にする。ATOM_UNQUOTED / NODE_NAME_UNQUOTED の語境界・関数名判定も
+  （UNKNOWN）にし、LexState::erlang_unknown_carry を立てて後続行の非空行全体も
+  Error（UNKNOWN）にする（上流は UNKNOWN のまま後続行にも残る。文書末尾の通知が
+  ない行単位トークナイザでは state の再生成または reset まで継続する）。
+  ATOM_UNQUOTED / NODE_NAME_UNQUOTED の語境界・関数名判定も
   上流と同じく現在セグメントで行う。
   複数行の文字列・引用アトム・引用マクロ・引用レコードは LexState::erlang_quote
   （ErlangQuoteState）で次行へ持ち越し、reset_embedded_code_state でクリアする。
+  未閉の単一引用符リテラル（引用アトム・引用ノード名・引用マクロ・引用レコード）は
+  上流同様に閉じるまで Error（UNKNOWN）で出力し、後続行で閉じた場合はその行を
+  字句スタイル（AtomQuoted / NodeNameQuoted / MacroQuoted / RecordQuoted）で出力する。
+  空行は状態を保ったままトークンを出さず、文末まで未閉なら Error と erlang_quote の
+  持ち越しが続く。モジュール接頭辞直後の引用アトム（`foo:'...`）は未閉時に上流の
+  MODULES（ModuleName）のままにする。`'a@b@c'` の2個目の @ の後ろに現れる `'` も
+  新しい未閉引用として Error で出力し erlang_quote を持ち越す。二重引用符文字列は
+  上流でも未閉のまま STRING として複数行にわたり継続する（UNKNOWN にはならない）。
   TokenKind に CommentFunction / CommentModule / Atom / AtomQuoted / Record /
   RecordQuoted / NodeName / NodeNameQuoted / FunctionName / MacroQuoted を追加し、
   style_names() を erlang の実スタイル名へ解決させる。Comment の style_names() 末尾に
   DEFAULT COMMENT、Error の末尾に UNKNOWN: ERROR を追加する。npp-ui::markdown_preview
   のフォールバック色にも新規トークンを追加する。
   残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
-  共通インデント折りたたみ。`foo: bar` の UNKNOWN は上流では行末を越えて後続行にも
-  残るが、行単位トークナイザでは対象行の行末までを Error とする。
-  未閉の引用リテラルは上流では閉じるまで UNKNOWN のまま保留されるが、行単位では
-  字句スタイルで出力し erlang_quote を持ち越す（`'a@b@c'` のような2個目の @ の後ろに
-  現れる未閉の `'` も同様）。
+  共通インデント折りたたみ。後続行で閉じた未閉の単一引用符リテラルは、上流では
+  閉じた時点で複数行トークン全体を字句スタイルへ ChangeState するが、行単位
+  トークナイザはすでに出力した前行のトークンを遡って書き換えないため、閉じる前の行を
+  Error、閉じた行以降を字句スタイルとする。
 - VHDL: LexerKind::Vhdl / tokenize_vhdl を追加し、vhdl を langs/mod.rs の KIND_OVERRIDES
   で割り当てる。上流 LexVHDL に従い、-- 行コメント（COMMENT）、--! 行コメント
   （COMMENT LINE BANG）、/* ... */ ブロックコメント（COMMENT BLOCK）、"..." 文字列
@@ -1422,9 +1432,10 @@
   Lua は STRING EOL の専用 WordsStyle を未対応とする（折りたたみは本方針の共通インデント方式）。
   Erlang は折りたたみが本方針の共通インデント方式で、単独の + / -、符号付き指数、
   コメントの @... 検出、@ を複数含む引用アトム/ノード名の2個目 @ での切り離し、
-  `foo: bar` の行末まで UNKNOWN 化は上流の挙動を再現済み。残差は `foo: bar` の
-  UNKNOWN が上流では後続行に及ぶ点と、未閉の引用リテラルを字句スタイルで出力して
-  erlang_quote を持ち越す点。
+  `foo: bar` の UNKNOWN 化と後続行への持ち越し（erlang_unknown_carry）、未閉の単一引用符
+  リテラルの Error 保持と閉じた行での字句スタイル出力は上流の挙動を再現済み。
+  残差は、後続行で閉じた未閉の単一引用符リテラルについて前行のトークンを遡って
+  字句スタイルへ書き換えない点（上流は閉じた時点で複数行トークン全体を ChangeState）。
   VHDL の折りたたみは本方針の共通インデント方式（符号付き指数は上流同様に数値・演算子・数値へ分割）。
   Tcl は折りたたみが本方針の共通インデント方式で、上流で到達しない WORD IN QUOTE を出力しない。
   subParen は ( が行末のとき次行へ引き継ぐ（上流の ( 二重フォワードを再現）。

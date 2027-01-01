@@ -537,7 +537,7 @@ fn erlang_upstream_atom_and_node_edge_cases() {
         vec![
             (TokenKind::Error, "'a@b".to_string()),
             (TokenKind::Atom, "c".to_string()),
-            (TokenKind::AtomQuoted, "'".to_string()),
+            (TokenKind::Error, "'".to_string()),
         ]
     );
     assert_eq!(
@@ -545,7 +545,7 @@ fn erlang_upstream_atom_and_node_edge_cases() {
         vec![
             (TokenKind::Error, "'a@b".to_string()),
             (TokenKind::NodeName, "c@d".to_string()),
-            (TokenKind::AtomQuoted, "'".to_string()),
+            (TokenKind::Error, "'".to_string()),
         ]
     );
     // Quoted macros and records do not treat `@` specially.
@@ -631,7 +631,7 @@ fn erlang_upstream_atom_and_node_edge_cases() {
             (TokenKind::ModuleName, "foo:".to_string()),
             (TokenKind::ModuleName, "'a@b".to_string()),
             (TokenKind::Atom, "c".to_string()),
-            (TokenKind::AtomQuoted, "'".to_string()),
+            (TokenKind::Error, "'".to_string()),
         ]
     );
     assert_eq!(
@@ -676,13 +676,15 @@ fn erlang_multiline_state_and_unterminated_literals() {
     );
     assert_eq!(state, LexState::default());
 
-    // Quoted atoms, macros and records carry across lines too.
+    // Quoted atoms, macros and records carry across lines too. Upstream keeps
+    // single-quoted literals in UNKNOWN until the closing quote appears.
     let (tokens, state) = erlang.tokenize_line("'open", LexState::default());
     assert_eq!(
         token_texts("'open", &tokens),
-        vec![(TokenKind::AtomQuoted, "'open".to_string())]
+        vec![(TokenKind::Error, "'open".to_string())]
     );
     assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Atom));
+    assert!(!state.erlang_unknown_carry);
     let (tokens, state) = erlang.tokenize_line("close' ok", state);
     assert_eq!(
         token_texts("close' ok", &tokens),
@@ -696,16 +698,195 @@ fn erlang_multiline_state_and_unterminated_literals() {
     let (tokens, state) = erlang.tokenize_line("?'open", LexState::default());
     assert_eq!(
         token_texts("?'open", &tokens),
-        vec![(TokenKind::MacroQuoted, "?'open".to_string())]
+        vec![(TokenKind::Error, "?'open".to_string())]
     );
     assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Macro));
+    let (tokens, state) = erlang.tokenize_line("close' x", state);
+    assert_eq!(
+        token_texts("close' x", &tokens),
+        vec![
+            (TokenKind::MacroQuoted, "close'".to_string()),
+            (TokenKind::Atom, "x".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
 
     let (tokens, state) = erlang.tokenize_line("#'open", LexState::default());
     assert_eq!(
         token_texts("#'open", &tokens),
-        vec![(TokenKind::RecordQuoted, "#'open".to_string())]
+        vec![(TokenKind::Error, "#'open".to_string())]
     );
     assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Record));
+    let (tokens, state) = erlang.tokenize_line("close' x", state);
+    assert_eq!(
+        token_texts("close' x", &tokens),
+        vec![
+            (TokenKind::RecordQuoted, "close'".to_string()),
+            (TokenKind::Atom, "x".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
+}
+
+#[test]
+fn erlang_unknown_carry_follows_lines() {
+    let erlang = lexer("erlang");
+    let (tokens, state) = erlang.tokenize_line("X = foo: bar % note", LexState::default());
+    assert_eq!(
+        token_texts("X = foo: bar % note", &tokens),
+        vec![
+            (TokenKind::Variable, "X".to_string()),
+            (TokenKind::Operator, "=".to_string()),
+            (TokenKind::Error, "foo: bar % note".to_string()),
+        ]
+    );
+    assert!(state.erlang_unknown_carry);
+    assert_eq!(state.erlang_quote, None);
+
+    // Blank lines keep the carried UNKNOWN state without emitting tokens.
+    let (tokens, state) = erlang.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert!(state.erlang_unknown_carry);
+
+    // Following lines stay UNKNOWN up to the line end, including comments.
+    for line in ["case X of", "  % comment", "   "] {
+        let (tokens, next) = erlang.tokenize_line(line, state.clone());
+        assert_eq!(
+            token_texts(line, &tokens),
+            vec![(TokenKind::Error, line.to_string())],
+            "{line}"
+        );
+        assert_eq!(next, state, "{line}");
+    }
+
+    // A reset for embedded-language boundaries clears the carry.
+    let mut reset = state;
+    reset.reset_embedded_code_state();
+    assert_eq!(reset, LexState::default());
+    let (tokens, next) = erlang.tokenize_line("ok", reset);
+    assert_eq!(
+        token_texts("ok", &tokens),
+        vec![(TokenKind::Atom, "ok".to_string())]
+    );
+    assert_eq!(next, LexState::default());
+}
+
+#[test]
+fn erlang_unclosed_quoted_literals_and_reset() {
+    let erlang = lexer("erlang");
+    let cases = [
+        ("'open", ErlangQuoteState::Atom, "close'"),
+        ("'node@host", ErlangQuoteState::NodeName, "close'"),
+        ("?'open", ErlangQuoteState::Macro, "close'"),
+        ("#'open", ErlangQuoteState::Record, "close'"),
+    ];
+    for (open_line, quote_state, close_text) in cases {
+        let (tokens, state) = erlang.tokenize_line(open_line, LexState::default());
+        assert_eq!(
+            token_texts(open_line, &tokens),
+            vec![(TokenKind::Error, open_line.to_string())],
+            "{open_line}"
+        );
+        assert_eq!(state.erlang_quote, Some(quote_state), "{open_line}");
+        assert!(!state.erlang_unknown_carry);
+
+        // Blank lines preserve the open quote without tokens.
+        let (tokens, state) = erlang.tokenize_line("", state);
+        assert!(tokens.is_empty());
+        assert_eq!(state.erlang_quote, Some(quote_state));
+
+        // A later line that does not close the literal stays Error too.
+        let (tokens, state) = erlang.tokenize_line("still open", state);
+        assert_eq!(
+            token_texts("still open", &tokens),
+            vec![(TokenKind::Error, "still open".to_string())]
+        );
+        assert_eq!(state.erlang_quote, Some(quote_state));
+
+        // Closing on a following line emits the final lexical style.
+        let (tokens, state) = erlang.tokenize_line(close_text, state);
+        let closed_kind = match quote_state {
+            ErlangQuoteState::String => TokenKind::String,
+            ErlangQuoteState::Atom => TokenKind::AtomQuoted,
+            ErlangQuoteState::NodeName => TokenKind::NodeNameQuoted,
+            ErlangQuoteState::Macro => TokenKind::MacroQuoted,
+            ErlangQuoteState::Record => TokenKind::RecordQuoted,
+        };
+        assert_eq!(
+            token_texts(close_text, &tokens),
+            vec![(closed_kind, close_text.to_string())],
+            "{close_text} after {open_line}"
+        );
+        assert_eq!(state, LexState::default());
+    }
+
+    // Unclosed to the end of the input keeps carrying the quote state.
+    let (tokens, state) = erlang.tokenize_line("'never closed", LexState::default());
+    assert_eq!(
+        token_texts("'never closed", &tokens),
+        vec![(TokenKind::Error, "'never closed".to_string())]
+    );
+    let (tokens, state_after) = erlang.tokenize_line("second", state);
+    assert_eq!(
+        token_texts("second", &tokens),
+        vec![(TokenKind::Error, "second".to_string())]
+    );
+    assert_eq!(state_after.erlang_quote, Some(ErlangQuoteState::Atom));
+
+    // The trailing `'` left after a second `@` split is an unclosed atom.
+    let (tokens, state) = erlang.tokenize_line("'a@b@c'", LexState::default());
+    assert_eq!(
+        token_texts("'a@b@c'", &tokens),
+        vec![
+            (TokenKind::Error, "'a@b".to_string()),
+            (TokenKind::Atom, "c".to_string()),
+            (TokenKind::Error, "'".to_string()),
+        ]
+    );
+    assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Atom));
+    let (tokens, state) = erlang.tokenize_line("next' ok", state);
+    assert_eq!(
+        token_texts("next' ok", &tokens),
+        vec![
+            (TokenKind::AtomQuoted, "next'".to_string()),
+            (TokenKind::Atom, "ok".to_string()),
+        ]
+    );
+    assert_eq!(state, LexState::default());
+
+    // Module-prefixed quoted atoms leak MODULES upstream while unclosed.
+    let (tokens, state) = erlang.tokenize_line("foo:'open", LexState::default());
+    assert_eq!(
+        token_texts("foo:'open", &tokens),
+        vec![
+            (TokenKind::ModuleName, "foo:".to_string()),
+            (TokenKind::ModuleName, "'open".to_string()),
+        ]
+    );
+    assert_eq!(state.erlang_quote, Some(ErlangQuoteState::Atom));
+    let (tokens, state) = erlang.tokenize_line("close'", state);
+    assert_eq!(
+        token_texts("close'", &tokens),
+        vec![(TokenKind::AtomQuoted, "close'".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+
+    // Double-quoted strings stay STRING upstream while unclosed.
+    let (tokens, state) = erlang.tokenize_line("\"open", LexState::default());
+    assert_eq!(
+        token_texts("\"open", &tokens),
+        vec![(TokenKind::String, "\"open".to_string())]
+    );
+    assert_eq!(state.erlang_quote, Some(ErlangQuoteState::String));
+    let (tokens, state) = erlang.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert_eq!(state.erlang_quote, Some(ErlangQuoteState::String));
+    let (tokens, state) = erlang.tokenize_line("close\"", state);
+    assert_eq!(
+        token_texts("close\"", &tokens),
+        vec![(TokenKind::String, "close\"".to_string())]
+    );
+    assert_eq!(state, LexState::default());
 }
 
 #[test]
@@ -755,9 +936,11 @@ fn erlang_styles_resolve() {
 fn erlang_state_resets_for_embedded_markup() {
     let mut state = LexState {
         erlang_quote: Some(ErlangQuoteState::Record),
+        erlang_unknown_carry: true,
         ..LexState::default()
     };
     state.reset_embedded_code_state();
     assert_eq!(state.erlang_quote, None);
+    assert!(!state.erlang_unknown_carry);
     assert_eq!(state, LexState::default());
 }

@@ -128,9 +128,11 @@ pub(in crate::lexer) fn scan_erlang_quoted(
 /// Emit a freshly opened `'...'` atom/node-name literal at `quote_start`.
 ///
 /// `split_kind` is the style upstream's state has leaked into the literal
-/// when a second `@` splits it (`Error` normally, `ModuleName` right after a
-/// module prefix). Returns the index at which lexing should resume, or `None`
-/// when an unterminated literal consumed the rest of the line.
+/// when a second `@` splits it or before it closes (`Error` normally,
+/// `ModuleName` right after a module prefix). When it closes on this line it
+/// takes its final quoted style (`ATOM QUOTED` / `NODE NAME QUOTED`). Returns
+/// the index at which lexing should resume, or `None` when an unterminated
+/// literal consumed the rest of the line.
 pub(in crate::lexer) fn push_erlang_quoted_atom(
     chars: &[char],
     quote_start: usize,
@@ -144,11 +146,12 @@ pub(in crate::lexer) fn push_erlang_quoted_atom(
             closed,
             state: effective,
         } => {
-            tokens.push(Token::new(
-                quote_start,
-                end,
-                erlang_quote_token_kind(effective),
-            ));
+            let kind = if closed {
+                erlang_quote_token_kind(effective)
+            } else {
+                split_kind
+            };
+            tokens.push(Token::new(quote_start, end, kind));
             if closed {
                 Some(end)
             } else {
@@ -256,8 +259,11 @@ impl Lexer {
     /// (`node@host`), base-prefixed and floating numbers, keywords
     /// (`instre1`/`instre2`), directives/attributes (`-module`, `-define`),
     /// function/module names, and operators. Strings and quoted
-    /// atoms/macros/records carry across lines in [`LexState::erlang_quote`].
-    /// The upstream folding pass is not ported.
+    /// atoms/macros/records carry across lines in [`LexState::erlang_quote`];
+    /// unterminated single-quoted literals stay `Error` until they close, and
+    /// a colon-space `UNKNOWN` carry persists in
+    /// [`LexState::erlang_unknown_carry`]. The upstream folding pass is not
+    /// ported.
     pub(in crate::lexer) fn tokenize_erlang(
         &self,
         line: &str,
@@ -271,6 +277,16 @@ impl Lexer {
         let mut tokens = Vec::new();
         let mut i = 0usize;
 
+        // A colon-space `UNKNOWN` error leaves upstream's lexer state stuck
+        // in UNKNOWN for the rest of the colouring range, so following lines
+        // stay `UNKNOWN: ERROR` as well.
+        if state.erlang_unknown_carry {
+            if n > 0 {
+                tokens.push(Token::new(0, n, TokenKind::Error));
+            }
+            return (tokens, state);
+        }
+
         // Continue a quoted literal carried over from the previous line.
         if let Some(quote) = state.erlang_quote.take() {
             match scan_erlang_quoted(&chars, 0, quote) {
@@ -279,6 +295,15 @@ impl Lexer {
                     closed,
                     state: effective,
                 } => {
+                    if !closed && quote != ErlangQuoteState::String {
+                        // Single-quoted atoms/macros/records stay UNKNOWN
+                        // upstream until their closing quote appears.
+                        if n > 0 {
+                            tokens.push(Token::new(0, n, TokenKind::Error));
+                        }
+                        state.erlang_quote = Some(effective);
+                        return (tokens, state);
+                    }
                     if end > 0 {
                         tokens.push(Token::new(0, end, erlang_quote_token_kind(effective)));
                     }
@@ -356,7 +381,12 @@ impl Lexer {
                     else {
                         unreachable!("quoted macros never split on @");
                     };
-                    tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                    let kind = if closed {
+                        erlang_quote_token_kind(effective)
+                    } else {
+                        TokenKind::Error
+                    };
+                    tokens.push(Token::new(i, end, kind));
                     if !closed {
                         state.erlang_quote = Some(effective);
                     }
@@ -386,7 +416,12 @@ impl Lexer {
                     else {
                         unreachable!("quoted records never split on @");
                     };
-                    tokens.push(Token::new(i, end, erlang_quote_token_kind(effective)));
+                    let kind = if closed {
+                        erlang_quote_token_kind(effective)
+                    } else {
+                        TokenKind::Error
+                    };
+                    tokens.push(Token::new(i, end, kind));
                     if !closed {
                         state.erlang_quote = Some(effective);
                     }
@@ -496,9 +531,10 @@ impl Lexer {
                         let next_pos = j + 1;
                         if chars.get(next_pos) == Some(&' ') {
                             // Upstream leaves the state at UNKNOWN and clears
-                            // the parse state, so the rest of the line stays
-                            // `UNKNOWN: ERROR`.
+                            // the parse state, so the rest of the line and
+                            // every following line stay `UNKNOWN: ERROR`.
                             tokens.push(Token::new(seg_start, n, TokenKind::Error));
+                            state.erlang_unknown_carry = true;
                             i = n;
                             break;
                         }

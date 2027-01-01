@@ -1473,6 +1473,11 @@ pub struct LexState {
     pub fortran_string: Option<char>,
     /// Erlang: active multi-line quoted literal, if any.
     pub erlang_quote: Option<ErlangQuoteState>,
+    /// Erlang: the previous line left Lexilla in `UNKNOWN: ERROR` with no
+    /// parse state (`foo: bar` colon-space). Upstream keeps that style across
+    /// following lines, so each non-empty line stays `Error` until the state
+    /// is recreated or reset for an embedded-language boundary.
+    pub erlang_unknown_carry: bool,
     /// VHDL: inside a `/* ... */` block comment that continues on this line.
     pub vhdl_block_comment: bool,
     /// Tcl: multi-line comment/quote/comment-box line state.
@@ -1621,6 +1626,7 @@ impl LexState {
         self.fortran_continued_line = false;
         self.fortran_string = None;
         self.erlang_quote = None;
+        self.erlang_unknown_carry = false;
         self.vhdl_block_comment = false;
         self.tcl_line_state = TclLineState::Default;
         self.tcl_sub_brace = false;
