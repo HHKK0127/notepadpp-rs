@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: d8663dc888c33325fe8267253304b215ff94ba96 -->
+<!-- hash: 96ebd56e67d44e96546fc25fc99a0cb78ef76acf -->
 
 ## todo
 
@@ -860,4 +860,7 @@
   > zbus を 5.19.1/6.9.0 へ更新して RUSTSEC-2026-0724 を解消し、直接依存の ttf-parser を内蔵 SFNT パーサーへ置換して RUSTSEC-2026-0192 も解消。cargo audit / deny / test (565 passed) / fmt / clippy clean、CI run 52282045131 全ジョブ success。 commit: b324c48 commit: b0f0fa2
 - [x] `      #117` ドキュメント: 未対応・持ち越し表記の棚卸しと同期
   > Commit 70a7a85 + 59df1b7: README / docs/porting-plan.md の古い未対応表記を docs/upstream-deviations.md に同期し、M37 (localization) / M38 (docs sync) を追記。
+- [x] `      #118` README を簡潔化し詳細を docs へ分離
+  > README.md が 564 行と長大なため、概要・クイックスタート中心の簡潔な英日併記 README に整理する。詳細な機能一覧は docs/porting-plan.md / docs/upstream-deviations.md へ参照を寄せ、キーバインドは docs/keybindings.md、リモート実サーバー統合テスト手順は docs/remote-live-testing.md、詳細な機能・移植方針の補足は docs/features.md 等へ移して README からリンクする。ビルド・Windows・WSLg IME・パッケージング・ライセンスの要点は維持する。
+  > README を概要・クイックスタート中心に簡潔化し、詳細ガイドを docs へ分離 commit: 6a3682b
 
