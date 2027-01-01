@@ -9,7 +9,8 @@
 //! password, private key (OpenSSH, PEM, or PKCS#8, optionally
 //! passphrase-protected), OpenSSH user certificate (sibling `-cert.pub` or
 //! explicit certificate path), or ssh-agent authentication (including
-//! certificate identities) and verifies the server host key against
+//! certificate identities, with PuTTY Pageant as a Windows fallback) and
+//! verifies the server host key against
 //! `~/.ssh/known_hosts` before authenticating. Keys matching a `@revoked`
 //! entry (including a host certificate's signing CA key) are always rejected,
 //! and host certificates are trusted only through matching `@cert-authority`
@@ -38,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Config;
 
 mod credentials;
+mod pageant;
 mod sftp;
 mod sftp_key;
 mod tls;
@@ -255,7 +257,9 @@ pub struct RemoteConnection {
     #[serde(default)]
     pub key_passphrase: String,
     /// Use the local SSH agent for SFTP public key authentication when
-    /// `key_path` is empty. Ignored for FTP/FTPS (rejected on connect/save).
+    /// `key_path` is empty. On Windows the OpenSSH agent named pipe is tried
+    /// first and PuTTY Pageant is used as a fallback. Ignored for FTP/FTPS
+    /// (rejected on connect/save).
     #[serde(default)]
     pub use_ssh_agent: bool,
     /// Optional PEM file with additional trusted CA certificates for FTPS.

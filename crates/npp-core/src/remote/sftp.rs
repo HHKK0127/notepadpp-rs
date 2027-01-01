@@ -15,8 +15,9 @@
 //! rejected with a clear error that never includes the passphrase. A
 //! non-empty `key_path` takes precedence over `RemoteConnection::use_ssh_agent`;
 //! with an empty `key_path`, `use_ssh_agent` selects agent authentication
-//! (`SSH_AUTH_SOCK` on Unix, the OpenSSH agent named pipe on Windows) and
-//! otherwise password authentication is used. If the private key has a
+//! (`SSH_AUTH_SOCK` on Unix; the OpenSSH agent named pipe on Windows, with
+//! PuTTY Pageant as a fallback) and otherwise password authentication is used.
+//! If the private key has a
 //! sibling `<key>-cert.pub` OpenSSH user certificate (or `key_path` itself
 //! names a `-cert.pub` certificate), certificate authentication is used with
 //! that key. ssh-agent certificate identities are also tried alongside plain
@@ -92,8 +93,16 @@ static NEXT_UPLOAD_TEMP: AtomicU64 = AtomicU64::new(0);
 /// Platform ssh-agent client used for one SFTP connection.
 #[cfg(unix)]
 type SftpAgentClient = AgentClient<tokio::net::UnixStream>;
+/// On Windows the OpenSSH agent pipe and Pageant transports share a boxed
+/// dynamic stream.
 #[cfg(windows)]
-type SftpAgentClient = AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>;
+type SftpAgentClient = super::pageant::PageantAgentClient;
+
+/// A connected agent plus the identities prefetched before any network I/O.
+struct ConnectedAgent {
+    client: SftpAgentClient,
+    identities: Vec<AgentIdentity>,
+}
 
 /// Authentication method selected for one SFTP connection.
 enum SftpAuth {
@@ -267,11 +276,18 @@ impl SftpSession {
                             }
                         }
                         SftpAuth::Agent => {
-                            let agent = agent.as_mut().ok_or_else(|| {
+                            let connected = agent.take().ok_or_else(|| {
                                 "SSH agent authentication failed: agent connection is unavailable"
                                     .to_string()
                             })?;
-                            authenticate_agent_publickey(&mut ssh, &username, agent).await?;
+                            let mut client = connected.client;
+                            authenticate_agent_publickey(
+                                &mut ssh,
+                                &username,
+                                &mut client,
+                                connected.identities,
+                            )
+                            .await?;
                         }
                         SftpAuth::PrivateKey { key, certificate } => {
                             // Legacy ssh-rsa (SHA-1) signatures are rejected;
@@ -713,11 +729,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-/// Connect to the platform SSH agent.
+/// Connect to the platform SSH agent and prefetch its identities before any
+/// network I/O.
 #[cfg(unix)]
-async fn connect_agent_client() -> Result<SftpAgentClient, String> {
+async fn connect_agent_client() -> Result<ConnectedAgent, String> {
     let path = agent_socket_path_from_env()?;
-    connect_agent_socket(&path).await
+    let mut client = connect_agent_socket(&path).await?;
+    let identities = request_agent_identities(&mut client).await?;
+    Ok(ConnectedAgent { client, identities })
 }
 
 #[cfg(unix)]
@@ -762,15 +781,76 @@ async fn connect_agent_socket(path: &Path) -> Result<SftpAgentClient, String> {
 #[cfg(windows)]
 const WINDOWS_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
+/// On Windows, try the OpenSSH agent pipe first, then fall back to PuTTY
+/// Pageant when the pipe is unavailable or has no usable identities.
 #[cfg(windows)]
-async fn connect_agent_client() -> Result<SftpAgentClient, String> {
-    AgentClient::connect_named_pipe(WINDOWS_SSH_AGENT_PIPE)
+async fn connect_agent_client() -> Result<ConnectedAgent, String> {
+    match connect_windows_openssh_agent().await {
+        Ok(connected) => Ok(connected),
+        Err(openssh_error) => {
+            let mut client = super::pageant::connect_pageant_agent()
+                .await
+                .map_err(|pageant_error| {
+                    windows_agent_unavailable_error(
+                        &openssh_error,
+                        &format!(
+                            "cannot connect to Pageant: {pageant_error} (start Pageant and load a key)"
+                        ),
+                    )
+                })?;
+            let identities = agent_identities_with_detail(
+                &mut client,
+                "Pageant has no identities (load a key in Pageant)",
+            )
+            .await
+            .map_err(|pageant_error| {
+                windows_agent_unavailable_error(&openssh_error, &pageant_error)
+            })?;
+            Ok(ConnectedAgent { client, identities })
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn connect_windows_openssh_agent() -> Result<ConnectedAgent, String> {
+    let mut client = AgentClient::connect_named_pipe(WINDOWS_SSH_AGENT_PIPE)
         .await
         .map_err(|error| {
             format!(
-                "SSH agent authentication failed: cannot connect to the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}: {error} (start the ssh-agent service and add a key with ssh-add)"
+                "cannot connect to the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}: {error} (start the ssh-agent service and add a key with ssh-add)"
             )
-        })
+        })?
+        .dynamic();
+    let identities = agent_identities_with_detail(
+        &mut client,
+        "agent has no identities (start the ssh-agent service and add a key with ssh-add)",
+    )
+    .await?;
+    Ok(ConnectedAgent { client, identities })
+}
+
+/// Request identities for a Windows agent source, returning a detail-only
+/// error suitable for combining OpenSSH agent and Pageant failures.
+#[cfg(windows)]
+async fn agent_identities_with_detail(
+    agent: &mut SftpAgentClient,
+    empty_detail: &str,
+) -> Result<Vec<AgentIdentity>, String> {
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|error| format!("cannot list identities: {error}"))?;
+    if identities.is_empty() {
+        return Err(empty_detail.to_string());
+    }
+    Ok(identities)
+}
+
+#[cfg(windows)]
+fn windows_agent_unavailable_error(openssh_detail: &str, pageant_detail: &str) -> String {
+    format!(
+        "SSH agent authentication failed: no usable Windows SSH agent found (OpenSSH agent: {openssh_detail}; Pageant: {pageant_detail})"
+    )
 }
 
 /// Request identities from the agent and reject an empty agent clearly.
@@ -804,9 +884,8 @@ async fn authenticate_agent_publickey(
     ssh: &mut Handle<KnownHostsHandler>,
     username: &str,
     agent: &mut SftpAgentClient,
+    identities: Vec<AgentIdentity>,
 ) -> Result<(), String> {
-    let identities = request_agent_identities(agent).await?;
-
     let has_rsa = identities.iter().any(agent_identity_uses_rsa);
     let rsa_hash = if has_rsa {
         let server_rsa_hash = ssh

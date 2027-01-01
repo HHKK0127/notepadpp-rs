@@ -1799,7 +1799,7 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
 実装内容
 - View メニュー「Remote Files」の内蔵ブラウザで FTP（平文）、FTPS（明示的 TLS /
   暗黙的 TLS）と SFTP（SSH、パスワード認証 / 秘密鍵ファイル認証 /
-  OpenSSH 証明書認証 / ssh-agent 認証）を選択可能。クイック接続はプロトコル切替で
+  OpenSSH 証明書認証 / ssh-agent・Pageant 認証）を選択可能。クイック接続はプロトコル切替で
   既定ポート（FTP 21 / FTPS 明示 21 / FTPS 暗黙 990 / SFTP 22）を設定しつつ、
   カスタムポート、接続先ディレクトリ（remote_dir）、鍵ファイルパス、鍵パスフレーズ
   （マスク表示）、ssh-agent トグル、FTPS 用 CA 証明書 PEM パス（ca_cert_path）、
@@ -1995,15 +1995,35 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   対応し、RSA 証明書も秘密鍵と同様に rsa-sha2 を強制する
 - SFTP の公開鍵認証（ssh-agent）: 鍵ファイルパスが空で use_ssh_agent が true の
   とき、Unix は SSH_AUTH_SOCK のソケット、Windows は OpenSSH agent の名前付き
-  パイプ（\\.\pipe\openssh-ssh-agent）へ接続し、agent の plain identity
-  （Ed25519/RSA/ECDSA）と OpenSSH 証明書 identity（AgentIdentity::Certificate）を
-  agent が返す順に試す（russh の authenticate_publickey_with /
-  authenticate_certificate_with に agent を署名器として渡す）。
-  RSA identity（証明書 identity を含む）は rsa-sha2 を強制してレガシー SHA-1 へ
-  フォールバックせず、サーバーがレガシー ssh-rsa のみを示す場合は RSA identity を
-  スキップする（非 RSA identity があれば試行）。SSH_AUTH_SOCK 未設定/空・ソケット不在・
-  identity なし・署名失敗・認証拒否は分かりやすいエラーで
-  拒否し、パスワードはエラー/ログに含めない。Pageant は未対応
+  パイプ（\\.\pipe\openssh-ssh-agent）へ接続し、接続と identity 取得をネットワーク
+  接続前にまとめて行う。Windows では OpenSSH agent の接続失敗・identity なし・取得
+  失敗時に PuTTY Pageant へフォールバックする（認証優先順位は鍵ファイル >
+  ssh-agent > パスワードのままで、use_ssh_agent が Pageant も含む agent 認証を選ぶ）。
+  Pageant は russh 0.67.1 の Windows 専用 pageant トランスポート
+  （AgentClient::connect_pageant）を利用し、PuTTY 0.75 以降のユーザー別難読化
+  名前付きパイプ \\.\pipe\pageant.<username>.<obfuscated-suffix> を先に試し、
+  失敗時は旧方式の WM_COPYDATA（Pageant ウィンドウ + PageantRequest<cookie>
+  共有メモリ）へフォールバックする（固定名 \\.\pipe\pageant は試さない）。
+  Pageant のプロトコルは OpenSSH agent と同じ 4 バイト big-endian 長（長さ自身を
+  含まない）のフレームで、SSH_AGENTC_REQUEST_IDENTITIES(11) に対する
+  SSH_AGENT_IDENTITIES_ANSWER(12) の (公開鍵 blob, コメント) 一覧、
+  SSH_AGENTC_SIGN_REQUEST(13) の (鍵 blob, 署名対象, flags) に対する
+  SSH_AGENT_SIGN_RESPONSE(14) / SSH_AGENT_FAILURE(5) を扱う。Pageant 自体は
+  RSA/DSA/ECDSA/Ed25519/Ed448 と証明書 identity を返し得るが、本ビルドの
+  ssh-key/russh は Ed25519/RSA/ECDSA (P-256/P-384/P-521) と OpenSSH 証明書
+  identity を扱い、未対応の identity blob は鍵エラーで拒否する。RSA 署名は
+  rsa-sha2 を強制し、署名フラグは SHA-256=2 (SSH_AGENT_RSA_SHA2_256)、
+  SHA-512=4 (SSH_AGENT_RSA_SHA2_512) を使い、レガシー ssh-rsa (SHA-1, flags=0)
+  へフォールバックしない。サーバーがレガシー ssh-rsa のみを示す場合は RSA
+  identity（証明書 identity を含む）をスキップする（非 RSA identity があれば試行）。
+  agent の plain identity（Ed25519/RSA/ECDSA）と OpenSSH 証明書 identity
+  （AgentIdentity::Certificate）を agent が返す順に試す（russh の
+  authenticate_publickey_with / authenticate_certificate_with に agent を署名器
+  として渡す）。SSH_AUTH_SOCK 未設定/空・ソケット不在・identity なし・署名失敗・
+  認証拒否、Windows で OpenSSH agent と Pageant の両方が利用不能な場合は
+  分かりやすいエラーで拒否し、パスワードと鍵パスフレーズはエラー/ログに含めない。
+  Pageant の実機・名前付きパイプ接続は未検証（モック agent によるプロトコル
+  encode/decode と RSA flags は Linux でも単体テスト済み）
 - ホスト鍵検証: ~/.ssh/known_hosts を OpenSSH 互換のパーサ（タブ・連続空白・
   ワイルドカード・否定・ブラケット付きポート・ハッシュ化ホスト名）で読み、
   通常鍵も @revoked/@cert-authority と同じパターン照合と鍵データ比較で照合して
@@ -2052,11 +2072,13 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
 - 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
   暗号化鍵の復号を含む）・OpenSSH ユーザー証明書（-cert.pub 形式）・ssh-agent 認証
-  （証明書 identity を含む）に対応。ホスト証明書は known_hosts の @cert-authority で
+  （Windows は OpenSSH agent 優先で Pageant フォールバック、証明書 identity を含む）に
+  対応。ホスト証明書は known_hosts の @cert-authority で
   検証し、@revoked の鍵（ホスト証明書の署名 CA 鍵を含む）は拒否する。不明なマーカー
   や壊れた known_hosts も拒否する。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
-  未対応。Pageant は未対応。ダウンロードはストリーミング対応（既定上限 4 GiB、`DownloadOptions` で変更・無制限可。`retrieve()` は 64 MiB 上限）
+  未対応。Windows の Pageant は OpenSSH agent のフォールバックとして実装済みだが
+  実機・名前付きパイプ接続は未検証。ダウンロードはストリーミング対応（既定上限 4 GiB、`DownloadOptions` で変更・無制限可。`retrieve()` は 64 MiB 上限）
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
   のみ）。クライアント証明書認証（PEM 秘密鍵の PKCS#8/PKCS#1/SEC1 と暗号化 PEM/
@@ -2103,6 +2125,8 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   RSA/ECDSA/Ed25519・暗号化 OpenSSH 鍵・非対応鍵種別）/モック接続・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
+  モック Pageant agent の identity 回答（Ed25519/RSA/ECDSA）・署名要求フレームと
+  RSA SHA2 flags（2=SHA-256/4=SHA-512）・FAILURE 応答・
   モック agent の証明書 identity 取得と RSA ポリシー分類・
   RSA ポリシー（レガシー SHA-1 を選ばない）・FTP/FTPS での鍵パス/パスフレーズ/agent 拒否・
   パスワード/パスフレーズ非漏洩・Debug マスク・暗黙的 TLS の CA 検証/検証失敗/
@@ -2132,9 +2156,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   エラー・`Debug` に出さない。詳細は README のビルド節を参照）。通常の `cargo test` でも
   ゲート・既定値・設定エラー・秘密情報マスクの単体テストを実行する。実サーバーでの
   テスト実行およびアクティブモードの実サーバー/NAT 越え検証は未実施（Windows ビルドは
-  CI で確認）。
-  FTPS クライアント認証での DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は
-  未対応
+  CI で確認）。Windows の Pageant 実機・名前付きパイプ/WM_COPYDATA 接続は未検証
+  （Linux 上のモック agent テストのみ）。FTPS クライアント認証での
+  DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応
 ```
 
 ## クリップボード（照合済み: 2026-12-31）
