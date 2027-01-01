@@ -272,9 +272,21 @@ impl Lexer {
         // Upstream `SCE_USER_STYLE_IDENTIFIER` checks IsNumber first. When no
         // number rules are configured, fall back to the generic scanner so
         // legacy literals (`0xFF`, `0b101`, `1_000`) stay numbers.
-        if let Some(end) = self.scan_udl_number_token(rules, chars, i) {
-            push_udl_token(tokens, i, end, TokenKind::Number);
-            return end;
+        match self.scan_udl_number_token(rules, chars, i) {
+            UdlNumberScan::Number(end) => {
+                push_udl_token(tokens, i, end, TokenKind::Number);
+                return end;
+            }
+            // Upstream switches to the default state when IsNumber rejects a
+            // candidate, so later digits inside the same run are not numbers.
+            UdlNumberScan::Rejected if !self.udl_default_boundary(rules, chars, i) => {
+                let mut j = i + 1;
+                while j < n && !self.udl_default_boundary(rules, chars, j) {
+                    j += 1;
+                }
+                return j;
+            }
+            UdlNumberScan::Rejected | UdlNumberScan::NotStarted => {}
         }
 
         // Block comment open.
@@ -474,7 +486,7 @@ impl Lexer {
 
         // Nested numbers (also kept in the enclosing state's style).
         if mask & UDL_MASK_NUMBERS != 0
-            && let Some(end) = self.scan_udl_number_token(rules, chars, pos)
+            && let UdlNumberScan::Number(end) = self.scan_udl_number_token(rules, chars, pos)
         {
             push_udl_token(tokens, pos, end, outer_kind);
             return Some(end - pos);
@@ -559,13 +571,13 @@ impl Lexer {
         rules: &UdlLexerRules,
         chars: &[char],
         start: usize,
-    ) -> Option<usize> {
+    ) -> UdlNumberScan {
         if rules.numbers.is_configured() {
             self.scan_udl_number(rules, chars, start)
         } else if chars.get(start).is_some_and(|c| c.is_ascii_digit()) {
-            Some(scan_number(chars, start))
+            UdlNumberScan::Number(scan_number(chars, start))
         } else {
-            None
+            UdlNumberScan::NotStarted
         }
     }
 
@@ -575,11 +587,11 @@ impl Lexer {
         rules: &UdlLexerRules,
         chars: &[char],
         start: usize,
-    ) -> Option<usize> {
+    ) -> UdlNumberScan {
         let number_rules = &rules.numbers;
         let n = chars.len();
         if start >= n {
-            return None;
+            return UdlNumberScan::NotStarted;
         }
         let at = |offset: isize| -> char {
             let index = start as isize + offset;
@@ -597,6 +609,7 @@ impl Lexer {
         };
 
         let mut offset: usize = 0;
+        let mut started = false;
         let mut has_dot = false;
         let mut has_prefix1 = false;
         let mut has_prefix2 = false;
@@ -609,13 +622,20 @@ impl Lexer {
 
         let first = at(0);
         if sep_allows(first) && is_digit(at(1)) {
+            started = true;
             has_dot = true;
             offset = 2;
         } else {
+            // A leading inactive decimal separator followed by a digit is a
+            // rejected numeric candidate rather than plain punctuation.
+            if (first == '.' || first == ',') && is_digit(at(1)) {
+                started = true;
+            }
             // Prefix 2 (with upstream negative prefix list `-<token>`).
             if let Some(len) =
                 match_udl_number_affix(&number_rules.prefix2, chars, start, self.case_ignored)
             {
+                started = true;
                 let after = start + len;
                 if let Some(skip) =
                     match_udl_token(&number_rules.extras1, chars, after, self.case_ignored)
@@ -633,17 +653,11 @@ impl Lexer {
                 && let Some(len) =
                     match_udl_number_affix(&number_rules.prefix1, chars, start, self.case_ignored)
             {
+                started = true;
+                // Upstream accepts prefix1 only when a decimal digit directly
+                // follows it; extras1/suffix1 are not allowed after prefix1.
                 if is_digit(at(len as isize)) {
                     offset += len + 1;
-                    has_prefix1 = true;
-                    has_exp = true;
-                } else if let Some(skip) =
-                    match_udl_token(&number_rules.extras1, chars, start + len, self.case_ignored)
-                {
-                    // Keep the repository's existing `0xFF` support for
-                    // prefix1 followed by extras1 (upstream requires a
-                    // decimal digit directly after prefix1).
-                    offset += len + skip;
                     has_prefix1 = true;
                     has_exp = true;
                 }
@@ -653,6 +667,7 @@ impl Lexer {
                 && let Some(len) =
                     match_udl_number_affix(&number_rules.extras2, chars, start, self.case_ignored)
             {
+                started = true;
                 offset += len;
                 has_extras2 = true;
                 has_exp = true;
@@ -661,15 +676,21 @@ impl Lexer {
 
         if offset == 0 {
             if is_digit(first) {
+                started = true;
                 offset = 1;
             } else if (first == '-' || first == '+')
                 && is_digit(at(1))
                 && !is_ident_continue(at(-1))
             {
+                started = true;
                 offset = 2;
             }
             if offset == 0 {
-                return None;
+                return if started {
+                    UdlNumberScan::Rejected
+                } else {
+                    UdlNumberScan::NotStarted
+                };
             }
         }
 
@@ -679,9 +700,9 @@ impl Lexer {
                 || self.udl_number_boundary(rules, chars, start + offset)
             {
                 if has_extras2 && !has_suffix1 {
-                    return None;
+                    return UdlNumberScan::Rejected;
                 }
-                return Some(start + offset);
+                return UdlNumberScan::Number(start + offset);
             }
 
             if !has_range
@@ -693,7 +714,7 @@ impl Lexer {
                 )
             {
                 if has_extras2 && !has_suffix1 {
-                    return None;
+                    return UdlNumberScan::Rejected;
                 }
                 offset += len;
                 has_suffix1 = false;
@@ -707,12 +728,12 @@ impl Lexer {
             }
 
             if has_suffix2 {
-                return None;
+                return UdlNumberScan::Rejected;
             }
 
             // The prefix directly after a range must be matched before the
             // prefix1/prefix2 extras branches (otherwise extras1 would eat
-            // the first digit of e.g. `0x1A..0x1F`).
+            // the first digit of e.g. `0x1..0x2`).
             if previous_was_range {
                 if let Some(len) = match_udl_token(
                     &number_rules.prefix2,
@@ -749,21 +770,9 @@ impl Lexer {
                 offset += len;
                 continue;
             }
-            // Repository-compatible prefix1 + extras1 (see start check).
-            if has_prefix1
-                && !has_prefix2
-                && let Some(len) = match_udl_token(
-                    &number_rules.extras1,
-                    chars,
-                    start + offset,
-                    self.case_ignored,
-                )
-            {
-                offset += len;
-                continue;
-            }
 
             if !has_suffix1
+                && !has_prefix1
                 && !has_prefix2
                 && let Some(len) = match_udl_token(
                     &number_rules.suffix1,
@@ -840,13 +849,10 @@ impl Lexer {
                 }
             }
 
-            // Preserve the previous line-based lexer behaviour for the
-            // non-active decimal separator (e.g. `3.5` with comma decimals
-            // yields the number token `3` instead of dropping the digits).
-            if (next == '.' || next == ',') && !sep_allows(next) && offset > 0 {
-                return Some(start + offset);
-            }
-            return None;
+            // Upstream `IsNumber` returns false for any unclaimed character,
+            // including a non-active decimal separator (`3.5` with comma
+            // decimals), so the whole candidate is rejected.
+            return UdlNumberScan::Rejected;
         }
     }
 
@@ -877,6 +883,49 @@ impl Lexer {
                 .any(|entry| entry.close.iter().any(|token| token.starts_with(ch)))
         })
     }
+
+    /// Characters that leave upstream's default state after a rejected
+    /// number candidate (comments, delimiters, operators or whitespace).
+    fn udl_default_boundary(&self, rules: &UdlLexerRules, chars: &[char], pos: usize) -> bool {
+        let Some(&ch) = chars.get(pos) else {
+            return true;
+        };
+        if is_udl_whitespace(ch) {
+            return true;
+        }
+        if let Some(open) = self.comment_start.as_deref()
+            && !open.is_empty()
+            && starts_with(chars, pos, open)
+        {
+            return true;
+        }
+        if let Some(open) = self.comment_line.as_deref()
+            && !open.is_empty()
+            && self.udl_line_comment_allowed(chars, pos)
+            && starts_with(chars, pos, open)
+        {
+            return true;
+        }
+        if match_udl_delimiter_open_entry(chars, pos, &rules.delimiters, self.case_ignored, None)
+            .is_some()
+        {
+            return true;
+        }
+        if rules.has_operators() {
+            if match_udl_token(&rules.operators, chars, pos, self.case_ignored).is_some() {
+                return true;
+            }
+        } else if is_operator(ch) {
+            return true;
+        }
+        ch == '"' || ch == '\''
+    }
+}
+
+enum UdlNumberScan {
+    Number(usize),
+    Rejected,
+    NotStarted,
 }
 
 fn match_udl_delimiter_open_entry(

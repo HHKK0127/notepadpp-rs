@@ -73,7 +73,7 @@ fn udl_lexer_applies_operators_numbers_delimiters_and_prefix() {
     let defs = crate::udl::UdlDef::parse(xml);
     let def = &defs[0];
     let lexer = Lexer::for_udl(def);
-    let line = "foo foobar bar barbaz << += -> ** + - 0xFFu 0x1A..0x1F $FF 12";
+    let line = "foo foobar bar barbaz << += -> ** + - 0x1..0x2 0xFFu $FF 12";
     let tokens = tokens_of(&lexer, line);
     assert!(tokens.contains(&(TokenKind::Keyword, "foo".to_string())));
     assert!(tokens.contains(&(TokenKind::Keyword, "foobar".to_string())));
@@ -85,12 +85,20 @@ fn udl_lexer_applies_operators_numbers_delimiters_and_prefix() {
             "operator {op:?} missing in {tokens:?}"
         );
     }
-    for number in ["0xFFu", "0x1A..0x1F", "$FF", "12"] {
+    for number in ["0x1..0x2", "$FF", "12"] {
         assert!(
             tokens.contains(&(TokenKind::Number, number.to_string())),
             "number {number:?} missing in {tokens:?}"
         );
     }
+    // Upstream `IsNumber` rejects prefix1 followed by extras/suffix (`0xFFu`)
+    // instead of treating the whole token as a number.
+    assert!(
+        !tokens
+            .iter()
+            .any(|(kind, text)| *kind == TokenKind::Number && text == "0xFFu"),
+        "{tokens:?}"
+    );
 
     // Delimiters: escapes, quote pairs and EOL-closed groups.
     let delim_line = "x [a\\]b] y `code` ~~~raw";
@@ -163,11 +171,34 @@ fn udl_decimal_separator_comma_and_operators_fallback() {
     let lexer = Lexer::for_udl(&defs[0]);
     let tokens = tokens_of(&lexer, "x := 1,25 + 3.5 * y");
     assert!(tokens.contains(&(TokenKind::Number, "1,25".to_string())));
-    assert!(tokens.contains(&(TokenKind::Number, "3".to_string())));
+    // A dot is not the active decimal separator, so upstream `IsNumber`
+    // rejects `3.5` as a whole instead of returning `3` (or `5`).
+    assert!(
+        !tokens.iter().any(|(kind, text)| *kind == TokenKind::Number
+            && (text == "3" || text == "3.5" || text == "5")),
+        "{tokens:?}"
+    );
     assert!(tokens.contains(&(TokenKind::Operator, ":=".to_string())));
     assert!(tokens.contains(&(TokenKind::Operator, "+".to_string())));
     // `*` is not listed in Operators1 for this UDL.
     assert!(!tokens.contains(&(TokenKind::Operator, "*".to_string())));
+    let tokens = tokens_of(&lexer, "3.5");
+    assert!(
+        !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+        "{tokens:?}"
+    );
+    // Recognition resumes after an operator boundary.
+    let tokens = tokens_of(&lexer, "3.5+1");
+    assert!(
+        !tokens
+            .iter()
+            .any(|(kind, text)| *kind == TokenKind::Number && text == "3"),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Number, "1".to_string())),
+        "{tokens:?}"
+    );
 }
 
 #[test]
@@ -536,6 +567,69 @@ fn udl_nested_block_comments_and_compound_groups() {
 }
 
 #[test]
+fn udl_numbers_reject_inactive_decimal_separator_whole_candidate() {
+    let comma_xml = r#"<NotepadPlus><UserLang name="CommaNums" ext="cmn">
+            <Settings><Global caseIgnored="no" decimalSeparator="1" /></Settings>
+            <KeywordLists>
+                <Keywords name="Operators1">+</Keywords>
+                <Keywords name="Numbers, prefix1">0x</Keywords>
+                <Keywords name="Numbers, extras1">0123456789abcdefABCDEF_</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let comma_def = crate::udl::UdlDef::parse_strict(comma_xml)
+        .unwrap()
+        .remove(0);
+    let comma_lexer = Lexer::for_udl(&comma_def);
+    for number in ["1,5", ",5", "0x1"] {
+        let tokens = tokens_of(&comma_lexer, number);
+        assert!(
+            tokens.contains(&(TokenKind::Number, number.to_string())),
+            "{number:?} -> {tokens:?}"
+        );
+    }
+    for rejected in [".5", "3.5", "3.5e2", "0x1A"] {
+        let tokens = tokens_of(&comma_lexer, rejected);
+        assert!(
+            !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+            "{rejected:?} -> {tokens:?}"
+        );
+    }
+    let tokens = tokens_of(&comma_lexer, "3.5+1");
+    assert!(
+        tokens.contains(&(TokenKind::Operator, "+".to_string())),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.contains(&(TokenKind::Number, "1".to_string())),
+        "{tokens:?}"
+    );
+
+    let dot_xml = r#"<NotepadPlus><UserLang name="DotNums" ext="dtn">
+            <Settings><Global caseIgnored="no" decimalSeparator="0" /></Settings>
+            <KeywordLists>
+                <Keywords name="Operators1">+</Keywords>
+                <Keywords name="Numbers, range">..</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let dot_def = crate::udl::UdlDef::parse_strict(dot_xml).unwrap().remove(0);
+    let dot_lexer = Lexer::for_udl(&dot_def);
+    for number in [".5", "3.5", "1e5", "1e+5"] {
+        let tokens = tokens_of(&dot_lexer, number);
+        assert!(
+            tokens.contains(&(TokenKind::Number, number.to_string())),
+            "{number:?} -> {tokens:?}"
+        );
+    }
+    for rejected in [",5", "3,5", "3,5e2"] {
+        let tokens = tokens_of(&dot_lexer, rejected);
+        assert!(
+            !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+            "{rejected:?} -> {tokens:?}"
+        );
+    }
+}
+
+#[test]
 fn udl_numbers_follow_lexuser_rules() {
     let xml = r#"<NotepadPlus><UserLang name="NumbersCompat" ext="num">
             <Settings><Global caseIgnored="no" decimalSeparator="0" /></Settings>
@@ -554,12 +648,21 @@ fn udl_numbers_follow_lexuser_rules() {
     let lexer = Lexer::for_udl(&def);
 
     for number in [
-        "0xFFu", "-0x1F", "$FF", "-$FF", "-12", "12+34", "1..0x2", "1ks", "1l",
+        "0x1", "-0x1", "0x1..0x2", "$FF", "-$FF", "-12", "12+34", "1..0x2", "1ks", "1l",
     ] {
         let tokens = tokens_of(&lexer, number);
         assert!(
             tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
             "{number:?} -> {tokens:?}"
+        );
+    }
+    // Upstream `IsNumber` requires a decimal digit directly after prefix1 and
+    // forbids extras1/suffix1 after it.
+    for rejected in ["0xFFu", "0xFF", "-0x1F", "0x1A..0x1F", "0x1u", "0x1_2"] {
+        let tokens = tokens_of(&lexer, rejected);
+        assert!(
+            !tokens.iter().any(|(kind, _)| *kind == TokenKind::Number),
+            "{rejected:?} -> {tokens:?}"
         );
     }
     // `12abc` is not a number: upstream IsNumber rejects trailing text that
