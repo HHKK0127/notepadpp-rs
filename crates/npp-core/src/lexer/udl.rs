@@ -8,8 +8,11 @@
 //! closed. Numbers follow LexUser's `IsNumber` state machine (including
 //! negative prefixes, extras/suffix combinations and boundary checks).
 
-use super::code::{match_udl_multipart_keyword, match_udl_token, scan_number, scan_udl_suffix};
+use super::code::{
+    is_udl_whitespace, match_udl_token, scan_number, scan_udl_suffix, token_matches,
+};
 use super::*;
+use crate::udl::UdlKeywordSeparator;
 
 /// Upstream LexUser `IsNumber` scanner for UDL numeric literals.
 impl Lexer {
@@ -40,6 +43,7 @@ impl Lexer {
         let mut tokens = Vec::new();
         let mut i = 0usize;
         let skip_next_char = std::mem::take(&mut state.udl_skip_next_char);
+        let pending_multipart = state.udl_multipart_pending.take();
         // Continue a C-like string/char literal opened on a previous line.
         if let Some(quote) = state.in_string {
             let (end, closed) = self.scan_string_body(&chars, 0, quote, false);
@@ -72,6 +76,14 @@ impl Lexer {
                 }
                 None => {}
             }
+        }
+        if state.in_string.is_some() {
+            state.udl_multipart_pending = pending_multipart;
+        } else if let Some(pending) = pending_multipart
+            && let Some(end) =
+                self.continue_udl_multipart(&chars, i, &pending, rules, &mut state, &mut tokens)
+        {
+            i = end;
         }
         while i < n {
             let Some(frame) = state.udl_frames.last().copied() else {
@@ -180,6 +192,7 @@ impl Lexer {
         // Line comments end at end of line, together with anything nested in
         // them, unless an upstream line-continuation marker ends the line.
         let mut continued_line_comment = false;
+        let mut eol_frame_action = false;
         if let Some(pos) = state
             .udl_frames
             .iter()
@@ -195,7 +208,11 @@ impl Lexer {
             {
                 continued_line_comment = true;
             } else {
+                let before = state.udl_frames.len();
                 state.udl_frames.truncate(pos);
+                if state.udl_frames.len() != before {
+                    eol_frame_action = true;
+                }
             }
         }
         if !continued_line_comment {
@@ -207,14 +224,17 @@ impl Lexer {
             {
                 let Some((_, entry_rule)) = udl_frame_entry(rules, group, entry) else {
                     state.udl_frames.pop();
+                    eol_frame_action = true;
                     continue;
                 };
                 if entry_rule.escape_at_eol {
                     state.udl_skip_next_char = true;
+                    eol_frame_action = true;
                     break;
                 }
                 if entry_rule.close_at_eol {
                     state.udl_frames.pop();
+                    eol_frame_action = true;
                     closed_at_eol = true;
                     continue;
                 }
@@ -236,8 +256,14 @@ impl Lexer {
                         group: (group + 1) as u8,
                         entry,
                     });
+                    eol_frame_action = true;
                 }
             }
+        }
+        if eol_frame_action {
+            // A frame transition at EOL cannot continue a multi-part keyword
+            // that was being matched inside the changed frame.
+            state.udl_multipart_pending = None;
         }
         self.sync_udl_state(&mut state);
         (tokens, state)
@@ -353,13 +379,9 @@ impl Lexer {
 
         // Identifiers, multipart keywords and single-word keywords.
         if is_ident_start(c) {
-            if let Some((end, kind)) = match_udl_multipart_keyword(
-                chars,
-                i,
-                rules,
-                self.case_ignored,
-                UDL_ALL_KEYWORDS_MASK,
-            ) {
+            if let Some((end, kind)) =
+                self.match_udl_multipart_line(chars, i, rules, UDL_ALL_KEYWORDS_MASK, state)
+            {
                 push_udl_token(tokens, i, end, kind);
                 return end;
             }
@@ -456,7 +478,8 @@ impl Lexer {
 
         // Nested keywords (multipart and single part).
         if mask & UDL_ALL_KEYWORDS_MASK != 0
-            && let Some((end, kind)) = self.match_udl_keyword_in_frame(chars, pos, mask, rules)
+            && let Some((end, kind)) =
+                self.match_udl_keyword_in_frame(chars, pos, mask, rules, state)
         {
             push_udl_token(tokens, pos, end, kind);
             return Some(end - pos);
@@ -494,19 +517,311 @@ impl Lexer {
         None
     }
 
+    fn match_udl_multipart_line(
+        &self,
+        chars: &[char],
+        start: usize,
+        rules: &UdlLexerRules,
+        keyword_mask: u32,
+        state: &mut LexState,
+    ) -> Option<(usize, TokenKind)> {
+        if start >= chars.len() {
+            return None;
+        }
+        let mut builder = UdlMultipartSelectionBuilder::default();
+        for (index, keyword) in rules.multipart_keywords.iter().enumerate() {
+            if keyword_mask & udl_keyword_mask(keyword.keyword_index) == 0 {
+                continue;
+            }
+            self.evaluate_udl_multipart_keyword(
+                chars,
+                rules,
+                index,
+                keyword,
+                0,
+                start,
+                &mut builder,
+            );
+        }
+        let selection = builder.finish(chars.len())?;
+        state.udl_multipart_pending = selection.pending;
+        Some((selection.end, selection.kind))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_udl_multipart_keyword(
+        &self,
+        chars: &[char],
+        rules: &UdlLexerRules,
+        keyword_index: usize,
+        keyword: &UdlMultipartKeyword,
+        first_part: usize,
+        match_start: usize,
+        builder: &mut UdlMultipartSelectionBuilder,
+    ) {
+        let Some(advance) =
+            self.advance_udl_multipart_parts(chars, match_start, keyword, first_part)
+        else {
+            return;
+        };
+        match advance {
+            UdlMultipartAdvance::Pending { next_part } => {
+                builder.add_partial(keyword_index, keyword.kind, next_part);
+            }
+            UdlMultipartAdvance::Complete { end } => {
+                let boundary = self.udl_multipart_boundary(chars, end, rules);
+                if boundary == UdlMultipartBoundary::None {
+                    return;
+                }
+                if boundary == UdlMultipartBoundary::Whitespace
+                    && rules
+                        .keyword_prefix
+                        .get(keyword.keyword_index)
+                        .copied()
+                        .unwrap_or(false)
+                {
+                    match self.udl_multipart_prefix_extension(chars, end, keyword, rules) {
+                        UdlMultipartPrefixExtension::Stay(final_end) => {
+                            builder.add_complete(final_end, keyword.kind);
+                        }
+                        UdlMultipartPrefixExtension::PendingWord { end: pending_end } => {
+                            builder.add_prefix_pending(pending_end, keyword.kind);
+                        }
+                    }
+                    return;
+                }
+                builder.add_complete(end, keyword.kind);
+            }
+        }
+    }
+
+    fn advance_udl_multipart_parts(
+        &self,
+        chars: &[char],
+        start: usize,
+        keyword: &UdlMultipartKeyword,
+        first_part: usize,
+    ) -> Option<UdlMultipartAdvance> {
+        let n = chars.len();
+        let mut part_index = first_part;
+        let mut pos = start;
+        loop {
+            let part = keyword.parts.get(part_index)?;
+            if !token_matches(chars, pos, part, self.case_ignored) {
+                return None;
+            }
+            pos += part.chars().count();
+            if part_index + 1 == keyword.parts.len() {
+                return Some(UdlMultipartAdvance::Complete { end: pos });
+            }
+            let separator = *keyword.separators.get(part_index)?;
+            let separator_start = pos;
+            match separator {
+                UdlKeywordSeparator::Whitespace => {
+                    while pos < n && is_udl_whitespace(chars[pos]) {
+                        pos += 1;
+                    }
+                    if pos == n {
+                        return Some(UdlMultipartAdvance::Pending {
+                            next_part: part_index + 1,
+                        });
+                    }
+                    if pos == separator_start {
+                        return None;
+                    }
+                }
+                UdlKeywordSeparator::Horizontal => {
+                    while pos < n && matches!(chars[pos], ' ' | '\t') {
+                        pos += 1;
+                    }
+                    if pos == n || pos == separator_start {
+                        return None;
+                    }
+                }
+            }
+            part_index += 1;
+        }
+    }
+
+    fn udl_multipart_boundary(
+        &self,
+        chars: &[char],
+        pos: usize,
+        rules: &UdlLexerRules,
+    ) -> UdlMultipartBoundary {
+        if pos >= chars.len() {
+            return UdlMultipartBoundary::Whitespace;
+        }
+        if is_udl_whitespace(chars[pos]) {
+            return UdlMultipartBoundary::Whitespace;
+        }
+        if self.udl_forward_end_token(chars, pos, rules) {
+            return UdlMultipartBoundary::ForwardToken;
+        }
+        UdlMultipartBoundary::None
+    }
+
+    /// Upstream `fwEndVectors` check for the character after a multi-part
+    /// keyword: Operators1, comment markers and delimiter close tokens.
+    fn udl_forward_end_token(&self, chars: &[char], pos: usize, rules: &UdlLexerRules) -> bool {
+        if match_udl_token(&rules.operators1, chars, pos, self.case_ignored).is_some()
+            || match_udl_token(&rules.comment_line_continue, chars, pos, self.case_ignored)
+                .is_some()
+            || match_udl_token(&rules.comment_line_close, chars, pos, self.case_ignored).is_some()
+        {
+            return true;
+        }
+        let marker_matches = |marker: Option<&str>| {
+            marker.is_some_and(|marker| {
+                !marker.is_empty() && token_matches(chars, pos, marker, self.case_ignored)
+            })
+        };
+        if marker_matches(self.comment_line.as_deref())
+            || marker_matches(self.comment_start.as_deref())
+            || marker_matches(self.comment_end.as_deref())
+        {
+            return true;
+        }
+        rules.delimiters.iter().any(|rule| {
+            rule.entries.iter().any(|entry| {
+                entry.close.iter().any(|token| {
+                    !token.is_empty() && token_matches(chars, pos, token, self.case_ignored)
+                })
+            })
+        })
+    }
+
+    fn udl_multipart_prefix_extension(
+        &self,
+        chars: &[char],
+        keyword_end: usize,
+        keyword: &UdlMultipartKeyword,
+        rules: &UdlLexerRules,
+    ) -> UdlMultipartPrefixExtension {
+        let n = chars.len();
+        let Some(last_separator) = keyword.separators.last().copied() else {
+            return UdlMultipartPrefixExtension::Stay(keyword_end);
+        };
+        let is_separator_ws = |ch: char| match last_separator {
+            UdlKeywordSeparator::Whitespace => is_udl_whitespace(ch),
+            UdlKeywordSeparator::Horizontal => matches!(ch, ' ' | '\t'),
+        };
+        let mut pos = keyword_end;
+        while pos < n && is_separator_ws(chars[pos]) {
+            pos += 1;
+        }
+        if pos == n {
+            return if last_separator == UdlKeywordSeparator::Whitespace {
+                UdlMultipartPrefixExtension::PendingWord { end: n }
+            } else {
+                UdlMultipartPrefixExtension::Stay(keyword_end)
+            };
+        }
+        if self.udl_forward_end_token(chars, pos, rules) {
+            return UdlMultipartPrefixExtension::Stay(keyword_end);
+        }
+        let word_start = pos;
+        while pos < n
+            && !is_separator_ws(chars[pos])
+            && !self.udl_forward_end_token(chars, pos, rules)
+        {
+            pos += 1;
+        }
+        if pos > word_start {
+            UdlMultipartPrefixExtension::Stay(pos)
+        } else {
+            UdlMultipartPrefixExtension::Stay(keyword_end)
+        }
+    }
+
+    fn continue_udl_multipart(
+        &self,
+        chars: &[char],
+        line_start: usize,
+        pending: &UdlMultipartPending,
+        rules: &UdlLexerRules,
+        state: &mut LexState,
+        tokens: &mut Vec<Token>,
+    ) -> Option<usize> {
+        let n = chars.len();
+        match pending {
+            UdlMultipartPending::Parts {
+                candidates,
+                next_part,
+            } => {
+                let mut pos = line_start;
+                while pos < n && is_udl_whitespace(chars[pos]) {
+                    pos += 1;
+                }
+                if pos == n {
+                    state.udl_multipart_pending = Some(UdlMultipartPending::Parts {
+                        candidates: candidates.clone(),
+                        next_part: *next_part,
+                    });
+                    return Some(n);
+                }
+                let mut builder = UdlMultipartSelectionBuilder::default();
+                for &keyword_index in candidates {
+                    let Some(keyword) = rules.multipart_keywords.get(keyword_index) else {
+                        continue;
+                    };
+                    self.evaluate_udl_multipart_keyword(
+                        chars,
+                        rules,
+                        keyword_index,
+                        keyword,
+                        *next_part,
+                        pos,
+                        &mut builder,
+                    );
+                }
+                let selection = builder.finish(n)?;
+                state.udl_multipart_pending = selection.pending;
+                push_udl_token(tokens, line_start, selection.end, selection.kind);
+                Some(selection.end)
+            }
+            UdlMultipartPending::PrefixWord { kind } => {
+                let mut pos = line_start;
+                while pos < n && is_udl_whitespace(chars[pos]) {
+                    pos += 1;
+                }
+                if pos == n {
+                    state.udl_multipart_pending =
+                        Some(UdlMultipartPending::PrefixWord { kind: *kind });
+                    return Some(n);
+                }
+                if self.udl_forward_end_token(chars, pos, rules) {
+                    return None;
+                }
+                let word_start = pos;
+                while pos < n
+                    && !is_udl_whitespace(chars[pos])
+                    && !self.udl_forward_end_token(chars, pos, rules)
+                {
+                    pos += 1;
+                }
+                if pos == word_start {
+                    return None;
+                }
+                push_udl_token(tokens, line_start, pos, *kind);
+                Some(pos)
+            }
+        }
+    }
+
     fn match_udl_keyword_in_frame(
         &self,
         chars: &[char],
         pos: usize,
         mask: u32,
         rules: &UdlLexerRules,
+        state: &mut LexState,
     ) -> Option<(usize, TokenKind)> {
         let n = chars.len();
         if pos > 0 && is_ident_continue(chars[pos - 1]) && is_ident_continue(chars[pos]) {
             return None;
         }
-        if let Some(found) = match_udl_multipart_keyword(chars, pos, rules, self.case_ignored, mask)
-        {
+        if let Some(found) = self.match_udl_multipart_line(chars, pos, rules, mask, state) {
             return Some(found);
         }
         if !is_ident_start(chars[pos]) {
@@ -926,6 +1241,104 @@ enum UdlNumberScan {
     Number(usize),
     Rejected,
     NotStarted,
+}
+
+enum UdlMultipartAdvance {
+    Complete { end: usize },
+    Pending { next_part: usize },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UdlMultipartBoundary {
+    None,
+    Whitespace,
+    ForwardToken,
+}
+
+enum UdlMultipartPrefixExtension {
+    Stay(usize),
+    PendingWord { end: usize },
+}
+
+struct UdlMultipartSelection {
+    end: usize,
+    kind: TokenKind,
+    pending: Option<UdlMultipartPending>,
+}
+
+#[derive(Default)]
+struct UdlMultipartSelectionBuilder {
+    best_complete: Option<(usize, TokenKind)>,
+    prefix_pending: Option<(usize, TokenKind)>,
+    pending_candidates: Vec<usize>,
+    pending_next_part: Option<usize>,
+    pending_kind: Option<TokenKind>,
+}
+
+impl UdlMultipartSelectionBuilder {
+    fn add_complete(&mut self, end: usize, kind: TokenKind) {
+        if self
+            .best_complete
+            .is_none_or(|(best_end, _)| end > best_end)
+        {
+            self.best_complete = Some((end, kind));
+        }
+    }
+
+    fn add_prefix_pending(&mut self, end: usize, kind: TokenKind) {
+        if self.prefix_pending.is_none() {
+            self.prefix_pending = Some((end, kind));
+        }
+    }
+
+    fn add_partial(&mut self, keyword_index: usize, kind: TokenKind, next_part: usize) {
+        if let Some(current) = self.pending_next_part {
+            if current != next_part {
+                return;
+            }
+        } else {
+            self.pending_next_part = Some(next_part);
+        }
+        self.pending_candidates.push(keyword_index);
+        if self.pending_kind.is_none() {
+            self.pending_kind = Some(kind);
+        }
+    }
+
+    fn finish(self, line_end: usize) -> Option<UdlMultipartSelection> {
+        if let Some(next_part) = self.pending_next_part
+            && !self.pending_candidates.is_empty()
+        {
+            let kind = self
+                .best_complete
+                .and_then(|(end, kind)| (end == line_end).then_some(kind))
+                .or_else(|| {
+                    self.prefix_pending
+                        .and_then(|(end, kind)| (end == line_end).then_some(kind))
+                })
+                .or(self.pending_kind)?;
+            return Some(UdlMultipartSelection {
+                end: line_end,
+                kind,
+                pending: Some(UdlMultipartPending::Parts {
+                    candidates: self.pending_candidates,
+                    next_part,
+                }),
+            });
+        }
+        if let Some((end, kind)) = self.prefix_pending {
+            return Some(UdlMultipartSelection {
+                end,
+                kind,
+                pending: Some(UdlMultipartPending::PrefixWord { kind }),
+            });
+        }
+        self.best_complete.map(|(end, kind)| UdlMultipartSelection {
+            end,
+            kind,
+            pending: None,
+        })
+    }
 }
 
 fn match_udl_delimiter_open_entry(

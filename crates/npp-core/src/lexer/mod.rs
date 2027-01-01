@@ -1539,6 +1539,24 @@ pub struct LexState {
     /// User Defined Language: the first character of this line is escaped by
     /// an upstream `((EOL ...))` escape entry at the previous line end.
     pub udl_skip_next_char: bool,
+    /// User Defined Language: a multi-part keyword or its prefix extension
+    /// continues on the next line.
+    pub(crate) udl_multipart_pending: Option<UdlMultipartPending>,
+}
+
+/// Pending state for a multi-part UDL keyword continued across a line break.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UdlMultipartPending {
+    /// Some parts matched at the end of the previous line; keep matching
+    /// `candidates` (indices into the lexer's multi-part keyword list) at
+    /// `next_part` on the following line.
+    Parts {
+        candidates: Vec<usize>,
+        next_part: usize,
+    },
+    /// A prefix-enabled multi-part keyword completed at the end of the
+    /// previous line and its following word may start on this line.
+    PrefixWord { kind: TokenKind },
 }
 
 /// One active User Defined Language nesting frame (upstream LexUser state
@@ -1652,6 +1670,7 @@ impl LexState {
         self.udl_delimiter = None;
         self.udl_frames.clear();
         self.udl_skip_next_char = false;
+        self.udl_multipart_pending = None;
     }
 }
 

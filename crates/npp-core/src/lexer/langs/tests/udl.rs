@@ -292,6 +292,7 @@ fn udl_multipart_keywords_longest_match_same_prefix_and_cross_class() {
     let xml = r#"<NotepadPlus><UserLang name="Overlap" ext="ovl">
             <Settings><Global caseIgnored="no" /></Settings>
             <KeywordLists>
+                <Keywords name="Operators1">!</Keywords>
                 <Keywords name="Keywords1">"a b" "a b c"</Keywords>
                 <Keywords name="Keywords2">"a b c d"</Keywords>
                 <Keywords name="Keywords3">p\vq p\bq</Keywords>
@@ -1174,5 +1175,292 @@ fn udl_delimiter_close_parens_tokens_roundtrip_and_tokenize() {
             .iter()
             .any(|t| t.kind == TokenKind::Keyword && t.start == 3),
         "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_multipart_keywords_continue_across_lines() {
+    let xml = r#"<NotepadPlus><UserLang name="MultiLine" ext="mul">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Keywords1">"else if" "if then else" plain</Keywords>
+                <Keywords name="Keywords2">'begin end'</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let token_text = |line: &str, tokens: &[Token], kind: TokenKind| -> Vec<String> {
+        tokens
+            .iter()
+            .filter(|token| token.kind == kind)
+            .map(|token| line[token.start..token.end].to_string())
+            .collect()
+    };
+
+    // `"else if"` has a `\v` separator that includes the line break.
+    let (tokens, state) = lexer.tokenize_line("else", LexState::default());
+    assert_eq!(
+        token_text("else", &tokens, TokenKind::Keyword),
+        vec!["else"]
+    );
+    assert!(state.udl_multipart_pending.is_some());
+    let (tokens, state) = lexer.tokenize_line("if x", state);
+    assert_eq!(token_text("if x", &tokens, TokenKind::Keyword), vec!["if"]);
+    assert!(state.udl_multipart_pending.is_none());
+
+    // Whitespace around the line break belongs to the keyword span.
+    let (tokens, state) = lexer.tokenize_line("else   ", LexState::default());
+    assert_eq!(
+        token_text("else   ", &tokens, TokenKind::Keyword),
+        vec!["else   "]
+    );
+    let (tokens, state) = lexer.tokenize_line("  if", state);
+    assert_eq!(
+        token_text("  if", &tokens, TokenKind::Keyword),
+        vec!["  if"]
+    );
+    assert!(state.udl_multipart_pending.is_none());
+
+    // A three-part keyword carries its state through multiple lines and
+    // across a blank line.
+    let (tokens, state) = lexer.tokenize_line("if", LexState::default());
+    assert_eq!(token_text("if", &tokens, TokenKind::Keyword), vec!["if"]);
+    let (tokens, state) = lexer.tokenize_line("then", state);
+    assert_eq!(
+        token_text("then", &tokens, TokenKind::Keyword),
+        vec!["then"]
+    );
+    let (tokens, state) = lexer.tokenize_line("else tail", state);
+    assert_eq!(
+        token_text("else tail", &tokens, TokenKind::Keyword),
+        vec!["else"]
+    );
+    assert!(state.udl_multipart_pending.is_none());
+
+    let (_, state) = lexer.tokenize_line("else", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert!(state.udl_multipart_pending.is_some());
+    let (tokens, state) = lexer.tokenize_line("if", state);
+    assert_eq!(token_text("if", &tokens, TokenKind::Keyword), vec!["if"]);
+    assert!(state.udl_multipart_pending.is_none());
+
+    // `\b` (single-quoted phrase) excludes line breaks, so no pending state.
+    let (tokens, state) = lexer.tokenize_line("begin", LexState::default());
+    assert!(token_text("begin", &tokens, TokenKind::Keyword2).is_empty());
+    assert!(state.udl_multipart_pending.is_none());
+    let (tokens, _) = lexer.tokenize_line("end", state);
+    assert!(token_text("end", &tokens, TokenKind::Keyword2).is_empty());
+
+    // A failed continuation clears the pending state and lexes the line
+    // normally.
+    let (_, state) = lexer.tokenize_line("else", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("iffy", state);
+    assert!(token_text("iffy", &tokens, TokenKind::Keyword).is_empty());
+    assert!(state.udl_multipart_pending.is_none());
+
+    // `reset_embedded_code_state` clears a carried multi-part keyword.
+    let (_, mut state) = lexer.tokenize_line("else", LexState::default());
+    assert!(state.udl_multipart_pending.is_some());
+    state.reset_embedded_code_state();
+    assert!(state.udl_multipart_pending.is_none());
+}
+
+#[test]
+fn udl_multipart_keywords_preserve_frames_and_delimiters() {
+    let mask = 0x400u32; // KEYWORDS1
+    let xml = format!(
+        r#"<NotepadPlus><UserLang name="MultiFrame" ext="mfr">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Delimiters">00[ 01\ 02]</Keywords>
+                <Keywords name="Keywords1">"else if"</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="COMMENTS" nesting="{mask}" />
+                <WordsStyle name="DELIMITERS1" nesting="{mask}" />
+            </Styles>
+        </UserLang></NotepadPlus>"#
+    );
+    let def = crate::udl::UdlDef::parse_strict(&xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    // Delimiter frame survives a multi-part keyword broken across lines, and
+    // the delimiter close token counts as the upstream forward-vector boundary.
+    let (tokens, state) = lexer.tokenize_line("x [else", LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 3 && t.end == 7),
+        "{tokens:?}"
+    );
+    assert_eq!(state.udl_delimiter, Some(1));
+    assert_eq!(state.udl_frames.len(), 1);
+    assert!(state.udl_multipart_pending.is_some());
+    let (tokens, state) = lexer.tokenize_line("if] tail", state);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 0 && t.end == 2),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 2 && t.end == 3),
+        "{tokens:?}"
+    );
+    assert_eq!(state.udl_delimiter, None);
+    assert!(state.udl_frames.is_empty());
+    assert!(state.udl_multipart_pending.is_none());
+
+    // Block comment frame likewise survives the continuation.
+    let (tokens, state) = lexer.tokenize_line("/*else", LexState::default());
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 2 && t.end == 6),
+        "{tokens:?}"
+    );
+    assert!(state.in_block_comment);
+    assert!(state.udl_multipart_pending.is_some());
+    let (tokens, state) = lexer.tokenize_line("if*/ tail", state);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 0 && t.end == 2),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Comment && t.start == 2 && t.end == 4),
+        "{tokens:?}"
+    );
+    assert!(!state.in_block_comment);
+    assert!(state.udl_frames.is_empty());
+    assert!(state.udl_multipart_pending.is_none());
+}
+
+#[test]
+fn udl_multipart_keyword_followup_boundary_matches_upstream() {
+    let xml = r#"<NotepadPlus><UserLang name="Boundary" ext="bnd">
+            <Settings><Global caseIgnored="no" /></Settings>
+            <KeywordLists>
+                <Keywords name="Comments">00// 01 02/* 03*/</Keywords>
+                <Keywords name="Operators1">;</Keywords>
+                <Keywords name="Delimiters">00[ 01\ 02]</Keywords>
+                <Keywords name="Keywords1">"else if"</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let has_keyword = |line: &str, tokens: &[Token]| {
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "else if")
+    };
+
+    let (tokens, _) = lexer.tokenize_line("else if;", LexState::default());
+    assert!(has_keyword("else if;", &tokens), "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Operator && &"else if;"[t.start..t.end] == ";"),
+        "{tokens:?}"
+    );
+    // Comment open/close and delimiter close tokens are forward boundaries.
+    let (tokens, _) = lexer.tokenize_line("else if/*c*/", LexState::default());
+    assert!(has_keyword("else if/*c*/", &tokens), "{tokens:?}");
+    let (tokens, _) = lexer.tokenize_line("else if]", LexState::default());
+    assert!(has_keyword("else if]", &tokens), "{tokens:?}");
+    // Whitespace and end of line remain valid boundaries.
+    let (tokens, _) = lexer.tokenize_line("else if x", LexState::default());
+    assert!(has_keyword("else if x", &tokens), "{tokens:?}");
+    let (tokens, _) = lexer.tokenize_line("else if", LexState::default());
+    assert!(has_keyword("else if", &tokens), "{tokens:?}");
+    // Unlisted punctuation is no longer accepted as a boundary.
+    let (tokens, _) = lexer.tokenize_line("else if(", LexState::default());
+    assert!(!has_keyword("else if(", &tokens), "{tokens:?}");
+
+    let plain_xml = r#"<NotepadPlus><UserLang name="NoOp" ext="nop">
+            <KeywordLists>
+                <Keywords name="Keywords1">"else if"</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let plain_def = crate::udl::UdlDef::parse_strict(plain_xml)
+        .unwrap()
+        .remove(0);
+    let plain = Lexer::for_udl(&plain_def);
+    for line in ["else if;", "else if!", "else if("] {
+        let (tokens, _) = plain.tokenize_line(line, LexState::default());
+        assert!(
+            !tokens.iter().any(|t| t.kind == TokenKind::Keyword),
+            "{line:?} -> {tokens:?}"
+        );
+    }
+}
+
+#[test]
+fn udl_multipart_prefix_boundary_and_cross_line_word() {
+    let xml = r#"<NotepadPlus><UserLang name="PrefixBoundary" ext="prb">
+            <Settings>
+                <Global caseIgnored="no" />
+                <Prefix Keywords1="yes" />
+            </Settings>
+            <KeywordLists>
+                <Keywords name="Operators1">;</Keywords>
+                <Keywords name="Keywords1">"else if" pref</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let token_text = |line: &str, tokens: &[Token], kind: TokenKind| -> Vec<String> {
+        tokens
+            .iter()
+            .filter(|token| token.kind == kind)
+            .map(|token| line[token.start..token.end].to_string())
+            .collect()
+    };
+
+    // The prefixed word stops at an upstream forward boundary token.
+    let line = "else if next;";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(
+        token_text(line, &tokens, TokenKind::Keyword),
+        vec!["else if next"]
+    );
+    assert_eq!(token_text(line, &tokens, TokenKind::Operator), vec![";"]);
+    assert!(state.udl_multipart_pending.is_none());
+
+    // No word before a forward token: the keyword ends before the whitespace.
+    let line = "else if ;";
+    let (tokens, _) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(
+        token_text(line, &tokens, TokenKind::Keyword),
+        vec!["else if"]
+    );
+    assert_eq!(token_text(line, &tokens, TokenKind::Operator), vec![";"]);
+
+    // With `<Prefix Keywords1="yes">`, a `\v` multi-part keyword at EOL can
+    // take the first word on the next line.
+    let (tokens, state) = lexer.tokenize_line("else if", LexState::default());
+    assert_eq!(
+        token_text("else if", &tokens, TokenKind::Keyword),
+        vec!["else if"]
+    );
+    assert!(state.udl_multipart_pending.is_some());
+    let line = "next tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(token_text(line, &tokens, TokenKind::Keyword), vec!["next"]);
+    assert!(state.udl_multipart_pending.is_none());
+
+    // A single-part prefix keyword still matches from the word start.
+    let (tokens, _) = lexer.tokenize_line("prefix", LexState::default());
+    assert_eq!(
+        token_text("prefix", &tokens, TokenKind::Keyword),
+        vec!["prefix"]
     );
 }
