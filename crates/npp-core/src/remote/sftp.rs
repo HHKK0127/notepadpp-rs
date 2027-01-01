@@ -16,7 +16,9 @@
 //! non-empty `key_path` takes precedence over `RemoteConnection::use_ssh_agent`;
 //! with an empty `key_path`, `use_ssh_agent` selects agent authentication
 //! (`SSH_AUTH_SOCK` on Unix; the OpenSSH agent named pipe on Windows, with
-//! PuTTY Pageant as a fallback) and otherwise password authentication is used.
+//! PuTTY Pageant as a fallback, each shortcut timed separately so a busy or
+//! hung OpenSSH pipe still reaches Pageant). Otherwise password authentication
+//! is used.
 //! If the private key has a
 //! sibling `<key>-cert.pub` OpenSSH user certificate (or `key_path` itself
 //! names a `-cert.pub` certificate), certificate authentication is used with
@@ -249,11 +251,7 @@ impl SftpSession {
                 // Connect to the local agent before any network I/O so a
                 // missing SSH_AUTH_SOCK or agent fails fast.
                 let mut agent = match &auth {
-                    SftpAuth::Agent => Some(
-                        tokio::time::timeout(CONNECT_TIMEOUT, connect_agent_client())
-                            .await
-                            .map_err(|_| "SSH agent connection timed out".to_string())??,
-                    ),
+                    SftpAuth::Agent => Some(connect_agent_client().await?),
                     _ => None,
                 };
                 let connect = russh::client::connect(config, (host.as_str(), port), handler);
@@ -731,12 +729,21 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 /// Connect to the platform SSH agent and prefetch its identities before any
 /// network I/O.
+///
+/// On Unix the whole local agent setup is bounded by [`CONNECT_TIMEOUT`]. On
+/// Windows each OpenSSH pipe / Pageant step has its own short timeout so a
+/// busy or wedged OpenSSH pipe still falls back to Pageant.
 #[cfg(unix)]
 async fn connect_agent_client() -> Result<ConnectedAgent, String> {
-    let path = agent_socket_path_from_env()?;
-    let mut client = connect_agent_socket(&path).await?;
-    let identities = request_agent_identities(&mut client).await?;
-    Ok(ConnectedAgent { client, identities })
+    let connect = async {
+        let path = agent_socket_path_from_env()?;
+        let mut client = connect_agent_socket(&path).await?;
+        let identities = request_agent_identities(&mut client).await?;
+        Ok(ConnectedAgent { client, identities })
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| "SSH agent connection timed out".to_string())?
 }
 
 #[cfg(unix)]
@@ -777,53 +784,147 @@ async fn connect_agent_socket(path: &Path) -> Result<SftpAgentClient, String> {
         })
 }
 
+/// Per-step timeout for local Windows SSH agent setup. `russh`'s
+/// `connect_named_pipe` retries a busy OpenSSH agent pipe every 50 ms without
+/// a deadline, and identity requests can hang on a stalled agent, so each step
+/// is bounded separately to keep the Pageant fallback reachable.
+#[cfg(windows)]
+const WINDOWS_AGENT_STEP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run one local Windows agent step with a bounded timeout.
+///
+/// The pending future is dropped (cancelled) on timeout, which is safe for
+/// both `AgentClient::connect_named_pipe` (its busy retry loop only sleeps
+/// between open attempts) and identity requests. A timeout is returned as a
+/// normal failure detail via `timeout_detail` so the Windows resolver can
+/// proceed to the Pageant fallback instead of aborting the whole connection
+/// with a generic timeout. Error details never include credentials or key
+/// material.
+#[cfg(any(windows, test))]
+async fn run_bounded_agent_step<T, E, F>(
+    step_timeout: Duration,
+    timeout_detail: String,
+    future: F,
+    format_error: impl FnOnce(E) -> String,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    match tokio::time::timeout(step_timeout, future).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format_error(error)),
+        Err(_) => Err(timeout_detail),
+    }
+}
+
+/// Try the primary Windows agent source and fall back to the secondary source
+/// when it fails for any reason (connect error, timeout, empty identity list,
+/// or identity request failure).
+#[cfg(any(windows, test))]
+async fn connect_agent_with_fallback<T, P, S, C>(
+    primary: P,
+    secondary: S,
+    combine: C,
+) -> Result<T, String>
+where
+    P: Future<Output = Result<T, String>>,
+    S: Future<Output = Result<T, String>>,
+    C: FnOnce(&str, &str) -> String,
+{
+    match primary.await {
+        Ok(connected) => Ok(connected),
+        Err(primary_error) => match secondary.await {
+            Ok(connected) => Ok(connected),
+            Err(secondary_error) => Err(combine(&primary_error, &secondary_error)),
+        },
+    }
+}
+
 /// The Windows OpenSSH agent listens on a well-known named pipe.
 #[cfg(windows)]
 const WINDOWS_SSH_AGENT_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 
 /// On Windows, try the OpenSSH agent pipe first, then fall back to PuTTY
-/// Pageant when the pipe is unavailable or has no usable identities.
+/// Pageant when the pipe is unavailable, busy/timed out, or has no usable
+/// identities. Each OpenSSH pipe and Pageant step is bounded by
+/// [`WINDOWS_AGENT_STEP_TIMEOUT`].
 #[cfg(windows)]
 async fn connect_agent_client() -> Result<ConnectedAgent, String> {
-    match connect_windows_openssh_agent().await {
-        Ok(connected) => Ok(connected),
-        Err(openssh_error) => {
-            let mut client = super::pageant::connect_pageant_agent()
-                .await
-                .map_err(|pageant_error| {
-                    windows_agent_unavailable_error(
-                        &openssh_error,
-                        &format!(
-                            "cannot connect to Pageant: {pageant_error} (start Pageant and load a key)"
-                        ),
-                    )
-                })?;
-            let identities = agent_identities_with_detail(
-                &mut client,
-                "Pageant has no identities (load a key in Pageant)",
-            )
-            .await
-            .map_err(|pageant_error| {
-                windows_agent_unavailable_error(&openssh_error, &pageant_error)
-            })?;
-            Ok(ConnectedAgent { client, identities })
-        }
-    }
+    connect_agent_with_fallback(
+        connect_windows_openssh_agent(),
+        connect_windows_pageant_agent(),
+        windows_agent_unavailable_error,
+    )
+    .await
 }
 
+/// Connect to the Windows OpenSSH agent pipe and fetch identities.
+///
+/// A pipe connection that exceeds [`WINDOWS_AGENT_STEP_TIMEOUT`] (typically
+/// `ERROR_PIPE_BUSY` retries) or an identity request that hangs becomes an
+/// OpenSSH failure detail, so the caller falls back to Pageant.
 #[cfg(windows)]
 async fn connect_windows_openssh_agent() -> Result<ConnectedAgent, String> {
-    let mut client = AgentClient::connect_named_pipe(WINDOWS_SSH_AGENT_PIPE)
-        .await
-        .map_err(|error| {
+    let mut client = run_bounded_agent_step(
+        WINDOWS_AGENT_STEP_TIMEOUT,
+        format!(
+            "cannot connect to the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}: timed out after {}s waiting for the named pipe (the pipe may be busy or the agent may not be responding; start the ssh-agent service and add a key with ssh-add)",
+            WINDOWS_AGENT_STEP_TIMEOUT.as_secs()
+        ),
+        AgentClient::connect_named_pipe(WINDOWS_SSH_AGENT_PIPE),
+        |error| {
             format!(
                 "cannot connect to the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}: {error} (start the ssh-agent service and add a key with ssh-add)"
             )
-        })?
-        .dynamic();
-    let identities = agent_identities_with_detail(
-        &mut client,
-        "agent has no identities (start the ssh-agent service and add a key with ssh-add)",
+        },
+    )
+    .await?
+    .dynamic();
+    let identities = run_bounded_agent_step(
+        WINDOWS_AGENT_STEP_TIMEOUT,
+        format!(
+            "cannot list identities: timed out after {}s waiting for the Windows OpenSSH ssh-agent at {WINDOWS_SSH_AGENT_PIPE}",
+            WINDOWS_AGENT_STEP_TIMEOUT.as_secs()
+        ),
+        agent_identities_with_detail(
+            &mut client,
+            "agent has no identities (start the ssh-agent service and add a key with ssh-add)",
+        ),
+        |error| error,
+    )
+    .await?;
+    Ok(ConnectedAgent { client, identities })
+}
+
+/// Connect to PuTTY Pageant and fetch identities, bounding each step by
+/// [`WINDOWS_AGENT_STEP_TIMEOUT`] and returning detail-only failures suitable
+/// for combining with the OpenSSH agent failure.
+#[cfg(windows)]
+async fn connect_windows_pageant_agent() -> Result<ConnectedAgent, String> {
+    let mut client = run_bounded_agent_step(
+        WINDOWS_AGENT_STEP_TIMEOUT,
+        format!(
+            "timed out after {}s waiting for Pageant to accept a connection",
+            WINDOWS_AGENT_STEP_TIMEOUT.as_secs()
+        ),
+        super::pageant::connect_pageant_agent(),
+        |error| error,
+    )
+    .await
+    .map_err(|pageant_error| {
+        format!("cannot connect to Pageant: {pageant_error} (start Pageant and load a key)")
+    })?;
+    let identities = run_bounded_agent_step(
+        WINDOWS_AGENT_STEP_TIMEOUT,
+        format!(
+            "cannot list identities: timed out after {}s waiting for Pageant",
+            WINDOWS_AGENT_STEP_TIMEOUT.as_secs()
+        ),
+        agent_identities_with_detail(
+            &mut client,
+            "Pageant has no identities (load a key in Pageant)",
+        ),
+        |error| error,
     )
     .await?;
     Ok(ConnectedAgent { client, identities })
@@ -846,7 +947,7 @@ async fn agent_identities_with_detail(
     Ok(identities)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn windows_agent_unavailable_error(openssh_detail: &str, pageant_detail: &str) -> String {
     format!(
         "SSH agent authentication failed: no usable Windows SSH agent found (OpenSSH agent: {openssh_detail}; Pageant: {pageant_detail})"
@@ -854,6 +955,7 @@ fn windows_agent_unavailable_error(openssh_detail: &str, pageant_detail: &str) -
 }
 
 /// Request identities from the agent and reject an empty agent clearly.
+#[cfg(unix)]
 async fn request_agent_identities(
     agent: &mut SftpAgentClient,
 ) -> Result<Vec<AgentIdentity>, String> {
@@ -3595,6 +3697,122 @@ AAAA
             choose_agent_rsa_hash(None),
             AgentRsaHash::Sha2(HashAlg::Sha256)
         );
+    }
+
+    #[test]
+    fn bounded_windows_agent_step_times_out_and_maps_errors() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let ok = run_bounded_agent_step(
+                Duration::from_secs(1),
+                "timed out".to_string(),
+                async { Ok::<u8, String>(7) },
+                |error| error,
+            )
+            .await;
+            assert_eq!(ok.unwrap(), 7);
+
+            let error = run_bounded_agent_step(
+                Duration::from_secs(1),
+                "timed out".to_string(),
+                async { Err::<u8, String>("pipe is busy".to_string()) },
+                |error| format!("connect failed: {error}"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, "connect failed: pipe is busy");
+
+            // A pending future (for example russh's ERROR_PIPE_BUSY retry
+            // loop) is cancelled on timeout and reported as a plain detail so
+            // the Windows resolver can try Pageant next.
+            let pending = std::future::pending::<Result<u8, String>>();
+            let error = run_bounded_agent_step(
+                Duration::from_millis(10),
+                "cannot connect: timed out waiting for the named pipe".to_string(),
+                pending,
+                |error| format!("unexpected error: {error}"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                error,
+                "cannot connect: timed out waiting for the named pipe"
+            );
+        });
+    }
+
+    #[test]
+    fn windows_agent_failure_including_timeout_falls_back_to_pageant() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // OpenSSH pipe step times out: its timeout detail is treated as a
+            // primary failure and the Pageant result is returned.
+            let connected = connect_agent_with_fallback(
+                async {
+                    run_bounded_agent_step(
+                        Duration::from_millis(10),
+                        "cannot connect to the Windows OpenSSH ssh-agent: timed out waiting for the named pipe"
+                            .to_string(),
+                        std::future::pending::<Result<&str, String>>(),
+                        |error| error,
+                    )
+                    .await
+                },
+                async { Ok::<&str, String>("pageant-connected") },
+                windows_agent_unavailable_error,
+            )
+            .await
+            .unwrap();
+            assert_eq!(connected, "pageant-connected");
+
+            // A primary success skips the fallback even if it would fail.
+            let connected = connect_agent_with_fallback(
+                async { Ok::<&str, String>("openssh-connected") },
+                async { Err::<&str, String>("pageant must not be tried".to_string()) },
+                windows_agent_unavailable_error,
+            )
+            .await
+            .unwrap();
+            assert_eq!(connected, "openssh-connected");
+
+            // When both sources fail, the combined error keeps both details.
+            let error = connect_agent_with_fallback(
+                async {
+                    Err::<&str, String>(
+                        "cannot connect ... timed out after 5s waiting for the named pipe"
+                            .to_string(),
+                    )
+                },
+                async {
+                    Err::<&str, String>(
+                        "cannot connect to Pageant: timed out after 5s waiting for Pageant to accept a connection (start Pageant and load a key)"
+                            .to_string(),
+                    )
+                },
+                windows_agent_unavailable_error,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .contains("SSH agent authentication failed: no usable Windows SSH agent found"),
+                "{error}"
+            );
+            assert!(
+                error.contains("timed out after 5s waiting for the named pipe"),
+                "{error}"
+            );
+            assert!(
+                error.contains("Pageant: cannot connect to Pageant"),
+                "{error}"
+            );
+        });
     }
 
     #[cfg(unix)]

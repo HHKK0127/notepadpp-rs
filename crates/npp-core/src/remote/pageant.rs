@@ -40,13 +40,15 @@
 //! `key file > ssh-agent > password`: `RemoteConnection::use_ssh_agent` with an
 //! empty `key_path` selects agent authentication. On Windows the OpenSSH agent
 //! named pipe (`\\.\pipe\openssh-ssh-agent`) is tried first for backward
-//! compatibility; if it cannot be opened or has no usable identities, Pageant
-//! is tried as a fallback. Both use the same `AgentClient` identity handling
-//! and RSA SHA-2 policy.
+//! compatibility; if it cannot be opened, exceeds the per-step timeout (for
+//! example while `russh` retries a busy named pipe), or has no usable
+//! identities, Pageant is tried as a fallback. Both use the same
+//! `AgentClient` identity handling and RSA SHA-2 policy.
 //!
 //! The transport is Windows-only and has not been verified against a live
 //! Pageant instance in this environment; the mock-agent protocol tests below
-//! exercise the shared `AgentClient` wire codec on every platform.
+//! exercise the shared `AgentClient` wire codec on every platform, and the
+//! bounded-step/fallback helpers in `sftp` are unit tested on every platform.
 
 #[cfg(windows)]
 use russh::keys::agent::client::{AgentClient, AgentStream};

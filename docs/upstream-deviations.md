@@ -2025,8 +2025,13 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
 - SFTP の公開鍵認証（ssh-agent）: 鍵ファイルパスが空で use_ssh_agent が true の
   とき、Unix は SSH_AUTH_SOCK のソケット、Windows は OpenSSH agent の名前付き
   パイプ（\\.\pipe\openssh-ssh-agent）へ接続し、接続と identity 取得をネットワーク
-  接続前にまとめて行う。Windows では OpenSSH agent の接続失敗・identity なし・取得
-  失敗時に PuTTY Pageant へフォールバックする（認証優先順位は鍵ファイル >
+  接続前にまとめて行う。Unix はこの agent 接続全体を 15 秒でタイムアウトする。
+  Windows は OpenSSH パイプの接続と identity 取得をそれぞれ 5 秒、Pageant の
+  接続と identity 取得もそれぞれ 5 秒でタイムアウトし、OpenSSH パイプの接続失敗・
+  タイムアウト（russh の ERROR_PIPE_BUSY 再試行ループでパイプが busy/ハングした
+  場合を含む）・identity なし・取得失敗/タイムアウト時に PuTTY Pageant へ
+  フォールバックする（タイムアウトを汎用の接続タイムアウトとして打ち切らず、
+  OpenSSH agent の失敗詳細に含めて Pageant を試す。認証優先順位は鍵ファイル >
   ssh-agent > パスワードのままで、use_ssh_agent が Pageant も含む agent 認証を選ぶ）。
   Pageant は russh 0.67.1 の Windows 専用 pageant トランスポート
   （AgentClient::connect_pageant）を利用し、PuTTY 0.75 以降のユーザー別難読化
@@ -2050,9 +2055,11 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   authenticate_publickey_with / authenticate_certificate_with に agent を署名器
   として渡す）。SSH_AUTH_SOCK 未設定/空・ソケット不在・identity なし・署名失敗・
   認証拒否、Windows で OpenSSH agent と Pageant の両方が利用不能な場合は
-  分かりやすいエラーで拒否し、パスワードと鍵パスフレーズはエラー/ログに含めない。
-  Pageant の実機・名前付きパイプ接続は未検証（モック agent によるプロトコル
-  encode/decode と RSA flags は Linux でも単体テスト済み）
+  分かりやすいエラーで拒否し（両方失敗時は OpenSSH agent と Pageant それぞれの
+  失敗詳細・タイムアウトを併記）、パスワードと鍵パスフレーズはエラー/ログに含めない。
+  Windows の各ステップのタイムアウトと Pageant フォールバックの補助ロジックは
+  Linux でも単体テスト済み。Pageant の実機・名前付きパイプ接続は未検証（モック
+  agent によるプロトコル encode/decode と RSA flags は Linux でも単体テスト済み）
 - ホスト鍵検証: ~/.ssh/known_hosts を OpenSSH 互換のパーサ（タブ・連続空白・
   ワイルドカード・否定・ブラケット付きポート・ハッシュ化ホスト名）で読み、
   通常鍵も @revoked/@cert-authority と同じパターン照合と鍵データ比較で照合して
@@ -2106,7 +2113,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   検証し、@revoked の鍵（ホスト証明書の署名 CA 鍵を含む）は拒否する。不明なマーカー
   や壊れた known_hosts も拒否する。RC2/単 DES/PBES1（MD2/MD5/SHA-1）/
   PKCS#12 PBE（3DES/2DES/RC2/RC4）の暗号化鍵に対応済みで、その他の未知暗号は
-  未対応。Windows の Pageant は OpenSSH agent のフォールバックとして実装済みだが
+  未対応。Windows の Pageant は OpenSSH agent のフォールバックとして実装済み
+  （OpenSSH パイプ接続・identity 取得と Pageant 接続・identity 取得を各 5 秒で
+  タイムアウトし、OpenSSH 側の busy/ハング/失敗時も Pageant を試す）だが
   実機・名前付きパイプ接続は未検証。ダウンロードはストリーミング対応（既定上限 4 GiB、`DownloadOptions` で変更・無制限可。`retrieve()` は 64 MiB 上限）
 - FTPS は明示的 TLS と暗黙的 TLS（990）の制御/データ接続に対応し、既定で証明書と
   ホスト名を検証する（カスタム CA は ca_cert_path、検証無効は accept_invalid_certs
@@ -2154,6 +2163,8 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   RSA/ECDSA/Ed25519・暗号化 OpenSSH 鍵・非対応鍵種別）/モック接続・
   認証方法の優先順位・
   SSH_AUTH_SOCK 未設定/空・ソケット不在・モック agent の identity なし・
+  bounded Windows agent step のタイムアウト/エラー変換と OpenSSH→Pageant フォール
+  バック補助ロジック（プライマリタイムアウト時のフォールバック、両方失敗時の詳細併記）・
   モック Pageant agent の identity 回答（Ed25519/RSA/ECDSA）・署名要求フレームと
   RSA SHA2 flags（2=SHA-256/4=SHA-512）・FAILURE 応答・
   モック agent の証明書 identity 取得と RSA ポリシー分類・
@@ -2186,7 +2197,8 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   ゲート・既定値・設定エラー・秘密情報マスクの単体テストを実行する。実サーバーでの
   テスト実行およびアクティブモードの実サーバー/NAT 越え検証は未実施（Windows ビルドは
   CI で確認）。Windows の Pageant 実機・名前付きパイプ/WM_COPYDATA 接続は未検証
-  （Linux 上のモック agent テストのみ）。FTPS クライアント認証での
+  （Linux 上のモック agent テストとタイムアウト/フォールバック補助ロジックの単体
+  テストのみ）。FTPS クライアント認証での
   DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応
 ```
 
