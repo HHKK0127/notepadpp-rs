@@ -1010,3 +1010,66 @@ fn udl_delimiter_form_roundtrip_keeps_per_entry_eol() {
     let (_, state) = lexer.tokenize_line("{body", LexState::default());
     assert_eq!(state.udl_delimiter, Some(2));
 }
+
+#[test]
+fn udl_delimiter_close_parens_tokens_roundtrip_and_tokenize() {
+    let xml = r#"<NotepadPlus><UserLang name="ParenDelim" ext="pdl">
+            <KeywordLists>
+                <Keywords name="Delimiters">00(("A))B" "((x)" "q""uote")) 01\ 02(("))" "x)"))</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let mut edited = def.clone();
+    let form = crate::udl::UdlVocabularyForm::from_def(&edited);
+    form.apply_to(&mut edited).unwrap();
+    let reparsed = crate::udl::UdlDef::parse_strict(&edited.to_xml())
+        .unwrap()
+        .remove(0);
+    let lexer = Lexer::for_udl(&reparsed);
+
+    // A candidate containing `))` opens the delimiter and is not split.
+    let line = "A))B tail";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1));
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 0 && t.end >= 4),
+        "{tokens:?}"
+    );
+
+    // A candidate starting with `((` and ending with `)` also round-trips.
+    let line = "((x) body";
+    let (tokens, state) = lexer.tokenize_line(line, LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1));
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 0 && t.end >= 4),
+        "{tokens:?}"
+    );
+
+    // A `))` close token closes the delimiter without consuming `tail`.
+    let line = ")) tail";
+    let (tokens, state) = lexer.tokenize_line(
+        line,
+        LexState {
+            udl_delimiter: Some(1),
+            ..LexState::default()
+        },
+    );
+    assert_eq!(state.udl_delimiter, None);
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 0 && t.end == 2),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && t.start == 3),
+        "{tokens:?}"
+    );
+}

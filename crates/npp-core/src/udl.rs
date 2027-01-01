@@ -329,18 +329,22 @@ pub struct UdlDef {
 /// whitespace-separated; an empty field clears that class. Delimiters use
 /// `N: open | escape | close` groups separated by `;` (tokens containing `|`,
 /// `;` or `"`, and tokens starting with `((`, are double-quoted; `""` escapes
-/// a quote; delimiters cannot contain whitespace). `EOL` is accepted in every
-/// slot: open opens at end of line and continues on the next line, escape
-/// skips the first character of the next line, and close closes at end of
-/// line. Per-entry ownership is preserved: by default whitespace-separated
-/// tokens in a slot are separate entries (matching legacy forms), while a
-/// comma (`A, B`) separates entries and `+` (`A + B`) groups alternative
-/// candidates inside one entry. An empty placeholder entry is written `""`
-/// (the form never emits leading or trailing commas), and groups containing
-/// only empty placeholders are omitted. `EOL` after an entry (or as an
-/// alternative in an extended entry) sets that entry's EOL flag. Tokens
-/// containing `+` or `,` (as well as `|`, `;` or `"`) are double-quoted.
-/// Unchanged groups keep their original XML entries exactly. Prefix lists
+/// a quote; delimiters cannot contain whitespace). All non-whitespace tokens
+/// are accepted, including tokens starting with `((` and tokens containing
+/// `)` or `))`. `EOL` is accepted in every slot: open opens at end of line
+/// and continues on the next line, escape skips the first character of the
+/// next line, and close closes at end of line. Per-entry ownership is
+/// preserved: by default whitespace-separated tokens in a slot are separate
+/// entries (matching legacy forms), while a comma (`A, B`) separates entries
+/// and `+` (`A + B`) groups alternative candidates inside one entry. An empty
+/// placeholder entry is written `""` (the form never emits leading or trailing
+/// commas), and groups containing only empty placeholders are omitted. `EOL`
+/// after an entry (or as an alternative in an extended entry) sets that
+/// entry's EOL flag. Tokens containing `+` or `,` (as well as `|`, `;` or `"`)
+/// are double-quoted. Unchanged groups keep their original XML entries
+/// exactly. In XML `((...))` groups, tokens containing `)`, starting with `"`
+/// or containing whitespace are stored double-quoted with `""` escapes so
+/// `))` inside a token cannot terminate the group. Prefix lists
 /// `Keywords1`..`Keywords8` separated by whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
@@ -1049,14 +1053,6 @@ fn validate_udl_delimiter_token(token: &str) -> Result<(), UdlFieldError> {
             format!("delimiter token \"{token}\" cannot contain whitespace"),
         ));
     }
-    if token.starts_with("((") && (token.ends_with(')') || token.contains("))")) {
-        return Err(UdlFieldError::new(
-            "Delimiters",
-            format!(
-                "delimiter token \"{token}\" starting with '((' cannot end with ')' or contain '))'"
-            ),
-        ));
-    }
     Ok(())
 }
 
@@ -1088,12 +1084,6 @@ fn parse_extended_delimiter_entry_tokens(
             return Err(UdlFieldError::new("Delimiters", "empty delimiter token"));
         }
         return Ok((Vec::new(), at_eol));
-    }
-    if candidates.len() > 1 && candidates.iter().any(|token| token.contains("))")) {
-        return Err(UdlFieldError::new(
-            "Delimiters",
-            "delimiter token inside a candidate group cannot contain '))'",
-        ));
     }
     if candidates.is_empty() && !at_eol {
         return Err(UdlFieldError::new("Delimiters", "empty delimiter entry"));
@@ -1144,23 +1134,34 @@ fn parse_udl_delimiter_slot_entries(
     Ok(entries)
 }
 
-fn encode_delimiter_entry_tokens(tokens: &[String], at_eol: bool) -> String {
-    if at_eol {
-        if tokens.is_empty() {
-            "((EOL))".to_string()
-        } else {
-            let mut parts = Vec::with_capacity(tokens.len() + 1);
-            parts.push("EOL".to_string());
-            parts.extend(tokens.iter().cloned());
-            format!("(({}))", parts.join(" "))
-        }
-    } else if tokens.len() == 1 {
-        encode_delimiter_entry_raw(&tokens[0])
-    } else if tokens.len() > 1 {
-        format!("(({}))", tokens.join(" "))
+/// Format one token inside an XML `((...))` group. Tokens containing `)` or
+/// `"`, or containing whitespace, are double-quoted (`""` escapes a literal
+/// quote) so the group terminator `))` cannot be confused with token contents.
+fn format_xml_delimiter_group_token(token: &str) -> String {
+    if token.contains('"') || token.contains(')') || token.chars().any(char::is_whitespace) {
+        format!("\"{}\"", token.replace('"', "\"\""))
     } else {
-        String::new()
+        token.to_string()
     }
+}
+
+fn encode_delimiter_entry_tokens(tokens: &[String], at_eol: bool) -> String {
+    if !at_eol && tokens.len() == 1 && !tokens[0].starts_with("((") {
+        return tokens[0].clone();
+    }
+    if tokens.is_empty() && !at_eol {
+        return String::new();
+    }
+    let mut parts = Vec::with_capacity(tokens.len() + usize::from(at_eol));
+    if at_eol {
+        parts.push("EOL".to_string());
+    }
+    parts.extend(
+        tokens
+            .iter()
+            .map(|token| format_xml_delimiter_group_token(token)),
+    );
+    format!("(({}))", parts.join(" "))
 }
 
 /// Parse delimiter groups (`1: open | escape | close ; ...`) into XML entries.
@@ -1240,19 +1241,6 @@ pub fn parse_udl_delimiter_groups(raw: &str) -> Result<Vec<UdlDelimiterEntry>, U
         .into_iter()
         .flat_map(|(_, entries)| entries)
         .collect())
-}
-
-/// Encode a single delimiter token for the XML `Delimiters` text.
-///
-/// The XML format treats any entry starting with `((` as a parenthesized
-/// whitespace-separated group, so a literal token beginning with `((` has to
-/// be wrapped in `((...))` to survive re-parsing.
-fn encode_delimiter_entry_raw(token: &str) -> String {
-    if token.starts_with("((") {
-        format!("(({token}))")
-    } else {
-        token.to_string()
-    }
 }
 
 fn format_udl_delimiter_token(token: &str) -> String {
@@ -4173,15 +4161,7 @@ fn parse_delimiter_entries(text: &str) -> Vec<UdlDelimiterEntry> {
             i += 2;
             let raw = if i + 1 < n && chars[i] == '(' && chars[i + 1] == '(' {
                 let start = i;
-                i += 2;
-                while i + 1 < n && !(chars[i] == ')' && chars[i + 1] == ')') {
-                    i += 1;
-                }
-                if i + 1 < n {
-                    i += 2;
-                } else {
-                    i = n;
-                }
+                i = delimiter_group_raw_end(&chars, start).unwrap_or(n);
                 chars[start..i].iter().collect()
             } else {
                 let start = i;
@@ -4200,13 +4180,104 @@ fn parse_delimiter_entries(text: &str) -> Vec<UdlDelimiterEntry> {
     entries
 }
 
+/// Return the index just after a double-quoted token starting at `start`
+/// when it is well formed, followed by whitespace, the end of the slice, or a
+/// `))` group terminator. `""` inside the token represents a literal quote.
+fn delimiter_quoted_token_end(chars: &[char], start: usize, limit: usize) -> Option<usize> {
+    if chars.get(start) != Some(&'"') {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < limit {
+        if chars[index] == '"' {
+            if index + 1 < limit && chars[index + 1] == '"' {
+                index += 2;
+                continue;
+            }
+            let end = index + 1;
+            let followed_ok = end == limit
+                || chars[end].is_whitespace()
+                || (end + 1 < limit && chars[end] == ')' && chars[end + 1] == ')');
+            return followed_ok.then_some(end);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Find the end (exclusive) of a `((...))` delimiter group starting at
+/// `start`, skipping quoted tokens so `))` inside quotes does not terminate
+/// the group.
+fn delimiter_group_raw_end(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut index = start + 2;
+    let mut at_token_start = true;
+    while index + 1 < n {
+        if at_token_start
+            && chars[index] == '"'
+            && let Some(end) = delimiter_quoted_token_end(chars, index, n)
+        {
+            index = end;
+            at_token_start = false;
+            continue;
+        }
+        if chars[index] == ')' && chars[index + 1] == ')' {
+            return Some(index + 2);
+        }
+        at_token_start = chars[index].is_whitespace();
+        index += 1;
+    }
+    None
+}
+
+/// Tokenize the inner text of a `((...))` XML delimiter group, honoring
+/// double-quoted tokens with `""` escapes.
+fn parse_xml_delimiter_group_tokens(inner: &str) -> Vec<String> {
+    let chars: Vec<char> = inner.chars().collect();
+    let n = chars.len();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index < n {
+        while index < n && chars[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= n {
+            break;
+        }
+        if chars[index] == '"'
+            && let Some(end) = delimiter_quoted_token_end(&chars, index, n)
+        {
+            let mut token = String::new();
+            let mut cursor = index + 1;
+            while cursor < end - 1 {
+                if chars[cursor] == '"' && cursor + 1 < end - 1 && chars[cursor + 1] == '"' {
+                    token.push('"');
+                    cursor += 2;
+                } else {
+                    token.push(chars[cursor]);
+                    cursor += 1;
+                }
+            }
+            tokens.push(token);
+            index = end;
+            continue;
+        }
+        let start = index;
+        while index < n && !chars[index].is_whitespace() {
+            index += 1;
+        }
+        tokens.push(chars[start..index].iter().collect());
+    }
+    tokens
+}
+
 fn delimiter_entry_tokens(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if let Some(inner) = trimmed
         .strip_prefix("((")
         .and_then(|rest| rest.strip_suffix("))"))
     {
-        inner.split_whitespace().map(str::to_string).collect()
+        parse_xml_delimiter_group_tokens(inner)
     } else if trimmed.is_empty() {
         Vec::new()
     } else {
@@ -6803,7 +6874,6 @@ mod tests {
             ("1: | |", "is empty"),
             ("1: [ | | ] ; ; 2: ( | | )", "empty delimiter group"),
             ("1: \"a b\" | | ]", "cannot contain whitespace"),
-            ("1: \"((x)\" | | ]", "starting with '((' cannot end"),
         ] {
             let err = parse_udl_delimiter_groups(input).unwrap_err();
             assert_eq!(err.field(), "Delimiters");
@@ -7664,6 +7734,119 @@ mod tests {
             .unwrap()
             .remove(0);
         assert_eq!(eol_reparsed.delimiter_specs(), eol_specs);
+    }
+
+    #[test]
+    fn delimiter_close_parens_and_special_tokens_roundtrip() {
+        let source = r#"1: A))B + "((x)" + "q""uote", "((y))", "" | \ + "((EOL" | )) + x) + "|" + "," + "+" + ";" + """" ; 2: "", )) | ( | ) EOL"#;
+        let entries = parse_udl_delimiter_groups(source).unwrap();
+        let specs = delimiter_specs_from_entries(&entries);
+        assert_eq!(specs[0].open, vec!["A))B", "((x)", "q\"uote", "((y))"]);
+        assert_eq!(specs[0].entries[0].open, vec!["A))B", "((x)", "q\"uote"]);
+        assert_eq!(specs[0].entries[1].open, vec!["((y))"]);
+        assert!(specs[0].entries[2].open.is_empty());
+        assert_eq!(specs[0].escape, vec!["\\", "((EOL"]);
+        assert_eq!(specs[0].close, vec!["))", "x)", "|", ",", "+", ";", "\""]);
+        assert_eq!(specs[1].entries[0].open, Vec::<String>::new());
+        assert_eq!(specs[1].entries[1].open, vec!["))"]);
+        assert_eq!(specs[1].escape, vec!["("]);
+        assert_eq!(specs[1].entries[0].close, vec![")"]);
+        assert!(specs[1].entries[0].close_at_eol);
+        assert_eq!(specs[1].entries[1].close, vec![")"]);
+        assert!(specs[1].entries[1].close_at_eol);
+
+        // Form -> XML -> reparse -> form keeps every token and the XML output.
+        let mut def = UdlDef {
+            name: "SpecialDelim".to_string(),
+            extensions: vec!["sdl".to_string()],
+            delimiters: entries.clone(),
+            ..Default::default()
+        };
+        let xml = def.to_xml();
+        let reparsed = UdlDef::parse_strict(&xml).unwrap().remove(0);
+        assert_eq!(delimiter_specs_from_entries(&reparsed.delimiters), specs);
+        let form = UdlVocabularyForm::from_def(&reparsed);
+        assert_eq!(form.delimiters, source);
+        let form_entries = parse_udl_delimiter_groups(&form.delimiters).unwrap();
+        assert_eq!(delimiter_specs_from_entries(&form_entries), specs);
+
+        // Unchanged apply keeps the generated XML entries verbatim.
+        let mut unchanged = reparsed.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged.delimiters, reparsed.delimiters);
+        assert_eq!(unchanged.to_xml(), xml);
+
+        // Editing group 1 re-encodes its quoted tokens and leaves group 2's
+        // original XML entries intact.
+        let original_group2: Vec<UdlDelimiterEntry> = reparsed
+            .delimiters
+            .iter()
+            .filter(|entry| entry.code >= 3)
+            .cloned()
+            .collect();
+        let mut edited_form = form.clone();
+        assert!(edited_form.delimiters.starts_with("1: "));
+        edited_form.delimiters = format!("1: Z9 + {}", &edited_form.delimiters[3..]);
+        edited_form.apply_to(&mut def).unwrap();
+        let edited_specs = def.delimiter_specs();
+        assert_eq!(edited_specs[0].entries[0].open[0], "Z9");
+        assert_eq!(edited_specs[0].entries[0].open[1], "A))B");
+        assert_eq!(edited_specs[0].entries[0].open[2], "((x)");
+        assert_eq!(edited_specs[0].entries[0].open[3], "q\"uote");
+        assert_eq!(edited_specs[0].entries[0].close, specs[0].entries[0].close);
+        assert_eq!(edited_specs[1], specs[1]);
+        let edited_group2: Vec<UdlDelimiterEntry> = def
+            .delimiters
+            .iter()
+            .filter(|entry| entry.code >= 3)
+            .cloned()
+            .collect();
+        assert_eq!(edited_group2, original_group2);
+        let saved = def.to_xml();
+        let reparsed_edit = UdlDef::parse_strict(&saved).unwrap().remove(0);
+        assert_eq!(reparsed_edit.delimiter_specs(), edited_specs);
+        let edited_form_again = UdlVocabularyForm::from_def(&reparsed_edit);
+        assert_eq!(
+            delimiter_specs_from_entries(
+                &parse_udl_delimiter_groups(&edited_form_again.delimiters).unwrap()
+            ),
+            edited_specs
+        );
+        // The saved XML actually quotes tokens containing `)`, `"`, or `))`.
+        assert!(saved.contains("&quot;A))B&quot;"), "{saved}");
+        assert!(saved.contains("&quot;((x)&quot;"), "{saved}");
+        assert!(saved.contains("&quot;q&quot;&quot;uote&quot;"), "{saved}");
+    }
+
+    #[test]
+    fn delimiter_xml_quoted_group_tokens_parse_and_roundtrip() {
+        let xml = r#"<NotepadPlus><UserLang name="QuotedDelim" ext="qdl">
+            <KeywordLists>
+                <Keywords name="Delimiters">00(("A))B" "((x)" "q""uote")) 00(("((y))")) 00 01\ 02(("))" "x)")) 03((EOL "))")) 04\ 05))</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].entries[0].open, vec!["A))B", "((x)", "q\"uote"]);
+        assert_eq!(specs[0].entries[1].open, vec!["((y))"]);
+        assert!(specs[0].entries[2].open.is_empty());
+        assert_eq!(specs[0].entries[0].escape, vec!["\\"]);
+        assert_eq!(specs[0].entries[0].close, vec!["))", "x)"]);
+        assert_eq!(specs[1].entries[0].open, vec!["))"]);
+        assert!(specs[1].entries[0].open_at_eol);
+        assert_eq!(specs[1].entries[0].escape, vec!["\\"]);
+        assert_eq!(specs[1].entries[0].close, vec!["))"]);
+
+        let form = UdlVocabularyForm::from_def(&def);
+        let form_entries = parse_udl_delimiter_groups(&form.delimiters).unwrap();
+        assert_eq!(delimiter_specs_from_entries(&form_entries), specs);
+
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged.delimiters, def.delimiters);
+        assert_eq!(unchanged.to_xml(), def.to_xml());
+        let reparsed = UdlDef::parse_strict(&unchanged.to_xml()).unwrap().remove(0);
+        assert_eq!(reparsed.delimiter_specs(), specs);
     }
 
     #[test]
