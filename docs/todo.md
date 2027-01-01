@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 9b075d024ccfb0cb27a431b5723ba384e7c20771 -->
+<!-- hash: 6ab06520d9b8af4e1a1c7f7804c21662e6f72852 -->
 
 ## todo
 
@@ -14,15 +14,12 @@
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
   > 2026-12-31〜2027-01-01: Hot Exit 既定 ON（CONFIG_SCHEMA_VERSION 6、上流 session snapshot 既定に整合）、Markdown TeX 残差正規化・混在行 GPUI 実測ベースライン・マクロ上限修正、PDF CFF 境界/OS2 fail-closed・フォールバックメトリクス監査、リモート fail-closed/known_hosts/PROT C/統合テスト雛形、UDL 残差（レイアウト/コメント/未知子要素/PUA/VT-BS/入れ子）等を main へ統合。残差・タスクは docs/upstream-deviations.md と tsumugi を参照。
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
-- [ ] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
-  > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
-- [ ] `  #115.005` 持ち越し: 自動アップデート（WinGUp 相当）
 - [ ] `  #115.006` 持ち越し: Windows 実機検証（ACL/ショートカット/印刷/シェル統合/関連付け）
-- [ ] `  #115.007` 持ち越し: Windows コード署名
 
 ## in_progress
 
+- [ ] `  #114.109` Markdown TeX 残差: \let と簡易 \newenvironment の展開
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
@@ -56,6 +53,7 @@
   > 並行 4 タスクを main へ統合: #115.1.32 MATLAB 専用レクサー (eee9798)、#115.1.33 Fortran 専用レクサー (ef69017)、#115.1.34 Lua 専用レクサー (a9eeef3)、#115.1.35 Erlang 専用レクサー (a9d03ba)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): Fortran 自由形式の `& ! comment` 継続・空行/コメント行を挟む継続・固定形式列 73 の指令を修正し、文字列内の `!` は内容として扱うよう回帰修正。Erlang の終端引用符を連続バックスラッシュの偶数/奇数で判定し `2#`/`16#` の桁なしを Error に修正。README/docs の専用レクサー一覧・残差を更新。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: YAML 明示キー本体の値継続行インデント追跡、LaTeX の fold・任意引数先読み、MATLAB の fold・Octave モード、Fortran の fold、Lua の fold・STRING EOL 専用 WordsStyle、Erlang の fold と一部上流癖の簡略化、VB の複数行文字列・fold。
   > 並行 3 タスクを main へ統合: #115.1.37 VHDL 専用レクサー (2f41c95)、#115.1.36 Tcl 専用レクサー (654289c)、#115.1.38 Verilog 専用レクサー (4eca50c)。第三者レビュー指摘対応 (d2f905b): Verilog の `always @(*)` / `@ (*)` 感度リストを属性と誤認しない文脈判定、空 `(*)` 除外、属性内文字列の `*)` を考慮した閉じ判定、README の TokenKind/トークナイザ説明と docs の Verilog 数値差分を更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: VHDL の fold・符号付き指数拡張、Tcl の fold・WORD IN QUOTE 非出力・subParen 行またぎ非保持・波括弧非複数行状態、Verilog の fold・プリプロセッサ追跡・keywords3〜5・小数/符号付き指数の1トークン化・STRING EOL/ATTRIBUTE の WordsStyle 欠如。
   > 2026-12-31〜2027-01-01: レクサー分割（mod.rs 37k行→mod.rs/code.rs/bash.rb等+langs/配下へ分割）、Makefile .RECIPEPREFIX/define 継続・COW/展開上限/循環検出、Tcl コメント内 \# 数値、Erlang 異常系、UDL 複数部キーワード・forcePureLC・未知子要素保持・Delimiters 入れ子/複合グループ/Numbers 状態機械・Numbers/Operators 未設定フォールバック修正、Windows CI テストジョブとプラグインビルド修正、クリップボード HTML/RTF metadata 等を main 0256043 以降へ統合。残差は docs/upstream-deviations.md を参照（主に言語別 fold は共通インデント方式の意図的差分、UDL の一部複合/残差、CFF/他言語細部）。
+- [ ] `#115.1.072` UDL 残差: Delimiters 候補トークンの \`))\` 対応と特殊トークンの往復
 
 ## done
 
@@ -648,6 +646,8 @@
   > Windows CI の remote FTPS/active テスト失敗修正を main へ統合 commit: a694dd8
 - [x] `  #114.108` Markdown TeX 残差: 区切り引数付き \def マクロの展開
   > Markdown TeX 区切り引数付き \def マクロ展開を main へ統合 commit: d42ea7f
+- [x] `  #114.110` リモート残差: Pageant 対応の調査・実装
+  > Windows Pageant フォールバック対応とページャントプロトコル調査を main へ統合 commit: ce2aeaf
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -807,6 +807,10 @@
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
+- [x] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
+  > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
+- [x] `  #115.005` 持ち越し: 自動アップデート（WinGUp 相当）
+- [x] `  #115.007` 持ち越し: Windows コード署名
 - [x] `  #115.008` 持ち越し: X11 実機検証
   > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
 - [x] `      #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
