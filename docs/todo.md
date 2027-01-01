@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 03204f186fc3b56e7e00ef4ddb29e64f62271d14 -->
+<!-- hash: c9e96ce1aa35fc40bc158398f6ab2b0d4188434d -->
 
 ## todo
 
@@ -844,6 +844,14 @@
   > Markdown 引用マーカー間の複数スペース・タブ解析を main へ統合 commit: 4a3af93
 - [x] `#115.1.082` レビュー修正: Markdown lexer のタブカラム判定と O(n²) 引用解析
   > Markdown lexer のタブカラム判定と引用プレフィックス O(n) 化レビュー修正を main へ統合 commit: aa9f906
+- [x] `#115.1.083` Pascal 専用レクサー（LexPascal 準拠）を実装する
+  > Pascal 専用レクサー（LexPascal 準拠）を実装し main へ統合 commit: 214145d
+- [x] `#115.1.084` Haskell 専用レクサー（LexHaskell 準拠）を実装する
+  > Haskell 専用レクサー（LexHaskell 準拠）を実装し main へ統合 commit: aa9b70f
+- [x] `#115.1.085` Caml 専用レクサー（LexCaml 準拠）を実装する
+  > Caml 専用レクサー（LexCaml 準拠）を実装し main へ統合 commit: ffbbcc9
+- [x] `#115.1.086` CoffeeScript 専用レクサー（LexCoffeeScript 準拠）を実装する
+  > CoffeeScript 専用レクサー（LexCoffeeScript 準拠）を実装し main へ統合 commit: 7f8938d
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
