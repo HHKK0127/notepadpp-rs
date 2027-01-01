@@ -26,3 +26,5 @@ scripts/run-wslg-ime.sh path/to/file.txt
   クライアント側装飾（`_GTK_FRAME_EXTENTS`）に対応していないためで、Wayland 実行では出ませんが IME は使えません。
 - `~/.local/bin/notepadpp-rs` を `scripts/run-wslg-ime.sh` へのシンボリックリンクにしておくと、
   `.desktop` や「Open with」から起動した場合も X11 + fcitx5 になります。
+
+バイナリ名は `notepadpp-rs` です（`target/debug/notepadpp-rs`）。

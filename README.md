@@ -24,7 +24,9 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
 - Remote file browser: FTP / FTPS / SFTP (keys, OpenSSH certificates, ssh-agent/Pageant,
   `known_hosts`, TOFU, optional master-password encryption)
 - 7 built-in plugins, a Rust / C-ABI plugin API, and the `npp-mcp` MCP server for AI agents
-- Clipboard: plain text + history (30 entries), with HTML/RTF snippets in GPUI clipboard metadata
+- Clipboard: plain text + history (30 entries), with HTML/RTF snippets in GPUI clipboard
+  metadata (GPUI 0.3.0 does not publish native HTML/RTF clipboard formats, so external apps
+  receive plain text only)
 
 See [docs/porting-plan.md](docs/porting-plan.md) for roadmap and feature details, and
 [docs/upstream-deviations.md](docs/upstream-deviations.md) for known deviations.
@@ -42,7 +44,9 @@ cargo run -- path/to/file.txt
 
 - Wayland is enabled by default. For X11, install `libxkbcommon-x11-dev libxcb1-dev
   libxcb-xkb-dev` and build with `cargo build --features x11`.
-- A Vulkan driver and CJK fonts (for example `fonts-noto-cjk`) are required for CJK display.
+- A Vulkan driver (real GPU or Mesa lavapipe) is required. CJK fonts (for example
+  `fonts-noto-cjk`) are needed for CJK display; on WSL2, CJK fonts under
+  `/mnt/c/Windows/Fonts` are registered automatically.
 - Japanese IME on WSLg: see [docs/wslg-ime.md](docs/wslg-ime.md).
 
 ## Windows build and test
@@ -52,6 +56,9 @@ cargo build --locked -p npp-plugin-reverse
 cargo build --locked --features windows -p npp-app
 cargo test --locked --workspace --features windows
 ```
+
+These are the same steps as the CI `windows-build` / `windows-test` jobs and require the
+Rust MSVC toolchain with the Visual Studio Build Tools C compiler.
 
 ## Documentation
 
@@ -71,8 +78,12 @@ scripts/package-tarball.sh   # Linux tarball
 cargo deb                    # Debian package (requires cargo-deb)
 ```
 
-Release builds and installers are produced by `.github/workflows/release.yml`; the Windows
-installer is built with Inno Setup 6 from `packaging/windows/notepadpp-rs.iss`.
+- Desktop integration: `scripts/install-desktop-entry.sh` installs the `.desktop` file and
+  icons into `~/.local/share` and links `~/.local/bin/notepadpp-rs`.
+- MSRV: Rust 1.89. Local checks: `cargo deny check` and `cargo check --manifest-path fuzz/Cargo.toml`.
+- Release builds and installers are produced by `.github/workflows/release.yml`. The Windows
+  installer is built with Inno Setup 6 from `packaging/windows/notepadpp-rs.iss` (per-user
+  install, shortcuts, file associations, uninstaller). AppImage can be wrapped with linuxdeploy.
 
 ## License
 
@@ -109,6 +120,7 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   `known_hosts`・TOFU・任意のマスターパスワード暗号化）
 - 内蔵プラグイン 7 種、Rust / C ABI プラグイン API、AI エージェント向け `npp-mcp` MCP サーバ
 - クリップボード: プレーンテキスト＋履歴（30 件）、GPUI クリップボードメタデータに HTML/RTF スニペットを併載
+  （GPUI 0.3.0 はネイティブの HTML/RTF 形式を公開しないため、外部アプリへはプレーンテキストのみ渡る）
 
 詳細と既知の差分は [docs/porting-plan.md](docs/porting-plan.md) と
 [docs/upstream-deviations.md](docs/upstream-deviations.md) を参照してください。
@@ -126,7 +138,8 @@ cargo run -- path/to/file.txt
 
 - 既定は Wayland のみ有効です。X11 を使う場合は `libxkbcommon-x11-dev libxcb1-dev
   libxcb-xkb-dev` を入れて `cargo build --features x11` でビルドします。
-- Vulkan ドライバと CJK フォント（例: `fonts-noto-cjk`）が必要です。
+- Vulkan ドライバ（実 GPU または Mesa lavapipe）が必要です。CJK 表示には CJK フォント
+  （例: `fonts-noto-cjk`）が必要で、WSL2 では `/mnt/c/Windows/Fonts` の CJK フォントを自動登録します。
 - WSLg で日本語 IME を使う手順は [docs/wslg-ime.md](docs/wslg-ime.md) を参照してください。
 
 ## Windows でのビルドとテスト
@@ -136,6 +149,9 @@ cargo build --locked -p npp-plugin-reverse
 cargo build --locked --features windows -p npp-app
 cargo test --locked --workspace --features windows
 ```
+
+CI の `windows-build` / `windows-test` ジョブと同じ手順で、Visual Studio Build Tools の
+C コンパイラを含む Rust の MSVC ツールチェーンが必要です。
 
 ## ドキュメント
 
@@ -155,8 +171,14 @@ scripts/package-tarball.sh   # Linux tarball
 cargo deb                    # Debian パッケージ（cargo-deb が必要）
 ```
 
-リリースビルドとインストーラは `.github/workflows/release.yml` で生成します。Windows 用
-インストーラは `packaging/windows/notepadpp-rs.iss` を Inno Setup 6 でコンパイルします。
+- デスクトップ統合: `scripts/install-desktop-entry.sh` が `.desktop` とアイコンを
+  `~/.local/share` へ配置し、`~/.local/bin/notepadpp-rs` をリンクします。
+- MSRV は Rust 1.89。ローカル検証は `cargo deny check` と
+  `cargo check --manifest-path fuzz/Cargo.toml` です。
+- リリースビルドとインストーラは `.github/workflows/release.yml` で生成します。Windows 用
+  インストーラは `packaging/windows/notepadpp-rs.iss` を Inno Setup 6 でコンパイルします
+  （ユーザー単位インストール・ショートカット・関連付け・アンインストーラ）。AppImage は
+  linuxdeploy 等でラップして作成できます。
 
 ## ライセンス
 

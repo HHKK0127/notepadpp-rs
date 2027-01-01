@@ -58,10 +58,3 @@ Ctrl+Shift+↑ / Ctrl+Shift+↓     選択行（現在行）を上下に移動
 
 検索パネルのオプション（Match case / Whole word / Regex / Wrap around / In selection /
 Backward）はパネル上のチップで切り替えます。
-
-構文ハイライトは `stylers.model.xml` の色定義を使った簡易トークナイザで、C 系（`c` / `cpp` / `cs` /
-`java` / `javascript` / `json` / `json5` / `rust` / `go` / `typescript` / `swift` など）、
-Python、Hash 系（`bash` など）、専用レクサー（`yaml` / `toml` / `ini` / `props` / `batch` / `makefile` /
-`cmake` / `powershell` / `diff` / `vb` / `latex` / `matlab` / `fortran` / `fortran77` / `lua` / `erlang` / `vhdl` / `tcl` / `verilog` / `sql` / `css` / `markdown`）、Markup（`html` /
-`xml` のタグ・属性・エンティティ）を含む **97 言語中 85 言語**に対応します（`ada` / `haskell` などは
-CLike として字句解析）。
