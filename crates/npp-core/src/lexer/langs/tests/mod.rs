@@ -35,6 +35,7 @@ mod core;
 mod diff;
 mod erlang;
 mod fortran;
+mod haskell;
 mod json;
 mod kinds;
 mod latex;

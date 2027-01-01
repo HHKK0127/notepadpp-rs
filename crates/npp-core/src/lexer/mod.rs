@@ -388,6 +388,17 @@ pub enum TokenKind {
     MarkdownStrikeout,
     /// A Markdown escaped character (`\*`, `\_`, ...).
     MarkdownEscape,
+    /// A capitalised Haskell identifier, constructor, or constructor operator
+    /// (`CAPITAL`).
+    Capital,
+    /// A nested Haskell block comment at depth 2 mod 3 (`COMMENT BLOCK2`).
+    CommentBlock2,
+    /// A nested Haskell block comment at depth 3 mod 3 (`COMMENT BLOCK3`).
+    CommentBlock3,
+    /// A Haskell pragma `{-# ... #-}` (`PRAGMA`).
+    Pragma,
+    /// A Haskell reserved operator from word list 2 (`RESERVED OPERATOR`).
+    ReservedOperator,
 }
 
 impl TokenKind {
@@ -557,7 +568,12 @@ impl TokenKind {
             ],
             // Out-of-range substyle values (the lexer only emits 1..=8).
             TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
-            TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
+            TokenKind::Preprocessor => &[
+                "PREPROCESSOR",
+                "PREPROCESSOR DIRECTIVE",
+                // LexHaskell's bundled style table only has COMMENT LINE.
+                "COMMENT LINE",
+            ],
             TokenKind::Preprocessor2 => {
                 &["PREPROCESSOR2", "PREPROCESSOR", "PREPROCESSOR DIRECTIVE"]
             }
@@ -684,7 +700,7 @@ impl TokenKind {
             TokenKind::Scalar => &["SCALAR", "PARAM"],
             TokenKind::HereDelim => &["HERE DELIM", "OPERATOR"],
             TokenKind::HereQ => &["HERE Q", "STRING"],
-            TokenKind::ModuleName => &["MODULE NAME"],
+            TokenKind::ModuleName => &["MODULE NAME", "MODULE"],
             TokenKind::Global => &["GLOBAL"],
             TokenKind::InstanceVar => &["INSTANCE VAR"],
             TokenKind::ClassVar => &["CLASS VAR"],
@@ -777,6 +793,11 @@ impl TokenKind {
             TokenKind::MarkdownLink => &["LINK", "URI", "URL"],
             TokenKind::MarkdownStrikeout => &["STRIKEOUT", "STRING"],
             TokenKind::MarkdownEscape => &["SPECIAL CHAR", "ESCAPE CHAR", "ESCAPE"],
+            TokenKind::Capital => &["CAPITAL", "IDENTIFIER"],
+            TokenKind::CommentBlock2 => &["COMMENT BLOCK2", "COMMENT BLOCK"],
+            TokenKind::CommentBlock3 => &["COMMENT BLOCK3", "COMMENT BLOCK2", "COMMENT BLOCK"],
+            TokenKind::Pragma => &["PRAGMA", "COMMENT BLOCK3", "COMMENT BLOCK"],
+            TokenKind::ReservedOperator => &["RESERVED OPERATOR", "OPERATOR"],
             TokenKind::Default => &["DEFAULT"],
         }
     }
@@ -1368,6 +1389,41 @@ pub struct MakeDefineFrame {
     pub body: Arc<String>,
 }
 
+/// Context mode tracked by `LexHaskell` (`HaskellLineInfo::mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HaskellKeywordMode {
+    /// Default code (`HA_MODE_DEFAULT`).
+    #[default]
+    Default,
+    /// After `import`, before the module name (`HA_MODE_IMPORT1`).
+    Import1,
+    /// After the imported module name (`HA_MODE_IMPORT2`).
+    Import2,
+    /// After `as` in an import (`HA_MODE_IMPORT3`).
+    Import3,
+    /// After `module`, before the module name (`HA_MODE_MODULE`).
+    Module,
+    /// After `foreign`, before FFI keywords (`HA_MODE_FFI`).
+    Ffi,
+    /// After `type` or `data`, before `family` (`HA_MODE_TYPE`).
+    Type,
+}
+
+/// Haskell line state carried across lines (`LexHaskell` line state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HaskellLineState {
+    /// Open `{-` nesting depth (`HaskellLineInfo::nestLevel`).
+    pub nest_level: u32,
+    /// Inside a `{-# ... #-}` pragma (`HaskellLineInfo::pragma`).
+    pub pragma: bool,
+    /// Context mode for contextual `MODULE`/`KEYWORD` styling.
+    pub mode: HaskellKeywordMode,
+    /// Inside a string continued by a trailing backslash.
+    pub string_continued: bool,
+    /// Continuing a `#` preprocessor line with a trailing backslash.
+    pub preprocessor_continued: bool,
+}
+
 /// Lexer state carried from one line to the next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LexState {
@@ -1580,6 +1636,8 @@ pub struct LexState {
     pub erlang_unknown_carry: bool,
     /// VHDL: inside a `/* ... */` block comment that continues on this line.
     pub vhdl_block_comment: bool,
+    /// Haskell: multi-line comment, pragma, mode and continuation state.
+    pub haskell_state: HaskellLineState,
     /// Tcl: multi-line comment/quote/comment-box line state.
     pub tcl_line_state: TclLineState,
     /// Tcl: inside a `${...}` substitution brace carried across lines.
@@ -1770,6 +1828,7 @@ impl LexState {
         self.erlang_quote = None;
         self.erlang_unknown_carry = false;
         self.vhdl_block_comment = false;
+        self.haskell_state = HaskellLineState::default();
         self.tcl_line_state = TclLineState::Default;
         self.tcl_sub_brace = false;
         self.tcl_command_expected = false;
@@ -1875,6 +1934,9 @@ pub enum LexerKind {
     /// CoffeeScript: `#` / `###` comments, strings, interpolation, regexes,
     /// keyword classes and `@` instance properties.
     CoffeeScript,
+    /// Haskell: nested `{- -}` comments, pragmas, literals, keyword classes,
+    /// module/import context styling, operators and CPP directives.
+    Haskell,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -2684,6 +2746,7 @@ impl Lexer {
             LexerKind::Sql => self.tokenize_sql(line, state),
             LexerKind::Pascal => self.tokenize_pascal(line, state),
             LexerKind::CoffeeScript => self.tokenize_coffeescript(line, state),
+            LexerKind::Haskell => self.tokenize_haskell(line, state),
             _ => self.tokenize_code(line, state),
         }
     }

@@ -3,9 +3,8 @@ use crate::lexer::*;
 
 #[test]
 fn cl_like_overrides_include_major_languages() {
-    for name in ["ada", "haskell"] {
-        assert!(is_cl_like_override(name), "{name} should be CLike override");
-    }
+    assert!(is_cl_like_override("ada"));
+    assert!(!is_cl_like_override("haskell"));
     assert!(!is_cl_like_override("lua"));
     assert!(!is_cl_like_override("sql"));
 }
@@ -45,5 +44,6 @@ fn explicit_kind_checks() {
     assert_eq!(explicit_kind("sql"), Some(LexerKind::Sql));
     assert_eq!(explicit_kind("pascal"), Some(LexerKind::Pascal));
     assert_eq!(explicit_kind("coffeescript"), Some(LexerKind::CoffeeScript));
+    assert_eq!(explicit_kind("haskell"), Some(LexerKind::Haskell));
     assert_eq!(explicit_kind("cpp"), None);
 }

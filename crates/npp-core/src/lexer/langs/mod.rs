@@ -8,7 +8,7 @@ use crate::lexer::LexerKind;
 /// Languages that use `#`-style line comments but should be treated as CLike
 /// for numeric/string tokenization (they share the CLike tokenizer
 /// behaviour).
-const CL_LIKE_OVERRIDES: &[&str] = &["ada", "haskell", "mssql"];
+const CL_LIKE_OVERRIDES: &[&str] = &["ada", "mssql"];
 
 /// Languages that have no comment syntax but should still get basic
 /// highlighting (strings, numbers, identifiers).
@@ -45,6 +45,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("sql", LexerKind::Sql),
     ("pascal", LexerKind::Pascal),
     ("coffeescript", LexerKind::CoffeeScript),
+    ("haskell", LexerKind::Haskell),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -88,6 +89,7 @@ mod css;
 mod diff;
 mod erlang;
 mod fortran;
+mod haskell;
 mod json;
 mod latex;
 mod lua;

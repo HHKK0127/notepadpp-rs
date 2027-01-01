@@ -524,20 +524,28 @@ fn ruby_embedded_doc_comments() {
 fn haskell_nested_block_comments() {
     let lexer = lexer("haskell");
     let kinds = tokens_of(&lexer, "x = 1 {- a {- b -} c -} y");
-    assert!(
-        kinds.contains(&(TokenKind::Comment, "{- a {- b -} c -}".to_string())),
-        "{kinds:?}"
+    assert_eq!(
+        kinds,
+        vec![
+            (TokenKind::Identifier, "x".to_string()),
+            (TokenKind::Operator, "=".to_string()),
+            (TokenKind::Number, "1".to_string()),
+            (TokenKind::CommentBlock, "{- a ".to_string()),
+            (TokenKind::CommentBlock2, "{- b -}".to_string()),
+            (TokenKind::CommentBlock, " c -}".to_string()),
+            (TokenKind::Identifier, "y".to_string()),
+        ]
     );
     // Nesting depth carries across lines.
     let (_, state) = lexer.tokenize_line("{- a {- b", LexState::default());
     assert!(state.in_block_comment);
     assert_eq!(state.comment_depth, 2);
     let (tokens, state) = lexer.tokenize_line("c -}", state);
-    assert_eq!(tokens[0].kind, TokenKind::Comment);
+    assert_eq!(tokens[0].kind, TokenKind::CommentBlock2);
     assert!(state.in_block_comment);
     assert_eq!(state.comment_depth, 1);
     let (tokens, state) = lexer.tokenize_line("d -}", state);
-    assert_eq!(tokens[0].kind, TokenKind::Comment);
+    assert_eq!(tokens[0].kind, TokenKind::CommentBlock);
     assert!(!state.in_block_comment);
     assert_eq!(state.comment_depth, 0);
 }

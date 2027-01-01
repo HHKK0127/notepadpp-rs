@@ -5460,6 +5460,10 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::MarkdownLink => 0x0080FF,
         TokenKind::MarkdownStrikeout => 0x880000,
         TokenKind::MarkdownEscape => 0xAA6600,
+        TokenKind::Capital => 0x000080,
+        TokenKind::CommentBlock2 | TokenKind::CommentBlock3 => 0x008000,
+        TokenKind::Pragma => 0x008000,
+        TokenKind::ReservedOperator => 0x000080,
         TokenKind::Default => default_rgb,
     }
 }
