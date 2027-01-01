@@ -109,7 +109,7 @@ impl Localization {
             ),
             (
                 "udl.help_delimiters",
-                "Groups: N: open | escape | close separated by ';' (N=1..8). In each slot, entries are separated by ',' or spaces, and '+' joins alternative tokens in one entry; EOL in open/escape/close marks that entry at line end; write \"\" for an empty placeholder entry. Quote tokens containing | ; \" + , and tokens starting with '((', with double quotes (\"\" escapes a quote); all non-whitespace tokens (including '((' and '))') are accepted; tokens cannot contain whitespace; unchanged groups keep their original XML. XML ((...)) groups double-quote tokens containing ')' or '\"' and escape quotes as \"\".",
+                "Groups: N: open | escape | close separated by ';' (N=1..8). In each slot, entries are separated by ',' or spaces, and '+' joins alternative tokens in one entry; EOL in open/escape/close marks that entry at line end; write \"\" for an empty placeholder entry. Quote tokens containing | ; \" + , and tokens starting with '((', with double quotes (\"\" escapes a quote); all non-whitespace tokens (including '((' and '))') are accepted; tokens cannot contain whitespace; unchanged groups keep their original XML. XML ((...)) groups double-quote tokens containing ')' or '\"' and escape quotes as \"\"; other quoted-looking spans keep the legacy whitespace split.",
             ),
             (
                 "udl.help_prefix",

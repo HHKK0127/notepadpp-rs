@@ -342,9 +342,10 @@ pub struct UdlDef {
 /// after an entry (or as an alternative in an extended entry) sets that
 /// entry's EOL flag. Tokens containing `+` or `,` (as well as `|`, `;` or `"`)
 /// are double-quoted. Unchanged groups keep their original XML entries
-/// exactly. In XML `((...))` groups, tokens containing `)`, starting with `"`
-/// or containing whitespace are stored double-quoted with `""` escapes so
-/// `))` inside a token cannot terminate the group. Prefix lists
+/// exactly. In XML `((...))` groups, tokens containing `)` or `"` are stored
+/// double-quoted with `""` escapes so `))` inside a token cannot terminate
+/// the group; quote-looking spans that decode to whitespace or do not require
+/// quoting keep the legacy whitespace-split interpretation. Prefix lists
 /// `Keywords1`..`Keywords8` separated by whitespace or commas.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UdlVocabularyForm {
@@ -4205,6 +4206,34 @@ fn delimiter_quoted_token_end(chars: &[char], start: usize, limit: usize) -> Opt
     None
 }
 
+/// Decode a quoted XML delimiter group token at `start` only when it is a
+/// valid token emitted by `format_xml_delimiter_group_token`: no whitespace
+/// and quoted because it contains `"` or `)`. Other quote-looking spans are
+/// legacy literal tokens and fall back to whitespace splitting, so old output
+/// such as candidates `"` and `a"` in `((" a"))` stays two tokens and no
+/// whitespace token reaches form validation.
+fn xml_quoted_delimiter_token(
+    chars: &[char],
+    start: usize,
+    limit: usize,
+) -> Option<(String, usize)> {
+    let end = delimiter_quoted_token_end(chars, start, limit)?;
+    let mut token = String::new();
+    let mut cursor = start + 1;
+    while cursor < end - 1 {
+        if chars[cursor] == '"' && cursor + 1 < end - 1 && chars[cursor + 1] == '"' {
+            token.push('"');
+            cursor += 2;
+        } else {
+            token.push(chars[cursor]);
+            cursor += 1;
+        }
+    }
+    let needs_quoting = token.contains('"') || token.contains(')');
+    let valid = !token.chars().any(char::is_whitespace);
+    (needs_quoting && valid).then_some((token, end))
+}
+
 /// Find the end (exclusive) of a `((...))` delimiter group starting at
 /// `start`, skipping quoted tokens so `))` inside quotes does not terminate
 /// the group.
@@ -4215,7 +4244,7 @@ fn delimiter_group_raw_end(chars: &[char], start: usize) -> Option<usize> {
     while index + 1 < n {
         if at_token_start
             && chars[index] == '"'
-            && let Some(end) = delimiter_quoted_token_end(chars, index, n)
+            && let Some((_, end)) = xml_quoted_delimiter_token(chars, index, n)
         {
             index = end;
             at_token_start = false;
@@ -4231,7 +4260,8 @@ fn delimiter_group_raw_end(chars: &[char], start: usize) -> Option<usize> {
 }
 
 /// Tokenize the inner text of a `((...))` XML delimiter group, honoring
-/// double-quoted tokens with `""` escapes.
+/// double-quoted tokens with `""` escapes and falling back to legacy
+/// whitespace splitting for quote-looking literal tokens.
 fn parse_xml_delimiter_group_tokens(inner: &str) -> Vec<String> {
     let chars: Vec<char> = inner.chars().collect();
     let n = chars.len();
@@ -4245,19 +4275,8 @@ fn parse_xml_delimiter_group_tokens(inner: &str) -> Vec<String> {
             break;
         }
         if chars[index] == '"'
-            && let Some(end) = delimiter_quoted_token_end(&chars, index, n)
+            && let Some((token, end)) = xml_quoted_delimiter_token(&chars, index, n)
         {
-            let mut token = String::new();
-            let mut cursor = index + 1;
-            while cursor < end - 1 {
-                if chars[cursor] == '"' && cursor + 1 < end - 1 && chars[cursor + 1] == '"' {
-                    token.push('"');
-                    cursor += 2;
-                } else {
-                    token.push(chars[cursor]);
-                    cursor += 1;
-                }
-            }
             tokens.push(token);
             index = end;
             continue;
@@ -7847,6 +7866,60 @@ mod tests {
         assert_eq!(unchanged.to_xml(), def.to_xml());
         let reparsed = UdlDef::parse_strict(&unchanged.to_xml()).unwrap().remove(0);
         assert_eq!(reparsed.delimiter_specs(), specs);
+    }
+
+    #[test]
+    fn delimiter_legacy_quoted_group_tokens_keep_whitespace_split() {
+        // Older versions wrote candidate tokens without XML quoting, joining
+        // them with spaces. `["\"", "a\""]` became `((" a"))`, which must
+        // still split into two literal tokens instead of one whitespace token.
+        let xml = r#"<NotepadPlus><UserLang name="LegacyQuoted" ext="lqd">
+            <KeywordLists>
+                <Keywords name="Delimiters">00((" a")) 00(("a b" c)) 00(("a" b)) 01\ 02]</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+        let def = UdlDef::parse_strict(xml).unwrap().remove(0);
+        let specs = def.delimiter_specs();
+        assert_eq!(specs[0].entries.len(), 3);
+        assert_eq!(specs[0].entries[0].open, vec!["\"", "a\""]);
+        assert_eq!(specs[0].entries[1].open, vec!["\"a", "b\"", "c"]);
+        assert_eq!(specs[0].entries[2].open, vec!["\"a\"", "b"]);
+        assert!(
+            specs[0]
+                .entries
+                .iter()
+                .flat_map(|entry| &entry.open)
+                .all(|token| !token.chars().any(char::is_whitespace))
+        );
+
+        // Form conversion and save validation accept the legacy tokens, and
+        // an unchanged apply keeps the old XML entries verbatim.
+        let form = UdlVocabularyForm::from_def(&def);
+        let form_entries = parse_udl_delimiter_groups(&form.delimiters).unwrap();
+        assert_eq!(delimiter_specs_from_entries(&form_entries), specs);
+        let mut unchanged = def.clone();
+        form.apply_to(&mut unchanged).unwrap();
+        assert_eq!(unchanged.delimiters, def.delimiters);
+        assert_eq!(unchanged.to_xml(), def.to_xml());
+
+        // Editing the group re-encodes the quote-containing tokens with XML
+        // quoting and escapes, and still round-trips through parse and form.
+        let mut edited_form = form.clone();
+        edited_form.delimiters = format!("1: Z9 + {}", &edited_form.delimiters[3..]);
+        let mut edited = def.clone();
+        edited_form.apply_to(&mut edited).unwrap();
+        let edited_specs = edited.delimiter_specs();
+        assert_eq!(edited_specs[0].entries[0].open, vec!["Z9", "\"", "a\""]);
+        let saved = edited.to_xml();
+        let reparsed = UdlDef::parse_strict(&saved).unwrap().remove(0);
+        assert_eq!(reparsed.delimiter_specs(), edited_specs);
+        let reparsed_form = UdlVocabularyForm::from_def(&reparsed);
+        assert_eq!(
+            delimiter_specs_from_entries(
+                &parse_udl_delimiter_groups(&reparsed_form.delimiters).unwrap()
+            ),
+            edited_specs
+        );
     }
 
     #[test]
