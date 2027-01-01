@@ -2341,9 +2341,12 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `latex-rust` 2.1.1 が解析できないよく使う TeX/KaTeX 構文は描画前に前処理で
   正規化する。数式内の単純なマクロ定義（`\newcommand`/`\renewcommand`/
   `\providecommand`（`*` 付きを含む）の引数なし・`[n]` の必須引数・
-  `[n][default]` の省略可能引数付き、`\def`/`\gdef` の引数なし・
-  `#1`〜`#9` 引数・区切り文字付き引数・`#1` より前の先頭区切り・制御記号
-  （`\,`・`\{` 等）を含む区切り付き引数、`\let` によるマクロ別名
+  `[n][default]` の省略可能引数付き、`\def`/`\gdef`/`\edef`/`\xdef` の
+  引数なし・`#1`〜`#9` 引数・区切り文字付き引数・`#1` より前の先頭区切り・
+  制御記号（`\,`・`\{` 等）を含む区切り付き引数（`\edef`/`\xdef` は定義時に
+  その時点で既知のマクロを既存の展開器・上限で本文へ展開してから保存し、
+  未定義マクロは保持、再帰・展開上限超過・不正形はコード表示へフォールバック）、
+  `\let` によるマクロ別名
   （`\let\alias=\target` / `\let\alias\target`。定義済みマクロは引数・
   省略可能引数・区切りを含む定義をコピーし、未定義ターゲットは制御語のまま
   残す。制御記号ターゲット `\let\alias=\%` 等と `=` 付きの1文字ターゲット
@@ -2360,9 +2363,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `\def`/`\gdef` の区切り引数は波括弧のネストとエスケープを考慮して分割する。
   `%` コメントは TeX 同様に除去し `\%` は保持。未定義マクロはそのまま、
   再帰・相互参照・展開深さ/回数/出力長/引数長の上限超過・
-  `\edef`/`\xdef`・制御語を含む区切りや空白制御記号の区切り・カテゴリコードに
-  依存するパラメータテキスト・未対応の `\let` ターゲット・不正/未終端の引数・
-  未終端/対応しない環境は無限ループせずコード表示へフォールバック）。前処理で正規化する内容は
+  `\edef`/`\xdef` の定義時展開失敗・制御語を含む区切りや空白制御記号の区切り・
+  カテゴリコードに依存するパラメータテキスト・未対応の `\let` ターゲット・
+  不正/未終端の引数・未終端/対応しない環境は無限ループせずコード表示へフォールバック）。前処理で正規化する内容は
   （`\bm`→`\boldsymbol`、`\textnormal`/`\textup`/`\textmd`→`\text`、
   環境名 `align*`→`align`・`aligned*`→`aligned`・`gather*`/`gathered`→`gather`・
   `multline*`→`multline`・`equation*`/`displaymath`→`equation`・
@@ -2370,7 +2373,9 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `alignat`/`alignat*`（列数引数を消費）→`align`・`alignedat`/`alignedat*`→`aligned`・
   `rcases`/`rcases*`/`drcases`/`drcases*`→`cases`・`smallmatrix`→`matrix`・
   `psmallmatrix`/`bsmallmatrix`/`Bsmallmatrix`/`vsmallmatrix`/`Vsmallmatrix` を
-  対応する行列環境へ、`array` プリアンブルの `@{}`/`!{}`/`>{}`/`<{}` 除去・
+  対応する行列環境へ、`array`/`aligned`/`alignedat`/`gathered` の位置指定
+  `[t]`/`[b]`/`[c]` 除去（不正・未対応の位置指定はフォールバック）、
+  `array` プリアンブルの `@{}`/`!{}`/`>{}`/`<{}` 除去・
   `p{}`/`m{}`/`b{}`→`l`/`c`・`*{n}{spec}` 展開（回数・長さ上限付き）、
   `\\[<dim>]`/`\\*` の行間・改ページ指定除去、`\lbrace`/`\rbrace`/`\lbrack`/`\rbrack`/
   `\lparen`/`\rparen`、`\middle` 除去（後続区切りは通常サイズ）、
@@ -2395,14 +2400,15 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
   `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
   フォールバックする。
-  残差: 完全な TeX/KaTeX 互換ではない。`\edef`/`\xdef` や制御語・空白制御記号を
+  残差: 完全な TeX/KaTeX 互換ではない。`\edef`/`\xdef` の高度な TeX 展開順序や
+  保護トークン（`\noexpand` 等）・カテゴリコード依存の展開、制御語・空白制御記号を
   含む `\def`/`\gdef` 区切り、カテゴリコード依存のパラメータテキスト、
   `\let` の非制御語エイリアスや未対応ターゲット（意味コピーではなく
   リテラル別名のみ）、`\newenvironment`/`\renewenvironment` の高度な構文
   （`*` 付き・end 本体の引数参照・同名以外の環境境界の解釈を要する入れ子・
   名前に使える文字の制限）等
   （安全にコード表示へフォールバック）、
-  `array` の位置指定 `[t]` 等や一覧外の環境・プリアンブル記法、一覧外の拡張矢印、
+  一覧外の環境・プリアンブル記法・位置指定、一覧外の拡張矢印、
   `\overparen`/`\underbracket` の近似表示（伸縮する括弧ではなく `\overset{\frown}`/
   `\underbrace` 相当）、`\href` のリンク機能は持たずテキストのみ表示、
   `\eqref` は参照番号を解決せずラベル文字列を `(key)` として表示、

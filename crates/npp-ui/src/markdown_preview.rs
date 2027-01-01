@@ -2900,6 +2900,8 @@ fn may_define_math_macros(input: &str) -> bool {
         "\\providecommand",
         "\\def",
         "\\gdef",
+        "\\edef",
+        "\\xdef",
         "\\let",
         "\\newenvironment",
         "\\renewenvironment",
@@ -3067,18 +3069,19 @@ fn parse_math_macro_definitions(input: &str, table: &mut MathMacroTable) -> Opti
                 i = parse_math_command_definition(input, end, name, table)?;
             }
             "def" | "gdef" => {
-                i = parse_math_def_definition(input, end, table)?;
+                i = parse_math_def_definition(input, end, table, false)?;
+            }
+            "edef" | "xdef" => {
+                // `\edef`/`\xdef` expand the replacement text immediately
+                // with the macros known at this point; unsupported or
+                // recursive expansion falls back to code display.
+                i = parse_math_def_definition(input, end, table, true)?;
             }
             "let" => {
                 i = parse_math_let_definition(input, end, table)?;
             }
             "newenvironment" | "renewenvironment" => {
                 i = parse_math_environment_definition(input, end, table)?;
-            }
-            "edef" | "xdef" => {
-                // Unsupported definition forms fall back instead of rendering
-                // half-expanded math.
-                return None;
             }
             _ => {
                 out.push_str(&input[i..end]);
@@ -3320,6 +3323,7 @@ fn parse_math_def_definition(
     input: &str,
     after_command: usize,
     table: &mut MathMacroTable,
+    expand_body: bool,
 ) -> Option<usize> {
     let j = skip_ascii_whitespace(input, after_command);
     if !input[j..].starts_with('\\') {
@@ -3395,9 +3399,18 @@ fn parse_math_def_definition(
         return None;
     }
     let close = find_matching_math_group(input, body_start)?;
-    let body = input[body_start + 1..close].to_string();
+    let mut body = input[body_start + 1..close].to_string();
     if !validate_math_macro_body(&body, param_delimiters.len()) {
         return None;
+    }
+    if expand_body {
+        let mut expanded = String::with_capacity(body.len());
+        let mut budget = MathMacroBudget { expansions: 0 };
+        expand_math_segment(&body, table, 0, &mut expanded, &mut budget)?;
+        if !validate_math_macro_body(&expanded, param_delimiters.len()) {
+            return None;
+        }
+        body = expanded;
     }
     table.defs.insert(
         name,
@@ -4531,6 +4544,24 @@ fn rewrite_math_href(input: &str, after_command: usize, depth: usize) -> Option<
     Some((format!("{{{normalized}}}"), text_close + 1))
 }
 
+/// Consume an optional `[t]`/`[b]`/`[c]` vertical-alignment option placed
+/// directly after an environment name group. Returns the index after the
+/// removed option and whether one was present. Malformed or unsupported
+/// options return `None` so the caller keeps the original input for code
+/// fallback.
+fn consume_math_environment_position(input: &str, after_name: usize) -> Option<(usize, bool)> {
+    let start = skip_ascii_whitespace(input, after_name);
+    if !input[start..].starts_with('[') {
+        return Some((after_name, false));
+    }
+    let close = find_closing_math_bracket(input, start)?;
+    let position = input[start + 1..close].trim();
+    if !matches!(position, "t" | "b" | "c") {
+        return None;
+    }
+    Some((close + 1, true))
+}
+
 fn rewrite_math_environment(
     input: &str,
     command: &str,
@@ -4542,6 +4573,22 @@ fn rewrite_math_environment(
     }
     let close = find_matching_math_group(input, brace)?;
     let name = &input[brace + 1..close];
+    let position_supported = command == "begin"
+        && matches!(
+            name,
+            "array"
+                | "aligned"
+                | "aligned*"
+                | "alignedat"
+                | "alignedat*"
+                | "gathered"
+                | "gathered*"
+        );
+    let (after_position, position_removed) = if position_supported {
+        consume_math_environment_position(input, close + 1)?
+    } else {
+        (close + 1, false)
+    };
     if matches!(name, "eqnarray" | "eqnarray*") {
         let rewritten = if command == "begin" {
             "\\begin{array}{rcl}".to_string()
@@ -4554,12 +4601,15 @@ fn rewrite_math_environment(
         if command != "begin" {
             return None;
         }
-        let preamble_start = skip_ascii_whitespace(input, close + 1);
+        let preamble_start = skip_ascii_whitespace(input, after_position);
         if !input[preamble_start..].starts_with('{') {
             return None;
         }
         let preamble_close = find_matching_math_group(input, preamble_start)?;
-        let rewritten = normalize_math_array_preamble(&input[preamble_start + 1..preamble_close])?;
+        let rewritten = normalize_math_array_preamble(
+            &input[preamble_start + 1..preamble_close],
+            position_removed,
+        )?;
         return Some((
             format!("\\begin{{array}}{{{rewritten}}}"),
             preamble_close + 1,
@@ -4571,7 +4621,7 @@ fn rewrite_math_environment(
         _ => None,
     } {
         if command == "begin" {
-            let arg_start = skip_ascii_whitespace(input, close + 1);
+            let arg_start = skip_ascii_whitespace(input, after_position);
             if !input[arg_start..].starts_with('{') {
                 return None;
             }
@@ -4582,6 +4632,7 @@ fn rewrite_math_environment(
     }
     let mapped = match name {
         "align*" => "align",
+        "aligned" if position_removed => "aligned",
         "aligned*" => "aligned",
         "gather*" | "gathered" | "gathered*" => "gather",
         "multline*" => "multline",
@@ -4596,7 +4647,7 @@ fn rewrite_math_environment(
         "Vsmallmatrix" => "Vmatrix",
         _ => return None,
     };
-    Some((format!("\\{command}{{{mapped}}}"), close + 1))
+    Some((format!("\\{command}{{{mapped}}}"), after_position))
 }
 
 /// Maximum expanded size of a normalized `array` column preamble.
@@ -4606,12 +4657,13 @@ const MAX_MATH_ARRAY_PREAMBLE_REPEAT: usize = 64;
 
 /// Convert an `array` column preamble to the `l`/`c`/`r`/`|` subset that
 /// `latex-rust` parses. Returns `None` when the preamble is already supported
-/// or cannot be converted safely.
-fn normalize_math_array_preamble(preamble: &str) -> Option<String> {
+/// (unless `force` asks for the unchanged preamble, e.g. to drop a `[t]`
+/// position option) or cannot be converted safely.
+fn normalize_math_array_preamble(preamble: &str, force: bool) -> Option<String> {
     let mut out = String::new();
     let mut changed = false;
     append_normalized_array_preamble(preamble, 0, &mut out, &mut changed)?;
-    if !changed || out.is_empty() || out.len() > MAX_MATH_ARRAY_PREAMBLE_BYTES {
+    if (!changed && !force) || out.is_empty() || out.len() > MAX_MATH_ARRAY_PREAMBLE_BYTES {
         return None;
     }
     Some(out)
@@ -6911,8 +6963,12 @@ mod tests {
             r"\newcommand{\loop}{\loop}\loop",
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
             r"\def\foo#2{bar}\foo{x}",
-            r"\edef\foo{x}",
-            r"\xdef\foo{x}",
+            r"\edef\foo#2{bar}\foo{x}",
+            r"\xdef\foo#1{#2}\foo{x}",
+            r"\def\loop{\loop}\edef\a{\loop}",
+            r"\edef\foo",
+            r"\xdef{\foo}{x}",
+            r"\edef\foo{x",
             r"\newcommand{\f}[1]{#1}\f",
             r"\newcommand{\bad}[1]{#2}",
         ] {
@@ -6939,6 +6995,39 @@ mod tests {
                 "input: {input}"
             );
         }
+    }
+
+    #[test]
+    fn math_macros_expand_edef_and_xdef_at_definition_time() {
+        let cases = [
+            (r"\def\a{x}\edef\b{\a}\def\a{y}\b", "x"),
+            (r"\def\a{x}\xdef\b{\a^2}\def\a{y}\b", "x^2"),
+            (
+                r"\newcommand{\R}{\mathbb{R}}\edef\RR{\R}\def\R{Z}\RR",
+                r"\mathbb{R}",
+            ),
+            (r"\def\a{x}\edef\foo#1{[\a #1]}\def\a{y}\foo{z}", "[x z]"),
+            (r"\newcommand{\f}[1]{(#1)}\xdef\g#1{\f{#1}}\g{x}", "(x)"),
+            (r"\edef\b{\unknown}\b", r"\unknown"),
+            (r"\def\a{1}\xdef\a{2}\a", "2"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                expand_math_macros(input).as_deref(),
+                Some(expected),
+                "input: {input}"
+            );
+        }
+        let blocks =
+            parse_markdown("$$\n\\def\\a{x}\\edef\\b{\\a}\\def\\a{y}\n$$\n\nInline $\\b$.\n");
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec!["x"]);
     }
 
     #[test]
@@ -7423,6 +7512,8 @@ mod tests {
             r"\let\plus=+\plus x",
             r"\def\foo a#1{[#1]}\foo ax",
             r"\def\foo#1\,{<#1>}\foo a\,b",
+            r"\edef\foo{x^2}\foo",
+            r"\xdef\foo{\frac{1}{2}}\foo",
         ] {
             let svg = render_math_svg(&font, input, false, 0, body)
                 .unwrap_or_else(|| panic!("expected SVG for {input}"));
@@ -7641,6 +7732,34 @@ mod tests {
                 r"\begin{array}{*{3}{c}} a & b & c \end{array}",
                 r"\begin{array}{ccc} a & b & c \end{array}",
             ),
+            (
+                r"\begin{array}[t]{l} a \end{array}",
+                r"\begin{array}{l} a \end{array}",
+            ),
+            (
+                r"\begin{array}[b]{@{}lcr@{}} a & b & c \end{array}",
+                r"\begin{array}{lcr} a & b & c \end{array}",
+            ),
+            (
+                r"\begin{array}[c]{p{2cm}c} a & b \end{array}",
+                r"\begin{array}{lc} a & b \end{array}",
+            ),
+            (
+                r"\begin{array}[t] {*{3}{c}} a & b & c \end{array}",
+                r"\begin{array}{ccc} a & b & c \end{array}",
+            ),
+            (
+                r"\begin{aligned}[t] a &= b \\ c &= d \end{aligned}",
+                r"\begin{aligned} a &= b \\ c &= d \end{aligned}",
+            ),
+            (
+                r"\begin{alignedat}[b]{2} a &= b \end{alignedat}",
+                r"\begin{aligned} a &= b \end{aligned}",
+            ),
+            (
+                r"\begin{gathered}[t] a \\ b \end{gathered}",
+                r"\begin{gather} a \\ b \end{gather}",
+            ),
             (r"\overparen{a+b}", r"\overset{\frown}{a+b}"),
             (r"\wideparen{x}", r"\overset{\frown}{x}"),
             (r"\underparen{x}", r"\underset{\smile}{x}"),
@@ -7764,6 +7883,11 @@ mod tests {
             r"\textcolor{transparent}{x}",
             r"\begin{array}{@l} a \end{array}",
             r"\begin{array}{*{999}{c}} a \end{array}",
+            r"\begin{array}[x]{l} a \end{array}",
+            r"\begin{array}[tb]{l} a \end{array}",
+            r"\begin{array}[t] a \end{array}",
+            r"\begin{array}[t]{@l} a \end{array}",
+            r"\begin{array}[t]{l a \end{array}",
         ] {
             assert_eq!(normalize_math_latex(input), input, "input: {input}");
         }
@@ -7795,6 +7919,8 @@ mod tests {
             r"\color{teal} x",
             r"90\degree",
             r"\begin{eqnarray*} a &=& b \\ c &=& d \end{eqnarray*}",
+            r"\begin{array}[t]{lcr} a & b & c \end{array}",
+            r"\begin{aligned}[t] a &= b \end{aligned}",
             r"\begin{alignat*}{2} a &= b & c &= d \end{alignat*}",
             r"\begin{alignedat}{2} a &= b \end{alignedat}",
             r"\begin{rcases} x & x>0 \\ -x & x\le 0 \end{rcases}",
