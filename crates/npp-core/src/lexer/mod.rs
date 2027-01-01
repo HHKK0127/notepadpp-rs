@@ -129,6 +129,8 @@ pub enum TokenKind {
     CommentLineBang,
     /// A documentation comment.
     CommentDoc,
+    /// A Caml nested comment at depth 3+ (`COMMENT LINE DOC`).
+    CommentLineDoc,
     /// A regular-expression literal (JavaScript / TypeScript / CoffeeScript).
     Regex,
     /// A CoffeeScript verbose regex literal (`///...///`).
@@ -137,6 +139,8 @@ pub enum TokenKind {
     VerboseRegexComment,
     /// A function name (PowerShell `FUNCTION` word list).
     Function,
+    /// A Caml polymorphic variant tag (`` `Tag ``).
+    TagName,
     /// A markup tag name (`<div`, `<div>`).
     Tag,
     /// A closing markup tag (`</div>`).
@@ -266,6 +270,8 @@ pub enum TokenKind {
     PerlVarInRegex,
     /// A Perl interpolated variable inside a regex substitution.
     PerlVarInRegexSubstitution,
+    /// A Caml line-number directive (`#123`).
+    LineNum,
     /// A batch label (`:label`).
     Label,
     /// A batch hide symbol (`@` at the start of a command).
@@ -444,6 +450,7 @@ impl TokenKind {
                 "KEYWORDS 2",
                 "MATH INSTRUCTION",
                 "BUILTINS",
+                "BUILIN FUNC & TYPE",
                 "INSTRUCTION WORD 2",
                 "BASE PKG FUNCTION",
                 "KEYWORD 2",
@@ -634,10 +641,14 @@ impl TokenKind {
             TokenKind::CommentLine => &["COMMENT LINE", "LINE COMMENT", "COMMENT"],
             TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT LINE", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
+            TokenKind::CommentLineDoc => {
+                &["COMMENT LINE DOC", "COMMENT DOC", "COMMENT LINE", "COMMENT"]
+            }
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
             TokenKind::VerboseRegex => &["VERBOSE REGEX", "REGEX"],
             TokenKind::VerboseRegexComment => &["VERBOSE REGEX COMMENT", "VERBOSE REGEX"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
+            TokenKind::TagName => &["TAGNAME"],
             TokenKind::Tag => &["TAG", "TAG UNKNOWN", "KEYWORD", "KEYWORDS"],
             TokenKind::TagEnd => &["TAG END", "TAG", "TAG UNKNOWN"],
             TokenKind::Attribute => &["ATTRIBUTE", "ATTRIBUTE UNKNOWN"],
@@ -724,6 +735,7 @@ impl TokenKind {
             TokenKind::PerlVarInStringQr => &["VAR IN STRING QR"],
             TokenKind::PerlVarInRegex => &["VAR IN REGEX"],
             TokenKind::PerlVarInRegexSubstitution => &["VAR IN REGEX SUBSTITUTION"],
+            TokenKind::LineNum => &["LINENUM"],
             TokenKind::Label => &["LABEL"],
             TokenKind::HideSymbol => &["HIDE SYMBOL"],
             TokenKind::Command => &["COMMAND"],
@@ -1134,6 +1146,15 @@ pub enum ErlangQuoteState {
     Macro,
     /// Quoted record name (`#'…'`, `RECORD QUOTED`).
     Record,
+}
+
+/// Outer literal wrapping an SML `\ ... \` whitespace escape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CamlWhiteOuter {
+    /// Double-quoted string (`"..."`).
+    String,
+    /// Character literal (`#"..."`).
+    Char,
 }
 
 /// Tcl line state carried across lines (LexTCL `LineState` mask bits).
@@ -1683,6 +1704,14 @@ pub struct LexState {
     pub vb_multiline_string: bool,
     /// CoffeeScript: multi-line lexer and interpolation state.
     pub coffeescript: CoffeeScriptState,
+    /// Caml: open `(* ... *)` comment nesting depth (0 outside, 1 for the
+    /// outer comment, higher for nested comments).
+    pub caml_comment_depth: u32,
+    /// Caml: inside a multi-line OCaml string literal.
+    pub caml_in_string: bool,
+    /// Caml: SML `\ ... \` whitespace escape carried across lines, with the
+    /// outer literal kind whose style resumes after the closing `\`.
+    pub caml_sml_white: Option<CamlWhiteOuter>,
     /// Markdown: active fenced code block (` ``` ` / `~~~`), if any.
     pub markdown_fence: Option<MarkdownFenceState>,
     /// Markdown: active 4-space/tab indented code block carried across lines.
@@ -1847,6 +1876,9 @@ impl LexState {
         self.pascal_in_export = false;
         self.vb_multiline_string = false;
         self.coffeescript = CoffeeScriptState::default();
+        self.caml_comment_depth = 0;
+        self.caml_in_string = false;
+        self.caml_sml_white = None;
         self.markdown_fence = None;
         self.markdown_indented_code = false;
         self.markdown_html_tag = None;
@@ -1937,6 +1969,10 @@ pub enum LexerKind {
     /// Haskell: nested `{- -}` comments, pragmas, literals, keyword classes,
     /// module/import context styling, operators and CPP directives.
     Haskell,
+    /// Caml (OCaml / Standard ML): nested `(* ... *)` comments, strings,
+    /// character literals, tags, line directives, numbers, keyword classes
+    /// and operators.
+    Caml,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -2747,6 +2783,7 @@ impl Lexer {
             LexerKind::Pascal => self.tokenize_pascal(line, state),
             LexerKind::CoffeeScript => self.tokenize_coffeescript(line, state),
             LexerKind::Haskell => self.tokenize_haskell(line, state),
+            LexerKind::Caml => self.tokenize_caml(line, state),
             _ => self.tokenize_code(line, state),
         }
     }

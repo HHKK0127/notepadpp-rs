@@ -45,5 +45,6 @@ fn explicit_kind_checks() {
     assert_eq!(explicit_kind("pascal"), Some(LexerKind::Pascal));
     assert_eq!(explicit_kind("coffeescript"), Some(LexerKind::CoffeeScript));
     assert_eq!(explicit_kind("haskell"), Some(LexerKind::Haskell));
+    assert_eq!(explicit_kind("caml"), Some(LexerKind::Caml));
     assert_eq!(explicit_kind("cpp"), None);
 }

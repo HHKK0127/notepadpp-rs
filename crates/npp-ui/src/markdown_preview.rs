@@ -5368,9 +5368,11 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Operator2 => 0x808080,
         TokenKind::Continuation => 0x008000,
         TokenKind::Comment | TokenKind::CommentLine | TokenKind::CommentDoc => 0x008000,
+        TokenKind::CommentLineDoc => 0x008080,
         TokenKind::CommentLineBang => 0x008080,
         TokenKind::Function => 0x95004A,
         TokenKind::Tag | TokenKind::TagEnd => 0x0000FF,
+        TokenKind::TagName => 0x8080C0,
         TokenKind::Attribute | TokenKind::Important => 0xFF0000,
         TokenKind::Value
         | TokenKind::Pseudo
@@ -5413,6 +5415,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::PerlVarInRegex => 0x8080FF,
         TokenKind::PerlVarInRegexSubstitution => 0x8080C0,
         TokenKind::Label => 0xFF0000,
+        TokenKind::LineNum => 0x808080,
         TokenKind::HideSymbol => 0xFF00FF,
         TokenKind::Command => 0x0080FF,
         TokenKind::AfterLabel => 0x008000,
