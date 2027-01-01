@@ -46,6 +46,8 @@ pub enum TokenKind {
     Substyle(u8),
     /// A preprocessor directive (`#include`, `#define`, …).
     Preprocessor,
+    /// A secondary preprocessor directive (`PREPROCESSOR2`, Pascal `(*$...*)`).
+    Preprocessor2,
     /// Code inside an inactive conditional-compilation branch
     /// (Verilog `` `ifdef `` / `` `ifndef ``).
     Inactive,
@@ -63,6 +65,8 @@ pub enum TokenKind {
     PortConnect,
     /// A numeric literal.
     Number,
+    /// A hexadecimal number literal (`HEX NUMBER`, Pascal `$FF`).
+    HexNumber,
     /// A string literal.
     String,
     /// A long-bracket string literal (Lua `[[…]]` / `[=[…]=]`, `LITERAL STRING`).
@@ -77,6 +81,8 @@ pub enum TokenKind {
     EscapeSequence,
     /// An unterminated JSON string literal (`STRING EOL`).
     StringEol,
+    /// A triple-quoted multiline string literal (`MULTILINESTRING`).
+    MultiLineString,
     /// A MATLAB double-quoted string (`"..."`).
     DoubleQuoteString,
     /// A URI inside a JSON/JSON-LD string (`https://…`, `mailto:…`).
@@ -97,6 +103,8 @@ pub enum TokenKind {
     EscapeChar,
     /// A character literal.
     Char,
+    /// An inline assembler token (`ASM`, Pascal `asm ... end`).
+    Asm,
     /// An operator or delimiter.
     Operator,
     /// A User Defined Language delimiter group (`1`..=`8`, `DELIMITERS1`…).
@@ -546,12 +554,16 @@ impl TokenKind {
             // Out-of-range substyle values (the lexer only emits 1..=8).
             TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
             TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
+            TokenKind::Preprocessor2 => {
+                &["PREPROCESSOR2", "PREPROCESSOR", "PREPROCESSOR DIRECTIVE"]
+            }
             TokenKind::Inactive => &["INACTIVE"],
             TokenKind::PortInput => &["INPUT", "INSTRUCTION WORD", "KEYWORD"],
             TokenKind::PortOutput => &["OUTPUT", "INSTRUCTION WORD", "KEYWORD"],
             TokenKind::PortInout => &["INOUT", "INSTRUCTION WORD", "KEYWORD"],
             TokenKind::PortConnect => &["PORT CONNECT", "IDENTIFIER"],
             TokenKind::Number => &["NUMBER", "NUMBERS"],
+            TokenKind::HexNumber => &["HEX NUMBER", "HEXNUMBER", "NUMBER", "NUMBERS"],
             TokenKind::String => &[
                 "STRING",
                 "LITERAL STRING",
@@ -566,6 +578,7 @@ impl TokenKind {
             TokenKind::PropertyName => &["PROPERTY NAME"],
             TokenKind::EscapeSequence => &["ESCAPE SEQUENCE"],
             TokenKind::StringEol => &["STRING EOL"],
+            TokenKind::MultiLineString => &["MULTILINESTRING", "MULTI LINE STRING", "STRING"],
             TokenKind::DoubleQuoteString => &["DOUBLE QUOTE STRING", "STRING"],
             TokenKind::Uri => &["URI"],
             TokenKind::CompactIri => &["COMPACT IRI"],
@@ -576,6 +589,7 @@ impl TokenKind {
             TokenKind::Date => &["DATE"],
             TokenKind::EscapeChar => &["ESCAPE CHAR"],
             TokenKind::Char => &["CHARACTER", "CHAR", "STRING", "SINGLE STRING", "STRING SQ"],
+            TokenKind::Asm => &["ASM", "INSTRUCTION WORD", "KEYWORD"],
             TokenKind::Operator => &["OPERATOR", "OPERATORS", "DELIMITER", "SYMBOLS"],
             TokenKind::Delimiter(1) => &["DELIMITERS1", "STRING", "CHARACTER"],
             TokenKind::Delimiter(2) => &["DELIMITERS2", "STRING", "CHARACTER"],
@@ -1133,6 +1147,25 @@ pub enum SqlLineState {
     DollarQuote(String),
 }
 
+/// Pascal multi-line state carried across lines (`LexPascal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PascalLineState {
+    /// Normal code line (not inside a block comment, directive or string).
+    #[default]
+    Default,
+    /// Inside a `{ ... }` block comment (`SCE_PAS_COMMENT`).
+    Comment,
+    /// Inside a `(* ... *)` block comment (`SCE_PAS_COMMENT2`).
+    Comment2,
+    /// Inside a `{$ ... }` preprocessor directive (`SCE_PAS_PREPROCESSOR`).
+    Preprocessor,
+    /// Inside a `(*$ ... *)` preprocessor directive (`SCE_PAS_PREPROCESSOR2`).
+    Preprocessor2,
+    /// Inside a triple-quoted multiline string (`SCE_PAS_MULTILINESTRING`);
+    /// holds the number of opening quotes that must appear on the closing line.
+    MultiLineString(usize),
+}
+
 /// Active Markdown fenced code block (` ``` ` / `~~~`) carried across lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkdownFenceState {
@@ -1521,6 +1554,17 @@ pub struct LexState {
     /// SQL: multi-line comment/string/quoted-identifier state carried across
     /// lines (`LexSQL`).
     pub sql_line_state: SqlLineState,
+    /// Pascal: multi-line comment/directive/string state carried across lines
+    /// (`LexPascal`).
+    pub pascal_line_state: PascalLineState,
+    /// Pascal: inside an `asm ... end` block (`stateInAsm`).
+    pub pascal_in_asm: bool,
+    /// Pascal: inside a `property` declaration with smart highlighting
+    /// (`stateInProperty`).
+    pub pascal_in_property: bool,
+    /// Pascal: inside an `exports` clause with smart highlighting
+    /// (`stateInExport`).
+    pub pascal_in_export: bool,
     /// VB: inside a multi-line string carried across lines
     /// (`lexer.vb.strings.multiline`).
     pub vb_multiline_string: bool,
@@ -1681,6 +1725,10 @@ impl LexState {
         self.verilog_pp_continuation = false;
         self.verilog_port_style = VerilogPortStyle::Other;
         self.sql_line_state = SqlLineState::Default;
+        self.pascal_line_state = PascalLineState::Default;
+        self.pascal_in_asm = false;
+        self.pascal_in_property = false;
+        self.pascal_in_export = false;
         self.vb_multiline_string = false;
         self.markdown_fence = None;
         self.markdown_indented_code = false;
@@ -1762,6 +1810,10 @@ pub enum LexerKind {
     /// SQL: `--` / `/* */` comments, quoted strings/identifiers, `q'...'`
     /// and dollar-quoted strings, numbers, keyword classes and operators.
     Sql,
+    /// Pascal: `{ ... }` / `(* ... *)` / `//` comments, `{$...}`/`(*$...*)`
+    /// directives, strings, characters, numbers, keywords, inline assembly
+    /// and smart property/export highlighting (`LexPascal`).
+    Pascal,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -1800,6 +1852,20 @@ pub fn set_vb_multiline_strings(enabled: bool) {
 
 fn vb_multiline_strings_enabled() -> bool {
     VB_MULTILINE_STRINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PASCAL_SMART_HIGHLIGHTING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Configure context-sensitive Pascal keyword highlighting for `property`
+/// declarations and `exports` clauses
+/// (`lexer.pascal.smart.highlighting`, upstream default on).
+pub fn set_pascal_smart_highlighting(enabled: bool) {
+    PASCAL_SMART_HIGHLIGHTING.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn pascal_smart_highlighting_enabled() -> bool {
+    PASCAL_SMART_HIGHLIGHTING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 // Verilog preprocessor tracking/updating previously ran unconditionally.
@@ -2104,6 +2170,9 @@ pub struct Lexer {
     sql_backslash_escape: bool,
     /// Whether VB strings continue across line ends (`lexer.vb.strings.multiline`).
     vb_multiline_strings: bool,
+    /// Whether Pascal property/export keywords use contextual highlighting
+    /// (`lexer.pascal.smart.highlighting`).
+    pascal_smart_highlighting: bool,
     /// Whether Rust lifetimes (`'a`) are recognised (`rust`).
     rust_lifetime: bool,
     /// Whether Rust raw strings (`r"…"`, `r#"…"#`) are recognised (`rust`).
@@ -2193,7 +2262,7 @@ impl Lexer {
     fn build(language: Language, kind: LexerKind, allow_embedded: bool) -> Option<Lexer> {
         let case_ignored = matches!(
             language.name(),
-            "php" | "batch" | "vb" | "fortran" | "fortran77" | "vhdl" | "sql"
+            "php" | "batch" | "vb" | "fortran" | "fortran77" | "vhdl" | "sql" | "pascal"
         );
         let mut keywords = HashSet::new();
         let mut keywords2 = HashSet::new();
@@ -2307,6 +2376,7 @@ impl Lexer {
             sql_dollar: language.name().starts_with("sql") || language.name() == "mssql",
             sql_backslash_escape: sql_backslash_escape_enabled(),
             vb_multiline_strings: vb_multiline_strings_enabled(),
+            pascal_smart_highlighting: pascal_smart_highlighting_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
             rust_macro: language.name() == "rust",
@@ -2490,6 +2560,7 @@ impl Lexer {
             sql_dollar: false,
             sql_backslash_escape: true,
             vb_multiline_strings: false,
+            pascal_smart_highlighting: false,
             rust_lifetime: false,
             rust_raw_string: false,
             rust_macro: false,
@@ -2550,6 +2621,7 @@ impl Lexer {
             LexerKind::Tcl => self.tokenize_tcl(line, state),
             LexerKind::Verilog => self.tokenize_verilog(line, state),
             LexerKind::Sql => self.tokenize_sql(line, state),
+            LexerKind::Pascal => self.tokenize_pascal(line, state),
             _ => self.tokenize_code(line, state),
         }
     }

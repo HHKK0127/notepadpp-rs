@@ -5324,13 +5324,16 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::Type7
         | TokenKind::Type8 => 0x8000FF,
         TokenKind::Preprocessor => 0x804000,
+        TokenKind::Preprocessor2 => 0x804000,
         TokenKind::Number => 0xFF8000,
+        TokenKind::HexNumber => 0xFF8000,
         TokenKind::String
         | TokenKind::LiteralString
         | TokenKind::String2
         | TokenKind::DoubleQuoteString
         | TokenKind::Char
         | TokenKind::Regex
+        | TokenKind::MultiLineString
         | TokenKind::TripleSingle
         | TokenKind::TripleDouble
         | TokenKind::FStringSingle
@@ -5355,6 +5358,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::Date => 0x00FF00,
         TokenKind::ClassName | TokenKind::DefName | TokenKind::Decorator => 0x95004A,
         TokenKind::Operator => 0x000080,
+        TokenKind::Asm => 0x000000,
         TokenKind::Delimiter(_) => 0x808080,
         TokenKind::QOperator => 0x808080,
         TokenKind::SqlPlus => 0x0000FF,

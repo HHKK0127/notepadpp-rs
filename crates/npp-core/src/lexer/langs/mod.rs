@@ -43,6 +43,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("tcl", LexerKind::Tcl),
     ("verilog", LexerKind::Verilog),
     ("sql", LexerKind::Sql),
+    ("pascal", LexerKind::Pascal),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -92,6 +93,7 @@ mod makefile;
 mod markdown;
 mod markup;
 mod matlab;
+mod pascal;
 mod powershell;
 mod props;
 mod sql;

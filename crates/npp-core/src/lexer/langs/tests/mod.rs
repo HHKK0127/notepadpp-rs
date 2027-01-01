@@ -42,6 +42,7 @@ mod makefile;
 mod markdown;
 mod markup;
 mod matlab;
+mod pascal;
 mod perl;
 mod php;
 mod powershell;
