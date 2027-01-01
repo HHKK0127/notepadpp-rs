@@ -139,14 +139,58 @@ pub fn palette() -> &'static Palette {
     if is_dark() { &DARK } else { &LIGHT }
 }
 
-/// Brighten dark syntax colours so they stay readable on the dark editor
-/// background, keeping hue and chroma (Oklab lightness). Light-theme colours
-/// are returned unchanged.
-pub fn adapt_syntax_color(color: u32) -> u32 {
-    if !is_dark() {
+/// Relative luminance (WCAG) of a packed `0xRRGGBB` colour.
+fn relative_luminance(color: u32) -> f32 {
+    let channel = |shift: u32| {
+        let c = ((color >> shift) & 0xFF) as f32 / 255.0;
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// Page background/foreground from a style theme's `<GlobalStyles>`
+/// `Default Style`, falling back to the active UI palette.
+fn theme_page_colors(table: &npp_core::StyleTable, fallback: &Palette) -> Option<(u32, u32)> {
+    let style = table.global("Default Style")?;
+    if style.bg_color.is_none() && style.fg_color.is_none() {
+        return None;
+    }
+    Some((
+        style.bg_color.unwrap_or(fallback.editor_bg),
+        style.fg_color.unwrap_or(fallback.editor_fg),
+    ))
+}
+
+fn active_syntax_page_colors() -> Option<(u32, u32)> {
+    if npp_core::active_theme_name() == npp_core::style::DEFAULT_THEME_NAME {
+        return None;
+    }
+    theme_page_colors(npp_core::StyleTable::active(), palette())
+}
+
+/// Whether the active syntax background is dark. This follows the active
+/// syntax theme even when the UI palette uses the opposite mode.
+pub fn syntax_is_dark() -> bool {
+    relative_luminance(editor_bg()) < 0.5
+}
+
+/// Adapt a syntax foreground to `background` without touching global state.
+fn adapt_syntax_foreground_on(color: u32, background: u32) -> u32 {
+    if relative_luminance(background) >= 0.5 {
         return color;
     }
     crate::oklab::lighten(color, 0.72)
+}
+
+/// Brighten dark syntax colours so they stay readable on the dark editor
+/// background, keeping hue and chroma (Oklab lightness). Light-background
+/// colours are returned unchanged.
+pub fn adapt_syntax_color(color: u32) -> u32 {
+    adapt_syntax_foreground_on(color, editor_bg())
 }
 
 /// Maximum Oklab lightness of an explicit syntax background in dark mode.
@@ -168,7 +212,7 @@ const DARK_SYNTAX_FG_ON_BG_LIGHTNESS: f32 = 0.85;
 /// `FEFDE0`) are darkened while keeping their hue and chroma, so foreground
 /// colours adapted by [`adapt_syntax_color_on_background`] remain readable.
 pub fn adapt_syntax_background_color(color: u32) -> u32 {
-    if !is_dark() {
+    if !syntax_is_dark() {
         return color;
     }
     crate::oklab::darken(color, DARK_SYNTAX_BG_MAX_LIGHTNESS)
@@ -178,17 +222,25 @@ pub fn adapt_syntax_background_color(color: u32) -> u32 {
 /// background in dark mode, preserving hue and chroma. Light-theme colours
 /// are returned unchanged.
 pub fn adapt_syntax_color_on_background(color: u32) -> u32 {
-    if !is_dark() {
+    if !syntax_is_dark() {
         return color;
     }
     crate::oklab::lighten(color, DARK_SYNTAX_FG_ON_BG_LIGHTNESS)
 }
 
+/// Editor page background: the active syntax theme's `Default Style` when a
+/// named theme is selected, otherwise the active UI palette.
 pub fn editor_bg() -> u32 {
-    palette().editor_bg
+    active_syntax_page_colors()
+        .map(|(bg, _)| bg)
+        .unwrap_or_else(|| palette().editor_bg)
 }
+
+/// Editor default foreground, matching [`editor_bg`].
 pub fn editor_fg() -> u32 {
-    palette().editor_fg
+    active_syntax_page_colors()
+        .map(|(_, fg)| fg)
+        .unwrap_or_else(|| palette().editor_fg)
 }
 pub fn active_line() -> u32 {
     palette().active_line
@@ -375,6 +427,35 @@ mod tests {
         let (la, lb) = (relative_luminance(a), relative_luminance(b));
         let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
         (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn syntax_theme_page_colors_drive_editor_background() {
+        let monokai = npp_core::load_theme("Monokai");
+        let (bg, fg) = theme_page_colors(&monokai, &LIGHT).expect("Monokai Default Style");
+        assert_eq!(bg, 0x272822);
+        assert_eq!(fg, 0xF8F8F2);
+        // A dark syntax theme stays readable with the light UI palette.
+        assert!(contrast_ratio(fg, bg) > 10.0);
+        assert!(relative_luminance(bg) < 0.5);
+
+        let solarized_light = npp_core::load_theme("Solarized-light");
+        let (bg, fg) =
+            theme_page_colors(&solarized_light, &DARK).expect("Solarized-light Default Style");
+        assert_eq!(bg, 0xFDF6E3);
+        assert_eq!(fg, 0x657B83);
+        // A light syntax theme must not be darkened just because the UI is dark.
+        let adapted = adapt_syntax_foreground_on(fg, bg);
+        assert_eq!(adapted, fg);
+        assert!(contrast_ratio(adapted, bg) > 4.0);
+        assert!(relative_luminance(bg) >= 0.5);
+
+        // Monokai colours are adapted against its own dark page background.
+        let monokai_comment = 0x75715E;
+        let adapted_comment = adapt_syntax_foreground_on(monokai_comment, 0x272822);
+        assert!(
+            contrast_ratio(adapted_comment, 0x272822) > contrast_ratio(monokai_comment, 0x272822)
+        );
     }
 
     #[test]

@@ -708,8 +708,13 @@
   テーマ選択を置き、選択時に全タブを `set_style_overrides` で再描画・revision bump し、
   Markdown プレビューと印刷にも反映する。選択は `config.json` の `style_theme` に保存し、
   起動時に適用する（上流はテーマを `themes/*.xml` / `stylers.xml` 経由で選び、保存先も
-  設定モデルが異なる。UI 配色のライト/ダーク切替 `config.json` の `theme` は構文テーマとは
-  独立で、上流の `darkModeTheme` 連動は行わない）
+  設定モデルが異なる。`style_theme` は JSON 専用で `config.xml` には対応要素がなく、
+  XML 往復では `Default` に戻る）。名前付きテーマ選択時はその `<GlobalStyles>` の
+  `Default Style` の背景色・前景色をエディター・Markdown プレビュー・印刷のページ色に使い、
+  構文色の明度補正も UI のライト/ダークではなく実際の構文背景の輝度に従う（暗色テーマ ×
+  ライト UI、明色テーマ × ダーク UI でもコントラストを保つ）。`Default` テーマは従来どおり
+  UI 配色のライト/ダークに追従する。UI 配色のライト/ダーク切替 `config.json` の `theme` は
+  構文テーマとは独立で、上流の `darkModeTheme` 連動は行わない
 - 埋め込み <style> / <script> / <?php ?> は専用 CSS / JavaScript / PHP レクサーで
   トークン化し、CSS のセレクタ・宣言・値・複数行ブロックコメント・複数行文字列と、
   JS のキーワード・テンプレート文字列・正規表現・複数行文字列/コメント、PHP の

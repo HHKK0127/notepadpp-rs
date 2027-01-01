@@ -17,6 +17,9 @@
 //!
 //! The editor font lives in `stylers.xml` (`<GlobalStyles>`) in Notepad++, so
 //! `font_name` / `font_size` are only persisted in the native JSON for now.
+//! Likewise, `style_theme` (the bundled syntax theme name) is stored only in
+//! the native JSON; `config.xml` has no equivalent, so XML round-trips reset it
+//! to `Default`.
 
 use std::fs;
 use std::io;
@@ -2566,6 +2569,9 @@ mod tests {
         assert!(json.contains("\"style_theme\":\"Monokai\""));
         let round: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(round.style_theme, "Monokai");
+        // `style_theme` is JSON-only; config.xml round-trips reset it to Default.
+        let xml = chosen.to_xml();
+        assert_eq!(Config::from_xml(&xml).style_theme, "Default");
     }
 
     #[test]

@@ -1,3 +1,4 @@
-# Upstream theme XML files are bundled verbatim, including their CRLF headers
-# and the original author indentation in license comments.
-crates/npp-core/assets/themes/*.xml whitespace=cr-at-eol,-space-before-tab
+# Upstream theme XML files are bundled verbatim (21 CRLF files and
+# DarkModeDefault.xml with LF). Disable end-of-line conversion so checkouts on
+# every platform keep the original bytes and license headers.
+crates/npp-core/assets/themes/*.xml -text whitespace=cr-at-eol,-space-before-tab

@@ -92,16 +92,23 @@ impl NotepadApp {
     pub(super) fn select_style_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
         let active = npp_core::set_active_theme(theme);
         self.config.style_theme = active.to_string();
-        let _ = self.config.save();
+        let saved = self.config.save();
+        // A new theme changes the style list, so any selected row / colour
+        // input from the previous theme would be stale.
+        self.style_selected = None;
+        self.style_bold = false;
+        self.style_italic = false;
+        self.style_color_input
+            .update(cx, |input, cx| input.set_value(String::new(), cx));
         let overrides = self.style_overrides.clone();
         for tab in &self.tabs {
             tab.view
                 .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
         }
-        if let Some(index) = self.style_selected {
-            self.select_style(index, cx);
-        }
-        self.status_message = Some(loc_format(self.loc.get("status.theme_updated"), &[active]));
+        self.status_message = Some(match saved {
+            Ok(()) => loc_format(self.loc.get("status.theme_updated"), &[active]),
+            Err(err) => loc_format(self.loc.get("status.save_failed"), &[&err.to_string()]),
+        });
         cx.notify();
     }
 
@@ -161,16 +168,16 @@ impl NotepadApp {
             fg,
             font_style,
         );
-        let _ = npp_core::save_user_styles(&self.style_overrides);
+        let saved = npp_core::save_user_styles(&self.style_overrides);
         let overrides = self.style_overrides.clone();
         for tab in &self.tabs {
             tab.view
                 .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
         }
-        self.status_message = Some(loc_format(
-            self.loc.get("status.style_updated"),
-            &[&style.name],
-        ));
+        self.status_message = Some(match saved {
+            Ok(()) => loc_format(self.loc.get("status.style_updated"), &[&style.name]),
+            Err(err) => loc_format(self.loc.get("status.save_failed"), &[&err.to_string()]),
+        });
         cx.notify();
     }
 

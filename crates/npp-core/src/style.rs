@@ -814,6 +814,59 @@ mod tests {
         );
     }
 
+    struct ActiveThemeReset;
+
+    impl Drop for ActiveThemeReset {
+        fn drop(&mut self) {
+            set_active_theme(DEFAULT_THEME_NAME);
+        }
+    }
+
+    #[test]
+    fn active_theme_switches_and_unknown_names_fall_back() {
+        static THEME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = THEME_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ActiveThemeReset;
+        assert_eq!(active_theme_name(), DEFAULT_THEME_NAME);
+        assert_eq!(set_active_theme("Monokai"), "Monokai");
+        assert_eq!(active_theme_name(), "Monokai");
+        let cpp = StyleTable::active().lexer("cpp").unwrap();
+        assert_eq!(
+            cpp.default_style().unwrap().bg_color,
+            Some(0x272822),
+            "active() must expose the selected theme"
+        );
+        // User overrides apply on top of the active theme.
+        let mut cpp = cpp.clone();
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "DEFAULT".to_string(),
+            StyleOverride {
+                fg_color: Some(0x112233),
+                bg_color: None,
+                font_style: None,
+            },
+        );
+        cpp.apply_overrides(&overrides);
+        assert_eq!(cpp.default_style().unwrap().fg_color, Some(0x112233));
+        assert_eq!(cpp.default_style().unwrap().bg_color, Some(0x272822));
+        assert_eq!(
+            cpp.style_by_name("STRING").unwrap().fg_color,
+            Some(0xE6DB74)
+        );
+        assert_eq!(set_active_theme("No Such Theme"), DEFAULT_THEME_NAME);
+        assert_eq!(active_theme_name(), DEFAULT_THEME_NAME);
+        assert_eq!(
+            StyleTable::active()
+                .lexer("cpp")
+                .unwrap()
+                .default_style()
+                .unwrap()
+                .bg_color,
+            Some(0xFFFFFF)
+        );
+    }
+
     #[test]
     fn parser_reads_non_empty_words_style_elements() {
         // Bundled themes such as Monokai include
