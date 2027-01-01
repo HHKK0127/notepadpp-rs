@@ -1776,9 +1776,10 @@ impl CffCharstringState {
 /// Static Type 2 charstring interpreter used to prove that replacing unused
 /// charstrings with `endchar` cannot affect used glyphs. Subroutines are
 /// followed with their real bias and hint state; `endchar` is accepted only
-/// with zero or one operand (no deprecated `seac` composition), and any
-/// unresolved/recursive call, unknown escaped operator, overlong hint mask or
-/// malformed instruction rejects the whole subset.
+/// with zero or one operand (no deprecated `seac` composition), flex operators
+/// require their exact operand count, and any unresolved/recursive call,
+/// unknown escaped operator, overlong hint mask or malformed instruction
+/// rejects the whole subset.
 struct CffCharstringChecker<'a> {
     data: &'a [u8],
     local_subrs: &'a [(usize, usize)],
@@ -1976,6 +1977,15 @@ impl CffCharstringChecker<'_> {
                 }
             }
             34..=37 => {
+                let required = match op {
+                    34 => 7,  // hflex: dx1 dx2 dy2 dx3 dx4 dx5 dx6
+                    35 => 13, // flex: dx1 dy1 ... dx6 dy6 fd
+                    36 => 9,  // hflex1: dx1 dy1 dx2 dy2 dx3 dx4 dx5 dy5 dx6
+                    _ => 11,  // flex1: dx1 dy1 ... dx5 dy5 d6
+                };
+                if state.stack.len() != required {
+                    return None;
+                }
                 state.width_consumed = true;
                 state.stack.clear();
             }
@@ -8197,8 +8207,10 @@ mod tests {
         used.extend_from_slice(&[19, 0x80]); // hintmask (1 mask byte)
         used.extend_from_slice(&[32, 10]); // callsubr 0 (bias 107)
         used.extend_from_slice(&[33, 10]); // callsubr 1
-        used.extend_from_slice(&[139; 13]);
-        used.extend_from_slice(&[12, 35]); // flex
+        for (op, operands) in [(34u8, 7usize), (35, 13), (36, 9), (37, 11)] {
+            used.resize(used.len() + operands, 139);
+            used.extend_from_slice(&[12, op]); // hflex/flex/hflex1/flex1
+        }
         used.extend_from_slice(&[32, 29]); // callgsubr 0
         used.push(14);
         let cff = test_cff1_table_with(
@@ -8265,7 +8277,7 @@ mod tests {
     #[test]
     fn cff_subset_rejects_unsafe_name_keyed_charstrings_but_keeps_cid() {
         type CharstringCase = (Vec<u8>, Option<Vec<Vec<u8>>>);
-        let unsafe_cases: Vec<CharstringCase> = vec![
+        let mut unsafe_cases: Vec<CharstringCase> = vec![
             // Direct seac: four or five endchar operands.
             (vec![139, 139, 139, 139, 14], None),
             (vec![139, 139, 139, 139, 139, 14], None),
@@ -8286,6 +8298,20 @@ mod tests {
             (vec![139, 14, 139], None),
             (vec![139, 28, 0], None),
         ];
+        for (op, operands) in [(34u8, 7usize), (35, 13), (36, 9), (37, 11)] {
+            // Too few operands for the flex variant.
+            let mut short = vec![139u8; operands - 1];
+            short.extend_from_slice(&[12, op, 14]);
+            unsafe_cases.push((short, None));
+            // Extra operands left below the flex arguments.
+            let mut excess = vec![139u8; operands + 4];
+            excess.extend_from_slice(&[12, op, 14]);
+            unsafe_cases.push((excess, None));
+            // Missing explicit endchar after a complete flex operator.
+            let mut implicit_endchar = vec![139u8; operands];
+            implicit_endchar.extend_from_slice(&[12, op]);
+            unsafe_cases.push((implicit_endchar, None));
+        }
         for (charstring, local_subrs) in unsafe_cases {
             let cff = test_cff1_table_with(
                 3,
