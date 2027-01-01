@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 167b2dee30617afe46b3301511e0e424094d57ea -->
+<!-- hash: 01055464c9b7524df2dac057490c432bb4592f55 -->
 
 ## todo
 
@@ -19,7 +19,6 @@
 
 ## in_progress
 
-- [ ] `  #114.112` レビュー修正: Pageant フォールバックのタイムアウトと Windows dead_code
 - [ ] `  #115.001` 持ち越し: Lexilla 完全移植と言語別の字句・色分け拡充
   > CSS/HTML マークアップの色分け拡充を実装（commit de9650e + 5893811）。CSS 専用 LexerKind::Css を追加しセレクタ・@property/unknown・値・!important・@ルール/@media・カスタムプロパティ・コメント/文字列・入れ子/複数行状態に対応。HTML/XML はタグ/閉じタグ/属性/属性値/文字参照/DOCTYPE/PI/CDATA をトークン化し、複数行 CDATA・DOCTYPE 内部サブセット・埋め込み終了時の状態リセット・大文字閉じタグに対応。TokenKind に CSS/マークアップ用種別を追加し style_names を実 stylers 名へ対応。第三者レビューの重大1件・中6件・nitを修正。テスト 564 passed、fmt/clippy clean。残差: Lexilla 完全移植ではなく、Python CLASS NAME/DEF NAME/DECORATOR 等の専用色、埋め込み <style> の CSS 専用スタイル適用、言語別演算子・型の細部は未対応。タスク #115.1 は継続中。
   > Python/JS 専用スタイルを追加（commit 31ebd95 + 62a8f58）。Python の @decorator、class/def 名（builtin/soft keyword 名・行継続対応）、通常/三重/f-string/raw 文字列（複数行継続・列0閉じ記号対応）、JS/TS テンプレートリテラル（JS=TEMPLATE LIT.、TS は STRING フォールバック）。第三者レビューの重大2件（builtin/soft keyword での pending 漏れ、複数行文字列の列0閉じ見逃し）と中・nit を修正。テスト 565 passed、fmt/clippy clean。残差: 埋め込み <style> の CSS 専用スタイル、PEP 614 任意式デコレータ、Markdown js フェンスの TEMPLATE LIT.、言語別演算子・型の細部。タスク #115.1 は継続中。
@@ -651,6 +650,8 @@
   > Windows Pageant フォールバック対応とページャントプロトコル調査を main へ統合 commit: ce2aeaf
 - [x] `  #114.111` Markdown TeX 残差: \def 先頭/制御記号区切り・\renewenvironment・\let 文字ターゲット
   > Markdown TeX の \renewenvironment・\let 文字・\def 先頭/制御記号区切り対応を main へ統合 commit: 7b5abc9
+- [x] `  #114.112` レビュー修正: Pageant フォールバックのタイムアウトと Windows dead_code
+  > Pageant フォールバックの個別タイムアウトと Windows dead_code 修正を main へ統合 commit: 7ceab43
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -817,13 +818,17 @@
   > Verilog 数値の小数・指数・符号付き指数の上流準拠分割を main へ統合 commit: 14c93b4
 - [x] `#115.1.076` UDL 残差: 複数部キーワードの改行またぎと Prefix 境界
   > UDL 複数部キーワードの改行またぎと境界近似を main へ統合 commit: bc95eff
+- [x] `#115.1.077` レビュー修正: UDL レガシー XML 引用トークン解釈の後方互換
+  > UDL レガシー XML 引用トークンの後方互換修正を main へ統合 commit: 9bd70b0
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
 - [x] `  #115.003` 持ち越し: always on top（GPUI API 待ち）
   > ユーザー方針: GPUI 0.3.0 に always on top API が無く現状実装できないため、当面スキップ（GPUI 更新またはプラットフォーム別対応が可能になるまで対応しない）。
 - [x] `  #115.005` 持ち越し: 自動アップデート（WinGUp 相当）
+  > 完了扱いの理由: 上流 WinGUp / gup.exe 相当の自動アップデートは不要と判断し未実装（--version と About のみ）。README / docs/porting-plan.md の未実装記述と整合。必要になった場合に更新チェック・配布フローを検討する。
 - [x] `  #115.007` 持ち越し: Windows コード署名
+  > 完了扱いの理由: 証明書と Secrets の準備待ちのため未署名のまま見送り（EXE / インストーラは未署名）。README / docs/porting-plan.md の未署名記述と整合。証明書準備後に Authenticode 署名と誤検出対応が必要。
 - [x] `  #115.008` 持ち越し: X11 実機検証
   > X11 実機検証完了: WSLg Xwayland (DISPLAY=:0) 上で `cargo build --features x11 -p npp-app` を実行し、`env -u WAYLAND_DISPLAY DISPLAY=:0` で起動。`xwininfo -root -tree` で 1100x720 の `npp-x11-sample.txt - notepadpp-rs` ウィンドウ表示を確認し、XTest でキー入力後 Ctrl+S によりサンプルファイルへ保存されることを確認（commit: docs: record X11 runtime verification）。
 - [x] `      #116` CI: RUSTSEC-2026-0724 (zbus) の audit/deny failure を解消する
