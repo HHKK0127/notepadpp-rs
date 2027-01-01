@@ -1345,6 +1345,51 @@ fn udl_multipart_keywords_preserve_frames_and_delimiters() {
 }
 
 #[test]
+fn udl_multipart_pending_clears_on_eol_frame_transition() {
+    let xml = r#"<NotepadPlus><UserLang name="EolPending" ext="eop">
+            <KeywordLists>
+                <Keywords name="Delimiters">03((EOL &lt;)) 05&gt;</Keywords>
+                <Keywords name="Keywords1">"else if"</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    let (_, state) = lexer.tokenize_line("else", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+    assert!(state.udl_multipart_pending.is_none());
+    let (tokens, _) = lexer.tokenize_line("if", state);
+    assert!(
+        !tokens.iter().any(|t| t.kind == TokenKind::Keyword),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_multipart_pending_clears_when_line_comment_ends() {
+    let xml = r#"<NotepadPlus><UserLang name="LineCommentMulti" ext="lcm">
+            <KeywordLists>
+                <Keywords name="Comments">00# 01\ 02!</Keywords>
+                <Keywords name="Keywords1">"else if"</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    // A line comment that ends at EOL clears the pending multi-part keyword.
+    let (_, state) = lexer.tokenize_line("else", LexState::default());
+    assert!(state.udl_multipart_pending.is_some());
+    let (_, state) = lexer.tokenize_line("#note", state);
+    assert!(state.udl_multipart_pending.is_none());
+    assert!(
+        !state
+            .udl_frames
+            .iter()
+            .any(|f| matches!(f, UdlNestedFrame::LineComment))
+    );
+}
+
+#[test]
 fn udl_multipart_keyword_followup_boundary_matches_upstream() {
     let xml = r#"<NotepadPlus><UserLang name="Boundary" ext="bnd">
             <Settings><Global caseIgnored="no" /></Settings>

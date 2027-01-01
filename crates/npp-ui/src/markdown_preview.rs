@@ -6569,6 +6569,8 @@ mod tests {
             r"\def\foo#1}{bar}",
             r"\def\foo#1{bar#0}\foo{x}",
             r"\def\foo#1{bar#2}\foo{x}",
+            r"\def\foo x{bar}\foo y",
+            r"\def\foo x{bar}\foo",
         ] {
             assert_eq!(expand_math_macros(input), None, "input: {input}");
         }
