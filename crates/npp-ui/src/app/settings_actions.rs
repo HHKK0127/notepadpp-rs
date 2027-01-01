@@ -35,6 +35,7 @@ impl NotepadApp {
         self.settings_search_custom_input
             .update(cx, |input, cx| input.set_value(search, cx));
         self.settings_picker = SettingsPicker::None;
+        self.settings_category = SettingsCategory::General;
         self.settings_open = true;
         self.status_menu = None;
         cx.notify();

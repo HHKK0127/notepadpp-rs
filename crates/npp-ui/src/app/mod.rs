@@ -31,6 +31,7 @@ mod remote_panel;
 mod search_actions;
 mod settings_actions;
 mod settings_dialog;
+use settings_dialog::SettingsCategory;
 pub(crate) mod shell_open;
 mod status_bar;
 mod style_dialog;
@@ -223,6 +224,8 @@ pub struct NotepadApp {
     settings_cloud_path_input: gpui::Entity<TextInput>,
     settings_search_custom_input: gpui::Entity<TextInput>,
     settings_picker: SettingsPicker,
+    /// Category selected in the settings dialog sidebar.
+    settings_category: SettingsCategory,
     /// Language whose indentation override is edited in Preferences.
     settings_indent_language: String,
     /// Language whose Language-menu visibility is edited in Preferences.
@@ -527,6 +530,7 @@ impl NotepadApp {
             settings_search_custom_input: cx
                 .new(|cx| TextInput::new(loc.get("placeholder.search_url").to_string(), cx)),
             settings_picker: SettingsPicker::None,
+            settings_category: SettingsCategory::General,
             settings_indent_language: "normal".to_string(),
             settings_excluded_language: "normal".to_string(),
             outline_open: false,

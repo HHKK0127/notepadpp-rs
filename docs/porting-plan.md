@@ -88,7 +88,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 残差: Lexilla の完全移植ではなく行単位トークナイザ（M14 で正規表現リテラル・複雑な字句・埋め込み言語・ヒアドキュメント等、M39 で CSS 専用トークナイザ・HTML/XML のタグ/属性/エンティティ色分け・キーワードクラス解決・Rust LIFETIME/MACRO・bash PARAM/SCALAR/HERE DELIM/HERE Q・Perl 変数/文字列補間・Perl 旧式パッケージ区切り・Perl 2部構成リテラルのデリミタ間コメント・Perl 同一行複数ヒアドキュメント・bash 複数行展開/複数 heredoc/文字列・heredoc 内補間・展開内外バッククォートコメント・YAML/JSON/TOML/Makefile/Batch/CMake/Properties・INI/PowerShell/Diff/VB 専用レクサー・印刷/Markdown の背景色描画を拡充済み。残るのはその他言語固有の細部、その他の専用レクサー状態、Diff の styles 7〜11 色分け、印刷 PDF の未収録グリフ/CJK フォールバック時の幅が実際の Type0 個別グリフ幅ではなく決定的な近似幅（Times AFM・幅クラス）であること、CFF1 は限定サブセット（未使用 charstring の endchar 置換と Top DICT の Encoding（op 16）除去で、サブルーチンは保持し、name-keyed は subr/hintmask/escaped operator を静的検証できれば保持し（flex 系はオペランド数一致時）、`seac` や未解決参照・非縮小は全体埋め込み）のため残差のサイズ増が残ること、CFF2・可変 CFF はフォールバックすることなど）。折りたたみは言語別 fold パスを移植しない意図的な差分で、全言語共通のインデント方式（`docs/upstream-deviations.md`「折りたたみ（fold）方針」）
 
 ### M5: エディタ UI の拡張（完了）
-- 設定ダイアログ（`preferenceDlg.cpp`）: タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
+- 設定ダイアログ（`preferenceDlg.cpp`）: 左カテゴリ一覧 + 右ページ構成（`section.*` ラベルの 20 カテゴリ、初期選択 General）で、タブ幅・スペース・自動インデント・行番号表示・フォント・既定 EOL / 文字コード / 言語・エンコーディング検出・セッション記憶・最近使ったファイル数を `npp-core::config` へ保存。Apply で全タブへ反映し、`EditorView` の行番号表示を切り替える
 - 分割ビュー（`ScintillaCtrls.cpp`）: Ctrl+\ で 2 ペイン。クリックでフォーカスを切り替え、ペインごとに独立したアクティブタブ・スクロール・キャレットを保持
 - 関数リスト / アウトライン（`functionList`）: Ctrl+Shift+O。`npp-core::outline` が言語別ルールで関数・クラス・見出しを抽出し、`version` / `language` でキャッシュ。クリックで該当行へ移動（M10 で 17 種の言語ルールへ拡充）
 - カラムエディタ: Alt+C。`npp-editor::insert_column` で選択行の同一カラムに文字列を挿入し、`\i` で連番（開始値・増分を指定）

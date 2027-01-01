@@ -164,6 +164,16 @@
 - Cloud & Link: クリック可能リンク・下線・フルボックス・URI スキーム設定
 - Search Engine: DuckDuckGo/Google/Yahoo!/Stack Overflow/カスタム設定
 - 上記ページの config.xml 相互変換
+- Preferences の画面構成: 左カテゴリ一覧 + 右ページ（選択中カテゴリのみを縦スクロール
+  表示）で、上流 Preferences の左カテゴリ一覧 + 右ページに合わせる。カテゴリは上流の
+  流れに近い 20 件の順序（General / Editing / Display / Indentation /
+  Indentation per language / Tab Bar / Margins/Border/Edge / Highlighting /
+  Searching / Language / New documents / Recent Files History /
+  Multi-Instance & Date / Delimiter / Performance / Cloud & Link / Search Engine /
+  Print / Misc / Logging）で、ラベルは既存の `section.*` ローカライズキーを使う。
+  初期選択は General、サイドバーで選択中カテゴリをハイライトし、カテゴリ切替時は
+  右ページのスクロール要素 ID をカテゴリ別にしてスクロール位置を引き継がない。
+  ダイアログ幅はサイドバー込みで 860px
 - EOL 記号（¶）・空白記号（·/→）の表示
 ```
 
@@ -2327,7 +2337,8 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
 - 折りたたみは全言語共通のインデントベース（Lexilla の言語別 fold パス・fold プロパティは
   移植しない。詳細は「折りたたみ（fold）方針」）
 - ツールバーは設けない（上流のアイコンツールバーと Show Toolbar / ボタン表示設定は削除）
-- GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）
+- GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）。Preferences は
+  上流と同じ左カテゴリ一覧 + 右ページ構成だが、単一モーダル内のカテゴリ切替で実装する
 - エディタフォントを config.json で保持（上流は stylers.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし
 - 文書 ID はステータスバーに表示する。既定のタブ右クリックメニューは上流と同じく
