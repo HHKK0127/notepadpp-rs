@@ -5325,6 +5325,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::Type8 => 0x8000FF,
         TokenKind::Preprocessor => 0x804000,
         TokenKind::Preprocessor2 => 0x804000,
+        TokenKind::HaskellPreprocessor => 0x804000,
         TokenKind::Number => 0xFF8000,
         TokenKind::HexNumber => 0xFF8000,
         TokenKind::String

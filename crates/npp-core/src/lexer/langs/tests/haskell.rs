@@ -359,11 +359,14 @@ fn haskell_cpp_preprocessor_lines() {
     let haskell = lexer("haskell");
     assert_eq!(
         tokens_of(&haskell, "#define FOO 1"),
-        vec![(TokenKind::Preprocessor, "#define FOO 1".to_string())]
+        vec![(TokenKind::HaskellPreprocessor, "#define FOO 1".to_string())]
     );
     assert_eq!(
         tokens_of(&haskell, r#"#include "x.h""#),
-        vec![(TokenKind::Preprocessor, r#"#include "x.h""#.to_string())]
+        vec![(
+            TokenKind::HaskellPreprocessor,
+            r#"#include "x.h""#.to_string()
+        )]
     );
     // Only a `#` in column 0 starts a preprocessor line.
     assert_eq!(
@@ -379,14 +382,14 @@ fn haskell_cpp_preprocessor_lines() {
     let (tokens, state) = haskell.tokenize_line(line, LexState::default());
     assert_eq!(
         token_texts(line, &tokens),
-        vec![(TokenKind::Preprocessor, line.to_string())]
+        vec![(TokenKind::HaskellPreprocessor, line.to_string())]
     );
     assert!(state.haskell_state.preprocessor_continued);
     let line = "  bar";
     let (tokens, state) = haskell.tokenize_line(line, state);
     assert_eq!(
         token_texts(line, &tokens),
-        vec![(TokenKind::Preprocessor, line.to_string())]
+        vec![(TokenKind::HaskellPreprocessor, line.to_string())]
     );
     assert!(!state.haskell_state.preprocessor_continued);
 }
@@ -411,6 +414,30 @@ fn haskell_state_resets_for_embedded_markup() {
 }
 
 #[test]
+fn haskell_ffi_and_reserved_operator_word_lists() {
+    let mut ffi = lexer("haskell");
+    ffi.keywords2.insert("ccall".to_string());
+    assert_eq!(
+        tokens_of(&ffi, "foreign ccall"),
+        vec![
+            (TokenKind::Identifier, "foreign".to_string()),
+            (TokenKind::Keyword, "ccall".to_string()),
+        ]
+    );
+
+    let mut reserved = lexer("haskell");
+    reserved.types.insert(":+:".to_string());
+    assert_eq!(
+        tokens_of(&reserved, "a :+: b"),
+        vec![
+            (TokenKind::Identifier, "a".to_string()),
+            (TokenKind::ReservedOperator, ":+:".to_string()),
+            (TokenKind::Identifier, "b".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn haskell_styles_resolve() {
     let table = crate::style::StyleTable::embedded();
     let haskell = table.lexer("haskell").expect("haskell styles");
@@ -431,7 +458,7 @@ fn haskell_styles_resolve() {
         // The bundled style table lacks PRAGMA/PREPROCESSOR/RESERVED OPERATOR
         // styles, so these fall back to available WordsStyle entries.
         (TokenKind::Pragma, "COMMENT BLOCK3", 0x008000),
-        (TokenKind::Preprocessor, "COMMENT LINE", 0x008000),
+        (TokenKind::HaskellPreprocessor, "COMMENT LINE", 0x008000),
         (TokenKind::ReservedOperator, "OPERATOR", 0x000080),
     ] {
         let resolved = haskell

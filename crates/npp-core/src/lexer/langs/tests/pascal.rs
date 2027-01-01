@@ -231,11 +231,12 @@ fn pascal_strings_characters_and_multiline_strings() {
 
     let line = "  '''; x";
     let (tokens, state) = pascal.tokenize_line(line, state);
+    // LexPascal skips the single character immediately after the closing
+    // quote run, so the semicolon stays unstyled.
     assert_eq!(
         token_texts(line, &tokens),
         vec![
             (TokenKind::MultiLineString, "  '''".to_string()),
-            (TokenKind::Operator, ";".to_string()),
             (TokenKind::Identifier, "x".to_string()),
         ]
     );
@@ -260,10 +261,7 @@ fn pascal_strings_characters_and_multiline_strings() {
     let (tokens, state) = pascal.tokenize_line(line, state);
     assert_eq!(
         token_texts(line, &tokens),
-        vec![
-            (TokenKind::MultiLineString, "'''''".to_string()),
-            (TokenKind::Operator, ";".to_string()),
-        ]
+        vec![(TokenKind::MultiLineString, "'''''".to_string())]
     );
     assert_eq!(state.pascal_line_state, PascalLineState::Default);
 

@@ -16,7 +16,7 @@ const HASKELL_MAGIC_HASH: bool = true;
 const HASKELL_ALLOW_QUOTES: bool = true;
 /// `lexer.haskell.import.safe` default.
 const HASKELL_HIGHLIGHT_SAFE: bool = true;
-/// `lexer.haskell.import.cpp` default (CPP highlighting enabled).
+/// `lexer.haskell.cpp` default (CPP highlighting enabled).
 const HASKELL_CPP: bool = true;
 
 /// Whether `ch` is a Haskell letter (upstream `IsHaskellLetter`).
@@ -466,7 +466,7 @@ impl Lexer {
         // line continued from a previous preprocessor line ending in `\`.
         if hs.preprocessor_continued || (HASKELL_CPP && n > 0 && chars[0] == '#') {
             if n > 0 {
-                tokens.push(Token::new(0, n, TokenKind::Preprocessor));
+                tokens.push(Token::new(0, n, TokenKind::HaskellPreprocessor));
             }
             let next_continued = n > 0 && chars[n - 1] == '\\';
             hs.pragma = pragma;

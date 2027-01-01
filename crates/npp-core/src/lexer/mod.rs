@@ -48,6 +48,10 @@ pub enum TokenKind {
     Preprocessor,
     /// A secondary preprocessor directive (`PREPROCESSOR2`, Pascal `(*$...*)`).
     Preprocessor2,
+    /// A Haskell CPP directive (`lexer.haskell.cpp`). The bundled Haskell
+    /// style table lacks `PREPROCESSOR`, so this falls back to `COMMENT LINE`
+    /// without affecting other languages that reuse [`Self::Preprocessor`].
+    HaskellPreprocessor,
     /// Code inside an inactive conditional-compilation branch
     /// (Verilog `` `ifdef `` / `` `ifndef ``).
     Inactive,
@@ -575,14 +579,13 @@ impl TokenKind {
             ],
             // Out-of-range substyle values (the lexer only emits 1..=8).
             TokenKind::Substyle(_) => &["USER KEYWORDS 1"],
-            TokenKind::Preprocessor => &[
-                "PREPROCESSOR",
-                "PREPROCESSOR DIRECTIVE",
-                // LexHaskell's bundled style table only has COMMENT LINE.
-                "COMMENT LINE",
-            ],
+            TokenKind::Preprocessor => &["PREPROCESSOR", "PREPROCESSOR DIRECTIVE"],
             TokenKind::Preprocessor2 => {
                 &["PREPROCESSOR2", "PREPROCESSOR", "PREPROCESSOR DIRECTIVE"]
+            }
+            TokenKind::HaskellPreprocessor => {
+                // LexHaskell's bundled style table only has COMMENT LINE.
+                &["PREPROCESSOR", "COMMENT LINE"]
             }
             TokenKind::Inactive => &["INACTIVE"],
             TokenKind::PortInput => &["INPUT", "INSTRUCTION WORD", "KEYWORD"],

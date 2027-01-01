@@ -1,4 +1,7 @@
 //! caml (OCaml / Standard ML) language tokenizer.
+//!
+//! Ports Lexilla `LexCaml`. The `lexer.caml.magic` (`@rc` magic comments)
+//! option is not wired; its upstream default is 0.
 
 use crate::lexer::*;
 
@@ -248,7 +251,9 @@ pub(in crate::lexer) fn scan_caml_sml_literal(
                 }
                 if close < n {
                     pos = close + 1;
-                    seg_start = pos;
+                    // Include the closing backslash in the resumed outer
+                    // literal token (the bundled table has no WHITE style).
+                    seg_start = close;
                     // The closing backslash is blanked by upstream, so the
                     // next character sees a space rather than a backslash.
                     prev = ' ';
@@ -292,9 +297,10 @@ pub(in crate::lexer) fn resume_caml_sml_white(
     }
     let after = close + 1;
     if after == n {
+        tokens.push(Token::new(close, n, outer.token_kind()));
         return (n, false);
     }
-    scan_caml_sml_literal(chars, outer, after, after, ' ', tokens)
+    scan_caml_sml_literal(chars, outer, close, after, ' ', tokens)
 }
 
 /// Scan an open comment starting with its first content character at

@@ -868,6 +868,36 @@ mod tests {
     }
 
     #[test]
+    fn preprocessor_style_fallback_is_language_specific() {
+        let table = StyleTable::embedded();
+        // Generic Preprocessor must not fall back to COMMENT LINE: JS/TS
+        // `#field` and D/Ada/MSSQL `#...` tokens must keep their default look.
+        assert!(
+            table
+                .lexer("javascript")
+                .unwrap()
+                .style_for_kind(TokenKind::Preprocessor)
+                .is_none()
+        );
+        assert_eq!(
+            table
+                .lexer("cpp")
+                .unwrap()
+                .style_for_kind(TokenKind::Preprocessor)
+                .map(|style| style.name.as_str()),
+            Some("PREPROCESSOR")
+        );
+        assert_eq!(
+            table
+                .lexer("haskell")
+                .unwrap()
+                .style_for_kind(TokenKind::HaskellPreprocessor)
+                .map(|style| style.name.as_str()),
+            Some("COMMENT LINE")
+        );
+    }
+
+    #[test]
     fn parser_reads_non_empty_words_style_elements() {
         // Bundled themes such as Monokai include
         // `<WordsStyle ...>keywords</WordsStyle>` entries.

@@ -478,7 +478,7 @@ fn caml_sml_whitespace_escapes() {
         tokens_of(&sml, line),
         vec![
             (TokenKind::String, "\"a".to_string()),
-            (TokenKind::String, "b\"".to_string()),
+            (TokenKind::String, "\\b\"".to_string()),
         ]
     );
 
@@ -495,7 +495,7 @@ fn caml_sml_whitespace_escapes() {
     let (tokens, state) = sml.tokenize_line(line, state);
     assert_eq!(
         token_texts(line, &tokens),
-        vec![(TokenKind::String, "b\"".to_string())]
+        vec![(TokenKind::String, "\\b\"".to_string())]
     );
     assert_eq!(state, LexState::default());
 
@@ -504,7 +504,7 @@ fn caml_sml_whitespace_escapes() {
         tokens_of(&sml, r##"#"a\ \b""##),
         vec![
             (TokenKind::Char, r##"#"a"##.to_string()),
-            (TokenKind::Char, r##"b""##.to_string()),
+            (TokenKind::Char, r##"\b""##.to_string()),
         ]
     );
 }

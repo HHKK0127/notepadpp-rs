@@ -241,7 +241,10 @@ impl Lexer {
                 if let Some(close) = close_at {
                     tokens.push(Token::new(0, close, TokenKind::MultiLineString));
                     state.pascal_line_state = PascalLineState::Default;
-                    i = close;
+                    // LexPascal advances past the quote run and then the
+                    // outer `for` loop's `Forward()` skips one more character
+                    // before the next state transition.
+                    i = (close + 1).min(n);
                 } else {
                     if n > 0 {
                         tokens.push(Token::new(0, n, TokenKind::MultiLineString));
