@@ -84,10 +84,18 @@ pub(in crate::lexer) fn markdown_list_content_indent(chars: &[char], marker_end:
     marker_end_col + padding
 }
 
-pub(in crate::lexer) fn is_markdown_fence_close(chars: &[char], fence: MarkdownFenceState) -> bool {
+pub(in crate::lexer) fn is_markdown_fence_close(
+    chars: &[char],
+    fence: MarkdownFenceState,
+    base_indent: usize,
+) -> bool {
     let mut i = 0usize;
-    while i < chars.len() && i < 3 && chars[i] == ' ' {
+    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
         i += 1;
+    }
+    let indent = markdown_indent_columns(&chars[..i]);
+    if indent > base_indent + 3 {
+        return false;
     }
     if chars.get(i) != Some(&fence.marker) {
         return false;
@@ -98,6 +106,79 @@ pub(in crate::lexer) fn is_markdown_fence_close(chars: &[char], fence: MarkdownF
         len += 1;
     }
     len >= fence.len && chars[i..].iter().all(|ch| ch.is_whitespace())
+}
+
+/// Consume exactly `depth` block quote markers at the start of `chars` using
+/// the main block-quote prefix rules. Returns each marker's range and the
+/// content start index, or `None` when fewer markers are present.
+fn markdown_quote_prefix(chars: &[char], depth: usize) -> Option<(Vec<(usize, usize)>, usize)> {
+    if depth == 0 {
+        return Some((Vec::new(), 0));
+    }
+    let n = chars.len();
+    let leading_ws = chars
+        .iter()
+        .take_while(|ch| matches!(**ch, ' ' | '\t'))
+        .count();
+    if leading_ws > 3 {
+        return None;
+    }
+    let mut i = leading_ws;
+    let mut markers = Vec::with_capacity(depth);
+    while markers.len() < depth {
+        if chars.get(i) != Some(&'>') {
+            return None;
+        }
+        markers.push((i, i + 1));
+        i += 1;
+        if i < n && chars[i] == ' ' {
+            i += 1;
+        }
+    }
+    Some((markers, i))
+}
+
+/// Emit the fence opener tokens at `fence_start` and return the new fence state.
+fn push_markdown_fence_open(
+    chars: &[char],
+    n: usize,
+    fence_start: usize,
+    marker: char,
+    run_len: usize,
+    tokens: &mut Vec<Token>,
+) -> MarkdownFenceState {
+    let run_end = fence_start + run_len;
+    tokens.push(Token::new(
+        fence_start,
+        run_end,
+        TokenKind::MarkdownCodeBlock,
+    ));
+    if chars[run_end..].iter().any(|ch| !ch.is_whitespace()) {
+        tokens.push(Token::new(run_end, n, TokenKind::MarkdownFenceInfo));
+    }
+    MarkdownFenceState {
+        marker,
+        len: run_len,
+    }
+}
+
+/// A fence opener placed at the content column of a list marker.
+fn markdown_list_fence_open(
+    chars: &[char],
+    marker_end: usize,
+    content_base_col: usize,
+    content_col: usize,
+) -> Option<(usize, char, usize)> {
+    let n = chars.len();
+    let mut i = marker_end;
+    while i < n && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    if markdown_column_at(chars, i) - content_base_col != content_col {
+        return None;
+    }
+    let (marker, len) = markdown_fence_open(chars, i)?;
+    Some((i, marker, len))
 }
 
 pub(in crate::lexer) fn is_markdown_setext_underline(chars: &[char], start: usize) -> bool {
@@ -522,20 +603,48 @@ impl Lexer {
                 state.markdown_quote_list_indent = None;
                 state.markdown_quote_list_indent_stack.clear();
                 state.markdown_indented_code = false;
+                state.markdown_fence = None;
             }
             return (tokens, state);
         }
 
         // Continue an open fenced code block until a matching closing fence.
         if let Some(fence) = state.markdown_fence {
-            if is_markdown_fence_close(chars, fence) {
-                state.markdown_fence = None;
+            if state.markdown_quote_depth == 0 {
+                if is_markdown_fence_close(chars, fence, state.markdown_list_indent.unwrap_or(0)) {
+                    state.markdown_fence = None;
+                }
+                tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+                state.markdown_prev_content = false;
+                state.markdown_prev_paragraph = false;
+                state.markdown_block_state = MarkdownBlockState::Boundary;
+                return (tokens, state);
             }
-            tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
-            state.markdown_prev_content = false;
-            state.markdown_prev_paragraph = false;
-            state.markdown_block_state = MarkdownBlockState::Boundary;
-            return (tokens, state);
+            let depth = state.markdown_quote_depth;
+            if let Some((markers, content_start)) = markdown_quote_prefix(chars, depth) {
+                for (start, end) in markers {
+                    tokens.push(Token::new(start, end, TokenKind::MarkdownQuote));
+                }
+                let content = &chars[content_start..];
+                if is_markdown_fence_close(
+                    content,
+                    fence,
+                    state.markdown_quote_list_indent.unwrap_or(0),
+                ) {
+                    state.markdown_fence = None;
+                }
+                if content_start < n {
+                    tokens.push(Token::new(content_start, n, TokenKind::MarkdownCodeBlock));
+                }
+                state.markdown_prev_content = false;
+                state.markdown_prev_paragraph = false;
+                state.markdown_block_state = MarkdownBlockState::Boundary;
+                return (tokens, state);
+            }
+            // Fewer quote markers than the fence's quote depth: the quoted
+            // container (and its fence) ends here, so parse the line normally
+            // to update the quote state consistently.
+            state.markdown_fence = None;
         }
 
         // A blank line closes a multi-line HTML tag but stays inside an open
@@ -675,7 +784,41 @@ impl Lexer {
                 .take_while(|ch| matches!(**ch, ' ' | '\t'))
                 .count();
             let rel_block_start = if rel_ws_chars <= 3 { rel_ws_chars } else { m };
+            let active_list_indent = if in_quote {
+                state.markdown_quote_list_indent.unwrap_or(0)
+            } else {
+                state.markdown_list_indent.unwrap_or(0)
+            };
+            let fence_start = if rel_ws_chars <= 3
+                || (active_list_indent > 0
+                    && rel_indent_columns >= active_list_indent
+                    && rel_indent_columns <= active_list_indent + 3)
+            {
+                Some(rel_ws_chars)
+            } else {
+                None
+            };
             let content_base_col = markdown_column_at(chars, container_start);
+            // Fenced code block opener (` ``` ` / `~~~`), at top level or
+            // inside a block quote/list container.
+            if allow_blocks
+                && let Some(fence_start) = fence_start
+                && let Some((marker, run_len)) = markdown_fence_open(content, fence_start)
+            {
+                let abs_start = container_start + fence_start;
+                state.markdown_fence = Some(push_markdown_fence_open(
+                    chars,
+                    n,
+                    abs_start,
+                    marker,
+                    run_len,
+                    &mut tokens,
+                ));
+                state.markdown_prev_content = false;
+                state.markdown_prev_paragraph = false;
+                state.markdown_block_state = MarkdownBlockState::Boundary;
+                return (tokens, state);
+            }
             let mut handled = false;
             if allow_blocks && rel_block_start < m {
                 // ATX heading or alternate ordered list marker (`#.`).
@@ -701,6 +844,22 @@ impl Lexer {
                         let content_col =
                             markdown_list_content_indent(chars, abs_end) - content_base_col;
                         register_markdown_list_indent(&mut state, in_quote, content_col);
+                        if let Some((fence_start, marker, run_len)) =
+                            markdown_list_fence_open(chars, abs_end, content_base_col, content_col)
+                        {
+                            state.markdown_fence = Some(push_markdown_fence_open(
+                                chars,
+                                n,
+                                fence_start,
+                                marker,
+                                run_len,
+                                &mut tokens,
+                            ));
+                            state.markdown_prev_content = false;
+                            state.markdown_prev_paragraph = false;
+                            state.markdown_block_state = MarkdownBlockState::Boundary;
+                            return (tokens, state);
+                        }
                         inline_start = abs_end;
                         handled = true;
                     } else if (1..=6).contains(&run_len) {
@@ -731,26 +890,6 @@ impl Lexer {
                         state.markdown_block_state = MarkdownBlockState::Boundary;
                         return (tokens, state);
                     }
-                    // Fenced code block opener (` ``` ` / `~~~`), top-level.
-                    if !in_quote
-                        && let Some((marker, run_len)) =
-                            markdown_fence_open(content, rel_block_start)
-                    {
-                        let abs_start = container_start + rel_block_start;
-                        let run_end = abs_start + run_len;
-                        tokens.push(Token::new(abs_start, run_end, TokenKind::MarkdownCodeBlock));
-                        if chars[run_end..].iter().any(|ch| !ch.is_whitespace()) {
-                            tokens.push(Token::new(run_end, n, TokenKind::MarkdownFenceInfo));
-                        }
-                        state.markdown_fence = Some(MarkdownFenceState {
-                            marker,
-                            len: run_len,
-                        });
-                        state.markdown_prev_content = false;
-                        state.markdown_prev_paragraph = false;
-                        state.markdown_block_state = MarkdownBlockState::Boundary;
-                        return (tokens, state);
-                    }
                     // Unordered list marker.
                     if matches!(content[rel_block_start], '-' | '*' | '+')
                         && (rel_block_start + 1 == m
@@ -766,6 +905,22 @@ impl Lexer {
                         let content_col =
                             markdown_list_content_indent(chars, abs_end) - content_base_col;
                         register_markdown_list_indent(&mut state, in_quote, content_col);
+                        if let Some((fence_start, marker, run_len)) =
+                            markdown_list_fence_open(chars, abs_end, content_base_col, content_col)
+                        {
+                            state.markdown_fence = Some(push_markdown_fence_open(
+                                chars,
+                                n,
+                                fence_start,
+                                marker,
+                                run_len,
+                                &mut tokens,
+                            ));
+                            state.markdown_prev_content = false;
+                            state.markdown_prev_paragraph = false;
+                            state.markdown_block_state = MarkdownBlockState::Boundary;
+                            return (tokens, state);
+                        }
                         inline_start = abs_end;
                         handled = true;
                     } else if let Some(marker_end_rel) =
@@ -781,6 +936,22 @@ impl Lexer {
                         let content_col =
                             markdown_list_content_indent(chars, abs_end) - content_base_col;
                         register_markdown_list_indent(&mut state, in_quote, content_col);
+                        if let Some((fence_start, marker, run_len)) =
+                            markdown_list_fence_open(chars, abs_end, content_base_col, content_col)
+                        {
+                            state.markdown_fence = Some(push_markdown_fence_open(
+                                chars,
+                                n,
+                                fence_start,
+                                marker,
+                                run_len,
+                                &mut tokens,
+                            ));
+                            state.markdown_prev_content = false;
+                            state.markdown_prev_paragraph = false;
+                            state.markdown_block_state = MarkdownBlockState::Boundary;
+                            return (tokens, state);
+                        }
                         inline_start = abs_end;
                         handled = true;
                     }

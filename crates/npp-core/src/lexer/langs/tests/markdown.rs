@@ -870,6 +870,311 @@ fn markdown_indented_code_tracks_block_boundary_state() {
 }
 
 #[test]
+fn markdown_block_quote_fenced_code() {
+    let lexer = lexer("markdown");
+    let (tokens, state) = lexer.tokenize_line("> ```rust", LexState::default());
+    assert_eq!(
+        token_texts("> ```rust", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+            (TokenKind::MarkdownFenceInfo, "rust".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_depth, 1);
+    assert_eq!(
+        state.markdown_fence,
+        Some(MarkdownFenceState {
+            marker: '`',
+            len: 3
+        })
+    );
+
+    // Quoted fence body keeps the quote marker token and emits the code text.
+    let (tokens, state) = lexer.tokenize_line("> let x = *y*;", state);
+    assert_eq!(
+        token_texts("> let x = *y*;", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "let x = *y*;".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Boundary);
+
+    // A quoted blank line stays inside the fence.
+    let (tokens, state) = lexer.tokenize_line(">", state);
+    assert_eq!(
+        token_texts(">", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(state.markdown_fence.is_some());
+    assert_eq!(state.markdown_quote_depth, 1);
+
+    let (tokens, state) = lexer.tokenize_line("> more", state);
+    assert_eq!(
+        token_texts("> more", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "more".into()),
+        ]
+    );
+
+    let (tokens, state) = lexer.tokenize_line("> ```", state);
+    assert_eq!(
+        token_texts("> ```", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+        ]
+    );
+    assert_eq!(state.markdown_fence, None);
+    let (tokens, state) = lexer.tokenize_line("> after", state);
+    assert_eq!(
+        token_texts("> after", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert_eq!(state.markdown_quote_depth, 1);
+
+    // Tilde fences require matching character, enough markers, and <= 3
+    // columns of indentation relative to the quote content.
+    let (_, state) = lexer.tokenize_line("> ~~~~", LexState::default());
+    assert_eq!(
+        state.markdown_fence,
+        Some(MarkdownFenceState {
+            marker: '~',
+            len: 4
+        })
+    );
+    let (tokens, state) = lexer.tokenize_line("> ~~~", state);
+    assert_eq!(
+        token_texts("> ~~~", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "~~~".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+    let (tokens, state) = lexer.tokenize_line("> ```", state);
+    assert_eq!(
+        token_texts("> ```", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+    let (tokens, state) = lexer.tokenize_line(">     ~~~~", state);
+    assert_eq!(
+        token_texts(">     ~~~~", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "    ~~~~".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+    let (tokens, state) = lexer.tokenize_line(">    ~~~~", state);
+    assert_eq!(
+        token_texts(">    ~~~~", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "   ~~~~".into()),
+        ]
+    );
+    assert_eq!(state.markdown_fence, None);
+
+    // Reset clears an unclosed quoted fence and quote state.
+    let (_, mut state) = lexer.tokenize_line("> ```js", LexState::default());
+    assert!(state.markdown_fence.is_some());
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+}
+
+#[test]
+fn markdown_block_quote_fenced_code_nesting_and_exit() {
+    let lexer = lexer("markdown");
+
+    // Nested quote fence consumes one `>` per quote depth; extra markers are
+    // literal code content.
+    let (tokens, state) = lexer.tokenize_line("> > ```rust", LexState::default());
+    assert_eq!(
+        token_texts("> > ```rust", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+            (TokenKind::MarkdownFenceInfo, "rust".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_depth, 2);
+    assert!(state.markdown_fence.is_some());
+
+    let (tokens, state) = lexer.tokenize_line("> > > code", state);
+    assert_eq!(
+        token_texts("> > > code", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "> code".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+    assert_eq!(state.markdown_quote_depth, 2);
+
+    let (tokens, state) = lexer.tokenize_line("> >", state);
+    assert_eq!(
+        token_texts("> >", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownQuote, ">".into()),
+        ]
+    );
+    assert!(state.markdown_fence.is_some());
+
+    let (tokens, state) = lexer.tokenize_line("> > ```", state);
+    assert_eq!(
+        token_texts("> > ```", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+        ]
+    );
+    assert_eq!(state.markdown_fence, None);
+    assert_eq!(state.markdown_quote_depth, 2);
+
+    // Fewer quote markers than the fence's quote depth ends the inner quote and
+    // its fence; the line is parsed as an outer quote line.
+    let (_, state) = lexer.tokenize_line("> > ```rust", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("> outer", state);
+    assert_eq!(
+        token_texts("> outer", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert_eq!(state.markdown_fence, None);
+    assert_eq!(state.markdown_quote_depth, 1);
+
+    // An unquoted line leaves the quote and ends its fence.
+    let (_, state) = lexer.tokenize_line("> ```js", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("plain *em*", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert!(tokens.iter().any(|token| token.kind == TokenKind::Operator));
+    assert_eq!(state.markdown_fence, None);
+    assert_eq!(state.markdown_quote_depth, 0);
+    assert!(state.markdown_prev_content);
+
+    // An unquoted blank line leaves the quote and ends its fence.
+    let (_, state) = lexer.tokenize_line("> ```js", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert_eq!(state.markdown_fence, None);
+    assert_eq!(state.markdown_quote_depth, 0);
+}
+
+#[test]
+fn markdown_block_quote_list_fences() {
+    let lexer = lexer("markdown");
+
+    // Fence indented to the content column of a quoted list item.
+    let (_, state) = lexer.tokenize_line("> - item", LexState::default());
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+    let (tokens, state) = lexer.tokenize_line(">   ```rust", state);
+    assert_eq!(
+        token_texts(">   ```rust", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+            (TokenKind::MarkdownFenceInfo, "rust".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+    assert!(state.markdown_fence.is_some());
+
+    let (tokens, state) = lexer.tokenize_line(">   code", state);
+    assert_eq!(
+        token_texts(">   code", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "  code".into()),
+        ]
+    );
+    let (tokens, state) = lexer.tokenize_line(">   ```", state);
+    assert_eq!(
+        token_texts(">   ```", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "  ```".into()),
+        ]
+    );
+    assert_eq!(state.markdown_fence, None);
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+
+    // A fence starting right after a quoted list marker.
+    let (tokens, state) = lexer.tokenize_line("> - ```rust", LexState::default());
+    assert_eq!(
+        token_texts("> - ```rust", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownUlistMarker, "-".into()),
+            (TokenKind::MarkdownCodeBlock, "```".into()),
+            (TokenKind::MarkdownFenceInfo, "rust".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+    assert!(state.markdown_fence.is_some());
+    let (tokens, state) = lexer.tokenize_line(">   more", state);
+    assert_eq!(
+        token_texts(">   more", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "  more".into()),
+        ]
+    );
+    let (_, state) = lexer.tokenize_line(">   ```", state);
+    assert_eq!(state.markdown_fence, None);
+
+    // A fence starting right after an ordered list marker.
+    let (tokens, state) = lexer.tokenize_line("> 1. ~~~", LexState::default());
+    assert_eq!(
+        token_texts("> 1. ~~~", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownOlistMarker, "1.".into()),
+            (TokenKind::MarkdownCodeBlock, "~~~".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_list_indent, Some(3));
+    assert!(state.markdown_fence.is_some());
+
+    // Ordered list content column inside a quote and a fence indented by up to
+    // three extra columns are both recognized.
+    let (_, state) = lexer.tokenize_line("> 1. item", LexState::default());
+    assert_eq!(state.markdown_quote_list_indent, Some(3));
+    let (tokens, state) = lexer.tokenize_line(">     ~~~", state);
+    assert_eq!(
+        token_texts(">     ~~~", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "~~~".into()),
+        ]
+    );
+    assert_eq!(
+        state.markdown_fence,
+        Some(MarkdownFenceState {
+            marker: '~',
+            len: 3
+        })
+    );
+    let (_, state) = lexer.tokenize_line(">     ~~~", state);
+    assert_eq!(state.markdown_fence, None);
+}
+
+#[test]
 fn markdown_style_names_cover_lexmarkdown_classes() {
     assert_eq!(TokenKind::MarkdownCodeBlock.style_names()[0], "CODE BLOCK");
     assert_eq!(TokenKind::MarkdownQuote.style_names()[0], "BLOCK QUOTE");
