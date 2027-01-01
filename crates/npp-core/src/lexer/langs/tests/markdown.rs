@@ -657,6 +657,219 @@ fn markdown_nested_list_updates_content_indent() {
 }
 
 #[test]
+fn markdown_block_quote_lists_track_quote_scoped_indent() {
+    let lexer = lexer("markdown");
+    let (tokens, state) = lexer.tokenize_line("> - item", LexState::default());
+    assert_eq!(
+        token_texts("> - item", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownUlistMarker, "-".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_depth, 1);
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+    assert_eq!(state.markdown_quote_list_indent_stack, vec![2]);
+    assert_eq!(state.markdown_list_indent, None);
+
+    // Quoted continuation lines keep the quote list context and are not code.
+    let (tokens, state) = lexer.tokenize_line(">   continuation", state);
+    assert_eq!(
+        token_texts(">   continuation", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(!state.markdown_indented_code);
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+
+    // Nested lists inside a quote track relative content columns.
+    let (tokens, state) = lexer.tokenize_line(">   - nested", state);
+    assert_eq!(
+        token_texts(">   - nested", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownUlistMarker, "-".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_list_indent, Some(4));
+    assert_eq!(state.markdown_quote_list_indent_stack, vec![2, 4]);
+
+    // Four columns inside the nested item are continuation, not code.
+    let (tokens, state) = lexer.tokenize_line(">     continuation", state);
+    assert_eq!(
+        token_texts(">     continuation", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(!state.markdown_indented_code);
+    assert_eq!(state.markdown_quote_list_indent_stack, vec![2, 4]);
+
+    // Dedenting returns to the outer quote list content column.
+    let (_, state) = lexer.tokenize_line(">   outer continuation", state);
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+    assert_eq!(state.markdown_quote_list_indent_stack, vec![2]);
+
+    // Ordered markers inside a quote register their wider content column.
+    let (tokens, state) = lexer.tokenize_line("> 1. item", LexState::default());
+    assert_eq!(
+        token_texts("> 1. item", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownOlistMarker, "1.".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_list_indent, Some(3));
+    assert_eq!(state.markdown_quote_list_indent_stack, vec![3]);
+
+    // Nested block quotes consume all markers before parsing the list.
+    let (tokens, state) = lexer.tokenize_line("> > - deep", LexState::default());
+    assert_eq!(
+        token_texts("> > - deep", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownUlistMarker, "-".into()),
+        ]
+    );
+    assert_eq!(state.markdown_quote_depth, 2);
+    assert_eq!(state.markdown_quote_list_indent, Some(2));
+
+    // A blank line (or leaving the quote) clears quote-scoped list state.
+    let (_, state) = lexer.tokenize_line("", state);
+    assert_eq!(state.markdown_quote_depth, 0);
+    assert_eq!(state.markdown_quote_list_indent, None);
+    assert!(state.markdown_quote_list_indent_stack.is_empty());
+
+    let (_, mut state) = lexer.tokenize_line("> - item", LexState::default());
+    state.reset_embedded_code_state();
+    assert_eq!(state, LexState::default());
+}
+
+#[test]
+fn markdown_block_quote_indented_code_uses_quote_boundaries() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("> paragraph", LexState::default());
+    assert_eq!(state.markdown_quote_depth, 1);
+    assert!(state.markdown_prev_paragraph);
+
+    // Indented code cannot interrupt a quoted paragraph.
+    let (tokens, state) = lexer.tokenize_line(">     continuation", state);
+    assert_eq!(
+        token_texts(">     continuation", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(!state.markdown_indented_code);
+
+    // A quoted blank line (`>`) is a block boundary inside the quote.
+    let (tokens, state) = lexer.tokenize_line(">", state);
+    assert_eq!(
+        token_texts(">", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(!state.markdown_prev_paragraph);
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Boundary);
+    assert_eq!(state.markdown_quote_depth, 1);
+
+    let (tokens, state) = lexer.tokenize_line(">     code", state);
+    assert_eq!(
+        token_texts(">     code", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "    code".into()),
+        ]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Continuation and quoted blank lines stay inside the quoted code block.
+    let (tokens, state) = lexer.tokenize_line(">     more", state);
+    assert_eq!(
+        token_texts(">     more", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "    more".into()),
+        ]
+    );
+    let (tokens, state) = lexer.tokenize_line(">", state);
+    assert_eq!(
+        token_texts(">", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(state.markdown_indented_code);
+
+    // An unquoted blank line ends the quote and its indented code block.
+    let (_, state) = lexer.tokenize_line("", state);
+    assert_eq!(state.markdown_quote_depth, 0);
+    assert!(!state.markdown_indented_code);
+
+    // Quoted code inside a list needs list content + 4 columns.
+    let (_, state) = lexer.tokenize_line("> - item", LexState::default());
+    let (_, state) = lexer.tokenize_line(">", state);
+    let (tokens, state) = lexer.tokenize_line(">     continuation", state);
+    assert_eq!(
+        token_texts(">     continuation", &tokens),
+        vec![(TokenKind::MarkdownQuote, ">".into())]
+    );
+    assert!(!state.markdown_indented_code);
+    let (_, state) = lexer.tokenize_line(">", state);
+    let (tokens, state) = lexer.tokenize_line(">       code", state);
+    assert_eq!(
+        token_texts(">       code", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "      code".into()),
+        ]
+    );
+    assert!(state.markdown_indented_code);
+
+    // Block-level lines inside a quote are boundaries for indented code too.
+    let (tokens, state) = lexer.tokenize_line("> # Heading", LexState::default());
+    assert_eq!(
+        token_texts("> # Heading", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::Keyword, "# Heading".into()),
+        ]
+    );
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Boundary);
+    let (tokens, _) = lexer.tokenize_line(">     code", state);
+    assert_eq!(
+        token_texts(">     code", &tokens),
+        vec![
+            (TokenKind::MarkdownQuote, ">".into()),
+            (TokenKind::MarkdownCodeBlock, "    code".into()),
+        ]
+    );
+}
+
+#[test]
+fn markdown_indented_code_tracks_block_boundary_state() {
+    let lexer = lexer("markdown");
+    let (_, state) = lexer.tokenize_line("paragraph", LexState::default());
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Content);
+    let (tokens, state) = lexer.tokenize_line("    not code", state);
+    assert!(
+        tokens
+            .iter()
+            .all(|token| token.kind != TokenKind::MarkdownCodeBlock),
+        "{tokens:?}"
+    );
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Content);
+
+    let (_, state) = lexer.tokenize_line("", state);
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Boundary);
+    let (tokens, _) = lexer.tokenize_line("    code", state);
+    assert_eq!(
+        token_texts("    code", &tokens),
+        vec![(TokenKind::MarkdownCodeBlock, "    code".into())]
+    );
+
+    // Lazy continuation lines keep the quote paragraph open.
+    let (_, state) = lexer.tokenize_line("> quote", LexState::default());
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Content);
+    let (_, state) = lexer.tokenize_line("    lazy continuation", state);
+    assert_eq!(state.markdown_quote_depth, 1);
+    assert_eq!(state.markdown_block_state, MarkdownBlockState::Content);
+}
+
+#[test]
 fn markdown_style_names_cover_lexmarkdown_classes() {
     assert_eq!(TokenKind::MarkdownCodeBlock.style_names()[0], "CODE BLOCK");
     assert_eq!(TokenKind::MarkdownQuote.style_names()[0], "BLOCK QUOTE");

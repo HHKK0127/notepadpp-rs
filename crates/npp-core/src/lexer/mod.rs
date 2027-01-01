@@ -1149,6 +1149,18 @@ pub struct MarkdownHtmlTagState {
     pub quote: Option<char>,
 }
 
+/// Whether the previous Markdown line allows an indented code block to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkdownBlockState {
+    /// At a block boundary (start of document, blank line, heading, thematic
+    /// break, fence, comment-only line, ...); indented code may start.
+    #[default]
+    Boundary,
+    /// Previous line was paragraph/block content, so indented code must not
+    /// interrupt it.
+    Content,
+}
+
 /// One active Verilog conditional-compilation section (`ifdef`/`ifndef`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VerilogConditionalBranch {
@@ -1526,6 +1538,17 @@ pub struct LexState {
     /// Markdown: the previous line was paragraph content, so an indented
     /// code block must not interrupt it (CommonMark).
     pub markdown_prev_paragraph: bool,
+    /// Markdown: whether the previous line was a block boundary or content
+    /// line (explicit CommonMark boundary tracking for indented code).
+    pub markdown_block_state: MarkdownBlockState,
+    /// Markdown: active block quote nesting depth (`>` markers), 0 outside.
+    pub markdown_quote_depth: usize,
+    /// Markdown: content-column indentation of the active list item inside
+    /// the current block quote, relative to the quote content start.
+    pub markdown_quote_list_indent: Option<usize>,
+    /// Markdown: stack of list content columns scoped to the current block
+    /// quote, outermost first.
+    pub markdown_quote_list_indent_stack: Vec<usize>,
     /// Markdown: content-column indentation of the active list item, if any.
     pub markdown_list_indent: Option<usize>,
     /// Markdown: stack of active list content columns, outermost first.
@@ -1665,6 +1688,10 @@ impl LexState {
         self.markdown_html_comment = false;
         self.markdown_prev_content = false;
         self.markdown_prev_paragraph = false;
+        self.markdown_block_state = MarkdownBlockState::Boundary;
+        self.markdown_quote_depth = 0;
+        self.markdown_quote_list_indent = None;
+        self.markdown_quote_list_indent_stack.clear();
         self.markdown_list_indent = None;
         self.markdown_list_indent_stack.clear();
         self.udl_delimiter = None;

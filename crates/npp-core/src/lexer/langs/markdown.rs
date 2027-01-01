@@ -448,6 +448,55 @@ pub(in crate::lexer) fn scan_markdown_html_tag(
     Some(scan_markdown_tag_attributes(chars, k, tokens, tag_state))
 }
 
+/// Whether the line starts a new CommonMark block, ending a lazy paragraph
+/// continuation inside a block quote.
+pub(in crate::lexer) fn is_markdown_block_opener(chars: &[char], start: usize) -> bool {
+    let n = chars.len();
+    if start >= n {
+        return false;
+    }
+    if chars[start] == '#' {
+        let mut run = start;
+        while run < n && chars[run] == '#' {
+            run += 1;
+        }
+        if (1..=6).contains(&(run - start)) {
+            return true;
+        }
+    }
+    if is_markdown_setext_underline(chars, start)
+        || is_markdown_hrule(chars, start)
+        || markdown_fence_open(chars, start).is_some()
+    {
+        return true;
+    }
+    if matches!(chars[start], '-' | '*' | '+')
+        && (start + 1 == n || matches!(chars[start + 1], ' ' | '\t'))
+    {
+        return true;
+    }
+    markdown_ordered_list_marker(chars, start).is_some()
+}
+
+/// Record a list item's content column in the active list-indent stack.
+pub(in crate::lexer) fn register_markdown_list_indent(
+    state: &mut LexState,
+    in_quote: bool,
+    content_col: usize,
+) {
+    if in_quote {
+        if state.markdown_quote_list_indent_stack.last() != Some(&content_col) {
+            state.markdown_quote_list_indent_stack.push(content_col);
+        }
+        state.markdown_quote_list_indent = Some(content_col);
+    } else {
+        if state.markdown_list_indent_stack.last() != Some(&content_col) {
+            state.markdown_list_indent_stack.push(content_col);
+        }
+        state.markdown_list_indent = Some(content_col);
+    }
+}
+
 impl Lexer {
     pub(in crate::lexer) fn tokenize_markdown(
         &self,
@@ -467,6 +516,13 @@ impl Lexer {
             }
             state.markdown_prev_content = false;
             state.markdown_prev_paragraph = false;
+            state.markdown_block_state = MarkdownBlockState::Boundary;
+            if state.markdown_quote_depth > 0 {
+                state.markdown_quote_depth = 0;
+                state.markdown_quote_list_indent = None;
+                state.markdown_quote_list_indent_stack.clear();
+                state.markdown_indented_code = false;
+            }
             return (tokens, state);
         }
 
@@ -478,6 +534,7 @@ impl Lexer {
             tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
             state.markdown_prev_content = false;
             state.markdown_prev_paragraph = false;
+            state.markdown_block_state = MarkdownBlockState::Boundary;
             return (tokens, state);
         }
 
@@ -487,156 +544,252 @@ impl Lexer {
             state.markdown_html_tag = None;
             state.markdown_prev_content = false;
             state.markdown_prev_paragraph = false;
+            state.markdown_block_state = MarkdownBlockState::Boundary;
+            // An unquoted blank line ends an active block quote (a blank line
+            // inside a quote is written with a `>` marker).
+            if state.markdown_quote_depth > 0 {
+                state.markdown_quote_depth = 0;
+                state.markdown_quote_list_indent = None;
+                state.markdown_quote_list_indent_stack.clear();
+                state.markdown_indented_code = false;
+            }
             return (tokens, state);
         }
 
         let mut inline_start = 0usize;
         if !state.markdown_html_comment && state.markdown_html_tag.is_none() {
-            let indent_columns = markdown_indent_columns(chars);
-            let required_indent = 4 + state.markdown_list_indent.unwrap_or(0);
+            let leading_ws = chars
+                .iter()
+                .take_while(|ch| matches!(**ch, ' ' | '\t'))
+                .count();
+            let raw_block_start = if leading_ws <= 3 { leading_ws } else { n };
+            let has_quote_marker = raw_block_start < n && chars[raw_block_start] == '>';
+            let mut container_start = 0usize;
+            let mut allow_blocks = true;
+            if has_quote_marker {
+                let mut i = raw_block_start;
+                let mut depth = 0usize;
+                while i < n && chars[i] == '>' {
+                    tokens.push(Token::new(i, i + 1, TokenKind::MarkdownQuote));
+                    depth += 1;
+                    i += 1;
+                    if i < n && chars[i] == ' ' {
+                        i += 1;
+                    }
+                }
+                if depth != state.markdown_quote_depth {
+                    state.markdown_quote_list_indent = None;
+                    state.markdown_quote_list_indent_stack.clear();
+                    if state.markdown_indented_code {
+                        state.markdown_indented_code = false;
+                    }
+                    state.markdown_quote_depth = depth;
+                }
+                container_start = i;
+            } else if state.markdown_quote_depth > 0 {
+                // Lazy continuation of an open quote paragraph keeps the quote
+                // context; any other unquoted line leaves the block quote.
+                let lazy = state.markdown_prev_paragraph
+                    && chars.iter().any(|ch| !ch.is_whitespace())
+                    && !is_markdown_block_opener(chars, raw_block_start);
+                if lazy {
+                    allow_blocks = false;
+                } else {
+                    state.markdown_quote_depth = 0;
+                    state.markdown_quote_list_indent = None;
+                    state.markdown_quote_list_indent_stack.clear();
+                    if state.markdown_indented_code {
+                        state.markdown_indented_code = false;
+                    }
+                }
+            }
+            inline_start = container_start;
+            let content = &chars[container_start..];
+            let m = content.len();
+            let in_quote = state.markdown_quote_depth > 0;
+            if has_quote_marker && content.iter().all(|ch| ch.is_whitespace()) {
+                // Blank line inside a block quote (`>`): a block boundary that
+                // keeps the quote, list, and indented-code context active.
+                state.markdown_prev_content = false;
+                state.markdown_prev_paragraph = false;
+                state.markdown_block_state = MarkdownBlockState::Boundary;
+                return (tokens, state);
+            }
+            let rel_indent_columns = markdown_indent_columns(content);
+            let required_indent = 4 + if in_quote {
+                state.markdown_quote_list_indent.unwrap_or(0)
+            } else {
+                state.markdown_list_indent.unwrap_or(0)
+            };
             // Continue or start a CommonMark 4-space/tab indented code block.
             if state.markdown_indented_code {
-                if indent_columns >= required_indent {
-                    tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+                if rel_indent_columns >= required_indent {
+                    tokens.push(Token::new(container_start, n, TokenKind::MarkdownCodeBlock));
                     // Indented code is a block, not paragraph content: a
                     // following `---` is a thematic break, not Setext.
                     state.markdown_prev_content = false;
                     state.markdown_prev_paragraph = false;
+                    state.markdown_block_state = MarkdownBlockState::Boundary;
                     return (tokens, state);
                 }
                 state.markdown_indented_code = false;
-            } else if !state.markdown_prev_paragraph && indent_columns >= required_indent {
+            } else if state.markdown_block_state == MarkdownBlockState::Boundary
+                && !state.markdown_prev_paragraph
+                && allow_blocks
+                && rel_indent_columns >= required_indent
+            {
                 state.markdown_indented_code = true;
-                tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
+                tokens.push(Token::new(container_start, n, TokenKind::MarkdownCodeBlock));
                 state.markdown_prev_content = false;
                 state.markdown_prev_paragraph = false;
+                state.markdown_block_state = MarkdownBlockState::Boundary;
                 return (tokens, state);
             }
-            // Leave nested lists whose content starts to the right of this
-            // line, keeping outer list context.
-            while state
-                .markdown_list_indent_stack
-                .last()
-                .is_some_and(|&content_col| indent_columns < content_col)
-            {
-                state.markdown_list_indent_stack.pop();
+            if allow_blocks {
+                // Leave nested lists whose content starts to the right of this
+                // line, keeping outer list context. Quote-scoped lists use
+                // indentation relative to the quote content start.
+                if in_quote {
+                    while state
+                        .markdown_quote_list_indent_stack
+                        .last()
+                        .is_some_and(|&content_col| rel_indent_columns < content_col)
+                    {
+                        state.markdown_quote_list_indent_stack.pop();
+                    }
+                    state.markdown_quote_list_indent =
+                        state.markdown_quote_list_indent_stack.last().copied();
+                } else {
+                    while state
+                        .markdown_list_indent_stack
+                        .last()
+                        .is_some_and(|&content_col| rel_indent_columns < content_col)
+                    {
+                        state.markdown_list_indent_stack.pop();
+                    }
+                    state.markdown_list_indent = state.markdown_list_indent_stack.last().copied();
+                }
             }
-            state.markdown_list_indent = state.markdown_list_indent_stack.last().copied();
-            let indent = chars
+            let rel_ws_chars = content
                 .iter()
                 .take_while(|ch| matches!(**ch, ' ' | '\t'))
                 .count();
-            let block_start = if indent <= 3 { indent } else { n };
+            let rel_block_start = if rel_ws_chars <= 3 { rel_ws_chars } else { m };
+            let content_base_col = markdown_column_at(chars, container_start);
+            let mut handled = false;
+            if allow_blocks && rel_block_start < m {
+                // ATX heading or alternate ordered list marker (`#.`).
+                if content[rel_block_start] == '#' {
+                    let mut run = rel_block_start;
+                    while run < m && content[run] == '#' {
+                        run += 1;
+                    }
+                    let run_len = run - rel_block_start;
+                    let alt_list = run_len == 1
+                        && content.get(run) == Some(&'.')
+                        && content
+                            .get(run + 1)
+                            .is_some_and(|ch| matches!(*ch, ' ' | '\t'));
+                    if alt_list {
+                        let abs_start = container_start + rel_block_start;
+                        let abs_end = abs_start + 2;
+                        tokens.push(Token::new(
+                            abs_start,
+                            abs_end,
+                            TokenKind::MarkdownOlistMarker,
+                        ));
+                        let content_col =
+                            markdown_list_content_indent(chars, abs_end) - content_base_col;
+                        register_markdown_list_indent(&mut state, in_quote, content_col);
+                        inline_start = abs_end;
+                        handled = true;
+                    } else if (1..=6).contains(&run_len) {
+                        tokens.push(Token::new(container_start, n, TokenKind::Keyword));
+                        state.markdown_prev_content = true;
+                        state.markdown_prev_paragraph = false;
+                        state.markdown_block_state = MarkdownBlockState::Boundary;
+                        return (tokens, state);
+                    }
+                }
 
-            // ATX heading or alternate ordered list marker (`#.`).
-            if block_start < n && chars[block_start] == '#' {
-                let mut run = block_start;
-                while run < n && chars[run] == '#' {
-                    run += 1;
-                }
-                let run_len = run - block_start;
-                let alt_list = run_len == 1
-                    && chars.get(run) == Some(&'.')
-                    && chars
-                        .get(run + 1)
-                        .is_some_and(|ch| matches!(*ch, ' ' | '\t'));
-                if alt_list {
-                    tokens.push(Token::new(
-                        block_start,
-                        block_start + 2,
-                        TokenKind::MarkdownOlistMarker,
-                    ));
-                    let content_col = markdown_list_content_indent(chars, block_start + 2);
-                    if state.markdown_list_indent_stack.last() != Some(&content_col) {
-                        state.markdown_list_indent_stack.push(content_col);
+                if !handled {
+                    // Setext heading underline (`===` / `---`) after content.
+                    if state.markdown_prev_content
+                        && is_markdown_setext_underline(content, rel_block_start)
+                    {
+                        tokens.push(Token::new(container_start, n, TokenKind::Keyword));
+                        state.markdown_prev_content = true;
+                        state.markdown_prev_paragraph = false;
+                        state.markdown_block_state = MarkdownBlockState::Boundary;
+                        return (tokens, state);
                     }
-                    state.markdown_list_indent = Some(content_col);
-                    inline_start = block_start + 2;
-                } else if (1..=6).contains(&run_len) {
-                    tokens.push(Token::new(0, n, TokenKind::Keyword));
-                    state.markdown_prev_content = true;
-                    state.markdown_prev_paragraph = false;
-                    return (tokens, state);
-                }
-            }
-
-            if inline_start == 0 && block_start < n {
-                // Setext heading underline (`===` / `---`) after content.
-                if state.markdown_prev_content && is_markdown_setext_underline(chars, block_start) {
-                    tokens.push(Token::new(0, n, TokenKind::Keyword));
-                    state.markdown_prev_content = true;
-                    state.markdown_prev_paragraph = false;
-                    return (tokens, state);
-                }
-                // Horizontal rule (`---`, `***`, `___`).
-                if is_markdown_hrule(chars, block_start) {
-                    tokens.push(Token::new(0, n, TokenKind::MarkdownHrule));
-                    state.markdown_prev_content = true;
-                    state.markdown_prev_paragraph = false;
-                    return (tokens, state);
-                }
-                // Fenced code block opener (` ``` ` / `~~~`).
-                if let Some((marker, run_len)) = markdown_fence_open(chars, block_start) {
-                    let run_end = block_start + run_len;
-                    tokens.push(Token::new(
-                        block_start,
-                        run_end,
-                        TokenKind::MarkdownCodeBlock,
-                    ));
-                    if chars[run_end..].iter().any(|ch| !ch.is_whitespace()) {
-                        tokens.push(Token::new(run_end, n, TokenKind::MarkdownFenceInfo));
+                    // Horizontal rule (`---`, `***`, `___`).
+                    if is_markdown_hrule(content, rel_block_start) {
+                        tokens.push(Token::new(container_start, n, TokenKind::MarkdownHrule));
+                        state.markdown_prev_content = true;
+                        state.markdown_prev_paragraph = false;
+                        state.markdown_block_state = MarkdownBlockState::Boundary;
+                        return (tokens, state);
                     }
-                    state.markdown_fence = Some(MarkdownFenceState {
-                        marker,
-                        len: run_len,
-                    });
-                    state.markdown_prev_content = false;
-                    state.markdown_prev_paragraph = false;
-                    return (tokens, state);
-                }
-                // Block quote markers (`>`, `> >`).
-                if chars[block_start] == '>' {
-                    let mut i = block_start;
-                    while i < n {
-                        if chars[i] != '>' {
-                            break;
+                    // Fenced code block opener (` ``` ` / `~~~`), top-level.
+                    if !in_quote
+                        && let Some((marker, run_len)) =
+                            markdown_fence_open(content, rel_block_start)
+                    {
+                        let abs_start = container_start + rel_block_start;
+                        let run_end = abs_start + run_len;
+                        tokens.push(Token::new(abs_start, run_end, TokenKind::MarkdownCodeBlock));
+                        if chars[run_end..].iter().any(|ch| !ch.is_whitespace()) {
+                            tokens.push(Token::new(run_end, n, TokenKind::MarkdownFenceInfo));
                         }
-                        tokens.push(Token::new(i, i + 1, TokenKind::MarkdownQuote));
-                        i += 1;
-                        if i < n && chars[i] == ' ' {
-                            i += 1;
-                        }
+                        state.markdown_fence = Some(MarkdownFenceState {
+                            marker,
+                            len: run_len,
+                        });
+                        state.markdown_prev_content = false;
+                        state.markdown_prev_paragraph = false;
+                        state.markdown_block_state = MarkdownBlockState::Boundary;
+                        return (tokens, state);
                     }
-                    inline_start = i;
-                } else if matches!(chars[block_start], '-' | '*' | '+')
-                    && (block_start + 1 == n || matches!(chars[block_start + 1], ' ' | '\t'))
-                {
-                    tokens.push(Token::new(
-                        block_start,
-                        block_start + 1,
-                        TokenKind::MarkdownUlistMarker,
-                    ));
-                    let content_col = markdown_list_content_indent(chars, block_start + 1);
-                    if state.markdown_list_indent_stack.last() != Some(&content_col) {
-                        state.markdown_list_indent_stack.push(content_col);
+                    // Unordered list marker.
+                    if matches!(content[rel_block_start], '-' | '*' | '+')
+                        && (rel_block_start + 1 == m
+                            || matches!(content[rel_block_start + 1], ' ' | '\t'))
+                    {
+                        let abs_start = container_start + rel_block_start;
+                        let abs_end = abs_start + 1;
+                        tokens.push(Token::new(
+                            abs_start,
+                            abs_end,
+                            TokenKind::MarkdownUlistMarker,
+                        ));
+                        let content_col =
+                            markdown_list_content_indent(chars, abs_end) - content_base_col;
+                        register_markdown_list_indent(&mut state, in_quote, content_col);
+                        inline_start = abs_end;
+                        handled = true;
+                    } else if let Some(marker_end_rel) =
+                        markdown_ordered_list_marker(content, rel_block_start)
+                    {
+                        let abs_start = container_start + rel_block_start;
+                        let abs_end = container_start + marker_end_rel;
+                        tokens.push(Token::new(
+                            abs_start,
+                            abs_end,
+                            TokenKind::MarkdownOlistMarker,
+                        ));
+                        let content_col =
+                            markdown_list_content_indent(chars, abs_end) - content_base_col;
+                        register_markdown_list_indent(&mut state, in_quote, content_col);
+                        inline_start = abs_end;
+                        handled = true;
                     }
-                    state.markdown_list_indent = Some(content_col);
-                    inline_start = block_start + 1;
-                } else if let Some(marker_end) = markdown_ordered_list_marker(chars, block_start) {
-                    tokens.push(Token::new(
-                        block_start,
-                        marker_end,
-                        TokenKind::MarkdownOlistMarker,
-                    ));
-                    let content_col = markdown_list_content_indent(chars, marker_end);
-                    if state.markdown_list_indent_stack.last() != Some(&content_col) {
-                        state.markdown_list_indent_stack.push(content_col);
+                    if !handled {
+                        inline_start = container_start + rel_block_start;
                     }
-                    state.markdown_list_indent = Some(content_col);
-                    inline_start = marker_end;
-                } else {
-                    inline_start = block_start;
                 }
+            } else {
+                inline_start = container_start;
             }
         }
 
@@ -760,7 +913,13 @@ impl Lexer {
         let mut content_pos = 0usize;
         let mut has_content = false;
         for token in &tokens {
-            if token.kind != TokenKind::Comment {
+            if !matches!(
+                token.kind,
+                TokenKind::Comment
+                    | TokenKind::MarkdownQuote
+                    | TokenKind::MarkdownUlistMarker
+                    | TokenKind::MarkdownOlistMarker
+            ) {
                 continue;
             }
             if chars[content_pos..token.start]
@@ -777,6 +936,11 @@ impl Lexer {
         }
         state.markdown_prev_content = has_content;
         state.markdown_prev_paragraph = has_content;
+        state.markdown_block_state = if has_content {
+            MarkdownBlockState::Content
+        } else {
+            MarkdownBlockState::Boundary
+        };
         (tokens, state)
     }
 }

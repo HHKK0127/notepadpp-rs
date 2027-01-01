@@ -1374,18 +1374,28 @@
   引用符内の > では閉じない）、4 スペース/タブ（4 カラム展開）のインデントコードブロック
   （MarkdownCodeBlock、LexState::markdown_indented_code で継続行・内部空行を保持）、
   バックスラッシュエスケープ（MarkdownEscape）を色分けする。インデントコードブロックは
-  CommonMark に合わせて段落を中断せず、前後の空行・見出しや水平線などのブロック境界で
-  開始し、リストの内容インデント（LexState::markdown_list_indent /
+  CommonMark に合わせて段落を中断せず、LexState::markdown_block_state で追跡するブロック
+  境界（文書先頭・空行・見出し・水平線・フェンス・コメントのみの行・引用内の空行 `>` など）
+  かつ直前が段落でない場合に開始し、リストの内容インデント（LexState::markdown_list_indent /
   markdown_list_indent_stack、ネストしたリストはスタックで外側インデントと整合）を
-  考慮してリスト継続行を誤判定しない。空白行は複数行 HTML タグ状態を閉じ、
+  考慮してリスト継続行を誤判定しない。ブロック引用は `>` の入れ子深さを
+  LexState::markdown_quote_depth に保持し、引用内のリスト（`> - item` / `> 1. item` /
+  ネストしたリスト・継続行）は引用内容の先頭からの相対カラムで
+  LexState::markdown_quote_list_indent / markdown_quote_list_indent_stack に追跡し、引用内
+  インデントコードは引用内リストの内容インデント + 4 カラムを要求する。引用の空行 `>` は
+  引用・リスト・引用内コードの状態を保ったブロック境界として扱い、引用符のない空行または
+  引用外に出る行で引用スコープの状態をクリアする（段落の遅延継続行は引用を維持する）。
+  空白行は複数行 HTML タグ状態を閉じ、
   HTML コメントのみの行（単一行コメント・複数行コメント終端）は段落状態をリセットし
   （終端行でも `-->` の後に実テキストが続く行は内容行として扱う）、インデントコード
-  行は Setext 見出しの前内容に数えない。ブロック引用内のリストは引き続き近似で、インデントコード
-  開始には直前が段落でないことに加え空白行またはブロック境界が必要。上流 LexMarkdown.cxx 自体はインデントコードブロックと
+  行は Setext 見出しの前内容に数えない。引用内の見出し・Setext 下線・水平線も認識する
+  （引用内のフェンスコード開始は未対応）。上流 LexMarkdown.cxx 自体はインデントコードブロックと
   埋め込み HTML を対象外とするため、これらは本移植の独自拡張。複数行状態は LexState
   （markdown_fence / markdown_indented_code / markdown_html_tag / markdown_html_comment /
-  markdown_prev_content / markdown_prev_paragraph / markdown_list_indent /
-  markdown_list_indent_stack）に保持し、reset_embedded_code_state でクリアする。stylers.model.xml に markdown の WordsStyle 表が
+  markdown_prev_content / markdown_prev_paragraph / markdown_block_state /
+  markdown_quote_depth / markdown_quote_list_indent / markdown_quote_list_indent_stack /
+  markdown_list_indent / markdown_list_indent_stack）に保持し、reset_embedded_code_state で
+  クリアする。stylers.model.xml に markdown の WordsStyle 表が
   無いため、TokenKind::style_names() は上流スタイル名候補（CODE BLOCK / BLOCK QUOTE /
   ULIST ITEM / OLIST ITEM / HRULE / LINK / STRIKEOUT 等）と既存名フォールバックを持ち、
   エディター・印刷 PDF・Markdown プレビューのコードフェンスで共通の内蔵フォールバック色
