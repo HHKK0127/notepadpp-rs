@@ -499,6 +499,33 @@ fn caml_sml_whitespace_escapes() {
     );
     assert_eq!(state, LexState::default());
 
+    // The closing backslash can be the last character on its own line.
+    let line = r#""a\"#;
+    let (_, state) = sml.tokenize_line(line, LexState::default());
+    assert_eq!(state.caml_sml_white, Some(CamlWhiteOuter::String));
+    let line = r#"\"#;
+    let (tokens, state) = sml.tokenize_line(line, state);
+    assert_eq!(
+        token_texts(line, &tokens),
+        vec![(TokenKind::String, "\\".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+
+    // A continuation line without a closing backslash keeps the escape open.
+    let line = r#""a\"#;
+    let (_, state) = sml.tokenize_line(line, LexState::default());
+    let line = r#"  still"#;
+    let (tokens, state) = sml.tokenize_line(line, state);
+    assert!(tokens.is_empty());
+    assert_eq!(state.caml_sml_white, Some(CamlWhiteOuter::String));
+    let line = r#"  \b""#;
+    let (tokens, state) = sml.tokenize_line(line, state);
+    assert_eq!(
+        token_texts(line, &tokens),
+        vec![(TokenKind::String, "\\b\"".to_string())]
+    );
+    assert_eq!(state, LexState::default());
+
     // Whitespace escape inside an SML character literal.
     assert_eq!(
         tokens_of(&sml, r##"#"a\ \b""##),

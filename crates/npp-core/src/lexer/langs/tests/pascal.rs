@@ -269,6 +269,22 @@ fn pascal_strings_characters_and_multiline_strings() {
         tokens_of(&pascal, "''''"),
         vec![(TokenKind::String, "''''".to_string())]
     );
+
+    // A closing quote run longer than the opening count consumes only the
+    // opening count, leaves the next quote unstyled (skipped), and resumes
+    // normal tokenization after it.
+    let (_, state) = pascal.tokenize_line("'''", LexState::default());
+    let line = "''''; x";
+    let (tokens, state) = pascal.tokenize_line(line, state);
+    assert_eq!(
+        token_texts(line, &tokens),
+        vec![
+            (TokenKind::MultiLineString, "'''".to_string()),
+            (TokenKind::Operator, ";".to_string()),
+            (TokenKind::Identifier, "x".to_string()),
+        ]
+    );
+    assert_eq!(state.pascal_line_state, PascalLineState::Default);
 }
 
 #[test]

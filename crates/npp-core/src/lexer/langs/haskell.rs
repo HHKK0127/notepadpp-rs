@@ -436,7 +436,8 @@ impl Lexer {
     /// (`CAPITAL`) forms, track dotted module qualifications, keywords from
     /// `instre1`, and contextual `MODULE` naming after `module` / `import`.
     /// A leading `#` line (when `lexer.haskell.cpp` is enabled, its default)
-    /// is a `PREPROCESSOR` line with backslash continuation.
+    /// is a `HaskellPreprocessor` line with backslash continuation
+    /// (`PREPROCESSOR`, falling back to `COMMENT LINE` in the bundled table).
     pub(in crate::lexer) fn tokenize_haskell(
         &self,
         line: &str,
