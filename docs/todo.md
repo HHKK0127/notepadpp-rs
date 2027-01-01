@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 01055464c9b7524df2dac057490c432bb4592f55 -->
+<!-- hash: d8663dc888c33325fe8267253304b215ff94ba96 -->
 
 ## todo
 
@@ -652,6 +652,18 @@
   > Markdown TeX の \renewenvironment・\let 文字・\def 先頭/制御記号区切り対応を main へ統合 commit: 7b5abc9
 - [x] `  #114.112` レビュー修正: Pageant フォールバックのタイムアウトと Windows dead_code
   > Pageant フォールバックの個別タイムアウトと Windows dead_code 修正を main へ統合 commit: 7ceab43
+- [x] `  #114.113` Markdown TeX 残差: \pmod/\pod 引数省略・CSS色名・\text 内数式
+  > Markdown TeX の \pmod/\pod 引数省略・CSS色名・\text 内数式対応を main へ統合 commit: e5e2824
+- [x] `  #114.114` PDF 残差: CFF1 name-keyed サブセットの subr/hintmask/escaped 対応
+  > CFF1 name-keyed サブセットの subr/hintmask/escaped 検証拡張を main へ統合 commit: 29f44c8
+- [x] `  #114.115` Markdown プレビュー残差: 複数行・ハード改行を含む混在行ベースライン
+  > Markdown 複数行・ハード改行を含む混在行ベースライン修正を main へ統合 commit: 05f8f4e
+- [x] `  #114.116` Markdown TeX 残差: \edef/\xdef と array 位置指定
+  > Markdown TeX の \edef/\xdef と array 位置指定対応を main へ統合 commit: a2b35c6
+- [x] `  #114.117` レビュー修正: PDF CFF1 flex オペランド数検証
+  > PDF CFF1 flex オペランド数検証のレビュー修正を main へ統合 commit: 2fd55a8
+- [x] `  #114.118` レビュー修正: Markdown TeX \`\text{}\` 内の正規化コマンド
+  > Markdown TeX \text グループ内正規化仕様の文書化・回帰テストを main へ統合 commit: 68d7bb7
 - [x] `#115.1.001` PHP 文字列・ヒアドキュメント内の変数補間を色分けする
   > 並行実装中: worktree /home/hirokikogarumai/.local/share/opencode/worktree/d0fc84/task-115-1-php-strings（ブランチ task-115-1-php-strings）。完了後レビューして main へ cherry-pick。
   > PHP のダブルクォート文字列・補間ヒアドキュメント内の変数補間を StringVariable/ComplexVariable として実装し、nowdoc・エスケープ・複数行・埋め込み/単体/Markdown フェンスをテスト。commit 4ede9f4、レビュー指摘を 5d1ea87 で反映。 commit: 4ede9f4
@@ -820,6 +832,16 @@
   > UDL 複数部キーワードの改行またぎと境界近似を main へ統合 commit: bc95eff
 - [x] `#115.1.077` レビュー修正: UDL レガシー XML 引用トークン解釈の後方互換
   > UDL レガシー XML 引用トークンの後方互換修正を main へ統合 commit: 9bd70b0
+- [x] `#115.1.078` UDL Delimiters 残差: EOL escape 空行と同一行末 open/close 重なり
+  > UDL Delimiters EOL escape 空行・同一行末 open/close 重なり対応を main へ統合 commit: c92e53d
+- [x] `#115.1.079` Markdown ソースレクサー残差: ブロック引用内リストとインデントコード近似
+  > Markdown ソースレクサーの引用内リスト・インデントコード境界改善を main へ統合 commit: f44b171
+- [x] `#115.1.080` Markdown ソースレクサー残差: ブロック引用内のフェンスコード
+  > Markdown ブロック引用内フェンスコード対応を main へ統合 commit: d1fcc9e
+- [x] `#115.1.081` Markdown ソースレクサー残差: 引用マーカー間の複数スペース・タブ
+  > Markdown 引用マーカー間の複数スペース・タブ解析を main へ統合 commit: 4a3af93
+- [x] `#115.1.082` レビュー修正: Markdown lexer のタブカラム判定と O(n²) 引用解析
+  > Markdown lexer のタブカラム判定と引用プレフィックス O(n) 化レビュー修正を main へ統合 commit: aa9f906
 - [x] `  #115.002` 持ち越し: SFTP / クラウド（Cloud Link）対応
   > SFTP 対応を実装（commits 6d5362f/8ee3d6b/79e6c0a 由来 + レビュー修正 493de57）。npp-core::remote に RemoteSession(FTP/SFTP) と SftpSession を追加し、russh 0.67.1（ring、最小フィーチャー）+ russh-sftp 4.0.0 + tokio(rt/time) を使用。パスワード認証、known_hosts 検証（未知・変更・読み取り不能は拒否、変更鍵に SHA256 fingerprint、ssh-rsa SHA1 除外）、一覧/移動/ダウンロード64MiB/アップロード一時ファイル+原子的rename/削除/mkdir/rmdir、パス検証（..・制御文字・\拒否、結合後長検証）、一覧100k逐次上限、接続全体60秒・操作30秒タイムアウト、UI の FTP/SFTP 切替・既定ポート21/22・既存プロファイルのカスタムポート/remote_dir保持、ダウンロードキャッシュ0700/0600・単一ファイル名検証・シンボリックリンク拒否。第三者レビューの重大1件・中9件・nitを修正。検証: cargo fmt/clippy clean、cargo test --workspace 576 passed、cargo deny check / cargo audit exit 0。残差: 鍵ファイル/ssh-agent認証、FTPS/TLS、TOFU、UIでの新規カスタムポート入力、実SFTPサーバー接続テスト。Cloud Linkは設定パスのみで同期未実装。
   > SFTP 対応を実装し第三者レビュー指摘を修正。russh/russh-sftp によるパスワード認証・known_hosts 検証・一覧/移動/DL/UL/削除/mkdir/rmdir、UI プロトコル切替、パストラバーサル対策、アップロード原子的置換、一覧逐次上限、タイムアウトを実装。cargo test --workspace 576 passed、fmt/clippy/deny/audit success、CI run 52289556486 全ジョブ success。 commit: b5c10cf commit: 201618d commit: c62fc1f commit: 493de57
