@@ -3993,6 +3993,10 @@ fn normalize_math_latex_with_depth(input: &str, depth: usize) -> String {
                             out.push_str(&rewritten);
                             i = next_index;
                         } else {
+                            // Groups without top-level `$...$` are copied raw.
+                            // Nested normalization commands (for example
+                            // `\textcolor{teal}{x}` or `\pmod n` inside
+                            // `\text{...}`) are intentionally left untouched.
                             out.push_str(&input[i..end]);
                             i = push_raw_math_group_if_follows(input, end, &mut out).unwrap_or(end);
                         }
@@ -4111,7 +4115,9 @@ fn single_math_token_end(input: &str, start: usize) -> Option<usize> {
 
 /// Rewrite inline `$...$` inside a `\text{...}` group into adjacent
 /// `\text{...}` and math groups. Nested or unbalanced forms return `None` so
-/// the original group stays untouched for the safe fallback path.
+/// the original group stays untouched for the safe fallback path. Text parts
+/// are kept raw; commands inside `\text{...}` (for example `\textcolor` or
+/// `\pmod`) are not normalized.
 fn rewrite_math_text_group(
     input: &str,
     after_command: usize,
@@ -7830,6 +7836,23 @@ mod tests {
                 r"\textcolor[HTML]{6495ed}{x}",
             ),
             (r"\color{teal}x", r"\color[HTML]{008080}x"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(normalize_math_latex(input), expected, "input: {input}");
+        }
+    }
+
+    #[test]
+    fn math_normalizer_keeps_text_group_contents_raw() {
+        let cases = [
+            (r"\text{\textcolor{teal}{x}}", r"\text{\textcolor{teal}{x}}"),
+            (r"\text{\color{teal} x}", r"\text{\color{teal} x}"),
+            (r"\text{\pmod n}", r"\text{\pmod n}"),
+            (r"\text{a \pod{n} b}", r"\text{a \pod{n} b}"),
+            (
+                r"\text{a \textcolor{teal}{x} $y$ b}",
+                r"\text{a \textcolor{teal}{x} }{y}\text{ b}",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(normalize_math_latex(input), expected, "input: {input}");
