@@ -3007,10 +3007,26 @@ pub3RlcGFkcHAtcnMgcDUyMSB0ZXN0IGtleQ==
     ) -> Result<rustls::StreamOwned<rustls::ServerConnection, TcpStream>, String> {
         let conn = rustls::ServerConnection::new(config).map_err(|e| e.to_string())?;
         let mut tls = rustls::StreamOwned::new(conn, stream);
-        if tls.conn.is_handshaking() {
-            tls.conn
-                .complete_io(&mut tls.sock)
-                .map_err(|e| e.to_string())?;
+        if tls.conn.is_handshaking()
+            && let Err(error) = tls.conn.complete_io(&mut tls.sock)
+        {
+            // Flush a queued TLS alert and drain pending peer bytes before
+            // closing. On Windows, closing with unread data sends a TCP RST
+            // that can hide the alert from the client.
+            while tls.conn.wants_write() {
+                if tls.conn.write_tls(&mut tls.sock).is_err() {
+                    break;
+                }
+            }
+            let _ = tls.sock.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Write);
+            let _ = tls
+                .sock
+                .set_read_timeout(Some(std::time::Duration::from_millis(100)));
+            let mut drain = [0u8; 512];
+            let _ = tls.sock.read(&mut drain);
+            let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+            return Err(error.to_string());
         }
         Ok(tls)
     }
