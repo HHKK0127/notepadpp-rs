@@ -2739,11 +2739,14 @@ fn math_metrics_from_box(
 const MAX_MATH_NORMALIZE_DEPTH: usize = 16;
 
 /// A simple user macro definition such as `\newcommand{\R}{\mathbb{R}}` or
-/// `\def\pair#1,#2{#1+#2}`. `param_delimiters[i]` is the literal delimiter
-/// that terminates parameter `i + 1`; an empty string means an undelimited
-/// brace-group or single-token argument.
+/// `\def\pair#1,#2{#1+#2}`. `prefix_delimiter` is the literal text required
+/// directly after the macro name before the first parameter.
+/// `param_delimiters[i]` is the literal delimiter that terminates parameter
+/// `i + 1`; an empty string means an undelimited brace-group or single-token
+/// argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct MathMacroDef {
+    prefix_delimiter: String,
     param_delimiters: Vec<String>,
     optional_default: Option<String>,
     body: String,
@@ -2834,6 +2837,7 @@ fn may_define_math_macros(input: &str) -> bool {
         "\\gdef",
         "\\let",
         "\\newenvironment",
+        "\\renewenvironment",
     ]
     .iter()
     .any(|keyword| input.contains(keyword))
@@ -3003,10 +3007,10 @@ fn parse_math_macro_definitions(input: &str, table: &mut MathMacroTable) -> Opti
             "let" => {
                 i = parse_math_let_definition(input, end, table)?;
             }
-            "newenvironment" => {
+            "newenvironment" | "renewenvironment" => {
                 i = parse_math_environment_definition(input, end, table)?;
             }
-            "edef" | "xdef" | "renewenvironment" => {
+            "edef" | "xdef" => {
                 // Unsupported definition forms fall back instead of rendering
                 // half-expanded math.
                 return None;
@@ -3054,6 +3058,7 @@ fn parse_math_command_definition(
         return None;
     }
     let def = MathMacroDef {
+        prefix_delimiter: String::new(),
         param_delimiters: vec![String::new(); params],
         optional_default,
         body,
@@ -3111,9 +3116,11 @@ fn parse_math_control_word_at(input: &str, start: usize) -> Option<(String, usiz
     Some((input[start + 1..end].to_string(), end))
 }
 
-/// Parse `\let\alias=\target` / `\let\alias\target`. The target must be a
-/// control word; a defined target copies its definition, otherwise the alias
-/// expands to the target command name (unknown macros stay untouched later).
+/// Parse `\let\alias=\target` / `\let\alias\target`. A control-word target
+/// copies its definition when defined, otherwise the alias expands to the
+/// target command name (unknown macros stay untouched later). A control
+/// symbol target (`\%`, `\\`, ...) or a single-character target after `=`
+/// (`\let\plus=+`) becomes a literal alias; anything else falls back.
 fn parse_math_let_definition(
     input: &str,
     after_command: usize,
@@ -3122,17 +3129,39 @@ fn parse_math_let_definition(
     let mut j = skip_ascii_whitespace(input, after_command);
     let (alias, alias_end) = parse_math_control_word_at(input, j)?;
     j = skip_ascii_whitespace(input, alias_end);
-    if input[j..].starts_with('=') {
+    let has_equals = input[j..].starts_with('=');
+    if has_equals {
         j = skip_ascii_whitespace(input, j + 1);
     }
-    let (target, target_end) = parse_math_control_word_at(input, j)?;
-    let def = match table.defs.get(&target) {
-        Some(existing) => existing.clone(),
-        None => MathMacroDef {
-            param_delimiters: Vec::new(),
-            optional_default: None,
-            body: format!("\\{target}"),
-        },
+    let literal_def = |body: String| MathMacroDef {
+        prefix_delimiter: String::new(),
+        param_delimiters: Vec::new(),
+        optional_default: None,
+        body,
+    };
+    let (def, target_end) = if let Some((target, target_end)) = parse_math_control_word_at(input, j)
+    {
+        let def = match table.defs.get(&target) {
+            Some(existing) => existing.clone(),
+            None => literal_def(format!("\\{target}")),
+        };
+        (def, target_end)
+    } else if input[j..].starts_with('\\') {
+        let symbol = input[j + 1..].chars().next()?;
+        if symbol.is_ascii_alphabetic() || symbol.is_whitespace() {
+            return None;
+        }
+        let target_end = j + 1 + symbol.len_utf8();
+        (literal_def(input[j..target_end].to_string()), target_end)
+    } else if has_equals {
+        let target = input[j..].chars().next()?;
+        if target.is_whitespace() || matches!(target, '{' | '}' | '#' | '&' | '=' | '\\') {
+            return None;
+        }
+        let target_end = j + target.len_utf8();
+        (literal_def(target.to_string()), target_end)
+    } else {
+        return None;
     };
     table.defs.insert(alias, def);
     Some(skip_ascii_whitespace(input, target_end))
@@ -3151,9 +3180,11 @@ fn parse_math_environment_name(raw: &str) -> Option<String> {
     Some(name.to_string())
 }
 
-/// Parse `\newenvironment{name}[n][default]{begin}{end}`. Arguments are
-/// accepted from `\begin{name}` like `\newcommand`; the end body takes no
-/// parameters (LaTeX also forbids using them there).
+/// Parse `\newenvironment{name}[n][default]{begin}{end}` and its
+/// `\renewenvironment` form (which overwrites an existing environment, or
+/// defines it when absent). Arguments are accepted from `\begin{name}` like
+/// `\newcommand`; the end body takes no parameters (LaTeX also forbids using
+/// them there).
 fn parse_math_environment_definition(
     input: &str,
     after_command: usize,
@@ -3195,13 +3226,29 @@ fn parse_math_environment_definition(
     Some(end_close + 1)
 }
 
-/// TeX parameter texts may only delimit parameters with plain tokens; brace
-/// groups and control sequences are rejected so the caller falls back to code.
+/// Delimiters may contain plain characters and control symbols such as `\,`;
+/// brace characters, parameter markers, control words, and blank control
+/// symbols are rejected so the caller falls back to code.
 fn validate_math_macro_delimiter(delimiter: &str) -> bool {
-    delimiter.len() <= MAX_MATH_MACRO_ARG_BYTES
-        && !delimiter
-            .chars()
-            .any(|ch| matches!(ch, '\\' | '{' | '}' | '#'))
+    if delimiter.len() > MAX_MATH_MACRO_ARG_BYTES {
+        return false;
+    }
+    let mut chars = delimiter.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let Some(symbol) = chars.next() else {
+                    return false;
+                };
+                if symbol.is_ascii_alphabetic() || symbol.is_whitespace() {
+                    return false;
+                }
+            }
+            '{' | '}' | '#' => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn parse_math_def_definition(
@@ -3221,6 +3268,7 @@ fn parse_math_def_definition(
     let name = input[j + 1..name_end].to_string();
     // TeX ignores spaces after the control word before the parameter text.
     let mut cursor = skip_ascii_whitespace(input, name_end);
+    let mut prefix_delimiter = String::new();
     let mut param_delimiters: Vec<String> = Vec::new();
     let mut delimiter = String::new();
     let body_start = loop {
@@ -3229,9 +3277,8 @@ fn parse_math_def_definition(
             '{' => {
                 if let Some(last) = param_delimiters.last_mut() {
                     *last = delimiter;
-                } else if !delimiter.is_empty() {
-                    // A literal prefix without parameters is unsupported.
-                    return None;
+                } else {
+                    prefix_delimiter = delimiter;
                 }
                 break cursor;
             }
@@ -3244,15 +3291,28 @@ fn parse_math_def_definition(
                 }
                 if let Some(previous) = param_delimiters.last_mut() {
                     *previous = delimiter;
-                } else if !delimiter.is_empty() {
-                    // Prefix delimiters before `#1` are unsupported.
-                    return None;
+                } else {
+                    prefix_delimiter = delimiter;
                 }
                 delimiter = String::new();
                 param_delimiters.push(String::new());
                 cursor += 1 + digit_ch.len_utf8();
             }
-            '\\' => return None,
+            '\\' => {
+                // Only a control symbol (`\,`, `\{`, ...) may appear in
+                // parameter text; control words fall back to code.
+                let symbol = input[cursor + 1..].chars().next()?;
+                if symbol.is_ascii_alphabetic() || symbol.is_whitespace() {
+                    return None;
+                }
+                if delimiter.len().saturating_add(1 + symbol.len_utf8()) > MAX_MATH_MACRO_ARG_BYTES
+                {
+                    return None;
+                }
+                delimiter.push('\\');
+                delimiter.push(symbol);
+                cursor += 1 + symbol.len_utf8();
+            }
             _ => {
                 if delimiter.len().saturating_add(ch.len_utf8()) > MAX_MATH_MACRO_ARG_BYTES {
                     return None;
@@ -3262,9 +3322,10 @@ fn parse_math_def_definition(
             }
         }
     };
-    if !param_delimiters
-        .iter()
-        .all(|delimiter| validate_math_macro_delimiter(delimiter))
+    if !validate_math_macro_delimiter(&prefix_delimiter)
+        || !param_delimiters
+            .iter()
+            .all(|delimiter| validate_math_macro_delimiter(delimiter))
     {
         return None;
     }
@@ -3276,6 +3337,7 @@ fn parse_math_def_definition(
     table.defs.insert(
         name,
         MathMacroDef {
+            prefix_delimiter,
             param_delimiters,
             optional_default: None,
             body,
@@ -3390,6 +3452,7 @@ fn expand_math_segment(
         let (args, cursor) = parse_math_macro_args(
             input,
             end,
+            &def.prefix_delimiter,
             &def.param_delimiters,
             def.optional_default.as_deref(),
         )?;
@@ -3406,9 +3469,17 @@ fn expand_math_segment(
 fn parse_math_macro_args(
     input: &str,
     mut cursor: usize,
+    prefix_delimiter: &str,
     param_delimiters: &[String],
     optional_default: Option<&str>,
 ) -> Option<(Vec<String>, usize)> {
+    if !prefix_delimiter.is_empty() {
+        let prefix_start = skip_ascii_whitespace(input, cursor);
+        if !input[prefix_start..].starts_with(prefix_delimiter) {
+            return None;
+        }
+        cursor = prefix_start + prefix_delimiter.len();
+    }
     let mut args = Vec::with_capacity(param_delimiters.len());
     let mut total_arg_bytes = 0usize;
     let first_mandatory = if let Some(default) = optional_default {
@@ -3507,6 +3578,7 @@ fn expand_math_environment(
     let (args, cursor) = parse_math_macro_args(
         input,
         close + 1,
+        "",
         &env.param_delimiters,
         env.optional_default.as_deref(),
     )
@@ -6398,7 +6470,7 @@ mod tests {
             r"\newcommand{\a}{\b}\newcommand{\b}{\a}\a",
             r"\def\foo#2{bar}\foo{x}",
             r"\edef\foo{x}",
-            r"\renewenvironment{foo}{a}{b}",
+            r"\xdef\foo{x}",
             r"\newcommand{\f}[1]{#1}\f",
             r"\newcommand{\bad}[1]{#2}",
         ] {
@@ -6439,6 +6511,17 @@ mod tests {
             (r"\def\rest#1;{(#1)}\rest{a;b};", "({a;b})"),
             (r"\def\rest#1;{(#1)}\rest a\,b;", r"(a\,b)"),
             (r"\def\trim#1.{#1}\trim abc.", "abc"),
+            (r"\def\foo x{bar}\foo x", "bar"),
+            (r"\gdef\foo x{bar}\foo x", "bar"),
+            (r"\def\foo a#1{[#1]}\foo ax", "[x]"),
+            (r"\def\foo a#1{[#1]}\foo a{x}", "[x]"),
+            (r"\def\pair a#1,#2{(#1,#2)}\pair ax,b", "(x,b)"),
+            (r"\def\foo,#1{<#1>}\foo,a", "<a>"),
+            (r"\def\foo#1\,{<#1>}\foo a\,b", "<a>b"),
+            (r"\def\pair#1\;#2{(#1|#2)}\pair a\;b", "(a|b)"),
+            (r"\def\esc#1\{{<#1>}\esc a\{b", "<a>b"),
+            (r"\def\pct#1\%{[#1]}\pct a\%b", "[a]b"),
+            (r"\def\foo#1\,{<#1>}\foo {a\,b}\,c", "<{a\\,b}>c"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -6479,14 +6562,13 @@ mod tests {
             r"\def\foo#1#1{bar}",
             r"\def\foo#1,",
             r"\def\foo#1,{#2}\foo{a},",
-            r"\def\foo,#1{bar}\foo,a",
             r"\def\foo#1{bar",
             r"\def\foo#1,{bar}\foo{a}",
-            r"\def\foo#1\,{bar}",
+            r"\def\foo#1\,{bar}\foo a",
+            r"\def\foo#1\alpha{bar}\foo a\alphab",
             r"\def\foo#1}{bar}",
             r"\def\foo#1{bar#0}\foo{x}",
             r"\def\foo#1{bar#2}\foo{x}",
-            r"\def\foo x{bar}",
         ] {
             assert_eq!(expand_math_macros(input), None, "input: {input}");
         }
@@ -6552,6 +6634,16 @@ mod tests {
             (r"\let\foo=\bar\foo", r"\bar"),
             (r"\let\empty=\R", ""),
             (r"\newcommand{\R}{a}\let\A=\R\renewcommand{\R}{b}\A\R", "ab"),
+            (r"\let\plus=+\plus x", "+ x"),
+            (r"\let\minus=-\minus x", "- x"),
+            (r"\let\ident=x\ident", "x"),
+            (r"\let\pct=\%\pct", r"\%"),
+            (r"\let\amp=\&\amp", r"\&"),
+            (r"\let\comma=\,a\comma b", r"a\, b"),
+            (r"\let\open=\{a\open b", r"a\{ b"),
+            (r"\let\brk=\\a\brk b", r"a\\ b"),
+            (r"\let\pct\%\pct", r"\%"),
+            (r"\let\a=+\let\b=\a\b", "+"),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -6576,6 +6668,10 @@ mod tests {
             r"\let\a=\ ",
             r"\let\a == \b\a",
             r"\let\a = ",
+            r"\let\a ==",
+            r"\let\a={",
+            r"\let\a b",
+            r"\let\a=\",
         ] {
             assert_eq!(expand_math_macros(input), None, "input: {input}");
         }
@@ -6637,6 +6733,15 @@ mod tests {
                 r"\newenvironment{foo}{a}{b}\begin{bar}x\end{bar}",
                 r"\begin{bar}x\end{bar}",
             ),
+            (
+                r"\newenvironment{box}{[}{]}\renewenvironment{box}{(}{)}\begin{box}x\end{box}",
+                "(x)",
+            ),
+            (r"\renewenvironment{box}{[}{]}\begin{box}x\end{box}", "[x]"),
+            (
+                r"\renewenvironment{box}[2][d]{(#1,#2)}{}\begin{box}{a}\end{box}",
+                "(d,a)",
+            ),
         ];
         for (input, expected) in cases {
             assert_eq!(
@@ -6666,6 +6771,12 @@ mod tests {
             r"\newenvironment{foo}[0][d]{a}{b}",
             r"\newenvironment{foo}[1]{#1}{#1}\begin{foo}x\end{foo}",
             r"\newenvironment{loop}{\begin{loop}}{}\begin{loop}\end{loop}",
+            r"\renewenvironment{foo}{a}",
+            r"\renewenvironment{foo}{a}{b",
+            r"\renewenvironment{foo}{a}{b}\begin{foo}x",
+            r"\renewenvironment{foo}{a}{b}\end{foo}",
+            r"\renewenvironment{foo}[1]{#1}{#2}\begin{foo}x\end{foo}",
+            r"\renewenvironment{loop}{\begin{loop}}{}\begin{loop}\end{loop}",
         ] {
             assert_eq!(expand_math_macros(input), None, "input: {input}");
         }
@@ -6709,6 +6820,15 @@ mod tests {
         let mut ok_let = String::from(r"\let\A=\mathbb\A{R}");
         expand_latex_with_table(&mut ok_let, &mut table);
         assert_eq!(ok_let, r"\mathbb{R}");
+        let mut bad_renew = String::from(r"\renewenvironment{box}{a}{b}\begin{box}x");
+        expand_latex_with_table(&mut bad_renew, &mut table);
+        assert_eq!(bad_renew, r"\renewenvironment{box}{a}{b}\begin{box}x");
+        assert_eq!(table.envs["box"].begin, "[");
+        let mut renew_char =
+            String::from(r"\renewenvironment{box}{(}{)}\let\plus=+\begin{box}\plus\end{box}");
+        expand_latex_with_table(&mut renew_char, &mut table);
+        assert_eq!(renew_char, "(+)");
+        assert_eq!(table.envs["box"].begin, "(");
     }
 
     #[test]
@@ -6728,6 +6848,22 @@ mod tests {
             .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
             .collect();
         assert_eq!(maths, vec!["[x]"]);
+
+        let blocks = parse_markdown(
+            "$$\n\\renewenvironment{box}{[\\plus}{\\plus]}\\let\\plus=+\n$$\n\nInline $\\begin{box}x\\end{box}$.\n",
+        );
+        match &blocks[0] {
+            MdBlock::Math { latex } => assert_eq!(latex.trim(), ""),
+            other => panic!("expected display math, got {other:?}"),
+        }
+        let MdBlock::Paragraph(runs) = &blocks[1] else {
+            panic!("expected paragraph, got {:?}", blocks[1]);
+        };
+        let maths: Vec<&str> = runs
+            .iter()
+            .filter_map(|run| run.math.as_ref().map(|math| math.latex.as_str()))
+            .collect();
+        assert_eq!(maths, vec!["[+x+]"]);
     }
 
     #[test]
@@ -6839,6 +6975,10 @@ mod tests {
             r"\newcommand{\R}{\mathbb{R}}\let\RR=\R\RR^n",
             r"\newenvironment{box}{[}{]}\begin{box}x\end{box}",
             r"\newenvironment{box}[1]{(#1)^2}{}\begin{box}{x}\end{box}",
+            r"\renewenvironment{box}{[}{]}\begin{box}x\end{box}",
+            r"\let\plus=+\plus x",
+            r"\def\foo a#1{[#1]}\foo ax",
+            r"\def\foo#1\,{<#1>}\foo a\,b",
         ] {
             let svg = render_math_svg(&font, input, false, 0, body)
                 .unwrap_or_else(|| panic!("expected SVG for {input}"));
