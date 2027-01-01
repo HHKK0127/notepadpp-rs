@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: c9e96ce1aa35fc40bc158398f6ab2b0d4188434d -->
+<!-- hash: c6abbbd129e490b04012e79afa39da1aa7ebd75a -->
 
 ## todo
 
@@ -54,6 +54,7 @@
   > 並行 4 タスクを main へ統合: #115.1.32 MATLAB 専用レクサー (eee9798)、#115.1.33 Fortran 専用レクサー (ef69017)、#115.1.34 Lua 専用レクサー (a9eeef3)、#115.1.35 Erlang 専用レクサー (a9d03ba)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): Fortran 自由形式の `& ! comment` 継続・空行/コメント行を挟む継続・固定形式列 73 の指令を修正し、文字列内の `!` は内容として扱うよう回帰修正。Erlang の終端引用符を連続バックスラッシュの偶数/奇数で判定し `2#`/`16#` の桁なしを Error に修正。README/docs の専用レクサー一覧・残差を更新。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: YAML 明示キー本体の値継続行インデント追跡、LaTeX の fold・任意引数先読み、MATLAB の fold・Octave モード、Fortran の fold、Lua の fold・STRING EOL 専用 WordsStyle、Erlang の fold と一部上流癖の簡略化、VB の複数行文字列・fold。
   > 並行 3 タスクを main へ統合: #115.1.37 VHDL 専用レクサー (2f41c95)、#115.1.36 Tcl 専用レクサー (654289c)、#115.1.38 Verilog 専用レクサー (4eca50c)。第三者レビュー指摘対応 (d2f905b): Verilog の `always @(*)` / `@ (*)` 感度リストを属性と誤認しない文脈判定、空 `(*)` 除外、属性内文字列の `*)` を考慮した閉じ判定、README の TokenKind/トークナイザ説明と docs の Verilog 数値差分を更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: VHDL の fold・符号付き指数拡張、Tcl の fold・WORD IN QUOTE 非出力・subParen 行またぎ非保持・波括弧非複数行状態、Verilog の fold・プリプロセッサ追跡・keywords3〜5・小数/符号付き指数の1トークン化・STRING EOL/ATTRIBUTE の WordsStyle 欠如。
   > 2026-12-31〜2027-01-01: レクサー分割（mod.rs 37k行→mod.rs/code.rs/bash.rb等+langs/配下へ分割）、Makefile .RECIPEPREFIX/define 継続・COW/展開上限/循環検出、Tcl コメント内 \# 数値、Erlang 異常系、UDL 複数部キーワード・forcePureLC・未知子要素保持・Delimiters 入れ子/複合グループ/Numbers 状態機械・Numbers/Operators 未設定フォールバック修正、Windows CI テストジョブとプラグインビルド修正、クリップボード HTML/RTF metadata 等を main 0256043 以降へ統合。残差は docs/upstream-deviations.md を参照（主に言語別 fold は共通インデント方式の意図的差分、UDL の一部複合/残差、CFF/他言語細部）。
+  > 2027-01-01〜02: 並行4タスクを main へ統合: #115.1.83 Pascal 専用レクサー（LexPascal 準拠、214145d）、#115.1.84 Haskell 専用レクサー（LexHaskell 準拠、aa9b70f）、#115.1.85 Caml 専用レクサー（LexCaml 準拠、ffbbcc9）、#115.1.86 CoffeeScript 専用レクサー（LexCoffeeScript 準拠、7f8938d）。第三者レビュー2回の指摘対応（c604c95, 428d3d3, 9273dd3）: Haskell 専用 HaskellPreprocessor で共有 Preprocessor の COMMENT LINE フォールバック回帰を解消、Pascal 複数行文字列終端直後の1文字スキップ、Caml SML whitespace escape 終端 \ を外側リテラルへ包含、Haskell FFI/ReservedOperator テスト、Caml 行末・継続テスト、Pascal 余剰引用符テスト、docs 更新。cargo fmt/clippy/deny/audit clean、workspace 1360 passed、CI run 53156872193 全6ジョブ success。残差は docs/upstream-deviations.md 参照。タスク #115.1 は継続中。
 
 ## done
 
@@ -883,4 +884,5 @@
 - [x] `      #121` 上流テーマXML 22個の同梱とテーマ選択・切り替え対応
   > 上流 `PowerEditor/installer/themes/*.xml` の22テーマを `crates/npp-core/assets/themes/` へ同梱し、Style Configurator から「Default」＋22テーマを選択・切り替えできるようにする。選択テーマを config.json に永続化し、Editor/印刷/Markdownプレビュー/埋め込み言語のスタイル解決に反映する。テーマ変更時はキャッシュ更新・全タブ再描画。THIRD-PARTY.md/NOTICE/docs/README も同期。既存のスタイル個別上書き（stylers.json）はテーマの上に適用する。
   > 上流テーマXML 22個の同梱と Style Configurator でのテーマ選択・切替対応を main へ統合 commit: 3826dc7
+  > 第三者レビュー指摘の修正を main へ統合（d9cd965, 505e375）: 名前付き構文テーマの Default Style 背景/前景をエディター・Markdown プレビュー・印刷へ反映し、構文色の明度補正を実際の構文背景の輝度基準へ変更（暗色テーマ×ライトUI、明色テーマ×ダークUIのコントラスト確保）。テーマ切替時の保存失敗表示と選択行・色入力クリア、.gitattributes でテーマ XML の改行保持、style_theme が XML 往復で Default に戻る仕様明記、set_active_theme/StyleTable::active のテスト追加、THIRD-PARTY.md にテーマ個別ライセンスの注記を追加（DansLeRUsh-Dark の CC BY-NC-SA 3.0、DarkModeDefault/Zenburn の GPL-2.0 等）。
 
