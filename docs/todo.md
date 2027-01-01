@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 96ebd56e67d44e96546fc25fc99a0cb78ef76acf -->
+<!-- hash: 131c1589b103df736491f7844f9fbd56a0c6a850 -->
 
 ## todo
 
@@ -863,4 +863,5 @@
 - [x] `      #118` README を簡潔化し詳細を docs へ分離
   > README.md が 564 行と長大なため、概要・クイックスタート中心の簡潔な英日併記 README に整理する。詳細な機能一覧は docs/porting-plan.md / docs/upstream-deviations.md へ参照を寄せ、キーバインドは docs/keybindings.md、リモート実サーバー統合テスト手順は docs/remote-live-testing.md、詳細な機能・移植方針の補足は docs/features.md 等へ移して README からリンクする。ビルド・Windows・WSLg IME・パッケージング・ライセンスの要点は維持する。
   > README を概要・クイックスタート中心に簡潔化し、詳細ガイドを docs へ分離 commit: 6a3682b
+  > 実績: README を 564 行から 166 行へ簡潔化し、詳細を docs/keybindings.md・docs/mcp-server.md・docs/remote-live-testing.md・docs/wslg-ime.md へ分離した（docs/features.md は作成せず、機能詳細は docs/porting-plan.md / docs/upstream-deviations.md を参照）。
 
