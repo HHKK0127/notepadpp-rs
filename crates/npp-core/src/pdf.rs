@@ -21,10 +21,12 @@
 //! ID/CID slot (so `/W`, `/ToUnicode`, cmap and hmtx stay valid) and replacing
 //! unused Type 2 charstrings with `endchar`; charset, FDSelect, strings,
 //! Private DICTs and subroutines are preserved. Name-keyed fonts are subset
-//! only when every used charstring is free of subroutine calls, hint masks,
-//! escaped operators and deprecated `seac` endchar composition; otherwise (and
-//! when subsetting does not shrink the program, or `fsType` sets No
-//! subsetting) the full program is embedded.
+//! only when every used charstring and every subroutine reachable from it can
+//! be statically verified to avoid deprecated `seac` endchar composition and
+//! other unsafe constructs (subroutine calls, hint masks and flex/arithmetic
+//! operators are supported when statically resolvable); otherwise (and when
+//! subsetting does not shrink the program, or `fsType` sets No subsetting) the
+//! full program is embedded.
 //!
 //! TrueType Collection (`ttcf`) files select the face reported by `fontdb`, or
 //! the face whose PostScript name matches the configured font, extract that
@@ -1697,54 +1699,311 @@ fn cff_fd_select_bytes(data: &[u8], offset: usize, num_glyphs: usize) -> Option<
         .map(<[u8]>::to_vec)
 }
 
-/// Conservative check for a Type 2 charstring whose unused-glyph removal is
-/// safe: no subroutine calls (`callsubr`/`callgsubr`), no hint masks or escaped
-/// (flex/arithmetic) operators, and no deprecated `seac` endchar composition
-/// (four/five operands). Anything not fully understood returns `false`.
-fn cff_charstring_is_self_contained(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    let mut stack = 0usize;
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        pos += 1;
-        match b {
-            32..=246 => stack += 1,
-            247..=254 => {
-                if pos >= bytes.len() {
-                    return false;
+/// Maximum Type 2 stem hints accepted by the charstring validator (CFF spec).
+const CFF_MAX_CHARSTRING_HINTS: usize = 96;
+/// Maximum Type 2 subroutine nesting depth (CFF spec).
+const CFF_MAX_SUBR_DEPTH: usize = 10;
+/// Upper bound on interpreted instructions per used charstring.
+const CFF_MAX_CHARSTRING_STEPS: usize = 100_000;
+/// Maximum Type 2 operand stack depth (CFF spec).
+const CFF_MAX_OPERANDS: usize = 48;
+
+/// Return the local Subrs INDEX item spans referenced by a Private DICT.
+fn cff_local_subr_items(
+    data: &[u8],
+    private_info: Option<(usize, usize)>,
+) -> Option<Vec<(usize, usize)>> {
+    let Some((size, offset)) = private_info else {
+        return Some(Vec::new());
+    };
+    let end = offset.checked_add(size)?;
+    let private = data.get(offset..end)?;
+    let entries = cff_parse_dict_entries(private)?;
+    let mut items = None;
+    for (op, operands) in entries {
+        if op != 19 {
+            continue;
+        }
+        if items.is_some() {
+            return None;
+        }
+        let [relative] = operands.as_slice() else {
+            return None;
+        };
+        let relative = usize::try_from(cff_dict_integer(*relative)?).ok()?;
+        if relative < size {
+            return None;
+        }
+        let mut pos = offset.checked_add(relative)?;
+        let index = cff_index_spans(data, &mut pos)?;
+        items = Some(index.items);
+    }
+    Some(items.unwrap_or_default())
+}
+
+fn cff_subr_bias(count: usize) -> i32 {
+    if count < 1240 {
+        107
+    } else if count < 33_900 {
+        1131
+    } else {
+        32_768
+    }
+}
+
+struct CffCharstringState {
+    stack: Vec<Option<i32>>,
+    hints: usize,
+    width_consumed: bool,
+    steps: usize,
+    ended: bool,
+}
+
+impl CffCharstringState {
+    fn push(&mut self, value: Option<i32>) -> Option<()> {
+        if self.stack.len() >= CFF_MAX_OPERANDS {
+            return None;
+        }
+        self.stack.push(value);
+        Some(())
+    }
+
+    fn pop(&mut self) -> Option<Option<i32>> {
+        self.stack.pop()
+    }
+}
+
+/// Static Type 2 charstring interpreter used to prove that replacing unused
+/// charstrings with `endchar` cannot affect used glyphs. Subroutines are
+/// followed with their real bias and hint state; `endchar` is accepted only
+/// with zero or one operand (no deprecated `seac` composition), and any
+/// unresolved/recursive call, unknown escaped operator, overlong hint mask or
+/// malformed instruction rejects the whole subset.
+struct CffCharstringChecker<'a> {
+    data: &'a [u8],
+    local_subrs: &'a [(usize, usize)],
+    global_subrs: &'a [(usize, usize)],
+}
+
+impl CffCharstringChecker<'_> {
+    fn check(&self, bytes: &[u8]) -> bool {
+        let mut state = CffCharstringState {
+            stack: Vec::new(),
+            hints: 0,
+            width_consumed: false,
+            steps: 0,
+            ended: false,
+        };
+        self.run(bytes, false, 0, &mut state).is_some() && state.ended
+    }
+
+    fn run(
+        &self,
+        bytes: &[u8],
+        is_subr: bool,
+        depth: usize,
+        state: &mut CffCharstringState,
+    ) -> Option<()> {
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            state.steps = state.steps.checked_add(1)?;
+            if state.steps > CFF_MAX_CHARSTRING_STEPS {
+                return None;
+            }
+            let b = *bytes.get(pos)?;
+            pos += 1;
+            match b {
+                32..=246 => state.push(Some(i32::from(b) - 139))?,
+                247..=250 => {
+                    let b1 = i32::from(*bytes.get(pos)?);
+                    pos += 1;
+                    state.push(Some((i32::from(b) - 247) * 256 + b1 + 108))?;
                 }
-                pos += 1;
-                stack += 1;
+                251..=254 => {
+                    let b1 = i32::from(*bytes.get(pos)?);
+                    pos += 1;
+                    state.push(Some(-(i32::from(b) - 251) * 256 - b1 - 108))?;
+                }
+                28 => {
+                    let raw = bytes.get(pos..pos.checked_add(2)?)?;
+                    pos += 2;
+                    state.push(Some(i32::from(i16::from_be_bytes([raw[0], raw[1]]))))?;
+                }
+                255 => {
+                    let _ = bytes.get(pos..pos.checked_add(4)?)?;
+                    pos += 4;
+                    state.push(None)?;
+                }
+                1 | 3 | 18 | 23 => {
+                    let count = state.stack.len();
+                    if count % 2 == 1 && state.width_consumed {
+                        return None;
+                    }
+                    state.width_consumed = true;
+                    state.hints = state.hints.checked_add(count / 2)?;
+                    if state.hints > CFF_MAX_CHARSTRING_HINTS {
+                        return None;
+                    }
+                    state.stack.clear();
+                }
+                4..=8 | 21 | 22 | 24..=27 | 30 | 31 => {
+                    state.width_consumed = true;
+                    state.stack.clear();
+                }
+                10 | 29 => {
+                    let operand = state.pop()??;
+                    let subrs = if b == 10 {
+                        self.local_subrs
+                    } else {
+                        self.global_subrs
+                    };
+                    let target = i64::from(operand) + i64::from(cff_subr_bias(subrs.len()));
+                    let target = usize::try_from(target).ok()?;
+                    let (start, end) = *subrs.get(target)?;
+                    if depth >= CFF_MAX_SUBR_DEPTH {
+                        return None;
+                    }
+                    let sub_bytes = self.data.get(start..end)?;
+                    self.run(sub_bytes, true, depth + 1, state)?;
+                    if state.ended {
+                        return (pos == bytes.len()).then_some(());
+                    }
+                }
+                11 => {
+                    if is_subr {
+                        return Some(());
+                    }
+                    return None;
+                }
+                12 => {
+                    let escaped = *bytes.get(pos)?;
+                    pos += 1;
+                    self.escaped_op(escaped, state)?;
+                }
+                14 => {
+                    if state.stack.len() > 1 || pos != bytes.len() {
+                        return None;
+                    }
+                    state.stack.clear();
+                    state.ended = true;
+                    return Some(());
+                }
+                19 | 20 => {
+                    if !state.stack.is_empty() {
+                        let count = state.stack.len();
+                        if count % 2 == 1 && state.width_consumed {
+                            return None;
+                        }
+                        state.width_consumed = true;
+                        state.hints = state.hints.checked_add(count / 2)?;
+                        if state.hints > CFF_MAX_CHARSTRING_HINTS {
+                            return None;
+                        }
+                        state.stack.clear();
+                    }
+                    if state.hints == 0 {
+                        return None;
+                    }
+                    let mask_len = state.hints.div_ceil(8);
+                    pos = pos.checked_add(mask_len)?;
+                    if pos > bytes.len() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+            if state.stack.len() > CFF_MAX_OPERANDS {
+                return None;
+            }
+        }
+        if is_subr { Some(()) } else { None }
+    }
+
+    fn escaped_op(&self, op: u8, state: &mut CffCharstringState) -> Option<()> {
+        match op {
+            3 | 4 | 10 | 11 | 12 | 15 | 24 => {
+                state.pop()?;
+                state.pop()?;
+                state.push(None)?;
+            }
+            5 | 9 | 14 | 26 => {
+                state.pop()?;
+                state.push(None)?;
+            }
+            18 => {
+                state.pop()?;
+            }
+            20 => {
+                state.pop()?;
+                state.pop()?;
+            }
+            21 => {
+                state.pop()?;
+                state.push(None)?;
+            }
+            22 => {
+                for _ in 0..4 {
+                    state.pop()?;
+                }
+                state.push(None)?;
+            }
+            23 => state.push(None)?,
+            27 => {
+                let top = *state.stack.last()?;
+                state.push(top)?;
             }
             28 => {
-                if pos.checked_add(2).is_none_or(|end| end > bytes.len()) {
-                    return false;
+                if state.stack.len() < 2 {
+                    return None;
                 }
-                pos += 2;
-                stack += 1;
+                let len = state.stack.len();
+                state.stack.swap(len - 1, len - 2);
             }
-            255 => {
-                if pos.checked_add(4).is_none_or(|end| end > bytes.len()) {
-                    return false;
+            29 => {
+                state.pop()?;
+                state.push(None)?;
+            }
+            30 => {
+                let _roll = state.pop()??;
+                let count = state.pop()??;
+                let count = usize::try_from(count).ok()?;
+                if count > state.stack.len() {
+                    return None;
                 }
-                pos += 4;
-                stack += 1;
-            }
-            1 | 3 | 18 | 23 => stack = 0,
-            4..=8 | 21 | 22 | 24..=27 | 30 | 31 => stack = 0,
-            14 => {
-                if stack > 1 || pos != bytes.len() {
-                    return false;
+                let start = state.stack.len() - count;
+                for slot in &mut state.stack[start..] {
+                    *slot = None;
                 }
-                return true;
             }
-            _ => return false,
+            34..=37 => {
+                state.width_consumed = true;
+                state.stack.clear();
+            }
+            _ => return None,
         }
-        if stack > 48 {
-            return false;
-        }
+        Some(())
     }
-    false
+}
+
+/// Check that a used name-keyed Type 2 charstring, including every subroutine
+/// reachable from it, is safe to keep verbatim after unused charstrings are
+/// replaced with `endchar`. Subroutines are preserved unchanged by the subset,
+/// so literal calls, hint masks and flex/arithmetic operators are supported;
+/// deprecated `seac` endchar composition, unresolved calls, recursion and any
+/// unrecognized instruction return `false` so callers fall back to the whole
+/// font.
+fn cff_charstring_is_subset_safe(
+    data: &[u8],
+    charstring: &[u8],
+    local_subrs: &[(usize, usize)],
+    global_subrs: &[(usize, usize)],
+) -> bool {
+    CffCharstringChecker {
+        data,
+        local_subrs,
+        global_subrs,
+    }
+    .check(charstring)
 }
 
 struct CffSubsetOffsets {
@@ -1825,8 +2084,9 @@ fn rebuild_cff_fd_dict(
 
 /// Keep every CFF glyph slot (so GID/CID mapping, `/W`, `/ToUnicode`, cmap and
 /// hmtx stay valid) and replace unused Type 2 charstrings with `endchar`.
-/// Returns `None` for unsupported structures, unsafe name-keyed charstrings,
-/// or when the result would not be smaller than the original program.
+/// Returns `None` for unsupported structures, name-keyed charstrings (or
+/// reachable subroutines) that cannot be verified `seac`-free, or when the
+/// result would not be smaller than the original program.
 fn subset_cff_program(
     program: &[u8],
     expected_glyphs: u16,
@@ -1963,9 +2223,15 @@ fn subset_cff_program(
         }
     }
     if !is_cid {
+        let local_subrs = cff_local_subr_items(program, private_info)?;
         for &gid in &kept_gids {
             let (start, end) = *charstrings_index.items.get(usize::from(gid))?;
-            if !cff_charstring_is_self_contained(program.get(start..end)?) {
+            if !cff_charstring_is_subset_safe(
+                program,
+                program.get(start..end)?,
+                &local_subrs,
+                &global_subrs_index.items,
+            ) {
                 return None;
             }
         }
@@ -6874,6 +7140,8 @@ mod tests {
         fd_private_override: Option<(i32, i32)>,
         fd_dicts_override: Option<Vec<Vec<u8>>>,
         charstrings_override: Option<Vec<Vec<u8>>>,
+        local_subrs: Option<Vec<Vec<u8>>>,
+        global_subrs: Option<Vec<Vec<u8>>>,
     }
 
     fn test_cff_charset(cids: &[u16], format: u8) -> Vec<u8> {
@@ -6995,7 +7263,10 @@ mod tests {
             }
         });
         let string_index = test_cff_index(&strings);
-        let global_subrs = vec![0u8, 0];
+        let global_subrs = match &options.global_subrs {
+            Some(items) => test_cff_index(items),
+            None => vec![0u8, 0],
+        };
         let charstrings: Vec<Vec<u8>> =
             if let Some(override_charstrings) = options.charstrings_override.clone() {
                 assert_eq!(override_charstrings.len(), glyph_count);
@@ -7013,14 +7284,28 @@ mod tests {
             (0..glyph_count as u16).collect()
         };
         let charset = test_cff_charset(&charset_cids, options.charset_format);
-        let private = options.private_bytes.clone().unwrap_or_else(|| {
+        let local_subrs = options
+            .local_subrs
+            .as_ref()
+            .map(|items| test_cff_index(items))
+            .unwrap_or_default();
+        let private = if let Some(bytes) = options.private_bytes.clone() {
+            assert!(options.local_subrs.is_none());
+            bytes
+        } else {
             let mut private = Vec::new();
             private.extend_from_slice(&test_cff_dict_int(500));
             private.push(20);
             private.extend_from_slice(&test_cff_dict_int(0));
             private.push(21);
+            if options.local_subrs.is_some() {
+                // Place the Local Subrs INDEX immediately after the Private DICT.
+                let final_len = private.len() + 6;
+                private.extend_from_slice(&test_cff_dict_int(final_len as i32));
+                private.push(19);
+            }
             private
-        });
+        };
         let (ros_registry, ros_ordering) = options.ros_sids.unwrap_or((391, 392));
         let top_placeholder = if cid_keyed {
             test_cff_top_dict(
@@ -7072,7 +7357,7 @@ mod tests {
                 font_dicts
             };
             fd_array = test_cff_index(&font_dicts);
-            fd_array_offset = private_offset + private.len();
+            fd_array_offset = private_offset + private.len() + local_subrs.len();
             fd_select_offset = fd_array_offset + fd_array.len();
             fd_select = test_cff_fd_select(glyph_count, options.fd_select_format, &fd_values);
         }
@@ -7128,6 +7413,7 @@ mod tests {
         out.extend_from_slice(&charset);
         out.extend_from_slice(&charstrings_index);
         out.extend_from_slice(&private);
+        out.extend_from_slice(&local_subrs);
         out.extend_from_slice(&fd_array);
         out.extend_from_slice(&fd_select);
         out
@@ -7902,54 +8188,141 @@ mod tests {
     }
 
     #[test]
-    fn cff_subset_rejects_unsafe_name_keyed_charstrings_but_keeps_cid() {
-        assert!(cff_charstring_is_self_contained(&test_cff_charstring(500)));
-        let hinted = vec![139u8, 139, 1, 139, 139, 3, 139, 14];
-        assert!(cff_charstring_is_self_contained(&hinted));
-        for unsafe_charstring in [
-            vec![139u8, 10, 14],
-            vec![139, 19, 0, 14],
-            vec![139, 12, 34, 14],
-            vec![139, 139, 139, 139, 14],
-            vec![139, 139, 139, 139, 139, 14],
-            vec![139, 14, 139],
-            vec![139, 28, 0],
-        ] {
-            assert!(!cff_charstring_is_self_contained(&unsafe_charstring));
+    fn cff_subset_supports_name_keyed_subr_hintmask_and_escaped_charstrings() {
+        let subr_draw = vec![139u8, 139, 5, 11];
+        let subr_mask = vec![19u8, 0x80, 11];
+        let global_subr = vec![11u8];
+        let mut used = Vec::new();
+        used.extend_from_slice(&[139, 139, 1]); // hstem (1 hint)
+        used.extend_from_slice(&[19, 0x80]); // hintmask (1 mask byte)
+        used.extend_from_slice(&[32, 10]); // callsubr 0 (bias 107)
+        used.extend_from_slice(&[33, 10]); // callsubr 1
+        used.extend_from_slice(&[139; 13]);
+        used.extend_from_slice(&[12, 35]); // flex
+        used.extend_from_slice(&[32, 29]); // callgsubr 0
+        used.push(14);
+        let cff = test_cff1_table_with(
+            3,
+            false,
+            &[],
+            TestCffOptions {
+                charstrings_override: Some(vec![
+                    test_cff_charstring(500),
+                    used.clone(),
+                    test_cff_charstring(502),
+                ]),
+                local_subrs: Some(vec![subr_draw.clone(), subr_mask.clone()]),
+                global_subrs: Some(vec![global_subr.clone()]),
+                ..Default::default()
+            },
+        );
+        let subset = subset_cff_program(&cff, 3, &BTreeSet::from([0u16, 1u16]))
+            .expect("name-keyed subr/hintmask/flex charstring must subset");
+        assert!(subset.len() < cff.len());
+        let info = parse_cff1(&subset, 3).expect("subset parses");
+        assert!(!info.is_cid);
+        let chars = test_cff_charstrings(&subset);
+        assert_eq!(chars.len(), 3);
+        assert_eq!(chars[0], test_cff_charstring(500));
+        assert_eq!(chars[1], used);
+        assert_eq!(chars[2], vec![14]);
+        for subr in [&subr_draw, &subr_mask, &global_subr] {
+            assert!(
+                subset.windows(subr.len()).any(|window| window == subr),
+                "subroutine bytes must be preserved verbatim"
+            );
         }
-        for (name_keyed, charstring) in [
-            (true, vec![139u8, 10, 14]),
-            (true, vec![139, 139, 139, 139, 14]),
-            (true, vec![139, 19, 0, 14]),
-            (false, vec![139, 10, 14]),
-        ] {
-            let cids: &[u16] = if name_keyed { &[] } else { &[0, 5, 9] };
+    }
+
+    #[test]
+    fn cff_subset_keeps_subrs_shared_with_unused_charstrings() {
+        let subr = vec![139u8, 139, 5, 11];
+        let used = vec![32u8, 10, 14];
+        let cff = test_cff1_table_with(
+            3,
+            false,
+            &[],
+            TestCffOptions {
+                charstrings_override: Some(vec![
+                    test_cff_charstring(500),
+                    vec![32, 10, 14],
+                    used.clone(),
+                ]),
+                local_subrs: Some(vec![subr.clone()]),
+                ..Default::default()
+            },
+        );
+        let subset = subset_cff_program(&cff, 3, &BTreeSet::from([0u16, 2u16]))
+            .expect("shared subr from unused charstring stays intact");
+        assert!(subset.len() < cff.len());
+        let chars = test_cff_charstrings(&subset);
+        assert_eq!(chars[0], test_cff_charstring(500));
+        assert_eq!(chars[1], vec![14]);
+        assert_eq!(chars[2], used);
+        assert!(subset.windows(subr.len()).any(|window| window == subr));
+    }
+
+    #[test]
+    fn cff_subset_rejects_unsafe_name_keyed_charstrings_but_keeps_cid() {
+        type CharstringCase = (Vec<u8>, Option<Vec<Vec<u8>>>);
+        let unsafe_cases: Vec<CharstringCase> = vec![
+            // Direct seac: four or five endchar operands.
+            (vec![139, 139, 139, 139, 14], None),
+            (vec![139, 139, 139, 139, 139, 14], None),
+            // seac hidden in a reachable local subroutine.
+            (vec![32, 10, 14], Some(vec![vec![139, 139, 139, 139, 14]])),
+            // Call with no local subrs (target out of range).
+            (vec![139, 10, 14], None),
+            // Computed (unknown) subroutine index.
+            (vec![139, 139, 12, 10, 10, 14], Some(vec![vec![11]])),
+            // Recursive subroutine call.
+            (vec![32, 10, 14], Some(vec![vec![32, 10, 11]])),
+            // Unknown escaped operator.
+            (vec![139, 12, 99, 14], None),
+            // hintmask without hints or mask bytes.
+            (vec![139, 19, 0, 14], None),
+            (vec![139, 139, 1, 19], None),
+            // endchar with trailing bytes or truncated operand.
+            (vec![139, 14, 139], None),
+            (vec![139, 28, 0], None),
+        ];
+        for (charstring, local_subrs) in unsafe_cases {
             let cff = test_cff1_table_with(
                 3,
-                !name_keyed,
-                cids,
+                false,
+                &[],
                 TestCffOptions {
                     charstrings_override: Some(vec![
                         test_cff_charstring(500),
                         charstring,
                         test_cff_charstring(502),
                     ]),
+                    local_subrs,
                     ..Default::default()
                 },
             );
-            let subset = subset_cff_program(&cff, 3, &BTreeSet::from([0u16, 1u16]));
-            if name_keyed {
-                assert!(
-                    subset.is_none(),
-                    "unsafe name-keyed charstring must fall back to the whole font"
-                );
-            } else {
-                assert!(
-                    subset.is_some(),
-                    "CID-keyed subset must not scan charstrings for seac"
-                );
-            }
+            assert!(
+                subset_cff_program(&cff, 3, &BTreeSet::from([0u16, 1u16])).is_none(),
+                "unsafe name-keyed charstring must fall back to the whole font"
+            );
         }
+        let cid_cff = test_cff1_table_with(
+            3,
+            true,
+            &[0, 5, 9],
+            TestCffOptions {
+                charstrings_override: Some(vec![
+                    test_cff_charstring(500),
+                    vec![139, 139, 139, 139, 14],
+                    test_cff_charstring(502),
+                ]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            subset_cff_program(&cid_cff, 3, &BTreeSet::from([0u16, 1u16])).is_some(),
+            "CID-keyed subset must not scan charstrings for seac"
+        );
     }
 
     #[test]

@@ -72,8 +72,9 @@
   （全グリフ ID/CID スロットを維持し、未使用グリフの Type 2 charstring だけを
   `endchar` に置換し、Top DICT の Encoding（op 16）は除去。charset・FDSelect・
   Strings・Private/Subrs は保持）を試み、
-  name-keyed で使用 charstring が subr 呼び出し・hintmask・escaped operator・
-  `seac` を含む場合や非縮小時は全体を埋め込む（サブセット時は 6 文字タグ+`+`）。
+  name-keyed は使用 charstring と到達する subr を静的検証し、`seac` や未解決の
+  subr 呼び出し・再帰・未知の命令を含む場合や非縮小時は全体を埋め込む（subr 呼び出し・
+  hintmask・flex/escaped operator は検証できれば保持。サブセット時は 6 文字タグ+`+`）。
   OS/2 `fsType` の No subsetting（bit 8 / `0x0100`）が立つフォントは
   TrueType のサブセット処理と可変フォントの変動テーブル除去をスキップし、元フォント
   全体（可変テーブル含む）をサブセットタグなしで埋め込む。TTC（`ttcf`）は選択フェイス
@@ -264,9 +265,12 @@
   ID/CID スロットを維持したまま未使用 charstring を `endchar` に置換し、Top DICT の
   Encoding（op 16）を除去する。charset・FDSelect・Strings・Private DICT（参照される
   Local Subrs INDEX を含む）は元の内容を保持する。CID-keyed は構造を検証できて縮小する場合に適用し、name-keyed は
-  使用 charstring が subr 呼び出し・hintmask・escaped operator・`seac` を含まない
-  自己完結したものに限る（条件を満たさない場合や非縮小時は全体埋め込みへフォール
-  バック）。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
+  使用 charstring とそこから到達する subr を静的検証し、`seac`（4/5 引数の
+  `endchar`）を含まず、subr 呼び出しはリテラル解決可能・再帰なし、hintmask は
+  ヒント数とマスク長が整合、escaped operator は既知の flex/演算のみの場合に限る
+  （条件を満たさない場合や非縮小時は全体埋め込みへフォールバック）。サブルーチンは
+  Local/Global Subrs INDEX を元のまま保持し、未使用 charstring だけから参照される
+  subr も書き換えず残すため実行されず安全である。OS/2 テーブルが存在するのに未知バージョン・長さ不足などで解析
   できない場合は埋め込みを許可せず fail-closed とし（読み取れる fsType の
   No subsetting ビットは保持する）、埋め込み時は `fsType` の
   No subsetting（bit 8 / `0x0100`）が立つフォントは、TrueType のサブセット処理と
@@ -312,8 +316,8 @@
   CFF1 は限定サブセット（未使用 charstring の `endchar` 置換のみで、グリフスロット・
   charset・FDSelect・Strings・Private/Subrs は保持し、Top DICT の Encoding（op 16）は
   除去）のため CID-keyed でも未使用
-  グリフ分以外の索引・サブルーチンは残ること、name-keyed で使用 charstring が subr・
-  hintmask・escaped operator・`seac` を含む場合や非縮小、`fsType` No subsetting の
+  グリフ分以外の索引・サブルーチンは残ること、name-keyed で `seac` や未解決の subr
+  呼び出し・再帰・未知の命令を含む場合や非縮小、`fsType` No subsetting の
   フォントはフォント全体を埋め込むためファイルが大きくなること、TTC は選択フェイスを
   抽出して埋め込み TTC コンテナ自体は埋め込まないこと、name-keyed CFF は OTTO へ
   正規化すること、CFF2・可変 CFF は No subsetting でも埋め込み不可でフォールバック
