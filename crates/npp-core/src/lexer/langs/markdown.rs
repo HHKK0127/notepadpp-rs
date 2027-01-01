@@ -42,28 +42,42 @@ pub(in crate::lexer) fn is_markdown_escapable(ch: char) -> bool {
     )
 }
 
-/// Leading indentation width in columns, expanding tabs to 4-column stops.
-pub(in crate::lexer) fn markdown_indent_columns(chars: &[char]) -> usize {
-    let mut columns = 0usize;
-    for &ch in chars {
-        match ch {
-            ' ' => columns += 1,
-            '\t' => columns = (columns / 4 + 1) * 4,
+/// Advance a column position by one character, expanding tabs to 4-column
+/// stops.
+fn markdown_advance_column(column: usize, ch: char) -> usize {
+    if ch == '\t' {
+        (column / 4 + 1) * 4
+    } else {
+        column + 1
+    }
+}
+
+/// Leading whitespace character count and indentation width in columns,
+/// expanding tabs to 4-column stops anchored at `base_column`.
+pub(in crate::lexer) fn markdown_indent_span(
+    chars: &[char],
+    start: usize,
+    base_column: usize,
+) -> (usize, usize) {
+    let mut column = base_column;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            ' ' | '\t' => {
+                column = markdown_advance_column(column, chars[i]);
+                i += 1;
+            }
             _ => break,
         }
     }
-    columns
+    (i - start, column - base_column)
 }
 
 /// Column position of `end` in `chars`, expanding tabs to 4-column stops.
 pub(in crate::lexer) fn markdown_column_at(chars: &[char], end: usize) -> usize {
     let mut columns = 0usize;
     for &ch in &chars[..end.min(chars.len())] {
-        if ch == '\t' {
-            columns = (columns / 4 + 1) * 4;
-        } else {
-            columns += 1;
-        }
+        columns = markdown_advance_column(columns, ch);
     }
     columns
 }
@@ -88,12 +102,9 @@ pub(in crate::lexer) fn is_markdown_fence_close(
     chars: &[char],
     fence: MarkdownFenceState,
     base_indent: usize,
+    base_column: usize,
 ) -> bool {
-    let mut i = 0usize;
-    while i < chars.len() && matches!(chars[i], ' ' | '\t') {
-        i += 1;
-    }
-    let indent = markdown_indent_columns(&chars[..i]);
+    let (mut i, indent) = markdown_indent_span(chars, 0, base_column);
     if indent > base_indent + 3 {
         return false;
     }
@@ -108,34 +119,69 @@ pub(in crate::lexer) fn is_markdown_fence_close(
     len >= fence.len && chars[i..].iter().all(|ch| ch.is_whitespace())
 }
 
-/// Consume exactly `depth` block quote markers at the start of `chars` using
-/// the main block-quote prefix rules. Returns each marker's range and the
-/// content start index, or `None` when fewer markers are present.
-fn markdown_quote_prefix(chars: &[char], depth: usize) -> Option<(Vec<(usize, usize)>, usize)> {
-    if depth == 0 {
-        return Some((Vec::new(), 0));
-    }
+/// Parsed CommonMark block quote prefix at the start of a line.
+struct MarkdownQuotePrefix {
+    markers: Vec<(usize, usize)>,
+    content_start: usize,
+    content_column: usize,
+}
+
+/// Parse up to `max_depth` block quote markers at the start of `chars`.
+///
+/// Each marker is `>` optionally followed by one space or tab, and consecutive
+/// markers may be separated by up to three columns of spaces or tabs (tab
+/// stops at 4 columns). Returns `None` when no marker is present.
+fn markdown_parse_quote_prefix(chars: &[char], max_depth: usize) -> Option<MarkdownQuotePrefix> {
     let n = chars.len();
-    let leading_ws = chars
-        .iter()
-        .take_while(|ch| matches!(**ch, ' ' | '\t'))
-        .count();
-    if leading_ws > 3 {
+    if max_depth == 0 || n == 0 {
+        return None;
+    }
+    let (leading_ws, leading_columns) = markdown_indent_span(chars, 0, 0);
+    if leading_columns > 3 {
         return None;
     }
     let mut i = leading_ws;
-    let mut markers = Vec::with_capacity(depth);
-    while markers.len() < depth {
-        if chars.get(i) != Some(&'>') {
-            return None;
+    let mut markers = Vec::new();
+    loop {
+        if markers.len() >= max_depth || chars.get(i) != Some(&'>') {
+            break;
         }
         markers.push((i, i + 1));
         i += 1;
-        if i < n && chars[i] == ' ' {
+        if i < n && matches!(chars[i], ' ' | '\t') {
             i += 1;
         }
+        if markers.len() >= max_depth {
+            break;
+        }
+        // Allow up to three columns of indentation between nested markers.
+        let base_column = markdown_column_at(chars, i);
+        let mut column = base_column;
+        let mut j = i;
+        while j < n && matches!(chars[j], ' ' | '\t') {
+            let next_column = markdown_advance_column(column, chars[j]);
+            if next_column - base_column > 3 {
+                break;
+            }
+            column = next_column;
+            j += 1;
+        }
+        if j < n && chars[j] == '>' && column - base_column <= 3 {
+            i = j;
+            continue;
+        }
+        break;
     }
-    Some((markers, i))
+    if markers.is_empty() {
+        return None;
+    }
+    let content_start = i;
+    let content_column = markdown_column_at(chars, content_start);
+    Some(MarkdownQuotePrefix {
+        markers,
+        content_start,
+        content_column,
+    })
 }
 
 /// Emit the fence opener tokens at `fence_start` and return the new fence state.
@@ -611,7 +657,8 @@ impl Lexer {
         // Continue an open fenced code block until a matching closing fence.
         if let Some(fence) = state.markdown_fence {
             if state.markdown_quote_depth == 0 {
-                if is_markdown_fence_close(chars, fence, state.markdown_list_indent.unwrap_or(0)) {
+                if is_markdown_fence_close(chars, fence, state.markdown_list_indent.unwrap_or(0), 0)
+                {
                     state.markdown_fence = None;
                 }
                 tokens.push(Token::new(0, n, TokenKind::MarkdownCodeBlock));
@@ -621,7 +668,14 @@ impl Lexer {
                 return (tokens, state);
             }
             let depth = state.markdown_quote_depth;
-            if let Some((markers, content_start)) = markdown_quote_prefix(chars, depth) {
+            if let Some(prefix) = markdown_parse_quote_prefix(chars, depth)
+                && prefix.markers.len() == depth
+            {
+                let MarkdownQuotePrefix {
+                    markers,
+                    content_start,
+                    content_column,
+                } = prefix;
                 for (start, end) in markers {
                     tokens.push(Token::new(start, end, TokenKind::MarkdownQuote));
                 }
@@ -630,6 +684,7 @@ impl Lexer {
                     content,
                     fence,
                     state.markdown_quote_list_indent.unwrap_or(0),
+                    content_column,
                 ) {
                     state.markdown_fence = None;
                 }
@@ -672,19 +727,15 @@ impl Lexer {
                 .take_while(|ch| matches!(**ch, ' ' | '\t'))
                 .count();
             let raw_block_start = if leading_ws <= 3 { leading_ws } else { n };
-            let has_quote_marker = raw_block_start < n && chars[raw_block_start] == '>';
+            let quote_prefix = markdown_parse_quote_prefix(chars, usize::MAX);
+            let has_quote_marker = quote_prefix.is_some();
             let mut container_start = 0usize;
+            let mut content_base_col = 0usize;
             let mut allow_blocks = true;
-            if has_quote_marker {
-                let mut i = raw_block_start;
-                let mut depth = 0usize;
-                while i < n && chars[i] == '>' {
-                    tokens.push(Token::new(i, i + 1, TokenKind::MarkdownQuote));
-                    depth += 1;
-                    i += 1;
-                    if i < n && chars[i] == ' ' {
-                        i += 1;
-                    }
+            if let Some(prefix) = quote_prefix {
+                let depth = prefix.markers.len();
+                for (start, end) in prefix.markers {
+                    tokens.push(Token::new(start, end, TokenKind::MarkdownQuote));
                 }
                 if depth != state.markdown_quote_depth {
                     state.markdown_quote_list_indent = None;
@@ -694,7 +745,8 @@ impl Lexer {
                     }
                     state.markdown_quote_depth = depth;
                 }
-                container_start = i;
+                container_start = prefix.content_start;
+                content_base_col = prefix.content_column;
             } else if state.markdown_quote_depth > 0 {
                 // Lazy continuation of an open quote paragraph keeps the quote
                 // context; any other unquoted line leaves the block quote.
@@ -724,7 +776,8 @@ impl Lexer {
                 state.markdown_block_state = MarkdownBlockState::Boundary;
                 return (tokens, state);
             }
-            let rel_indent_columns = markdown_indent_columns(content);
+            let (rel_ws_chars, rel_indent_columns) =
+                markdown_indent_span(chars, container_start, content_base_col);
             let required_indent = 4 + if in_quote {
                 state.markdown_quote_list_indent.unwrap_or(0)
             } else {
@@ -779,17 +832,17 @@ impl Lexer {
                     state.markdown_list_indent = state.markdown_list_indent_stack.last().copied();
                 }
             }
-            let rel_ws_chars = content
-                .iter()
-                .take_while(|ch| matches!(**ch, ' ' | '\t'))
-                .count();
-            let rel_block_start = if rel_ws_chars <= 3 { rel_ws_chars } else { m };
+            let rel_block_start = if rel_indent_columns <= 3 {
+                rel_ws_chars
+            } else {
+                m
+            };
             let active_list_indent = if in_quote {
                 state.markdown_quote_list_indent.unwrap_or(0)
             } else {
                 state.markdown_list_indent.unwrap_or(0)
             };
-            let fence_start = if rel_ws_chars <= 3
+            let fence_start = if rel_indent_columns <= 3
                 || (active_list_indent > 0
                     && rel_indent_columns >= active_list_indent
                     && rel_indent_columns <= active_list_indent + 3)
@@ -798,7 +851,6 @@ impl Lexer {
             } else {
                 None
             };
-            let content_base_col = markdown_column_at(chars, container_start);
             // Fenced code block opener (` ``` ` / `~~~`), at top level or
             // inside a block quote/list container.
             if allow_blocks
