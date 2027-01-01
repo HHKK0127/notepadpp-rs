@@ -451,7 +451,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   VHDL の折りたたみは共通のインデント方式のみ（符号付き指数は上流同様に数値・演算子・数値へ分割する）。
   Tcl の折りたたみは共通のインデント方式で、上流で到達しない `WORD IN QUOTE` を出力しない。`subParen` は `(` が行末のとき次行へ引き継ぐ（上流の `(` 二重フォワードを再現）。コメント行・コメントボックス・行中コメント内の `prevSlash` による `\#<数値文字>` の `NUMBER` 切替も再現済み。波括弧 `{...}` 自体は行をまたぐ状態として保持しない。
   SQL の折りたたみは共通のインデント方式（SQL*Plus キーワード、Doxygen コメント内キーワード、`#` コメント、ドット付き識別子は対応済み。`#` コメントとドット付き識別子は上流オプションを常時有効にした独自拡張、専用 WordsStyle が同梱モデルに無い SQLPLUS / COMMENT DOC KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
-  Verilog の折りたたみは共通のインデント方式（折りたたみ用レクサープロパティ `lexer.verilog.fold.preprocessor.else` 等は読み込まない）。`STRING EOL` / `ATTRIBUTE` / `INACTIVE` / `INPUT` / `OUTPUT` / `INOUT` / `PORT CONNECT` / `COMMENT WORD` の専用 WordsStyle が無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新は従来動作維持のため既定有効（上流 LexVerilog 既定は false）、`define` は `\` 継続行の本体を連結する（上流は1行のみ）。`ifdef`/`ifndef`/`elsif` のオペランドは最初の空白区切り語を採る。小数・符号付き指数は上流（`.` や符号で `NUMBER` 終了）と異なり1つの `NUMBER` に統合する。
+  Verilog の折りたたみは共通のインデント方式（折りたたみ用レクサープロパティ `lexer.verilog.fold.preprocessor.else` 等は読み込まない）。`STRING EOL` / `ATTRIBUTE` / `INACTIVE` / `INPUT` / `OUTPUT` / `INOUT` / `PORT CONNECT` / `COMMENT WORD` の専用 WordsStyle が無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新は従来動作維持のため既定有効（上流 LexVerilog 既定は false）、`define` は `\` 継続行の本体を連結する（上流は1行のみ）。`ifdef`/`ifndef`/`elsif` のオペランドは最初の空白区切り語を採る。数値は上流同様に `.` と符号付き指数の符号で `NUMBER` を終了し、`3.14` は `3` / `.14`、`1e-3` は `1e` / `-` / `3` に分割する。
   印刷 PDF の背景矩形と折り返しは埋め込み TrueType 本文フォントでは実測グリフ幅・フォントメトリクス基準だが、未収録グリフの幅計測と CJK Type0 等のフォールバック本文は決定的な近似幅（Times-Roman AFM と幅クラス）のままで、行送りは読み取り可能な設定フォントの SFNT メトリクスまたは Type0 標準メトリクスを使う（実際の Type0 個別グリフ幅ではない）。
 
 ### M38: ドキュメントの未対応・持ち越し表記の棚卸し

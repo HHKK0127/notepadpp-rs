@@ -247,55 +247,16 @@ pub(in crate::lexer) fn is_verilog_number_start(chars: &[char], i: usize) -> boo
         || (ch == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()))
 }
 
-/// Scan a Verilog number starting at `start`. Supports based literals
-/// (`8'hFF`, `4'b1010`, `'d10`, `?` digits), decimals, fractions and
-/// exponents, matching upstream's broad word-character continuation.
+/// Scan a Verilog number starting at `start` (a digit, `'` for a based
+/// literal, or `.` followed by a digit). Upstream's `SCE_V_NUMBER` state
+/// continues only while Verilog's `IsAWordChar` is true (alphanumeric, `_`,
+/// `'`, `$`) or the character is `?`; `.` and `+`/`-` terminate the token.
+/// A `.` followed by a digit immediately starts a new leading-dot number
+/// (`3.14` -> `3`, `.14`), and a signed exponent splits into NUMBER,
+/// OPERATOR and NUMBER (`1e-3` -> `1e`, `-`, `3`).
 pub(in crate::lexer) fn scan_verilog_number(chars: &[char], start: usize) -> usize {
     let n = chars.len();
-    let mut j = start;
-    if chars[j] == '\'' {
-        j += 1;
-        while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
-            j += 1;
-        }
-        return j;
-    }
-    if chars[j] == '.' {
-        j += 1;
-        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
-            j += 1;
-        }
-    } else {
-        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
-            j += 1;
-        }
-    }
-    if j < n && chars[j] == '\'' {
-        j += 1;
-        while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
-            j += 1;
-        }
-        return j;
-    }
-    if j + 1 < n && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
-        j += 1;
-        while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
-            j += 1;
-        }
-    }
-    if j < n && matches!(chars[j], 'e' | 'E') {
-        let mut k = j + 1;
-        if k < n && matches!(chars[k], '+' | '-') {
-            k += 1;
-        }
-        if k < n && chars[k].is_ascii_digit() {
-            k += 1;
-            while k < n && (chars[k].is_ascii_digit() || chars[k] == '_') {
-                k += 1;
-            }
-            j = k;
-        }
-    }
+    let mut j = start + 1;
     while j < n && (is_verilog_word_char(chars[j]) || chars[j] == '?') {
         j += 1;
     }
@@ -400,7 +361,8 @@ impl Lexer {
     /// `//` line comments (`//!` uses `COMMENT LINE BANG`), multi-line
     /// `/* ... */` block comments, `"..."` strings with `\"` / `\'` / `\\`
     /// escapes (an unterminated string is `STRING EOL` and does not continue),
-    /// based/decimal/exponent numbers, `instre1` / `instre2` / `type*`
+    /// based/exponent numbers (`.` and signed exponents end the token like
+    /// upstream), `instre1` / `instre2` / `type*`
     /// keywords, `$system` tasks, backtick compiler directives, escaped
     /// identifiers, multi-line `(* ... *)` attributes, `` `protected ``
     /// regions, identifiers and operators. Tracks conditional compilation

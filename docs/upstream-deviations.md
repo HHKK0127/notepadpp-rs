@@ -1261,7 +1261,10 @@
   //! バングコメント（VHDL と共通の COMMENT LINE BANG）、/* ... */ ブロックコメント
   （COMMENT、複数行継続）、"..." 文字列（STRING、\" / \' / \\ エスケープ）と
   未終端文字列（STRING EOL、上流同様に次行へ継続しない）、基数付き（8'hFF / 4'b1010 /
-  'd10 / 32'sh_FF / ? 桁）・小数・指数の数値（NUMBER）、instre1 キーワード
+  'd10 / 32'sh_FF / ? 桁）・指数付き数値（NUMBER。上流 SCE_V_NUMBER 同様に
+  IsAWordChar（英数字・_・'・$）か ? が続く限り NUMBER を継続し、. と符号付き指数の
+  符号で終了する。3.14 は NUMBER 3 / NUMBER .14、1e-3 は NUMBER 1e / OPERATOR - /
+  NUMBER 3）、instre1 キーワード
   （INSTRUCTION WORD）、instre2 の $display 等（KEYWORD フォールバック）と
   type1〜type4 クラス、識別子（IDENTIFIER、. で分割しドット直後の語はキーワード判定を
   抑止、\escaped は空白まで）、演算子（OPERATOR、1 文字ずつ）、バックチックの
@@ -1312,8 +1315,7 @@
   （上流の GetRestOfLine は1行のみ）。属性は上流 LexVerilog では特別扱いされないが、
   本移植では複数行対応の Attribute としてトークン化する。属性開始は直前の非空白が @ の
   感度リスト @(*) と空の (*) を除外し、属性内文字列の *) では閉じない。演算子は上流同様に
-  1 文字ずつトークン化する。数値は小数・指数（符号付き指数を含む）を上流（'.' や符号で
-  NUMBER が終了）と異なり 1 つの NUMBER に統合する
+  1 文字ずつトークン化する
 - SQL: LexerKind::Sql / tokenize_sql を追加し、sql を langs/mod.rs の KIND_OVERRIDES で
   割り当て、CL_LIKE_OVERRIDES から sql を除外する。上流 LexSQL に従い、-- 行コメント
   （COMMENT LINE）、# 行コメント（常時有効の独自拡張 lexer.sql.numbersign.comment。
@@ -1445,7 +1447,8 @@
   INACTIVE / INPUT / OUTPUT / INOUT / PORT CONNECT / COMMENT WORD の専用 WordsStyle が
   同梱表に無いため既存スタイルまたは既定色へフォールバックする。プリプロセッサ追跡・更新の
   既定値は従来動作維持のため上流 LexVerilog の false と異なり true。define は \ 継続行の
-  本体を連結する（上流は1行のみ）。
+  本体を連結する（上流は1行のみ）。数値は上流同様に . と符号付き指数の符号で NUMBER を
+  終了する（3.14 は 3 / .14、1e-3 は 1e / - / 3）。
   SQL は折りたたみ（fold）が本方針の共通インデント方式（SQL*Plus キーワード、Doxygen コメント内キーワード、
   # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC

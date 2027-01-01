@@ -85,10 +85,9 @@ fn verilog_numbers_based_decimal_and_exponent() {
     let verilog = lexer("verilog");
     for (line, text) in [
         ("42", "42"),
-        ("3.14", "3.14"),
+        ("1_000", "1_000"),
         (".5", ".5"),
         ("1e3", "1e3"),
-        ("1.5e-3", "1.5e-3"),
         ("8'hFF", "8'hFF"),
         ("4'b1010", "4'b1010"),
         ("'d10", "'d10"),
@@ -98,6 +97,72 @@ fn verilog_numbers_based_decimal_and_exponent() {
         assert_eq!(
             tokens_of(&verilog, line),
             vec![(TokenKind::Number, text.to_string())],
+            "{line}"
+        );
+    }
+    // Upstream `SCE_V_NUMBER` stops when Verilog `IsAWordChar` (alnum, `_`,
+    // `'`, `$`) or `?` ends. A `.` followed by a digit therefore ends the
+    // first NUMBER and immediately starts a leading-dot NUMBER, without an
+    // OPERATOR token.
+    for (line, tokens) in [
+        (
+            "3.14",
+            vec![
+                (TokenKind::Number, "3".to_string()),
+                (TokenKind::Number, ".14".to_string()),
+            ],
+        ),
+        (
+            "1.5",
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Number, ".5".to_string()),
+            ],
+        ),
+        (
+            "3.14e+2",
+            vec![
+                (TokenKind::Number, "3".to_string()),
+                (TokenKind::Number, ".14e".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ],
+        ),
+        (
+            "1.5e-3",
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Number, ".5e".to_string()),
+                (TokenKind::Operator, "-".to_string()),
+                (TokenKind::Number, "3".to_string()),
+            ],
+        ),
+        (
+            "1.5E+2",
+            vec![
+                (TokenKind::Number, "1".to_string()),
+                (TokenKind::Number, ".5E".to_string()),
+                (TokenKind::Operator, "+".to_string()),
+                (TokenKind::Number, "2".to_string()),
+            ],
+        ),
+    ] {
+        assert_eq!(tokens_of(&verilog, line), tokens, "{line}");
+    }
+    // `e`/`E` stays inside the NUMBER, while the sign of a signed exponent
+    // ends it and becomes a separate OPERATOR token.
+    for (line, number, sign, exponent) in [
+        ("1e-3", "1e", "-", "3"),
+        ("1e+5", "1e", "+", "5"),
+        ("1E-34", "1E", "-", "34"),
+    ] {
+        assert_eq!(
+            tokens_of(&verilog, line),
+            vec![
+                (TokenKind::Number, number.to_string()),
+                (TokenKind::Operator, sign.to_string()),
+                (TokenKind::Number, exponent.to_string()),
+            ],
             "{line}"
         );
     }
