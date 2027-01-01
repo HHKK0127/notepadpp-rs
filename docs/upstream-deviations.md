@@ -2367,7 +2367,8 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `\mathpunct`/`\mathinner`/`\mathclap`/`\mathllap`/`\mathrlap`/`\smash`/`\rlap`/`\llap`
   の外側ラップ除去、`\thinspace`/`\medspace`/`\thickspace`/`\negthinspace`/
   `\negmedspace`/`\negthickspace`/`\enspace`/`\space`/`\nobreakspace`、
-  `\argmax`/`\argmin`/`\bmod`/`\mod`/`\pmod`/`\pod`、`\degree`→`^{\circ}`、
+  `\argmax`/`\argmin`/`\bmod`/`\mod`、`\pmod`/`\pod`（`{...}` 引数または
+  単一トークン引数。引数なし・空・不正・未終端はフォールバック）、`\degree`→`^{\circ}`、
   `\operatorname*` の `*` 除去と `\operatorname{...}` 内の空白コマンド変換、`~`→`\ `、
   `\overparen`/`\wideparen`→`\overset{\frown}{...}`・`\underparen`→`\underset{\smile}{...}`、
   `\overbracket`/`\underbracket`→`\overbrace{...}`/`\underbrace{...}`、
@@ -2375,7 +2376,10 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   拡張矢印→`\overset{...}{\Longrightarrow}` 等（下側省略可能引数は `\underset`）、
   `\href{url}{text}`→`{text}`（URL は破棄）、`\url{...}`→`\text{...}`
   （`_`/`^`/`&`/`$`/`%`/`#`/`~` はバックスラッシュエスケープし `\` は `\\`）、
-  `\eqref{key}`→`(\text{key})`）。
+  `\eqref{key}`→`(\text{key})`、`\textcolor{...}`/`\color{...}` の CSS 色名→
+  `[HTML]{rrggbb}`（基本 8 色・dvipsnames は大文字小文字を区別して優先し、
+  その後 CSS 色名を ASCII 大文字小文字を無視して照合。`[named]` 明示時も同じ）、
+  `\text{...}` 内のトップレベル `$...$`→隣接する `\text{...}` と数式グループへ分割）。
   既に `latex-rust` が対応する `\text`/`\textrm`/`\mathbf`/`\operatorname`/
   `\displaystyle`/`\dfrac`/`\tfrac`/`\binom`/`aligned`/`cases`/各種環境/
   `\,` `\;` `\!` は変換しない。空・不正・前処理後も未対応の構文はコード表示へ
@@ -2392,9 +2396,13 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   `\underbrace` 相当）、`\href` のリンク機能は持たずテキストのみ表示、
   `\eqref` は参照番号を解決せずラベル文字列を `(key)` として表示、
   STIX Two Math にグリフの無い `\text{...}` 文字（CJK 等）、
-  `\text{...}` 内の `$...$` 入れ子は未対応。色名は基本 8 色と
-  大文字小文字を区別する dvipsnames のみで、CSS 色名は `\textcolor[HTML]{...}` 等の
-  モデル指定が必要。`\pmod`/`\pod` は引数を `{...}` で囲む形のみ対応。
+  `\text{...}` 内の `$...$` のうちトップレベル以外（入れ子の波括弧内や
+  `\text` の入れ子内）にあるもの・`$$...$$`・空の `$ $`・閉じ `$` の無いものは未対応
+  （安全にコード表示へフォールバック）。CSS 色名は `\textcolor`/`\color` の
+  裸の色名または `[named]` 指定のみ対応し、`\colorbox`/`\fcolorbox` の CSS 色名や
+  `transparent` は未対応。`\pmod`/`\pod` は `{...}` 引数または単一トークン引数
+  （`\pmod n` / `\pmod \alpha`）のみ対応で、空引数・引数なし・不正・未終端は
+  コード表示へフォールバック。
   混在行は数式 SVG のレイアウト寸法、明示行高、GPUI テキストシステムで
   シェイピングしたテキストの ascent/descent から下マージンを計算して
   テキスト・数式・画像を共通ベースラインへ揃える（GPUI の描画と同一の
