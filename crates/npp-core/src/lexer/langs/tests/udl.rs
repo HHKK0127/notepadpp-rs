@@ -1509,3 +1509,239 @@ fn udl_multipart_prefix_boundary_and_cross_line_word() {
         vec!["prefix"]
     );
 }
+
+#[test]
+fn udl_eol_escape_across_blank_and_single_char_lines() {
+    let xml = r#"<NotepadPlus><UserLang name="EolEscapeBlank" ext="eeb">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 01((EOL \)) 02]</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+
+    // One empty line consumes the pending skip as that empty line's newline,
+    // so the following line's close marker is recognised again.
+    let (_, state) = lexer.tokenize_line("[keep", LexState::default());
+    assert!(state.udl_skip_next_char);
+    let (tokens, state) = lexer.tokenize_line("", state);
+    assert!(tokens.is_empty());
+    assert!(!state.udl_skip_next_char);
+    assert_eq!(state.udl_delimiter, Some(1));
+    let line = "]tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+
+    // Two empty lines re-arm the EOL escape on the second empty line's
+    // newline and skip the first character of the following line.
+    let (_, state) = lexer.tokenize_line("[keep", LexState::default());
+    let (_, state) = lexer.tokenize_line("", state);
+    let (_, state) = lexer.tokenize_line("", state);
+    assert!(state.udl_skip_next_char);
+    let line = "]tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, Some(1), "{tokens:?}");
+    assert!(!tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+    assert!(
+        tokens.iter().all(|t| t.kind == TokenKind::Delimiter(1)),
+        "{tokens:?}"
+    );
+
+    // Three empty lines consume the re-armed skip again, so `]tail` closes.
+    let (_, mut state) = lexer.tokenize_line("[keep", LexState::default());
+    for _ in 0..3 {
+        let (_, next) = lexer.tokenize_line("", state);
+        state = next;
+    }
+    let line = "]tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+
+    // A single-character line consumes the skip and its own EOL re-arms it,
+    // so the close marker on the next line is skipped as well.
+    let (_, state) = lexer.tokenize_line("[keep", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("x", state);
+    assert!(
+        tokens.iter().all(|t| t.kind == TokenKind::Delimiter(1)),
+        "{tokens:?}"
+    );
+    assert!(state.udl_skip_next_char);
+    let (tokens, state) = lexer.tokenize_line("]tail", state);
+    assert_eq!(state.udl_delimiter, Some(1), "{tokens:?}");
+    assert!(!tokens.iter().any(|t| t.kind == TokenKind::Keyword));
+
+    // Escape and close-at-EOL on the same entry: escape still wins at the
+    // previous EOL, the empty line consumes the skip, and the next line closes.
+    let xml = r#"<NotepadPlus><UserLang name="EolEscapeClose" ext="eec">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 01((EOL \)) 02((EOL ]))</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (_, state) = lexer.tokenize_line("[keep", LexState::default());
+    let (_, state) = lexer.tokenize_line("", state);
+    let line = "]tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+}
+
+#[test]
+fn udl_eol_open_close_overlap_keeps_closed_at_line_end() {
+    // Open token at EOL with close-at-EOL: the delimiter opens and closes at
+    // the same EOL, and no EOL open fires afterwards.
+    let xml = r#"<NotepadPlus><UserLang name="EolOverlap" ext="eov">
+            <KeywordLists>
+                <Keywords name="Delimiters">00((EOL &lt;)) 02((EOL &gt;))</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (tokens, state) = lexer.tokenize_line("x<", LexState::default());
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 1 && t.end == 2),
+        "{tokens:?}"
+    );
+    let (tokens, _) = lexer.tokenize_line("body", state);
+    assert!(
+        !tokens
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::Delimiter(_))),
+        "{tokens:?}"
+    );
+
+    // Adjacent open and close ending the line also suppress the EOL open.
+    let (tokens, state) = lexer.tokenize_line("x<>", LexState::default());
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 1 && t.end == 3),
+        "{tokens:?}"
+    );
+    let (tokens, _) = lexer.tokenize_line("next", state);
+    assert!(
+        !tokens
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::Delimiter(_))),
+        "{tokens:?}"
+    );
+
+    // A regular close at the very end of a line suppresses another group's
+    // EOL open at the same line end.
+    let xml = r#"<NotepadPlus><UserLang name="CloseAtEol" ext="cae">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 02] 03((EOL {)) 05}</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (tokens, state) = lexer.tokenize_line("[a]", LexState::default());
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    let (tokens, _) = lexer.tokenize_line("next", state);
+    assert!(
+        !tokens
+            .iter()
+            .any(|t| matches!(t.kind, TokenKind::Delimiter(_))),
+        "{tokens:?}"
+    );
+    // Closing before trailing code does not collide with the EOL open.
+    let (_, state) = lexer.tokenize_line("[a]tail", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2));
+
+    // Close-at-EOL inside a nested delimiter only closes the innermost frame;
+    // the enclosing delimiter stays open for the next line.
+    let xml = r#"<NotepadPlus><UserLang name="NestedEolClose" ext="nec">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 02((EOL ])) 03{ 05((EOL }))</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="DELIMITERS1" nesting="2" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (tokens, state) = lexer.tokenize_line("[abc{", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(1), "{tokens:?}");
+    let line = "]tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Keyword && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+
+    // An enclosing delimiter allowed by its nesting mask can open a nested
+    // delimiter through its EOL alternative at line end.
+    let xml = r#"<NotepadPlus><UserLang name="NestedEolOpen" ext="neo">
+            <KeywordLists>
+                <Keywords name="Delimiters">00[ 02] 03((EOL {)) 05}</Keywords>
+                <Keywords name="Keywords1">tail</Keywords>
+            </KeywordLists>
+            <Styles>
+                <WordsStyle name="DELIMITERS1" nesting="2" />
+            </Styles>
+        </UserLang></NotepadPlus>"#;
+    let def = crate::udl::UdlDef::parse_strict(xml).unwrap().remove(0);
+    let lexer = Lexer::for_udl(&def);
+    let (tokens, state) = lexer.tokenize_line("x[abc", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2), "{tokens:?}");
+    let line = "def}tail";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    // The enclosing delimiter opens the nested one again at this line end.
+    assert_eq!(state.udl_delimiter, Some(2), "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(2) && &line[t.start..t.end] == "def}"),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && &line[t.start..t.end] == "tail"),
+        "{tokens:?}"
+    );
+    let line = "}tail]";
+    let (tokens, state) = lexer.tokenize_line(line, state);
+    assert_eq!(state.udl_delimiter, None, "{tokens:?}");
+    assert!(
+        tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Delimiter(1) && t.start == 1 && t.end == 6),
+        "{tokens:?}"
+    );
+
+    // An inner close at the very end of the line still lets the enclosing
+    // delimiter apply its EOL open at that same line end.
+    let (tokens, state) = lexer.tokenize_line("x[ab{}", LexState::default());
+    assert_eq!(state.udl_delimiter, Some(2), "{tokens:?}");
+}

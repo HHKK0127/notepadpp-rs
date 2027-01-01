@@ -43,6 +43,11 @@ impl Lexer {
         let mut tokens = Vec::new();
         let mut i = 0usize;
         let skip_next_char = std::mem::take(&mut state.udl_skip_next_char);
+        // An upstream EOL escape consumes one character after the newline.
+        // When the next line is empty that character is the empty line's own
+        // newline, so the escape does not fire again at that same newline.
+        let skip_consumed_by_empty_line = skip_next_char && n == 0;
+        let mut delimiter_closed_at_line_end = false;
         let pending_multipart = state.udl_multipart_pending.take();
         // Continue a C-like string/char literal opened on a previous line.
         if let Some(quote) = state.in_string {
@@ -113,6 +118,9 @@ impl Lexer {
                         let end = (i + len).min(n);
                         push_udl_token(&mut tokens, i, end, kind);
                         state.udl_frames.pop();
+                        if end >= n {
+                            delimiter_closed_at_line_end = true;
+                        }
                         i = end;
                         continue;
                     }
@@ -215,7 +223,7 @@ impl Lexer {
                 }
             }
         }
-        if !continued_line_comment {
+        if !continued_line_comment && !skip_consumed_by_empty_line {
             // Delimiters configured with `((EOL))` close at line end, or
             // escape the first character of the next line.
             let mut closed_at_eol = false;
@@ -236,15 +244,24 @@ impl Lexer {
                     state.udl_frames.pop();
                     eol_frame_action = true;
                     closed_at_eol = true;
-                    continue;
+                    // A close-at-EOL consumes the newline and ends the line;
+                    // enclosing frames stay open until the next line.
+                    break;
                 }
                 break;
             }
-            if !closed_at_eol {
+            if !closed_at_eol && (!delimiter_closed_at_line_end || !state.udl_frames.is_empty()) {
                 let (can_open, allowed_mask) = match state.udl_frames.last().copied() {
                     None => (true, None),
                     Some(UdlNestedFrame::Comment) => {
                         let mask = rules.comment_nesting;
+                        (mask & 0xff != 0, Some(mask))
+                    }
+                    Some(UdlNestedFrame::Delimiter { group, .. }) => {
+                        let mask = rules
+                            .delimiters
+                            .get((group as usize).saturating_sub(1))
+                            .map_or(0, |rule| rule.nesting);
                         (mask & 0xff != 0, Some(mask))
                     }
                     _ => (false, None),
@@ -342,15 +359,10 @@ impl Lexer {
         {
             let end = (i + len).min(n);
             let group = (index + 1) as u8;
-            let close_at_eol = rules.delimiters[index]
-                .entry(entry)
-                .is_some_and(|rule| rule.close_at_eol);
             push_udl_token(tokens, i, end, TokenKind::Delimiter(group));
-            if !(end >= n && close_at_eol) {
-                state
-                    .udl_frames
-                    .push(UdlNestedFrame::Delimiter { group, entry });
-            }
+            state
+                .udl_frames
+                .push(UdlNestedFrame::Delimiter { group, entry });
             return end;
         }
 
