@@ -101,6 +101,31 @@ JSON, so backticks, quotes and backslashes need **no shell escaping** — use it
 instead of `python3 - <<'PY' ... s.replace(...)` when a string would be awkward
 to pass through a shell.
 
+### When to use
+
+Use `npp-mcp` (via `tools` on the `mcpproxy` MCP connection) when:
+
+- editing or inspecting files in the **Windows environment** (for example `C:\...`
+  paths, Windows app config, or files opened by the Windows GUI) instead of
+  WSL-local paths;
+- an exact replacement involves backticks, quotes, backslashes, escapes, or
+  multi-line text where shell/python quoting would be error-prone;
+- you need structured JSON arguments for exact-match editing (`edit`,
+  `replace_string`, `replace_lines`, `replace_range`, `insert_at`), searching
+  (`search`), reading (`read_file`), or listing directories (`list_dir`);
+- you want to open a file in the running Windows GUI editor with `open_file`
+  (IPC to the installed `notepadpp-rs.exe`; the GUI may or may not be running
+  for the file-only tools).
+
+Prefer OpenCode's native `read` / `edit` / `write` / `glob` / `grep` tools for
+normal WSL repository work. Prefer the shell / `fastsh` for cargo, git, process,
+and build tasks—not `npp-mcp`. The Windows build is installed at
+`C:\Users\hiroki.kogarumai\AppData\Local\Programs\notepadpp-rs\npp-mcp.exe`
+and registered as the `npp-mcp` upstream in `~/.mcpproxy/mcp_config.json`
+(mcpproxy invokes it as `/mnt/c/Users/hiroki.kogarumai/AppData/Local/Programs/notepadpp-rs/npp-mcp.exe`).
+If calling through `mcpproxy`, use a tool name such as `npp-mcp:read_file`
+(e.g. `mcpproxy call tool-read --tool-name=npp-mcp:read_file --json_args='...'`).
+
 Build and run:
 
 ```shell
