@@ -1406,7 +1406,8 @@
   残差: 上流の折りたたみは共通インデント方式。smart highlighting の保存・設定 UI は未配線。
   プリプロセッサ指令はディレクティブ内キーワード別ではなく全体を単一トークンにする。
   %10 進表記は上流 LexPascal に無い拡張。複数行文字列は行単位処理のため開き ''' 直後の
-  行末を改行ありとして扱い、asm 内の空白はトークン化しない。同梱 pascal 表は styleID と
+  行末を改行ありとして扱い、終端引用符列の直後 1 文字は上流の Forward 直後のスキップに
+  合わせて空スタイルにする。asm 内の空白はトークン化しない。同梱 pascal 表は styleID と
   WordsStyle 名が上流 LexPascal と一部ずれる（COMMENT2 / COMMENTLINE / STRING EOL 等）ため
   名前解決ベースで既存スタイルへフォールバックする
 - Haskell: LexerKind::Haskell / tokenize_haskell を追加し、haskell を KIND_OVERRIDES へ
@@ -1415,11 +1416,13 @@
   COMMENT BLOCK2 / COMMENT BLOCK3 を循環）、{-# ... #-} プラグマ、文字列 "..." と
   文字リテラル、MagicHash、行末 \ の複数行文字列継続、10進/16進/8進/2進（0b は本移植の
   拡張）数値、CAPITAL 識別子、MODULE 名、instre1 キーワード、Haskell 記号演算子、
-  module/import の文脈スタイル、行頭 # の CPP 行と \ 継続をトークン化する。複数行状態は
-  LexState::haskell_line_state（HaskellLineState）と haskell_keyword_mode に保持し、
-  reset_embedded_code_state でクリアする（既存の in_block_comment / comment_depth /
-  in_string も同期）。TokenKind と style_names() を追加し markdown_preview の
-  フォールバック色へ反映する。
+  module/import の文脈スタイル、行頭 # の CPP 行と \ 継続をトークン化する。CPP 行は
+  Haskell 専用の TokenKind::HaskellPreprocessor にし、同梱 haskell 表に PREPROCESSOR が
+  無いときだけ COMMENT LINE へフォールバックさせる（他言語の Preprocessor へ
+  COMMENT LINE を混ぜない）。複数行状態は LexState::haskell_line_state
+  （HaskellLineState）と haskell_keyword_mode に保持し reset_embedded_code_state で
+  クリアする（既存の in_block_comment / comment_depth / in_string も同期）。
+  TokenKind と style_names() を追加し markdown_preview のフォールバック色へ反映する。
   残差: 折りたたみは共通インデント方式。lexer.haskell.allow.hash / allow.quotes /
   allow.questionmark / import.safe / cpp / styling.within.preprocessor は Config/UI へ
   配線せずコード内定数で上流既定を再現する。Literate Haskell は未実装。
@@ -1438,9 +1441,10 @@
   CommentLineDoc を追加し style_names() と markdown_preview のフォールバック色へ反映する。
   残差: 折りたたみは共通インデント方式。lexer.caml.magic（@rc 魔法コメント）は既定 0 の
   ため未実装。同梱 caml 表に WHITE（styleID 10）が無いため SML の空白エスケープ区間は
-  トークンを出さず前後を分割する。4 段以上のネストコメントは COMMENT LINE DOC にまとめ、
-  上流の状態オーバーフロー癖は再現しない。COMMENT DOC / COMMENT LINE DOC は上流同様に
-  ネスト階層で割り当てる（意味的なドキュメントコメント判定ではない）
+  トークンを出さず、終端の \ は後続の外側リテラルトークンへ含める。4 段以上の
+  ネストコメントは COMMENT LINE DOC にまとめ、上流の状態オーバーフロー癖は再現しない。
+  COMMENT DOC / COMMENT LINE DOC は上流同様にネスト階層で割り当てる
+  （意味的なドキュメントコメント判定ではない）
 - CoffeeScript: LexerKind::CoffeeScript / tokenize_coffeescript を追加し、coffeescript を
   KIND_OVERRIDES へ登録する。上流 LexCoffeeScript に従い # 行コメント、### ... ###
   複数行ブロックコメント（バックスラッシュエスケープ）、"..." / '...' 文字列と複数行継続、
@@ -1582,7 +1586,7 @@
   のみ（Config/UI 未配線）、プリプロセッサ指令は内部を分割しない。Haskell は折りたたみが
   共通インデント方式で、LexHaskell の各オプションは Config/UI へ配線しない。
   Caml は折りたたみが共通インデント方式で、lexer.caml.magic は未実装、SML 空白エスケープは
-  WHITE スタイルが無いため前後分割で表現する。CoffeeScript は折りたたみが共通インデント方式で、
+  WHITE スタイルが無いため区間を空けて終端 \ を外側リテラルへ含める。CoffeeScript は折りたたみが共通インデント方式で、
   ヒアドキュメントは連続クォートのトグルとして扱う。
   Markdown は独自拡張のソースレクサーで、同梱モデルに専用 WordsStyle 表が無いため内蔵
   フォールバック色で色分けする。インデントコードブロックと複数行 HTML タグは上流
