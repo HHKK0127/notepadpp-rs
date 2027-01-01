@@ -1556,13 +1556,17 @@ fn text_baseline_offset(font_px: f32, line_height_px: f32) -> f32 {
     )
 }
 
-/// Measure a single shaped line's baseline using GPUI's text system.
+/// Measure the shaped vertical metrics of rendered text using GPUI's text
+/// system.
 ///
-/// GPUI paints text with `(line_height - ascent - descent) / 2 + ascent`
+/// GPUI paints each line with `(line_height - ascent - descent) / 2 + ascent`
 /// where `ascent`/`descent` come from shaping the rendered runs, so shaping
-/// the same text and runs here produces the exact painted baseline. Returns
-/// `None` when no text system is attached or the text spans explicit newlines;
-/// callers then fall back to [`InlineVerticalMetrics::text`].
+/// the same text and runs here produces the exact painted baseline. Explicit
+/// newlines are split into lines with `TextSystem::shape_text` (the same
+/// path GPUI's text element uses), each line box contributes its height, and
+/// the final baseline is the preceding line heights plus the shaped baseline
+/// of the last line. Returns `None` when no text system is attached; callers
+/// then fall back to [`InlineVerticalMetrics::text`].
 fn measured_text_vertical_metrics(
     env: &RenderEnv<'_>,
     text: &str,
@@ -1571,14 +1575,66 @@ fn measured_text_vertical_metrics(
     line_height_px: f32,
 ) -> Option<InlineVerticalMetrics> {
     let font_px = finite_nonnegative(font_px);
-    if font_px <= 0.0 || text.is_empty() || text.contains('\n') || runs.is_empty() {
+    if font_px <= 0.0 || text.is_empty() || runs.is_empty() {
         return None;
     }
     let text_system = env.text_system?;
-    let layout = text_system.layout_line(text, px(font_px), runs, None);
-    let ascent = layout.ascent.as_f32();
-    let descent = layout.descent.as_f32();
     let height = finite_nonnegative(line_height_px);
+
+    if !text.contains('\n') {
+        let layout = text_system.layout_line(text, px(font_px), runs, None);
+        let ascent = layout.ascent.as_f32();
+        let descent = layout.descent.as_f32();
+        return measured_line_vertical_metrics(text_system, runs, font_px, height, ascent, descent);
+    }
+
+    // Hard breaks split the chunk into separate shaped lines. Shape them with
+    // GPUI's own newline handling so styled runs spanning line boundaries are
+    // sliced exactly as the text element slices them.
+    let lines = text_system
+        .shape_text(SharedString::from(text), px(font_px), runs, None, None)
+        .ok()?;
+    let last_line = lines.last()?;
+    let last_ascent = last_line.ascent().as_f32();
+    let last_descent = last_line.descent().as_f32();
+    if !last_ascent.is_finite() || !last_descent.is_finite() {
+        return None;
+    }
+    if height <= 0.0 {
+        return Some(InlineVerticalMetrics {
+            height,
+            baseline: 0.0,
+        });
+    }
+    let (last_ascent, last_descent) =
+        resolved_line_ascent_descent(text_system, runs, font_px, last_ascent, last_descent)?;
+    let last_index = lines.len() - 1;
+    let mut total_height = 0.0;
+    let mut baseline_from_top = 0.0;
+    for (index, line) in lines.iter().enumerate() {
+        let line_box_height = finite_nonnegative(line.size(px(height)).height.as_f32());
+        total_height += line_box_height;
+        if index < last_index {
+            baseline_from_top += line_box_height;
+        }
+    }
+    baseline_from_top += baseline_offset_from_metrics(last_ascent, last_descent, height);
+    Some(InlineVerticalMetrics {
+        height: total_height,
+        baseline: baseline_from_top.min(total_height),
+    })
+}
+
+/// Build measured metrics for one line box, using the resolved font metrics
+/// when shaping leaves a line with zero extents.
+fn measured_line_vertical_metrics(
+    text_system: &WindowTextSystem,
+    runs: &[TextRun],
+    font_px: f32,
+    height: f32,
+    ascent: f32,
+    descent: f32,
+) -> Option<InlineVerticalMetrics> {
     if !ascent.is_finite() || !descent.is_finite() {
         return None;
     }
@@ -1588,28 +1644,37 @@ fn measured_text_vertical_metrics(
             baseline: 0.0,
         });
     }
-    if ascent <= 0.0 && descent <= 0.0 {
-        // Empty or unshaped lines (e.g. a test text system returning zero
-        // extents) fall back to the resolved font's metrics.
-        let font = &runs.first()?.font;
-        let font_id = text_system.resolve_font(font);
-        let font_ascent = text_system.ascent(font_id, px(font_px)).as_f32();
-        let font_descent = text_system.descent(font_id, px(font_px)).as_f32();
-        if !font_ascent.is_finite()
-            || !font_descent.is_finite()
-            || (font_ascent <= 0.0 && font_descent <= 0.0)
-        {
-            return None;
-        }
-        return Some(InlineVerticalMetrics {
-            height,
-            baseline: baseline_offset_from_metrics(font_ascent, font_descent, height),
-        });
-    }
+    let (ascent, descent) =
+        resolved_line_ascent_descent(text_system, runs, font_px, ascent, descent)?;
     Some(InlineVerticalMetrics {
         height,
         baseline: baseline_offset_from_metrics(ascent, descent, height),
     })
+}
+
+/// Fall back to the resolved font's metrics when shaping yields zero extents
+/// (e.g. a test text system returning empty shape extents).
+fn resolved_line_ascent_descent(
+    text_system: &WindowTextSystem,
+    runs: &[TextRun],
+    font_px: f32,
+    ascent: f32,
+    descent: f32,
+) -> Option<(f32, f32)> {
+    if ascent > 0.0 || descent > 0.0 {
+        return Some((ascent, descent));
+    }
+    let font = &runs.iter().find(|run| run.len > 0)?.font;
+    let font_id = text_system.resolve_font(font);
+    let font_ascent = text_system.ascent(font_id, px(font_px)).as_f32();
+    let font_descent = text_system.descent(font_id, px(font_px)).as_f32();
+    if !font_ascent.is_finite()
+        || !font_descent.is_finite()
+        || (font_ascent <= 0.0 && font_descent <= 0.0)
+    {
+        return None;
+    }
+    Some((font_ascent, font_descent))
 }
 
 /// Measured vertical metrics for prepared styled text parts, falling back to
@@ -8908,10 +8973,13 @@ mod tests {
         );
     }
 
+    type TestLineMetricsFn = fn(&str) -> Option<(f32, f32)>;
+
     struct TestPlatformTextSystem {
         inner: gpui::NoopTextSystem,
         ascent_em: f32,
         descent_em: f32,
+        line_metrics: Option<TestLineMetricsFn>,
     }
 
     impl gpui::PlatformTextSystem for TestPlatformTextSystem {
@@ -8974,8 +9042,12 @@ mod tests {
         ) -> gpui::LineLayout {
             let mut layout = self.inner.layout_line(text, font_size, runs);
             let size = font_size.as_f32();
-            layout.ascent = px(size * self.ascent_em);
-            layout.descent = px(size * self.descent_em);
+            let (ascent_em, descent_em) = self
+                .line_metrics
+                .and_then(|metrics| metrics(text))
+                .unwrap_or((self.ascent_em, self.descent_em));
+            layout.ascent = px(size * ascent_em);
+            layout.descent = px(size * descent_em);
             layout
         }
 
@@ -8989,10 +9061,19 @@ mod tests {
     }
 
     fn test_window_text_system(ascent_em: f32, descent_em: f32) -> WindowTextSystem {
+        test_window_text_system_with_line_metrics(ascent_em, descent_em, None)
+    }
+
+    fn test_window_text_system_with_line_metrics(
+        ascent_em: f32,
+        descent_em: f32,
+        line_metrics: Option<TestLineMetricsFn>,
+    ) -> WindowTextSystem {
         let platform = Arc::new(TestPlatformTextSystem {
             inner: gpui::NoopTextSystem::new(),
             ascent_em,
             descent_em,
+            line_metrics,
         });
         WindowTextSystem::new(Arc::new(gpui::TextSystem::new(platform)))
     }
@@ -9069,10 +9150,23 @@ mod tests {
             approximate
         );
 
-        // Explicit newlines are not a single shaped line and also fall back.
+        // Explicit newlines shape each line and report the last line's box.
+        let multiline = text_metrics_for_runs(
+            &measured_env,
+            &[Run::plain("first\nsecond")],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert_approx(multiline.height, line_height * 2.0);
+        assert_approx(multiline.baseline, line_height + 14.2);
+
+        // Without a text system explicit newlines keep the single-line
+        // approximate fallback.
         assert_eq!(
             text_metrics_for_runs(
-                &measured_env,
+                &fallback_env,
                 &[Run::plain("first\nsecond")],
                 text_color,
                 false,
@@ -9080,6 +9174,112 @@ mod tests {
                 line_height,
             ),
             approximate
+        );
+    }
+
+    #[test]
+    fn inline_baseline_multiline_text_uses_last_line_metrics() {
+        fn metrics_for_line(text: &str) -> Option<(f32, f32)> {
+            match text {
+                "first" => Some((0.9, 0.3)),
+                "second" => Some((0.6, 0.25)),
+                "" => Some((0.5, 0.2)),
+                _ => None,
+            }
+        }
+
+        let fallbacks = crate::editor_view::fallback_fonts();
+        let loc = npp_core::Localization::english();
+        let text_system =
+            test_window_text_system_with_line_metrics(0.8, 0.2, Some(metrics_for_line));
+        let measured_env = test_render_env(&fallbacks, &loc, Some(&text_system));
+        let text_color = Hsla::from(rgb(0));
+        let font_px = 14.0;
+        let line_height = markdown_line_height_px(font_px);
+        assert_eq!(line_height, 20.0);
+
+        let multiline = text_metrics_for_runs(
+            &measured_env,
+            &[Run::plain("first\nsecond")],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert_approx(multiline.height, 40.0);
+        // The last line shapes to ascent 14 * 0.6 = 8.4 and descent
+        // 14 * 0.25 = 3.5, giving a baseline offset of
+        // (20 - 8.4 - 3.5) / 2 + 8.4 = 12.45 after the first line box.
+        assert_approx(multiline.baseline, 32.45);
+
+        // The first line's metrics do not determine the final baseline.
+        let first_line = text_metrics_for_runs(
+            &measured_env,
+            &[Run::plain("first")],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert!((multiline.baseline - line_height - first_line.baseline).abs() > 0.5);
+
+        // Styled runs spanning the hard break are sliced by GPUI's shaping.
+        let styled = text_metrics_for_runs(
+            &measured_env,
+            &[
+                Run::styled(
+                    "first",
+                    InlineStyle {
+                        bold: true,
+                        ..InlineStyle::default()
+                    },
+                ),
+                Run::plain("\nsecond"),
+            ],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert_approx(styled.height, 40.0);
+        assert_approx(styled.baseline, 32.45);
+
+        // A trailing newline creates an empty final line whose shaped metrics
+        // determine the final baseline while both line boxes count in height.
+        let trailing = text_metrics_for_runs(
+            &measured_env,
+            &[Run::plain("first\n")],
+            text_color,
+            false,
+            font_px,
+            line_height,
+        );
+        assert_approx(trailing.height, 40.0);
+        let empty_offset = (20.0 - 14.0 * 0.5 - 14.0 * 0.2) / 2.0 + 14.0 * 0.5;
+        assert_approx(trailing.baseline, 20.0 + empty_offset);
+
+        // A mixed row aligns math with the multiline text's final baseline.
+        let math = InlineVerticalMetrics::math(25.0, 17.0);
+        let layout = layout_inline_baseline(&[multiline, math]);
+        let text_top = applied_top(&layout, multiline, 0);
+        let math_top = applied_top(&layout, math, 1);
+        assert_approx(text_top + multiline.baseline, math_top + math.baseline);
+        assert_approx(text_top + multiline.baseline, layout.baseline_from_top);
+        assert_approx(layout.baseline_from_top, 32.45);
+        assert_approx(layout.line_height, 40.45);
+
+        // Without a text system explicit newlines keep the approximate fallback.
+        let fallback_env = test_render_env(&fallbacks, &loc, None);
+        assert_eq!(
+            text_metrics_for_runs(
+                &fallback_env,
+                &[Run::plain("first\nsecond")],
+                text_color,
+                false,
+                font_px,
+                line_height,
+            ),
+            InlineVerticalMetrics::text(font_px, line_height)
         );
     }
 
