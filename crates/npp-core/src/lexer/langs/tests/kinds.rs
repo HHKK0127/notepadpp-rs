@@ -44,5 +44,6 @@ fn explicit_kind_checks() {
     assert_eq!(explicit_kind("verilog"), Some(LexerKind::Verilog));
     assert_eq!(explicit_kind("sql"), Some(LexerKind::Sql));
     assert_eq!(explicit_kind("pascal"), Some(LexerKind::Pascal));
+    assert_eq!(explicit_kind("coffeescript"), Some(LexerKind::CoffeeScript));
     assert_eq!(explicit_kind("cpp"), None);
 }

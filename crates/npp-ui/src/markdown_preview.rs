@@ -5334,6 +5334,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         | TokenKind::Char
         | TokenKind::Regex
         | TokenKind::MultiLineString
+        | TokenKind::VerboseRegex
         | TokenKind::TripleSingle
         | TokenKind::TripleDouble
         | TokenKind::FStringSingle
@@ -5434,6 +5435,7 @@ pub(crate) fn fallback_token_color(kind: TokenKind, default_rgb: u32) -> u32 {
         TokenKind::TagOpening | TokenKind::TagClosing => 0x880088,
         TokenKind::MathInline | TokenKind::MathBlock => 0x0000FF,
         TokenKind::CommentBlock => 0x008000,
+        TokenKind::VerboseRegexComment => 0x008080,
         TokenKind::VerbatimSegment => 0x666666,
         TokenKind::ShortCommand => 0xAA6600,
         TokenKind::SpecialChar => 0xAAAA00,

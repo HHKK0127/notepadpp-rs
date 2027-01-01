@@ -30,6 +30,7 @@ fn token_texts(line: &str, tokens: &[Token]) -> Vec<(TokenKind, String)> {
 
 mod batch;
 mod cmake;
+mod coffeescript;
 mod core;
 mod diff;
 mod erlang;

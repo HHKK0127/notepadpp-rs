@@ -129,8 +129,12 @@ pub enum TokenKind {
     CommentLineBang,
     /// A documentation comment.
     CommentDoc,
-    /// A regular-expression literal (JavaScript / TypeScript).
+    /// A regular-expression literal (JavaScript / TypeScript / CoffeeScript).
     Regex,
+    /// A CoffeeScript verbose regex literal (`///...///`).
+    VerboseRegex,
+    /// A comment inside a CoffeeScript verbose regex (`#` to end of line).
+    VerboseRegexComment,
     /// A function name (PowerShell `FUNCTION` word list).
     Function,
     /// A markup tag name (`<div`, `<div>`).
@@ -615,6 +619,8 @@ impl TokenKind {
             TokenKind::CommentLineBang => &["COMMENT LINE BANG", "COMMENT LINE", "COMMENT"],
             TokenKind::CommentDoc => &["COMMENT DOC", "COMMENT DOCUMENTATION", "COMMENT"],
             TokenKind::Regex => &["REGEX", "REGULAR EXPRESSION", "STRING"],
+            TokenKind::VerboseRegex => &["VERBOSE REGEX", "REGEX"],
+            TokenKind::VerboseRegexComment => &["VERBOSE REGEX COMMENT", "VERBOSE REGEX"],
             TokenKind::Function => &["FUNCTION", "FUNCTIONS"],
             TokenKind::Tag => &["TAG", "TAG UNKNOWN", "KEYWORD", "KEYWORDS"],
             TokenKind::TagEnd => &["TAG END", "TAG", "TAG UNKNOWN"],
@@ -1166,6 +1172,55 @@ pub enum PascalLineState {
     MultiLineString(usize),
 }
 
+/// CoffeeScript multi-line state carried across lines (LexCoffeeScript).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoffeeScriptState {
+    /// Active multi-line state (`DEFAULT`, `COMMENT BLOCK`, `STRING`,
+    /// `CHARACTER`, `VERBOSE REGEX`).
+    pub line_state: CoffeeScriptLineState,
+    /// Number of nested `#{ ... }` interpolations (0..=5).
+    pub inner_string_count: u8,
+    /// Saved outer brace counts for nested interpolations.
+    pub inner_brace_counts: [i32; 5],
+    /// Brace nesting count in the current interpolation expression.
+    pub brace_counts: i32,
+    /// Previous non-whitespace character used for regex context
+    /// (`chPrevNonWhite`).
+    pub prev_non_white: char,
+    /// Raw character immediately before [`Self::prev_non_white`]
+    /// (`FollowsPostfixOperator`).
+    pub prev_before: char,
+}
+
+impl Default for CoffeeScriptState {
+    fn default() -> Self {
+        Self {
+            line_state: CoffeeScriptLineState::default(),
+            inner_string_count: 0,
+            inner_brace_counts: [0; 5],
+            brace_counts: 0,
+            prev_non_white: ' ',
+            prev_before: ' ',
+        }
+    }
+}
+
+/// CoffeeScript carried line state (`LexCoffeeScript` states that span lines).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoffeeScriptLineState {
+    /// Normal code line (`DEFAULT`).
+    #[default]
+    Default,
+    /// Inside a `### ... ###` comment block (`COMMENT BLOCK`).
+    CommentBlock,
+    /// Inside a double-quoted string (`STRING`).
+    String,
+    /// Inside a single-quoted literal (`CHARACTER`).
+    Character,
+    /// Inside a `/// ... ///` verbose regex (`VERBOSE REGEX`).
+    VerboseRegex,
+}
+
 /// Active Markdown fenced code block (` ``` ` / `~~~`) carried across lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkdownFenceState {
@@ -1568,6 +1623,8 @@ pub struct LexState {
     /// VB: inside a multi-line string carried across lines
     /// (`lexer.vb.strings.multiline`).
     pub vb_multiline_string: bool,
+    /// CoffeeScript: multi-line lexer and interpolation state.
+    pub coffeescript: CoffeeScriptState,
     /// Markdown: active fenced code block (` ``` ` / `~~~`), if any.
     pub markdown_fence: Option<MarkdownFenceState>,
     /// Markdown: active 4-space/tab indented code block carried across lines.
@@ -1730,6 +1787,7 @@ impl LexState {
         self.pascal_in_property = false;
         self.pascal_in_export = false;
         self.vb_multiline_string = false;
+        self.coffeescript = CoffeeScriptState::default();
         self.markdown_fence = None;
         self.markdown_indented_code = false;
         self.markdown_html_tag = None;
@@ -1814,6 +1872,9 @@ pub enum LexerKind {
     /// directives, strings, characters, numbers, keywords, inline assembly
     /// and smart property/export highlighting (`LexPascal`).
     Pascal,
+    /// CoffeeScript: `#` / `###` comments, strings, interpolation, regexes,
+    /// keyword classes and `@` instance properties.
+    CoffeeScript,
 }
 
 static SQL_BACKSLASH_ESCAPE: std::sync::atomic::AtomicBool =
@@ -2622,6 +2683,7 @@ impl Lexer {
             LexerKind::Verilog => self.tokenize_verilog(line, state),
             LexerKind::Sql => self.tokenize_sql(line, state),
             LexerKind::Pascal => self.tokenize_pascal(line, state),
+            LexerKind::CoffeeScript => self.tokenize_coffeescript(line, state),
             _ => self.tokenize_code(line, state),
         }
     }

@@ -44,6 +44,7 @@ const KIND_OVERRIDES: &[(&str, LexerKind)] = &[
     ("verilog", LexerKind::Verilog),
     ("sql", LexerKind::Sql),
     ("pascal", LexerKind::Pascal),
+    ("coffeescript", LexerKind::CoffeeScript),
 ];
 
 /// Get the explicit [`LexerKind`] for `language`, if one is defined
@@ -82,6 +83,7 @@ pub fn known_comments(name: &str) -> Option<(&'static str, &'static str, &'stati
 
 mod batch;
 mod cmake;
+mod coffeescript;
 mod css;
 mod diff;
 mod erlang;
