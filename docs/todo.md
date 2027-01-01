@@ -2,7 +2,7 @@
 <!-- format: 2 -->
 <!-- idw: 3 -->
 <!-- gid: 10 -->
-<!-- hash: 131c1589b103df736491f7844f9fbd56a0c6a850 -->
+<!-- hash: 03204f186fc3b56e7e00ef4ddb29e64f62271d14 -->
 
 ## todo
 
@@ -13,7 +13,9 @@
   > 並行 4 タスクを main へ統合: #114.24 印刷 PDF 単語境界折り返し・lineGap 行送り (ca57fa7)、#114.25 Markdown data URI 画像 (853ff9e)、#114.26 SFTP ssh-agent 認証 (42d845d)、#114.27 Markdown 文書内アンカースクロール (cce279b)。第三者レビュー指摘対応 (6f1c67c, 3d83d15): data URI のフォールバック短縮ラベル・base64 空白/パーセントデコード境界・保持量 16 MiB 上限メモリキャッシュ、Markdown プレビューのスクロールを文書切替/再読込/プレビュー OFF のみリセットし編集では保持、README/docs 同期。cargo fmt/clippy clean、cargo test --workspace 814 passed、deny/audit clean、CI run 52717250230 全ジョブ success。残差: PDF の未収録グリフ/CJK フォールバックは近似幅・既定行送り、SFTP のパスフレーズ付き鍵復号・SSH 証明書・Pageant・FTPS/TLS・TOFU・実サーバー接続試験、Markdown のリモート画像・data URI の画像破損時フォールバック・見出し明示 ID `{#id}` アンカー・GPUI 実ウィジェット結合テスト。
   > 並行 3 タスクを main へ統合: #114.28 Markdown 見出し内数式 SVG サイズ追従 (48fab40)、#114.29 エディタ横スクロール最大量の実測幅化 (e58754e)、#114.30 SFTP パスフレーズ付き秘密鍵 (2d4aa4e)。第三者レビュー指摘対応 (d2f905b): 行幅キャッシュの増分再利用を直前版からの単一編集に限定し版飛び(マクロ再生等)・折り返し切替では全行再計測、最大値更新を最適化。MathFontSize を gcd 約分して h5/h6 と本文のキャッシュを共有。QuickConnectSettings の Debug で鍵パスフレーズをマスク。docs/README 更新。cargo fmt/clippy clean、cargo test --workspace 853 passed、deny/audit clean、CI run 52741452147 全ジョブ success。残差: Markdown は数式とテキストの完全なベースライン揃え・GPUI 実ウィジェット結合テスト未実施。横スクロールはカーニング/リガチャ/太字斜体ラン幅差・ガター/エッジ線基準文字幅・折り返し行分割文字数ベース・4スペース固定タブ。SFTP は暗号化 PEM/PKCS#8 未対応・SSH 証明書/Pageant/FTPS/TLS/TOFU/実サーバー接続試験未実施。
   > 2026-12-31〜2027-01-01: Hot Exit 既定 ON（CONFIG_SCHEMA_VERSION 6、上流 session snapshot 既定に整合）、Markdown TeX 残差正規化・混在行 GPUI 実測ベースライン・マクロ上限修正、PDF CFF 境界/OS2 fail-closed・フォールバックメトリクス監査、リモート fail-closed/known_hosts/PROT C/統合テスト雛形、UDL 残差（レイアウト/コメント/未知子要素/PUA/VT-BS/入れ子）等を main へ統合。残差・タスクは docs/upstream-deviations.md と tsumugi を参照。
+  > ユーザー判断（2027-01-01）: 印刷 PDF の CFF2・可変 CFF 埋め込み、および PDF の CJK/未収録グリフ実フォント幅対応は実装しない。今後の残差選定・タスク化の対象から除外する。
 - [ ] `      #115` 持ち越し: 構造的制約・実機検証・配布対応
+  > ユーザー判断（2027-01-01）: Cloud Link（クラウド同期）は実装しない。今後の残差選定・タスク化の対象から除外する。
 - [ ] `  #115.004` 持ち越し: 上流 Win32/C++ DLL プラグイン互換
 - [ ] `  #115.006` 持ち越し: Windows 実機検証（ACL/ショートカット/印刷/シェル統合/関連付け）
 
@@ -864,4 +866,13 @@
   > README.md が 564 行と長大なため、概要・クイックスタート中心の簡潔な英日併記 README に整理する。詳細な機能一覧は docs/porting-plan.md / docs/upstream-deviations.md へ参照を寄せ、キーバインドは docs/keybindings.md、リモート実サーバー統合テスト手順は docs/remote-live-testing.md、詳細な機能・移植方針の補足は docs/features.md 等へ移して README からリンクする。ビルド・Windows・WSLg IME・パッケージング・ライセンスの要点は維持する。
   > README を概要・クイックスタート中心に簡潔化し、詳細ガイドを docs へ分離 commit: 6a3682b
   > 実績: README を 564 行から 166 行へ簡潔化し、詳細を docs/keybindings.md・docs/mcp-server.md・docs/remote-live-testing.md・docs/wslg-ime.md へ分離した（docs/features.md は作成せず、機能詳細は docs/porting-plan.md / docs/upstream-deviations.md を参照）。
+- [x] `      #119` v0.1.7 リリース（EXE/インストーラ/Linux tarball）
+  > バージョンを 0.1.7 へ更新し、GitHub Release v0.1.7 を tag push で発行する。Release workflow で Windows exe / セットアップ exe / Linux tarball を生成・添付し、全ジョブ success と添付アセットを確認する。
+  > v0.1.7 をリリースし Windows exe / セットアップ exe / Linux tarball を添付、Release・CI 全ジョブ success commit: aad9347
+- [x] `      #120` 設定画面を上流同様の左カテゴリ一覧＋右ページ構成へ変更
+  > Preferences 画面を、上流 Notepad++ と同様に左のカテゴリ一覧（クリックで選択・選択中ハイライト）＋右の設定ページ（選択カテゴリのみ縦スクロール表示）へ再構成する。既存の 20 セクション（general/editing/indentation/indentation_language/display/margins_edge/highlighting/searching/language/date_time/delimiter/performance/cloud_link/search_engine/tabbar/new_docs/recent_files/print/misc/logging）をカテゴリとして使い、既存設定項目・イベント・Apply/Cancel/Reset・設定ピッカー・文言を維持する。アクティブカテゴリを App 状態に保持し、起動初期値は一般。ダイアログ幅をサイドバー込みで調整。docs/README/upstream-deviations を必要に応じ同期。
+  > 設定画面を左カテゴリ一覧＋右ページ構成へ変更し main へ統合 commit: b4cd63e
+- [x] `      #121` 上流テーマXML 22個の同梱とテーマ選択・切り替え対応
+  > 上流 `PowerEditor/installer/themes/*.xml` の22テーマを `crates/npp-core/assets/themes/` へ同梱し、Style Configurator から「Default」＋22テーマを選択・切り替えできるようにする。選択テーマを config.json に永続化し、Editor/印刷/Markdownプレビュー/埋め込み言語のスタイル解決に反映する。テーマ変更時はキャッシュ更新・全タブ再描画。THIRD-PARTY.md/NOTICE/docs/README も同期。既存のスタイル個別上書き（stylers.json）はテーマの上に適用する。
+  > 上流テーマXML 22個の同梱と Style Configurator でのテーマ選択・切替対応を main へ統合 commit: 3826dc7
 
