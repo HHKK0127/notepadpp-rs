@@ -69,9 +69,9 @@ impl NotepadApp {
         style_override_lexer(language, self.style_lexer.as_deref())
     }
 
-    /// Styles of `lexer` from the embedded table.
+    /// Styles of `lexer` from the active theme table.
     pub(super) fn lexer_styles(&self, lexer: &str) -> Vec<npp_core::StyleDef> {
-        npp_core::StyleTable::embedded()
+        npp_core::StyleTable::active()
             .lexer(lexer)
             .map(|l| l.styles.clone())
             .unwrap_or_default()
@@ -85,6 +85,23 @@ impl NotepadApp {
         self.style_italic = false;
         self.style_color_input
             .update(cx, |input, cx| input.set_value(String::new(), cx));
+        cx.notify();
+    }
+
+    /// Switch the active syntax theme, persist it and restyle every tab.
+    pub(super) fn select_style_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
+        let active = npp_core::set_active_theme(theme);
+        self.config.style_theme = active.to_string();
+        let _ = self.config.save();
+        let overrides = self.style_overrides.clone();
+        for tab in &self.tabs {
+            tab.view
+                .update(cx, |v, cx| v.set_style_overrides(overrides.clone(), cx));
+        }
+        if let Some(index) = self.style_selected {
+            self.select_style(index, cx);
+        }
+        self.status_message = Some(loc_format(self.loc.get("status.theme_updated"), &[active]));
         cx.notify();
     }
 
@@ -165,6 +182,22 @@ impl NotepadApp {
         let lexers = style_lexers_for_language(language);
         let lexer = style_override_lexer(language, self.style_lexer.as_deref());
         let styles = self.lexer_styles(lexer);
+        let active_theme = npp_core::active_theme_name();
+        let theme_chips: Vec<gpui::AnyElement> = npp_core::theme_names()
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| {
+                toggle_chip(
+                    name.to_string(),
+                    ("style-theme", i),
+                    name == active_theme,
+                    cx.listener(move |this, _: &ClickEvent, _window, cx| {
+                        this.select_style_theme(name, cx);
+                    }),
+                )
+                .into_any_element()
+            })
+            .collect();
         let switcher = (lexers.len() > 1).then(|| {
             div()
                 .flex()
@@ -228,8 +261,8 @@ impl NotepadApp {
             .bg(rgba(0x00000055))
             .child(
                 div()
-                    .w(px(560.0))
-                    .max_h(px(560.0))
+                    .w(px(620.0))
+                    .max_h(px(660.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -244,11 +277,29 @@ impl NotepadApp {
                         self.loc.get("dialog.style_with_lexer"),
                         &[lexer],
                     ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(self.loc.get("style.theme").to_string())
+                            .child(
+                                div()
+                                    .id("style-theme-list")
+                                    .max_h(px(84.0))
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.0))
+                                    .children(theme_chips),
+                            ),
+                    )
                     .children(switcher)
                     .child(
                         div()
                             .id("style-list")
-                            .max_h(px(320.0))
+                            .max_h(px(260.0))
                             .overflow_hidden()
                             .flex()
                             .flex_col()

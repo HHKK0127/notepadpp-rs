@@ -16,7 +16,9 @@ Rust, using [GPUI](https://gpui.rs/) (from Zed) for the GUI. Targets Linux/WSL f
   User Defined Language manager (edit/import/export, multi-part keywords, `forcePureLC`)
 - Find/Replace, Find in Files, bookmarks, multi-caret, column selection, indent-based folding,
   autocompletion with parameter hints, brace matching, smart indent
-- Themes (light/dark/system), spell check, settings dialog, installed-font picker
+- Themes: light/dark/system UI palette, 22 bundled upstream Notepad++ syntax themes plus
+  `Default` (selectable in the Style Configurator, saved as `config.json` `style_theme`),
+  spell check, settings dialog (left category list + right pages), installed-font picker
 - Workspaces, session restore, crash recovery, single-instance IPC
   (Hot Exit / unsaved-tab restore is enabled by default)
 - Markdown preview (GFM + math and code highlighting, local/data images, anchors), outline,
@@ -111,7 +113,9 @@ GUI には [GPUI](https://gpui.rs/)（Zed 製）を使用し、まず Linux/WSL 
   （編集・インポート/エクスポート、複数部キーワード、`forcePureLC`）
 - 検索/置換、Find in Files、ブックマーク、マルチキャレット、矩形選択、インデントベース折りたたみ、
   自動補完（関数パラメータヒント）、括弧対応、スマートインデント
-- テーマ（ライト/ダーク/システム）、スペルチェック、設定ダイアログ（左カテゴリ一覧 + 右ページ）、フォントピッカー
+- テーマ: ライト/ダーク/システムの UI 配色、上流 Notepad++ 由来の構文テーマ 22 種＋`Default`
+  （スタイル設定で選択、`config.json` の `style_theme` に保存）、スペルチェック、
+  設定ダイアログ（左カテゴリ一覧 + 右ページ）、フォントピッカー
 - ワークスペース、セッション復元、クラッシュ復旧、単一インスタンス IPC
   （Hot Exit / 未保存タブ復元は既定 ON）
 - Markdown プレビュー（GFM・数式・コードハイライト・ローカル/data 画像・アンカー）、

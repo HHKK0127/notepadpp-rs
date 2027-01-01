@@ -38,7 +38,7 @@ impl<'a> SyntaxStyles<'a> {
     /// embedded language's style table when the token belongs to an embedded
     /// script or style block.
     fn resolve(&self, kind: TokenKind, embedded: Embedded) -> Option<(&StyleDef, &LexerStyle)> {
-        let table = StyleTable::embedded();
+        let table = StyleTable::active();
         let embedded_lexer = match embedded {
             Embedded::Style => self.css.as_ref().or_else(|| table.lexer("css")),
             Embedded::Script => self
@@ -108,7 +108,7 @@ fn explicit_background(style: &StyleDef, lexer: &LexerStyle) -> Option<u32> {
 
 fn overridden_lexer_style(name: &str, user_styles: Option<&UserStyles>) -> Option<LexerStyle> {
     let overrides = user_styles.and_then(|all| all.get(name))?;
-    let mut style = StyleTable::embedded().lexer(name)?.clone();
+    let mut style = StyleTable::active().lexer(name)?.clone();
     style.apply_overrides(overrides);
     Some(style)
 }

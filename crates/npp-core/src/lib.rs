@@ -68,7 +68,8 @@ pub use signatures::{
     format_call_tip, load_api_file, parse_api_xml, split_params,
 };
 pub use style::{
-    LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, load_user_styles, save_user_styles,
+    LexerStyle, StyleDef, StyleOverride, StyleTable, UserStyles, active_theme_name, load_theme,
+    load_user_styles, save_user_styles, set_active_theme, theme_names,
 };
 pub use tabmenu::{TabContextMenuItem, load_tab_context_menu, parse_tab_context_menu};
 pub use tag_match::{TagMatch, match_tags_at, match_tags_at_for_language};

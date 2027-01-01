@@ -447,7 +447,8 @@ pub struct LaunchOptions {
 #[allow(dead_code)]
 impl NotepadApp {
     pub fn new(cx: &mut Context<Self>, files: Vec<PathBuf>, options: LaunchOptions) -> Self {
-        let config = Config::load();
+        let mut config = Config::load();
+        config.style_theme = npp_core::set_active_theme(&config.style_theme).to_string();
         let fif_recursive = config.fif_recursive;
         let fif_include_hidden = config.fif_include_hidden;
         let fif_project_panels = config.fif_project_panels;

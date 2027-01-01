@@ -62,6 +62,7 @@ impl NotepadApp {
             replace_history: self.config.replace_history.clone(),
             last_used_dir: self.config.last_used_dir.clone(),
             show_markdown_preview: self.config.show_markdown_preview,
+            style_theme: self.config.style_theme.clone(),
             ..Config::default()
         };
         self.settings_draft = draft;
@@ -115,6 +116,7 @@ impl NotepadApp {
             return;
         }
         self.config = self.settings_draft.clone();
+        self.config.style_theme = npp_core::set_active_theme(&self.config.style_theme).to_string();
         self.backups = npp_core::BackupManager::new_default();
         npp_core::lexer::set_sql_backslash_escape(self.config.backslash_escape_sql);
         npp_core::lexer::set_matlab_octave_mode(self.config.matlab_octave_mode);

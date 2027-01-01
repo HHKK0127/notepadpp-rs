@@ -36,6 +36,10 @@ use crate::eol::Eol;
 /// (the first JSON schema) and upgraded by [`Config::migrate`].
 pub const CONFIG_SCHEMA_VERSION: u32 = 6;
 
+fn default_style_theme() -> String {
+    crate::style::DEFAULT_THEME_NAME.to_string()
+}
+
 fn default_config_schema_version() -> u32 {
     1
 }
@@ -699,6 +703,9 @@ pub struct Config {
     /// UI colour theme (light / dark / follow system).
     #[serde(default)]
     pub theme: ThemeMode,
+    /// Syntax style theme (`Default` or one of the bundled upstream themes).
+    #[serde(default = "default_style_theme")]
+    pub style_theme: String,
     /// Whether the Markdown split-pane preview is shown.
     #[serde(default)]
     pub show_markdown_preview: bool,
@@ -959,6 +966,7 @@ impl Default for Config {
             replace_history: Vec::new(),
             keybindings: std::collections::HashMap::new(),
             theme: ThemeMode::Light,
+            style_theme: default_style_theme(),
             spell_check: false,
             date_time_format: "yyyy-MM-dd HH:mm:ss".to_string(),
             date_time_reverse_order: false,
@@ -2544,6 +2552,20 @@ mod tests {
         assert!(!c.auto_close_brackets);
         assert!(c.hot_exit);
         assert_eq!(c.auto_save_interval_secs, 7);
+        assert_eq!(c.style_theme, "Default");
+    }
+
+    #[test]
+    fn style_theme_defaults_for_old_configs_and_roundtrips() {
+        // Older config.json files lack `style_theme` and get the Default theme.
+        let legacy: Config = serde_json::from_str(r#"{"tab_width":8}"#).unwrap();
+        assert_eq!(legacy.style_theme, "Default");
+        let chosen: Config = serde_json::from_str(r#"{"style_theme":"Monokai"}"#).unwrap();
+        assert_eq!(chosen.style_theme, "Monokai");
+        let json = serde_json::to_string(&chosen).unwrap();
+        assert!(json.contains("\"style_theme\":\"Monokai\""));
+        let round: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(round.style_theme, "Monokai");
     }
 
     #[test]

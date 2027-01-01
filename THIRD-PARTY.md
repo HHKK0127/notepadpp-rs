@@ -9,6 +9,7 @@ respective licenses.
 | Source | License | Component |
 |--------|---------|-----------|
 | Notepad++ | GPL-3.0 with exceptions | Core design, Document model, config (ported) |
+| Notepad++ themes | per-file (see section below) | `crates/npp-core/assets/themes/*.xml` (22 upstream themes) |
 | zed `crates/ui` | GPL-3.0-or-later | UI components (CountBadge, Button, Switch, Chip, …) |
 | zed `crates/util` | Apache-2.0 | disambiguate.rs, NumericPrefixWithSuffix |
 | notepad4 | BSD 3-Clause | DetectUTF16LatinExt (encoding.rs) |
@@ -30,6 +31,31 @@ clarifications and exceptions published at:
 
 Code ported or adapted from Notepad++ inherits those clarifications
 and exceptions.  See LICENSE for the full GPL-3.0 text.
+
+---
+
+## Notepad++ bundled style themes
+
+The 22 XML files under `crates/npp-core/assets/themes/` are copied verbatim
+from the upstream Notepad++ repository's installer theme collection
+(`PowerEditor/installer/themes/`, https://github.com/notepad-plus-plus/notepad-plus-plus).
+Each file retains its original copyright and license header comment; the
+notices vary by theme:
+
+- MIT-style permission notices: Bespin (Oren Farhi), Black board, Choco,
+  Mono Industrial, Monokai, Plastic Code Wrap, Twilight (Fabio Zendhi Nagao).
+- GNU Free / GPL-2.0 terms in the file header: DarkModeDefault and Zenburn
+  (GPL2), Deep Black, Ruby Blue, Vibrant Ink.
+- Creative Commons Attribution 3.0 Unported: HotFudgeSundae, MossyLawn,
+  Navajo, Solarized, Solarized-light, khaki.
+- DansLeRuSH-Dark (Franck ALBARET): header includes a permissive disclaimer
+  and a Creative Commons BY-NC-SA 3.0 line.
+- No explicit license line in the file header: Hello Kitty, Obsidian,
+  vim Dark Blue; these files are redistributed as part of the upstream
+  installer theme set with their original headers unchanged.
+
+The upstream `stylers.model.xml` bundled as the `Default` theme is covered by
+the Notepad++ section above.
 
 ---
 

@@ -5540,7 +5540,7 @@ fn build_code_text_runs(
     let default_rgb = theme::editor_fg();
     let language = lang.and_then(language_for_fence);
     let style_lexer = language.map(code_fence_style_lexer);
-    let base_style = style_lexer.and_then(|name| StyleTable::embedded().lexer(name));
+    let base_style = style_lexer.and_then(|name| StyleTable::active().lexer(name));
     let overridden = base_style.and_then(|base| {
         let name = style_lexer?;
         env.user_styles.and_then(|all| all.get(name)).map(|o| {

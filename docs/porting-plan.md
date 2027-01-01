@@ -31,6 +31,7 @@ ScintillaComponent/ScintillaCtrls.cpp  npp-ui::app（分割ビュー）         
 functionList/*                       npp-core::outline + npp-ui                M5 実装済み（関数リスト。M7 で言語別ルール拡充、M12 でドキュメントマップ）
 WinControls/TabBar/TabBar.*          npp-ui::app（タブバー）                    M0 一部
 PowerEditor/src/stylers.model.xml    npp-core::style                            M4 実装済み（stylers.model.xml 解析）
+PowerEditor/installer/themes/*.xml   npp-core::style                            M4 実装済み（22 テーマ同梱・切替）
 PowerEditor/src/preferenceDlg.cpp    npp-ui（設定ダイアログ）                  M5 実装済み（npp-core::config 連携）
 PowerEditor/src/localization.*       npp-core::localization                    M5 実装済み（英語既定・lang.json 上書き）
 Plugins/ComparePlugin                npp-core::compare + npp-ui                M5 実装済み（LCS 行差分）
@@ -81,7 +82,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 後続で実装済み: 設定ダイアログ UI（M5）、ローカライズ（M5・M7・M37）、レクサー本体（M4・M14）
 
 ### M4: シンタックスハイライト（完了、一部持ち越し）
-- スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）
+- スタイル（`npp-core::style`）: 上流 `stylers.model.xml` の同梱・初回のみ遅延解析（`quick-xml` / `StyleTable::embedded()`）、`LexerType`（93 レクサー）・`WordsStyle`（1783 件）・`WidgetStyle` の取得、`StyleDef` / `LexerStyle` / `StyleTable`、色（`0xRRGGBB`）と `fontStyle` ビット（`1` = bold / `2` = italic / `4` = underline）。上流 `PowerEditor/installer/themes/` の 22 テーマ XML を `crates/npp-core/assets/themes/` にそのまま同梱（各ファイルのライセンスコメントを保持）し、`theme_names()`（`Default` + 22 テーマ）・`load_theme()`・`set_active_theme()`・`StyleTable::active()` でプロセス全体のアクティブテーマを切り替える（未設定・不明は `Default` にフォールバック）。`WordsStyle` は空要素と内容付き要素の両方を解析する
 - レクサー（`npp-core::lexer`）: 行単位トークナイザ、行頭の `LexState`（ブロックコメント内 / 複数行文字列内 / 三重引用符）の持ち越し、`TokenKind`、`langs.model.xml` の `instre1` / `instre2`（→ `Keyword`）・`type1`〜`type4`（→ `Type`）・コメント構文の利用、`LexerKind`（C 系 / Python / Hash 系 / Markup / CSS / Markdown）
 - 描画（`npp-ui`）: `editor_view` で可視行のみトークン化、`stylers.model.xml` の前景色・bold・italic による `TextRun` 構築、行頭 lexer 状態の `LexCache` と `EditorState::version()` / `change_line()` による変更行以降のみの再レキシング（行数が変わる編集では旧状態を再利用せず残り全行を再トークン化）
 - 対応（M7 / M10 / M11 で追加）: 対応言語を 41 に拡充（コメント構文から `LexerKind` を自動判定）、`stylers.model.xml` の `fontName` / `fontSize` を適用（M10）、User Defined Language（M10）、フォントは設定のグローバルフォントに追従
@@ -218,7 +219,7 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
 - 検索・置換の履歴（`config.find_history` / `replace_history`）、Find in Files（`npp-core::find_in_files`）
 - スマートハイライト（選択語の出現を強調）、変更履歴マーク（未保存の変更行をガターに表示）
 - 全画面（F11）と集中モード（chrome を隠す）、フォルダツリー（View の「フォルダを開く…」）
-- スタイル設定 UI（`stylers.json` の色・フォント上書き）
+- スタイル設定 UI（`stylers.json` の色・フォント上書き）。上流同様の `Select theme:` 相当で `Default` + 22 テーマを選択でき、即時に全タブの構文色（埋め込み CSS/JavaScript/PHP と Markdown プレビュー・印刷を含む）を再描画する。選択は `config.json` の `style_theme` に保存し、起動時に適用（不明な値は `Default`）。`stylers.json` の個別上書きは選択テーマの上に適用される
 - 未対応: 常に手前（always on top）は GPUI 0.3.0 に API が無いため未実装
 
 ### M17: Run メニュー（完了）
@@ -249,6 +250,8 @@ PowerEditor/installer/*              profile.release / CI / パッケージン�
   上流 `_langNameInfoArray`（`ScintillaEditView.cpp`）から生成した埋め込みテーブル `LANG_NAMES` を使用する。
 - **構文ハイライト**: 色・フォントスタイルは上流 `stylers.model.xml` を同梱し、`npp-core::style` で
   初回のみ遅延解析して引く（色は `0xRRGGBB`、`fontStyle` は Notepad++ と同じビット）。
+  上流の構文テーマ 22 種も同梱し、`StyleTable::active()` が参照するアクティブテーマを
+  スタイル設定から切り替える（`config.json` の `style_theme`、`stylers.json` はテーマの上に適用）。
   字句解析は `npp-core::lexer` の行単位トークナイザで、行頭の `LexState`（ブロックコメント内 /
   複数行文字列内 / 三重引用符）を次行へ持ち越す。`npp-ui` は可視行のみをトークン化し、
   行頭状態を `LexCache` に保持して、編集時は `EditorState::version()` と `change_line()` により

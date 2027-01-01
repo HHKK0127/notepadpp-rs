@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -20,6 +21,137 @@ use crate::lexer::TokenKind;
 pub const FONTSTYLE_BOLD: u8 = 1;
 pub const FONTSTYLE_ITALIC: u8 = 2;
 pub const FONTSTYLE_UNDERLINE: u8 = 4;
+
+/// Name of the built-in style table (`assets/stylers.model.xml`).
+pub const DEFAULT_THEME_NAME: &str = "Default";
+
+const EMBEDDED_STYLERS_XML: &str = include_str!("../assets/stylers.model.xml");
+
+/// Bundled upstream Notepad++ theme XML files, kept verbatim (including each
+/// file's license header).
+const THEME_XMLS: &[(&str, &str)] = &[
+    ("Bespin", include_str!("../assets/themes/Bespin.xml")),
+    (
+        "Black board",
+        include_str!("../assets/themes/Black board.xml"),
+    ),
+    ("Choco", include_str!("../assets/themes/Choco.xml")),
+    (
+        "DansLeRuSH-Dark",
+        include_str!("../assets/themes/DansLeRuSH-Dark.xml"),
+    ),
+    (
+        "DarkModeDefault",
+        include_str!("../assets/themes/DarkModeDefault.xml"),
+    ),
+    (
+        "Deep Black",
+        include_str!("../assets/themes/Deep Black.xml"),
+    ),
+    (
+        "Hello Kitty",
+        include_str!("../assets/themes/Hello Kitty.xml"),
+    ),
+    (
+        "HotFudgeSundae",
+        include_str!("../assets/themes/HotFudgeSundae.xml"),
+    ),
+    (
+        "Mono Industrial",
+        include_str!("../assets/themes/Mono Industrial.xml"),
+    ),
+    ("Monokai", include_str!("../assets/themes/Monokai.xml")),
+    ("MossyLawn", include_str!("../assets/themes/MossyLawn.xml")),
+    ("Navajo", include_str!("../assets/themes/Navajo.xml")),
+    ("Obsidian", include_str!("../assets/themes/Obsidian.xml")),
+    (
+        "Plastic Code Wrap",
+        include_str!("../assets/themes/Plastic Code Wrap.xml"),
+    ),
+    ("Ruby Blue", include_str!("../assets/themes/Ruby Blue.xml")),
+    (
+        "Solarized-light",
+        include_str!("../assets/themes/Solarized-light.xml"),
+    ),
+    ("Solarized", include_str!("../assets/themes/Solarized.xml")),
+    ("Twilight", include_str!("../assets/themes/Twilight.xml")),
+    (
+        "Vibrant Ink",
+        include_str!("../assets/themes/Vibrant Ink.xml"),
+    ),
+    ("Zenburn", include_str!("../assets/themes/Zenburn.xml")),
+    ("khaki", include_str!("../assets/themes/khaki.xml")),
+    (
+        "vim Dark Blue",
+        include_str!("../assets/themes/vim Dark Blue.xml"),
+    ),
+];
+
+const THEME_TABLE_COUNT: usize = THEME_XMLS.len() + 1;
+static THEME_TABLES: [OnceLock<StyleTable>; THEME_TABLE_COUNT] =
+    [const { OnceLock::new() }; THEME_TABLE_COUNT];
+static ACTIVE_THEME_INDEX: AtomicUsize = AtomicUsize::new(0);
+
+/// Selectable style theme names in deterministic order: `Default` followed by
+/// the bundled upstream themes.
+pub fn theme_names() -> Vec<&'static str> {
+    std::iter::once(DEFAULT_THEME_NAME)
+        .chain(THEME_XMLS.iter().map(|(name, _)| *name))
+        .collect()
+}
+
+fn theme_index(name: &str) -> Option<usize> {
+    if name == DEFAULT_THEME_NAME {
+        Some(0)
+    } else {
+        THEME_XMLS
+            .iter()
+            .position(|(theme_name, _)| *theme_name == name)
+            .map(|index| index + 1)
+    }
+}
+
+fn theme_name_at(index: usize) -> &'static str {
+    if index == 0 {
+        DEFAULT_THEME_NAME
+    } else {
+        THEME_XMLS
+            .get(index - 1)
+            .map(|(name, _)| *name)
+            .unwrap_or(DEFAULT_THEME_NAME)
+    }
+}
+
+fn theme_xml(name: &str) -> Option<&'static str> {
+    if name == DEFAULT_THEME_NAME {
+        Some(EMBEDDED_STYLERS_XML)
+    } else {
+        THEME_XMLS
+            .iter()
+            .find(|(theme_name, _)| *theme_name == name)
+            .map(|(_, xml)| *xml)
+    }
+}
+
+/// Parse `name` into a fresh style table without touching global state.
+///
+/// Unknown or unset names fall back to [`DEFAULT_THEME_NAME`].
+pub fn load_theme(name: &str) -> StyleTable {
+    StyleTable::parse(theme_xml(name).unwrap_or(EMBEDDED_STYLERS_XML))
+}
+
+/// Activate the theme named `name` process-wide and return its canonical name.
+/// Unknown names fall back to [`DEFAULT_THEME_NAME`].
+pub fn set_active_theme(name: &str) -> &'static str {
+    let index = theme_index(name).unwrap_or(0);
+    ACTIVE_THEME_INDEX.store(index, Ordering::Release);
+    theme_name_at(index)
+}
+
+/// Canonical name of the active style theme.
+pub fn active_theme_name() -> &'static str {
+    theme_name_at(ACTIVE_THEME_INDEX.load(Ordering::Acquire))
+}
 
 /// One `<WordsStyle>` / `<WidgetStyle>` entry.
 #[derive(Debug, Clone, PartialEq)]
@@ -204,6 +336,11 @@ impl StyleTable {
                             by_name: HashMap::new(),
                         });
                     }
+                    b"WordsStyle" => {
+                        if let Some(lexer) = current.as_mut() {
+                            lexer.styles.push(parse_style(&e));
+                        }
+                    }
                     _ => {}
                 },
                 Ok(Event::Empty(e)) => match e.local_name().as_ref() {
@@ -256,7 +393,16 @@ impl StyleTable {
     /// The process-wide table parsed from the embedded `stylers.model.xml`.
     pub fn embedded() -> &'static StyleTable {
         static TABLE: OnceLock<StyleTable> = OnceLock::new();
-        TABLE.get_or_init(|| StyleTable::parse(include_str!("../assets/stylers.model.xml")))
+        TABLE.get_or_init(|| StyleTable::parse(EMBEDDED_STYLERS_XML))
+    }
+
+    /// The process-wide table for the active style theme.
+    pub fn active() -> &'static StyleTable {
+        let index = ACTIVE_THEME_INDEX.load(Ordering::Acquire);
+        if index == 0 || index >= THEME_TABLE_COUNT {
+            return Self::embedded();
+        }
+        THEME_TABLES[index].get_or_init(|| StyleTable::parse(THEME_XMLS[index - 1].1))
     }
 
     pub fn all(&self) -> &[LexerStyle] {
@@ -575,5 +721,115 @@ mod tests {
     #[test]
     fn unknown_lexer_is_none() {
         assert!(StyleTable::embedded().lexer("no-such-lexer").is_none());
+    }
+
+    #[test]
+    fn theme_catalog_lists_default_and_upstream_themes_in_stable_order() {
+        let names = theme_names();
+        assert_eq!(names.len(), 23);
+        assert_eq!(names[0], "Default");
+        assert_eq!(names, theme_names());
+        for expected in [
+            "Bespin",
+            "Black board",
+            "Choco",
+            "DansLeRuSH-Dark",
+            "DarkModeDefault",
+            "Deep Black",
+            "Hello Kitty",
+            "HotFudgeSundae",
+            "Mono Industrial",
+            "Monokai",
+            "MossyLawn",
+            "Navajo",
+            "Obsidian",
+            "Plastic Code Wrap",
+            "Ruby Blue",
+            "Solarized-light",
+            "Solarized",
+            "Twilight",
+            "Vibrant Ink",
+            "Zenburn",
+            "khaki",
+            "vim Dark Blue",
+        ] {
+            assert!(names.contains(&expected), "missing theme: {expected}");
+        }
+    }
+
+    #[test]
+    fn theme_loader_parses_every_bundled_theme_without_global_state() {
+        for name in theme_names() {
+            let table = load_theme(name);
+            assert!(table.all().len() >= 90, "{name}: {}", table.all().len());
+            assert!(!table.globals().is_empty(), "{name}");
+            let cpp = table.lexer("cpp").unwrap_or_else(|| panic!("{name}"));
+            assert!(cpp.default_style().is_some(), "{name}");
+        }
+        let monokai = load_theme("Monokai");
+        let cpp = monokai.lexer("cpp").unwrap();
+        assert_eq!(
+            cpp.style_by_name("DEFAULT").unwrap().fg_color,
+            Some(0xF8F8F2)
+        );
+        assert_eq!(
+            cpp.style_by_name("DEFAULT").unwrap().bg_color,
+            Some(0x272822)
+        );
+        let default = load_theme("Default");
+        let embedded = StyleTable::embedded();
+        assert_eq!(
+            default
+                .lexer("cpp")
+                .unwrap()
+                .default_style()
+                .unwrap()
+                .fg_color,
+            embedded
+                .lexer("cpp")
+                .unwrap()
+                .default_style()
+                .unwrap()
+                .fg_color
+        );
+    }
+
+    #[test]
+    fn unknown_theme_loader_falls_back_to_default() {
+        let fallback = load_theme("No Such Theme");
+        let default = load_theme("Default");
+        assert_eq!(
+            fallback
+                .lexer("cpp")
+                .unwrap()
+                .default_style()
+                .unwrap()
+                .fg_color,
+            default
+                .lexer("cpp")
+                .unwrap()
+                .default_style()
+                .unwrap()
+                .fg_color
+        );
+    }
+
+    #[test]
+    fn parser_reads_non_empty_words_style_elements() {
+        // Bundled themes such as Monokai include
+        // `<WordsStyle ...>keywords</WordsStyle>` entries.
+        let xml = r#"<NotepadPlus><LexerStyles>
+            <LexerType name="mini" desc="Mini" ext="">
+                <WordsStyle name="DEFAULT" styleID="0" fgColor="112233" />
+                <WordsStyle name="KEYWORD" styleID="1" fgColor="445566" keywordClass="instre1">foo bar</WordsStyle>
+            </LexerType>
+        </LexerStyles></NotepadPlus>"#;
+        let table = StyleTable::parse(xml);
+        let mini = table.lexer("mini").unwrap();
+        assert_eq!(mini.styles.len(), 2);
+        assert_eq!(
+            mini.style_by_name("KEYWORD").unwrap().fg_color,
+            Some(0x445566)
+        );
     }
 }

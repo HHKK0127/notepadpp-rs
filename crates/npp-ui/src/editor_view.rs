@@ -935,7 +935,7 @@ impl LineStyleTables {
         let udl_style = udl.map(LexerStyle::from_udl);
         let base_style = udl_style
             .as_ref()
-            .or_else(|| StyleTable::embedded().lexer(language.lexer()));
+            .or_else(|| StyleTable::active().lexer(language.lexer()));
         let overridden = base_style.and_then(|base| {
             overrides.get(language.lexer()).map(|overrides| {
                 let mut style = base.clone();
@@ -955,7 +955,7 @@ impl LineStyleTables {
             .overridden
             .as_ref()
             .or(self.udl_style.as_ref())
-            .or_else(|| StyleTable::embedded().lexer(self.language.lexer()));
+            .or_else(|| StyleTable::active().lexer(self.language.lexer()));
         SyntaxStyles::new(base_style, Some(overrides))
     }
 }
@@ -2603,7 +2603,7 @@ impl EditorView {
                 default.and_then(|s| s.font_size),
             )
         } else {
-            let table = StyleTable::embedded();
+            let table = StyleTable::active();
             let lexer_default = table
                 .lexer(language.lexer())
                 .and_then(|lexer| lexer.default_style());
@@ -5480,7 +5480,7 @@ impl EditorView {
             .udl
             .as_ref()
             .map(LexerStyle::from_udl)
-            .or_else(|| StyleTable::embedded().lexer(language.lexer()).cloned());
+            .or_else(|| StyleTable::active().lexer(language.lexer()).cloned());
         let overridden = base_style.as_ref().and_then(|base| {
             self.style_overrides.get(language.lexer()).map(|overrides| {
                 let mut style = base.clone();
@@ -6183,7 +6183,7 @@ impl Element for EditorElement {
         let udl_style = view.udl.as_ref().map(LexerStyle::from_udl);
         let base_style = udl_style
             .as_ref()
-            .or_else(|| StyleTable::embedded().lexer(state.language().lexer()));
+            .or_else(|| StyleTable::active().lexer(state.language().lexer()));
         let overridden = base_style.and_then(|base| {
             view.style_overrides.get(state.language().lexer()).map(|o| {
                 let mut ls = base.clone();

@@ -698,6 +698,18 @@
   同様に既定色（トークンは `Operator`）になる。上流準拠として変更しない
 - .php 文書のスタイル設定ダイアログは html（基本）と php（埋め込み PHP）のスタイル表を
   切り替えて編集でき、php 表への上書きは埋め込み PHP トークンに反映される
+- 上流 `PowerEditor/installer/themes/` の 22 テーマ XML を `crates/npp-core/assets/themes/` に
+  そのまま同梱し、各ファイルの著作権・ライセンスコメントを保持する。`Default` は既存の
+  `stylers.model.xml`。`style::theme_names()` が `Default` + 22 テーマを決定的な順で返し、
+  `set_active_theme()` でプロセス全体のアクティブテーマを切り替える（未設定・不明は
+  `Default`）。`StyleTable::active()` はエディター・埋め込み CSS/JavaScript/PHP・印刷 PDF・
+  Markdown プレビューのコードフェンスで使われ、`stylers.model.xml` の上に `stylers.json` の
+  個別上書きが適用される。スタイル設定には上流の `Select theme:` 相当としてチップ一覧の
+  テーマ選択を置き、選択時に全タブを `set_style_overrides` で再描画・revision bump し、
+  Markdown プレビューと印刷にも反映する。選択は `config.json` の `style_theme` に保存し、
+  起動時に適用する（上流はテーマを `themes/*.xml` / `stylers.xml` 経由で選び、保存先も
+  設定モデルが異なる。UI 配色のライト/ダーク切替 `config.json` の `theme` は構文テーマとは
+  独立で、上流の `darkModeTheme` 連動は行わない）
 - 埋め込み <style> / <script> / <?php ?> は専用 CSS / JavaScript / PHP レクサーで
   トークン化し、CSS のセレクタ・宣言・値・複数行ブロックコメント・複数行文字列と、
   JS のキーワード・テンプレート文字列・正規表現・複数行文字列/コメント、PHP の
@@ -2339,7 +2351,7 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
 - ツールバーは設けない（上流のアイコンツールバーと Show Toolbar / ボタン表示設定は削除）
 - GPUI モーダル + ドラフト + Apply/Cancel/Reset 方式（上流は即時反映）。Preferences は
   上流と同じ左カテゴリ一覧 + 右ページ構成だが、単一モーダル内のカテゴリ切替で実装する
-- エディタフォントを config.json で保持（上流は stylers.xml）
+- エディタフォントと構文テーマ選択を config.json で保持（`font_name` / `font_size` / `style_theme`、上流は stylers.xml と themes/*.xml）
 - spell_check / log_level / Markdown プレビューは上流に対応なし
 - 文書 ID はステータスバーに表示する。既定のタブ右クリックメニューは上流と同じく
   Doc ID 項目を含めないが、カスタム `tabContextMenu.xml` で

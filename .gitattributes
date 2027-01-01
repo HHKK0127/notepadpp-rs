@@ -1,0 +1,3 @@
+# Upstream theme XML files are bundled verbatim, including their CRLF headers
+# and the original author indentation in license comments.
+crates/npp-core/assets/themes/*.xml whitespace=cr-at-eol,-space-before-tab
