@@ -73,6 +73,23 @@ pub(in crate::lexer) fn markdown_indent_span(
     (i - start, column - base_column)
 }
 
+/// Index of the first non-whitespace character when `chars[start..]` is
+/// indented by at most three columns from `base_column`, or `chars.len()` when
+/// it is indented by four or more columns (an indented code block, not a
+/// block opener).
+pub(in crate::lexer) fn markdown_block_start(
+    chars: &[char],
+    start: usize,
+    base_column: usize,
+) -> usize {
+    let (ws_chars, columns) = markdown_indent_span(chars, start, base_column);
+    if columns <= 3 {
+        start + ws_chars
+    } else {
+        chars.len()
+    }
+}
+
 /// Column position of `end` in `chars`, expanding tabs to 4-column stops.
 pub(in crate::lexer) fn markdown_column_at(chars: &[char], end: usize) -> usize {
     let mut columns = 0usize;
@@ -141,33 +158,39 @@ fn markdown_parse_quote_prefix(chars: &[char], max_depth: usize) -> Option<Markd
         return None;
     }
     let mut i = leading_ws;
+    let mut column = leading_columns;
     let mut markers = Vec::new();
     loop {
         if markers.len() >= max_depth || chars.get(i) != Some(&'>') {
             break;
         }
         markers.push((i, i + 1));
+        column = markdown_advance_column(column, '>');
         i += 1;
         if i < n && matches!(chars[i], ' ' | '\t') {
+            column = markdown_advance_column(column, chars[i]);
             i += 1;
         }
         if markers.len() >= max_depth {
             break;
         }
         // Allow up to three columns of indentation between nested markers.
-        let base_column = markdown_column_at(chars, i);
-        let mut column = base_column;
+        // Track the column incrementally so nested markers are parsed in one
+        // pass rather than rescanning from the start of the line.
+        let base_column = column;
+        let mut scan_column = column;
         let mut j = i;
         while j < n && matches!(chars[j], ' ' | '\t') {
-            let next_column = markdown_advance_column(column, chars[j]);
+            let next_column = markdown_advance_column(scan_column, chars[j]);
             if next_column - base_column > 3 {
                 break;
             }
-            column = next_column;
+            scan_column = next_column;
             j += 1;
         }
-        if j < n && chars[j] == '>' && column - base_column <= 3 {
+        if j < n && chars[j] == '>' && scan_column - base_column <= 3 {
             i = j;
+            column = scan_column;
             continue;
         }
         break;
@@ -175,12 +198,10 @@ fn markdown_parse_quote_prefix(chars: &[char], max_depth: usize) -> Option<Markd
     if markers.is_empty() {
         return None;
     }
-    let content_start = i;
-    let content_column = markdown_column_at(chars, content_start);
     Some(MarkdownQuotePrefix {
         markers,
-        content_start,
-        content_column,
+        content_start: i,
+        content_column: column,
     })
 }
 
@@ -722,11 +743,7 @@ impl Lexer {
 
         let mut inline_start = 0usize;
         if !state.markdown_html_comment && state.markdown_html_tag.is_none() {
-            let leading_ws = chars
-                .iter()
-                .take_while(|ch| matches!(**ch, ' ' | '\t'))
-                .count();
-            let raw_block_start = if leading_ws <= 3 { leading_ws } else { n };
+            let raw_block_start = markdown_block_start(chars, 0, 0);
             let quote_prefix = markdown_parse_quote_prefix(chars, usize::MAX);
             let has_quote_marker = quote_prefix.is_some();
             let mut container_start = 0usize;
@@ -832,11 +849,7 @@ impl Lexer {
                     state.markdown_list_indent = state.markdown_list_indent_stack.last().copied();
                 }
             }
-            let rel_block_start = if rel_indent_columns <= 3 {
-                rel_ws_chars
-            } else {
-                m
-            };
+            let rel_block_start = markdown_block_start(content, 0, content_base_col);
             let active_list_indent = if in_quote {
                 state.markdown_quote_list_indent.unwrap_or(0)
             } else {

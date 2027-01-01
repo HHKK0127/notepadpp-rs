@@ -1203,6 +1203,51 @@ fn markdown_block_quote_prefix_spacing_and_tabs() {
 }
 
 #[test]
+fn markdown_block_quote_lazy_continuation_uses_tab_columns() {
+    let lexer = lexer("markdown");
+
+    // A leading tab advances to column 4, so `-` is indented code text in a
+    // lazy paragraph continuation, not a list marker that ends the quote.
+    for line in ["\t- foo", "  \t- foo"] {
+        let (_, state) = lexer.tokenize_line("> quote", LexState::default());
+        assert_eq!(state.markdown_quote_depth, 1);
+        assert!(state.markdown_prev_paragraph);
+        let (tokens, state) = lexer.tokenize_line(line, state);
+        assert_eq!(token_texts(line, &tokens), vec![], "{line:?}");
+        assert_eq!(state.markdown_quote_depth, 1, "{line:?}");
+        assert!(state.markdown_prev_paragraph, "{line:?}");
+        assert!(!state.markdown_indented_code, "{line:?}");
+    }
+
+    // Three columns of spaces still allow a block opener to end the quote.
+    let (_, state) = lexer.tokenize_line("> quote", LexState::default());
+    let (tokens, state) = lexer.tokenize_line("   - foo", state);
+    assert_eq!(
+        token_texts("   - foo", &tokens),
+        vec![(TokenKind::MarkdownUlistMarker, "-".into())]
+    );
+    assert_eq!(state.markdown_quote_depth, 0);
+}
+
+#[test]
+fn markdown_block_quote_prefix_handles_long_nested_lines() {
+    let lexer = lexer("markdown");
+    let depth = 1024;
+    let line = format!("{} text", ">".repeat(depth));
+
+    let (tokens, state) = lexer.tokenize_line(&line, LexState::default());
+    assert_eq!(
+        tokens
+            .iter()
+            .filter(|token| token.kind == TokenKind::MarkdownQuote)
+            .count(),
+        depth
+    );
+    assert_eq!(state.markdown_quote_depth, depth);
+    assert!(state.markdown_prev_paragraph);
+}
+
+#[test]
 fn markdown_block_quote_fenced_code_with_spaced_markers() {
     let lexer = lexer("markdown");
 
