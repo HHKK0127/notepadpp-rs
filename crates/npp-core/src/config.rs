@@ -659,7 +659,7 @@ pub struct Config {
     /// Haskell: highlight the `safe` keyword inside imports
     /// (`lexer.haskell.import.safe`, upstream default on).
     #[serde(default = "default_true")]
-    pub haskell_highlight_safe: bool,
+    pub haskell_import_safe: bool,
     /// Haskell: highlight C-preprocessor lines (`lexer.haskell.cpp`, upstream
     /// default on).
     #[serde(default = "default_true")]
@@ -976,7 +976,7 @@ impl Default for Config {
             haskell_allow_hash: true,
             haskell_allow_quotes: true,
             haskell_allow_questionmark: false,
-            haskell_highlight_safe: true,
+            haskell_import_safe: true,
             haskell_cpp: true,
             verilog_track_preprocessor: true,
             verilog_update_preprocessor: true,
@@ -1811,7 +1811,7 @@ verilogUpdatePreprocessor=\"{}\" verilogPortStyling=\"{}\" verilogAllUpperKeywor
             yesno(self.haskell_allow_hash),
             yesno(self.haskell_allow_quotes),
             yesno(self.haskell_allow_questionmark),
-            yesno(self.haskell_highlight_safe),
+            yesno(self.haskell_import_safe),
             yesno(self.haskell_cpp),
             yesno(self.verilog_track_preprocessor),
             yesno(self.verilog_update_preprocessor),
@@ -2242,7 +2242,7 @@ fn apply_guiconfig_attrs(config: &mut Config, name: &str, e: &quick_xml::events:
                 config.haskell_allow_questionmark = v;
             }
             if let Some(v) = xml_bool(e, b"haskellImportSafe") {
-                config.haskell_highlight_safe = v;
+                config.haskell_import_safe = v;
             }
             if let Some(v) = xml_bool(e, b"haskellCpp") {
                 config.haskell_cpp = v;
@@ -3281,14 +3281,14 @@ mod tests {
         assert!(c.haskell_allow_hash);
         assert!(c.haskell_allow_quotes);
         assert!(!c.haskell_allow_questionmark);
-        assert!(c.haskell_highlight_safe);
+        assert!(c.haskell_import_safe);
         assert!(c.haskell_cpp);
         let missing: Config = serde_json::from_str("{}").unwrap();
         assert!(missing.pascal_smart_highlighting);
         assert!(missing.haskell_allow_hash);
         assert!(missing.haskell_allow_quotes);
         assert!(!missing.haskell_allow_questionmark);
-        assert!(missing.haskell_highlight_safe);
+        assert!(missing.haskell_import_safe);
         assert!(missing.haskell_cpp);
 
         let c = Config {
@@ -3296,7 +3296,7 @@ mod tests {
             haskell_allow_hash: false,
             haskell_allow_quotes: false,
             haskell_allow_questionmark: true,
-            haskell_highlight_safe: false,
+            haskell_import_safe: false,
             haskell_cpp: false,
             ..Config::default()
         };
@@ -3306,7 +3306,7 @@ mod tests {
         assert!(!round.haskell_allow_hash);
         assert!(!round.haskell_allow_quotes);
         assert!(round.haskell_allow_questionmark);
-        assert!(!round.haskell_highlight_safe);
+        assert!(!round.haskell_import_safe);
         assert!(!round.haskell_cpp);
 
         let xml = c.to_xml();
@@ -3321,7 +3321,7 @@ mod tests {
         assert!(!parsed.haskell_allow_hash);
         assert!(!parsed.haskell_allow_quotes);
         assert!(parsed.haskell_allow_questionmark);
-        assert!(!parsed.haskell_highlight_safe);
+        assert!(!parsed.haskell_import_safe);
         assert!(!parsed.haskell_cpp);
 
         let defaults = Config::default().to_xml();

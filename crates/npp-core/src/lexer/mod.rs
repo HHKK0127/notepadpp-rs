@@ -2035,7 +2035,7 @@ static HASKELL_ALLOW_QUOTES: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static HASKELL_ALLOW_QUESTIONMARK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static HASKELL_HIGHLIGHT_SAFE: std::sync::atomic::AtomicBool =
+static HASKELL_IMPORT_SAFE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(true);
 static HASKELL_CPP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -2072,12 +2072,12 @@ fn haskell_allow_questionmark_enabled() -> bool {
 
 /// Configure whether the `safe` keyword is highlighted inside imports
 /// (`lexer.haskell.import.safe`, default on).
-pub fn set_haskell_highlight_safe(enabled: bool) {
-    HASKELL_HIGHLIGHT_SAFE.store(enabled, std::sync::atomic::Ordering::Relaxed);
+pub fn set_haskell_import_safe(enabled: bool) {
+    HASKELL_IMPORT_SAFE.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn haskell_highlight_safe_enabled() -> bool {
-    HASKELL_HIGHLIGHT_SAFE.load(std::sync::atomic::Ordering::Relaxed)
+fn haskell_import_safe_enabled() -> bool {
+    HASKELL_IMPORT_SAFE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Configure whether the Haskell lexer highlights C-preprocessor lines
@@ -2406,7 +2406,7 @@ pub struct Lexer {
     haskell_allow_questionmark: bool,
     /// Whether the `safe` keyword is highlighted inside imports
     /// (`lexer.haskell.import.safe`).
-    haskell_highlight_safe: bool,
+    haskell_import_safe: bool,
     /// Whether Haskell C-preprocessor lines are highlighted
     /// (`lexer.haskell.cpp`).
     haskell_cpp: bool,
@@ -2618,8 +2618,7 @@ impl Lexer {
             haskell_allow_quotes: language.name() == "haskell" && haskell_allow_quotes_enabled(),
             haskell_allow_questionmark: language.name() == "haskell"
                 && haskell_allow_questionmark_enabled(),
-            haskell_highlight_safe: language.name() == "haskell"
-                && haskell_highlight_safe_enabled(),
+            haskell_import_safe: language.name() == "haskell" && haskell_import_safe_enabled(),
             haskell_cpp: language.name() == "haskell" && haskell_cpp_enabled(),
             rust_lifetime: language.name() == "rust",
             rust_raw_string: language.name() == "rust",
@@ -2808,7 +2807,7 @@ impl Lexer {
             haskell_allow_hash: false,
             haskell_allow_quotes: false,
             haskell_allow_questionmark: false,
-            haskell_highlight_safe: false,
+            haskell_import_safe: false,
             haskell_cpp: false,
             rust_lifetime: false,
             rust_raw_string: false,

@@ -1,7 +1,9 @@
 use super::*;
 
 /// Serialize Haskell tests that read the process-wide `haskell_*` options so
-/// they cannot observe another test's setting.
+/// they cannot observe another test's setting. Any test that lexes Haskell
+/// while an option setter may run (including tests in other modules) has to
+/// take this lock as well.
 fn haskell_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static HASKELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     HASKELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -508,6 +510,27 @@ fn haskell_allow_hash_option_controls_magic_hash() {
             (TokenKind::Operator, "##".to_string()),
         ]
     );
+
+    // Strings and character literals take at most one magic hash, and with the
+    // option off the hash becomes an operator instead of being absorbed.
+    let mut on = lexer("haskell");
+    on.haskell_allow_hash = true;
+    assert_eq!(
+        tokens_of(&on, "\"x\"# 'y'#"),
+        vec![
+            (TokenKind::String, "\"x\"#".to_string()),
+            (TokenKind::Char, "'y'#".to_string()),
+        ]
+    );
+    assert_eq!(
+        tokens_of(&haskell, "\"x\"# 'y'#"),
+        vec![
+            (TokenKind::String, "\"x\"".to_string()),
+            (TokenKind::Operator, "#".to_string()),
+            (TokenKind::Char, "'y'".to_string()),
+            (TokenKind::Operator, "#".to_string()),
+        ]
+    );
 }
 
 #[test]
@@ -549,10 +572,17 @@ fn haskell_allow_questionmark_option_controls_implicit_params() {
             (TokenKind::Capital, "X".to_string()),
         ]
     );
+    // A keyword after `?` stays part of the same token: upstream styles the
+    // whole `?if` run as an identifier because the keyword lookup sees the
+    // `?` prefix.
+    assert_eq!(
+        tokens_of(&haskell, "?if"),
+        vec![(TokenKind::Identifier, "?if".to_string())]
+    );
 }
 
 #[test]
-fn haskell_highlight_safe_option_controls_import_safe() {
+fn haskell_import_safe_option_controls_import_safe() {
     let _lock = haskell_test_lock();
     let mut haskell = lexer("haskell");
     assert_eq!(
@@ -563,7 +593,7 @@ fn haskell_highlight_safe_option_controls_import_safe() {
             (TokenKind::ModuleName, "Data.List".to_string()),
         ]
     );
-    haskell.haskell_highlight_safe = false;
+    haskell.haskell_import_safe = false;
     assert_eq!(
         tokens_of(&haskell, "import safe Data.List"),
         vec![
@@ -616,11 +646,11 @@ fn haskell_option_setters_configure_new_lexers() {
     assert!(on.haskell_allow_questionmark);
     assert!(!lexer("haskell").haskell_allow_questionmark);
 
-    set_haskell_highlight_safe(false);
+    set_haskell_import_safe(false);
     let off = lexer("haskell");
-    set_haskell_highlight_safe(true);
-    assert!(!off.haskell_highlight_safe);
-    assert!(lexer("haskell").haskell_highlight_safe);
+    set_haskell_import_safe(true);
+    assert!(!off.haskell_import_safe);
+    assert!(lexer("haskell").haskell_import_safe);
 
     set_haskell_cpp(false);
     let off = lexer("haskell");

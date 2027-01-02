@@ -1409,13 +1409,15 @@
   プリプロセッサ指令（PREPROCESSOR / PREPROCESSOR2）、'...' 文字列（'' エスケープ）と
   '''...''' 複数行文字列（閉じ引用符の行頭空白と奇数引用符数の上流規則を再現）、
   #65 / #$41 文字リテラル、$FF 16進・%1010 2進・10進/小数/指数数値、演算子、asm ... end、
-  property / exports 文脈の smart highlighting（Config/UI 未配線のグローバル設定
-  set_pascal_smart_highlighting、既定 true）をトークン化する。複数行状態は
+  property / exports 文脈の smart highlighting（lexer.pascal.smart.highlighting 相当、
+  既定 true。config.json の pascal_smart_highlighting / config.xml MISC の
+  pascalSmartHighlighting / 設定 UI の settings.pascal_smart_highlighting から切替）を
+  トークン化する。複数行状態は
   LexState::pascal_line_state（PascalLineState）と pascal_in_asm / pascal_in_property /
   pascal_in_export に保持し reset_embedded_code_state でクリアする。TokenKind に
   Preprocessor2 / HexNumber / MultiLineString / Asm を追加し style_names() と
   npp-ui::markdown_preview のフォールバック色へ反映する。
-  残差: 上流の折りたたみは共通インデント方式。smart highlighting の保存・設定 UI は未配線。
+  残差: 上流の折りたたみは共通インデント方式。スマートハイライト有効時の
   プリプロセッサ指令はディレクティブ内キーワード別ではなく全体を単一トークンにする。
   %10 進表記は上流 LexPascal に無い拡張。複数行文字列は行単位処理のため開き ''' 直後の
   行末を改行ありとして扱い、終端引用符列の直後 1 文字は上流の Forward 直後のスキップに
@@ -1436,8 +1438,12 @@
   クリアする（既存の in_block_comment / comment_depth / in_string も同期）。
   TokenKind と style_names() を追加し markdown_preview のフォールバック色へ反映する。
   残差: 折りたたみは共通インデント方式。lexer.haskell.allow.hash / allow.quotes /
-  allow.questionmark / import.safe / cpp / styling.within.preprocessor は Config/UI へ
-  配線せずコード内定数で上流既定を再現する。Literate Haskell は未実装。
+  allow.questionmark / import.safe / cpp の 5 オプション（既定 on / on / off / on / on）は
+  config.json（haskell_allow_hash / haskell_allow_quotes / haskell_allow_questionmark /
+  haskell_import_safe / haskell_cpp）・config.xml MISC（haskellAllowHash /
+  haskellAllowQuotes / haskellAllowQuestionmark / haskellImportSafe / haskellCpp）・
+  設定 UI（settings.haskell_*）から切替する。styling.within.preprocessor は未配線で、
+  preprocessor 行全体を 1 トークン化する（上流既定 false と同義）。Literate Haskell は未実装。
   CLASS / DATA / IMPORT / INSTANCE は上流 LexHaskell でも出力されないため使用しない。
   同梱 haskell 表に無い PRAGMA / PREPROCESSOR / RESERVED OPERATOR / STRING EOL は
   既存スタイルまたは既定色へフォールバックする。Unicode カテゴリ判定は Rust 標準の
@@ -1594,12 +1600,17 @@
   # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC
   KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
-  Pascal は折りたたみが本方針の共通インデント方式で、smart highlighting は
-  lexer.pascal.smart.highlighting 相当（既定 ON）を config.json / config.xml / 設定 UI から
-  切り替えられる（Config/UI 配線済み）、プリプロセッサ指令は内部を分割しない。Haskell は
+  Pascal は折りたたみが本方針の共通インデント方式で、smart highlighting
+  （lexer.pascal.smart.highlighting 相当、既定 ON）は config.json の
+  pascal_smart_highlighting / config.xml MISC の pascalSmartHighlighting /
+  設定 UI の settings.pascal_smart_highlighting から切り替えられる。有効時も
+  プリプロセッサ指令は内部を分割しない。Haskell は
   折りたたみが共通インデント方式で、lexer.haskell.allow.hash / allow.quotes /
   allow.questionmark / import.safe / cpp の 5 オプションを Config/UI から切り替えられる
-  （既定は上流と同じ on / on / off / on / on。styling.within.preprocessor は未配線）。
+  （config.json の haskell_allow_hash / haskell_allow_quotes / haskell_allow_questionmark /
+  haskell_import_safe / haskell_cpp、config.xml MISC の haskellAllowHash / haskellAllowQuotes /
+  haskellAllowQuestionmark / haskellImportSafe / haskellCpp、設定 UI の settings.haskell_*。
+  既定は上流と同じ on / on / off / on / on。styling.within.preprocessor は未配線）。
   Caml は折りたたみが共通インデント方式で、lexer.caml.magic は未実装、SML 空白エスケープは
   WHITE スタイルが無いため区間を空けて終端 \ を外側リテラルへ含める。CoffeeScript は折りたたみが共通インデント方式で、
   ヒアドキュメントは連続クォートのトグルとして扱う。

@@ -583,7 +583,7 @@ impl Localization {
                 "Haskell: allow ? to start implicit parameters",
             ),
             (
-                "settings.haskell_highlight_safe",
+                "settings.haskell_import_safe",
                 "Haskell: highlight the safe keyword in imports",
             ),
             (

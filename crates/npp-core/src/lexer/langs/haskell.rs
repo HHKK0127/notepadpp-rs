@@ -8,7 +8,7 @@
 //! `styling.within.preprocessor` is disabled. The five boolean options are
 //! read from the process-wide runtime settings
 //! (`set_haskell_allow_hash` / `set_haskell_allow_quotes` /
-//! `set_haskell_allow_questionmark` / `set_haskell_highlight_safe` /
+//! `set_haskell_allow_questionmark` / `set_haskell_import_safe` /
 //! `set_haskell_cpp`) at lexer construction time.
 
 use crate::lexer::*;
@@ -393,7 +393,7 @@ impl Lexer {
                 style = TokenKind::ModuleName;
             }
         } else if mode == Import1
-            && (text == "qualified" || (self.haskell_highlight_safe && text == "safe"))
+            && (text == "qualified" || (self.haskell_import_safe && text == "safe"))
         {
             style = TokenKind::Keyword;
             new_mode = Import1;
@@ -466,7 +466,9 @@ impl Lexer {
 
         // Preprocessor lines: at line start with `#` (unless disabled), or a
         // line continued from a previous preprocessor line ending in `\`.
-        if hs.preprocessor_continued || (self.haskell_cpp && n > 0 && chars[0] == '#') {
+        // Upstream keeps the whole continuation machinery behind
+        // `lexer.haskell.cpp`, so a disabled option also drops continuations.
+        if self.haskell_cpp && (hs.preprocessor_continued || (n > 0 && chars[0] == '#')) {
             if n > 0 {
                 tokens.push(Token::new(0, n, TokenKind::HaskellPreprocessor));
             }

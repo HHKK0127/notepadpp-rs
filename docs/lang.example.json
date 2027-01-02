@@ -289,7 +289,7 @@
     "settings.haskell_allow_hash": "Haskell: 識別子末尾の # を許可する (MagicHash)",
     "settings.haskell_allow_quotes": "Haskell: 名前引用と promoted コンストラクタを色分けする",
     "settings.haskell_allow_questionmark": "Haskell: ? で暗黙パラメータを開始できるようにする",
-    "settings.haskell_highlight_safe": "Haskell: import 内の safe キーワードを色分けする",
+    "settings.haskell_import_safe": "Haskell: import 内の safe キーワードを色分けする",
     "settings.haskell_cpp": "Haskell: C プリプロセッサ行を色分けする",
     "settings.verilog_track_preprocessor": "Verilog: プリプロセッサの条件コンパイルを追跡する",
     "settings.verilog_update_preprocessor": "Verilog: define/undef でプリプロセッサ定義を更新する",

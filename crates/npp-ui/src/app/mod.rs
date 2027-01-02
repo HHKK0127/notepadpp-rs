@@ -460,7 +460,7 @@ impl NotepadApp {
         npp_core::lexer::set_haskell_allow_hash(config.haskell_allow_hash);
         npp_core::lexer::set_haskell_allow_quotes(config.haskell_allow_quotes);
         npp_core::lexer::set_haskell_allow_questionmark(config.haskell_allow_questionmark);
-        npp_core::lexer::set_haskell_highlight_safe(config.haskell_highlight_safe);
+        npp_core::lexer::set_haskell_import_safe(config.haskell_import_safe);
         npp_core::lexer::set_haskell_cpp(config.haskell_cpp);
         npp_core::lexer::set_verilog_track_preprocessor(config.verilog_track_preprocessor);
         npp_core::lexer::set_verilog_update_preprocessor(config.verilog_update_preprocessor);

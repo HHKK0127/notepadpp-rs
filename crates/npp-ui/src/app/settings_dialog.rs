@@ -192,7 +192,7 @@ impl NotepadApp {
         let haskell_allow_hash = self.settings_draft.haskell_allow_hash;
         let haskell_allow_quotes = self.settings_draft.haskell_allow_quotes;
         let haskell_allow_questionmark = self.settings_draft.haskell_allow_questionmark;
-        let haskell_highlight_safe = self.settings_draft.haskell_highlight_safe;
+        let haskell_import_safe = self.settings_draft.haskell_import_safe;
         let haskell_cpp = self.settings_draft.haskell_cpp;
         let verilog_track_preprocessor = self.settings_draft.verilog_track_preprocessor;
         let verilog_update_preprocessor = self.settings_draft.verilog_update_preprocessor;
@@ -1427,13 +1427,13 @@ impl NotepadApp {
                     ),
                 ))
                 .child(settings_row(
-                    self.loc.get("settings.haskell_highlight_safe"),
+                    self.loc.get("settings.haskell_import_safe"),
                     toggle_switch(
                         "set-haskell-import-safe",
-                        haskell_highlight_safe,
+                        haskell_import_safe,
                         cx.listener(|this, _: &ClickEvent, _w, cx| {
-                            this.settings_draft.haskell_highlight_safe =
-                                !this.settings_draft.haskell_highlight_safe;
+                            this.settings_draft.haskell_import_safe =
+                                !this.settings_draft.haskell_import_safe;
                             cx.notify();
                         }),
                     ),
