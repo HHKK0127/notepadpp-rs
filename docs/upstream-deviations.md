@@ -759,11 +759,24 @@
   TAG / IDENTIFIER / PSEUDOCLASS 等の非キーワード用途に使い、専用 TokenKind を
   発行するため影響しない）。Go は上流の _lexerID が cpp でも専用の go スタイル表を
   引くよう Language::lexer() の対応を追加した
-- Rust: lifetime（'a / 'static / '_）を Lifetime（LIFETIME）として文字リテラルと
-  区別し、識別子直後の ! を Macro（MACRO）とする（println! / vec! / macro_rules! 等）。
-  != は演算子を優先し、a!=b のように空白なしでも = 側を優先する点は上流 LexRust と
-  異なる意図的な差分。raw identifier r#foo は1識別子として消費し（# をプリプロセッサに
-  しない）、後続の ! はマクロにせず演算子のままとする
+- Rust: 専用 LexerKind::Rust / tokenize_rust を追加し、rust を汎用 C 系から専用
+  LexRust へ移行する（CLike 側の rust_lifetime / rust_raw_string / rust_macro と
+  scan_rust_raw は削除）。上流 LexRust.cxx に従い /* */ のネスト（深さは
+  LexState::rust_block_comment_depth）、///・//!（LINE DOC COMMENT）と /**・/*!
+  （BLOCK DOC COMMENT）の判定位置、'a の Lifetime と 'x' / b'x' の区別、識別子直後の !
+  を Macro（a!=b は上流同様 Macro a! + Operator = + Identifier b）、raw identifier
+  r#foo（crate/self/super/Self は LEXICAL ERROR）、通常/byte/C 文字列と raw 文字列群
+  （複数行は LexState::rust_string = RustStringState / RustStringType で持ち越し）、
+  7 種のキーワードクラス（instre1 / instre2 / type1〜type5）、数値とサフィックス、
+  演算子、字句エラーをトークン化する。
+  残差: 折りたたみは共通インデント方式。複数行 c"..." の継続行は上流の初回フルレクス
+  （ResumeString、エスケープ解釈あり）に合わせる（上流の再レクス経路 initStyle →
+  ResumeRawString はエスケープを解釈せず、上流自身が初回と再レクスで結果が異なる）。
+  #! シェバングは文書先頭だけでなく各行頭で認識する（行単位トークナイザに文書
+  オフセットが無く、上流 LexRust.cxx の pos==0 条件を再現できない）。raw 文字列の
+  開始 # 数は u8 で飽和し（上流は int）、識別子のキーワード照合は 1023 文字で
+  char 単位に切り詰める（上流は byte 単位。いずれも 256 個の # や 1024 文字超の
+  非 ASCII 識別子という実在しない入力でのみ差が出る）
 - bash: ${...} を Param（PARAM）、$var / $1 / $? / $@ / $* / $# / $$ / $! / $- / $_ を
   Scalar（SCALAR）として色分けする。\$ は展開しない。バッククォートと $(...)
   （ネスト括弧・引用符・$'...' を含む）を Backtick（BACKTICKS）にする。
