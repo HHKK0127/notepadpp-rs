@@ -1594,9 +1594,12 @@
   # コメント、ドット付き識別子は対応済み。# コメントとドット付き識別子は上流オプションを
   常時有効にした独自拡張、専用 WordsStyle が同梱 sql 表に無い SQLPLUS / COMMENT DOC
   KEYWORD / QUOTED IDENTIFIER 等は組み込み語彙と既存スタイルへのフォールバックで色分けする）。
-  Pascal は折りたたみが本方針の共通インデント方式で、smart highlighting はグローバル設定 API
-  のみ（Config/UI 未配線）、プリプロセッサ指令は内部を分割しない。Haskell は折りたたみが
-  共通インデント方式で、LexHaskell の各オプションは Config/UI へ配線しない。
+  Pascal は折りたたみが本方針の共通インデント方式で、smart highlighting は
+  lexer.pascal.smart.highlighting 相当（既定 ON）を config.json / config.xml / 設定 UI から
+  切り替えられる（Config/UI 配線済み）、プリプロセッサ指令は内部を分割しない。Haskell は
+  折りたたみが共通インデント方式で、lexer.haskell.allow.hash / allow.quotes /
+  allow.questionmark / import.safe / cpp の 5 オプションを Config/UI から切り替えられる
+  （既定は上流と同じ on / on / off / on / on。styling.within.preprocessor は未配線）。
   Caml は折りたたみが共通インデント方式で、lexer.caml.magic は未実装、SML 空白エスケープは
   WHITE スタイルが無いため区間を空けて終端 \ を外側リテラルへ含める。CoffeeScript は折りたたみが共通インデント方式で、
   ヒアドキュメントは連続クォートのトグルとして扱う。
