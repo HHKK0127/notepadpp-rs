@@ -1061,7 +1061,12 @@
   文末まで未閉でも STRING EOL にはせず STRING のまま継続状態を残す点を上流
   LexVB の sc.atLineEnd 判定・initStyle に合わせる。fold は本方針（「折りたたみ（fold）方針」参照）により共通インデント折りたたみで、
   同梱 vb 表に無い STRING EOL は既定色へフォールバックする（keywords2〜4 は対応済みで、同梱モデルの
-  語彙は空、専用 WordsStyle が無い場合は WORD へフォールバック）
+  語彙は空、専用 WordsStyle が無い場合は WORD へフォールバック）。
+  残差: 同梱 stylers.model.xml（上流 PowerEditor/src/stylers.model.xml と sha256 一致）の vb 表には
+  上流 LexVB の SCE_B_STRINGEOL（styleID 9）に対応する WordsStyle が無い。上流 Notepad++ も
+  SCI_STYLECLEARALL で未定義スタイルを GlobalStyles の Default Style に落とすため、移植側の
+  既定色フォールバックは上流と同一の見た目になる（移植側の実装漏れではない）。専用 WordsStyle を
+  追加すると上流と同一の同梱 XML を改変することになるため、上流準拠を優先して追加しない。
 - LaTeX: LexerKind::Latex / tokenize_latex を追加し、上流 LexLaTeX に従い % 行コメント
   （COMMENT）、begin{comment}〜end{comment} ブロックコメント（COMMENT BLOCK）、\command
   （COMMAND）、\begin{env} / \end{env} のタグ（TAG OPENING / TAG CLOSING、
@@ -1155,7 +1160,11 @@
   残差: 上流の折りたたみ（fold、コメント折りたたみを含む）は本方針（「折りたたみ
   （fold）方針」参照）により共通インデント折りたたみ。数値は上流の
   SCE_F_NUMBER 同様に符号付き指数 1.0e-3 を 1.0e / - / 3 に分割する。同梱 fortran 表に
-  STRING EOL（styleID 5）が無いため未閉文字列は既定色へフォールバックする。
+  STRING EOL（styleID 5）が無いため未閉文字列は既定色へフォールバックする。上流 LexFortran は
+  SCE_F_STRING1/SCE_F_STRING2 の未閉時に SCE_F_STRINGEOL を発行するが、同梱 stylers.model.xml
+  （上流と sha256 一致）にも専用 WordsStyle が無く、上流 Notepad++ は未定義スタイルを
+  GlobalStyles の Default Style に落とすため、移植側の既定色フォールバックは上流と同一の
+  見た目になる（移植側の実装漏れではない）。
   固定形式の列 6 が空白のときの上流の空白 CONTINUATION スタイルは見えないため
   トークンを出さない。prevState の行をまたぐ古い文字列状態は引き継がず、直前行が
   未閉かつ現行が列 6 継続マーカーのときだけ文字列を継続する
@@ -1181,7 +1190,10 @@
   色分けする。npp-ui::markdown_preview のフォールバック色にも LiteralString を追加。
   残差: 上流の折りたたみ（fold）は本方針（「折りたたみ（fold）方針」参照）により
   共通インデント折りたたみ。同梱 stylers.model.xml の lua 表に
-  STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。
+  STRING EOL の WordsStyle が無いため未閉文字列は既定色へフォールバックする。上流 LexLua は
+  SCE_LUA_STRINGEOL（styleID 12）を発行するが、同梱 stylers.model.xml（上流と sha256 一致）
+  にも専用 WordsStyle が無く、上流 Notepad++ は未定義スタイルを GlobalStyles の Default Style に
+  落とすため、移植側の既定色フォールバックは上流と同一の見た目になる（移植側の実装漏れではない）。
   #! は行単位トークナイザのため文書先頭以外の行頭でも行コメントとして扱う
   （上流は文書先頭のみ）
 - Erlang: LexerKind::Erlang / tokenize_erlang を追加し、erlang を langs/mod.rs の
@@ -2257,7 +2269,14 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   返却 API は小さいファイル向けに 64 MiB 上限を維持する
 
 制約・差分
-- 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版
+- 上流のリモート機能は NppFTP プラグイン依存だが、本ポートは内蔵実装の独自簡略版。
+  上流リポジトリ（照合時点 commit 1c7b23e）には NppFTP のソースが同梱されない
+  （PowerEditor/src にも submodule にも無く、FunctionList テストデータに文字列が出るのみ）ため、
+  挙動照合は NppFTP の仕様と RFC 4217 / OpenSSH 準拠に基づく。FTPS（明示 AUTH TLS / 暗黙 990）の
+  制御・データ接続、PROT P/PROT C、パッシブ/アクティブ、サーバー証明書・ホスト名検証、カスタム CA、
+  accept_invalid_certs、クライアント証明書認証、SFTP の known_hosts 検証・確認付き TOFU・@revoked・
+  @cert-authority・ホスト証明書・ユーザー証明書はすべて実装済みで、cargo test -p npp-core remote::
+  （131 件）と環境変数ゲートの crates/npp-core/tests/remote_live.rs（ignored 4 件）で検証している
 - SFTP はパスワード・秘密鍵ファイル（OpenSSH/PEM/PKCS#8 とパスフレーズ付き
   暗号化鍵の復号を含む）・OpenSSH ユーザー証明書（-cert.pub 形式）・ssh-agent 認証
   （Windows は OpenSSH agent 優先で Pageant フォールバック、証明書 identity を含む）に
@@ -2282,6 +2301,13 @@ DefaultLexer.cxx:82 で no-op）ため、そもそも fold 残差ではない。
   （CRL/OCSP）の対話的取得、DSA/ECDSA P-521 など rustls が扱えない OpenSSH 鍵種別は未対応。
   FTP は平文も引き続き選択できる。クラウドは設定の Cloud settings path のみで、
   Cloud Link 相当の同期は未実装
+- 残差の切り分け: 移植側の実装漏れは確認されていない。外部制約として、rustls(ring) が扱えない
+  鍵種別（DSA・ECDSA P-521 など）を TLS クライアント認証に使えないこと、証明書失効確認
+  （CRL/OCSP）の対話的取得 API が rustls に無いこと（OCSP ステープリングの検証は可能でも
+  取得はしない）がある。実機・実サーバーでしか確認できない項目は #115.006 の持ち越しとして、
+  実 FTP/FTPS/SFTP サーバーでの統合テスト（remote_live.rs の ignored 雛形、環境変数
+  NPP_REMOTE_TEST_<FTP|FTPS|FTPSI|SFTP>_HOST / _USER 等）、アクティブモードの
+  NAT/ファイアウォール越え、Windows Pageant 実機・名前付きパイプ接続が残る
 - テストはネットワーク不要の単体テスト、ローカルソケットのモック agent、ローカル
   モック FTP/FTPS サーバー（自己署名テスト証明書、明示的 TLS の AUTH TLS・PBSZ・
   PROT P・TLS データ接続、PROT C の制御 TLS・平文データ接続と PROT 応答検証/拒否、
